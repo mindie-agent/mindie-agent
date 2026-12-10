@@ -25,13 +25,16 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol, TypedDict
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
 from mindie_agent.sim.schema.case import Case as CaseSpec
@@ -46,6 +49,7 @@ from mindie_agent.sim.schema.json_wire import (
     normalize_json_object,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.stack import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import Scope, StepRequest
 from mindie_agent.sim.sweep.engine import (
     B1_STAGE,
@@ -139,10 +143,17 @@ def _decode_checkpoint_row(line: bytes) -> SweepRow:
     return dict(value)
 
 
-def read_checkpoint_row(stream: BinaryIO, ref: CheckpointRef) -> SweepRow:
-    """Read exactly the indexed line, never the whole checkpoint."""
+def read_checkpoint_row(
+    stream: BinaryIO, ref: CheckpointRef, *, candidate_id: str, cache: SweepEvaluationCache,
+) -> SweepRow | None:
+    """Read an indexed row only if it matches the current workload and admission."""
     stream.seek(ref.offset)
     row = _decode_checkpoint_row(stream.readline(MAX_CHECKPOINT_ROW_BYTES))
+    if (row.get(CANDIDATE_ID_KEY) != candidate_id
+            or row.get("admission_mode") != cache.admission_mode.value
+            or row.get("ledger_sha256") != cache.ledger_sha256
+            or cache.ledger_sha256 != load_five_tuple_ledger().ledger_sha256):
+        return None
     row["resumed_from_checkpoint"] = True
     row.setdefault("elapsed_ms", None)
     return row
@@ -206,17 +217,31 @@ class _LockedPlan(LockedPlanIdentity):
 
 
 def locked_plan_identity(plan: _PreparedLockedPlan) -> str:
-    return plan["physical"].physical_plan_sha256[:LOCKED_PLAN_ID_HEX_LEN]
+    physical = plan["physical"]
+    CanonicalOriginSpine.reject_diagnostic_input(physical)
+    return physical.physical_plan_sha256[:LOCKED_PLAN_ID_HEX_LEN]
+
+
+def _evaluate_sweep_step(
+    case: CaseSpec, request: StepRequest, *, admission_mode: SimulationAdmissionMode,
+) -> EvaluatedOriginReceipt:
+    request = replace(request, admission_mode=admission_mode)
+    spine = CanonicalOriginSpine(case)
+    invocation = spine.resolve_invocation(request)
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    return spine.evaluate_admitted_step_plan(request, plan)
 
 
 def prepare_locked_plan(parsed: CaseSpec, *, sla_ms: float, context: int,
                         phase: str, scope: str,
                         tokens_per_seq: int | None, output_budget: int,
-                        max_sequences_per_dp: int) -> _LockedPlan:
+                        max_sequences_per_dp: int,
+                        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING) -> _LockedPlan:
     result = CanonicalOriginSpine.solve_sla_sizing(
         parsed, sla_ms=sla_ms, context=context, phase=phase, scope=scope,
         tokens_per_seq=tokens_per_seq, output_budget=output_budget,
-        max_sequences_per_dp=max_sequences_per_dp, scenarios=BASELINE_SCENARIO)
+        max_sequences_per_dp=max_sequences_per_dp, scenarios=BASELINE_SCENARIO,
+        evaluate_step=partial(_evaluate_sweep_step, admission_mode=admission_mode))
     scenario = result["scenarios"][0]
     candidate = scenario["feasible_candidate"]
     baseline_status = str(scenario["feasibility_status"])
@@ -232,7 +257,7 @@ def prepare_locked_plan(parsed: CaseSpec, *, sla_ms: float, context: int,
         "tokens": tokens, "context": context, "sequences": batch,
         "scope": "model" if scope == "model" else "body",
     }
-    request = StepRequest(**geometry)
+    request = StepRequest(**geometry, admission_mode=admission_mode)
     spine = CanonicalOriginSpine(parsed)
     environment = spine.resolve_environment(request)
     invocation = spine.resolve_invocation(request, environment=environment)
@@ -283,7 +308,9 @@ def locked_row(cand_case: CaseSpec, locked: _LockedPlan, *,
     geometry, baseline = prepared["geometry"], prepared["physical"]
     spec, batch = locked["parallel"], locked["b"]
     spine = CanonicalOriginSpine(cand_case)
-    receipt = spine.evaluate_on_machine(spine.bind_machine(baseline), prepared["request"].scope)
+    if locked["plan_identity"] != locked_plan_identity(prepared):
+        raise ModelingError("sweep_locked_plan_identity_mismatch")
+    receipt = spine.evaluate_admitted_step_plan(prepared["request"], spine.bind_machine(baseline))
     summary = receipt.summary
     step = summary.step_span_us / US_PER_MS
     window = capacity_window(
@@ -394,7 +421,9 @@ class _IsolatedJob(TypedDict):
     probe: SweepProbe
 
 
-def _evaluate(job: _IsolatedJob, stage: str) -> SweepRow:
+def _evaluate(
+    job: _IsolatedJob, stage: str, admission_mode: SimulationAdmissionMode,
+) -> SweepRow:
     from mindie_agent.sim.sweep.engine import (
         b1_screen,
         full_row,
@@ -411,6 +440,7 @@ def _evaluate(job: _IsolatedJob, stage: str) -> SweepRow:
     part = tuple(job["part"] or ())
     parallel = ParallelSpec.from_mapping(job["parallel_spec"])
     source = job["_raw_case"]
+    CanonicalOriginSpine.reject_diagnostic_input(base, source)
     raw_case = base if source is None else source
     machine = materialize_machine_for_devices(base, raw_case, devices)
     try:
@@ -437,15 +467,18 @@ def _evaluate(job: _IsolatedJob, stage: str) -> SweepRow:
         emit_tokens=probe["emit_tokens"], sla_ms=probe["sla_ms"],
         output_budget=probe["output_budget"],
         max_sequences_per_dp=probe["max_sequences_per_dp"],
-        b_vram_max=static["b_vram_max_joint"], static=static,
+        b_vram_max=static["b_vram_max_joint"], static=static, admission_mode=admission_mode,
     )
 
 
-def evaluate_sweep_job(job: _IsolatedJob, stage: str, budget_s: float | None) -> SweepRow:
+def evaluate_sweep_job(
+    job: _IsolatedJob, stage: str, budget_s: float | None, *,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+) -> SweepRow:
     """Run one candidate in a killable child process."""
     if budget_s is not None and budget_s <= EMPTY_BUDGET_S:
         raise SimulationDeadlineExceeded("candidate_timeout")
-    payload = pickle.dumps((dict(job), stage))
+    payload = pickle.dumps((dict(job), stage, admission_mode))
     timeout = threading.TIMEOUT_MAX / 2 if budget_s is None else budget_s
     outcome = run_owned(ProcessSpec(
         (sys.executable, "-B", "-m", WORKER_MODULE),
@@ -472,11 +505,11 @@ def main() -> None:
     install_parent_death_watchdog(int(os.environ.get("MINDIE_PARENT_PID", "0")) or os.getppid())
     stdin: BinaryIO = sys.stdin.buffer
     stdout: BinaryIO = sys.stdout.buffer
-    request: tuple[_IsolatedJob, str] = pickle.load(stdin)
-    job, stage = request
+    request: tuple[_IsolatedJob, str, SimulationAdmissionMode] = pickle.load(stdin)
+    job, stage, mode = request
     reply: tuple[Literal[True], SweepRow] | tuple[Literal[False], Exception]
     try:
-        reply = (True, _evaluate(job, stage))
+        reply = (True, _evaluate(job, stage, mode))
     except Exception as exc:
         reply = (False, exc)
     pickle.dump(reply, stdout)
@@ -531,6 +564,8 @@ def screen_row_meta(row: SweepRow, cache: SweepEvaluationCache,
     context = {key: value for key, value in sweep_info.items() if key != "derived_row_fields"}
     context["cache_stats"] = cache.stats()
     row["sweep_meta"] = context
+    row["admission_mode"] = cache.admission_mode.value
+    row["ledger_sha256"] = cache.ledger_sha256
     return row
 
 
@@ -540,6 +575,7 @@ def isolated_row(
     emit_tokens: float, sla_ms: float, output_budget: int, max_sequences_per_dp: int,
     *, stage: str, timeout_s: float, deadline_monotonic: float | None,
     raw_case: CaseSpec | Mapping[str, JsonTree] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> SweepRow:
     """Evaluate one candidate behind a killable process boundary."""
     budgets = [float(timeout_s)]
@@ -559,7 +595,7 @@ def isolated_row(
             "max_sequences_per_dp": int(max_sequences_per_dp),
         },
     }
-    return evaluate_sweep_job(job, stage, min(budgets))
+    return evaluate_sweep_job(job, stage, min(budgets), admission_mode=admission_mode)
 
 
 class _FullRowEvaluator(Protocol):
@@ -567,7 +603,7 @@ class _FullRowEvaluator(Protocol):
         self, parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec, *,
         common: Mapping[str, JsonTree], phase: str, scope: str, context: int, q_tokens: int,
         emit_tokens: float, sla_ms: float, output_budget: int, max_sequences_per_dp: int,
-        b_vram_max: int, static: CandidateCapacity, screening: bool,
+        b_vram_max: int, static: CandidateCapacity, screening: bool, admission_mode: SimulationAdmissionMode,
     ) -> SweepRow: ...
 
 
@@ -607,7 +643,7 @@ def evaluate_finalists(
                     max_sequences_per_dp, stage=STAGE_FULL,
                     timeout_s=candidate_timeout_s,
                     deadline_monotonic=deadline_monotonic,
-                    raw_case=item.raw_case)
+                    raw_case=item.raw_case, admission_mode=cache.admission_mode)
             else:
                 if item.candidate is None:
                     raise ModelingError("sweep_finalist_missing_candidate")
@@ -618,7 +654,7 @@ def evaluate_finalists(
                     output_budget=output_budget,
                     max_sequences_per_dp=max_sequences_per_dp,
                     b_vram_max=_sweep_integer(screen["b_vram_max"]), static=finalist_capacity(screen),
-                    screening=True)
+                    screening=True, admission_mode=cache.admission_mode)
             screen_row_meta(row, cache, sweep_info)
             write_checkpoint_row(stream, row)
             if progress_callback is not None:

@@ -22,7 +22,7 @@ from typing import Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -73,14 +73,15 @@ _OUTPUT_STRIP_MAX_N = _SLOTS * _OUTPUT_STRIP_FULL_N
 _FLOPS_PER_TFLOP = 1e12
 _DENSE_MATMUL_IMPLEMENTATIONS = frozenset({cann_symbols.Matmul, cann_symbols.Mm, cann_symbols.MatmulWeightNz})
 _MX_GROUP = 32
+_E8M0 = frozenset({"e8m0", "fp8_e8m0", "ue8m0"})
 _NZ = frozenset({"NZ", "FRACTAL_NZ", "INT8NZ"})
 _PRECISIONS: tuple[ComputePrecision, ...] = (
     "bf16", "fp16", "fp32", "hf32", "int8", "int4", "fp8_e4m3", "fp8_e5m2",
     "hifloat8", "mxfp8", "mxfp4", "fp4_e2m1",
 )
-_MX_SCALE_FORMAT = QuantFormatSpec("mxfp", 4, 8, scale_dtype="E8M0", scale_elem_bits=8,
+_MX_SCALE_FORMAT = QuantFormatSpec("mxfp", 4, 8, scale_dtype=DTypeCode.FP8_E8M0, scale_elem_bits=8,
                                   group_shape=(1, _MX_GROUP), scale_pack_multiple=2)
-_NVFP4_SCALE_FORMAT = QuantFormatSpec("nvfp4", 4, 4, scale_dtype="FP8_E4M3", scale_elem_bits=8,
+_NVFP4_SCALE_FORMAT = QuantFormatSpec("nvfp4", 4, 4, scale_dtype=DTypeCode.FP8_E4M3, scale_elem_bits=8,
                                      group_shape=(1, 16), second_level_scale_bits=32)
 _ALIASES = MappingProxyType({
     "bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "w8a8": "int8",
@@ -230,13 +231,8 @@ class MatrixEpilogue:
         if not ops_per_out:
             raise ModelingError("row_column_scale_requires_positive_output_work")
         m, n, _ = op.local_shape[-3:]
-        physical = op.capture.value.graph_physical_query_rows.value_or(0) if op.capture.present else 0
-        active = op.execution.attention.query_rows.value_or(0)
-        matches_local = math.isclose(op.vector_ops, ops_per_out * m * n, rel_tol=TOLERANCE, abs_tol=TOLERANCE)
-        if not matches_local and not any(row > 0 and math.isclose(
-            op.vector_ops, ops_per_out * row * n, rel_tol=TOLERANCE, abs_tol=TOLERANCE,
-        ) for row in (active, physical)):
-            raise ModelingError("matrix_epilogue_must_account_for_declared_vector_work")
+        if m < 0 or n < 0:
+            raise ModelingError("matrix_epilogue_requires_nonnegative_shape")
         groups = max(1, op.execution.lowering.matrix_groups.value_or(1))
         result = cls(
             row_bytes, col_bytes, ops_per_out,
@@ -260,11 +256,15 @@ class MatrixEpilogue:
 
     def operands(self, op: OpSpec) -> tuple[float, float]:
         weight = op.quant.packed_weight_bytes.value_or(0)
-        if (self.column_scale_bytes > weight
-                or weight + self.row_scale_bytes > op.mte2_bytes):
+        m, _, k = op.local_shape[-3:]
+        batch = math.prod(op.local_shape[:-3])
+        if self.column_scale_bytes > weight or m < 0 or k < 0 or batch < 0:
             raise ModelingError("matrix_epilogue_scales_exceed_declared_inputs")
-        return (max(0, op.mte2_bytes - weight - self.row_scale_bytes),
-                max(0, weight - self.column_scale_bytes))
+        act_dtype = op.quant.activation_format.value.value if op.quant.activation_format.present else op.dtype
+        return (
+            float(_packed(batch * m * k, _bits(act_dtype))),
+            float(max(0.0, weight - self.column_scale_bytes)),
+        )
 
     def scales(self, a: int, b: int, m: int, n: int, groups: int, *,
                reuse_inputs: bool, reuse_weights: bool) -> tuple[float, float]:
@@ -381,6 +381,12 @@ def _operand(rows: int, cols: int, tr: int, tc: int, bits: int, nz: bool, transp
 
 def _panel_k(request: int, quantum: int, bytes_per_quantum: int, capacity: int) -> int:
     return min(_align(request, quantum), capacity // bytes_per_quantum * quantum)
+
+
+def _mx_encoded(dtype: str, scale_format: str) -> bool:
+    if dtype in _ALIASES:
+        dtype = _ALIASES[dtype]
+    return dtype.startswith("mxfp") or scale_format.lower() in _E8M0
 
 
 def _scale_bytes(rows: int, k: int, dtype: str, port: TensorPortContract | None, *, mx: bool = False) -> int:
@@ -965,14 +971,17 @@ class DenseMatrixLeaf:
         a_bits, b_bits, out_bits = _bits(spec.dtype_a), _bits(spec.dtype_b), _bits(spec.output_dtype)
         mx = spec.mx_quant.value if spec.mx_quant.present else None
         a_port = op.input_ports[0] if op.input_ports else None
-        b_port = op.input_ports[1] if len(op.input_ports) > 1 else None
-        mx_a = bool(mx and mx.act_mx_scaled) or _ALIASES.get(spec.dtype_a, spec.dtype_a).startswith("mxfp")
-        mx_b = bool(mx and mx.weight_mx_scaled) or _ALIASES.get(spec.dtype_b, spec.dtype_b).startswith("mxfp")
-        scale_a_port = _named_port(op.input_ports[2:], "scale_a", "activation_scales", "activation_scale",
+        scale_a_port = _named_port(op.input_ports, "scale_a", "activation_scales", "activation_scale",
                                    "x_scale", "x1_scale", "pertoken_scale", "per_token_scale")
-        scale_b_port = _named_port(op.input_ports[2:], "scale_b", "weight_scales", "weight_scale", "x2_scale", "scale")
+        scale_b_port = _named_port(op.input_ports, "scale_b", "weight_scales", "weight_scale", "x2_scale", "scale")
+        b_port = _named_port(op.input_ports, "weight", "w", "x2")
+        if b_port is None:
+            b_port = next((port for port in op.input_ports[1:] if port not in (scale_a_port, scale_b_port)), None)
+        mx_a = bool(mx and mx.act_mx_scaled) or _mx_encoded(spec.dtype_a, spec.activation_scale_format)
+        mx_b = bool(mx and mx.weight_mx_scaled) or _mx_encoded(spec.dtype_b, spec.weight_scale_format)
         scale_a = scale_a_port.physical_bytes if scale_a_port else _scale_bytes(rows, spec.k, spec.dtype_a, a_port, mx=mx_a)
-        scale_b = scale_b_port.physical_bytes if scale_b_port else _scale_bytes(spec.n, spec.k, spec.dtype_b, b_port, mx=mx_b)
+        scale_b = (scale_b_port.physical_bytes if scale_b_port else (op.implicit_weight_scale_bytes if mx_b else 0)
+                   or _scale_bytes(spec.n, spec.k, spec.dtype_b, b_port, mx=mx_b))
         mixed_b = (mx_a and mx_b and a_bits == 8 and b_bits == 4) or bool(mx and mx.dequant_before_compute)
         available = stream.aic_core_partition or tuple(range(arch.aic_count))
         impl = op.abi_binding.implementation_id
@@ -1059,6 +1068,16 @@ class DenseMatrixLeaf:
         schedule: Slot[ActiveCoreDoubleBufferSpec] = EMPTY_SLOT
         if slender:
             read_rate = read.caps[0].max_rate * 1000
+            if hw.soc_arch == "A3" and transposed_nd and owner_waves > 1:
+                read_a, read_b = read.hbm_accesses[:2]
+                cold_bytes = read_a.miss_bytes + read_b.miss_bytes
+                if cold_bytes:
+                    critical_cold_bytes = _critical_operand_strip(
+                        rows, spec.n, tile, len(units),
+                        read_a.miss_bytes / (rows * nb), read_b.miss_bytes / (spec.n * ma),
+                        align=1,
+                    )
+                    read_rate *= cold_bytes / (len(units) * critical_cold_bytes)
             double_buffer = _double_buffer(hw, arch, len(units), panel_count,
                                            _ceil(ma * nb * splits, len(units)), read_rate)
             schedule = Slot.of(double_buffer)
@@ -1156,7 +1175,7 @@ class DenseMatrixLeaf:
                                                  granule, misses, "fixpipe")
             partial_read = _read(die, partial_bytes, partial_dram, misses, granule, vector=True)
             cap, setup = _fixpipe_terms(hw, arch, len(units), in_bytes=partial_bytes, out_bytes=partial_dram)
-            stages += (LeafStageSpec("fixpipe_setup", latency_ms=setup * setup_count, keep_empty=True),
+            stages += (LeafStageSpec("fixpipe_setup", latency_ms=setup * setup_count, keep_empty=True, stage_role="fixpipe_setup"),
                        LeafStageSpec("write_partials", ResourceWorkTerms(l2_bytes=partial_dram if resident else 0),
                                      hbm_accesses=(partial_write,), caps=(cap,),
                                      placement=(PipePlacement("fixpipe", units),)),
@@ -1204,7 +1223,7 @@ class DenseMatrixLeaf:
                 cap = replace(cap, max_rate=cap.max_rate * out_fixpipe_bytes / critical_output)
             stages += (LeafStageSpec("fixpipe_setup", latency_ms=setup * setup_count + issue_ms,
                                      placement=(PipePlacement("fixpipe", units),) if short_strip else (),
-                                     keep_empty=True),)
+                                     keep_empty=True, stage_role="fixpipe_setup"),)
             if direct_ub:
                 ub += output_tile_ub_bytes
                 stages += (LeafStageSpec("fixpipe_to_ub", ResourceWorkTerms(fixpipe_bytes=out_fixpipe_bytes),

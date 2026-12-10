@@ -53,13 +53,29 @@ from typing import (
     runtime_checkable,
 )
 
+from mindie_agent.contracts.stage_e_admission import (
+    StackReleasePin,
+    is_supported_effective_quant_class,
+)
 from mindie_agent.sim.backends.ascend import (
     ASCEND_TOPOLOGY_PRESETS,
     DERIVED_ASCEND_SKUS,
     _builtin_profile_spec,
     profile_spec,
 )
-from mindie_agent.sim.catalog.config import ImmutableConfigValue, entry_value
+from mindie_agent.sim.catalog.checkpoint_models import CHECKPOINT_MODELS
+from mindie_agent.sim.catalog.config import (
+    _DRAFT_PROFILES,
+    _MODEL_PROFILES,
+    _UNMERGED_SHIPPING_PROFILES,
+    VISION_BACKBONE_ONLY_GAP,
+    ImmutableConfigValue,
+    _declared_architectures,
+    _identity_profile,
+    _profile_for_identity,
+    _with_language_model_scope,
+    entry_value,
+)
 from mindie_agent.sim.catalog.loading import (
     ModelCatalogMiss,
     has_builtin_model,
@@ -132,7 +148,9 @@ class _ExpandLayerExceptions(Protocol):
 
 
 class _LoadCompositionCatalogModel(Protocol):
-    def __call__(self, key: str) -> ModelSpec: ...
+    def __call__(
+        self, key: str, *, language_model_only: bool = False, open_modeling: bool = False,
+    ) -> ModelSpec: ...
 
 
 class _CompositionCache(Protocol):
@@ -476,10 +494,10 @@ def _plan_tensor_category_pairs(
             pairs.append(("model.layers.*.self_attn.indexer.weights_proj.weight", "indexer.weights"))
     elif attn == "gdn":
         pairs.extend([
-            ("model.layers.*.linear_attn.in_proj_qkv.weight", "gdn.qkvz"),
-            ("model.layers.*.linear_attn.in_proj_z.weight", "gdn.qkvz"),
-            ("model.layers.*.linear_attn.in_proj_b.weight", "gdn.beta_alpha"),
-            ("model.layers.*.linear_attn.in_proj_a.weight", "gdn.beta_alpha"),
+            ("model.layers.*.linear_attn.in_proj_qkv.weight", "gdn.qkv"),
+            ("model.layers.*.linear_attn.in_proj_z.weight", "gdn.z"),
+            ("model.layers.*.linear_attn.in_proj_b.weight", "gdn.b"),
+            ("model.layers.*.linear_attn.in_proj_a.weight", "gdn.a"),
             ("model.layers.*.linear_attn.out_proj.weight", "gdn.o"),
         ])
     elif attn == "kda":
@@ -536,6 +554,10 @@ def _category_touched_by_override(category: str, touched_cats: set[str]) -> bool
         return True
     if category == "mla_absorb" and "mla" in touched_cats:
         return True
+    if category in {"gdn.qkv", "gdn.z"} and "gdn.qkvz" in touched_cats:
+        return True
+    if category in {"gdn.b", "gdn.a"} and "gdn.beta_alpha" in touched_cats:
+        return True
     parts = category.split(".")
     return any(".".join(parts[:idx]) in touched_cats for idx in range(1, len(parts)))
 
@@ -575,6 +597,9 @@ def _tag_from_classified_quant(
     eff_native: str,
     classify_fn: _QuantClassifier,
 ) -> str:
+    pack = {"gdn.qkv": "gdn.qkvz", "gdn.z": "gdn.qkvz", "gdn.b": "gdn.beta_alpha", "gdn.a": "gdn.beta_alpha"}.get(cat)
+    if pack and cat not in dict(layer_q.category_overrides) and cat not in layer_q.exclusions:
+        cat = pack
     resolved = layer_q.for_category(cat)
     if resolved.format_for(cat) == resolved.activation_format == "int4":
         return "W4A4_FLATQUANT_DYNAMIC"
@@ -778,6 +803,8 @@ def infer_workload_domain(model_spec: ModelSpec) -> WorkloadDomain:
     facts = dict(model_spec.catalog_facts or ())
     source = {key: value for key, value in (model_spec.metadata or ())}
     explicit = str(source.get("domain") or facts.get("workload_domain") or "").strip().lower()
+    if explicit == "vlm" and source.get("language_model_only") is True:
+        return "llm"
     match explicit:
         case "llm" | "vlm" | "diffusion" | "custom":
             return explicit
@@ -789,6 +816,8 @@ def infer_workload_domain(model_spec: ModelSpec) -> WorkloadDomain:
         model_type = str(facts.get("model_type") or facts.get("family") or "").strip().lower()
         if _matches_diffusion_domain(model_type):
             return "diffusion"
+    if source.get("language_model_only") is True:
+        return "llm"
     if model_spec.vision.present or bool(facts.get("vision_present")):
         return "vlm"
     return "llm"
@@ -988,16 +1017,19 @@ def _attach_checkpoint_quant(
 
 
 def _read_standalone_quantize_config(base_dir: Path) -> JsonObject | None:
-    qcfg_path = base_dir / "quantize_config.json"
-    if not qcfg_path.is_file():
-        return None
-    from mindie_agent.sim.catalog.npu_checkpoints import _standalone_quant_config
-
-    config = _standalone_quant_config(_read_config_json(qcfg_path))
-    # Keep the reader's existing failure when normalization returns a Slot.
-    raise AttributeError(
-        f"'{type(config).__name__}' object has no attribute 'get'", name="get", obj=config,
+    from mindie_agent.sim.catalog.npu_checkpoints import (
+        _standalone_quant_config,
+        _stream_standalone_quant_config,
     )
+
+    path = base_dir / "quantize_config.json"
+    raw = _stream_standalone_quant_config(path)
+    if not raw.present:
+        return None
+    config = _standalone_quant_config(raw.value)
+    if not config.present:
+        raise ModelingError(f"checkpoint_quantization_invalid:{base_dir.name}:{path.name}")
+    return config.value
 
 
 def _read_companion_quant_spec(path: Path, raw_config: Mapping[str, JsonValue]) -> QuantSpec | None:
@@ -1383,7 +1415,9 @@ def resolve_checkpoint_quant_map(
     )
 
 
-def _resolve_checkpoint_model_spec(key: str, *, hw_family: str = "a5") -> ModelSpec | None:
+def _resolve_checkpoint_model_spec(
+    key: str, *, hw_family: str, language_model_only: bool, open_modeling: bool,
+) -> ModelSpec | None:
     from mindie_agent.sim.catalog.npu_checkpoints import (
         lookup_eco_tech_repo,
         resolve_checkpoint_metadata,
@@ -1400,46 +1434,19 @@ def _resolve_checkpoint_model_spec(key: str, *, hw_family: str = "a5") -> ModelS
         resolved.canonical_model,
         ARCHITECTURE_PRESET_ALIASES.get(resolved.canonical_model, resolved.canonical_model),
     )
-    if has_builtin_model(canon):
-        base_spec = load_model(canon)
-        return _attach_checkpoint_quant(
-            base_spec, resolved.quant_spec.value if resolved.quant_spec.present else None, repo_id=resolved.repo_id,
-        )
-    if isinstance(resolved.config, Mapping) and resolved.config:
+    if resolved.config:
         name = str(resolved.config.get("name") or resolved.canonical_model or resolved.repo_id)
-        base_spec = build_model_spec(name, resolved.config)
-        return _attach_checkpoint_quant(
-            base_spec, resolved.quant_spec.value if resolved.quant_spec.present else None, repo_id=resolved.repo_id,
+        base_spec = _build_composition_model(
+            name, resolved.config, language_model_only=language_model_only, open_modeling=open_modeling,
         )
-    return None
-
-
-class _ReplaceCatalogArchitectures(Protocol):
-    def __call__(
-        self, spec: ModelSpec, /, *, catalog_facts: tuple[tuple[str, JsonValue | tuple[str, ...]], ...],
-    ) -> ModelSpec: ...
-
-
-# The legacy architecture fact is a tuple, which ModelSpec retains verbatim.
-_replace_catalog_architectures: _ReplaceCatalogArchitectures = replace
-
-
-def _preserve_declared_architectures(spec: ModelSpec, raw: Mapping[str, JsonValue]) -> ModelSpec:
-    raw_arches = raw.get("architectures")
-    if isinstance(raw_arches, str) and raw_arches.strip():
-        arches: tuple[str, ...] = (raw_arches.strip(),)
-    elif isinstance(raw_arches, (tuple, list)):
-        arches = tuple(str(a).strip() for a in raw_arches if isinstance(a, str) and a.strip())
+    elif has_builtin_model(canon):
+        base_spec = _load_composition_catalog_model(
+            canon, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
     else:
-        return spec
-    if not arches:
-        return spec
-    facts = dict(spec.catalog_facts)
-    if "architectures" in facts:
-        return spec
-    return _replace_catalog_architectures(
-        spec, catalog_facts=tuple(sorted((*facts.items(), ("architectures", arches)))),
-    )
+        return None
+    quant_spec = resolved.quant_spec.value if resolved.quant_spec.present else None
+    return _attach_checkpoint_quant(base_spec, quant_spec, repo_id=resolved.repo_id)
 
 
 # Pure speculative-companion and quantization/architecture suffix grammar (zero model names).
@@ -1494,28 +1501,157 @@ def _hf_config_name(raw: Mapping[str, JsonValue], fallback: str) -> str:
 
 
 @_composition_cache
-def _load_composition_catalog_model(key: str) -> ModelSpec:
+def _load_composition_catalog_model(
+    key: str, *, language_model_only: bool = False, open_modeling: bool = False,
+) -> ModelSpec:
     if key in CATALOG and declared_parent_model(key).present:
-        return _build_composition_model(key, _read_config_json(CONFIG_DIR / CATALOG[key]))
-    return load_model(key)
+        raw = _read_config_json(CONFIG_DIR / CATALOG[key])
+    elif not (language_model_only or open_modeling):
+        return load_model(key)
+    elif key in CHECKPOINT_MODELS:
+        raw = CHECKPOINT_MODELS[key]
+    else:
+        entries = {**CATALOG, **ARCHITECTURE_PRESET_CATALOG}
+        raw = _read_config_json(CONFIG_DIR / entries[key])
+    return _build_composition_model(
+        key, raw, language_model_only=language_model_only, open_modeling=open_modeling,
+    )
 
 
-def _build_composition_model(name: str, raw: JsonObject) -> ModelSpec:
-    # Pruned catalog variants inherit NextN speculative-head depth from their declared parent model
-    # when their own config.json omits num_nextn_predict_layers.
+def _build_composition_model(
+    name: str, raw: Mapping[str, JsonValue], *, language_model_only: bool, open_modeling: bool,
+) -> ModelSpec:
+    # Pruned catalog variants inherit NextN depth when their config omits it.
     parent_key = declared_parent_model(name)
     if parent_key.present and "num_nextn_predict_layers" not in raw:
         parent_facts = dict(load_model(parent_key.value).catalog_facts)
         if "num_nextn_predict_layers" in parent_facts:
             raw = {**raw, "num_nextn_predict_layers": parent_facts["num_nextn_predict_layers"]}
-    return _preserve_declared_architectures(build_model_spec(name, raw), raw)
+    return build_model_spec(name, raw, language_model_only=language_model_only, open_modeling=open_modeling)
+
+
+def _omits_vision_backbone(model: ModelSpec) -> bool:
+    features = entry_value(model.metadata, "unmodeled_features").value_or(JsonNull.NULL)
+    return isinstance(features, (list, tuple)) and VISION_BACKBONE_ONLY_GAP in features
+
+
+def validate_plane1_executable_model(
+    model: ModelSpec, *, language_model_only: bool = False, has_visual_media: bool = False,
+    infer_text_scope: bool = False, effective_quant_class: str | None = None,
+) -> None:
+    """Validate shipping model structure after effective quantization selection."""
+    facts = dict(model.catalog_facts)
+    architectures = _declared_architectures(facts.get("architectures"))
+    source_type = entry_value(model.metadata, "source_model_type").value_or("")
+    model_types = _declared_architectures(facts.get("declared_model_types")) + tuple(
+        value for value in (facts.get("model_type"), source_type)
+        if isinstance(value, str) and value
+    )
+    declared_profile = facts.get("profile")
+    profile = declared_profile if isinstance(declared_profile, str) else ""
+    if model.is_standalone_draft or profile in _DRAFT_PROFILES:
+        raise ModelingError(f"model_standalone_draft_unsupported:{model.name}")
+    if architectures or model_types:
+        if not architectures and profile == "diffusion_dit":
+            model_types = (*model_types, "dit_video")
+        profile = _profile_for_identity(architectures, model_types)
+    if profile in _UNMERGED_SHIPPING_PROFILES:
+        raise ModelingError(f"model_shipping_architecture_unmerged:{profile}")
+    use_cla = facts.get("use_cla") is True or entry_value(model.metadata, "use_cla").value_or(False) is True
+    active_cla = use_cla and (
+        profile == "hunyuan_dense_v1"
+        or any(_identity_profile(name) == "hunyuan_dense_v1" for name in (*architectures, *model_types))
+    )
+    if profile in _DRAFT_PROFILES or active_cla:
+        raise ModelingError(f"model_standalone_draft_unsupported:{model.name}")
+    language_model_only = (
+        language_model_only or entry_value(model.metadata, "language_model_only").value_or(False) is True
+    )
+    if language_model_only and has_visual_media:
+        raise ModelingError(f"model_language_only_rejects_visual_media:{model.name}")
+    omitted_vision = _omits_vision_backbone(model)
+    language_model_only |= infer_text_scope and not has_visual_media and omitted_vision
+    if not language_model_only and (omitted_vision or (
+        (facts.get("vision_declared") or facts.get("vision_present") or has_visual_media
+         or entry_value(model.metadata, "domain").value_or("") == "vlm")
+        and not model.vision.present
+    )):
+        raise ModelingError(f"model_vision_unmodeled:{model.name}")
+    structural = _with_language_model_scope(model, language_model_only) if language_model_only else model
+    coverage = entry_value(structural.metadata, "model_coverage").value_or("unknown")
+    if coverage != "complete":
+        raise ModelingError(f"model_coverage_incomplete:{coverage}:{model.name}")
+    for field in ("unmodeled_features", "degraded_submodules", "coverage_gaps"):
+        if entry_value(structural.metadata, field).value_or(False) or facts.get(field):
+            raise ModelingError(f"model_structure_gap:{field}:{model.name}")
+    if not isinstance(profile, str) or profile not in _MODEL_PROFILES:
+        raise ModelingError(f"model_architecture_unrecognized:{profile or model.name}")
+    _validate_plane1_quantization(model, effective_quant_class)
+
+
+def _validate_plane1_quantization(model: ModelSpec, effective_quant_class: str | None) -> None:
+    from mindie_agent.sim.catalog.checkpoint_reader import _SUPPORTED_HF_QUANT_METHODS
+
+    quant = model.quant.value if model.quant.present else None
+    declared = entry_value(model.metadata, "declared_quantization").value_or(JsonNull.NULL)
+    methods = [entry_value(model.metadata, "quant_method").value_or("")]
+    if isinstance(declared, dict) and "quant_method" in declared:
+        methods.append(declared["quant_method"])
+    if quant is not None:
+        source_method = entry_value(quant.source, "quant_method").value_or("")
+        if source_method.casefold() != "float":
+            methods.append(source_method)
+    for value in methods:
+        method = str(value).strip().casefold()
+        if (method and method not in _SUPPORTED_HF_QUANT_METHODS - {"awq", "gptq"}
+                and not is_supported_effective_quant_class(method)):
+            raise ModelingError(f"model_quant_method_unsupported:{method}")
+    tags = [model.quantization, *_collect_quant_formats(model)]
+    if quant is not None:
+        tags.extend((quant.name, model.weight_dtype))
+    for tag in tags:
+        label = tag.strip().casefold()
+        if label.startswith("w4a16") or label.endswith("_proxy") or (
+            "+" in label and not is_supported_effective_quant_class(label)
+        ):
+            raise ModelingError(f"model_effective_quant_unsupported:{label}")
+    preset = canonical_quant_preset_key(quant)
+    if preset is None:
+        weight = quant.weight_format if quant is not None else model.weight_dtype
+        if quant is None or _qspec_weight_formats(quant) <= _UNQUANTIZED_QUANT_TOKENS:
+            preset = _CANONICAL_NATIVE_QUANT_DTYPES.get(weight) or weight
+    selected = effective_quant_class if effective_quant_class is not None else preset
+    if selected is None or not is_supported_effective_quant_class(selected):
+        raise ModelingError(f"model_effective_quant_unsupported:{selected or model.quantization}")
+    if quant is not None and (preset is None or not is_supported_effective_quant_class(preset)):
+        raise ModelingError(f"model_effective_quant_unsupported:{preset or quant.name}")
+
+
+_CANONICAL_NATIVE_QUANT_DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
+
+
+def _scope_resolved_model(model: ModelSpec, language_model_only: bool) -> ModelSpec:
+    if not language_model_only or entry_value(model.metadata, "language_model_only").value_or(False) is True:
+        return model
+    from mindie_agent.sim.catalog.model_facts import with_weight_facts
+
+    return with_weight_facts(_with_language_model_scope(model, language_model_only))
+
+
+def scope_composed_text_model(model: ModelSpec, *, has_declared_workload: bool) -> ModelSpec:
+    """Scope explicit text scenarios and catalog probes with an omitted vision backbone."""
+    if (has_declared_workload or has_builtin_model(model.name)) and _omits_vision_backbone(model):
+        return _scope_resolved_model(model, True)
+    return model
 
 
 def _resolve_model_spec(
-    model: _ModelInput, *, hw_family: str = "a5",
+    model: _ModelInput, *, hw_family: str = "a5", language_model_only: bool = False,
+    open_modeling: bool = False, runtime_stack: str | None = None,
 ) -> ModelSpec:
+    open_modeling = open_modeling or runtime_stack == StackReleasePin.IDEAL_TARGET.value
     if isinstance(model, ModelSpec):
-        return model
+        return _scope_resolved_model(model, language_model_only)
     if isinstance(model, Mapping):
         if (source := _scaled_catalog_source(model)) is not None:
             prefix, layers = model["first_k_dense_replace"], model.get("layers")
@@ -1524,14 +1660,20 @@ def _resolve_model_spec(
             if layers is not None and type(layers) is not int:
                 raise ModelingError(f"customize_model_spec_layers_invalid:{layers!r}")
             return _apply_structural_overrides(
-                _resolve_model_spec(source, hw_family=hw_family), layers=layers,
+                _resolve_model_spec(
+                    source, hw_family=hw_family, language_model_only=language_model_only,
+                    open_modeling=open_modeling,
+                ), layers=layers,
                 first_k_dense_replace=prefix, n_routed_experts=None, num_experts_per_tok=None,
             )
         raw = dict(model)
-        if "layers" in raw and "hidden_size" in raw and "model_type" not in raw:
-            return parse_model_spec(raw)
+        if ("layers" in raw and "hidden_size" in raw
+                and not {"model_type", "architectures", "text_config"} & raw.keys()):
+            return _scope_resolved_model(parse_model_spec(raw), language_model_only)
         name = _hf_config_name(raw, str(raw.get("model_type") or "inline-model"))
-        spec = _build_composition_model(name, raw)
+        spec = _build_composition_model(
+            name, raw, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
         if _mapping_declares_hf_quant(raw):
             from mindie_agent.sim.catalog.checkpoint_reader import quant_spec_from_checkpoint_map
 
@@ -1548,10 +1690,13 @@ def _resolve_model_spec(
             else (resolved_path.parent.name if resolved_path.stem == "config" and resolved_path.parent.name else resolved_path.stem)
         )
         name = _hf_config_name(raw, fallback_name)
-        if "layers" in raw and "hidden_size" in raw and "model_type" not in raw:
-            spec = parse_model_spec(raw)
+        if ("layers" in raw and "hidden_size" in raw
+                and not {"model_type", "architectures", "text_config"} & raw.keys()):
+            spec = _scope_resolved_model(parse_model_spec(raw), language_model_only)
         else:
-            spec = _build_composition_model(name, raw)
+            spec = _build_composition_model(
+                name, raw, language_model_only=language_model_only, open_modeling=open_modeling,
+            )
         qspec = _read_companion_quant_spec(resolved_path, raw)
         return _attach_checkpoint_quant(spec, qspec)
     if not isinstance(model, str) or not model.strip():
@@ -1559,21 +1704,31 @@ def _resolve_model_spec(
     key = model.strip()
     canonical = resolve_catalog_alias(key)
     if has_builtin_model(canonical):
-        return _load_composition_catalog_model(canonical)
+        return _load_composition_catalog_model(
+            canonical, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
     candidate = Path(key).expanduser()
     if candidate.exists():
-        return _resolve_model_spec(candidate, hw_family=hw_family)
+        return _resolve_model_spec(
+            candidate, hw_family=hw_family, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
     alias = _resolve_companion_base_model(key)
     if alias is not None:
-        return _load_composition_catalog_model(alias)
+        return _load_composition_catalog_model(
+            alias, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
     cfg_candidate = CONFIG_DIR / (key if key.endswith(".json") else f"{key}.json")
     if cfg_candidate.is_file():
-        return _resolve_model_spec(cfg_candidate, hw_family=hw_family)
-    checkpoint_spec = _resolve_checkpoint_model_spec(key, hw_family=hw_family)
+        return _resolve_model_spec(
+            cfg_candidate, hw_family=hw_family, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
+    checkpoint_spec = _resolve_checkpoint_model_spec(
+        key, hw_family=hw_family, language_model_only=language_model_only, open_modeling=open_modeling,
+    )
     if checkpoint_spec is not None:
         return checkpoint_spec
     try:
-        return load_model(key)
+        return _scope_resolved_model(load_model(key), language_model_only)
     except ModelCatalogMiss as exc:
         raise ModelingError(f"unknown_model:{key} — {_format_model_suggestions(key)}") from exc
 

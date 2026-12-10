@@ -20,8 +20,13 @@ from typing import TYPE_CHECKING, SupportsIndex, SupportsInt, TypedDict
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.domain_types import CommunicatorId, PortName
-from mindie_agent.sim.ir.op_contracts import PeerTraffic
-from mindie_agent.sim.ir.op_domain_contracts import IntSpan, MemoryAccessDeclaration, TensorGeometry
+from mindie_agent.sim.ir.op_contracts import OpPortContract, PeerTraffic
+from mindie_agent.sim.ir.op_domain_contracts import (
+    IntSpan,
+    MemoryAccessDeclaration,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -204,6 +209,90 @@ def split_peer_traffic_rows(
     return _scale_peer_traffic(traffic, ratio), _scale_peer_traffic(traffic, 1.0 - ratio)
 
 
+def _ports_without_legacy_shapes(
+    ports: OpPortContract,
+    *,
+    primary_output: Slot[PortName],
+    output_layout: Slot[TensorLayoutDeclaration],
+    native_tensor_view: Slot[TensorGeometry],
+    tensor_outputs: tuple[TensorGeometry, ...],
+) -> OpPortContract:
+    """Reconstruct ``OpPortContract`` without legacy ``output_shape``/``input_shape``."""
+    return OpPortContract(
+        input_bindings=ports.input_bindings,
+        retained_ports=ports.retained_ports,
+        control_edges=ports.control_edges,
+        alias_of=ports.alias_of,
+        activation_producer=ports.activation_producer,
+        payload_producer=ports.payload_producer,
+        topk_ids_producer=ports.topk_ids_producer,
+        primary_output=primary_output,
+        source_input=ports.source_input,
+        source_output=ports.source_output,
+        published_call_output=ports.published_call_output,
+        input_rows=ports.input_rows,
+        input_tensor_count=ports.input_tensor_count,
+        output_count=ports.output_count,
+        materialized=ports.materialized,
+        component_exit=ports.component_exit,
+        materialization=ports.materialization,
+        materialization_reason=ports.materialization_reason,
+        layout_b=ports.layout_b,
+        layout_key=ports.layout_key,
+        layout_query=ports.layout_query,
+        source_layout=ports.source_layout,
+        target_layout=ports.target_layout,
+        output_layout=output_layout,
+        native_tensor_view=native_tensor_view,
+        native_tensor_views=ports.native_tensor_views,
+        tensor_inputs=ports.tensor_inputs,
+        tensor_outputs=tensor_outputs,
+        source_views=ports.source_views,
+        compact_indices_shape=ports.compact_indices_shape,
+        vision_slice_shape=ports.vision_slice_shape,
+        vision_slice_start=ports.vision_slice_start,
+        outputs=ports.outputs,
+        kv_ports=ports.kv_ports,
+        request_shapes=ports.request_shapes,
+        packed_projection_slices=ports.packed_projection_slices,
+        input_port_versions=ports.input_port_versions,
+        output_port_aliases=ports.output_port_aliases,
+        producer_link=ports.producer_link,
+        affine_realizations=ports.affine_realizations,
+    )
+
+
+def _narrow_layout(layout: TensorLayoutDeclaration, width: int) -> TensorLayoutDeclaration:
+    """Narrow a layout's trailing dimension across shape and storage_shape, resetting strides."""
+    shape = (
+        Slot.of((*layout.shape.value[:-1], width))
+        if layout.shape.present and layout.shape.value
+        else layout.shape
+    )
+    storage = (
+        Slot.of((*layout.storage_shape.value[:-1], width))
+        if layout.storage_shape.present and layout.storage_shape.value
+        else (shape if shape.present else layout.storage_shape)
+    )
+    elements = (
+        Slot.of(math.prod(storage.value))
+        if layout.storage_elements.present and storage.present
+        else layout.storage_elements
+    )
+    return replace(layout, shape=shape, storage_shape=storage, strides=(), storage_elements=elements)
+
+
+def _narrow_geometry(item: TensorGeometry, width: int, *, ratio: float) -> TensorGeometry:
+    """Narrow a tensor geometry's shape, embedded layout, and storage bytes."""
+    return replace(
+        item,
+        shape=Slot.of((*item.shape.value[:-1], width)) if item.shape.present and item.shape.value else item.shape,
+        layout=Slot.of(_narrow_layout(item.layout.value, width)) if item.layout.present else item.layout,
+        storage_bytes=Slot.of(round(item.storage_bytes.value * ratio))
+        if item.storage_bytes.present else item.storage_bytes,
+    )
+
+
 def declare_received_value(
     op: OpSpec, *, dtype: str, shape: Sequence[int], row_bytes: float, storage: str = "",
     binding: str = "static", binding_name: str = "", state_version: int | str | None = None,
@@ -214,9 +303,17 @@ def declare_received_value(
     rows = declared_shape[0]
     width = declared_shape[1] if len(declared_shape) > 1 else 1
     output = op.ports.primary_output.value_or(PortName("output"))
+    layout_format = op.ports.output_layout.value.format if op.ports.output_layout.present else ""
+    layout = TensorLayoutDeclaration(
+        shape=Slot.of(declared_shape), storage_shape=Slot.of(declared_shape), format=layout_format,
+    )
     tensor = TensorGeometry(
-        output, dtype=Slot.of(DTypeCode(dtype)), shape=Slot.of(declared_shape),
+        output, dtype=Slot.of(DTypeCode(dtype)), shape=Slot.of(declared_shape), layout=Slot.of(layout),
         data_version=Slot.of(state_version) if state_version is not None else EMPTY_SLOT,
+    )
+    tensor_outputs = (
+        tuple(tensor if item.port == output else item for item in op.ports.tensor_outputs)
+        if op.ports.tensor_outputs else ()
     )
     execution = op.execution
     memory = execution.memory
@@ -226,9 +323,12 @@ def declare_received_value(
         accesses = (*accesses, MemoryAccessDeclaration(storage, "write", footprint))
     return replace(
         op, dtype=dtype,
-        ports=replace(
-            op.ports, primary_output=Slot.of(output), output_shape=Slot.of(declared_shape),
+        ports=_ports_without_legacy_shapes(
+            op.ports,
+            primary_output=Slot.of(output),
+            output_layout=Slot.of(layout),
             native_tensor_view=Slot.of(tensor),
+            tensor_outputs=tensor_outputs,
         ),
         quant=replace(op.quant, output_format=Slot.of(op_enums.parse_numeric_format(dtype))),
         execution=replace(
@@ -245,11 +345,17 @@ def received_value_contract(op: OpSpec) -> _ReceivedValueContract:
     dtype = op.quant.output_format.text_or(op.dtype)
     if not dtype:
         raise ModelingError(f"ep_alltoall_received_value_requires_declared_output:{op.op_id}")
-    shape = op.ports.output_shape.value_or(op.local_shape)
-    if not shape:
-        raise ModelingError(f"ep_alltoall_received_value_requires_declared_shape:{op.op_id}")
     output = op.ports.primary_output.value_or(PortName("output"))
     tensor = op.ports.native_tensor_view.value_or(TensorGeometry(output))
+    shape = (
+        tensor.shape.value
+        if tensor.shape.present
+        else op.ports.output_layout.value.shape.value
+        if op.ports.output_layout.present and op.ports.output_layout.value.shape.present
+        else op.ports.output_shape.value_or(op.local_shape)
+    )
+    if not shape:
+        raise ModelingError(f"ep_alltoall_received_value_requires_declared_shape:{op.op_id}")
     memory = op.execution.memory
     return {
         "producer": op.op_id,
@@ -347,27 +453,50 @@ def split_ep_alltoall_dispatch_overlap(
 
 def _with_column_width(op: OpSpec, new_width: int, *, ratio: float) -> OpSpec:
     """Update a column-split combine op's declared tensor width to its chunk span."""
-    local_shape = (
-        (*op.local_shape[:-1], int(new_width))
-        if op.local_shape else op.local_shape
-    )
+    width = int(new_width)
+    local_shape = (*op.local_shape[:-1], width) if op.local_shape else op.local_shape
     sem_shape = (
-        (*op.semantic_shape[:-1], int(new_width))
+        (*op.semantic_shape[:-1], width)
         if op.semantic_shape and len(op.semantic_shape) == len(op.local_shape)
         else op.semantic_shape
     )
-    padded_shape = (*op.padded_shape[:-1], int(new_width)) if op.padded_shape else op.padded_shape
+    padded_shape = (*op.padded_shape[:-1], width) if op.padded_shape else op.padded_shape
     launch_shape = (
-        (*op.launch_shape[:-1], int(new_width))
+        (*op.launch_shape[:-1], width)
         if op.launch_shape and len(op.launch_shape) == len(op.local_shape)
         else op.launch_shape
     )
     memory = op.execution.memory
-    output = op.ports.output_shape
+    ports = op.ports
+    output_layout = ports.output_layout
+    if output_layout.present and (
+        output_layout.value.shape.present or output_layout.value.storage_shape.present
+    ):
+        output_layout = Slot.of(_narrow_layout(output_layout.value, width))
+    elif ports.output_shape.present and ports.output_shape.value:
+        narrowed = (*ports.output_shape.value[:-1], width)
+        layout_format = output_layout.value.format if output_layout.present else ""
+        output_layout = Slot.of(TensorLayoutDeclaration(
+            shape=Slot.of(narrowed), storage_shape=Slot.of(narrowed), format=layout_format,
+        ))
+    native_view = (
+        Slot.of(_narrow_geometry(ports.native_tensor_view.value, width, ratio=ratio))
+        if ports.native_tensor_view.present else ports.native_tensor_view
+    )
+    tensor_outputs = (
+        tuple(_narrow_geometry(item, width, ratio=ratio) for item in ports.tensor_outputs)
+        if ports.tensor_outputs else ()
+    )
+    narrowed_ports = _ports_without_legacy_shapes(
+        ports,
+        primary_output=ports.primary_output,
+        output_layout=output_layout,
+        native_tensor_view=native_view,
+        tensor_outputs=tensor_outputs,
+    )
     return replace(
         op, local_shape=local_shape, semantic_shape=sem_shape, padded_shape=padded_shape,
-        launch_shape=launch_shape,
-        ports=replace(op.ports, output_shape=Slot.of((*output.value[:-1], new_width)) if output.present else output),
+        launch_shape=launch_shape, ports=narrowed_ports,
         execution=replace(op.execution, memory=replace(
             memory,
             payload_row_bytes=Slot.of(memory.payload_row_bytes.value * ratio)

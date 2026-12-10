@@ -224,7 +224,7 @@ class Builder:
         """Publish the shape and strides of a slice of an existing value."""
         layout = value.layout
         geometry = TensorGeometry(
-            PortName("output"), dtype=Slot.of(DTypeCode(value.dtype)), shape=Slot.of(layout.shape),
+            PortName("output"), dtype=Slot.of(value.dtype), shape=Slot.of(layout.shape),
             producer=Slot.of(NodeId(value.producer)), producer_port=Slot.of(PortName(str(value.output or "output"))),
             layout=Slot.of(TensorLayoutDeclaration(
                 shape=Slot.of(layout.shape), strides=layout.strides, offset=layout.offset,
@@ -232,7 +232,7 @@ class Builder:
             )),
         )
         return self.work(
-            name, (value.producer,), layout.shape, family="view", dtype=value.dtype,
+            name, (value.producer,), layout.shape, family="view", dtype=value.dtype.value,
             ports=OpPortContract(
                 tensor_outputs=(geometry,), alias_of=Slot.of(NodeId(value.producer)),
                 materialized=Slot.of(False), materialization=Slot.of("view"),

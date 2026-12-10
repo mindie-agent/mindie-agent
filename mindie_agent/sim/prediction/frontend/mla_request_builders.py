@@ -36,7 +36,10 @@ from mindie_agent.sim.ir.op_domain_contracts import (
 from mindie_agent.sim.ir.op_execution_contracts import SparseOffloadDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.prediction.frontend.context_parallel_geometry import active_layer_dcp
+from mindie_agent.sim.prediction.frontend.context_parallel_geometry import (
+    active_layer_dcp,
+    should_split_mtp_dcp,
+)
 from mindie_agent.sim.prediction.frontend.mla_attention_contracts import (
     DEFAULT_INTERLEAVE,
     FP32_BYTES,
@@ -194,6 +197,7 @@ def _append_mla_request(
     machine: Hardware | None, head_contract: HeadPadding | None,
     offload_info: JsonObject | None,
     unabsorbed_qk_dim: int | None = None, unabsorbed_v_dim: int | None = None,
+    interleave: int = DEFAULT_INTERLEAVE,
     q_unabsorbed: str | None = None, kv_b_dep: str | None = None,
     view_unabsorbed: bool = False, emit_dcp_lse: bool = False,
 ) -> tuple[str, float, float]:
@@ -207,7 +211,7 @@ def _append_mla_request(
     eff_q = rec["eff_q"]
     parts = rec["parts"]
     pairs, sweeps = rec["pairs"], rec["sweeps"]
-    local_pairs = rec["v_pairs"][worst_pairs_r]
+    local_pairs = round(rec["v_pairs"][worst_pairs_r])
     local_sweeps = rec["v_sweeps"][worst_sweeps_r]
     local_rows = rec["v_rows"][worst_pairs_r]
     attn_heads = (plan.num_heads if grp_dsa and view.phase == "prefill"
@@ -225,7 +229,6 @@ def _append_mla_request(
     return_lse = view_unabsorbed or emit_dcp_lse
     lse_write = (q_eff * attn_heads * FP32_BYTES) if return_lse else 0
     out_write = q_eff * attn_heads * eff_v_dim * dtype_bytes(model.activation_dtype) + lse_write
-    interleave = DEFAULT_INTERLEAVE
     traffic, local_cache_read = _plan_rank_attention_traffic(
         plan=plan, model=model, view=view, parts=parts, rec=rec, eff_cp=eff_cp,
         worst_pairs_r=worst_pairs_r, worst_sweeps_r=worst_sweeps_r,
@@ -285,10 +288,27 @@ def _append_mla_request(
             ))
     input_ids = (q_ready, rotary if latent else None, eff_kv_b, store, long_store, topk, metadata_ready)
     deps = tuple({item: None for item in input_ids if item})
-    flops = 2 * local_pairs * attn_heads * (eff_qk_dim + eff_v_dim)
     sequences = tuple(SequenceLengthPair(query, query + history) for query, history in parts)
+    history_only = view.q_len > 1 and view.context > 0 and should_split_mtp_dcp(
+        plan, grp_views, layer_dcp=eff_cp, sparse=bool(topk),
+    )
+    if eff_cp > 1 and plan.cache_kind == "dense" and not topk and (plan.window or history_only):
+        if history_only:
+            owned_history = owned_positions(0, view.context - 1, eff_cp, interleave, worst_pairs_r)
+            sequences = (SequenceLengthPair(q_eff, owned_history),)
+        else:
+            sequences = tuple(
+                SequenceLengthPair(1, owned_positions(
+                    max(0, end - plan.window), end - 1, eff_cp, interleave, worst_pairs_r,
+                ))
+                for query, history in parts
+                for offset in range(query)
+                for end in (view.kv_len if plan.noncausal_attention else min(view.kv_len, history + offset + 1),)
+            )
+        local_pairs = sum(pair.query * pair.context for pair in sequences)
+    flops = 2 * local_pairs * attn_heads * (eff_qk_dim + eff_v_dim)
     traffic_plan = AttentionTrafficPlan(
-        sequences=sequences, logical_pairs=Slot.of(round(pairs)), local_pairs=Slot.of(round(local_pairs)),
+        sequences=sequences, logical_pairs=Slot.of(round(pairs)), local_pairs=Slot.of(local_pairs),
         physical_query_rows=Slot.of(q_eff), physical_heads=Slot.of(attn_heads),
         query_bytes=Slot.of(q_read), cache_read_bytes=Slot.of(kv_hbm_component), output_bytes=Slot.of(out_write),
         score_flops=Slot.of(flops),
@@ -320,7 +340,7 @@ def _append_mla_request(
         execution.attention,
         query_rows=Slot.of(q_eff), context_rows=Slot.of(local_rows), heads=Slot.of(attn_heads),
         head_dim=Slot.of(eff_qk_dim), v_head_dim=Slot.of(eff_v_dim), kv_lora_rank=Slot.of(latent_dim),
-        noncausal=Slot.of(plan.noncausal_attention), compress_ratio=Slot.of(
+        noncausal=Slot.of(plan.noncausal_attention or history_only), compress_ratio=Slot.of(
             1 if plan.cache_kind == "dense" else max(1, plan.compress_ratio),
         ),
         attention_tensor_view=tensor_view, indexed_attention_geometry=geometry, sequences=sequences,
@@ -478,7 +498,7 @@ def _attach_mla_dcp_metadata(
             provenance=evidence,
             sharding=replace(
                 op_item.sharding, dcp_degree=Slot.of(eff_cp),
-                gather_position=Slot.of(op_enums.parse_gather_position("history" if mtp_split else "unified")),
+                gather_position=Slot.of("after_attention" if mtp_split else "unified"),
             ),
         )
 

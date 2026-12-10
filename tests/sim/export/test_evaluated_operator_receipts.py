@@ -43,6 +43,7 @@ from xml.etree import ElementTree
 
 import pytest
 from _support.axes import DUAL_DIE_SKU, GEN2_SKU, GEN3_SKU, GEN5_DT_SKU
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 from mindie_agent.sim.catalog.hardware_family import BYTES_PER_GB
@@ -60,6 +61,7 @@ from mindie_agent.sim.export.xlsx_exporter import (
     SHEET_SUMMARY,
     SHEET_TRAJECTORY,
 )
+from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.domain_types import AxisName, BufferName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
@@ -81,6 +83,7 @@ from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.public import origin as origin_receipt
 from mindie_agent.sim.public import reporting
 from mindie_agent.sim.schema.bench_matrix import HardwareNominalSpec, MatrixSpec, ParallelArmSpec
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, ReshardAction
@@ -94,6 +97,8 @@ from mindie_agent.sim.schema.step import (
     StepRequest,
     inward_floor_ns,
 )
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def _project_evaluation(*args: Any, **kwargs: Any):
@@ -167,12 +172,13 @@ def _compact_case(sku: str = GEN5_DT_SKU) -> tuple[Any, StepRequest]:
     raw = api.compose_case(
         "qwen3-32b", sku,
         options={
+            "admission_mode": _PROBE,
             "layers": SYN_COMPACT_LAYERS, "tp": SYN_COMPACT_TP, "dp": 1, "ep": 1, "pp": 1,
             "num_devices": SYN_COMPACT_TP, "quant": "bf16",
             "prompt_tokens": SYN_PROMPT_TOKENS, "output_tokens": SYN_OUTPUT_TOKENS, "concurrency": 1,
         },
     )
-    return raw, StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS)
+    return raw, StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS, admission_mode=_PROBE)
 
 
 def test_fabric_curves_use_the_native_hub_collective_and_physical_peak() -> None:
@@ -181,7 +187,7 @@ def test_fabric_curves_use_the_native_hub_collective_and_physical_peak() -> None
     assert not hasattr(operator_matrix, "RING_ALLREDUCE_PHASES")
 
     specs = _nominal_specs_for(GEN2_SKU, GEN3_SKU, GEN5_DT_SKU)
-    points = reporting.build_fabric_operator_curve_rows(specs)
+    points = reporting.build_fabric_operator_curve_rows(specs, admission_mode=_PROBE)
     assert len(points) == 180
     for pt in points:
         assert 0.0 < pt.nominal_theo_us <= pt.predicted_us
@@ -201,6 +207,7 @@ def test_fabric_curves_use_the_native_hub_collective_and_physical_peak() -> None
     target = points[0]
     with_meas = reporting.build_fabric_operator_curve_rows(
         {target.sku: specs[target.sku]},
+        admission_mode=_PROBE,
         measured_by_case_id={target.case_id: (MEASURED_SAMPLE_P50_US, MEASURED_SAMPLE_P99_US)},
     )
     matched = next(pt for pt in with_meas if pt.case_id == target.case_id)
@@ -378,14 +385,14 @@ def test_six_sheet_xlsx_and_matrix_writer_project_evaluated_receipts(tmp_path: P
         seq_min=SYN_PROMPT_TOKENS, seq_max=SYN_PROMPT_TOKENS, anchor_ladder=(SYN_PROMPT_TOKENS,),
         concurrencies=(1,), parallel_arms=(arm,), stages=("before",), auto_physical_cliffs=False,
     )
-    manifest = reporting.build_operator_matrix(spec, layers=SYN_COMPACT_LAYERS)
+    manifest = reporting.build_operator_matrix(spec, layers=SYN_COMPACT_LAYERS, admission_mode=_PROBE)
     assert len(manifest.rows) > 0 and len(manifest.step_summaries) == 1
     assert manifest.step_summaries[0].l_star_step_us.value <= manifest.step_summaries[0].sim_step_us.value
 
     pure_receipt = matrix_writer.export_operator_matrix(matrix_writer.prepare_operator_matrix(manifest), tmp_path / "matrix_pure")
     assert pure_receipt.fabric_curve_point_count == 0
 
-    full_receipt = reporting.export_operator_matrix(manifest, tmp_path / "matrix_full", include_fabric=True)
+    full_receipt = reporting.export_operator_matrix(manifest, tmp_path / "matrix_full", admission_mode=_PROBE, include_fabric=True)
     assert full_receipt.fabric_curve_point_count > 0
     curves_csv = Path(full_receipt.operator_curves_csv_path)
     assert curves_csv.exists() and Path(full_receipt.operator_curves_xlsx_path).exists()
@@ -512,13 +519,14 @@ def test_bundle_floor_bound_duration_is_invariant_to_sub_ns_start_phase() -> Non
         "qwen3-32b",
         GEN5_DT_SKU,
         options={
+            "admission_mode": _PROBE,
             "layers": FLOOR_BOUND_LAYER_COUNT, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1,
             "quant": "bf16", "prompt_tokens": SYN_PROMPT_TOKENS,
             "output_tokens": SYN_OUTPUT_TOKENS, "concurrency": 1,
         },
     )
     parsed = parse_case(raw_case)
-    step_req = StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS)
+    step_req = StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS, admission_mode=_PROBE)
     expected_folded_ns = int(round(FLOOR_BOUND_OP_DUR_US * float(FLOOR_BOUND_LAYER_COUNT) * US_PER_MS))
 
     for offset_us in FLOOR_BOUND_PHASE_OFFSETS_US:
@@ -575,13 +583,15 @@ def test_composed_case_syncs_capture_bucket_rule_for_sla_solver_parity() -> None
     """Composed cases project stack ``capture_bucket_rule`` so ``solve_sla_sizing`` matches ``evaluate_step``."""
     from mindie_agent.sim.compose.runtime import resolve_step_contracts
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.schema.step import OriginStepEvaluation
 
     case = api.compose_case(
         "kimi-k3",
         GEN5_DT_SKU,
         options={
+            "admission_mode": _PROBE,
             "layers": FLOOR_BOUND_LAYER_COUNT, "tp": 1, "ep": 1, "dp": 1, "pp": 1, "num_devices": 1,
-            "mtp_proposal_tokens": SYNC_CAPTURE_MTP_PROPOSAL_TOKENS, "recover_ssm": True,
+            "mtp_proposal_tokens": SYNC_CAPTURE_MTP_PROPOSAL_TOKENS, "recover_ssm": False,
             "mtp_acceptance_length": 1.0,
             "prompt_tokens": SYNC_CAPTURE_CONTEXT, "output_tokens": SYN_OUTPUT_TOKENS, "concurrency": 1,
         },
@@ -590,16 +600,24 @@ def test_composed_case_syncs_capture_bucket_rule_for_sla_solver_parity() -> None
     step_req = StepRequest(
         phase="decode", tokens=q_tok, context=SYNC_CAPTURE_CONTEXT,
         sequences=SYNC_CAPTURE_BATCH_THREE, scope="body",
+        admission_mode=_PROBE,
     )
     _sc, _qp, lp = resolve_step_contracts(case, step_req)
     cap_rule = lp.scheduling.capture_bucket_rule
     assert cap_rule.present and case.runtime.graph_capture_keys == cap_rule.value.full_keys
 
     ev_b3 = api.evaluate_step(case, step_req)
+    assert isinstance(ev_b3, OriginStepEvaluation)
+    unpack, = (kernel for _, kernels in ev_b3.physical_plan.kernels_by_rank for kernel in kernels
+               if kernel.occurrence_key[-1] == "s0.l1.unpack")
+    weights, = (port for port in unpack.input_ports if port.port_name == "weights")
+    assert weights.logical_shape[0] == unpack.output_ports[0].logical_shape[0] == q_tok * SYNC_CAPTURE_BATCH_THREE
+    assert weights.physical_shape[0] == unpack.output_ports[0].physical_shape[0] == q_tok * SYNC_CAPTURE_MAX_SEQS
     ev_b4 = api.evaluate_step(case, replace(step_req, sequences=SYNC_CAPTURE_MAX_SEQS))
     assert ev_b4.span_ms > ev_b3.span_ms
     solved = CanonicalOriginSpine.solve_sla_sizing(
         case,
+        admission_mode=_PROBE,
         sla_ms=(ev_b3.span_ms + ev_b4.span_ms) / 2,
         context=SYNC_CAPTURE_CONTEXT,
         max_sequences_per_dp=SYNC_CAPTURE_MAX_SEQS,
@@ -631,7 +649,7 @@ def test_capture_rule_unconditional_projection_clears_removed_buckets_and_aliase
     from mindie_agent.sim.schema.workload import RequestView
     from mindie_agent.sim.stacks.vllm_ascend.speculative import build_capture_bucket_rule
 
-    raw = compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, graph_capture_mode="full")
+    raw = compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, graph_capture_mode="full", admission_mode=_PROBE)
     raw["runtime"]["graph_capture_keys"] = list(CAPTURE_STALE_BUCKETS)
     raw["runtime"]["graph_buckets"] = list(CAPTURE_STALE_BUCKETS)
     raw["runtime"]["compilation_config"]["cudagraph_capture_sizes"] = list(CAPTURE_STALE_BUCKETS)
@@ -654,7 +672,7 @@ def test_capture_rule_unconditional_projection_clears_removed_buckets_and_aliase
     )
     sc_empty = replace(sc, lowering_plan=empty_plan)
     req = LoweringRequest(
-        step=Slot.of(StepRequest(phase="decode", tokens=1, context=SYNC_CAPTURE_CONTEXT)),
+        step=Slot.of(StepRequest(phase="decode", tokens=1, context=SYNC_CAPTURE_CONTEXT, admission_mode=_PROBE)),
         scenario_contract=EMPTY_SLOT if sc_empty is None else Slot.of(sc_empty), runtime_quant_plan=EMPTY_SLOT if qp is None else Slot.of(qp), stack_lowering_plan=EMPTY_SLOT if empty_plan is None else Slot.of(empty_plan),
     )
     base = _build_injected_base(
@@ -679,7 +697,7 @@ def test_capture_rule_mode_switches_round_trip_without_metadata_conflicts() -> N
     from mindie_agent.sim.schema.stack import CaptureBucketRule
     from mindie_agent.sim.schema.workload import RequestView
 
-    raw = compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, graph_capture_mode="piecewise")
+    raw = compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, graph_capture_mode="piecewise", admission_mode=_PROBE)
     _sc, _qp, base_plan = resolve_step_contracts(raw, phase="decode")
     v_one = (RequestView.create("r", q_len=1, context=SYNC_CAPTURE_CONTEXT, samples=True, phase="decode"),)
     v_over = (RequestView.create("r", q_len=CAPTURE_OVERFLOW_TOKENS, context=SYNC_CAPTURE_CONTEXT, samples=True, phase="decode"),)
@@ -710,11 +728,11 @@ def test_capture_rule_mode_switches_round_trip_without_metadata_conflicts() -> N
             assert GraphPolicy().select(views, reloaded.runtime) == (bucket.value_or(None), scope)
 
     for sku in (DUAL_DIE_SKU, GEN5_DT_SKU):
-        assert parse_case(compose_case("hunyuan-video-dit", hardware=sku, layers=1, tp=1, graph_capture_mode="full")).runtime.captured_execution_mode == "FULL"
+        assert parse_case(compose_case("hunyuan-video-dit", hardware=sku, layers=1, tp=1, graph_capture_mode="full", admission_mode=_PROBE)).runtime.captured_execution_mode == "FULL"
     assert parse_case(
-        compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, runtime_stack="ideal-target", graph_capture_mode="full")
+        compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, runtime_stack="ideal-target", graph_capture_mode="full", admission_mode=_PROBE)
     ).runtime.captured_execution_mode == "FULL_AND_PIECEWISE"
-    eager_raw = compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, graph_capture_mode="none")
+    eager_raw = compose_case("qwen3-32b", hardware=DUAL_DIE_SKU, layers=1, tp=1, graph_capture_mode="none", admission_mode=_PROBE)
     eager_raw["runtime"]["graph_capture_mode"] = "full"
     finalize_compilation_spine(eager_raw["runtime"], raw_eager=False)
     assert parse_case(eager_raw).runtime.captured_execution_mode == "DECODE_ONLY_GRAPH_CAPTURE"
@@ -759,7 +777,7 @@ def test_offload_policy_separates_service_rate_provenance_from_physical_die_ceil
         raw_rates = resolve_sku_host_dma_rates({"sku": sku, **profs[sku]})
         composed = parse_case(api.compose_case(
             "qwen3-32b", sku,
-            options={"layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
+            options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
         ))
         bound_rates = resolve_sku_host_dma_rates(composed.machine)
         for rates in (raw_rates, bound_rates):
@@ -828,6 +846,7 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
     raw_case = api.compose_case(
         "qwen3-32b", DUAL_DIE_SKU,
         options={
+            "admission_mode": _PROBE,
             "layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1,
             "num_devices": HOST_H2D_FOUR_DIES, "quant": "bf16",
             "prompt_tokens": SYN_PROMPT_TOKENS, "output_tokens": SYN_OUTPUT_TOKENS, "concurrency": 1,
@@ -849,7 +868,7 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
     case_same = replace(base_case, machine=replace(base_case.machine, dies=same_dies))
     case_diff = replace(base_case, machine=replace(base_case.machine, dies=diff_dies))
 
-    step_req = StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS)
+    step_req = StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS, admission_mode=_PROBE)
     expected_solo_ns = inward_floor_ns(Fraction(HOST_H2D_TEST_PAYLOAD_BYTES) * NS_PER_SECOND_INT / Fraction(phys_die_bps))
     expected_same_rc_ns = inward_floor_ns(
         Fraction(HOST_H2D_FOUR_DIES * HOST_H2D_TEST_PAYLOAD_BYTES) * NS_PER_SECOND_INT / Fraction(phys_rc_bps)
@@ -965,11 +984,11 @@ def test_directional_hbm_interval_union_and_zero_mte_proration_in_export_and_dua
     assert hbm_w == pytest.approx(HBM_EXPLICIT_WRITE_BYTES)
     assert hbm_tot == pytest.approx(HBM_MTE_COPY_BYTES)
 
-    step_req = StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS)
+    step_req = StepRequest(phase="decode", tokens=1, context=SYN_PROMPT_TOKENS, admission_mode=_PROBE)
     for sku in (DUAL_DIE_SKU, GEN5_DT_SKU):
         case_obj = parse_case(api.compose_case(
             "qwen3-32b", sku,
-            options={"layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
+            options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
         ))
         pt = load_primitives(sku)
         dpath = datapath_for_die(case_obj.machine.dies[0])
@@ -1109,7 +1128,7 @@ def test_engram_h2d_and_kv_scatter_pre_lowering_chain_with_inward_rounding_zero_
     # 1. Engram H2D executed live via HostStaging on Engine (service rate vs 64 GB/s physical ceiling).
     case_a3 = parse_case(api.compose_case(
         "qwen3-32b", DUAL_DIE_SKU,
-        options={"layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
+        options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
     ))
     pt_a3 = load_primitives(DUAL_DIE_SKU)
     hr = resolve_sku_host_dma_rates(case_a3.machine)
@@ -1187,7 +1206,20 @@ def test_engram_h2d_and_kv_scatter_pre_lowering_chain_with_inward_rounding_zero_
         atomic_ops=(SimpleNamespace(replica=0, ops=(engram_spec, anchor_vec)),),
         semantic_regions=(),
     )
-    lg_opt = dc.compute_global_compulsory_lower_bound_ns(scen_host_opt, primitive_table=pt_a3)
+    with pytest.raises(ModelingError, match="dual_cert_missing_certification_evidence"):
+        dc.compute_global_compulsory_lower_bound_ns(scen_host_opt, primitive_table=pt_a3)
+    anchor_traffic = RegionTensorObligation(
+        0, BufferName("post_norm_publication"), 1, (WeightByteRange(0, HOST_H2D_TEST_PAYLOAD_BYTES),),
+        initial_residency=Slot.of("onchip_resident"), required_final_visibility=Slot.of("device"),
+    )
+    typed_anchor = anchor_vec.with_execution(replace(anchor_vec.execution, memory=ReplayMemoryContract(
+        writes=(anchor_traffic,),
+    )))
+    typed_scenario = SimpleNamespace(
+        case=case_host_opt, machine=case_host_opt.machine,
+        atomic_ops=(SimpleNamespace(replica=0, ops=(engram_spec, typed_anchor)),), semantic_regions=(),
+    )
+    lg_opt = dc.compute_global_compulsory_lower_bound_ns(typed_scenario, primitive_table=pt_a3)
     cp_opt, cd_opt, _ = dc.build_dual_inputs_from_scenario(scen_host_opt, primitive_table=pt_a3)
     lc_opt = dc.solve_dual_lower_bound(cp_opt, cd_opt)[0].l_star_lean_ns
     assert lc_opt == expected_h2d_cut_ns
@@ -1198,7 +1230,7 @@ def test_engram_h2d_and_kv_scatter_pre_lowering_chain_with_inward_rounding_zero_
     # while L_cur binds the lowered single-pair 56 GB/s cut, and live Engine predicted_wall >= L_cur.
     case_a5 = parse_case(api.compose_case(
         "qwen3-32b", GEN5_DT_SKU,
-        options={"layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1, "num_devices": HOST_H2D_FOUR_DIES},
+        options={"admission_mode": _PROBE, "layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1, "num_devices": HOST_H2D_FOUR_DIES},
     ))
     pt_a5 = load_primitives(GEN5_DT_SKU)
     par4 = ParallelSpec(tp=HOST_H2D_FOUR_DIES, dp=1, ep=1, pp=1)
@@ -1259,7 +1291,7 @@ def test_engram_h2d_and_kv_scatter_pre_lowering_chain_with_inward_rounding_zero_
     # Pre-lowering admits unavoidable 2-die package cut (2 * HCCS_SW) rather than single-die port cut.
     case_a3_4 = parse_case(api.compose_case(
         "qwen3-32b", DUAL_DIE_SKU,
-        options={"layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1, "num_devices": HOST_H2D_FOUR_DIES},
+        options={"admission_mode": _PROBE, "layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1, "num_devices": HOST_H2D_FOUR_DIES},
     ))
     topo_a3_4 = Topology(case_a3_4.machine, par4)
     kv_xpkg_act = ReshardAction(
@@ -1340,7 +1372,8 @@ def test_matrix_pairing_uses_verified_abi_and_realized_capture_evidence() -> Non
     verdict = AbiSupportVerdict.create(
         abi_id=abi[0], status="rejected_abi", available_on_device=False, backend_kind=abi[1],
         device_arch=nominal.soc_arch, stack_or_cann_version="test", act_dtype="bf16", weight_dtype="bf16",
-        quant_mode="none", probe_manifest_sha256="", engine_speedup_verified=False, query_digest="0" * 64,
+        quant_mode="none", probe_manifest_sha256="", engine_speedup_verified=False,
+        query_digest=canonical_sha256((abi[0], nominal.soc_arch, unbound.op_id)),
         rejection_reason="unsupported shape", symbol_or_kernel=abi[0],
     )
     assert operator_matrix._evaluated_matrix_abi(op, {"abi_verdict": verdict}, nominal.soc_arch, arch_family) is None

@@ -1675,7 +1675,7 @@ def test_live_repo_baseline() -> None:
             *((name, f"canonical_fields_missing:{name}:{fields}") for name, fields in (
                 ("AbiEntryRecord", "graph_motif"),
                 ("DieMicroarchSpec", "service_mode_roles"),
-                ("FabricPipeWork", "port,port_rate"),
+                ("FabricPortBinding", "port,port_rate"),
                 ("LogicalModelGraph", "lowering_binding_sha256"),
                 ("PhysicalKernelPlan", "capture_segments,sealed_leaf_programs,sealed_region_programs"),
                 ("RequestView", "draft_acceptance_resolved,prefix_identity"),
@@ -1721,3 +1721,90 @@ def test_live_repo_baseline_is_deterministic(tmp_path: Path) -> None:
     assert first.read_bytes() == second.read_bytes()
     if gate.git_commit(ROOT, "HEAD") == gate.W0_COMMIT:
         assert first.read_bytes() == (ROOT / gate.BASELINE).read_bytes()
+
+
+@pytest.mark.parametrize("prefix", ["mindie_agent/contracts", "scripts/dev"])
+def test_external_typing_full_scan_checks_existing_sites(
+    repo: Path, capsys: pytest.CaptureFixture, prefix: str,
+) -> None:
+    path = f"{prefix}/boundary.py"
+    write(repo, path, """
+        from typing import Any, TypeAlias
+
+        Codec: TypeAlias = "dict[str, Any]"
+        item: Any
+        def decode(value: "Any") -> object:
+            return getattr(value, "kind")
+    """)
+    base = snapshot(repo)
+    assert gate.main(["--check-external-typing", "--repo", str(repo), "--base", base, "--json"]) == 1
+    findings = json.loads(capsys.readouterr().out)["findings"]
+    assert {(item["rule"], item["line"]) for item in findings} == {
+        ("EXTERNAL_ANY", 2), ("EXTERNAL_ANY", 4), ("EXTERNAL_ANY", 5), ("EXTERNAL_ANY", 6),
+        ("EXTERNAL_REFLECTION", 7),
+    }
+    assert {item["path"] for item in findings} == {path}
+
+
+@pytest.mark.parametrize("prefix", ["mindie_agent/profiler/sim_export", "mindie_agent/integrations"])
+def test_external_typing_ratchets_new_sites_in_target(
+    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture, prefix: str,
+) -> None:
+    path = f"{prefix}/adapter.py"
+    original = 'old: Any = getattr(row, "legacy")\n'
+    write(repo, path, original)
+    base = snapshot(repo)
+    args = ["--check-external-typing", "--base", base, "--git-repo", str(repo), "--json"]
+    assert gate.main([*args, "--repo", str(repo)]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+    write(repo, path, original + dedent("""
+        expanded: "dict[str, Any]"
+        context: dict[
+            str,
+            object,
+        ]
+        dynamic = getattr(
+            row,
+            "kind",
+        )
+        reflected = hasattr(row, "kind")  # ALLOWED_REFLECT: external library capability probe
+    """))
+    target = snapshot(repo)
+    write(repo, path, original)
+    assert gate.main([*args, "--repo", str(tmp_path), "--target", target]) == 1
+    findings = json.loads(capsys.readouterr().out)["findings"]
+    assert {(item["rule"], item["line"]) for item in findings} == {
+        ("EXTERNAL_ANY", 3), ("EXTERNAL_OPEN_DICT", 4), ("EXTERNAL_REFLECTION", 8),
+    }
+
+
+@pytest.mark.parametrize("empty_dev", [False, True])
+def test_external_typing_accepts_absent_or_empty_dev_with_reflection_hook(
+    tree: Path, capsys: pytest.CaptureFixture, empty_dev: bool,
+) -> None:
+    if empty_dev:
+        write(tree, "scripts/dev/empty.py", "")
+    write(tree, "mindie_agent/contracts/records.py", """
+        from typing import Literal
+        label: Literal["Any"] = "Any"
+        value = getattr(record, "id")  # ALLOWED_REFLECT: external decoder predicate
+        capability = hasattr(record, "id")  # ALLOWED_REFLECT: external decoder predicate
+    """)
+    assert gate.main(["--check-external-typing", "--repo", str(tree), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+
+
+@pytest.mark.parametrize("changed", [
+    "mindie_agent/contracts/sample.py",
+    "mindie_agent/profiler/sim_export/sample.py",
+    "mindie_agent/integrations/sample.py",
+    "scripts/dev/sample.py",
+    "scripts/ci/check_sim_total_typing.py",
+])
+def test_pre_gate_external_typing_triggers_without_sim_changes(repo: Path, changed: str) -> None:
+    base = gate.git_commit(repo, "HEAD")
+    install_checker(repo)
+    write(repo, "mindie_agent/contracts/opaque.py", 'item: "Any"\n')
+    result = pre_gate_check._check_external_typing(repo, repo, [changed], base, None, full_scan=False)
+    assert result.status == "FAIL"
+    assert result.details[0].startswith("[EXTERNAL_ANY] mindie_agent/contracts/opaque.py:1:")

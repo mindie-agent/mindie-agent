@@ -16,17 +16,29 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Unpack
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.attention_common import comm_op
 from mindie_agent.sim.catalog.expert_slots import FUSED_MC2_DISABLED
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import CommunicatorId, DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import (
+    CommunicatorId,
+    DTypeCode,
+    NodeId,
+    PortName,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.leaf_specs import MoeRoutingKernelSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, OpShardingContract
-from mindie_agent.sim.ir.op_domain_contracts import AssignmentCounts, MoeTransportGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    AssignmentCounts,
+    MoeTransportGeometry,
+    NativeCallDeclaration,
+    TensorGeometry,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpFusionContract,
@@ -35,12 +47,13 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpPointwiseContract,
     OpTokenWorkContract,
 )
-from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration
+from mindie_agent.sim.ir.op_extended_contracts import (
+    KernelExecutionDeclarations,
+    OperandExecutionDeclaration,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend import moe_communication
-from mindie_agent.sim.prediction.frontend.local_expert_reduce import (
-    _RoutingLedger,
-)
+from mindie_agent.sim.prediction.frontend.local_expert_reduce import _RoutingLedger
 from mindie_agent.sim.prediction.frontend.local_expert_reduce import (
     select as select_local_expert_reduce,
 )
@@ -68,6 +81,7 @@ from mindie_agent.sim.prediction.frontend.moe_transport_config import (
     ceil_rows,
     scale_tensor_geometry,
 )
+from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.prediction.sharding.ffn_rules import (
     CONTRACT_HASH,
     CONTRACT_SCORE,
@@ -97,10 +111,10 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.parallel import ParallelSpec
 
 
-_ROUTING_INDEX_BYTES = int(dtype_bytes("int32"))
-_PHYSICAL_ID_LOOKUP_OPS = 4
 _EXPERT_ID_DTYPE = "int32"
 _EXPERT_ID_BYTES = dtype_bytes(_EXPERT_ID_DTYPE)
+_ROUTING_INDEX_BYTES = int(dtype_bytes("int32"))
+_PHYSICAL_ID_LOOKUP_OPS = 4
 _QUANT_OPS_PER_ELEMENT = 4
 _QUANT_SCALE_OPS_PER_GROUP = 3
 
@@ -221,36 +235,35 @@ def cann_native_active(runtime: Software | None) -> bool:
     return _native_gating_arch(runtime) is not None
 
 
-def _native_gating_arch(runtime: Software | None) -> str | None:
+def _native_gating_arch(runtime: Software | None, *, arch_family: str | None = None) -> str | None:
     """Return the declared architecture of an active native gating policy."""
-    if runtime is None:
+    if runtime is None or is_raw_eager(runtime):
         return None
-    raw_policy = declared_field(runtime.metadata, "execution_policy").value_or(False)
-    policy = raw_policy if isinstance(raw_policy, dict) else {}
-    single_spine = declared_field(runtime.metadata, "single_spine").value_or(False)
-    track = str(
-        declared_field(runtime.metadata, "stack_track").value_or("")
-        or (single_spine.get("stack_track") if isinstance(single_spine, dict) else "")
-        or ""
-    ).strip().lower()
-    if track == "eager" or declared_field(runtime.metadata, "raw_eager").value_or(False) or policy.get("raw_eager"):
+    fields = runtime.metadata
+    single_spine = declared_field(fields, "single_spine").value_or(False)
+    spine_track = single_spine["stack_track"] if isinstance(single_spine, dict) and "stack_track" in single_spine else ""
+    track = str(declared_field(fields, "stack_track").value_or("") or spine_track or "").strip().lower()
+    if track == "eager":
         return None
-    backend = str(policy.get("backend") or declared_field(runtime.metadata, "backend").value_or("") or "").lower()
+    raw_policy = declared_field(fields, "execution_policy").value_or(False)
+    policy_backend = raw_policy["backend"] if isinstance(raw_policy, dict) and "backend" in raw_policy else ""
+    backend = str(policy_backend or declared_field(fields, "backend").value_or("") or "").lower()
     if backend and backend != "ascend":
         return None
     kernels = runtime.kernels or {}
     if declared_gating(kernels) is None:
         return None
-    if declared_names(kernels.get("recipes")) & _ROUTING_RECIPES:
+    if "recipes" in kernels and declared_names(kernels["recipes"]) & _ROUTING_RECIPES:
         return None
-    if declared_names(kernels.get("families")) & _ROUTING_FAMILIES:
+    if "families" in kernels and declared_names(kernels["families"]) & _ROUTING_FAMILIES:
         return None
-    return str(declared_field(runtime.metadata, "arch_family").value_or("") or "").strip().upper()
+    resolved_arch = arch_family if arch_family is not None else str(declared_field(fields, "arch_family").value_or("") or "")
+    return resolved_arch.strip().upper()
 
 
 def _fused_gating(
     *, prefix: str, plan: LayerPlan, logits_input: str, members: Sequence[OpSpec],
-    stage: int, requests: tuple[str, ...], tokens: int, mode: str, weight_dtype: str,
+    stage: int, requests: tuple[str, ...], tokens: int, vocab_size: int, mode: str, weight_dtype: str,
     weight_bytes: float, hash_table: bool, noaux_tc: bool, cann_kind: str | None = None,
     norm_type: int | None = None, routed_scale_in_kernel: bool | None = None,
 ) -> OpSpec:
@@ -275,13 +288,51 @@ def _fused_gating(
         and not hash_table
         and effective_norm_type != NORM_TYPE_SQRTSOFTPLUS
     )
-    vector = sum(float(member.vector_ops) for member in members)
+    groups = plan.router_groups if plan.router_groups else 1
+    selected_groups = plan.router_group_topk if plan.router_group_topk else 1
+    score: Literal["softmax", "sigmoid", "sqrtsoftplus"]
+    if effective_norm_type == NORM_TYPE_SQRTSOFTPLUS:
+        score = "sqrtsoftplus"
+    else:
+        score = "softmax" if effective_norm_type == NORM_TYPE_SOFTMAX else "sigmoid"
+    routing = MoeRoutingKernelSpec(
+        variant="moe_gating_topk_hash" if (hash_table or score == "sqrtsoftplus") else "moe_gating_topk",
+        tokens=tokens, num_experts=experts, hidden_size=experts, top_k=selected,
+        group_count=groups, group_topk=selected_groups, norm_type=score,
+        has_correction_bias=noaux_tc, renormalize=renorm, routed_scaling_factor=effective_routed_scale,
+        selection_mode="hash" if hash_table else "score",
+        dtype=DTypeCode.FP32, output_dtype=parse_dtype_code(weight_dtype),
+    )
     read = float(tokens * experts) * float(weight_bytes)
     if noaux_tc:
         read += float(experts * NOAUX_BIAS_BYTES)
     if hash_table:
         read += float(tokens) * float(HASH_ROW_ID_BYTES + plan.top_k * SELECTED_ID_BYTES)
     write = float(tokens * selected) * (float(SELECTED_ID_BYTES) + float(weight_bytes))
+    native_call: Slot[NativeCallDeclaration] = EMPTY_SLOT
+    if native_kind == HASH_NATIVE_KIND:
+        operands = [TensorGeometry(
+            PortName("x"), Slot.of(DTypeCode(weight_dtype)), Slot.of((tokens, experts)),
+            producer=Slot.of(NodeId(logits_input)),
+        )]
+        if noaux_tc:
+            operands.append(TensorGeometry(PortName("bias"), Slot.of(DTypeCode(weight_dtype)), Slot.of((experts,))))
+        if hash_table:
+            operands.extend((
+                TensorGeometry(PortName("input_ids"), Slot.of(DTypeCode.INT32), Slot.of((tokens,))),
+                TensorGeometry(PortName("tid2eid"), Slot.of(DTypeCode.INT32), Slot.of((vocab_size, selected))),
+            ))
+        native_call = Slot.of(NativeCallDeclaration(
+            abi_id=Slot.of(HASH_NATIVE_KIND),
+            caller=Slot.of("_C_ascend.moe_gating_top_k_hash"),
+            native_kinds=(CONTRACT_HASH,),
+            inputs=tuple(operands),
+            outputs=(
+                TensorGeometry(PortName("y"), Slot.of(DTypeCode(weight_dtype)), Slot.of((tokens, selected))),
+                TensorGeometry(PortName("expert_idx"), Slot.of(DTypeCode.INT32), Slot.of((tokens, selected))),
+                TensorGeometry(PortName("out"), Slot.of(DTypeCode.FP32), Slot.of((tokens, experts))),
+            ),
+        ))
     return replace(
         vector_op(
             op_id=prefix + ".moe_gating_topk",
@@ -291,7 +342,7 @@ def _fused_gating(
             requests=requests,
             elements=tokens * experts,
             ops_per_element=0.0,
-            vector_ops_override=Slot.of(vector),
+            vector_ops_override=Slot.of(float(sum(routing.gating_arithmetic()))),
             dtype="fp32",
             family="topk",
             phase=mode,
@@ -302,7 +353,8 @@ def _fused_gating(
             returns=("weights", "ids"),
         ),
         execution=OpExecutionContract(
-            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(native_kind))),
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(native_kind)), native_call=native_call),
+            kernels=Slot.of(KernelExecutionDeclarations(routing=Slot.of(routing))),
             pointwise=OpPointwiseContract(norm_type=Slot.of(op_enums.parse_norm_kind(str(effective_norm_type)))),
             moe=OpMoeContract(
                 score_function=Slot.of(op_enums.parse_score_function(plan.router_mode)),
@@ -310,8 +362,8 @@ def _fused_gating(
                 renorm=Slot.of(renorm),
                 noaux_tc=Slot.of(noaux_tc),
                 routed_scaling_factor=Slot.of(effective_routed_scale),
-                groups=Slot.of(plan.router_groups or 1),
-                group_topk=Slot.of(plan.router_group_topk or 1),
+                groups=Slot.of(groups),
+                group_topk=Slot.of(selected_groups),
                 top_k=Slot.of(selected),
                 num_experts=Slot.of(experts),
                 correction_bias_elements=Slot.of(experts) if noaux_tc else EMPTY_SLOT,
@@ -366,7 +418,8 @@ def _router_precision_cast(
 
 def build_selection(
     *, prefix: str, plan: LayerPlan, logits_input: str, weight_dtype: str, weight_bytes: float,
-    stage: int, requests: tuple[str, ...], tokens: int, mode: str, runtime: Software | None,
+    stage: int, requests: tuple[str, ...], tokens: int, vocab_size: int, mode: str, runtime: Software | None,
+    arch_family: str | None = None,
 ) -> _RouterSelection:
     """Build the declared selection boundary, fused when Ascend owns the graph."""
     selection: tuple[list[OpSpec], OpSpec | None, str, str | None] = raw_selection(
@@ -381,12 +434,12 @@ def build_selection(
     contract = CONTRACT_HASH if hash_table else CONTRACT_SCORE
     cann_kind, norm_type = _native_gating_dispatch(
         plan, hash_table=hash_table, noaux_tc=noaux_tc)
-    arch_family = _native_gating_arch(runtime)
-    fused = arch_family is not None
+    resolved_arch = _native_gating_arch(runtime, arch_family=arch_family)
+    fused = resolved_arch is not None
     raw_in = str(weight_dtype or "").strip().lower()
     norm_in = _GATING_ABI_DTYPE_ALIASES.get(raw_in, raw_in)
     if fused and not plan.router_norm_topk:
-        if noaux_tc and norm_type == NORM_TYPE_SIGMOID and arch_family == "A5":
+        if noaux_tc and norm_type == NORM_TYPE_SIGMOID and resolved_arch == "A5":
             # Arch35 mode 3 applies sigmoid with an explicit renorm flag.
             # Modes 1 and 2 always divide the selected scores by their sum.
             norm_type = NORM_TYPE_SIGMOID_OPTIONAL_RENORM
@@ -412,7 +465,7 @@ def build_selection(
         gating = _fused_gating(
             prefix=prefix, plan=plan, logits_input=logits_input,
             members=members, stage=stage, requests=requests,
-            tokens=tokens, mode=mode, weight_dtype=native_dtype,
+            tokens=tokens, vocab_size=vocab_size, mode=mode, weight_dtype=native_dtype,
             weight_bytes=native_bytes, hash_table=hash_table, noaux_tc=noaux_tc,
             cann_kind=cann_kind, norm_type=norm_type,
             routed_scale_in_kernel=(
@@ -488,7 +541,7 @@ def _routing_quant_mode(quant: OpQuantContract, *, row_width: int, input_format:
 def _resolve_all2all_backend(runtime: Software | None = None, all2all_backend: str | None = None) -> str:
     if all2all_backend is not None:
         return str(all2all_backend).strip().lower()
-    if runtime is None:
+    if runtime is None or runtime.moe_recipe != "alltoall" or runtime.ep_alltoall_high_throughput:
         return ""
     return str(declared_field(runtime.metadata, "all2all_backend").value_or("") or "").strip().lower()
 

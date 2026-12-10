@@ -159,7 +159,7 @@ def test_large_non_plan_json_keeps_command_fields_and_spills(monkeypatch, tmp_pa
         "catalog": (("catalog",), {"result"}),
         "predict-step": (
             ("predict-step", str(tiny_case), "--phase", "decode", "--tokens", "1", "--context", "16",
-             "--sequences", "1", "--scope", "model"),
+             "--sequences", "1", "--scope", "model", "--admission-mode", "uncertified_structural_probe"),
             {"graph_id", "span_ms", "operators"},
         ),
     }[command]
@@ -281,7 +281,7 @@ def test_doctor_no_compile_returns_cold_cache_readiness(monkeypatch, tmp_path, c
 def test_compare_skus_honors_output_budget(isolated_short_root):
     result = run_owned(ProcessSpec(
         (sys.executable, "-m", "mindie_agent", "sim", "compare-skus", "--model", "qwen3-8b",
-         "--skus", "a3", "a5", "--layers", "1", "--output-budget", "48", "--quiet", "--allow-slow-local"),
+         "--skus", "a3", "a5", "--layers", "1", "--output-budget", "48", "--admission-mode", "uncertified_structural_probe", "--quiet", "--allow-slow-local"),
         deadline=Deadline.from_timeout(25),
         cwd=Path(__file__).resolve().parents[3],
         env_overrides=(("TMPDIR", str(isolated_short_root)),),
@@ -353,9 +353,9 @@ def test_stdout_only_commands_write_no_files(monkeypatch, tmp_path, capsys, tiny
     monkeypatch.setenv("MINDIE_DFX_DIR", str(tmp_path / "dfx"))
     existing = tmp_path / "existing.json"
     existing.write_bytes(b"existing")
-    case_options = (str(tiny_case), "--context", "16", "--sla-ms", "1000",
+    case_options = (str(tiny_case), "--admission-mode", "uncertified_structural_probe", "--context", "16", "--sla-ms", "1000",
                     "--output-budget", "4", "--max-sequences-per-dp", "1", "--output", str(existing))
-    matrix_options = ("--models", "qwen3-32b", "--skus", "a5", "--layers", "1",
+    matrix_options = ("--admission-mode", "uncertified_structural_probe", "--models", "qwen3-32b", "--skus", "a5", "--layers", "1",
                       "--parallel-arms", "tp1", "--phases", "decode", "--seq-range", "16",
                       "--no-auto-cliffs", "--no-fabric", "--emit-bench-plan", "bench-plans")
     entrypoint, argv, receipt_field = {
@@ -470,7 +470,7 @@ def test_a5_auto_va_and_sla_use_the_canonical_evaluator(tmp_path: Path, capsys):
                         quant=policy["compose_quant"], kv_cache_dtype=policy["kv_cache_dtype"])
     path = tmp_path / "case.json"
     path.write_text(json.dumps(case), encoding="utf-8-sig")
-    assert _main(("sla", str(path), "--json", "--sla-ms", "1000", "--context", "16", "--output-budget", "4",
+    assert _main(("sla", str(path), "--admission-mode", "uncertified_structural_probe", "--json", "--sla-ms", "1000", "--context", "16", "--output-budget", "4",
                   "--max-sequences-per-dp", "1", "--budget-s", "30")) == 0
     result, _ = envelope(capsys, 0)
     assert result["payload"]["scenarios"][0]["feasible"] is True
@@ -513,6 +513,7 @@ def test_solve_stdout_only_evaluates_with_cold_cache(monkeypatch, tmp_path, caps
     monkeypatch.setenv("MINDIE_SIM_BUDGET_S", "30")
     assert _main((
         "solve", "--model", "qwen3-32b", "--hardware", "a5", "--deployment", "colocated",
+        "--admission-mode", "uncertified_structural_probe",
         "--num-devices", "1", "--layers", "1", "--prompt-tokens", "16", "--output-tokens", "4",
         "--kv-cache-dtype", "bf16", "--max-sequences-per-dp", "1", "--tpot-slo-ms", "1000",
         "--quant", "bf16", "--mtp-tokens", "0", "--jobs", "1", "--stdout-only",

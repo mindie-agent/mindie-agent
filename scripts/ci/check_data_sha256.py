@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSET_ROOTS = ("mindie_agent/sim/", "mindie_agent/profiler/")
-BASELINE_ASSET_COUNT = 73
+BASELINE_ASSET_COUNT = 79
 _MISMATCH_PATH_RE = re.compile(r"(?:asset seal mismatch at|Delta base digest mismatch at)\s+(\S+)")
 
 
@@ -193,8 +193,11 @@ def _reseal_abi_matrix_payload_sha256(repo: Path, asset_path: Path) -> tuple[str
         schema_version=schema,
         payload_sha256="",
     )
-    rendered = (json.dumps(plain_json_object(snapshot.to_dict()), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _write_bytes_atomic(asset_path, rendered)
+    sealed = plain_json_object(snapshot.to_dict())
+    # Preserve the published bytes when only object member order differs.
+    if json.dumps(raw, sort_keys=True) != json.dumps(sealed, sort_keys=True):
+        rendered = (json.dumps(sealed, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        _write_bytes_atomic(asset_path, rendered)
     return snapshot.device_arch, snapshot.payload_sha256
 
 

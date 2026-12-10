@@ -19,14 +19,17 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.ops import gemm_op
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.leaf_specs import COMPRESSION_PROJECTION_POOL_PASSES, CompressionPoolParams
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
     OpExecutionContract,
     OpLoweringContract,
     OpPointwiseContract,
     OpRecurrentContract,
     OpTokenWorkContract,
 )
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.structure_groups import declare_group, source_reference
@@ -36,15 +39,31 @@ from mindie_agent.sim.schema.json_codec import freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
     from mindie_agent.sim.schema.operators import OpSpec
 
+    class _DeclareRotary(Protocol):
+        def __call__(
+            self, builder: _CompressionBuilder, /, *, name: str, deps: Iterable[str],
+            tokens: int, heads: int, head_dim: int, rotary_width: int, inverse: bool = ...,
+        ) -> str: ...
+
+    class _PartialRotaryModule(Protocol):
+        declare: _DeclareRotary
+
+    class _PartialRotarySelection(Protocol):
+        @property
+        def module(self) -> _PartialRotaryModule: ...
+
     class _CompressionBuilder(Protocol):
         ops: list[OpSpec]
         prefix: str
         common: BuilderCoordinates
+        model: ModelSpec
 
         @property
         def quant(self) -> QuantSpec: ...
@@ -56,6 +75,11 @@ if TYPE_CHECKING:
             family: str = ..., dtype: str = ..., shape: Slot[tuple[int, ...]] = ...,
             vector_ops_override: Slot[float] = ..., read_bytes_override: Slot[float] = ...,
             write_bytes_override: Slot[float] = ...,
+        ) -> str: ...
+
+        def work(
+            self, name: str, deps: Iterable[str], shape: tuple[int, ...], *,
+            family: str, dtype: str, vector: float, read: float, write: float,
         ) -> str: ...
 
         def matrix(
@@ -118,10 +142,6 @@ V4_COMPRESSOR_NATIVE_OP = "torch.ops._C_ascend.compressor"
 CAST_VECTOR_OPS_PER_ELEMENT = 1
 
 
-ZERO_FILL_VECTOR_OPS_PER_ELEMENT = 1
-
-
-POOL_VECTOR_OPS_PER_ELEMENT = 6
 
 
 NORM_VECTOR_OPS_PER_ELEMENT = 5
@@ -232,6 +252,7 @@ def compressor(
     return_latent: Literal[False] = False, fused: bool = False, arch: str = "A5",
     tokens_by_view: Sequence[int] | None = None,
     shipping_available: Callable[[str, str], bool] | None = None,
+    partial_rotary: _PartialRotarySelection | None = None,
 ) -> str: ...
 
 
@@ -242,6 +263,7 @@ def compressor(
     return_latent: Literal[True], fused: bool = False, arch: str = "A5",
     tokens_by_view: Sequence[int] | None = None,
     shipping_available: Callable[[str, str], bool] | None = None,
+    partial_rotary: _PartialRotarySelection | None = None,
 ) -> tuple[str, str]: ...
 
 
@@ -252,6 +274,7 @@ def compressor(
     return_latent: bool, fused: bool = False, arch: str = "A5",
     tokens_by_view: Sequence[int] | None = None,
     shipping_available: Callable[[str, str], bool] | None = None,
+    partial_rotary: _PartialRotarySelection | None = None,
 ) -> str | tuple[str, str]: ...
 
 
@@ -261,6 +284,7 @@ def compressor(
     return_latent: bool = False, fused: bool = False, arch: str = "A5",
     tokens_by_view: Sequence[int] | None = None,
     shipping_available: Callable[[str, str], bool] | None = None,
+    partial_rotary: _PartialRotarySelection | None = None,
 ) -> str | tuple[str, str]:
     expansion, hidden = plan.compressor_width, model.hidden_size
     gated = plan.compress_ratio > 1
@@ -322,14 +346,11 @@ def compressor(
                 if completed_rows > 0 else 0
             )
             pool_write_bytes = (tokens + completed_rows) * width * act_bytes
-            pool_vec_ops = (
-                tokens * width * ZERO_FILL_VECTOR_OPS_PER_ELEMENT
-                + completed_rows * plan.compress_ratio * expansion * width * POOL_VECTOR_OPS_PER_ELEMENT
-            )
+            pool = CompressionPoolParams(completed_rows, plan.compress_ratio, width, expansion, tokens)
             pooled = b.vector(
                 name + "_pool", (projection, gates), tokens * expansion * width,
                 0,
-                vector_ops_override=Slot.of(pool_vec_ops),
+                shape=Slot.of((tokens, width)), vector_ops_override=Slot.of(pool.arithmetic()),
                 read_bytes_override=Slot.of(pool_read_bytes),
                 write_bytes_override=Slot.of(pool_write_bytes),
             )
@@ -337,6 +358,8 @@ def compressor(
             b.ops[-1] = replace(
                 op, quant=replace(op.quant, state_dtype=Slot.of(DTypeCode.FP32)),
                 execution=OpExecutionContract(
+                    attention=OpAttentionContract(valid_store_rows=Slot.of(completed_rows), compress_ratio=Slot.of(plan.compress_ratio)),
+                    kernels=Slot.of(KernelExecutionDeclarations(compression_pool=Slot.of(pool))),
                     lowering=OpLoweringContract(
                         native_kinds=(SymbolName("ZerosLike"), SymbolName("_pool_kernel")),
                         kernel=Slot.of(SymbolName("_pool_kernel")),
@@ -363,7 +386,7 @@ def compressor(
         else:
             pooled = b.vector(
                 name + "_pool", (projection, gates), tokens * expansion * width,
-                POOL_VECTOR_OPS_PER_ELEMENT,
+                COMPRESSION_PROJECTION_POOL_PASSES,
                 read_bytes_override=Slot.of((tokens + state_rows)
                                     * expansion * width * FP32_BYTES * KV_SCORE_PAIR_STREAMS
                                     + plan.compress_ratio * expansion * width * FP32_BYTES),
@@ -375,6 +398,10 @@ def compressor(
                 execution=OpExecutionContract(
                     lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(V4_COMPRESSOR_NATIVE_KIND))),
                     recurrent=OpRecurrentContract(state_write_bytes=Slot.of(float(state_bytes))),
+                    kernels=Slot.of(KernelExecutionDeclarations(compression_pool=Slot.of(
+                        CompressionPoolParams(tokens, plan.compress_ratio, width, expansion,
+                                              projection_passes=Slot.of(COMPRESSION_PROJECTION_POOL_PASSES)),
+                    ))),
                 ),
                 provenance=OpaqueProvenance.from_diagnostic("ape_dtype", "fp32"),
             )
@@ -399,15 +426,22 @@ def compressor(
     rotated = normalized
     if do_rope:
         rope_dim = plan.qk_rope_head_dim
-        rotated = b.vector(
-            name + "_rotary", (normalized,), rotary_rows * rope_dim,
-            ROTARY_VECTOR_OPS_PER_ELEMENT,
-            family="rotary", shape=Slot.of((rotary_rows, width)),
-            read_bytes_override=Slot.of(rotary_rows * (
-                rope_dim * act_bytes
-                + rope_dim * FP32_BYTES * ROPE_TRIG_TABLES)),
-            write_bytes_override=Slot.of(rotary_rows * rope_dim * act_bytes),
-        )
+        if partial_rotary is not None and act_dtype == "bf16":
+            declare_rotary: _DeclareRotary = partial_rotary.module.declare
+            rotated = declare_rotary(
+                b, name=name + "_rotary", deps=(normalized,), tokens=rotary_rows,
+                heads=1, head_dim=width, rotary_width=rope_dim,
+            )
+        else:
+            rotated = b.vector(
+                name + "_rotary", (normalized,), rotary_rows * rope_dim,
+                ROTARY_VECTOR_OPS_PER_ELEMENT,
+                family="rotary", shape=Slot.of((rotary_rows, width)),
+                read_bytes_override=Slot.of(rotary_rows * (
+                    rope_dim * act_bytes
+                    + rope_dim * FP32_BYTES * ROPE_TRIG_TABLES)),
+                write_bytes_override=Slot.of(rotary_rows * rope_dim * act_bytes),
+            )
     raw_members = [op_id for op_id in (input_cast, projection, gates, pooled, ring_update, normalized, rotated)
                    if op_id is not None]
     members = tuple({op_id: None for op_id in raw_members})

@@ -38,6 +38,7 @@ from math import isfinite
 from pathlib import Path
 from typing import NotRequired, Protocol, TypeAlias, TypedDict, TypeVar
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.sim.hardware_derivation import EfficiencyCurve
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
@@ -392,6 +393,7 @@ class _SkuWork:
     output_budget: int
     scenario: _SlaScenario | None
     sensitivity: str
+    admission_mode: SimulationAdmissionMode
     base_b_hint: int = 1
 
 
@@ -434,7 +436,7 @@ def _evaluate_sku(payload: _SkuWork) -> _SkuRow:
     step_tokens, step_seqs = _step_geometry(parsed, geometry, phase=payload.phase)
     request = StepRequest(
         phase=payload.phase, tokens=step_tokens, context=geometry["context"],
-        sequences=step_seqs, scope=payload.scope,
+        sequences=step_seqs, scope=payload.scope, admission_mode=payload.admission_mode,
     )
     spine = CanonicalOriginSpine(parsed)
     invocation = spine.resolve_invocation(request)
@@ -487,7 +489,7 @@ def _size_sla(parsed: Case, payload: _SkuWork, sla_ms: float) -> SlaSizingReport
         tokens_per_seq=geometry["query_tokens_per_sequence"],
         max_sequences_per_dp=payload.max_batch, phase=payload.phase,
         output_budget=payload.output_budget, scope=payload.scope, scenarios=[payload.scenario],
-        sensitivity=payload.sensitivity, jobs=1, base_b_hint=payload.base_b_hint,
+        sensitivity=payload.sensitivity, jobs=1, base_b_hint=payload.base_b_hint, admission_mode=payload.admission_mode,
     )
 
 
@@ -624,6 +626,7 @@ def compare_skus(
     deadline: Deadline | None = None,
     c11_active: bool | None = None,
     progress_cb: Callable[[int, int, int], None] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     **compose_options: _ComposeValue,
 ) -> dict[str, PlainJsonValue]:
     """Compare ``>= 2`` SKUs under identical model and deployment geometry."""
@@ -667,6 +670,7 @@ def compare_skus(
     base_kwargs, base_post_parallel = _extract_compose_and_parallel(
         compose_options, strict=True,
     )
+    base_kwargs["admission_mode"] = admission_mode
     if quant is not None:
         base_kwargs["quant"] = quant
     resolved: list[tuple[str, dict[str, JsonTree], dict[str, int]]] = []
@@ -690,7 +694,7 @@ def compare_skus(
     tasks = [
         (_evaluate_sku, _SkuWork(
             label, idx, case_dict, sku_geom, step_phase, step_scope, sla_ms if scenarios else None,
-            max_batch, output_budget, scenarios[0] if scenarios else None, sensitivity,
+            max_batch, output_budget, scenarios[0] if scenarios else None, sensitivity, admission_mode,
         ), deadline)
         for idx, (label, case_dict, sku_geom) in enumerate(resolved)
     ]
@@ -718,7 +722,7 @@ def compare_skus(
             follow_tasks = [
                 (_evaluate_scenario, _SkuWork(
                     label, idx, case_dict, sku_geom, step_phase, step_scope, sla_ms,
-                    max_batch, output_budget, scenario, sensitivity, reports_by_index[idx]["base_b_hint"],
+                    max_batch, output_budget, scenario, sensitivity, admission_mode, reports_by_index[idx]["base_b_hint"],
                 ), deadline)
                 for idx, (label, case_dict, sku_geom) in enumerate(resolved)
                 if idx in reports_by_index

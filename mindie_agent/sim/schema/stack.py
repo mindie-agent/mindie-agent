@@ -22,9 +22,9 @@
   with unique ``producer_key`` ownership. ``plan_iteration`` preserves one-step
   live scheduling semantics returning ``IterationPlan | WaitForEvent | SchedulerDone``.
   ``PostAcceptCommitSpec`` requires strictly advancing published state versions.
-[Timeouts & Locks] Pure immutable metadata validation and deterministic hashing;
-  no I/O or locks.
-[Side-Effect Policy] Zero global state or input mutation.
+[Timeouts & Locks] Immutable metadata validation and deterministic hashing;
+  the certification ledger loader reads one local JSON file.
+[Side-Effect Policy] Cache verified ledger snapshots by payload content.
 """
 from __future__ import annotations
 
@@ -38,9 +38,29 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol, TypeAlias, TypedDict, runtime_checkable
 
+from mindie_agent.contracts.stage_e_admission import (
+    ARCHIVED_A2_SKUS,
+    STAGE_E_ACTIVE_SKUS,
+    STAGE_E_CANONICAL_QUANT_CLASSES,
+    STAGE_E_OFFICIAL_TRACK_PINS,
+    UNSUPPORTED_EFFECTIVE_QUANT_CLASSES,
+    AdmissionCommitment,
+    CertificationScope,
+    CertificationStatus,
+    FiveTupleKey,
+    ProvenanceTier,
+    SimulationAdmissionMode,
+    StackReleasePin,
+    is_archived_a2_sku,
+    is_supported_effective_quant_class,
+    is_valid_nonzero_sha256,
+)
+from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.cache_abi import CachePlacementRule as CachePlacementRule
 from mindie_agent.sim.ir.cache_abi import CachePlaneABI as CachePlaneABI
 from mindie_agent.sim.ir.cache_abi import CacheStateABI as CacheStateABI
+from mindie_agent.sim.ir.op_enums import parse_deployment_role, parse_execution_phase
 from mindie_agent.sim.ir.stack_protocol import ServingStackAdapter, StackHookRegistry
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
@@ -61,9 +81,20 @@ from .checkpoint import (
 from .common import ModelingError, _text, dtype_bytes
 from .datapath import SourceRef
 from .hardware import Hardware
-from .json_codec import FrozenJsonValue, freeze_json_pairs
-from .json_wire import WireEncoder, encode_json, normalize_json, project_json, slot_wire_value
+from .json_codec import FrozenJsonValue, declared_field, freeze_json_pairs
+from .json_wire import (
+    WireEncoder,
+    decode_json_object,
+    encode_json,
+    is_wire_null,
+    normalize_json,
+    project_json,
+    slot_wire_value,
+    wire_array,
+    wire_mapping,
+)
 from .model import LayerPlan, ModelSpec
+from .model_types import LayerSequence
 from .operators import (
     KERNEL_READINESS_VALUES,
     OWNER_KINDS,
@@ -80,6 +111,10 @@ STACK_ADAPTER_PROTOCOL_VERSION = "mindie-sim.stack-adapter/1"
 INDEX_KERNEL_BLOCK_ALIGN = 16
 INDEX_KERNEL_BLOCK_MAX = 1024
 DEFAULT_INDEX_KERNEL_BLOCK_SIZE = 128
+_FIVE_TUPLE_LEDGER_SCHEMA = "mindie-sim.five-tuple-ledger/1"
+_FIVE_TUPLE_LEDGER_VERSION = 1
+_CERTIFICATION_CLEAN_MAX_APE_PCT = 6.0
+_CERTIFICATION_OOD_MAX_APE_PCT = 12.0
 
 WorkloadDomain = Literal["llm", "vlm", "diffusion", "custom"]
 WORKLOAD_DOMAINS: frozenset[WorkloadDomain] = frozenset({"llm", "vlm", "diffusion", "custom"})
@@ -210,6 +245,9 @@ PD_TRANSFER_MODES: frozenset[PdTransferMode] = frozenset({"blocking", "layerwise
 
 PdTransportKind = Literal["direct_d2d", "pooled_dram", "pooled_ssd"]
 PD_TRANSPORT_KINDS: frozenset[PdTransportKind] = frozenset({"direct_d2d", "pooled_dram", "pooled_ssd"})
+PdConnectorProtocol = Literal["v1", "v2"]
+PdTransportPath = Literal["ubmem", "roce"]
+PdReleasePolicy = Literal["transfer_complete", "ack", "delayed_free"]
 
 PreemptionPolicy = Literal["recompute", "swap", "reject"]
 PREEMPTION_POLICIES = frozenset({"recompute", "swap", "reject"})
@@ -268,6 +306,315 @@ def _freeze_pairs(raw: StackPairs, code: str) -> StackPairs:
 def _sha256_payload(payload: JsonObject) -> str:
     encoded = encode_json(payload, ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class FiveTupleLedgerEntry:
+    status: CertificationStatus
+    family: str
+    model_checkpoint_fingerprint: str
+    effective_quant_class: str
+    hw_sku: str
+    stack_pin_and_cann: str
+    scope: CertificationScope | None
+    pool_entry_id: str
+    receipt_signature_sha256: str
+    clean_sample_count: int
+    clean_max_ape_pct: float
+    ood_sample_count: int
+    ood_max_ape_pct: float
+    clock_basis: str
+    metric: str
+    lock_reason: str = ""
+
+    def _identity(self) -> tuple[str, str, str, str, str]:
+        return self.family, self.model_checkpoint_fingerprint, self.effective_quant_class, self.hw_sku, self.stack_pin_and_cann
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, CertificationStatus) or not all(part.strip() for part in self._identity()):
+            raise ModelingError("five_tuple_ledger_invalid_identity")
+        if self.receipt_signature_sha256 and not is_valid_nonzero_sha256(self.receipt_signature_sha256):
+            raise ModelingError("five_tuple_ledger_invalid_receipt_signature_sha256")
+        if self.scope is not None and not isinstance(self.scope, CertificationScope):
+            raise ModelingError("five_tuple_ledger_invalid_scope")
+        if self.status == CertificationStatus.LOCKED and not self.lock_reason.strip():
+            raise ModelingError("five_tuple_ledger_lock_reason_required")
+        if self.status == CertificationStatus.CERTIFIED and not (
+            is_supported_effective_quant_class(self.effective_quant_class)
+            and not is_archived_a2_sku(self.hw_sku)
+            and isinstance(self.scope, CertificationScope)
+            and self.pool_entry_id.strip()
+            and self.receipt_signature_sha256
+            and type(self.clean_sample_count) is int and self.clean_sample_count >= 1
+            and not isinstance(self.clean_max_ape_pct, bool)
+            and 0 <= self.clean_max_ape_pct <= _CERTIFICATION_CLEAN_MAX_APE_PCT
+            and type(self.ood_sample_count) is int and self.ood_sample_count >= 1
+            and not isinstance(self.ood_max_ape_pct, bool)
+            and 0 <= self.ood_max_ape_pct <= _CERTIFICATION_OOD_MAX_APE_PCT
+            and self.clock_basis.strip()
+            and self.metric.strip()
+        ):
+            raise ModelingError("five_tuple_ledger_certification_evidence_invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class SealedFiveTupleLedger:
+    schema: str
+    ledger_version: int
+    ledger_sha256: str
+    entries: tuple[FiveTupleLedgerEntry, ...]
+
+    def __post_init__(self) -> None:
+        if self.schema != _FIVE_TUPLE_LEDGER_SCHEMA or self.ledger_version != _FIVE_TUPLE_LEDGER_VERSION:
+            raise ModelingError("five_tuple_ledger_unsupported_schema")
+        if not is_valid_nonzero_sha256(self.ledger_sha256):
+            raise ModelingError("five_tuple_ledger_invalid_sha256")
+        if len({(entry._identity(), entry.scope) for entry in self.entries}) != len(self.entries):
+            raise ModelingError("five_tuple_ledger_duplicate_key")
+
+
+def _ledger_string(row: JsonObject, key: str) -> str:
+    value = row[key]
+    if not isinstance(value, str):
+        raise ModelingError(f"five_tuple_ledger_expected_string:{key}")
+    return value
+
+
+def _ledger_int(value: JsonValue, key: str) -> int:
+    if type(value) is not int:
+        raise ModelingError(f"five_tuple_ledger_expected_integer:{key}")
+    return value
+
+
+def _ledger_ape(row: JsonObject, key: str) -> float:
+    value = row[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ModelingError(f"five_tuple_ledger_invalid_ape:{key}")
+    return float(value)
+
+
+def _ledger_bounds(row: JsonObject, key: str) -> tuple[int, int]:
+    values = wire_array(row[key], f"five_tuple_ledger_invalid_range:{key}")
+    if len(values) != 2:
+        raise ModelingError(f"five_tuple_ledger_invalid_range:{key}")
+    return _ledger_int(values[0], key), _ledger_int(values[1], key)
+
+
+def _decode_certification_scope(value: JsonValue) -> CertificationScope | None:
+    if is_wire_null(value):
+        return None
+    row = wire_mapping(value, "five_tuple_ledger_invalid_scope")
+    phase = row["phase"]
+    match phase:
+        case "prefill" | "decode" | "mixed":
+            pass
+        case _:
+            raise ModelingError("five_tuple_ledger_invalid_phase")
+    flags = wire_array(row["feature_flags"], "five_tuple_ledger_invalid_feature_flags")
+    if not all(isinstance(flag, str) for flag in flags):
+        raise ModelingError("five_tuple_ledger_invalid_feature_flags")
+    return CertificationScope(
+        parallel_topology=_ledger_string(row, "parallel_topology"), phase=phase,
+        capture_mode=_ledger_string(row, "capture_mode"),
+        feature_flags=tuple(flag for flag in flags if isinstance(flag, str)),
+        verified_layers=_ledger_int(row["verified_layers"], "verified_layers"),
+        batch_range=_ledger_bounds(row, "batch_range"),
+        context_len_range=_ledger_bounds(row, "context_len_range"),
+        decode_len_range=_ledger_bounds(row, "decode_len_range"),
+        prefill_len_range=_ledger_bounds(row, "prefill_len_range") if "prefill_len_range" in row else (0, 0),
+    )
+
+
+def _decode_five_tuple_entry(value: JsonValue) -> FiveTupleLedgerEntry:
+    row = wire_mapping(value, "five_tuple_ledger_invalid_entry")
+    return FiveTupleLedgerEntry(
+        status=CertificationStatus(_ledger_string(row, "status")),
+        family=_ledger_string(row, "family"),
+        model_checkpoint_fingerprint=_ledger_string(row, "model_checkpoint_fingerprint"),
+        effective_quant_class=_ledger_string(row, "effective_quant_class"),
+        hw_sku=_ledger_string(row, "hw_sku"),
+        stack_pin_and_cann=_ledger_string(row, "stack_pin_and_cann"),
+        scope=_decode_certification_scope(row["scope"]) if "scope" in row else None,
+        pool_entry_id=_ledger_string(row, "pool_entry_id"),
+        receipt_signature_sha256=_ledger_string(row, "receipt_signature_sha256"),
+        clean_sample_count=_ledger_int(row["clean_sample_count"], "clean_sample_count"),
+        clean_max_ape_pct=_ledger_ape(row, "clean_max_ape_pct"),
+        ood_sample_count=_ledger_int(row["ood_sample_count"], "ood_sample_count"),
+        ood_max_ape_pct=_ledger_ape(row, "ood_max_ape_pct"),
+        clock_basis=_ledger_string(row, "clock_basis"),
+        metric=_ledger_string(row, "metric"),
+        lock_reason=_ledger_string(row, "lock_reason") if "lock_reason" in row else "",
+    )
+
+
+def load_five_tuple_ledger(path: Path | None = None) -> SealedFiveTupleLedger:
+    """Return the verified ledger snapshot for the current file contents."""
+    source = path if path is not None else Path(__file__).parents[1] / "_data/certification/five_tuple_ledger.json"
+    try:
+        return _load_five_tuple_snapshot(source.read_text(encoding="utf-8"))
+    except TimeoutError:
+        raise
+    except (OSError, KeyError, ValueError, OverflowError) as exc:
+        raise ModelingError(f"five_tuple_ledger_load_failed:{source}:{exc}") from exc
+
+
+@_bounded_lru_cache(maxsize=16)
+def _load_five_tuple_snapshot(raw: str) -> SealedFiveTupleLedger:
+    """Verify an immutable payload snapshot, excluding its digest field from the seal."""
+    payload = decode_json_object(raw)
+    digest = _ledger_string(payload, "payload_sha256")
+    del payload["payload_sha256"]
+    if not is_valid_nonzero_sha256(digest) or digest != _sha256_payload(payload):
+        raise ModelingError("five_tuple_ledger_seal_mismatch")
+    schema = _ledger_string(payload, "schema")
+    version = _ledger_int(payload["ledger_version"], "ledger_version")
+    rows = wire_array(payload["entries"], "five_tuple_ledger_invalid_entries")
+    return SealedFiveTupleLedger(schema, version, digest, tuple(map(_decode_five_tuple_entry, rows)))
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionDecision:
+    status: CertificationStatus
+    provenance_tier: ProvenanceTier
+    admission_mode: SimulationAdmissionMode
+    five_tuple_key: FiveTupleKey
+    scope_sha256: str
+    ledger_sha256: str
+    reason: str
+    matched_pool_entry_id: str = ""
+
+
+def _scope_covers(certified: CertificationScope, requested: CertificationScope) -> bool:
+    return all(
+        certified.contains_workload(
+            requested.batch_range[edge], requested.context_len_range[edge], requested.decode_len_range[edge],
+            requested.phase, requested.capture_mode, requested.parallel_topology,
+            requested.feature_flags, requested.verified_layers, prefill_len=requested.prefill_len_range[edge],
+        )
+        for edge in (0, 1)
+    )
+
+
+_OFFICIAL_STACK_AND_CANN_PINS = frozenset(
+    f"{pin.value}+{version}" for pin, version in STAGE_E_OFFICIAL_TRACK_PINS.items()
+)
+
+
+def evaluate_five_tuple_admission(
+    key: FiveTupleKey, *, admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    runtime_stack: str = "", ledger: SealedFiveTupleLedger | None = None,
+) -> AdmissionDecision:
+    """Evaluate the exact workload identity against the sealed shipping evidence."""
+    if not isinstance(admission_mode, SimulationAdmissionMode):
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{admission_mode!r}")
+    scope_sha256 = key.scope.scope_sha256()
+    probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+    locked = CertificationStatus.LOCKED
+    if runtime_stack == StackReleasePin.IDEAL_TARGET.value:
+        return AdmissionDecision(
+            locked, ProvenanceTier.THEORETICAL_UPPER_BOUND, probe, key, scope_sha256,
+            ledger.ledger_sha256 if ledger is not None else "", "ideal_target",
+        )
+
+    shipping = admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING
+    if is_archived_a2_sku(key.hw_sku):
+        if shipping:
+            raise ModelingError(f"legacy_a2_archived_not_certified:{key.family}:{key.hw_sku}")
+        return AdmissionDecision(
+            CertificationStatus.LEGACY_A2_ARCHIVED, ProvenanceTier.LEGACY_A2_ARCHIVED, probe,
+            key, scope_sha256, ledger.ledger_sha256 if ledger is not None else "", "legacy_a2_archived",
+        )
+
+    sealed = ledger if ledger is not None else load_five_tuple_ledger()
+    reason = "unsupported_effective_quant_class"
+    if shipping and key.stack_pin_and_cann not in _OFFICIAL_STACK_AND_CANN_PINS:
+        raise ModelingError(f"five_tuple_not_certified:{key.family}:{key.hw_sku}:exact_cann_patch_required")
+    if is_supported_effective_quant_class(key.effective_quant_class):
+        identity = key.family, key.model_checkpoint_fingerprint, key.effective_quant_class, key.hw_sku, key.stack_pin_and_cann
+        reason = "five_tuple_missing"
+        for entry in sealed.entries:
+            if entry._identity() != identity:
+                continue
+            if entry.status == CertificationStatus.CERTIFIED and entry.scope is not None:
+                if _scope_covers(entry.scope, key.scope):
+                    return AdmissionDecision(
+                        entry.status, ProvenanceTier.SEALED_SIMULATION if shipping else ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE,
+                        admission_mode, key, scope_sha256, sealed.ledger_sha256, "certified_scope_match", entry.pool_entry_id,
+                    )
+                reason = "scope_not_covered"
+            elif reason == "five_tuple_missing" and (entry.scope is None or _scope_covers(entry.scope, key.scope)):
+                reason = entry.lock_reason or "five_tuple_locked"
+    if shipping:
+        raise ModelingError(f"five_tuple_not_certified:{key.family}:{key.hw_sku}:{key.effective_quant_class}:{reason}")
+    return AdmissionDecision(
+        locked, ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE, probe, key, scope_sha256, sealed.ledger_sha256, reason,
+    )
+
+
+class _AdmissionCommitment(Protocol):
+    @property
+    def provenance_tier(self) -> ProvenanceTier: ...
+
+    @property
+    def admission_mode(self) -> SimulationAdmissionMode: ...
+
+    @property
+    def five_tuple_key(self) -> Slot[FiveTupleKey]: ...
+
+    @property
+    def scope_sha256(self) -> str: ...
+
+    @property
+    def ledger_sha256(self) -> str: ...
+
+
+def validate_admission_commitment(commitment: _AdmissionCommitment, *, stack_id: str) -> None:
+    if commitment.provenance_tier == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+    if not commitment.five_tuple_key.present:
+        raise ModelingError("stage_e_admission_key_required")
+    key = commitment.five_tuple_key.value
+    if (stack_id == StackReleasePin.IDEAL_TARGET.value) != (key.stack_pin_and_cann == StackReleasePin.IDEAL_TARGET.value):
+        raise ModelingError("stage_e_admission_stack_mismatch")
+    ledger = load_five_tuple_ledger()
+    if commitment.ledger_sha256 != ledger.ledger_sha256 or commitment.scope_sha256 != key.scope.scope_sha256():
+        raise ModelingError("stage_e_admission_seal_mismatch")
+    decision = evaluate_five_tuple_admission(key, admission_mode=commitment.admission_mode,
+                                             runtime_stack=stack_id, ledger=ledger)
+    if (commitment.admission_mode, commitment.provenance_tier) != (decision.admission_mode, decision.provenance_tier):
+        raise ModelingError("stage_e_admission_provenance_mismatch")
+
+
+@_bounded_lru_cache(maxsize=64)
+def _checkpoint_layer_sha256(plans: IdentityKey[LayerSequence[LayerPlan]]) -> str:
+    return _sha256_payload({"layers": [plan.to_dict() for plan in plans.value]})
+
+
+def compute_model_checkpoint_fingerprint(model: ModelSpec) -> str:
+    """Hash model dimensions and native layer structure independently of the stack pin."""
+    schedule = _checkpoint_layer_sha256(IdentityKey(model.layer_plans))
+    architecture = declared_field(model.catalog_facts, "model_type")
+    if not architecture.present:
+        architecture = declared_field(model.metadata, "source_model_type")
+    return _sha256_payload({
+        "schema": "mindie-sim.model-checkpoint-fingerprint/1",
+        "architecture": architecture.value_or(model.attention),
+        "attention": model.attention,
+        "ffn": model.ffn,
+        "num_layers": model.layers,
+        "body_layers": model.body_layers,
+        "hidden_size": model.hidden_size,
+        "num_heads": model.num_heads,
+        "num_kv_heads": model.num_kv_heads,
+        "head_dim": model.head_dim,
+        "intermediate_size": model.intermediate_size,
+        "moe_intermediate_size": model.moe_intermediate_size,
+        "num_routed_experts": model.num_experts,
+        "num_shared_experts": model.num_shared_experts,
+        "num_active_experts": model.top_k,
+        "vocab_size": model.vocab_size,
+        "layer_schedule_sha256": schedule,
+    })
 
 
 @dataclass(frozen=True, slots=True)
@@ -1067,11 +1414,18 @@ class _PdKvTransferSpecFields:
     conversion_recipe_id: str = ""
     last_reader_event: str = ""
     pooled_tier_policy: StackPairs = ()
+    protocol: PdConnectorProtocol | None = None
+    transport_path: PdTransportPath | None = None
+    release_policy: PdReleasePolicy = "transfer_complete"
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class PdKvTransferSpec(_PdKvTransferSpecFields):
-    """Explicit disaggregated KV/state handoff schedule (blocking or layerwise overlap)."""
+    """Explicit disaggregated KV/state handoff schedule (blocking or layerwise overlap).
+
+    The protocol versions correspond to MooncakeConnectorV1 and MooncakeConnectorV2.
+    Stack adapters map their connector names to the canonical version at ingress.
+    """
 
     def __init__(
         self,
@@ -1086,11 +1440,25 @@ class PdKvTransferSpec(_PdKvTransferSpecFields):
         conversion_recipe_id: str = "",
         last_reader_event: str = "",
         pooled_tier_policy: StackPairs = (),
+        *,
+        protocol: PdConnectorProtocol | None = None,
+        transport_path: PdTransportPath | None = None,
+        release_policy: PdReleasePolicy | None = None,
     ) -> None:
         if mode not in PD_TRANSFER_MODES:
             raise ModelingError(f"pd_transfer_mode_invalid:{mode!r}")
         if transport not in PD_TRANSPORT_KINDS:
             raise ModelingError(f"pd_transfer_transport_invalid:{transport!r}")
+        if protocol not in (None, "v1", "v2"):
+            raise ModelingError(f"pd_transfer_protocol_invalid:{protocol!r}")
+        if transport_path not in (None, "ubmem", "roce"):
+            raise ModelingError(f"pd_transfer_transport_path_invalid:{transport_path!r}")
+        if release_policy is None:
+            release_policy = "ack" if protocol is not None else "transfer_complete"
+        if (release_policy not in ("transfer_complete", "ack", "delayed_free")
+                or (protocol is None) != (release_policy == "transfer_complete")
+                or (release_policy == "delayed_free" and protocol != "v1")):
+            raise ModelingError(f"pd_transfer_release_policy_invalid:{release_policy!r}")
         source_pool_id = _req_str(source_pool_id, "pd_transfer_source_pool_required")
         dest_pool_id = _req_str(dest_pool_id, "pd_transfer_dest_pool_required")
         edges = tuple(layer_edges)
@@ -1107,6 +1475,7 @@ class PdKvTransferSpec(_PdKvTransferSpecFields):
             layer_edges=layer_edges, route=route, receive_credits=receive_credits,
             conversion_required=conversion_required, conversion_recipe_id=conversion_recipe_id,
             last_reader_event=last_reader_event, pooled_tier_policy=pooled_tier_policy,
+            protocol=protocol, transport_path=transport_path, release_policy=release_policy,
         )
 
     def wire_fields(self, encode: WireEncoder) -> JsonObject:
@@ -1122,6 +1491,9 @@ class PdKvTransferSpec(_PdKvTransferSpecFields):
             "conversion_recipe_id": encode(self.conversion_recipe_id),
             "last_reader_event": encode(self.last_reader_event),
             "pooled_tier_policy": encode(self.pooled_tier_policy),
+            **({"protocol": encode(self.protocol), "release_policy": encode(self.release_policy)}
+               if self.protocol is not None else {}),
+            **({"transport_path": encode(self.transport_path)} if self.transport_path is not None else {}),
         }
 
 
@@ -1943,6 +2315,9 @@ class _StackLoweringPlanFields:
     track_spec: Slot[StackTrackSpec] = EMPTY_SLOT
 
 
+_DEFAULT_SCHEDULING = SchedulingContract()
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class StackLoweringPlan(_StackLoweringPlanFields):
     """Frozen effective lowering and scheduling directives injected into Core PredictionSpine."""
@@ -1956,7 +2331,7 @@ class StackLoweringPlan(_StackLoweringPlanFields):
         allowed_rewrite_classes: frozenset[KernelReadiness] = frozenset({"shipping"}),
         allowed_rewrite_tracks: tuple[RewriteTrack, ...] = ("config",),
         allowed_framework_rewrites: tuple[FrameworkRewriteKind, ...] = (),
-        scheduling: SchedulingContract = SchedulingContract(),
+        scheduling: SchedulingContract = _DEFAULT_SCHEDULING,
         tensor_layouts: tuple[tuple[str, str, str], ...] = (),
         binding_origins: tuple[tuple[str, str], ...] = (),
         collective_policy: StackPairs = (),
@@ -2471,10 +2846,15 @@ def _cache_dtype(tag: str, native_dtype: str) -> str:
     raise ModelingError(f"unknown_checkpoint_cache_tag:{tag}")
 
 
+def validate_checkpoint_cache_tags(checkpoint: CheckpointQuantMap, native_dtype: str) -> None:
+    for tag in checkpoint.cache_rule.declared_tags:
+        _cache_dtype(tag.strip().upper(), native_dtype)
+
+
 def _plane(name: str, kind: CachePlaneKind, axes: tuple[str, ...], shape: tuple[int, ...],
-           dtype: str, frequency: AllocationFrequency, *, group_axes: tuple[int, ...] = (),
+           dtype: str | DTypeCode, frequency: AllocationFrequency, *, group_axes: tuple[int, ...] = (),
            group_extents: tuple[int, ...] = ()) -> CachePlaneABI:
-    return CachePlaneABI(name, kind, axes, shape, shape, dtype, allocation_frequency=frequency,
+    return CachePlaneABI(name, kind, axes, shape, shape, parse_dtype_code(dtype), allocation_frequency=frequency,
                          write_trigger="load" if frequency in {"checkpoint", "layer"} else "append",
                          group_axes=group_axes, group_extents=group_extents)
 
@@ -2491,15 +2871,15 @@ def _mxfp8_page(heads: int, block: int, kd: int, vd: int) -> tuple[CachePlaneABI
     vc = _MX_V_SCALE_NZ_DIM_FRAG
     planes = (
         CachePlaneABI("k_payload", "payload", ("head", "token", "dim"), (heads, block, kd),
-                      (heads, kd // frag, block, frag), "fp8_e4m3", layout="PA_NZ", alignment=frag),
+                      (heads, kd // frag, block, frag), DTypeCode.FP8_E4M3, layout="PA_NZ", alignment=frag),
         CachePlaneABI("k_scale", "scale", ("head", "token", "group"), (heads, block, kd // group),
-                      (heads, block // kt, kd // (group * pair), kt, pair), "e8m0", layout="PA_NZ",
-                      group_axes=(2,), group_extents=(group,), scale_dtype="e8m0", alignment=kt),
+                      (heads, block // kt, kd // (group * pair), kt, pair), DTypeCode.FP8_E8M0, layout="PA_NZ",
+                      group_axes=(2,), group_extents=(group,), scale_dtype=DTypeCode.FP8_E8M0, alignment=kt),
         CachePlaneABI("v_payload", "payload", ("head", "token", "dim"), (heads, block, vd),
-                      (heads, vd // frag, block, frag), "fp8_e4m3", layout="PA_NZ", alignment=frag),
+                      (heads, vd // frag, block, frag), DTypeCode.FP8_E4M3, layout="PA_NZ", alignment=frag),
         CachePlaneABI("v_scale", "scale", ("head", "dim", "block_group"), (heads, vd, block // group),
-                      (heads, vd // vc, block // (group * pair), vc, pair), "e8m0", layout="PA_NZ",
-                      group_axes=(2,), group_extents=(group,), scale_dtype="e8m0", alignment=vc,
+                      (heads, vd // vc, block // (group * pair), vc, pair), DTypeCode.FP8_E8M0, layout="PA_NZ",
+                      group_axes=(2,), group_extents=(group,), scale_dtype=DTypeCode.FP8_E8M0, alignment=vc,
                       write_trigger="page_reassign"),
     )
     offset = 0
@@ -2655,7 +3035,7 @@ def _resolve_recurrent_cache_abi(
         logical_axes=("head", "k_dim", "v_dim"),
         logical_shape=(local_heads, k_dim, v_dim),
         physical_shape=(local_heads, k_dim, v_dim),
-        dtype=rec_dtype,
+        dtype=parse_dtype_code(rec_dtype),
         layout="ND",
         allocation_frequency="request_slot",
         write_trigger="accepted_commit",
@@ -2674,7 +3054,7 @@ def _resolve_recurrent_cache_abi(
                 logical_axes=("channel", "history_slot"),
                 logical_shape=(local_conv_w, history_slots),
                 physical_shape=(local_conv_w, history_slots),
-                dtype=conv_dtype,
+                dtype=parse_dtype_code(conv_dtype),
                 layout="ND",
                 offset_in_page=rec_bytes,
                 allocation_frequency="request_slot",
@@ -2691,8 +3071,8 @@ def _resolve_recurrent_cache_abi(
         component_role="recurrent_state",
         producer_key=f"{scope}.l{native_id}.recurrent_state",
         planes=planes,
-        phase=phase,
-        deployment_role=role,
+        phase=parse_execution_phase(phase),
+        deployment_role=parse_deployment_role(role),
         checkpoint_digest=ckpt_digest,
         recipe_abi_id=f"{attn}_recurrent_state",
         history_slots=history_slots,
@@ -2896,6 +3276,8 @@ def resolve_checkpoint_cache_abis(
     kv_abis = []
     idx_abis = []
     rec_abis = []
+    resolved_phase = parse_execution_phase(phase)
+    resolved_role = parse_deployment_role(role)
     for plan in layers:
         scope = _cache_scope(plan)
         native = native_ids[scope, plan.index]
@@ -2931,7 +3313,7 @@ def resolve_checkpoint_cache_abis(
             for component in components:
                 shared = () if component == "window_kv" else tuple(consumers.get((scope, native, "kv"), ()))
                 kv_abis.append(CacheStateABI(
-                    scope=scope, native_layer=native, phase=phase, deployment_role=role,
+                    scope=scope, native_layer=native, phase=resolved_phase, deployment_role=resolved_role,
                     checkpoint_digest=digest, kv_block_size=block, kernel_block_size=block,
                     cp_interleave_size=interleave, placement=placement,
                     component_role=component, producer_key=f"{scope}.l{native}.{component}",
@@ -2946,7 +3328,7 @@ def resolve_checkpoint_cache_abis(
                 else (rule.index_tag_for_layer(Slot.of(native), scope=scope).strip() or fallback_idx).upper()
             )
             idx_abis.append(CacheStateABI(
-                scope=scope, native_layer=native, phase=phase, deployment_role=role,
+                scope=scope, native_layer=native, phase=resolved_phase, deployment_role=resolved_role,
                 checkpoint_digest=digest, kv_block_size=block, kernel_block_size=idx_kernel_block,
                 cp_interleave_size=interleave, placement=placement,
                 component_role="index_k", producer_key=f"{scope}.l{native}.index_k",
@@ -2960,6 +3342,26 @@ def resolve_checkpoint_cache_abis(
 
 
 __all__ = [
+    "ARCHIVED_A2_SKUS",
+    "STAGE_E_ACTIVE_SKUS",
+    "STAGE_E_CANONICAL_QUANT_CLASSES",
+    "STAGE_E_OFFICIAL_TRACK_PINS",
+    "UNSUPPORTED_EFFECTIVE_QUANT_CLASSES",
+    "AdmissionCommitment",
+    "AdmissionDecision",
+    "CertificationScope",
+    "CertificationStatus",
+    "FiveTupleKey",
+    "FiveTupleLedgerEntry",
+    "ProvenanceTier",
+    "SealedFiveTupleLedger",
+    "SimulationAdmissionMode",
+    "StackReleasePin",
+    "compute_model_checkpoint_fingerprint",
+    "evaluate_five_tuple_admission",
+    "is_archived_a2_sku",
+    "is_supported_effective_quant_class",
+    "load_five_tuple_ledger",
     "DEFAULT_INDEX_KERNEL_BLOCK_SIZE",
     "INDEX_KERNEL_BLOCK_ALIGN",
     "INDEX_KERNEL_BLOCK_MAX",
@@ -3014,9 +3416,12 @@ __all__ = [
     "ManifestBindingState",
     "MemoryTier",
     "PdKvTransferSpec",
+    "PdConnectorProtocol",
     "PdLayerTransferEdge",
     "PdTransferMode",
     "PdTransportKind",
+    "PdTransportPath",
+    "PdReleasePolicy",
     "PiecewiseSplitPoint",
     "PostAcceptCommitSpec",
     "PreemptionPolicy",
@@ -3161,6 +3566,7 @@ class StackRuntimePolicy:
     validate_index_block_size: Slot[_ValidateIndexBlockSize] = EMPTY_SLOT
     reject_dual_batch_overlap: bool = False
     quantized_kv_producer_overrides: bool = False
+    profile_kv_pool_startup: bool = False
 
 
 @dataclass(frozen=True, slots=True)

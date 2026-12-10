@@ -23,7 +23,7 @@ from typing import Final, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import DieMicroarchSpec
+from mindie_agent.sim.ir.bindings import DieMicroarchSpec, DTypeCode
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -811,6 +811,21 @@ _WY_MIN_ROWS = 2
 _WY_MAX_ROWS = 8
 _GDN_DECODE_IMPL = "ascend_gdn_decode"
 _STATE_TRANSFER_ABIS = frozenset({"_gather_ssm_states_kernel", "_scatter_ssm_states_kernel"})
+_BF16_BYTES: Final = 2
+_FLOPS_PER_MAC: Final = 2
+_PREFILL_OPS_PER_STATE_ELEMENT: Final = 4
+_GDN_L2_NORM_OPS: Final = 5
+_GDN_PREPARE_SCALE_OPS: Final = 6
+_GDN_GATE_CUMSUM_OPS: Final = 4
+_GDN_CAUSAL_DECAY_OPS: Final = 7
+_GDN_CHUNK32_INVERSE_OPS: Final = 66464
+_GDN_MAX_TASK_GROUP_HEADS: Final = 4
+_GDN_CHUNK32_AIC_CORES: Final = 32
+_GDN_OUTPUT_FUSE_OPS: Final = 5
+_KDA_PRODUCT_COUNT: Final = 2
+_KDA_SOLVE_BYTES_PER_PAIR: Final = 32
+_KDA_WY_KEY_TENSORS: Final = 3
+_KDA_WY_OPS_PER_ELEMENT: Final = 4
 
 
 def _bytes(elements: int, dtype: str) -> int:
@@ -825,7 +840,7 @@ def _bytes(elements: int, dtype: str) -> int:
 def _matrix_dtype(
     spec: RecurrentKernelSpec, gdn: GdnParams, hw: ResolvedHardwareEnv
 ) -> ComputePrecision:
-    if gdn.fp32_mmad_mode and "hf32" in hw.microarch.value.native_matrix_dtypes:
+    if gdn.fp32_mmad_mode and DTypeCode.HF32 in hw.microarch.value.native_matrix_dtypes:
         return "hf32"
     if spec.dtype in {"fp16", "float16"}:
         return "fp16"
@@ -1071,7 +1086,7 @@ class _GdnWork:
             self.inputs(q, grouped=False) + self.state_bytes * initial for q, initial, _ in requests
         )
         writes = 0
-        vector = epilogue = 0
+        vector, epilogue = self.spec.gdn_decode_preprocess_work(), 0
         cube_flops = operands = accumulators = 0
         for q, initial, publish in requests:
             writes += q * _bytes(g.hv * g.dv, self.spec.dtype)
@@ -1153,6 +1168,8 @@ def _native_decode(
                              keep_empty=True)
 
     waves: list[TileWaveSpec] = []
+    remaining_preprocess = calc.spec.gdn_decode_preprocess_work()
+    remaining_head_tokens = sum(lengths) * g.hv
     for head_slots in zip_longest(*queues):
         live = tuple((owner, requests[seq]) for owner, seq in zip(units[:len(queues)], head_slots, strict=True)
                      if seq is not None)
@@ -1161,7 +1178,14 @@ def _native_decode(
         # Q/K/V are loaded once, then reused by the remaining V tiles.
         inputs = calc.inputs(token_heads, grouped=False) // g.hv
         loads = place("load_head_inputs", _load(inputs), owners, "mte2_aiv", load_flag)
-        waves.append(TileWaveSpec(len(waves), (0,), (WavePhaseSpec("inputs", (loads,)),), slots_depth=1))
+        preprocess_ops = remaining_preprocess * token_heads // remaining_head_tokens
+        remaining_preprocess -= preprocess_ops
+        remaining_head_tokens -= token_heads
+        input_phase = WavePhaseSpec("inputs", (loads,))
+        if preprocess_ops:
+            preprocess = place("normalize_qk_and_compute_gates", _vector(preprocess_ops), owners, "aiv")
+            input_phase = WavePhaseSpec("inputs", (loads, preprocess), (SyncEdge(loads.stage_id, preprocess.stage_id),))
+        waves.append(TileWaveSpec(len(waves), (0,), (input_phase,), slots_depth=1))
         for start in range(0, g.dv, step):
             width = min(step, g.dv - start)
             state_bytes = _bytes(g.dk * width, calc.spec.state_dtype)
@@ -1433,12 +1457,131 @@ _STANDALONE_GDN_IDS = frozenset({
 })
 
 
-def standalone_recurrent_work(op: PhysicalKernelOp) -> ResourceWorkTerms:
-    """Use the graph's per-launch ledger for an already expanded recurrent kernel."""
+def _chunk_pairs(lengths: Sequence[int], chunk: int) -> int:
+    return sum((q // chunk) * chunk * chunk + (q % chunk) ** 2 for q in lengths)
+
+
+def _standalone_cube_precision(dtype: DTypeCode) -> ComputePrecision:
+    if dtype == DTypeCode.FP16:
+        return "fp16"
+    if dtype == DTypeCode.FP32:
+        return "fp32"
+    return "bf16"
+
+
+def _standalone_gdn_work(op: PhysicalKernelOp, implementation: str) -> ResourceWorkTerms:
+    """Derive exact arithmetic and HBM work for standalone GDN/KDA prefill kernels from ``op.spec``."""
+    spec = op.spec
+    if spec.kind != "recurrent":
+        raise ValueError("standalone_gdn_requires_recurrent_spec")
+    if any(q < 0 for q in spec.lengths):
+        raise ValueError("gdn_kernel_invalid_geometry")
+    if implementation not in _STANDALONE_GDN_IDS:
+        raise ValueError(f"standalone_gdn_implementation_unsupported:{implementation}")
+    kda_allowed = implementation in {"recompute_w_u_fwd_kernel", "merge_16x16_to_64x64_inverse_kernel", cann_symbols.TriangularSolve}
+    if not (spec.gdn.present or (kda_allowed and spec.kda.present)):
+        raise ValueError("gdn_kernel_requires_gdn_params")
+    rows = sum(spec.lengths)
+    if not rows:
+        return ResourceWorkTerms()
+    item = element_bytes(spec.dtype)
+    if implementation == "recompute_w_u_fwd_kernel":
+        if spec.kda.present:
+            kda = spec.kda.value
+            heads, dk, dv, chunk = kda.heads, kda.dk, kda.dv, kda.chunk_size
+            products, wy_key_tensors, vec_ops = _KDA_PRODUCT_COUNT, _KDA_WY_KEY_TENSORS, _KDA_WY_OPS_PER_ELEMENT
+        else:
+            g = spec.gdn.value
+            heads, dk, dv, chunk = g.hv, g.dk, g.dv, g.chunk_size
+            products, wy_key_tensors, vec_ops = 1, 1, 0
+        pairs = _chunk_pairs(spec.lengths, chunk)
+        wy_width = wy_key_tensors * dk + dv
+        flops = _FLOPS_PER_MAC * pairs * heads * (dk + dv)
+        vector = rows * heads * (QK_INPUT_COUNT * dk + dv) * vec_ops
+        read = (products * pairs + rows * wy_width) * heads * item
+        write = rows * heads * wy_width * item
+    elif implementation in {"merge_16x16_to_64x64_inverse_kernel", cann_symbols.TriangularSolve}:
+        flops, vector = spec.triangular_solve_work()
+        if spec.kda.present:
+            kda = spec.kda.value
+            read = write = _chunk_pairs(spec.lengths, kda.chunk_size) * kda.heads * _KDA_SOLVE_BYTES_PER_PAIR
+        else:
+            g = spec.gdn.value
+            read = rows * g.chunk_size * g.hv * FP32_BYTES
+            write = _chunk_pairs(spec.lengths, g.chunk_size) * g.hv * QK_INPUT_COUNT
+    else:
+        g = spec.gdn.value
+        chunk = g.chunk_size
+        chunks = sum(ceil_div(q, chunk) for q in spec.lengths)
+        key_width, value_width, state_elems = g.hk * g.dk, g.hv * g.dv, g.hv * g.dk * g.dv
+        if implementation == "gdn_prepare":
+            flops = _FLOPS_PER_MAC * chunks * chunk * chunk * (key_width + g.hv * (g.dk + g.dv))
+            vector = (
+                rows * (QK_INPUT_COUNT * key_width * _GDN_L2_NORM_OPS + g.hv * (g.dk + g.dv) * _GDN_PREPARE_SCALE_OPS)
+                + chunks * g.hv * (chunk * _GDN_GATE_CUMSUM_OPS + chunk * chunk * _GDN_CAUSAL_DECAY_OPS + _GDN_CHUNK32_INVERSE_OPS)
+            )
+            read = rows * (QK_INPUT_COUNT * key_width * item + value_width * item + g.hv * (FP32_BYTES + item) + (key_width + g.hv * (g.dk + g.dv)) * item)
+            write = rows * (QK_INPUT_COUNT * g.hk * (g.dk * item + FP32_BYTES) + g.hv * (FP32_BYTES + chunk * item))
+        elif implementation == "chunk_scaled_dot_kkt_fwd_kernel":
+            flops, vector = spec.gdn_chunk_products_work()
+            read = rows * g.hv * QK_INPUT_COUNT * g.dk * item
+            write = rows * chunk * g.hv * FP32_BYTES
+        elif implementation == "chunk_gated_delta_rule_fwd_kernel_h_blockdim64":
+            if spec.variant == "gdn_prefill_chunk32":
+                gqa = g.hv // g.hk
+                group = min(_GDN_MAX_TASK_GROUP_HEADS, gqa, ceil_div(len(spec.lengths) * g.hv, _GDN_CHUNK32_AIC_CORES))
+                flops, vector = spec.gdn_chunk32_state_work()
+                read = (
+                    len(spec.lengths) * state_elems * FP32_BYTES + rows * (value_width * item + g.hv * FP32_BYTES)
+                    + (rows * (key_width * ceil_div(gqa, group) + g.hv * (g.dk + g.dv)) + chunks * state_elems) * item
+                )
+                write = len(spec.lengths) * state_elems * FP32_BYTES + chunks * state_elems * item + rows * value_width * item
+            else:
+                state_bytes = state_elems * element_bytes(spec.state_dtype)
+                flops = _PREFILL_OPS_PER_STATE_ELEMENT * rows * state_elems
+                vector = rows * g.hv * QK_INPUT_COUNT * (1 + g.dv) + chunks * QK_INPUT_COUNT * state_elems
+                read = chunks * state_bytes + rows * g.hv * (QK_INPUT_COUNT * g.dk + g.dv) * _BF16_BYTES
+                write = chunks * state_bytes + rows * g.hv * g.dv * _BF16_BYTES
+        else:  # chunk_fwd_kernel_o
+            if spec.variant == "gdn_prefill_chunk32":
+                gqa = g.hv // g.hk
+                group = min(_GDN_MAX_TASK_GROUP_HEADS, gqa)
+                chunk_pairs = chunks * g.hv * chunk * chunk
+                flops = _FLOPS_PER_MAC * (chunk_pairs * g.dk + chunks * chunk * state_elems + rows * value_width * chunk)
+                vector = chunk_pairs * _GDN_CAUSAL_DECAY_OPS + rows * value_width * _GDN_OUTPUT_FUSE_OPS
+                read = (QK_INPUT_COUNT * key_width * ceil_div(gqa, group) * rows + chunks * state_elems + rows * value_width) * item + rows * g.hv * FP32_BYTES
+                write = rows * value_width * item
+            else:
+                state_bytes = state_elems * element_bytes(spec.state_dtype)
+                pairs = _chunk_pairs(spec.lengths, chunk)
+                flops = _FLOPS_PER_MAC * (rows * state_elems + pairs * g.hv * (g.dk + g.dv))
+                vector = pairs * g.hv
+                read = chunks * state_bytes + rows * (QK_INPUT_COUNT * g.dk + g.dv) * g.hv * _BF16_BYTES
+                write = rows * g.hv * g.dv * _BF16_BYTES
+    return ResourceWorkTerms(
+        aic_flops=((_standalone_cube_precision(spec.dtype), float(flops)),) if flops else (),
+        aiv_ops=vector,
+        mte2_aiv_bytes=float(read),
+        mte3_bytes=float(write),
+        hbm_read_bytes=float(read),
+        hbm_write_bytes=float(write),
+    )
+
+
+def _state_transfer_work(op: PhysicalKernelOp) -> ResourceWorkTerms:
+    """Derive state-transfer bytes from bound ports or spec extents; retain declared work only when both are empty."""
+    if op.input_ports or op.output_ports:
+        read = float(sum(port.physical_bytes + port.scale_bytes for port in op.input_ports))
+        write = float(sum(port.physical_bytes + port.scale_bytes for port in op.output_ports))
+        return ResourceWorkTerms(mte2_aiv_bytes=read, mte3_bytes=write, hbm_read_bytes=read, hbm_write_bytes=write)
+    if op.spec.kind == "vector_norm" and op.spec.rows > 0 and op.spec.width > 0:
+        read = float(op.spec.rows * op.spec.width * element_bytes(op.spec.input_dtype))
+        write = float(op.spec.rows * op.spec.width * element_bytes(op.spec.output_dtype))
+        return ResourceWorkTerms(mte2_aiv_bytes=read, mte3_bytes=write, hbm_read_bytes=read, hbm_write_bytes=write)
+    # Honest retention: synthetic empty-geometry VectorNormKernelSpec() state transfers carry no
+    # ports or tensor extents and supply their vector/byte ledger via declared_work.
     work = op.declared_work
-    if work.mte2_aiv_bytes or work.mte2_aic_bytes:
-        return work
-    return replace(work, mte2_aiv_bytes=work.hbm_read_bytes)
+    return work if work.mte2_aiv_bytes else replace(work, mte2_aiv_bytes=work.hbm_read_bytes)
 
 
 def _build(
@@ -1608,15 +1751,14 @@ class LinearAttentionLeaf:
             if abi.aclnn_symbol != abi.implementation_id:
                 raise ValueError("standalone_gdn_abi_mismatch")
             stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
-            # The caller resolves masks and cache indices for the indexed transfer.
-            work = standalone_recurrent_work(op)
+            work = _state_transfer_work(op)
             stages = (LeafStageSpec("indexed_state_transfer", work),) if work != ResourceWorkTerms() else ()
             return _program(op, hw, abi, stream, stages, (), op.workspace_bytes, 0, "none")
         if abi.implementation_id in _STANDALONE_GDN_IDS:
             if not hw.microarch.present or op.hccl_group.present:
                 raise ValueError("standalone_recurrent_requires_local_microarchitecture")
             stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
-            work = standalone_recurrent_work(op)
+            work = _standalone_gdn_work(op, abi.implementation_id)
             stages = (LeafStageSpec("kernel", work),) if work != ResourceWorkTerms() else ()
             return _program(op, hw, abi, stream, stages, (), op.workspace_bytes, 0, "none")
         if op.spec.kind != "recurrent":

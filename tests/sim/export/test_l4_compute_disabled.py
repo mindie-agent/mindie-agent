@@ -19,7 +19,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.contracts.wire import read_bench_plan
 from mindie_agent.sim import api, reporting
 from mindie_agent.sim.backends.ascend import profiles
@@ -33,6 +33,7 @@ from mindie_agent.sim.export import (
 )
 from mindie_agent.sim.export.xlsx_summary import SUM_KPI_STEP_ROW
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction import spine
 from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.prediction.network import metrics
@@ -41,7 +42,8 @@ from mindie_agent.sim.public import origin as origin_receipt
 from mindie_agent.sim.public import reporting as report_api
 from mindie_agent.sim.schema.bench_matrix import HardwareNominalSpec, MatrixSpec, ParallelArmSpec
 from mindie_agent.sim.schema.step import OpOccurrence, StepRequest
-from mindie_agent.sim.ir.total_values import Slot
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -101,11 +103,12 @@ def _matrix_for_origin(bundle, case, request, arm, sku):
 def test_real_report_writers_after_compute_disabled(tmp_path, monkeypatch, sku, phase):
     arm = ParallelArmSpec.create(arm_id="tp2", dp=1, tp=2, pp=1, ep=1, num_devices=Slot.of(2))
     case = api.compose_case("qwen3-32b", sku, options={
+        "admission_mode": _PROBE,
         "layers": 2, "quant": "bf16", "tp": 2, "dp": 1, "pp": 1, "ep": 1, "num_devices": 2,
         "prompt_tokens": 256, "output_tokens": 64, "concurrency": 1,
         "tpot_slo_ms": 25.0, "ttft_slo_ms": 300.0,
     })
-    request = StepRequest(phase, tokens=256 if phase == "prefill" else 1,
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=256 if phase == "prefill" else 1,
                           context=0 if phase == "prefill" else 256, scope="model")
     origin = api.evaluate_origin(case, request=request)
     bundle = api.build_export_bundle(origin)
@@ -169,7 +172,7 @@ def test_real_report_writers_after_compute_disabled(tmp_path, monkeypatch, sku, 
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         matrix_summary, other = pool.map(
-            lambda _: api.export_operator_matrix(matrix, tmp_path / "matrix", emit_bench_plan_dir=tmp_path / "plans"),
+            lambda _: api.export_operator_matrix(matrix, tmp_path / "matrix", admission_mode=_PROBE, emit_bench_plan_dir=tmp_path / "plans"),
             range(2),
         )
     assert matrix_summary == other
@@ -211,8 +214,8 @@ def test_origin_projection_of_serving_roles(tmp_path, monkeypatch, model, hardwa
     }
     if deployment == "pd_prefill":
         options["ttft_slo_ms"] = 300.0
-    case = api.compose_case(model, hardware, options=options)
-    request = StepRequest(phase, tokens=256 if phase == "prefill" else 1,
+    case = api.compose_case(model, hardware, options={"admission_mode": _PROBE, **options})
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=256 if phase == "prefill" else 1,
                           context=0 if phase == "prefill" else 256, scope="model")
     scenario, _, _ = resolve_step_contracts(case, request)
     assert scenario.deployment_mode == deployment

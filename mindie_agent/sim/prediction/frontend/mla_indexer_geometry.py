@@ -12,8 +12,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, TypeGuard, overload
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, overload
 
 from mindie_agent.sim.catalog.attention_common import (
     _causal_pairs,
@@ -21,19 +22,21 @@ from mindie_agent.sim.catalog.attention_common import (
     active_dcp_degree,
 )
 from mindie_agent.sim.catalog.cache import completed_rows
-from mindie_agent.sim.catalog.cache_format import CacheFormat, cache_format
+from mindie_agent.sim.catalog.cache_format import (
+    CacheFormat,
+    _lookup_region_decl,
+    _parse_format_dict,
+)
 from mindie_agent.sim.catalog.context_parallel import owned_positions, split_causal_pairs
+from mindie_agent.sim.catalog.quant import apply_layer_quant_override
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.json_wire import JsonTree
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.model import ModelSpec
-    from mindie_agent.sim.schema.model_types import LayerPlan
+    from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
-
-_DEFAULT_INDEX_DTYPE = QuantSpec("bf16").index_dtype
 
 
 @overload
@@ -50,7 +53,7 @@ def _index_k_owner_plan(model: ModelSpec | None, plan: LayerPlan | None) -> Laye
         return None
     owner_id = int(plan.index_k_owner_layer_id)
     layer_plans = (model.layer_plans if model is not None else ()) or ()
-    if 0 <= owner_id < len(layer_plans):
+    if owner_id != plan.index and 0 <= owner_id < len(layer_plans):
         return layer_plans[owner_id]
     return plan
 
@@ -76,43 +79,52 @@ def index_operands_quantized(
     ``npu_lightning_indexer`` (not ``aclnnQuantLightningIndexerV2``), even
     when the surrounding model weights or main KV cache are quantized.
     """
-    owner_plan = _index_k_owner_plan(model, plan)
-    if model is not None and _has_declared_index_k(model, plan=owner_plan, phase=phase):
-        fmt = str(index_cache_format(model, plan=owner_plan, phase=phase).dtype or "").strip().lower()
-        if fmt:
-            return fmt not in UNQUANTIZED_INDEX_DTYPES
-    index_dtype = str((quant.index_dtype if quant is not None else "") or "").strip().lower()
-    return bool(index_dtype) and index_dtype not in UNQUANTIZED_INDEX_DTYPES
-
-
-def _is_cache_region_map(
-    value: JsonTree,
-) -> TypeGuard[Mapping[str | int, JsonTree]]:
-    # Layer indices may appear as legacy integer keys before wire projection.
-    return isinstance(value, Mapping)
-
-
-def _has_declared_index_k(
-    model: ModelSpec | None, *, plan: LayerPlan | None = None, phase: str | None = None,
-) -> bool:
-    if model is None:
+    if quant is None and model is None:
         return False
-    per_layer: JsonTree = None
-    global_regions: JsonTree = None
-    for key, value in model.metadata:
-        if key == "layer_cache_representations":
-            per_layer = value
-        elif key == "cache_representations":
-            global_regions = value
+    return _index_format_quantized(_resolve_index_format(model, quant, plan=plan, phase=phase))
+
+
+def _index_format_quantized(fmt: CacheFormat) -> bool:
+    return fmt.packed_elements > 1 or fmt.dtype not in UNQUANTIZED_INDEX_DTYPES
+
+
+def _index_format_arithmetic_dtype(fmt: CacheFormat) -> str:
+    return PACKED_INDEX_ARITHMETIC_DTYPE if fmt.packed_elements > 1 else fmt.dtype
+
+
+def _canonical_index_dtype(dtype: str, native_float: str) -> str:
+    dtype = dtype.strip().lower()
+    if dtype in {"", "auto", "none", "float"}:
+        dtype = native_float.strip().lower()
+    if dtype == "fp8":
+        return "fp8_e4m3"
+    return canonical_format(dtype)
+
+
+def _resolve_index_format(
+    model: ModelSpec | None, quant: QuantSpec | None, *,
+    plan: LayerPlan | None, phase: str | None,
+) -> CacheFormat:
     owner_plan = _index_k_owner_plan(model, plan)
-    keys = (f"index_k:{phase}", "index_k") if phase else ("index_k",)
-    if owner_plan is not None and _is_cache_region_map(per_layer):
-        layer_map = per_layer.get(str(owner_plan.index))
-        if layer_map is None:
-            layer_map = per_layer.get(owner_plan.index)
-        if isinstance(layer_map, Mapping) and any(layer_map.get(k) is not None for k in keys):
-            return True
-    return isinstance(global_regions, Mapping) and any(global_regions.get(k) is not None for k in keys)
+    if model is not None:
+        owner = Slot.of(owner_plan) if owner_plan is not None else EMPTY_SLOT
+        raw = _lookup_region_decl(model, "index_k", plan=owner, phase=phase or "")
+        if raw.present:
+            fmt = _parse_format_dict(raw.value, "index_k")
+            return replace(fmt, dtype=_canonical_index_dtype(fmt.dtype, model.activation_dtype))
+        if model.quant.present and (quant is None or owner_plan is not plan):
+            quant = model.quant.value
+    if quant is None:
+        assert model is not None
+        return CacheFormat(canonical_format(model.activation_dtype.strip().lower()))
+    if owner_plan is not None:
+        quant = apply_layer_quant_override(quant, owner_plan)
+    dtype = _canonical_index_dtype(quant.index_dtype, quant.native_format)
+    scale = quant.index_scale_dtype.strip().lower()
+    if (dtype not in UNQUANTIZED_INDEX_DTYPES and scale not in {"", "none"}
+            and owner_plan is not None and owner_plan.index_dim > 0):
+        return CacheFormat(dtype, owner_plan.index_dim, scale)
+    return CacheFormat(dtype)
 
 
 def index_cache_format(
@@ -124,14 +136,7 @@ def index_cache_format(
     declare one, the fallback is the declared *indexer* dtype, never the
     attention KV dtype: those are separate cache regions of the same case.
     """
-    owner_plan = _index_k_owner_plan(model, plan)
-    if _has_declared_index_k(model, plan=owner_plan, phase=phase):
-        owner = Slot.of(owner_plan) if owner_plan is not None else EMPTY_SLOT
-        return cache_format(model, "index_k", plan=owner, phase=phase or "")
-    declared = model.quant.value.index_dtype if model.quant.present else _DEFAULT_INDEX_DTYPE
-    if not declared:
-        declared = _DEFAULT_INDEX_DTYPE
-    return CacheFormat(declared)
+    return _resolve_index_format(model, None, plan=plan, phase=phase)
 
 
 def index_cache_is_packed(
@@ -145,14 +150,7 @@ def index_arithmetic_dtype(
     model: ModelSpec, quant: QuantSpec, *, plan: LayerPlan | None = None, phase: str | None = None,
 ) -> str:
     """Logical indexer arithmetic dtype, distinct from packed row storage."""
-    if index_cache_is_packed(model, plan=plan, phase=phase):
-        return PACKED_INDEX_ARITHMETIC_DTYPE
-    owner_plan = _index_k_owner_plan(model, plan)
-    if model is not None and _has_declared_index_k(model, plan=owner_plan, phase=phase):
-        declared = str(index_cache_format(model, plan=owner_plan, phase=phase).dtype or "").strip().lower()
-        if declared:
-            return declared
-    return quant.index_dtype
+    return _index_format_arithmetic_dtype(_resolve_index_format(model, quant, plan=plan, phase=phase))
 
 
 def index_cache_dtype(

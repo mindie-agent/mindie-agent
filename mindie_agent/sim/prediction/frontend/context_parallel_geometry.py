@@ -16,6 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from mindie_agent.sim.catalog.context_parallel import (
     layer_dcp_degree,
@@ -23,15 +24,21 @@ from mindie_agent.sim.catalog.context_parallel import (
     runtime_cp_metadata_flag,
 )
 from mindie_agent.sim.catalog.context_parallel import runtime_cp_flag as _runtime_flag
+from mindie_agent.sim.catalog.ops import comm_op
 from mindie_agent.sim.catalog.paired_sfa import SOURCE as PAIRED_SFA_SOURCE
-from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId
+from mindie_agent.sim.ir.leaf_specs import vector_cast
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_semantics import VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import (
     pcp_uniform_peer_rows as pcp_uniform_peer_rows,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -40,6 +47,10 @@ from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.workload import RequestView
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
+    from mindie_agent.sim.schema.hardware import Hardware
 
 _PAIRED_SFA_DEVICE_SOURCE = SourceRef(
     repository=PAIRED_SFA_SOURCE["repository"],
@@ -526,8 +537,17 @@ def _quantized_min_numel(value: JsonValue) -> int:
     raise ModelingError("operator_integer_expected:min_numel")
 
 
-def _quantized_allreduce_config(runtime: Software | None) -> tuple[bool, int]:
-    """Parse ``quantized_all_reduce_config`` (takes strict precedence) or opt-in flag."""
+def _quantized_allreduce_config(
+    runtime: Software | None,
+    *,
+    feature_plan: ResolvedFeaturePlan | None = None,
+) -> tuple[bool, int]:
+    """Parse typed ``feature_plan`` quantized-allreduce config or fallback runtime flags."""
+    if feature_plan is not None:
+        if feature_plan.parallel.quantized_allreduce_dtype == "none":
+            return False, QUANTIZED_ALLREDUCE_MIN_NUMEL
+        min_numel = feature_plan.parallel.quantized_allreduce_min_numel or QUANTIZED_ALLREDUCE_MIN_NUMEL
+        return (min_numel >= 1), min_numel
     if runtime is None:
         return False, QUANTIZED_ALLREDUCE_MIN_NUMEL
     cfg = _extract_quantized_allreduce_dict(runtime.metadata)
@@ -571,6 +591,7 @@ def _allreduce_group_size(op: OpSpec, parallel: ParallelSpec, bf16_bytes: float)
 
 def quantized_allreduce_eligible(
     runtime: Software | None, *, arch: str, tp: int, act_dtype: str, rows: int, hidden: int,
+    feature_plan: ResolvedFeaturePlan | None = None,
 ) -> bool:
     """Exact ``quantized_all_reduce.py`` eligibility: opt-in, A2, BF16, 2<=world<=8, >=min_numel."""
     if str(arch).strip().lower() != "a2":
@@ -581,19 +602,42 @@ def quantized_allreduce_eligible(
         return False
     if int(hidden) < QUANTIZED_ALLREDUCE_MIN_CHANNELS or int(rows) <= 0:
         return False
-    enabled, min_numel = _quantized_allreduce_config(runtime)
+    enabled, min_numel = _quantized_allreduce_config(runtime, feature_plan=feature_plan)
     if not enabled or min_numel < 1:
         return False
     return int(rows) * int(hidden) >= min_numel
 
 
-def rewrite_quantized_allreduce(ops: Sequence[OpSpec], runtime: Software | None, source_dtype: str) -> list[OpSpec]:
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise"
+            | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
+def rewrite_quantized_allreduce(
+    ops: Sequence[OpSpec],
+    runtime: Software | None,
+    source_dtype: str,
+    *,
+    machine: Hardware | None = None,
+    feature_plan: ResolvedFeaturePlan | None = None,
+) -> list[OpSpec]:
     """Rewrite eligible A2 BF16 AllReduces to ``quantized_all_reduce.py`` INT8 chain."""
-    enabled, min_numel = _quantized_allreduce_config(runtime)
+    enabled, min_numel = _quantized_allreduce_config(runtime, feature_plan=feature_plan)
     if runtime is None or not enabled or min_numel < 1:
         return list(ops)
-    import math
-    arch = str(declared_field(runtime.metadata, "arch_family").value_or("")).strip().lower()
+    arch = (
+        str(machine.arch_family).strip().lower()
+        if machine is not None
+        else str(declared_field(runtime.metadata, "arch_family").value_or("")).strip().lower()
+    )
     if arch != "a2":
         return list(ops)
     parallel = runtime.parallel
@@ -617,6 +661,7 @@ def rewrite_quantized_allreduce(ops: Sequence[OpSpec], runtime: Software | None,
             raise ModelingError(f"quantized_allreduce_dtype_required:{op.op_id}")
         if not quantized_allreduce_eligible(
             runtime, arch=arch, tp=group_size, act_dtype=dtype_in, rows=rows, hidden=hidden,
+            feature_plan=feature_plan,
         ):
             out.append(op)
             continue
@@ -625,19 +670,20 @@ def rewrite_quantized_allreduce(ops: Sequence[OpSpec], runtime: Software | None,
         sync_id = f"{op.op_id}.quant_ar_amax_sync"
         quant_id = f"{op.op_id}.quant_ar_quant"
         int8_id = f"{op.op_id}.quant_ar_int8_reduce"
-        int8_bytes = float(numel)
         scale_bytes = float(hidden * FAST_LSE_WIRE_BYTES)
         row_shape = (rows, hidden)
         vec_shape = (hidden,)
+        quant_sharding = OpShardingContract(quantized_allreduce=Slot.of(True))
         out.append(OpSpec(
             op_id=amax_id, family="vector", recipe="quant_allreduce_amax",
             deps=op.deps, semantic_shape=row_shape, local_shape=row_shape,
             padded_shape=row_shape, launch_shape=row_shape, dtype="fp32",
             vector_ops=float(2 * numel), mte2_bytes=bf16_bytes, mte3_bytes=scale_bytes,
             hbm_bytes=bf16_bytes + scale_bytes,
-            sharding=OpShardingContract(quantized_allreduce=Slot.of(True)),
+            sharding=quant_sharding,
             phase=op.phase, stage=op.stage, layer=op.layer, requests=op.requests, stream=op.stream,
-            precision_abi=EMPTY_SLOT, ))
+            precision_abi=EMPTY_SLOT,
+        ))
         axis = group_axis.value
         comm_axis = op.sharding.comm_axis.value_or(AxisName(_COMM_AXIS_BY_GROUP_AXIS.get(axis, axis)))
         comm_group_size = op.sharding.comm_group_size.value_or(group_size)
@@ -645,58 +691,72 @@ def rewrite_quantized_allreduce(ops: Sequence[OpSpec], runtime: Software | None,
             op.sharding, group_axis=Slot.of(group_axis), comm_axis=Slot.of(comm_axis),
             comm_group_size=Slot.of(comm_group_size), quantized_allreduce=Slot.of(True),
         )
-        out.append(OpSpec(
-            op_id=sync_id, family="allreduce", recipe="quant_allreduce_amax_sync",
-            deps=(amax_id,), semantic_shape=vec_shape, local_shape=vec_shape,
-            padded_shape=vec_shape, launch_shape=vec_shape, dtype="fp32",
-            link_bytes=scale_bytes * ring_factor,
-            sharding=replace(sharding, reduce_op=Slot.of("max")),
-            phase=op.phase, stage=op.stage, layer=op.layer, requests=op.requests, stream=op.stream,
-            precision_abi=EMPTY_SLOT, ))
-        out.append(OpSpec(
-            op_id=quant_id, family="quantize", recipe="quant_allreduce_quantize",
-            deps=(sync_id,), semantic_shape=row_shape, local_shape=row_shape,
-            padded_shape=row_shape, launch_shape=row_shape, dtype="int8",
-            vector_ops=float(2 * numel), mte2_bytes=bf16_bytes + scale_bytes,
-            mte3_bytes=int8_bytes, hbm_bytes=bf16_bytes + scale_bytes + int8_bytes,
-            sharding=OpShardingContract(quantized_allreduce=Slot.of(True)),
-            phase=op.phase, stage=op.stage, layer=op.layer, requests=op.requests, stream=op.stream,
-            precision_abi=EMPTY_SLOT, ))
+        out.append(replace(
+            comm_op(
+                op_id=sync_id, deps=(amax_id,), stage=op.stage, layer=op.layer,
+                requests=op.requests, family="allreduce", phase=op.phase,
+                recipe="quant_allreduce_amax_sync", dtype="fp32",
+                link_bytes=scale_bytes * ring_factor, shape=vec_shape,
+                sharding=replace(sharding, reduce_op=Slot.of("max")),
+            ),
+            stream=op.stream,
+        ))
+        role = _ssa_role(op.phase)
+        q_builder = LogicalGraphBuilder(
+            layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
+        )
+        q_x = q_builder.input("x", row_shape, DTypeCode.BF16, producer=NodeId(sync_id))
+        q_scale = q_builder.input("scale", vec_shape, DTypeCode.FP32, producer=NodeId(sync_id))
+        q_builder.vector_ssa(
+            (
+                VectorTermBinding("scaled", "binary", "div", ("x", "scale"), row_shape, DTypeCode.BF16),
+                vector_cast("y", "scaled", row_shape, DTypeCode.BF16, DTypeCode.INT8),
+            ),
+            {PortName("x"): q_x, PortName("scale"): q_scale},
+            name=quant_id, recipe="quant_allreduce_quantize", family=OpFamilyId("quantize"),
+            stream=op.stream,
+        )
+        (bridged_quant,) = q_builder.emit_op_spec_bridge()
+        out.append(replace(
+            bridged_quant, phase=op.phase, sharding=quant_sharding,
+            ports=replace(bridged_quant.ports, input_bindings=EMPTY_SLOT),
+        ))
         out.append(replace(
             op, op_id=int8_id, deps=(quant_id,), dtype="int8",
             semantic_shape=row_shape, local_shape=row_shape,
             padded_shape=row_shape, launch_shape=row_shape,
             link_bytes=float(op.link_bytes) * 0.5, sharding=sharding,
         ))
-        out.append(
-            OpSpec(
-                op_id=op.op_id,
-                family="vector",
-                recipe="quant_allreduce_dequantize",
-                deps=(int8_id,),
-                semantic_shape=op.semantic_shape,
-                local_shape=raw_shape,
-                padded_shape=raw_shape,
-                launch_shape=raw_shape,
-                dtype="bf16",
-                vector_ops=float(2 * numel),
-                mte2_bytes=int8_bytes + scale_bytes,
-                mte3_bytes=bf16_bytes,
-                hbm_bytes=int8_bytes + scale_bytes + bf16_bytes,
-                sharding=OpShardingContract(quantized_allreduce=Slot.of(True)),
-                execution=OpExecutionContract(
-                    lowering=OpLoweringContract(
-                        source=Slot.of(DeclarationSource("quantized_all_reduce.py:npu_anti_quant"))
-                    )
-                ),
-                phase=op.phase,
-                stage=op.stage,
-                layer=op.layer,
-                requests=op.requests,
-                stream=op.stream,
-                precision_abi=op.precision_abi,
-            )
+        dq_builder = LogicalGraphBuilder(
+            layer_idx=op.layer, role=role, stage=op.stage, requests=op.requests,
         )
+        dq_in = dq_builder.input("q", raw_shape, DTypeCode.INT8, producer=NodeId(int8_id))
+        dq_scale = dq_builder.input("scale", vec_shape, DTypeCode.FP32, producer=NodeId(int8_id))
+        dq_builder.vector_ssa(
+            (
+                vector_cast("q_bf16", "q", raw_shape, DTypeCode.INT8, DTypeCode.BF16),
+                VectorTermBinding("y", "binary", "mul", ("q_bf16", "scale"), raw_shape, DTypeCode.BF16),
+            ),
+            {PortName("q"): dq_in, PortName("scale"): dq_scale},
+            name=op.op_id, recipe="quant_allreduce_dequantize", family=OpFamilyId("vector"),
+            stream=op.stream,
+        )
+        (bridged_dequant,) = dq_builder.emit_op_spec_bridge()
+        dequant = replace(
+            bridged_dequant,
+            phase=op.phase,
+            sharding=quant_sharding,
+            execution=OpExecutionContract(
+                lowering=OpLoweringContract(
+                    source=Slot.of(DeclarationSource("quantized_all_reduce.py:npu_anti_quant"))
+                )
+            ),
+            precision_abi=op.precision_abi,
+            ports=replace(bridged_dequant.ports, input_bindings=EMPTY_SLOT),
+        )
+        if op.semantic_shape != raw_shape:
+            dequant = replace(dequant, semantic_shape=op.semantic_shape)
+        out.append(dequant)
     return out
 
 

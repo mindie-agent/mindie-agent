@@ -22,27 +22,28 @@
 """
 from __future__ import annotations
 
-from typing import Literal
 from dataclasses import dataclass, replace
+from typing import Literal
 
-from mindie_agent.sim.catalog.config import entry_value, config_mapping, replace_declarations
-from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.case import Software
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
 from mindie_agent.sim.catalog.cache_sizes import (
     LINEAR_ATTENTION_KINDS,
     _ceil_div,
     exact_element_bytes,
 )
+from mindie_agent.sim.catalog.config import config_mapping, entry_value, replace_declarations
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code, parse_optional_dtype_code
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.checkpoint import (
     CacheQuantRule,
     CheckpointProvenance,
     CheckpointQuantMap,
 )
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import is_wire_null
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
     CacheComponentRole,
     CachePlaneABI,
@@ -176,11 +177,11 @@ def mxfp8_kv_packet_planes(
             logical_axes=("kv_heads", "block_tokens", "head_dim"),
             logical_shape=(int(num_kv_heads), int(block_size), int(k_dim)),
             physical_shape=(int(num_kv_heads), int(block_size), int(k_dim)),
-            dtype=MXFP_KV_PAYLOAD_DTYPE,
+            dtype=parse_dtype_code(MXFP_KV_PAYLOAD_DTYPE),
             layout="PA_NZ",
             group_axes=(2,),
             group_extents=(MXFP_KV_GROUP_SIZE,),
-            scale_dtype=MXFP_KV_SCALE_DTYPE,
+            scale_dtype=parse_dtype_code(MXFP_KV_SCALE_DTYPE),
             offset_in_page=0,
             alignment=1,
             page_pitch=pitch,
@@ -194,7 +195,7 @@ def mxfp8_kv_packet_planes(
             logical_axes=("kv_heads", "block_tokens", "k_groups"),
             logical_shape=(int(num_kv_heads), int(block_size), int(k_dim) // MXFP_KV_GROUP_SIZE),
             physical_shape=(int(num_kv_heads), int(block_size), int(k_dim) // MXFP_KV_GROUP_SIZE),
-            dtype=MXFP_KV_SCALE_DTYPE,
+            dtype=parse_dtype_code(MXFP_KV_SCALE_DTYPE),
             layout="PA_NZ_SCALE",
             group_axes=(2,),
             group_extents=(MXFP_KV_GROUP_SIZE,),
@@ -211,11 +212,11 @@ def mxfp8_kv_packet_planes(
             logical_axes=("kv_heads", "block_tokens", "v_head_dim"),
             logical_shape=(int(num_kv_heads), int(block_size), vd),
             physical_shape=(int(num_kv_heads), int(block_size), vd),
-            dtype=MXFP_KV_PAYLOAD_DTYPE,
+            dtype=parse_dtype_code(MXFP_KV_PAYLOAD_DTYPE),
             layout="PA_NZ",
             group_axes=(1,),
             group_extents=(MXFP_KV_GROUP_SIZE,),
-            scale_dtype=MXFP_KV_SCALE_DTYPE,
+            scale_dtype=parse_dtype_code(MXFP_KV_SCALE_DTYPE),
             offset_in_page=k_b + ks_b,
             alignment=1,
             page_pitch=pitch,
@@ -229,7 +230,7 @@ def mxfp8_kv_packet_planes(
             logical_axes=("kv_heads", "v_head_dim", "block_groups"),
             logical_shape=(int(num_kv_heads), vd, int(block_size) // MXFP_KV_GROUP_SIZE),
             physical_shape=(int(num_kv_heads), vd, int(block_size) // MXFP_KV_GROUP_SIZE),
-            dtype=MXFP_KV_SCALE_DTYPE,
+            dtype=parse_dtype_code(MXFP_KV_SCALE_DTYPE),
             layout="PA_NZ_SCALE",
             group_axes=(1,),
             group_extents=(MXFP_KV_GROUP_SIZE,),
@@ -249,7 +250,7 @@ def mxfp8_kv_packet_planes(
                 logical_axes=("padding_bytes",),
                 logical_shape=(pad_b,),
                 physical_shape=(pad_b,),
-                dtype="uint8",
+                dtype=DTypeCode.UINT8,
                 layout="ND",
                 offset_in_page=k_b + ks_b + v_b + vs_b,
                 alignment=int(page_alignment),
@@ -283,6 +284,10 @@ def dense_c8_kv_planes(
     kv_plane_bytes = heads * block * dim
     scale_elems = heads * dim
     scale_bytes = exact_element_bytes(scale_elems, scale_dtype)
+    scale_code = parse_dtype_code(scale_dtype)
+    offset_code: DTypeCode | Literal[""] = (
+        "" if not offset_dtype or offset_dtype.strip().lower() == "none" else parse_dtype_code(offset_dtype)
+    )
     planes: list[CachePlaneABI] = [
         CachePlaneABI(
             plane_id=f"{pfx}k_payload",
@@ -290,10 +295,10 @@ def dense_c8_kv_planes(
             logical_axes=("block_tokens", "kv_heads", "head_dim"),
             logical_shape=(block, heads, dim),
             physical_shape=(block, heads, dim),
-            dtype="int8",
+            dtype=DTypeCode.INT8,
             layout="ND",
-            scale_dtype=scale_dtype,
-            offset_dtype=offset_dtype,
+            scale_dtype=scale_code,
+            offset_dtype=offset_code,
             page_pitch=kv_plane_bytes,
             allocation_frequency="page",
             write_trigger="append",
@@ -305,10 +310,10 @@ def dense_c8_kv_planes(
             logical_axes=("block_tokens", "kv_heads", "head_dim"),
             logical_shape=(block, heads, dim),
             physical_shape=(block, heads, dim),
-            dtype="int8",
+            dtype=DTypeCode.INT8,
             layout="ND",
-            scale_dtype=scale_dtype,
-            offset_dtype=offset_dtype,
+            scale_dtype=scale_code,
+            offset_dtype=offset_code,
             page_pitch=kv_plane_bytes,
             allocation_frequency="page",
             write_trigger="append",
@@ -320,7 +325,7 @@ def dense_c8_kv_planes(
             logical_axes=("kv_heads", "head_dim"),
             logical_shape=(heads, dim),
             physical_shape=(heads, dim),
-            dtype=scale_dtype,
+            dtype=scale_code,
             layout="ND",
             allocation_frequency="checkpoint",
             write_trigger="load",
@@ -332,15 +337,15 @@ def dense_c8_kv_planes(
             logical_axes=("kv_heads", "head_dim"),
             logical_shape=(heads, dim),
             physical_shape=(heads, dim),
-            dtype=scale_dtype,
+            dtype=scale_code,
             layout="ND",
             allocation_frequency="checkpoint",
             write_trigger="load",
             bytes_per_unit=scale_bytes,
         ),
     ]
-    if offset_dtype and offset_dtype != "none":
-        off_bytes = exact_element_bytes(scale_elems, offset_dtype)
+    if isinstance(offset_code, DTypeCode):
+        off_bytes = exact_element_bytes(scale_elems, offset_code.value)
         for side in ("k", "v"):
             planes.append(
                 CachePlaneABI(
@@ -349,7 +354,7 @@ def dense_c8_kv_planes(
                     logical_axes=("kv_heads", "head_dim"),
                     logical_shape=(heads, dim),
                     physical_shape=(heads, dim),
-                    dtype=offset_dtype,
+                    dtype=offset_code,
                     layout="ND",
                     allocation_frequency="checkpoint",
                     write_trigger="load",
@@ -358,7 +363,7 @@ def dense_c8_kv_planes(
             )
     if faquant:
         q_heads = max(heads, int(num_q_heads or heads))
-        q_scale_bytes = exact_element_bytes(q_heads * dim, scale_dtype)
+        q_scale_bytes = exact_element_bytes(q_heads * dim, scale_code.value)
         planes.append(
             CachePlaneABI(
                 plane_id=f"{pfx}q_scale",
@@ -366,7 +371,7 @@ def dense_c8_kv_planes(
                 logical_axes=("q_heads", "head_dim"),
                 logical_shape=(q_heads, dim),
                 physical_shape=(q_heads, dim),
-                dtype=scale_dtype,
+                dtype=scale_code,
                 layout="ND",
                 allocation_frequency="layer",
                 write_trigger="load",
@@ -674,6 +679,9 @@ def _row_planes_from_format(
     unpadded = payload_only + suffix_b + scale_b
     pad_b = _align_up_int(unpadded, fmt.alignment) - unpadded
     pitch = unpadded + pad_b
+    payload_code = parse_dtype_code(fmt.dtype)
+    scale_code = parse_optional_dtype_code(fmt.scale_dtype) if fmt.group_size else ""
+    suffix_code = parse_optional_dtype_code(fmt.suffix_dtype) if fmt.suffix_elements else ""
     planes: list[CachePlaneABI] = [
         CachePlaneABI(
             plane_id=f"{prefix}.payload",
@@ -681,14 +689,14 @@ def _row_planes_from_format(
             logical_axes=("tokens", "elements"),
             logical_shape=(1, quantized),
             physical_shape=(1, quantized),
-            dtype=fmt.dtype,
+            dtype=payload_code,
             packed_elements=fmt.packed_elements,
             layout="packed_row" if (fmt.group_size or fmt.packed_elements > 1) else "ND",
             group_axes=(1,) if fmt.group_size else (),
             group_extents=(fmt.group_size,) if fmt.group_size else (),
-            scale_dtype=fmt.scale_dtype if fmt.group_size else "",
+            scale_dtype=scale_code,
             suffix_shape=(fmt.suffix_elements,) if fmt.suffix_elements else (),
-            suffix_dtype=fmt.suffix_dtype if fmt.suffix_elements else "",
+            suffix_dtype=suffix_code,
             offset_in_page=0,
             alignment=fmt.alignment,
             page_pitch=pitch,
@@ -706,7 +714,7 @@ def _row_planes_from_format(
                 logical_axes=("tokens", "suffix_elements"),
                 logical_shape=(1, fmt.suffix_elements),
                 physical_shape=(1, fmt.suffix_elements),
-                dtype=fmt.suffix_dtype,
+                dtype=parse_dtype_code(fmt.suffix_dtype),
                 layout="ND",
                 offset_in_page=cursor,
                 alignment=1,
@@ -726,7 +734,7 @@ def _row_planes_from_format(
                 logical_axes=("tokens", "scale_groups"),
                 logical_shape=(1, groups),
                 physical_shape=(1, groups),
-                dtype=fmt.scale_dtype,
+                dtype=parse_dtype_code(fmt.scale_dtype),
                 layout="ND",
                 group_axes=(1,),
                 group_extents=(fmt.group_size,),
@@ -747,7 +755,7 @@ def _row_planes_from_format(
                 logical_axes=("padding_bytes",),
                 logical_shape=(pad_b,),
                 physical_shape=(pad_b,),
-                dtype="uint8",
+                dtype=DTypeCode.UINT8,
                 layout="ND",
                 offset_in_page=cursor,
                 alignment=fmt.alignment,
@@ -794,6 +802,9 @@ def _mqsmla_packed_planes(
     rope_b = data_b - nope
     scale_groups = nope // NATIVE_GROUP
     pitch = data_b + scale_b + pad_b
+    mqs_dtype = parse_dtype_code(fmt.dtype)
+    mqs_scale = parse_dtype_code(fmt.scale_dtype)
+    mqs_rotary = parse_dtype_code(C8_MLA_ROTARY_DTYPE)
     planes: list[CachePlaneABI] = [
         CachePlaneABI(
             plane_id="mla_latent",
@@ -801,13 +812,13 @@ def _mqsmla_packed_planes(
             logical_axes=("tokens", "dim"),
             logical_shape=(1, nope),
             physical_shape=(1, nope),
-            dtype=fmt.dtype,
+            dtype=mqs_dtype,
             layout="packed_row",
             group_axes=(1,),
             group_extents=(NATIVE_GROUP,),
-            scale_dtype=fmt.scale_dtype,
+            scale_dtype=mqs_scale,
             suffix_shape=(ROPE_WIDTH,),
-            suffix_dtype=C8_MLA_ROTARY_DTYPE,
+            suffix_dtype=mqs_rotary,
             offset_in_page=0,
             alignment=1,
             page_pitch=pitch,
@@ -821,7 +832,7 @@ def _mqsmla_packed_planes(
             logical_axes=("tokens", "dim"),
             logical_shape=(1, ROPE_WIDTH),
             physical_shape=(1, ROPE_WIDTH),
-            dtype=C8_MLA_ROTARY_DTYPE,
+            dtype=mqs_rotary,
             layout="ND",
             offset_in_page=nope,
             alignment=1,
@@ -836,7 +847,7 @@ def _mqsmla_packed_planes(
             logical_axes=("tokens", "scale_groups"),
             logical_shape=(1, scale_groups),
             physical_shape=(1, scale_groups),
-            dtype=fmt.scale_dtype,
+            dtype=mqs_scale,
             layout="ND",
             group_axes=(1,),
             group_extents=(NATIVE_GROUP,),
@@ -856,7 +867,7 @@ def _mqsmla_packed_planes(
                 logical_axes=("padding_bytes",),
                 logical_shape=(pad_b,),
                 physical_shape=(pad_b,),
-                dtype="uint8",
+                dtype=DTypeCode.UINT8,
                 layout="ND",
                 offset_in_page=data_b + scale_b,
                 alignment=1,

@@ -8,20 +8,41 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Closed strongly-typed LeafKernelSpec discriminated union covering all 21 Sim operator families."""
+"""Typed geometry and arithmetic for executable simulator kernels.
+
+[Role]
+Define the closed LeafKernelSpec union and its invocation geometry.
+[Invariants]
+Derive semantic operation counts from typed operands and dimensions.
+[Timeouts & Locks]
+Geometry validation and arithmetic are synchronous and lock-free.
+[Side-Effect Policy]
+Construct immutable records and compute work in memory.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from math import ceil, log2, prod
+from re import IGNORECASE
+from re import compile as re_compile
+from types import MappingProxyType
 from typing import Literal, TypeAlias
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.ir.affine_legalize import AffineTransfer
 from mindie_agent.sim.ir.bindings import (
+    BitAffineIndexMap,
     CanonicalValueEncoder,
+    DTypeCode,
     FabricPortKey,
     ModelingError,
     PhysicalRouteKey,
+    PortName,
+    _require_dtype_code,
+    _require_optional_dtype_code,
 )
 from mindie_agent.sim.ir.total_values import JsonObject
 
@@ -34,6 +55,17 @@ from .leaf_linkage import (
     SpeculativeStepContract,
     StatePlaneKind,
     StorageFormat,
+    TensorPortContract,
+)
+from .op_semantics import (
+    ActivationScalarSpec,
+    CastConversionSpec,
+    ReductionOrderKind,
+    ReductionTreeSpec,
+    RoundingMode,
+    SaturationMode,
+    VectorSemantics,
+    VectorTermBinding,
 )
 from .total_values import EMPTY_SLOT, Slot
 
@@ -58,6 +90,11 @@ class SpecializedVectorAbi(StrEnum):
 # ---------------------------------------------------------------------------
 
 
+def int8_dequant_ops_per_output(output_dtype: str) -> int:
+    """Count the accumulator cast, two scale multiplies, and optional output cast."""
+    return 3 if output_dtype in {"fp32", "float32"} else 4
+
+
 @dataclass(frozen=True, slots=True)
 class GroupedMatrixParams:
     """Grouped GEMM / MoE expert-bank geometry (from GroupedMoeContract + MatrixGeometry)."""
@@ -74,12 +111,16 @@ class GroupedMatrixParams:
     wave_rows: int = 0
     row_scale: float = 1.0
     shared_intermediate: int = 0
-    shared_compute_dtype: str = ""
-    shared_weight_dtype: str = ""
+    shared_compute_dtype: DTypeCode | Literal[""] = ""
+    shared_weight_dtype: DTypeCode | Literal[""] = ""
     dual_batch_overlap: bool = False
     dbo_cohort_rows: tuple[int, ...] = ()
     group_list: tuple[int, ...] = field(default_factory=tuple)
     routing_valid_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        _require_optional_dtype_code(self.shared_compute_dtype, "grouped_matrix_shared_compute_dtype")
+        _require_optional_dtype_code(self.shared_weight_dtype, "grouped_matrix_shared_weight_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -109,20 +150,24 @@ class MxQuantEpilogueParams:
     """MXFP4 / MXFP8 / W4A8 / INT8 dequant & fused SwiGLU/SiTU/GeGLU epilogue contract."""
 
     epilogue_activation: Literal["none", "swiglu", "geglu", "situ", "gelu", "silu"] = "none"
-    epilogue_quant_dtype: str = ""
+    epilogue_quant_dtype: DTypeCode | Literal[""] = ""
     epilogue_scale_plane: ScalePlaneKind = "none"
     act_mx_scaled: bool = False
     weight_mx_scaled: bool = False
     act_mx_padded: bool = False
     weight_mx_padded: bool = False
     dequant_before_compute: bool = False
-    weight_scale_dtype: str = ""
+    weight_scale_dtype: DTypeCode | Literal[""] = ""
     weight_scale_group_size: int = 0
     activation_scale_group_size: int = 0
     has_smooth_scale: bool = False
     activation_linear_beta: float = 1.0
     l1_k_tile: int = 0
     compact_scale_pack: bool = False
+
+    def __post_init__(self) -> None:
+        _require_optional_dtype_code(self.epilogue_quant_dtype, "mx_quant_epilogue_quant_dtype")
+        _require_optional_dtype_code(self.weight_scale_dtype, "mx_quant_weight_scale_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -164,10 +209,10 @@ class MatrixKernelSpec:
     n: int = 0
     k: int = 0
     padded_m: int = 0
-    dtype_a: str = "bf16"
-    dtype_b: str = "bf16"
-    compute_dtype: str = "bf16"
-    output_dtype: str = "bf16"
+    dtype_a: DTypeCode = DTypeCode.BF16
+    dtype_b: DTypeCode = DTypeCode.BF16
+    compute_dtype: DTypeCode = DTypeCode.BF16
+    output_dtype: DTypeCode = DTypeCode.BF16
     layout_a: StorageFormat = "ND"
     layout_b: StorageFormat = "NZ"
     transpose_a: bool = False
@@ -181,10 +226,18 @@ class MatrixKernelSpec:
     tile_k: int = 0
     grouped: Slot[GroupedMatrixParams] = Slot()
     mx_quant: Slot[MxQuantEpilogueParams] = Slot()
-    activation_scale_format: str = ""
+    activation_scale_format: DTypeCode | Literal[""] = ""
     activation_scale_pack: str = ""
-    weight_scale_format: str = ""
+    weight_scale_format: DTypeCode | Literal[""] = ""
     weight_scale_pack: str = ""
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype_a, "matrix_dtype_a")
+        _require_dtype_code(self.dtype_b, "matrix_dtype_b")
+        _require_dtype_code(self.compute_dtype, "matrix_compute_dtype")
+        _require_dtype_code(self.output_dtype, "matrix_output_dtype")
+        _require_optional_dtype_code(self.activation_scale_format, "matrix_activation_scale_format")
+        _require_optional_dtype_code(self.weight_scale_format, "matrix_weight_scale_format")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -450,6 +503,9 @@ class FlashMlaUbAllocation(_FlashMlaUbAllocationFields):
         }
 
 
+GBSA_GQA_IMPLEMENTATION = "gqa_block_sparse_attention"
+
+
 @dataclass(frozen=True, slots=True)
 class AttentionKernelSpec:
     """GQA/MHA, Dense/Absorbed MLA, PagedMLA/FlashMLA/MQSMLA, SharedKV, and MLA Prolog."""
@@ -482,9 +538,9 @@ class AttentionKernelSpec:
     window_size: int = 0
     return_lse: bool = False
     kv_layout: StorageFormat = "PA_BSND"
-    kv_dtype: str = "bf16"
-    query_dtype: str = "bf16"
-    output_dtype: str = "bf16"
+    kv_dtype: DTypeCode = DTypeCode.BF16
+    query_dtype: DTypeCode = DTypeCode.BF16
+    output_dtype: DTypeCode = DTypeCode.BF16
     fa_quant_mode: Literal[
         "none", "int8_c8", "mxfp8_qfa", "fp8", "turboquant_v4", "turboquant_sfa"
     ] = "none"
@@ -496,8 +552,36 @@ class AttentionKernelSpec:
     cp: Slot[ContextParallelParams] = Slot()
     flash_mla_ub: Slot[FlashMlaUbAllocation] = Slot()
     channel_quantization: Slot[tuple[KvChannelQuantization, KvChannelQuantization]] = Slot()
+    triton_program: Slot[TritonProgramSpec] = EMPTY_SLOT
+
+    def visible_pairs(self) -> int | None:
+        paged = self.paged.value if self.paged.present else None
+        if paged is not None and paged.selection_lists:
+            return sum(sum(address >= 0 for address in selections[:min(
+                paged.selected_tokens.value_or(len(selections)), self.window_size or len(selections),
+            )]) for selections in paged.selection_lists)
+        if paged is not None and paged.cmp_bank_tokens:
+            return self.query_tokens * (paged.ori_bank_tokens + paged.cmp_bank_tokens)
+        if self.sequences:
+            return sum(visible_sequence_pairs(
+                queries, keys, min(self.window_size or keys, paged.selected_tokens.value_or(keys) if paged else keys),
+                causal=self.causal,
+            ) for queries, keys in self.sequences)
+        if paged is not None and paged.selected_tokens.present:
+            selected = paged.selected_tokens.value
+            return self.query_tokens * min(selected, self.window_size or selected)
+        return None
+
+    def arithmetic_widths(self) -> tuple[int, int]:
+        if self.mla.present and self.mla.value.absorbed:
+            mla = self.mla.value
+            return mla.kv_lora_rank + mla.qk_rope_head_dim, mla.kv_lora_rank
+        return self.head_dim, self.v_head_dim
 
     def __post_init__(self) -> None:
+        _require_dtype_code(self.kv_dtype, "attention_kv_dtype")
+        _require_dtype_code(self.query_dtype, "attention_query_dtype")
+        _require_dtype_code(self.output_dtype, "attention_output_dtype")
         # PURE-003: Guarantee local query_tokens & sequences match PCP rank shard exactly.
         if self.sequences and sum(q for q, _ in self.sequences) != self.query_tokens:
             raise ValueError(
@@ -537,15 +621,121 @@ class AttentionKernelSpec:
             "sequences": encode(self.sequences),
             "sharedkv": encode(self.sharedkv),
             "speculative": encode(self.speculative),
+            "triton_program": encode(self.triton_program),
             "v_head_dim": encode(self.v_head_dim),
             "variant": encode(self.variant),
             "window_size": encode(self.window_size),
         }
 
 
-# ---------------------------------------------------------------------------
-# 3. SparseIndexerKernelSpec — covers: sparse_indexer (scoring & top-k)
-# ---------------------------------------------------------------------------
+def prolog_projection_work(geometry: AttentionKernelSpec, dtype: str) -> tuple[tuple[str, float], ...]:
+    prolog = geometry.prolog.value
+    dsl = prolog.dsl_d_width > 0
+    kv_width = prolog.dsl_d_width if dsl else prolog.kv_lora_rank + prolog.qk_rope_head_dim
+    q_width = prolog.dsl_d_width if dsl else prolog.qk_nope_head_dim + prolog.qk_rope_head_dim
+    rows, heads = geometry.query_tokens, geometry.num_q_heads
+    projections = 2 * rows * (
+        prolog.hidden_size * (prolog.q_lora_rank + kv_width) + prolog.q_lora_rank * heads * q_width
+    )
+    absorbed = 0 if dsl else 2 * rows * heads * prolog.qk_nope_head_dim * prolog.kv_lora_rank
+    return (dtype, float(projections)), ("bf16", float(absorbed))
+
+
+def visible_sequence_pairs(queries: int, keys: int, limit: int, *, causal: bool) -> int:
+    if not causal:
+        return queries * min(keys, limit)
+    first = max(1, keys - queries + 1)
+    last = min(keys, limit)
+    ramp = max(0, last - first + 1)
+    return ramp * (first + last) // 2 + (min(queries, keys) - ramp) * limit
+
+
+def visible_index_rows(start: int, end: int, divisor: int, limit: int) -> int:
+    """Sum clipped causal visibility without walking the query tokens."""
+    saturation = limit * divisor
+    first, last = min(start, saturation), min(end, saturation)
+
+    def prefix(stop: int) -> int:
+        blocks, tail = divmod(stop, divisor)
+        return blocks * (blocks - 1) // 2 * divisor + blocks * tail
+
+    return prefix(last) - prefix(first) + (end - last - start + first) * limit
+
+
+def visible_index_pairs(queries: int, context: int, compression: int, rows: int, *, causal: bool) -> int:
+    if not causal:
+        return queries * rows
+    return visible_index_rows(max(1, context - queries + 1), context + 1, compression, rows)
+
+
+def index_score_selection_work(pairs: int, heads: int, selection_rows: int) -> int:
+    return 3 * pairs * heads + 4 * selection_rows
+
+
+def attention_matrix_work(pairs: int, heads: int, qk: int, pv: int) -> tuple[int, int]:
+    lanes = 2 * pairs * heads
+    return lanes * qk, lanes * pv
+
+
+def pool_index_wave_work(scans: int, rows: int, heads: int, width: int, sparse_count: int, sort: bool) -> tuple[int, int, int]:
+    return 2 * scans * heads * width, 3 * scans * heads, scans + rows * sparse_count if scans and sort else 0
+
+
+def pool_index_publication_work(rows: int, columns: int) -> int:
+    return 2 * rows * columns
+
+
+@dataclass(frozen=True, slots=True)
+class PoolIndexerParams:
+    physical_rows: int
+    wave_rows: int
+    scanned_pools_by_wave: tuple[int, ...]
+    sparse_count: int
+    sort_selected: bool
+    index_columns: int
+    return_values: bool
+
+    def arithmetic(self, heads: int, width: int) -> tuple[int, int, int, int]:
+        qk = reduce = sort = 0
+        for wave, scans in enumerate(self.scanned_pools_by_wave):
+            rows = min(self.wave_rows, max(0, self.physical_rows - wave * self.wave_rows))
+            wave_qk, wave_reduce, wave_sort = pool_index_wave_work(
+                scans, rows, heads, width, self.sparse_count, self.sort_selected,
+            )
+            qk += wave_qk
+            reduce += wave_reduce
+            sort += wave_sort
+        return qk, reduce, sort, pool_index_publication_work(self.physical_rows, self.index_columns)
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "physical_rows": encode(self.physical_rows), "wave_rows": encode(self.wave_rows),
+            "scanned_pools_by_wave": encode(self.scanned_pools_by_wave), "sparse_count": encode(self.sparse_count),
+            "sort_selected": encode(self.sort_selected), "index_columns": encode(self.index_columns),
+            "return_values": encode(self.return_values),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class QuantIndexerV2Reduction:
+    head_reduction_tile: int
+    active_query_rows: int
+    weight_ops_per_head: int
+    topk_comparisons: float
+    sentinel_fills: int
+
+    def arithmetic(self, pairs: int, heads: int) -> tuple[int, float]:
+        cube = 2 * pairs * heads * self.head_reduction_tile
+        vector = (self.active_query_rows * heads * self.weight_ops_per_head
+                  + 2 * pairs + self.topk_comparisons + self.sentinel_fills)
+        return cube, vector
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "head_reduction_tile": encode(self.head_reduction_tile), "active_query_rows": encode(self.active_query_rows),
+            "weight_ops_per_head": encode(self.weight_ops_per_head), "topk_comparisons": encode(self.topk_comparisons),
+            "sentinel_fills": encode(self.sentinel_fills),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,15 +771,51 @@ class SparseIndexerKernelSpec:
     s2_tile_size: int = 0
     native_split_core: bool = False
     request_spans: tuple[tuple[int, int], ...] = ()
-    query_dtype: str = "bf16"
-    cache_dtype: str = "int8"
-    head_weight_dtype: str = "bf16"
-    output_dtype: str = "int32"
+    query_dtype: DTypeCode = DTypeCode.BF16
+    cache_dtype: DTypeCode = DTypeCode.INT8
+    head_weight_dtype: DTypeCode = DTypeCode.BF16
+    output_dtype: DTypeCode = DTypeCode.INT32
     layout_query: StorageFormat = "TND"
     layout_key: StorageFormat = "PA_BSND"
     return_values: bool = False
     sparse_mode: Slot[int] = Slot()
     invalid_sentinel: int = -1
+    pool_indexer: Slot[PoolIndexerParams] = EMPTY_SLOT
+    selection_scan_rows: Slot[int] = EMPTY_SLOT
+    quant_v2_reduction: Slot[QuantIndexerV2Reduction] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.query_dtype, "sparse_indexer_query_dtype")
+        _require_dtype_code(self.cache_dtype, "sparse_indexer_cache_dtype")
+        _require_dtype_code(self.head_weight_dtype, "sparse_indexer_head_weight_dtype")
+        _require_dtype_code(self.output_dtype, "sparse_indexer_output_dtype")
+
+    def visible_pairs(self) -> int:
+        if not self.request_spans:
+            return self.query_tokens * self.scanned_rows
+        return sum(visible_index_pairs(
+            queries, context, self.compress_ratio, min(self.scanned_rows, context // self.compress_ratio),
+            causal=self.causal,
+        ) for queries, context in self.request_spans)
+
+    def block_max_work(self, pairs: int, candidates: int) -> int:
+        return self.index_heads * (pairs - candidates)
+
+    def block_max_visibility(self) -> tuple[int, int]:
+        pairs = candidates = 0
+        compression, block = self.compress_ratio, self.block_size
+        for queries, context in self.request_spans:
+            rows = min(self.scanned_rows, context // compression)
+            blocks = (rows + block - 1) // block
+            if self.causal:
+                start, end = max(1, context - queries + 1), context + 1
+                shift = compression * (block - 1)
+                pairs += visible_index_rows(start, end, compression, rows)
+                candidates += visible_index_rows(start + shift, end + shift, compression * block, blocks)
+            else:
+                pairs += queries * rows
+                candidates += queries * blocks
+        return pairs, candidates
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -613,14 +839,17 @@ class SparseIndexerKernelSpec:
             "native_split_core": encode(self.native_split_core),
             "output_dtype": encode(self.output_dtype),
             "page_size": encode(self.page_size),
+            "pool_indexer": encode(self.pool_indexer),
             "query_dtype": encode(self.query_dtype),
             "query_tokens": encode(self.query_tokens),
+            "quant_v2_reduction": encode(self.quant_v2_reduction),
             "request_spans": encode(self.request_spans),
             "residual_tokens": encode(self.residual_tokens),
             "return_values": encode(self.return_values),
             "s2_splits": encode(self.s2_splits),
             "s2_tile_size": encode(self.s2_tile_size),
             "scanned_rows": encode(self.scanned_rows),
+            "selection_scan_rows": encode(self.selection_scan_rows),
             "shared_prefix": encode(self.shared_prefix),
             "sparse_mode": encode(self.sparse_mode),
             "topk_items": encode(self.topk_items),
@@ -646,9 +875,9 @@ class GdnParams:
     bt: int = 64
     bv: int = 64
     bk: int = 64
-    stored_chunk_state_dtype: str = "fp32"
-    gate_dtype: str = "fp32"
-    beta_dtype: str = "bf16"
+    stored_chunk_state_dtype: DTypeCode = DTypeCode.FP32
+    gate_dtype: DTypeCode = DTypeCode.FP32
+    beta_dtype: DTypeCode = DTypeCode.BF16
     use_initial_state: bool = True
     output_final_state: bool = True
     save_intermediate_state: bool = False
@@ -656,6 +885,11 @@ class GdnParams:
     fp32_mmad_mode: bool = False
     checkpoint_workspace_enabled: bool = False
     qkvz_ba_reshape: bool = False
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.stored_chunk_state_dtype, "gdn_stored_chunk_state_dtype")
+        _require_dtype_code(self.gate_dtype, "gdn_gate_dtype")
+        _require_dtype_code(self.beta_dtype, "gdn_beta_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -681,6 +915,9 @@ class GdnParams:
         }
 
 
+KDA_NATIVE_DECODE_DIM = 128
+
+
 @dataclass(frozen=True, slots=True)
 class KdaParams:
     """Kimi Delta Attention prepare / chunk / recurrent decode / state parameters."""
@@ -704,8 +941,31 @@ class KdaParams:
     state_v_first: bool = False
     is_beta_headwise: bool = False
     wy_cube_verify: bool = False
-    gate_dtype: str = "fp32"
-    beta_dtype: str = "fp32"
+    gate_dtype: DTypeCode = DTypeCode.FP32
+    beta_dtype: DTypeCode = DTypeCode.FP32
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.gate_dtype, "kda_gate_dtype")
+        _require_dtype_code(self.beta_dtype, "kda_beta_dtype")
+
+    def intra_score_work(self, rows: int) -> tuple[int, int, int]:
+        tile = min(KDA_DIAGONAL_TILE, self.chunk_size)
+        lanes = tile * max(1 << (self.dk - 1).bit_length(), KDA_DIAGONAL_TILE)
+        return (1 + rows * _KDA_INTRA_STEP_ALU) * lanes, rows * lanes, 2 * rows * lanes
+
+    def native_decode_step_work(self) -> tuple[int, int, int]:
+        elements = self.dk * self.dv
+        predict = (2 * self.dk - 1) * self.dv
+        update = predict + 3 * elements + 2 * self.dv
+        decay = (8 if self.safe_gate else 10) + self.has_dt_bias
+        coefficients = self.dk * (2 + 8 * self.use_qk_l2norm_in_kernel + (decay if self.use_gate_in_kernel else 1))
+        coefficients += (4 + self.allow_neg_eigval) * self.use_beta_sigmoid
+        return coefficients, predict, update
+
+    def reference_decode_work(self, tokens: int) -> int:
+        state_ops = tokens * self.heads * (7 * self.dk * self.dv + 2 * self.dv)
+        norm_ops = 10 * tokens * self.key_heads * self.dk if self.use_qk_l2norm_in_kernel else 0
+        return state_ops + norm_ops
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -748,16 +1008,44 @@ class CausalConvParams:
     null_block_id: Slot[int] = Slot()
     pad_slot_id: int = -1
     seq_lengths: tuple[int, ...] = ()
+    rolling_update: bool = False
+    has_residual_add: bool = False
+
+    def active_lengths(self, lengths: tuple[int, ...], slots: tuple[Slot[int], ...]) -> tuple[int, ...]:
+        lengths = self.seq_lengths or lengths
+        if not slots:
+            return tuple(length for length in lengths if length)
+        skipped = {self.pad_slot_id, *self.null_block_id.entries}
+        return tuple(
+            length for length, index in zip(lengths, slots, strict=True)
+            if length and (not index.present or index.value not in skipped)
+        )
+
+    def setup_work(self, active_sequences: int) -> int:
+        return self.channels * active_sequences * (self.kernel_width + 1) if self.rolling_update else 0
+
+    def rolling_work(self, tokens: int) -> tuple[int, int]:
+        elements = self.channels * tokens
+        taps = 3 if self.rolling_update else 2
+        activated = self.activation != "none"
+        return elements * (taps * self.kernel_width + self.has_bias + self.has_residual_add + 3 * activated), 2 * elements * activated
+
+    def arithmetic(self, lengths: tuple[int, ...], slots: tuple[Slot[int], ...]) -> tuple[int, int]:
+        active = self.active_lengths(lengths, slots)
+        alu, sfu = self.rolling_work(sum(active))
+        return alu + self.setup_work(len(active)), sfu
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "activation": encode(self.activation),
             "channels": encode(self.channels),
             "has_bias": encode(self.has_bias),
+            "has_residual_add": encode(self.has_residual_add),
             "kernel_width": encode(self.kernel_width),
             "mode": encode(self.mode),
             "null_block_id": encode(self.null_block_id),
             "pad_slot_id": encode(self.pad_slot_id),
+            "rolling_update": encode(self.rolling_update),
             "seq_lengths": encode(self.seq_lengths),
             "state_history_slots": encode(self.state_history_slots),
             "state_rows": encode(self.state_rows),
@@ -772,22 +1060,48 @@ class RecoverSsmParams:
     max_num_seqs: int
     mamba_block_size: int = 0
     record_bytes_per_token: int = 0
-    record_dtype: str = "bf16"
-    kg_dtype: str = "fp32"
+    record_dtype: DTypeCode = DTypeCode.BF16
+    kg_dtype: DTypeCode = DTypeCode.FP32
     single_checkpoint: bool = False
     async_commit: bool = False
     align_mode: Literal["none", "mrv2_aligned"] = "none"
+    accepted_lengths: Slot[tuple[int, ...]] = EMPTY_SLOT
+    num_layers: int = 1
+    boundary_ops: int = 0
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.record_dtype, "recover_ssm_record_dtype")
+        _require_dtype_code(self.kg_dtype, "recover_ssm_kg_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
+            "accepted_lengths": encode(self.accepted_lengths),
             "align_mode": encode(self.align_mode),
             "async_commit": encode(self.async_commit),
+            "boundary_ops": encode(self.boundary_ops),
             "kg_dtype": encode(self.kg_dtype),
             "mamba_block_size": encode(self.mamba_block_size),
             "max_num_seqs": encode(self.max_num_seqs),
+            "num_layers": encode(self.num_layers),
             "record_bytes_per_token": encode(self.record_bytes_per_token),
             "record_dtype": encode(self.record_dtype),
             "single_checkpoint": encode(self.single_checkpoint),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RecurrentStateTransfer:
+    """An explicitly placed recurrent-state send or receive."""
+
+    route: PhysicalRouteKey
+    port: FabricPortKey
+    byte_count: int
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "byte_count": encode(self.byte_count),
+            "port": encode(self.port),
+            "route": encode(self.route),
         }
 
 
@@ -810,8 +1124,8 @@ class RecurrentKernelSpec:
         "recover_ssm_commit",
     ] = "gdn_decode"
     lengths: tuple[int, ...] = ()
-    dtype: str = "bf16"
-    state_dtype: str = "fp32"
+    dtype: DTypeCode = DTypeCode.BF16
+    state_dtype: DTypeCode = DTypeCode.FP32
     speculative: Slot[SpeculativeStepContract] = Slot()
     gdn: Slot[GdnParams] = Slot()
     kda: Slot[KdaParams] = Slot()
@@ -819,12 +1133,86 @@ class RecurrentKernelSpec:
     recover_ssm: Slot[RecoverSsmParams] = Slot()
     cache_indices: tuple[Slot[int], ...] = ()
     has_initial_state: tuple[bool, ...] = field(default_factory=tuple)
+    fused_qk_l2norm_ops: int = 0
+    fused_gdn_gate_ops: int = 0
+    state_transfers: Slot[tuple[RecurrentStateTransfer, ...]] = EMPTY_SLOT
+    triton_program: Slot[TritonProgramSpec] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "recurrent_dtype")
+        _require_dtype_code(self.state_dtype, "recurrent_state_dtype")
+
+    def gdn_decode_preprocess_work(self) -> int:
+        return self.fused_qk_l2norm_ops + self.fused_gdn_gate_ops
+
+    def recover_commit_lengths(self) -> tuple[int, ...]:
+        accepted = self.recover_ssm.value.accepted_lengths
+        if accepted.present:
+            return accepted.value
+        if self.cache_indices:
+            return tuple(length for length, slot in zip(self.lengths, self.cache_indices, strict=True)
+                         if not slot.present or slot.value >= 0)
+        return self.lengths
+
+    def recover_commit_work(self) -> int:
+        params = self.recover_ssm.value
+        if self.gdn.present:
+            gdn = self.gdn.value
+            elements = gdn.hv * gdn.dk * gdn.dv
+        else:
+            kda = self.kda.value
+            elements = kda.heads * kda.dk * kda.dv
+        return params.num_layers * recover_ssm_replay_work(self.recover_commit_lengths(), elements, params.boundary_ops)
+
+    def triangular_solve_work(self) -> tuple[int, int]:
+        if self.kda.present:
+            params = self.kda.value
+            return triangular_solve_work(self.lengths, params.heads, params.chunk_size, kda=True)
+        if self.gdn.present:
+            gdn = self.gdn.value
+            return triangular_solve_work(self.lengths, gdn.hv, gdn.chunk_size, kda=False)
+        raise ModelingError("triangular_solve_geometry_required")
+
+    def gdn_chunk_products_work(self) -> tuple[int, int]:
+        params = self.gdn.value
+        chunk = params.chunk_size
+        tiles = sum((length + chunk - 1) // chunk for length in self.lengths)
+        return (
+            2 * tiles * chunk * chunk * params.hv * params.dk,
+            4 * sum(self.lengths) * chunk * params.hv,
+        )
+
+    def kda_chunk_products_work(self) -> int:
+        params = self.kda.value
+        tile = min(KDA_DIAGONAL_TILE, params.chunk_size)
+
+        def chunk_work(rows: int) -> int:
+            full, tail = divmod(rows, tile)
+            return full * sum(params.intra_score_work(tile)) + (sum(params.intra_score_work(tail)) if tail else 0)
+
+        full_chunk_work = chunk_work(params.chunk_size)
+        return params.heads * sum(
+            full * full_chunk_work + chunk_work(tail)
+            for full, tail in (divmod(length, params.chunk_size) for length in self.lengths)
+        )
+
+    def gdn_chunk32_state_work(self) -> tuple[int, int]:
+        gdn = self.gdn.value
+        chunks = sum(ceil(length / gdn.chunk_size) for length in self.lengths)
+        state_elements = gdn.hv * gdn.dk * gdn.dv
+        value_elements = sum(self.lengths) * gdn.hv * gdn.dv
+        return (
+            _GDN_CHUNK32_STATE_FLOPS * chunks * gdn.chunk_size * state_elements,
+            _GDN_CHUNK32_STATE_VECTOR_PASSES * (chunks * state_elements + value_elements),
+        )
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "cache_indices": encode(self.cache_indices),
             "causal_conv": encode(self.causal_conv),
             "dtype": encode(self.dtype),
+            "fused_gdn_gate_ops": encode(self.fused_gdn_gate_ops),
+            "fused_qk_l2norm_ops": encode(self.fused_qk_l2norm_ops),
             "gdn": encode(self.gdn),
             "has_initial_state": encode(self.has_initial_state),
             "kda": encode(self.kda),
@@ -833,6 +1221,8 @@ class RecurrentKernelSpec:
             "recover_ssm": encode(self.recover_ssm),
             "speculative": encode(self.speculative),
             "state_dtype": encode(self.state_dtype),
+            "state_transfers": encode(self.state_transfers),
+            "triton_program": encode(self.triton_program),
             "variant": encode(self.variant),
         }
 
@@ -871,11 +1261,49 @@ class MoeRoutingKernelSpec:
     has_input_scale: bool = False
     expert_tokens_num_type: Literal["cumsum", "count", "key_value"] = "cumsum"
     is_fullload: bool = False
-    dtype: str = "bf16"
-    output_dtype: str = "bf16"
+    dtype: DTypeCode = DTypeCode.BF16
+    output_dtype: DTypeCode = DTypeCode.BF16
     renormalize: bool = False
     routed_scaling_factor: float = 1.0
     selection_mode: Literal["score", "hash"] = "score"
+    triton_program: Slot[TritonProgramSpec] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "moe_routing_dtype")
+        _require_dtype_code(self.output_dtype, "moe_routing_output_dtype")
+
+    def unpermute_shape(
+        self, outputs: tuple[TensorPortContract, ...], weights: TensorPortContract | None,
+    ) -> tuple[int, int, int]:
+        """Use the launched token allocation and the routing weight fan-out."""
+        rows, width = self.tokens, self.hidden_size
+        if outputs and len(outputs[0].physical_shape) == 2:
+            rows, width = outputs[0].physical_shape
+        top_k = weights.physical_shape[1] if weights is not None and len(weights.physical_shape) == 2 else self.top_k
+        return rows, width, top_k
+
+    def gating_arithmetic(self) -> tuple[int, int, int, int]:
+        rows, experts, selected = self.tokens, self.num_experts, self.top_k
+        if self.norm_type == "softmax":
+            alu, reduce, sfu = 2 * experts, 2 * (experts - 1), experts
+        elif self.norm_type == "sqrtsoftplus":
+            alu, reduce, sfu = 0, 0, 3 * experts
+        else:
+            alu, reduce, sfu = 3 * experts, 0, experts
+        alu += experts * self.has_correction_bias
+        sort = 0
+        if self.selection_mode == "score":
+            groups = self.group_count
+            if groups > 1:
+                alu += groups + experts
+                reduce += 2 * experts - 3 * groups
+                sort += router_topk_work(rows, groups, self.group_topk, "expert_topk")
+            sort += router_topk_work(rows, experts, selected, "expert_topk")
+        if self.renormalize or self.norm_type == "sqrtsoftplus":
+            alu += selected + 1
+            reduce += selected - 1
+        alu += selected * (self.routed_scaling_factor != 1.0)
+        return rows * alu, rows * reduce, rows * sfu, sort
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -900,6 +1328,7 @@ class MoeRoutingKernelSpec:
             "selection_mode": encode(self.selection_mode),
             "tokens": encode(self.tokens),
             "top_k": encode(self.top_k),
+            "triton_program": encode(self.triton_program),
             "variant": encode(self.variant),
         }
 
@@ -952,9 +1381,9 @@ class MoeDispatchKernelSpec:
     tokens: int | float = 0
     hidden_size: int = 0
     intermediate_size: int = 0
-    dtype: str = "bf16"
-    dispatch_dtype: str = "bf16"
-    combine_dtype: str = "bf16"
+    dtype: DTypeCode = DTypeCode.BF16
+    dispatch_dtype: DTypeCode = DTypeCode.BF16
+    combine_dtype: DTypeCode = DTypeCode.BF16
     comm_quant_mode: int = 0
     mc2_comm_alg: Literal["default", "fullmesh_v2", "hierarchy"] = "default"
     fused_mc2_mode: int = 0
@@ -976,6 +1405,11 @@ class MoeDispatchKernelSpec:
     native_combine_peer_bytes: tuple[tuple[float, ...], ...] = ()
     dispatch_link_bytes: float = 0.0
     combine_link_bytes: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "moe_dispatch_dtype")
+        _require_dtype_code(self.dispatch_dtype, "moe_dispatch_dispatch_dtype")
+        _require_dtype_code(self.combine_dtype, "moe_dispatch_combine_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1037,7 +1471,7 @@ class CollectiveKernelSpec:
     comm_axis: Literal["tp", "etp", "local_tp", "sp", "dp", "ep", "cp", "pcp", "dcp", "dcp_tp", "dcp_dp", "dcp_a2a", "dcp_pcp", "pp", "ulysses", "cfg", "pd"] = "tp"
     algorithm: Literal["auto", "ring", "hd", "fullmesh", "hierarchy", "nbtree", "direct"] = "auto"
     payload_bytes: int = 0
-    dtype: str = "bf16"
+    dtype: DTypeCode = DTypeCode.BF16
     chunk_bytes: int = 0
     max_physical_chunks: int = 0
     hop_startup_us: float = 0.0
@@ -1049,9 +1483,14 @@ class CollectiveKernelSpec:
     in_place_alias_witness: bool = False
     reduction_op_kind: Literal["auto", "none", "sum", "prod", "min", "max", "avg"] = "auto"
     ready_time_skew_ns: float = 0.0
+    aicpu_launch_externalized: bool = False
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "collective_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
+            "aicpu_launch_externalized": encode(self.aicpu_launch_externalized),
             "algorithm": encode(self.algorithm),
             "chunk_bytes": encode(self.chunk_bytes),
             "collective": encode(self.collective),
@@ -1126,8 +1565,12 @@ class AicpuCommKernelSpec:
     group_ranks: tuple[int, ...] = ()
     stream_kind: Literal["aicpu_comm", "hccl_supervisor", "aiv_comm"] = "aicpu_comm"
     payload_bytes: int = 0
-    dtype: str = "bf16"
+    dtype: DTypeCode = DTypeCode.BF16
     transfers: tuple[DirectedWireTransfer, ...] = ()
+    eager_unfold_event_count: int = 0
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "aicpu_comm_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1140,12 +1583,31 @@ class AicpuCommKernelSpec:
             "payload_bytes": encode(self.payload_bytes),
             "dtype": encode(self.dtype),
             "transfers": encode(self.transfers),
+            "eager_unfold_event_count": encode(self.eager_unfold_event_count),
         }
 
 
 # ---------------------------------------------------------------------------
 # 8. VectorNormKernelSpec — covers: vector, rotary
 # ---------------------------------------------------------------------------
+
+
+_MROPE_AXIS_COUNT = 3
+_COS_SIN_TENSOR_COUNT = 2
+
+
+@dataclass(frozen=True, slots=True)
+class MRopeSectionConfig:
+    """Section lengths of the three position axes for the default cache layout."""
+
+    sections: tuple[int, int, int]
+
+    def __post_init__(self) -> None:
+        if len(self.sections) != _MROPE_AXIS_COUNT or min(self.sections) <= 0:
+            raise ValueError("rotary_invalid_mrope_sections")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"sections": encode(self.sections)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1156,20 +1618,155 @@ class RotaryParams:
     rotary_width: int
     num_heads: int
     head_dim: int
-    coefficient_dtype: str = "fp32"
+    coefficient_dtype: DTypeCode = DTypeCode.FP32
     partial_inplace: bool = False
     interleaved: bool = False
+    coefficient_sections: tuple[int, ...] = ()
+    mrope: Slot[MRopeSectionConfig] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.coefficient_dtype, "rotary_coefficient_dtype")
+        if (self.mrope.present
+                and sum(self.mrope.value.sections) * _COS_SIN_TENSOR_COUNT != self.rotary_width):
+            raise ValueError("rotary_invalid_mrope_sections")
+
+    def section_widths(self) -> tuple[int, ...]:
+        return self.mrope.value.sections if self.mrope.present else self.coefficient_sections
+
+    def token_rows(self, rows: int, width: int, abi: str) -> int:
+        packed = width == self.num_heads * self.head_dim or (
+            (self.partial_inplace or abi == ROTARY_SISO_ABI)
+            and width == self.num_heads * self.rotary_width and width != self.head_dim
+        )
+        if packed:
+            return rows
+        tokens, remainder = divmod(rows, self.num_heads)
+        if remainder:
+            raise ModelingError("rotary_invalid_token_head_geometry")
+        return tokens
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "coefficient_dtype": encode(self.coefficient_dtype),
+            "coefficient_sections": encode(self.coefficient_sections),
             "head_dim": encode(self.head_dim),
             "interleaved": encode(self.interleaved),
+            "mrope": encode(self.mrope),
             "num_heads": encode(self.num_heads),
             "partial_inplace": encode(self.partial_inplace),
             "rotary_dim": encode(self.rotary_dim),
             "rotary_width": encode(self.rotary_width),
         }
+
+
+ROTARY_QUERY_PORTS = frozenset({"query", "q", "query_in", "query_in_gm_ptr", "x", "input", "output"})
+ROTARY_KEY_PORTS = frozenset({"key", "k", "key_in", "key_in_gm_ptr"})
+ROTARY_COEFFICIENT_PORTS = frozenset({
+    "cos_sin_cache", "cos_sin", "cos_sin_table", "cos_sin_cache_gm_ptr", "cos_sin_ptr", "cache",
+})
+ROTARY_PRECOMPUTE_ABI = "precompute_rope_cos_sin_kernel"
+ROTARY_SISO_ABI = "_triton_rope_siso"
+ROTARY_PARTIAL_ABI = "inplace_partial_rotary_mul"
+TRITON_QK_NORM_ROPE_CACHE_ABI = "_minimax_qknorm_rope_cache_kernel"
+ROTARY_MULTIPLY_ADD_PASSES = 3
+MLA_PROLOG_ROTARY_PASSES = 6
+_MLA_PROLOG_MXFP8_WEIGHT_MODE = 3
+_MLA_PROLOG_MX_SCALE_GROUP = 32
+MLA_PROLOG_C8_TILE = 128
+MLA_PROLOG_C8_QUANT_MODE = 3
+ROTARY_CACHE_ABIS = frozenset({
+    "RopeWithSinCosCache", "RopeWithSinCosCacheV2", "RoepWithSinCosCacheAICore",
+})
+ROTARY_APPLY_ABIS = frozenset({"ApplyRotaryPosEmb", "torch_npu.npu_apply_rotary_pos_emb"})
+
+
+def rotary_lane_work(passes: int, head_rows: int, width: int, sign_rows: int, sign_width: int) -> int:
+    return passes * head_rows * width + sign_rows * sign_width
+
+
+def rotary_invocation_lanes(
+    tokens: int, rows: int, width: int, casts: int, *,
+    interleaved: bool, dual: bool, indexed: bool, precompute: bool,
+) -> tuple[int, int, int]:
+    if precompute:
+        return 1 + casts, 0, 0
+    if dual:
+        return ROTARY_MULTIPLY_ADD_PASSES + casts, rows if indexed else 0, width
+    return ROTARY_MULTIPLY_ADD_PASSES + casts, rows if interleaved else tokens, width // 2
+
+
+def partial_rotary_work(tokens: int, heads: int, width: int) -> int:
+    rows = tokens * heads
+    return rotary_lane_work(6, rows, width, rows, width // 2) + 2 * max(0, rows - tokens) * width
+
+
+def mrope_lane_work(
+    head_rows: int, width: int, casts: int, gathers: int, scratch_lanes: int, *,
+    interleaved: bool, register_pairs: bool, coefficient_cast: bool, sign_tiles: int,
+) -> int:
+    return rotary_lane_work(
+        3 + casts + 2 * interleaved, head_rows, width, head_rows, width // 2 if register_pairs else width,
+    ) + 2 * gathers * (scratch_lanes + width * coefficient_cast) + sign_tiles * width
+
+
+def mrope_scratch_lanes(sections: tuple[int, ...], item_bytes: int, alignment: int) -> int:
+    offset, scratch = 0, 0
+    for section in sections[:-1]:
+        size = section * item_bytes
+        if item_bytes != 4 or size % alignment:
+            scratch += offset % alignment + size
+        offset += size
+    return scratch // item_bytes
+
+
+def split_qkv_rotary_work(
+    rows: int, heads: int, head_dim: int, width: int, gate_elements: int, *, bias: bool, narrow: bool,
+) -> tuple[int, int, int, int]:
+    head_rows = rows * heads
+    alu, reduction, sfu = rms_work(head_rows, head_dim, bias=bias)
+    coefficients = rows * width
+    rotation = rotary_lane_work(3, head_rows, width, head_rows, width // 2) + 2 * coefficients
+    casts = (2 * (head_rows * head_dim + gate_elements) + coefficients) * narrow
+    return alu + rotation, reduction, sfu, casts
+
+
+def rotary_geometry_work(
+    params: RotaryParams, tokens: int, q_heads: int, k_heads: int, input_bytes: float, output_bytes: float,
+    coefficient_bytes: float, compute_bytes: float, abi: str,
+) -> tuple[int, int]:
+    width = params.rotary_width
+    rows = tokens * (q_heads + k_heads)
+    if params.partial_inplace:
+        return partial_rotary_work(tokens, q_heads, width), 0
+    if abi == ROTARY_PRECOMPUTE_ABI:
+        return tokens * width * (coefficient_bytes != output_bytes), tokens * width
+    indexed = abi in ROTARY_CACHE_ABIS
+    dual = k_heads > 0
+    cast_activation = dual or not indexed
+    casts = (int(input_bytes != compute_bytes) + int(output_bytes != compute_bytes)) * cast_activation
+    sections = params.section_widths()
+    if sections and dual and indexed:
+        scratch = mrope_scratch_lanes(sections, ceil(coefficient_bytes), 32)
+        return mrope_lane_work(
+            rows, width, int(input_bytes != 4) + int(output_bytes != 4), 2 * tokens, scratch,
+            interleaved=params.interleaved, register_pairs=False, coefficient_cast=coefficient_bytes != 4,
+            sign_tiles=tokens,
+        ), 0
+    passes, sign_rows, sign_width = rotary_invocation_lanes(
+        tokens, rows, width, casts, interleaved=params.interleaved, dual=dual, indexed=indexed, precompute=False,
+    )
+    return rotary_lane_work(passes, rows, width, sign_rows, sign_width), 0
+
+
+def rotary_key_head_count(
+    params: RotaryParams, tokens: int, key_elements: int, abi: str,
+) -> int:
+    if abi in ROTARY_CACHE_ABIS | ROTARY_APPLY_ABIS and tokens and key_elements:
+        heads, remainder = divmod(key_elements, tokens * params.head_dim)
+        if not heads or remainder:
+            raise ModelingError("rotary_invalid_key_head_geometry")
+        return heads
+    return params.num_heads if abi in ROTARY_APPLY_ABIS else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1233,43 +1830,523 @@ class DeepSelectTopKParams(_DeepSelectTopKParamsFields):
         }
 
 
+_SOLVE_FLOPS_PER_MAC = 2
+_KDA_INVERSE_PANEL = 16
+_KDA_INVERSE_DOTS_PER_CHUNK = 16
+_KDA_SOLVE_VECTOR_OPS_PER_PAIR = 256
+_GDN_SOLVE_VECTOR_OPS_PER_PAIR = 2
+
+
+def triangular_solve_work(
+    lengths: tuple[int, ...], heads: int, chunk: int, *, kda: bool,
+) -> tuple[int, int]:
+    tiles = tuple(divmod(length, chunk) for length in lengths)
+    chunk_square = chunk * chunk
+    pairs = heads * sum(full * chunk_square + tail * tail for full, tail in tiles)
+    if kda:
+        n_chunks = sum(full + bool(tail) for full, tail in tiles)
+        panel = min(chunk, _KDA_INVERSE_PANEL)
+        flops = _SOLVE_FLOPS_PER_MAC * _KDA_INVERSE_DOTS_PER_CHUNK * n_chunks * heads * panel * panel * panel
+        return flops, pairs * _KDA_SOLVE_VECTOR_OPS_PER_PAIR
+    cubes = sum(full * chunk_square * chunk + tail * tail * tail for full, tail in tiles)
+    return round(_SOLVE_FLOPS_PER_MAC * cubes * heads / 3), pairs * _GDN_SOLVE_VECTOR_OPS_PER_PAIR
+
+
+VectorNormVariant: TypeAlias = Literal[
+    "rmsnorm", "add_rmsnorm", "add_rmsnorm_quant", SpecializedVectorAbi.UNIT_OFFSET_RMS, "layernorm",
+    "swiglu", "swiglu_quant", "silu_mul", "quantize", "dequantize", "cast",
+    "gather_d", "indexed_gather", "scatter_update", "constant_pad_nd", "topk_sort",
+    "ring_attention_update", "engram_query", "gdn_gating", "rotary_embedding", "qk_rmsnorm_rotary",
+    "inplace_partial_rotary_mul", "rejection_sampler", "elementwise_generic", "ssa", "triton",
+    "attention_metadata", "reduce_sum", "index_pool", "affine_transfer",
+]
+
+VECTOR_NORM_VARIANTS: Mapping[str, VectorNormVariant] = MappingProxyType({
+    "rmsnorm": "rmsnorm", "rmsnorm_quant": "add_rmsnorm_quant",
+    "add_rmsnorm": "add_rmsnorm", "add_rmsnorm_quant": "add_rmsnorm_quant",
+    SpecializedVectorAbi.UNIT_OFFSET_RMS: SpecializedVectorAbi.UNIT_OFFSET_RMS, "layernorm": "layernorm",
+    "swiglu": "swiglu", "swiglu_quant": "swiglu_quant", "silu": "silu_mul", "silu_mul": "silu_mul",
+    "quantize": "quantize", "dequantize": "dequantize", "cast": "cast",
+    "gather_d": "gather_d", "index_select": "indexed_gather", "sparse_index_remap": "indexed_gather",
+    "pad": "constant_pad_nd", "topk": "topk_sort", "sampling": "rejection_sampler",
+    "acceptance": "rejection_sampler", "rejection_sampler": "rejection_sampler",
+    "engram_query": "engram_query", "gdn_gating": "gdn_gating",
+    "attention_merge": "ring_attention_update", "dcp_logsumexp_attention_update": "ring_attention_update",
+    "rotary_embedding": "rotary_embedding", "inplace_partial_rotary_mul": "inplace_partial_rotary_mul",
+})
+GENERIC_ELEMENTWISE_FAMILIES = frozenset({
+    "activation", "add", "confidence", "elementwise", "geglu", "gelu", "gelu_tanh", "mul",
+    "sigmoid", "situ", "situglu", "softmax", "swiglu_clamped", "swigluoai", "swiglustep", "vector",
+})
+INDEXED_COPY_VECTOR_FAMILIES: Mapping[str, VectorNormVariant] = MappingProxyType({
+    "embedding": "indexed_gather", "state_gather": "indexed_gather", "state_scatter": "scatter_update",
+    "slice": "elementwise_generic", "copy": "elementwise_generic", "fill": "elementwise_generic",
+    "cache_load": "elementwise_generic",
+    "contiguous_tensor_move": "elementwise_generic", "tensor_copy": "elementwise_generic",
+    "tensor_fill": "elementwise_generic", "tensor_materialization": "elementwise_generic",
+    "tensor_select": "elementwise_generic",
+})
+_VECTOR_RECIPE_VARIANTS: Mapping[tuple[str, str], VectorNormVariant] = MappingProxyType({
+    ("elementwise", "qk_global_norm_rope"): "qk_rmsnorm_rotary",
+    ("histogram", "moe_expert_count_histogram"): "elementwise_generic",
+    ("prefix_sum", "expert_group_list_cumsum"): "elementwise_generic",
+})
+
+
+def resolve_vector_norm_variant(
+    op_id: str, family: str, *, recipe: str = "", implementation_id: str = "", aclnn_symbol: str = "",
+) -> VectorNormVariant:
+    """Select the vector variant for a family with a declared vector lowering."""
+    if family == "rmsnorm" and aclnn_symbol == cann_symbols.AddRmsNorm:
+        return SpecializedVectorAbi.UNIT_OFFSET_RMS
+    if family == "rotary":
+        if recipe == "split_qkv_rmsnorm_mrope_fused":
+            return "elementwise_generic"
+        if implementation_id == "torch_npu.npu_rotary_mul":
+            return "rotary_embedding"
+    if (variant := VECTOR_NORM_VARIANTS.get(family)) is not None:
+        return variant
+    if (variant := INDEXED_COPY_VECTOR_FAMILIES.get(family)) is not None:
+        return variant
+    if (variant := _VECTOR_RECIPE_VARIANTS.get((family, recipe))) is not None:
+        return variant
+    if family in GENERIC_ELEMENTWISE_FAMILIES:
+        return "elementwise_generic"
+    raise ModelingError(f"unmatched_lowering_op_family:{op_id}:{family}")
+
+
+def vector_cast(result: str, source: str, shape: tuple[int, ...], src: DTypeCode, dst: DTypeCode, *,
+                saturation: SaturationMode = SaturationMode.IEEE_OVERFLOW,
+                arithmetic_dtype: Slot[DTypeCode] = EMPTY_SLOT) -> VectorTermBinding:
+    return VectorTermBinding(
+        result, "cast", "convert", (source,), shape, arithmetic_dtype.value_or(src),
+        conversion=Slot.of(CastConversionSpec(src, dst, RoundingMode.RNE, saturation)),
+    )
+
+
+def situ_terms(gate: str, up: str, shape: tuple[int, ...], activation: ActivationScalarSpec) -> tuple[VectorTermBinding, ...]:
+    fp32 = DTypeCode.FP32
+    terms: tuple[VectorTermBinding, ...] = (
+        VectorTermBinding("gate_div", "binary", "div", (gate, activation.beta), shape, fp32),
+        VectorTermBinding("gate_tanh", "unary", "tanh", ("gate_div",), shape, fp32),
+        VectorTermBinding("gate_scale", "binary", "mul", ("gate_tanh", activation.beta), shape, fp32),
+        VectorTermBinding("gate_sigmoid", "unary", "sigmoid", (gate,), shape, fp32),
+        VectorTermBinding("gate_mul", "binary", "mul", ("gate_scale", "gate_sigmoid"), shape, fp32),
+    )
+    if activation.linear_beta.present:
+        beta = activation.linear_beta.value
+        terms += (
+            VectorTermBinding("up_div", "binary", "div", (up, beta), shape, fp32),
+            VectorTermBinding("up_tanh", "unary", "tanh", ("up_div",), shape, fp32),
+            VectorTermBinding("up_scale", "binary", "mul", ("up_tanh", beta), shape, fp32),
+        )
+        up = "up_scale"
+    return (*terms, VectorTermBinding("situ_product", "binary", "mul", ("gate_mul", up), shape, fp32))
+
+
+def mx_quant_terms(
+    source: str, shape: tuple[int, ...], scale_shape: tuple[int, ...], dtype: DTypeCode, group: int,
+    *, input_dtype: DTypeCode = DTypeCode.FP32,
+) -> tuple[VectorTermBinding, ...]:
+    fp32 = DTypeCode.FP32
+    width = shape[-1]
+    if group < 1 or width % group or prod(scale_shape) != prod(shape) // group:
+        raise ModelingError("vector_mx_requires_complete_published_groups")
+    if dtype not in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2}:
+        raise ModelingError(f"vector_mx_output_format_unsupported:{dtype}")
+    max_exponent = 8 if dtype == DTypeCode.FP8_E4M3 else 15
+    blocks = (*shape[:-1], width // group)
+    lanes = (*blocks, group)
+    scale_bits = 32 if input_dtype == fp32 else 16
+    stats = ReductionTreeSpec((-1,), ReductionOrderKind.FIXED_TILE_TREE, group, fp32,
+                              RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW)
+    return (
+        VectorTermBinding("mx_element_exp", "unary", "exponent", (source,), lanes, input_dtype),
+        VectorTermBinding("mx_max", "reduce", "max", ("mx_element_exp",), lanes, fp32, reduction=Slot.of(stats)),
+        VectorTermBinding("mx_exponents", "binary", "mx_exponent", ("mx_max", max_exponent), blocks, fp32),
+        VectorTermBinding("mx_inverse", "unary", "mx_reciprocal", ("mx_exponents",), blocks, input_dtype),
+        VectorTermBinding("mx_scale_view", "broadcast", "expand", ("mx_inverse",), lanes, input_dtype,
+                          source_index=Slot.of(BitAffineIndexMap(
+                              lanes, 0, (*BitAffineIndexMap.dense_strides(blocks, scale_bits), 0), scale_bits,
+                          )) if 0 not in lanes else EMPTY_SLOT),
+        VectorTermBinding("mx_scaled", "binary", "mx_scale", (source, "mx_scale_view"), lanes, input_dtype,
+                          result_shape=Slot.of(shape)),
+        *((vector_cast("mx_scaled_fp32", "mx_scaled", shape, input_dtype, fp32),) if input_dtype != fp32 else ()),
+        vector_cast("mx_payload", "mx_scaled_fp32" if input_dtype != fp32 else "mx_scaled", shape, fp32, dtype,
+                    saturation=SaturationMode.SATFINITE),
+        vector_cast("mx_scales", "mx_exponents", scale_shape, fp32, DTypeCode.FP8_E8M0),
+    )
+
+
+def reduction_sum_work(output_elements: int, axis_extent: int) -> int:
+    return output_elements * max(0, axis_extent - 1)
+
+
+def rms_work(
+    rows: int, width: int, *, weighted: bool = True, bias: bool = False,
+    residual: bool = False, weight_offset: bool = False, layernorm: bool = False,
+) -> tuple[int, int, int]:
+    elements = rows * width
+    alu = (2 + weighted + bias + residual + weight_offset + layernorm) * elements + (2 + layernorm) * rows
+    return alu, rows * reduction_sum_work(1, width) * (1 + layernorm), rows
+
+
+def gdn_gate_work(elements: int, decay_input: str, beta_input: str, beta_output: str) -> tuple[int, int, int]:
+    casts = elements * sum(dtype not in {"fp32", "float32"} for dtype in (decay_input, beta_input, beta_output))
+    return 10 * elements, 5 * elements, casts
+
+
+def kda_gate_work(rows: int, heads: int, width: int) -> tuple[int, int]:
+    beta_lanes = rows * heads
+    decay_lanes = beta_lanes * width
+    decay_alu, decay_sfu = 3 * decay_lanes, 2 * decay_lanes
+    beta_alu, beta_sfu = 3 * beta_lanes, 2 * beta_lanes
+    return decay_alu + beta_alu, decay_sfu + beta_sfu
+
+
+def group_quant_work(rows: float, width: int, group_size: int) -> tuple[int, int]:
+    elements = rows * width
+    groups = rows * ceil(width / (group_size or width)) if width else 0
+    alu = round(3 * elements + 3 * groups)
+    return alu, round(4 * elements + 2 * groups) - alu
+
+
+def prolog_vector_work(geometry: AttentionKernelSpec) -> tuple[int, int, int]:
+    """Return the ALU, reduction and rsqrt work of a typed MLA prolog call."""
+    prolog = geometry.prolog.value
+    rows = geometry.query_tokens
+    norm = rows * (prolog.q_lora_rank + prolog.kv_lora_rank)
+    rope = rows * (geometry.num_q_heads + 1) * prolog.qk_rope_head_dim if prolog.do_rope else 0
+    quant_alu, quant_reduce = (0, 0)
+    if prolog.weight_quant_mode:
+        group = _MLA_PROLOG_MX_SCALE_GROUP if prolog.weight_quant_mode == _MLA_PROLOG_MXFP8_WEIGHT_MODE else 0
+        quant_alu, quant_reduce = group_quant_work(float(rows), prolog.q_lora_rank, group)
+    cache = rows * (prolog.kv_lora_rank + prolog.qk_rope_head_dim)
+    cache_quant = grouped_cache_conversion_work(
+        rows, prolog.kv_lora_rank, MLA_PROLOG_C8_TILE,
+    ) if prolog.kv_cache_quant_mode == MLA_PROLOG_C8_QUANT_MODE else 0
+    return 4 * norm + MLA_PROLOG_ROTARY_PASSES * rope + quant_alu + 2 * cache + cache_quant, norm + quant_reduce, 2 * rows
+
+
+def recover_ssm_replay_work(accepted: Iterable[int], state_elements: int, boundary_ops: int = 0) -> int:
+    active = tuple(length for length in accepted if length > 0)
+    return 2 * (sum(active) + len(active)) * state_elements + boundary_ops
+
+
+SORT32_BLOCK_ELEMS = 32
+SORT32_MERGE_FAN_IN = 4
+
+
+def sort32_merge_rounds(width: int) -> Iterable[tuple[int, int, int, int]]:
+    groups = ceil(width / SORT32_BLOCK_ELEMS)
+    while groups > 1:
+        full, tail = divmod(groups, SORT32_MERGE_FAN_IN)
+        output = full + bool(tail)
+        yield groups, full, tail, output
+        groups = output
+
+
+def sort32_topk_work(rows: int, width: int) -> int:
+    rounds = tuple(sort32_merge_rounds(width))
+    passes = 1 + len(rounds) + (bool(rounds) and len(rounds) % 2 == 0)
+    padded_blocks = ceil(width / SORT32_BLOCK_ELEMS)
+    return rows * SORT32_BLOCK_ELEMS * (padded_blocks * passes + sum(bool(tail) for _, _, tail, _ in rounds))
+
+
+def gelu_work(elements: int, activation: Literal["gelu", "gelu_tanh"]) -> tuple[int, int]:
+    return (6 * elements if activation == "gelu_tanh" else 7 * elements), elements
+
+
+RouterTopkMode: TypeAlias = Literal["group_score", "group_topk", "expert_topk"]
+
+
+def router_topk_work(rows: int, experts: int, selected: int, mode: RouterTopkMode) -> int:
+    if mode == "group_score":
+        return 3 * rows * (experts - selected)
+    if mode == "group_topk":
+        return 2 * rows * experts
+    return round(rows * experts * max(1.0, log2(max(1, selected))))
+
+
+def sequence_right_pad_work(input_rows: int, global_rows: int, width: int) -> int:
+    return (global_rows - input_rows) * width
+
+
+def clipped_swiglu_gate_passes(alpha: float) -> int:
+    return 5 + (alpha != 1.0)
+
+
+def clipped_swiglu_passes(alpha: float, beta: float) -> int:
+    return 4 + clipped_swiglu_gate_passes(alpha) + bool(beta)
+
+
+def hyper_connection_gate_mix_work(rows: int, width: int, streams: int) -> int:
+    return rows * width * (6 * streams + 1)
+
+
+@dataclass(frozen=True, slots=True)
+class DcpLseMergeParams:
+    partitions: int
+    heads: int
+    current_rows: int
+    fast: bool
+
+    def arithmetic(self, head_rows: int, width: int) -> int:
+        partials = head_rows * self.partitions + self.heads * self.current_rows
+        if self.fast:
+            return 3 * width * partials
+        return (2 * partials + head_rows) * width + 4 * partials
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "partitions": encode(self.partitions), "heads": encode(self.heads),
+            "current_rows": encode(self.current_rows), "fast": encode(self.fast),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompressionPoolParams:
+    completed_rows: int
+    ratio: int
+    width: int
+    expansion: int = 1
+    valid_rows: int = 0
+    index_pool: bool = False
+    projection_passes: Slot[int] = EMPTY_SLOT
+
+    def arithmetic(self) -> int:
+        if self.projection_passes.present:
+            return self.completed_rows * self.width * self.expansion * self.projection_passes.value
+        if self.index_pool:
+            return self.completed_rows * self.width * (8 * self.ratio - 2)
+        return self.width * (self.valid_rows + 6 * self.completed_rows * self.ratio * self.expansion)
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "completed_rows": encode(self.completed_rows), "ratio": encode(self.ratio), "width": encode(self.width),
+            "expansion": encode(self.expansion), "valid_rows": encode(self.valid_rows), "index_pool": encode(self.index_pool),
+            "projection_passes": encode(self.projection_passes),
+        }
+
+
+COMPRESSION_PROJECTION_POOL_PASSES = 6
+
+
+CandidateMergeRoute: TypeAlias = Literal["full_sort", "owner_prefix", "empty_local", "presorted_merge"]
+_OWNER_PREFIX_PEER_TILE = 256
+_CANDIDATE_BYTES = 8
+_CANDIDATE_INDEX_BYTES = 4
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateMergeParams:
+    tile_rows: int
+    top_k: int
+    peers: int
+    route: CandidateMergeRoute
+    sort_casts: bool
+
+    def work(self) -> tuple[int, int, float]:
+        rows, top_k, peers = self.tile_rows, self.top_k, self.peers
+        elements = rows * top_k
+        read = elements * _CANDIDATE_BYTES
+        write = elements * _CANDIDATE_INDEX_BYTES
+        if self.route == "full_sort":
+            candidates = elements * peers
+            ops = candidates * (4 * log2(max(2, peers * top_k)) + 4 + 4 * self.sort_casts)
+            return 2 * read * peers, write + read * peers, ops
+        if self.route == "empty_local":
+            return read, write, float(4 * elements)
+        block_log = (max(2, top_k) - 1).bit_length()
+        if self.route == "owner_prefix":
+            peer_ranks = peers - 1
+            bisect = max(2, top_k // peers)
+            probes = min(block_log + 4, 2 + (bisect - 1).bit_length())
+            peer_width = min(top_k, ceil(top_k / peers) + _OWNER_PREFIX_PEER_TILE)
+            probed = rows * peer_ranks * peer_width
+            ops = 8 * elements + 4 * rows * peer_ranks + 4 * probes * probed
+            return read + probed * _CANDIDATE_BYTES, write, float(ops)
+        block = 1 << block_log
+        return read * peers, write, float(rows * block * ((peers - 1) * (4 + 2 * block_log) + 4))
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "tile_rows": encode(self.tile_rows), "top_k": encode(self.top_k), "peers": encode(self.peers),
+            "route": encode(self.route), "sort_casts": encode(self.sort_casts),
+        }
+
+
+_TRITON_FP32_BYTES = 4
+_TRITON_HALF_BYTES = 2
+_TRITON_MAC_FLOPS = 2
+_TRITON_INDEX_BYTES = frozenset({0, 4, 8})
+_TRITON_BUFFER_COUNTS = frozenset({1, 2})
+_TRITON_SUPER_KERNEL = re_compile(r"(?:^sk_[0-9a-z]|super[_ -]?kernel|updatable[_ -]?graph)", IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class TritonTransfer:
+    """Rows with independent transfer granularity and address issue requirements."""
+
+    rows: int
+    row_bytes: int
+    pattern: Literal["contiguous", "strided", "indirect"] = "contiguous"
+    stride_bytes: int = 0
+    index_bytes: Literal[0, 4, 8] = 0
+    masked: bool = False
+    bank_conflict_degree: int = 1
+    operand_port: Slot[PortName] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        if self.rows <= 0 or self.row_bytes <= 0 or self.index_bytes not in _TRITON_INDEX_BYTES:
+            raise ModelingError("triton_invalid_transfer_shape")
+        if self.pattern not in ("contiguous", "strided", "indirect"):
+            raise ModelingError("triton_invalid_transfer_pattern")
+        if self.pattern == "strided" and self.stride_bytes < self.row_bytes:
+            raise ModelingError("triton_invalid_transfer_stride")
+        if self.pattern != "strided" and self.stride_bytes:
+            raise ModelingError("triton_unexpected_transfer_stride")
+        if self.bank_conflict_degree < 1 or (self.bank_conflict_degree > 1 and self.pattern != "indirect"):
+            raise ModelingError("triton_invalid_bank_conflict_degree")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "rows": self.rows, "row_bytes": self.row_bytes, "pattern": self.pattern,
+            "stride_bytes": self.stride_bytes, "index_bytes": self.index_bytes,
+            "masked": self.masked, "bank_conflict_degree": self.bank_conflict_degree,
+            "operand_port": encode(self.operand_port),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TritonDot:
+    """One mixed AIV/Cube dot tile with an FP32 accumulator, including repeated tiles."""
+
+    m: int
+    n: int
+    k: int
+    operand_dtype: Literal["bf16", "fp16", "fp32"] = "bf16"
+    repeats: int = 1
+
+    def __post_init__(self) -> None:
+        if min(self.m, self.n, self.k, self.repeats) <= 0 or self.operand_dtype not in ("bf16", "fp16", "fp32"):
+            raise ModelingError("triton_invalid_dot_tile")
+
+    @property
+    def operand_bytes(self) -> tuple[int, int]:
+        size = _TRITON_FP32_BYTES if self.operand_dtype == "fp32" else _TRITON_HALF_BYTES
+        return self.m * self.k * size, self.k * self.n * size
+
+    @property
+    def accumulator_bytes(self) -> int:
+        return self.m * self.n * _TRITON_FP32_BYTES
+
+    @property
+    def flops(self) -> int:
+        return _TRITON_MAC_FLOPS * self.m * self.n * self.k
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"m": self.m, "n": self.n, "k": self.k, "operand_dtype": self.operand_dtype, "repeats": self.repeats}
+
+
+@dataclass(frozen=True, slots=True)
+class TritonProgramWork:
+    """Live UB storage and work for a single program ID."""
+
+    reads: tuple[TritonTransfer, ...] = ()
+    writes: tuple[TritonTransfer, ...] = ()
+    vector_ops: int = 0
+    reduction_ops: int = 0
+    sfu_ops: int = 0
+    scalar_ops: int = 0
+    simt_instructions: int = 0
+    epilogue_ops: int = 0
+    ub_working_bytes: int = 0
+    buffered_bytes: int = 0
+    dots: tuple[TritonDot, ...] = ()
+    atomic_updates: int = 0
+    atomic_contention: int = 1
+    vector_precision: Slot[Literal["fp32"]] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        if min(self.vector_ops, self.reduction_ops, self.sfu_ops, self.scalar_ops, self.simt_instructions,
+               self.epilogue_ops, self.ub_working_bytes, self.buffered_bytes, self.atomic_updates) < 0:
+            raise ModelingError("triton_negative_program_work")
+        if self.buffered_bytes > self.ub_working_bytes or self.atomic_contention < 1:
+            raise ModelingError("triton_invalid_program_storage_or_contention")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "reads": encode(self.reads), "writes": encode(self.writes), "dots": encode(self.dots),
+            "vector_ops": self.vector_ops, "reduction_ops": self.reduction_ops, "sfu_ops": self.sfu_ops,
+            "scalar_ops": self.scalar_ops, "simt_instructions": self.simt_instructions,
+            "epilogue_ops": self.epilogue_ops, "ub_working_bytes": self.ub_working_bytes,
+            "buffered_bytes": self.buffered_bytes, "atomic_updates": self.atomic_updates,
+            "atomic_contention": self.atomic_contention, "vector_precision": encode(self.vector_precision),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TritonSharedRead:
+    """A read of the same contiguous row by consecutive program IDs in each group."""
+
+    row_bytes: int
+    programs_per_row: int
+
+    def __post_init__(self) -> None:
+        if min(self.row_bytes, self.programs_per_row) <= 0:
+            raise ModelingError("triton_invalid_shared_read")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"row_bytes": self.row_bytes, "programs_per_row": self.programs_per_row}
+
+
+@dataclass(frozen=True, slots=True)
+class TritonProgramSpec:
+    """One Triton launch, optionally with a masked last program and shared L2 reads."""
+
+    implementation_id: str
+    grid_programs: int
+    work: TritonProgramWork
+    tail_work: Slot[TritonProgramWork] = EMPTY_SLOT
+    shared_read: Slot[TritonSharedRead] = EMPTY_SLOT
+    buffers: Literal[1, 2] = 1
+
+    def __post_init__(self) -> None:
+        if not self.implementation_id or self.grid_programs < 0 or self.buffers not in _TRITON_BUFFER_COUNTS:
+            raise ModelingError("triton_invalid_launch")
+        if _TRITON_SUPER_KERNEL.search(self.implementation_id):
+            raise ModelingError(
+                f"super_kernel_deferred_v0_2_1: unsupported Triton capability {self.implementation_id}"
+            )
+        if not self.grid_programs and self.tail_work.present:
+            raise ModelingError("triton_tail_without_grid")
+        if self.tail_work.present and self.tail_work.value.dots != self.work.dots:
+            raise ModelingError("triton_tail_dot_tiles_must_match")
+        if self.tail_work.present and self.tail_work.value.vector_precision != self.work.vector_precision:
+            raise ModelingError("triton_tail_vector_precision_must_match")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "implementation_id": encode(self.implementation_id), "grid_programs": self.grid_programs,
+            "work": encode(self.work), "tail_work": encode(self.tail_work), "shared_read": encode(self.shared_read),
+            "buffers": self.buffers,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class VectorNormKernelSpec:
     """AIV elementwise, norm, fused norm+quant, SwiGLU, gather/scatter/pad, topk, ring update, RoPE."""
 
     kind: Literal["vector_norm"] = "vector_norm"
-    variant: Literal[
-        "rmsnorm",
-        "add_rmsnorm",
-        "add_rmsnorm_quant",
-        "gemma_rmsnorm",
-        "layernorm",
-        "swiglu",
-        "swiglu_quant",
-        "silu_mul",
-        "quantize",
-        "dequantize",
-        "cast",
-        "gather_d",
-        "indexed_gather",
-        "scatter_update",
-        "constant_pad_nd",
-        "topk_sort",
-        "ring_attention_update",
-        "engram_query",
-        "gdn_gating",
-        "rotary_embedding",
-        "inplace_partial_rotary_mul",
-        "rejection_sampler",
-        "elementwise_generic",
-    ] = "rmsnorm"
+    variant: VectorNormVariant = "rmsnorm"
     rows: int = 0
     width: int = 0
     num_heads: int = 1
     head_dim: int = 0
-    input_dtype: str = "bf16"
-    output_dtype: str = "bf16"
-    compute_dtype: str = "fp32"
+    input_dtype: DTypeCode = DTypeCode.BF16
+    output_dtype: DTypeCode = DTypeCode.BF16
+    compute_dtype: DTypeCode = DTypeCode.FP32
     has_residual_add: bool = False
     has_bias: bool = False
     has_smooth_scale: bool = False
@@ -1285,32 +2362,72 @@ class VectorNormKernelSpec:
     speculative: Slot[SpeculativeStepContract] = Slot()
     deepselect_topk: Slot[DeepSelectTopKParams] = Slot()
     kv_pointwise_kind: Slot[KvPointwiseKind] = Slot()
+    reduction_extent: int = 0
+    has_norm_weight: bool = True
+    has_norm_weight_offset: bool = False
+    gelu: Slot[Literal["gelu", "gelu_tanh"]] = EMPTY_SLOT
+    active_rows: Slot[float] = EMPTY_SLOT
+    kda_gate_width: int = 0
+    decay_input_dtype: DTypeCode | Literal[""] = ""
+    beta_input_dtype: DTypeCode | Literal[""] = ""
+    beta_output_dtype: DTypeCode | Literal[""] = ""
+    compression_pool: Slot[CompressionPoolParams] = EMPTY_SLOT
+    candidate_merge: Slot[CandidateMergeParams] = EMPTY_SLOT
+    dcp_lse_merge: Slot[DcpLseMergeParams] = EMPTY_SLOT
+    pad_geometry: Slot[tuple[int, int]] = EMPTY_SLOT
+    affine_transfer: Slot[AffineTransfer] = EMPTY_SLOT
+    vector_terms: Slot[VectorSemantics] = EMPTY_SLOT
+    triton_program: Slot[TritonProgramSpec] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.input_dtype, "vector_norm_input_dtype")
+        _require_dtype_code(self.output_dtype, "vector_norm_output_dtype")
+        _require_dtype_code(self.compute_dtype, "vector_norm_compute_dtype")
+        _require_optional_dtype_code(self.decay_input_dtype, "vector_norm_decay_input_dtype")
+        _require_optional_dtype_code(self.beta_input_dtype, "vector_norm_beta_input_dtype")
+        _require_optional_dtype_code(self.beta_output_dtype, "vector_norm_beta_output_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "compute_dtype": encode(self.compute_dtype),
+            "compression_pool": encode(self.compression_pool),
+            "candidate_merge": encode(self.candidate_merge),
+            "affine_transfer": encode(self.affine_transfer),
+            "active_rows": encode(self.active_rows),
+            "beta_input_dtype": encode(self.beta_input_dtype),
+            "beta_output_dtype": encode(self.beta_output_dtype),
             "deepselect_topk": encode(self.deepselect_topk),
+            "dcp_lse_merge": encode(self.dcp_lse_merge),
+            "decay_input_dtype": encode(self.decay_input_dtype),
             "gather_index_dtype_bytes": encode(self.gather_index_dtype_bytes),
             "gather_src_width": encode(self.gather_src_width),
             "has_bias": encode(self.has_bias),
+            "has_norm_weight": encode(self.has_norm_weight),
+            "has_norm_weight_offset": encode(self.has_norm_weight_offset),
             "has_residual_add": encode(self.has_residual_add),
             "has_smooth_scale": encode(self.has_smooth_scale),
             "head_dim": encode(self.head_dim),
             "input_dtype": encode(self.input_dtype),
             "is_sfu": encode(self.is_sfu),
+            "gelu": encode(self.gelu),
+            "kda_gate_width": encode(self.kda_gate_width),
             "kind": encode(self.kind),
             "kv_pointwise_kind": encode(self.kv_pointwise_kind),
             "num_heads": encode(self.num_heads),
             "output_dtype": encode(self.output_dtype),
             "pad_two_launch": encode(self.pad_two_launch),
+            "pad_geometry": encode(self.pad_geometry),
             "quant_group_size": encode(self.quant_group_size),
             "quant_scale_plane": encode(self.quant_scale_plane),
+            "reduction_extent": encode(self.reduction_extent),
             "regbase_partition": encode(self.regbase_partition),
             "rotary": encode(self.rotary),
             "rows": encode(self.rows),
             "speculative": encode(self.speculative),
             "top_k": encode(self.top_k),
+            "triton_program": encode(self.triton_program),
             "variant": encode(self.variant),
+            "vector_terms": encode(self.vector_terms),
             "width": encode(self.width),
         }
 
@@ -1340,8 +2457,8 @@ class CacheCommitKernelSpec:
     slot_count: int = 0
     row_bytes: int = 0
     page_size: int = 128
-    source_dtype: str = "bf16"
-    cache_dtype: str = "bf16"
+    source_dtype: DTypeCode = DTypeCode.BF16
+    cache_dtype: DTypeCode = DTypeCode.BF16
     cache_layout: StorageFormat = "PA_BSND"
     scale_plane: ScalePlaneKind = "none"
     scale_bytes_per_token: int = 0
@@ -1349,14 +2466,40 @@ class CacheCommitKernelSpec:
     folded_with_prolog: bool = False
     speculative: Slot[SpeculativeStepContract] = Slot()
     transfer: Slot[CacheTransferContract] = Slot()
+    index_write_kind: Literal["scatter", "quantize", "mxfp4_quantize", "region_summary"] = "scatter"
+    index_input_rows: int = 0
+    index_payload_width: int = 0
+    index_tail_rows: int = 0
+    cache_quant_group_size: int = 0
+    cache_quant_width: int = 0
+    native_cache_quantization: bool = False
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.source_dtype, "cache_commit_source_dtype")
+        _require_dtype_code(self.cache_dtype, "cache_commit_cache_dtype")
+
+    def index_write_work(self) -> int:
+        return self.index_input_rows * self.index_payload_width * _INDEX_WRITE_ALU_PASSES[self.index_write_kind]
+
+    def conversion_work(self) -> int:
+        if self.native_cache_quantization:
+            return self.tokens * self.cache_quant_width * KV_COMPRESS_OPS_PER_ELEMENT
+        return grouped_cache_conversion_work(self.tokens, self.cache_quant_width, self.cache_quant_group_size)
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "cache_dtype": encode(self.cache_dtype),
             "cache_layout": encode(self.cache_layout),
+            "cache_quant_group_size": encode(self.cache_quant_group_size),
+            "cache_quant_width": encode(self.cache_quant_width),
             "dest_l2_resident": encode(self.dest_l2_resident),
             "folded_with_prolog": encode(self.folded_with_prolog),
+            "index_input_rows": encode(self.index_input_rows),
+            "index_payload_width": encode(self.index_payload_width),
+            "index_tail_rows": encode(self.index_tail_rows),
+            "index_write_kind": encode(self.index_write_kind),
             "kind": encode(self.kind),
+            "native_cache_quantization": encode(self.native_cache_quantization),
             "page_size": encode(self.page_size),
             "row_bytes": encode(self.row_bytes),
             "scale_bytes_per_token": encode(self.scale_bytes_per_token),
@@ -1371,9 +2514,30 @@ class CacheCommitKernelSpec:
         }
 
 
+_INDEX_WRITE_ALU_PASSES = MappingProxyType({
+    "scatter": 0, "quantize": 4, "mxfp4_quantize": 4, "region_summary": 6,
+})
+KV_COMPRESS_OPS_PER_ELEMENT = 16
+KDA_COMMIT_PLAN_OPS_PER_REQUEST = 16
+_GDN_CHUNK32_STATE_FLOPS = 4
+_GDN_CHUNK32_STATE_VECTOR_PASSES = 4
+KDA_DIAGONAL_TILE = 16
+_KDA_INTRA_STEP_ALU = 7
+
+
+def grouped_cache_conversion_work(rows: int, width: int, group_size: int) -> int:
+    if width < 0:
+        raise ModelingError("cache_suffix_exceeds_row_width")
+    return rows * (4 * width + ceil(width / group_size)) if group_size and width else 0
+
+
 # ---------------------------------------------------------------------------
 # 10. HyperConnKernelSpec — covers: hyper_connections
 # ---------------------------------------------------------------------------
+
+
+_SINKHORN_SIGMOID_OPS = 4
+_SINKHORN_SOFTMAX_OPS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -1388,6 +2552,17 @@ class MhcParams:
     has_collapse: bool = False
     unbounded_rows: bool = False
     lowrank_fused_pre: bool = False
+
+    def split_sinkhorn_work(self, tokens: int) -> tuple[int, int, int]:
+        streams = self.hc_mult
+        coefficients = streams * streams
+        reductions = streams * (streams - 1)
+        passes = 2 * self.sinkhorn_iters - 1
+        return (
+            tokens * 2 * streams * _SINKHORN_SIGMOID_OPS,
+            tokens * (2 * reductions + _SINKHORN_SOFTMAX_OPS * coefficients),
+            tokens * passes * (reductions + streams + coefficients),
+        )
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1438,6 +2613,16 @@ class AttnResParams:
     fused_chain: bool = False
     need_backward: bool = False
 
+    def arithmetic(self, tokens: int, hidden: int) -> tuple[int, int, int, int, int]:
+        add = 4 * tokens * hidden * self.fuse_add
+        norm = tokens * (7 * hidden + 3) * self.output_norm
+        if not self.valid_history:
+            return add, 2 * tokens * hidden, 0, 0, norm
+        rows = self.valid_history + 1
+        score = tokens * rows * (2 * (hidden - 1) + 4 * hidden + 3)
+        mix = tokens * (5 * rows - 1 + 2 * rows * hidden)
+        return add, 0, score, mix, norm
+
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "cached_rows": encode(self.cached_rows),
@@ -1484,12 +2669,15 @@ class HyperConnKernelSpec:
     ] = "mhc_fused_native"
     tokens: int = 0  # Explicitly allows 0 for EP=256 empty-rank guard (H3-04)!
     hidden_size: int = 0
-    dtype: str = "bf16"
+    dtype: DTypeCode = DTypeCode.BF16
     fused_ub_resident: bool = False
     mhc: Slot[MhcParams] = Slot()
     text_gated: Slot[TextGatedResidualParams] = Slot()
     attn_res: Slot[AttnResParams] = Slot()
     engram_gate: Slot[EngramGateParams] = Slot()
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "hyper_conn_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1526,10 +2714,14 @@ class DiffusionSparseAttnParams:
     active_block_count: int = 0
     total_block_count: int = 0
     layout: StorageFormat = "BNSD"
-    q_dtype: str = "bf16"
-    kv_dtype: str = "bf16"
+    q_dtype: DTypeCode = DTypeCode.BF16
+    kv_dtype: DTypeCode = DTypeCode.BF16
     has_lse: bool = False
     is_training: bool = False
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.q_dtype, "diffusion_sparse_attn_q_dtype")
+        _require_dtype_code(self.kv_dtype, "diffusion_sparse_attn_kv_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1564,6 +2756,19 @@ class DiffusionNormRopeParams:
     norm_added_type: Literal["rmsnorm", "layernorm", "none"] = "rmsnorm"
     concat_order: Literal["image_first", "encoder_first", "none"] = "image_first"
     rope_axes: tuple[int, ...] = ()
+
+    def arithmetic(self) -> tuple[int, int, int, int]:
+        alu = reduce = sfu = 0
+        for stream, norm in ((self.image_seq_len, self.norm_type), (self.encoder_seq_len, self.norm_added_type)):
+            if norm != "none":
+                stream_alu, stream_reduce, stream_sfu = rms_work(
+                    2 * self.batch_size * self.num_heads * stream, self.head_dim, layernorm=norm == "layernorm",
+                )
+                alu += stream_alu
+                reduce += stream_reduce
+                sfu += stream_sfu
+        rotate = 6 * self.batch_size * self.image_seq_len * self.num_heads * sum(self.rope_axes)
+        return alu, reduce, sfu, rotate
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1624,8 +2829,8 @@ class DiffusionKernelSpec:
         "eagle_ffn",
         "quant_four_over_six_a5",
     ] = "eagle_bsa"
-    dtype: str = "bf16"
-    output_dtype: str = "bf16"
+    dtype: DTypeCode = DTypeCode.BF16
+    output_dtype: DTypeCode = DTypeCode.BF16
     cfg_branches: int = 1
     ulysses_degree: int = 1
     ring_degree: int = 1
@@ -1633,6 +2838,10 @@ class DiffusionKernelSpec:
     norm_rope: Slot[DiffusionNormRopeParams] = Slot()
     block: Slot[DiffusionBlockParams] = Slot()
     features: Slot[DiffusionFeatureConfig] = Slot()
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "diffusion_dtype")
+        _require_dtype_code(self.output_dtype, "diffusion_output_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1653,6 +2862,31 @@ class DiffusionKernelSpec:
 # ---------------------------------------------------------------------------
 # Closed Discriminated Union (Exhaustively Matched via `match op.spec:`)
 # ---------------------------------------------------------------------------
+
+def declared_vector_arithmetic(
+    compression: Slot[CompressionPoolParams], candidates: Slot[CandidateMergeParams],
+    recurrent: Slot[RecurrentKernelSpec], hyper: Slot[HyperConnKernelSpec], diffusion: Slot[DiffusionKernelSpec],
+    routing: Slot[MoeRoutingKernelSpec],
+) -> tuple[int, int, int, int] | None:
+    if compression.present:
+        return compression.value.arithmetic(), 0, 0, 0
+    if candidates.present:
+        return 0, 0, 0, round(candidates.value.work()[2])
+    if recurrent.present and recurrent.value.causal_conv.present:
+        spec = recurrent.value
+        alu, sfu = spec.causal_conv.value.arithmetic(spec.lengths, spec.cache_indices)
+        return alu, 0, sfu, 0
+    if hyper.present and hyper.value.attn_res.present:
+        return sum(hyper.value.attn_res.value.arithmetic(hyper.value.tokens, hyper.value.hidden_size)), 0, 0, 0
+    if hyper.present and hyper.value.variant == "mhc_sinkhorn" and hyper.value.mhc.present:
+        return sum(hyper.value.mhc.value.split_sinkhorn_work(hyper.value.tokens)), 0, 0, 0
+    if diffusion.present and diffusion.value.norm_rope.present:
+        alu, reduction, sfu, rotation = diffusion.value.norm_rope.value.arithmetic()
+        return alu + rotation, reduction, sfu, 0
+    if routing.present and routing.value.variant in {"moe_gating_topk", "moe_gating_topk_hash", SpecializedVectorAbi.ROUTER_SOFTMAX}:
+        return routing.value.gating_arithmetic()
+    return None
+
 
 LeafKernelSpec: TypeAlias = (
     MatrixKernelSpec

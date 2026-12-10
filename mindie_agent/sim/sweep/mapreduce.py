@@ -504,8 +504,8 @@ class _RecyclingExecutor(ProcessPoolExecutor):
             start_gate.set()
             return
         parent = super()
-        if not isinstance(parent, _ExecutorBase):
-            raise RuntimeError("multiprocessing_spawn_method_missing")
+        if TYPE_CHECKING:
+            assert isinstance(parent, _ExecutorBase)
         parent._spawn_process()
 
     def close_job(self) -> None:

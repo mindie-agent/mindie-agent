@@ -41,6 +41,7 @@ from mindie_agent.sim.catalog.cache_index import index_row_parts
 from mindie_agent.sim.catalog.cache_pools import exact_element_bytes
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.leaf_specs import grouped_cache_conversion_work
 from mindie_agent.sim.ir.op_contracts import CacheRepresentation
 from mindie_agent.sim.ir.op_domain_contracts import MemoryAccessDeclaration
 from mindie_agent.sim.ir.op_execution_contracts import (
@@ -138,7 +139,6 @@ class _PhaseOwner(Protocol):
 
 
 SOURCE_RESIDENCY = frozenset({"unresolved", "on_chip"})
-_GROUP_QUANT_OPS_PER_ELEMENT = 4
 _EXECUTION_HISTORY_LIMIT = 64
 
 
@@ -367,8 +367,7 @@ def _grouped_conversion_ops(rows: int, width: int, fmt: CacheFormat) -> int:
     quantized = width - fmt.suffix_elements
     if quantized < 0:
         raise ModelingError("cache_suffix_exceeds_row_width")
-    groups = ceil(quantized / fmt.group_size) if (fmt.group_size and quantized > 0) else 0
-    return rows * (_GROUP_QUANT_OPS_PER_ELEMENT * quantized + groups)
+    return grouped_cache_conversion_work(rows, quantized, fmt.group_size)
 
 
 def _commit_access(
@@ -435,7 +434,7 @@ def _store_cache_aware(
         shape = (max(1, rows), max(1, row_bytes))
         padded_rows = (max(1, rows) + 7) // 8 * 8
         padded_shape = (padded_rows, shape[1])
-        operations = rows * max(1, row_bytes)
+        operations = 0
         dtype = fmt.dtype
     mte2_bytes = source
     # An unresolved source remains external traffic. A declared on-chip source

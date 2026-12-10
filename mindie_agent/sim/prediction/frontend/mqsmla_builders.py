@@ -14,31 +14,40 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard
 
-from mindie_agent.contracts.abi_registry.symbols import (
-    CANN_DENSE_BF16_VARIANT,
-    CANN_PACKED_KV_584_VARIANT,
-    CANN_PACKED_KV_608_VARIANT,
-)
+from mindie_agent.contracts.abi_registry.symbols import SparseFlashMla
 from mindie_agent.sim.catalog.cache_format import CacheFormat, cache_format
+from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, PagedAttentionParams
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName, dtype_flop_entries
+from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams, PagedAttentionParams
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
+    AttentionTrafficPlan,
     CacheRepresentation,
+    RequestShapeRecord,
     SequenceLengthPair,
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
+    AttentionIndexGeometry,
     DeclarationSource,
     NativeCallDeclaration,
     NativeSelection,
     TensorGeometry,
 )
-from mindie_agent.sim.ir.op_execution_contracts import NativeAttentionContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    NativeAttentionContract,
+    OpAttentionContract,
+)
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    resolve_mqsmla_cache_representations,
+    resolve_sparse_mla_kernel_name,
+    synthesize_mqsmla_cache_inputs,
+)
 from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
     DSL_NATIVE_KIND,
     DSL_SOURCE,
@@ -52,11 +61,13 @@ from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
     SOURCE,
     SUPPORTED_ADDRESSING,
     SUPPORTED_PHASES,
+    build_mqsmla_abi_query,
     is_abi_admitted,
     manifest_binding_from_dict,
     supported_heads,
     verify_mqsmla_abi,
 )
+from mindie_agent.sim.schema.abi import OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonValue, project_json
 from mindie_agent.sim.schema.stack import ManifestBinding, StackTrackSpec
@@ -188,7 +199,8 @@ def unsupported_reason(
     if cp != UNIT_CONTEXT_PARALLEL:
         return "mqsmla_requires_context_parallel_cp1"
     supports_heads: Callable[[int], bool] = supported_heads
-    if not supports_heads(plan.num_heads // tp):
+    quant_mode = quant_mode_of(model, plan.head_dim)
+    if quant_mode != KV_QUANT_BF16 and not supports_heads(plan.num_heads // tp):
         return "mqsmla_local_heads_outside_source_tp_tiling"
     groups = int((plan.o_groups if plan is not None else 0) or 0)
     if groups and groups % tp:
@@ -205,10 +217,7 @@ def unsupported_reason(
            or (v.query_ranges and v.query_ranges != ((QUERY_ORIGIN, v.q_len),))
            for v in views):
         return "mqsmla_binding_requires_contiguous_unpadded_decode_or_draft_rows"
-    if quant_mode_of(model, plan.head_dim) in {KV_QUANT_FP8, KV_QUANT_MXFP8}:
-        # A declared packed-quantized representation is itself the contract.  A
-        # BF16 cache keeps the plain attention path: the packed native kernel is
-        # a quantized-cache binding, never a relabel of a BF16 declaration.
+    if quant_mode in {KV_QUANT_BF16, KV_QUANT_FP8, KV_QUANT_MXFP8}:
         return None
     for region, declaration in FORMATS.items():
         if cache_format(model, region) != declaration:
@@ -239,14 +248,77 @@ def _matches_dsl_formats(op: OpSpec) -> bool:
 
 
 
-def _layout_contract(quant_mode: int | None) -> str:
-    if quant_mode is None:
-        return "mixed_fp8_fp4_544_320"
-    if quant_mode == KV_QUANT_FP8:
-        return CANN_PACKED_KV_608_VARIANT
-    if quant_mode == KV_QUANT_MXFP8:
-        return CANN_PACKED_KV_584_VARIANT
-    return CANN_DENSE_BF16_VARIANT
+def _layout_contract(quant_mode: int | None) -> Literal["PA_BBND", "PACKED_LATENT"]:
+    if quant_mode == KV_QUANT_BF16:
+        return "PA_BBND"
+    return "PACKED_LATENT"
+
+
+def _member_local_pairs(attention: OpAttentionContract) -> Slot[int]:
+    if attention.local_pairs.present:
+        return attention.local_pairs
+    if attention.attention_traffic_plan.present and attention.attention_traffic_plan.value.local_pairs.present:
+        return attention.attention_traffic_plan.value.local_pairs
+    return attention.attention_score_pairs
+
+
+def _aggregate_member_matrix_flops(members: Sequence[OpSpec]) -> tuple[DTypeFlops, ...]:
+    totals: dict[str, float] = {}
+    for member in members:
+        for term in member.matrix_flops_typed:
+            dtype = term.dtype.value
+            if dtype in totals:
+                totals[dtype] += term.flops
+            else:
+                totals[dtype] = term.flops
+    return dtype_flop_entries(tuple(sorted(totals.items())))
+
+
+def _aggregate_member_kernels(members: Sequence[OpSpec]) -> Slot[KernelExecutionDeclarations]:
+    all_kernels = tuple(member.execution.kernels.value_or(KernelExecutionDeclarations()) for member in members)
+    paired = all(
+        kernels.q_lens.present and len(kernels.q_lens.value) == len(member.execution.attention.kv_lens)
+        for kernels, member in zip(all_kernels, members, strict=True)
+    )
+    q_lens = Slot.of(tuple(query for kernels in all_kernels for query in kernels.q_lens.value)) if paired else EMPTY_SLOT
+    return Slot.of(replace(all_kernels[0], q_lens=q_lens))
+
+
+def _aggregate_member_attention(
+    members: Sequence[OpSpec], *, active_q: int, sequences: tuple[SequenceLengthPair, ...],
+) -> tuple[Slot[int], Slot[AttentionTrafficPlan], Slot[AttentionIndexGeometry], tuple[int, ...], float, float]:
+    attentions = tuple(op.execution.attention for op in members)
+    pair_slots = tuple(_member_local_pairs(attn) for attn in attentions)
+    local_pairs = (
+        Slot.of(sum(slot.value for slot in pair_slots))
+        if all(slot.present for slot in pair_slots) else EMPTY_SLOT
+    )
+    plans = tuple(attn.attention_traffic_plan for attn in attentions)
+    traffic_plan: Slot[AttentionTrafficPlan] = EMPTY_SLOT
+    if all(item.present for item in plans):
+        traffic_plan = Slot.of(AttentionTrafficPlan(
+            sequences=sequences,
+            logical_pairs=Slot.of(sum(item.value.logical_pairs.value for item in plans))
+            if all(item.value.logical_pairs.present for item in plans) else EMPTY_SLOT,
+            local_pairs=local_pairs,
+            query_bytes=Slot.of(sum(item.value.query_bytes.value_or(0.0) for item in plans)),
+            output_bytes=Slot.of(sum(item.value.output_bytes.value_or(0.0) for item in plans)),
+            cache_read_bytes=Slot.of(sum(item.value.cache_read_bytes.value_or(0.0) for item in plans)),
+            score_flops=Slot.of(sum(item.value.score_flops.value_or(0.0) for item in plans)),
+        ))
+    geometries = tuple(attn.indexed_attention_geometry for attn in attentions)
+    indexed_geom: Slot[AttentionIndexGeometry] = EMPTY_SLOT
+    if geometries[0].present and all(item.present for item in geometries):
+        indexed_geom = Slot.of(replace(
+            geometries[0].value,
+            query_rows=Slot.of(active_q),
+            context_rows=Slot.of(max(item.value.context_rows.value_or(0) for item in geometries)),
+            kv_lengths=tuple(length for item in geometries for length in item.value.kv_lengths),
+        ))
+    kv_lens = tuple(length for attn in attentions for length in attn.kv_lens)
+    cert_bytes = sum(attn.cert_kv_hbm_read_bytes.value_or(0.0) for attn in attentions)
+    sel_bytes = sum(attn.selection_index_read_bytes.value_or(0.0) for attn in attentions)
+    return local_pairs, traffic_plan, indexed_geom, kv_lens, cert_bytes, sel_bytes
 
 
 def _serialize_manifest_binding(binding: Mapping[str, JsonValue] | ManifestBinding) -> dict[str, JsonValue]:
@@ -366,6 +438,39 @@ def _abi_options_from_runtime(runtime: Software | None) -> _AbiOptions:
     return resolve_abi_options(rt_meta, arch="")
 
 
+def _verify_bf16_sparse_mla(
+    *, arch: str, sku_id: str | None, track: str, rows: tuple[tuple[int, int], ...],
+    heads: int, ratio: int, page_size: int, draft: bool, operands: tuple[TensorGeometry, ...],
+    bindings: tuple[ManifestBinding, ...],
+) -> tuple[str, DeclarationSource]:
+    query = build_mqsmla_abi_query(
+        soc_arch=arch, sku_id=sku_id, pr_track=track, quant_mode=KV_QUANT_BF16,
+        active_q=sum(q for q, _ in rows), heads=heads, batch=len(rows),
+        page_size=page_size, compressed_cache=ratio > 0, topk_present=False,
+        model_scope="draft" if draft else "target",
+    )
+    query = replace(
+        query, abi_id=SparseFlashMla, graph_motif="sparse_flash_mla",
+        operands=tuple(
+            OperandPortSig.create(tensor.port.value, tensor.dtype.value.value, "ND", False,
+                                  tensor.shape.value, "dense", (), "none", ())
+            for tensor in operands if tensor.port.value in {"q", "ori_kv", "cmp_kv"}
+        ),
+    )
+    registry = resolve_abi_registry()
+    verdict = registry.verify(query, manifest_bindings=bindings)
+    entry_id = verdict.matched_entry_id
+    if not is_abi_admitted(verdict) or not entry_id:
+        raise ModelingError(f"sparse_flash_mla_bf16_abi_rejected:{verdict.rejection_reason}")
+    entry = next(item for item in registry.lookup(SparseFlashMla, arch) if item.entry_id == entry_id)
+    ref = entry.source_ref
+    return entry_id, DeclarationSource(
+        SparseFlashMla, repository=ref.repository, revision=ref.revision,
+        path=ref.relative_path, sha256=ref.source_sha256,
+        symbol="torch.ops._C_ascend.npu_sparse_flash_mla",
+    )
+
+
 def lower_attention(
     ops: list[OpSpec], outputs: Sequence[str], *, selection: _LoweringSelection | None,
     views: Sequence[RequestView], plan: LayerPlan, topk_present: bool, prefix: str,
@@ -386,19 +491,33 @@ def lower_attention(
     addressing = str(selection.options.get("addressing", "scalar"))
     if addressing not in VALID_ADDRESSING:
         raise ModelingError("mqsmla_addressing_mode_unsupported")
-    quant_mode = declared_quant_mode(members[0])
-    if quant_mode is None and not _matches_dsl_formats(members[0]):
-        raise ModelingError("mqsmla_cache_representation_contract_required")
+    dependencies = tuple(dict.fromkeys((dep for op in members for dep in op.deps), False))
+    metadata = next((op for op in ops if op.op_id in dependencies
+                     and op.execution.attention.cache_representations), None)
+    representations = (
+        metadata.execution.attention.cache_representations
+        if metadata is not None
+        else resolve_mqsmla_cache_representations(ops, dependencies)
+    )
     anchor = members[0]
+    if representations:
+        anchor = replace(anchor, execution=replace(anchor.execution, attention=replace(
+            anchor.execution.attention,
+            cache_representations=representations,
+        )))
+    quant_mode = declared_quant_mode(anchor)
+    if quant_mode is None and not _matches_dsl_formats(anchor):
+        raise ModelingError("mqsmla_cache_representation_contract_required")
     topk = plan.index_topk if topk_present else 0
     is_dsl = quant_mode is None
+    bf16_sparse = quant_mode == KV_QUANT_BF16
     native_kind = DSL_NATIVE_KIND if is_dsl else NATIVE_KIND
     source_rec = DSL_SOURCE if is_dsl else SOURCE
     api_entry = DSL_NATIVE_KIND if is_dsl else "cann_ops_transformer.ops.mixed_quant_sparse_flash_mla"
-    kernel_name = "MixedQuantSparseFlashMlaDsl" if is_dsl else "MixedQuantSparseFlashMla"
+    kernel_name = resolve_sparse_mla_kernel_name(runtime, is_bf16_sparse=bf16_sparse)
     soc_arch, sku_id, pr_track, track_spec, bindings = _abi_options_from_runtime(runtime)
     page_size = int((runtime.kv_block_size if runtime is not None else 0) or DEFAULT_PAGE_SIZE)
-    abi_verdict = verify_mqsmla_abi(
+    abi_verdict = None if bf16_sparse else verify_mqsmla_abi(
         soc_arch=soc_arch,
         sku_id=sku_id,
         quant_mode=quant_mode,
@@ -423,54 +542,113 @@ def lower_attention(
         native_kind, repository=source_rec["repository"], revision=source_rec["revision"],
         path=source_rec["path"], symbol=source_rec["symbol"], sha256=source_rec["source_sha256"],
     )
+    query_input = replace(view.query.value, port=PortName("q"), producer=Slot.of(NodeId(anchor.deps[0])))
+    caller_inputs: tuple[TensorGeometry, ...] = (query_input,)
+    if metadata is not None:
+        caller_inputs += (*metadata.ports.tensor_inputs, TensorGeometry(
+            PortName("metadata"), Slot.of(DTypeCode.INT32), Slot.of(metadata.local_shape),
+            producer=Slot.of(NodeId(metadata.op_id)),
+        ))
+    else:
+        caller_inputs += synthesize_mqsmla_cache_inputs(
+            ops, dependencies, views, plan, representations, topk_present=topk_present,
+        )
+    matched_abi = None
+    if bf16_sparse:
+        effective_ratio = plan.compress_ratio
+        matched_abi, source = _verify_bf16_sparse_mla(
+            arch=soc_arch, sku_id=sku_id, track=pr_track, rows=rows, heads=heads,
+            ratio=effective_ratio, page_size=page_size, draft=anchor.phase == "draft", bindings=bindings,
+            operands=caller_inputs,
+        )
+        native_kind = SparseFlashMla
+        implementation, api_entry = "sparse_flash_mla", source.symbol
+    elif abi_verdict is not None and is_abi_admitted(abi_verdict):
+        matched_abi = abi_verdict.matched_entry_id
     native = NativeCallDeclaration(
+        abi_id=Slot.of(native_kind) if matched_abi else EMPTY_SLOT,
         implementation=Slot.of(implementation), source=Slot.of(source), block_size=Slot.of(page_size),
         batch=Slot.of(len(rows)), query_rows=Slot.of(active_q), native_kinds=(kernel_name,),
-        inputs=(view.query.value,), outputs=(view.output.value,),
+        inputs=caller_inputs, outputs=(replace(view.output.value, port=PortName("attn_out")),),
         selection=Slot.of(NativeSelection(
             implementation=implementation, selector_label=native_kind, pass_id="mqsmla_attention",
-            selection_evidence=abi_verdict.status, reason=abi_verdict.rejection_reason or "", submitted_kernels=Slot.of(1),
+            selection_evidence=abi_verdict.status if abi_verdict is not None else "admitted_shipping",
+            reason=(abi_verdict.rejection_reason or "") if abi_verdict is not None else "",
+            submitted_kernels=Slot.of(1),
         )),
     )
+    kv_layout = _layout_contract(quant_mode)
+    kv_dtype = representations[0].dtype if representations else DTypeCode.BF16
+    sequences = tuple(SequenceLengthPair(q, context) for q, context in rows)
+    reqs = tuple(dict.fromkeys((req for op in members for req in op.requests), False))
+    local_pairs, traffic_plan, indexed_geom, kv_lens, cert_bytes, sel_bytes = _aggregate_member_attention(
+        members, active_q=active_q, sequences=sequences,
+    )
+    selected_slot = Slot.of(plan.window + topk) if topk else EMPTY_SLOT
     attention = replace(
         anchor.execution.attention,
         logical_pairs=Slot.of(sum(op.execution.attention.logical_pairs.value_or(0.0) for op in members)),
+        local_pairs=local_pairs,
+        attention_score_pairs=EMPTY_SLOT,
+        attention_batch=Slot.of(len(members)),
         kv_sweeps=Slot.of(sum(op.execution.attention.kv_sweeps.value_or(0) for op in members)),
-        query_rows=Slot.of(active_q), heads=Slot.of(heads), head_dim=Slot.of(MQSMLA_HEAD_WIDTH),
+        query_rows=Slot.of(active_q), physical_query_rows=Slot.of(active_q),
+        heads=Slot.of(heads), head_dim=Slot.of(MQSMLA_HEAD_WIDTH),
         sel_topk=Slot.of(topk), compress_ratio=Slot.of(effective_ratio), page_size=Slot.of(page_size),
-        attention_tensor_view=Slot.of(view), kv_layout=Slot.of(op_enums.parse_tensor_layout(_layout_contract(quant_mode))),
-        sequences=tuple(SequenceLengthPair(q, context) for q, context in rows),
+        attention_tensor_view=Slot.of(view), kv_layout=Slot.of(op_enums.parse_tensor_layout(kv_layout)),
+        sequences=sequences, kv_lens=kv_lens, indexed_attention_geometry=indexed_geom,
+        attention_traffic_plan=traffic_plan, cert_kv_hbm_read_bytes=Slot.of(cert_bytes),
+        selection_index_read_bytes=Slot.of(sel_bytes) if indexed_geom.present else EMPTY_SLOT,
         attention_contract=Slot.of(NativeAttentionContract(
             abi=SymbolName(native_kind), quant_mode=Slot.of(quant_mode) if quant_mode is not None else EMPTY_SLOT,
             shared_prefix=runtime is not None and runtime.prefix_cache_mode == "shared",
             geometry=AttentionKernelSpec(
-                variant="mqsmla_v41", phase="draft" if anchor.phase == "draft" else "decode",
+                variant="dsa_sparse_mla" if bf16_sparse else "mqsmla_v41",
+                phase="draft" if anchor.phase == "draft" else "decode",
                 batch_size=len(rows), query_tokens=active_q, num_q_heads=heads,
                 head_dim=MQSMLA_HEAD_WIDTH, v_head_dim=MQSMLA_HEAD_WIDTH,
                 sequences=tuple((q, q + context) for q, context in rows), window_size=plan.window,
+                kv_layout=kv_layout, kv_dtype=kv_dtype,
+                mla=Slot.of(MlaParams(
+                    kv_lora_rank=plan.kv_lora_rank or MQSMLA_HEAD_WIDTH,
+                    q_lora_rank=plan.q_lora_rank,
+                    qk_nope_head_dim=plan.qk_nope_head_dim,
+                    qk_rope_head_dim=plan.qk_rope_head_dim,
+                    v_head_dim=MQSMLA_HEAD_WIDTH,
+                    absorbed=False,
+                )),
                 paged=Slot.of(PagedAttentionParams(
-                    page_size=page_size, selected_tokens=Slot.of(topk), cmp_ratio=effective_ratio,
-                    is_mqsmla_packed=quant_mode in (KV_QUANT_FP8, KV_QUANT_MXFP8),
+                    page_size=page_size, selected_tokens=selected_slot,
+                    ori_bank_tokens=plan.window, cmp_bank_tokens=topk,
+                    cmp_ratio=max(1, effective_ratio),
+                    is_mqsmla_packed=quant_mode in (KV_QUANT_FP8, KV_QUANT_MXFP8) or is_dsl,
                     precompute_scale_addr=addressing == "precompute",
                 )),
             ),
         )),
     )
-    matched_abi: str | None = abi_verdict.matched_entry_id
     lowering = replace(
-        anchor.execution.lowering, implementation=Slot.of(implementation), native_kind=Slot.of(SymbolName(native_kind)),
+        anchor.execution.lowering, implementation=Slot.of(implementation),
+        kernel=Slot.of(SymbolName(kernel_name)),
+        native_kind=Slot.of(SymbolName(native_kind)),
         aclnn_symbol=EMPTY_SLOT if is_dsl else Slot.of(SymbolName(native_kind)), api=Slot.of(api_entry),
         native_call=Slot.of(native), native_source=Slot.of(source), execution_core=Slot.of("mix"),
-        abi_id=Slot.of(matched_abi) if is_abi_admitted(abi_verdict) and matched_abi else EMPTY_SLOT,
+        abi_id=Slot.of(matched_abi) if matched_abi else EMPTY_SLOT,
     )
     result = replace(
-        anchor, op_id=prefix + ".mqsmla", recipe=RECIPE,
-        deps=tuple(dict.fromkeys((dep for op in members for dep in op.deps), False)),
+        anchor, op_id=prefix + (".sparse_flash_mla" if bf16_sparse else ".mqsmla"),
+        recipe="sparse_flash_mla" if bf16_sparse else RECIPE, requests=reqs, deps=dependencies,
         semantic_shape=query, local_shape=query, padded_shape=query, launch_shape=query,
-        flops=sum(op.flops for op in members), vector_ops=sum(op.vector_ops for op in members),
+        flops=sum(op.flops for op in members), matrix_flops_typed=_aggregate_member_matrix_flops(members),
+        vector_ops=sum(op.vector_ops for op in members),
         hbm_bytes=sum(op.hbm_bytes for op in members), mte2_bytes=sum(op.mte2_bytes for op in members),
         mte3_bytes=sum(op.mte3_bytes for op in members), source_boundary="kernel",
-        execution=replace(anchor.execution, attention=attention, lowering=lowering),
+        execution=replace(
+            anchor.execution, attention=attention, lowering=lowering, kernels=_aggregate_member_kernels(members),
+        ),
+        ports=replace(anchor.ports, request_shapes=tuple(
+            RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views if view.request_id in reqs
+        )),
     )
     ops[:] = [op for op in ops if op.op_id not in ids]
     ops.append(result)

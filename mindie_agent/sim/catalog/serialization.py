@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import Field, fields, replace
 
+from mindie_agent.sim.catalog.draft import draft_companion_fields
 from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.catalog.quant import QUANTIZATION_PRESETS, _quant_bf16, quant_preset
 from mindie_agent.sim.catalog.specs import build_model_spec
@@ -124,6 +125,12 @@ def _boolean(value: JsonValue, reason: str) -> bool:
     if not isinstance(value, bool):
         raise ModelingError(reason)
     return value
+
+
+def _optional_boolean(raw: Mapping[str, JsonValue], key: str, reason: str) -> bool:
+    if key not in raw:
+        return False
+    return _boolean(raw[key], reason)
 
 
 def _integer_tuple(value: JsonValue, reason: str, default: tuple[int, ...]) -> tuple[int, ...]:
@@ -336,6 +343,8 @@ def _layer_from_fields(raw: Mapping[str, JsonValue]) -> LayerPlan:
         router_noaux_tc=_boolean(raw.get("router_noaux_tc", False), "layerplan_router_noaux_tc_invalid"),
         k_eq_v=_boolean(raw.get("k_eq_v", False), "layerplan_k_eq_v_invalid"),
         kda_batch_chunk_norm=_boolean(raw.get("kda_batch_chunk_norm", False), "layerplan_kda_batch_chunk_norm_invalid"),
+        kda_beta_in_kernel=_optional_boolean(raw, "kda_beta_in_kernel", "layerplan_kda_beta_in_kernel_invalid"),
+        kda_output_writeback=_optional_boolean(raw, "kda_output_writeback", "layerplan_kda_output_writeback_invalid"),
         zero_expert_num=wire_integer(raw.get("zero_expert_num", 0), "layerplan_zero_expert_num_invalid"),
         has_sandwich_norm=_boolean(raw.get("has_sandwich_norm", False), "layerplan_has_sandwich_norm_invalid"),
         norm_unit_offset=_boolean(raw.get("norm_unit_offset", False), "layerplan_norm_unit_offset_invalid"),
@@ -382,6 +391,7 @@ def _draft_from_fields(raw: Mapping[str, JsonValue]) -> DraftSpec:
     if unexpected:
         raise ModelingError("unknown_draftspec_fields:" + ",".join(sorted(unexpected)))
     return DraftSpec(
+        **draft_companion_fields(raw),
         kind=_string(raw["kind"], "draftspec_kind_invalid"),
         layers=wire_integer(raw["layers"], "draftspec_layers_invalid"),
         hidden_size=wire_integer(raw["hidden_size"], "draftspec_hidden_size_invalid"),

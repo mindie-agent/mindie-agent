@@ -8,7 +8,13 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Grouped matrix and SwiGLU-quant physics for the typed Hub evaluator."""
+"""Grouped matrix and gated-quantization physics.
+
+[Role] Schedule grouped Cube panels and their vector epilogues.
+[Invariants] Preserve active expert banks, packed scales and published tensor bytes.
+[Timeouts & Locks] Construct immutable schedules synchronously in memory.
+[Side-Effect Policy] Read typed hardware and ABI bindings only.
+"""
 
 from __future__ import annotations
 
@@ -19,11 +25,16 @@ from itertools import pairwise
 from math import ceil, log2
 from numbers import Integral
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import DieMicroarchSpec, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName, StridedColdSurfacePoint
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    PortName,
+    StridedColdSurfacePoint,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -39,6 +50,7 @@ from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
     LeafExecutionProgram,
     LeafStageSpec,
+    LowerBoundFloor,
     MemoryFootprintDelta,
     PipeCapTerm,
     PipeName,
@@ -52,8 +64,13 @@ from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
     MxQuantEpilogueParams,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.op_semantics import VectorSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, invocation_tensor_scale_demand
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.operators.vector.leaf import (
+    vector_program_ub_peak,
+    vector_term_stages,
+)
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.common import inclusion_probability as _common_inclusion_probability
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
@@ -178,6 +195,7 @@ _FUSED_SYMBOLS = frozenset({
     cann_symbols.GroupedMatmulSwigluQuantV2, cann_symbols.GroupedMatmulSwigluQuantWeightNzV2,
 })
 GROUPED_SWIGLU_IMPLEMENTATIONS = _FUSED_SYMBOLS | {"grouped_matmul_swiglu_quant_v2"}
+GROUPED_SITU_IMPLEMENTATION = "GroupedMatmulSituQuant"
 _DEQUANT_SYMBOLS = frozenset({"DequantSwigluQuant", cann_symbols.DequantSwigluQuant})
 DEQUANT_SWIGLU_IMPLEMENTATIONS = _DEQUANT_SYMBOLS | {"ascend_grouped_int32_dequant_swiglu"}
 _MX_BITS = MappingProxyType({"mxfp4": 4, "mxfp8": 8})
@@ -193,6 +211,7 @@ _SUPPORTED_ABIS = MappingProxyType({
         cann_symbols.GroupedMatmul, cann_symbols.GroupedMatmulV4, cann_symbols.GroupedMatmulV5, cann_symbols.GroupedMatmulWeightNz,
     }),
     "catlass_grouped_gemm_bf16": frozenset({"catlass::gemm::BlockMmad"}),
+    GROUPED_SITU_IMPLEMENTATION: frozenset({"_C_ascend.grouped_matmul_situ_quant_weight_nz", GROUPED_SITU_IMPLEMENTATION}),
     **dict.fromkeys(GROUPED_SWIGLU_IMPLEMENTATIONS, _FUSED_SYMBOLS),
     **dict.fromkeys(DEQUANT_SWIGLU_IMPLEMENTATIONS, _DEQUANT_SYMBOLS),
 })
@@ -286,7 +305,9 @@ def _groups(op: PhysicalKernelOp, spec: MatrixKernelSpec, group: GroupedMatrixPa
             # Without cohort geometry, each assignment could come from a different token.
             cohort_tokens = max(1, spec.m)
         minimum = min(declared_banks, _ceildiv(spec.m, cohort_tokens))
-        if declared_banks > 1 and spec.m > 0:
+        if op.implicit_weight_scale_bytes or any(port.port_name == "weight" and port.scale_bytes for port in op.input_ports):
+            banks = max(minimum, banks)
+        elif declared_banks > 1 and spec.m > 0:
             expected = zipf_active_experts(declared_banks, spec.m, cohort_tokens)
             banks = max(minimum, round(expected))
         per_bank, tail = divmod(spec.m, banks)
@@ -449,7 +470,9 @@ def _antiquant_tile_m(rows: int, base: int) -> int:
 def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple[int, ...],
                  arch: DieMicroarchSpec, compute: str,
                  epilogue: MxQuantEpilogueParams, available_cores: int, *, has_l2: bool,
-                 half_ping_pong: bool, catlass: bool, warm_weights: bool, antiquant: _Antiquant) -> _MatrixWork:
+                 half_ping_pong: bool, catlass: bool, warm_weights: bool, antiquant: _Antiquant,
+                 scale_bank_bytes: Slot[int] = EMPTY_SLOT) -> _MatrixWork:
+    """[Cohesive-Pipeline] Price panel traffic and issue on each Cube owner."""
     a = _dtype(spec.dtype_a)
     b = _weight_dtype(spec.dtype_b)
     a_bits, b_bits = _bits(a), _bits(b)
@@ -503,7 +526,8 @@ def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple
     active = tuple(r for r in rows if r)
     weight_payload = _operand_bytes(spec.n, spec.k, b, nz=spec.layout_b in _NZ_LAYOUTS,
                                     transpose=spec.transpose_b)
-    weight_params = spec.n * (b_scale + b_offset + _FP32_BYTES * spec.has_bias)
+    scale_bank = scale_bank_bytes.value_or(spec.n * b_scale)
+    weight_params = scale_bank + spec.n * (b_offset + _FP32_BYTES * spec.has_bias)
     weight = weight_payload + weight_params
     activation = tuple(_operand_bytes(r, spec.k, a, nz=spec.layout_a in _NZ_LAYOUTS,
                                       transpose=not spec.transpose_a) + r * a_scale for r in active)
@@ -650,7 +674,7 @@ def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple
         tile_m * tile_n * _ACCUMULATOR_BYTES, panel_waves, min(output_tiles, available_cores), owner_load_bytes,
         owner_output_tiles, panels * _ceildiv(panel_k, tile_k) + _ceildiv(tail, tile_k), panel_k, tile_n,
         dequant_ops, dequant_bytes, dequant_ub_bytes, register_work,
-        sum(active) * a_scale * n_tiles, a_scale_hits, spec.n * b_scale * weight_reloads,
+        sum(active) * a_scale * n_tiles, a_scale_hits, scale_bank * weight_reloads,
         spec.n * b_offset * weight_reloads, spec.n * _FP32_BYTES * spec.has_bias * weight_reloads,
     )
 
@@ -756,13 +780,15 @@ def _output(op: PhysicalKernelOp, spec: MatrixKernelSpec, epilogue: MxQuantEpilo
     if plane not in {"none", "per_token_fp32", "e8m0_block1x32"}:
         raise ValueError(f"grouped_moe_unsupported_output_scale_plane:{plane}")
     scale_width = 2 * _ceildiv(width, 64) if plane == "e8m0_block1x32" else int(plane == "per_token_fp32")
-    scale_dtype = "e8m0" if plane == "e8m0_block1x32" else "fp32" if scale_width else ""
+    scale_dtype: DTypeCode | Literal[""] = (
+        DTypeCode.FP8_E8M0 if plane == "e8m0_block1x32" else DTypeCode.FP32 if scale_width else ""
+    )
     scale_element_bytes = _bits(scale_dtype) // 8 if scale_width else 0
     scale_bytes = rows * scale_width * scale_element_bytes
     payload = rows * _row_bytes(width, _bits(dtype))
     allocated = max(rows, spec.padded_m, spec.grouped.value.allocated_rows if spec.grouped.present else 0)
     port = TensorPortContract(
-        "output", "ND", dtype, (rows, width), (allocated, width), payload,
+        "output", "ND", parse_dtype_code(dtype), (rows, width), (allocated, width), payload,
         allocated * _row_bytes(width, _bits(dtype)), ScalePlane(
             plane, scale_dtype, "", (allocated, scale_width) if scale_width else (),
             allocated * scale_width * scale_element_bytes, _MX_SCALE_BLOCK if plane == "e8m0_block1x32" else 0,
@@ -831,6 +857,7 @@ def _panel_pipeline(
 
 def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSpec,
              group: GroupedMatrixParams) -> LeafExecutionProgram:
+    """[Cohesive-Pipeline] Bind the group list, panel schedule and output publication."""
     if not hw.microarch.present:
         raise ValueError("grouped_moe_requires_microarchitecture")
     arch = hw.microarch.value
@@ -841,7 +868,8 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     if abi.aclnn_symbol not in symbols:
         raise ValueError(f"grouped_moe_unsupported_abi_symbol:{abi.aclnn_symbol}")
     die = op.occurrence_key[2]
-    fused = abi.implementation_id in GROUPED_SWIGLU_IMPLEMENTATIONS
+    situ = abi.implementation_id == GROUPED_SITU_IMPLEMENTATION
+    fused = abi.implementation_id in GROUPED_SWIGLU_IMPLEMENTATIONS or situ
     dequant = spec.variant == "dequant_swiglu_quant"
     if dequant != (abi.implementation_id in DEQUANT_SWIGLU_IMPLEMENTATIONS):
         raise ValueError("grouped_moe_dequant_abi_variant_mismatch")
@@ -851,8 +879,16 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     if min(spec.m, spec.n, spec.k) < 0 or not spec.n or (not dequant and not spec.k):
         raise ValueError("grouped_moe_invalid_matrix_shape")
     epilogue = spec.mx_quant.value_or(MxQuantEpilogueParams())
-    if gated and (spec.n % 2 or epilogue.epilogue_activation not in {"none", "swiglu"}):
+    if op.implicit_weight_scale_bytes:
+        epilogue = replace(epilogue, weight_mx_scaled=True, weight_mx_padded=True)
+    if gated and (spec.n % 2 or epilogue.epilogue_activation not in {"none", "swiglu", "situ"}):
         raise ValueError("grouped_moe_swiglu_requires_paired_columns")
+    algebra = op.semantics.value if op.semantics.present else None
+    situ_program = algebra if isinstance(algebra, VectorSemantics) and algebra.situ.present else None
+    if situ and (hw.soc_arch != "A5" or situ_program is None or epilogue.epilogue_activation != "situ"
+                 or not (epilogue.act_mx_scaled and epilogue.weight_mx_scaled)):
+        raise ModelingError("grouped_situ_requires_bound_mx_vector_terms")
+    mx_matrix = hw.soc_arch == "A5" and epilogue.act_mx_scaled and epilogue.weight_mx_scaled
     rows, minimum_active = _groups(op, spec, group)
     live = sum(rows)
     width = spec.n // 2 if gated else spec.n
@@ -901,6 +937,22 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     if not output_port.present and len(op.output_ports) == 1:
         output_port = Slot.of(PortName(op.output_ports[0].port_name))
     active_groups = sum(row > 0 for row in rows)
+    scale_bank_bytes: Slot[int] = EMPTY_SLOT
+    if active_groups and not weight_scale.present:
+        weight = next((port for port in inputs if port.port_name == "weight"), None)
+        bound_scale = invocation_tensor_scale_demand(spec, weight, box=(), full_shape=()) if weight is not None else EMPTY_SLOT
+        scale_bytes = (bound_scale.value.required_physical_scale_bytes if bound_scale.present
+                       else op.implicit_weight_scale_bytes + sum(
+                           port.scale_bytes for port in inputs if port.scales.expert_banks
+                       ))
+        if scale_bytes:
+            banks = (weight.scale_shape[0] if weight is not None and len(weight.scale_shape) >= 3
+                     and bound_scale.present and not bound_scale.value.address_runs else active_groups)
+            bank_bytes, tail = divmod(scale_bytes, banks)
+            if tail:
+                raise ModelingError("grouped_weight_scale_banks_not_uniform")
+            scale_bank_bytes = Slot.of(bank_bytes)
+            weight_scale = Slot.of(PortName("scale_b"))
     if (group.group_list_type != "none" or len(rows) > 1) and rows:
         entries = len(group.group_list) if group.group_list else len(rows)
         indexed = group.group_list_type == "key_value"
@@ -930,7 +982,7 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         matrix = _matrix_work(spec, group, rows, arch, precision, epilogue,
                               len(aics), has_l2=hw.l2_service_bytes_per_s > 0,
                               half_ping_pong=half_ping_pong, catlass=abi.implementation_id == "catlass_grouped_gemm_bf16",
-                              warm_weights=warm_weights, antiquant=antiquant)
+                              warm_weights=warm_weights, antiquant=antiquant, scale_bank_bytes=scale_bank_bytes)
         issued, useful = ((precision, matrix.issued),), ((precision, matrix.useful),)
         cube_us = matrix.useful / (peak * 1e6)
         mte1 = matrix.mte1_bytes
@@ -959,7 +1011,7 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
             # The controller computes addresses once per owned output tile.
             # Keep scalar dispatch separate from the independently pipelined copies.
             append(LeafStageSpec("tile_dispatch", latency_ms=matrix.owner_tiles * _TILE_OFFSET_OPS * 1_000
-                                 / arch.clock_hz))
+                                 / arch.clock_hz, stage_role="launch"))
         if matrix.owner_load_bytes:
             aic_copy_rate = arch.chip_pipe_rate("mte2_aic") / arch.aic_count
             load = replace(load, latency_ms=matrix.owner_load_bytes * 1_000 / aic_copy_rate,
@@ -1030,7 +1082,21 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
                 append(LeafStageSpec("fixpipe_to_ub", ResourceWorkTerms(fixpipe_bytes=accumulator)))
             else:
                 append(LeafStageSpec("fixpipe_to_gm", hbm_accesses=(_write(die, arch, accumulator, vector=False),)))
-    if gated and live:
+    if situ_program is not None and situ and live and matrix is not None:
+        aivs = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+        aiv_owners = aivs[:min(matrix.active_owners * _PING_PONG_SLOTS, live * _ceildiv(width, _MX_SCALE_BLOCK))]
+        original_rows = situ_program.outputs[0][1].logical_shape[0]
+        stages_for_epilogue, vector_work, epilogue_us = vector_term_stages(
+            tuple(replace(term, iteration_shape=(live, *term.iteration_shape[1:]),
+                          result_shape=Slot.of((live, *term.result_shape.value[1:])) if term.result_shape.present else EMPTY_SLOT)
+                  if term.iteration_shape[:1] == (original_rows,) else term for term in situ_program.terms),
+            hw, aiv_owners,
+        )
+        for stage in stages_for_epilogue:
+            append(stage)
+        vector_ops.extend(vector_work.aiv_ops_by_dtype)
+        ub = max(ub, vector_program_ub_peak(situ_program, len(aiv_owners), arch.ub_bytes))
+    elif gated and live:
         items = live * width
         epilogue_ops = _epilogue_ops(live, width, mx_output=port.scale_plane == "e8m0_block1x32",
                                      scaled_inputs=dequant or _dtype(spec.compute_dtype) == "int8",
@@ -1065,7 +1131,7 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         if separate_scale:
             writes += (_write(die, arch, separate_scale, vector=gated, operand_port=output_scale),)
         store = LeafStageSpec("store", hbm_accesses=writes)
-        if matrix and not gated and (half_ping_pong or (matrix.dequant_ops and arch.has_ub_to_l1)):
+        if matrix and not gated and (mx_matrix or half_ping_pong or (matrix.dequant_ops and arch.has_ub_to_l1)):
             rate = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic").value_or(0.0)
             setup_ns = hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0.0)
             chipside = arch.chip_pipe_rate("fixpipe")
@@ -1101,9 +1167,11 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         fixpipe_bytes=fixpipe, hbm_read_bytes=hbm_read,
         hbm_write_bytes=hbm_write, l2_bytes=hits, extended=register_work,
     )
+    minimum = next((value for role, value in arch.invocation_floors_ms if role == "cube"), 0.0) if mx_matrix and stages else 0.0
     return LeafExecutionProgram(
         op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, stream,
         emitted_ports=(port,), stages=tuple(stages), sync_edges=tuple(edges), useful_flops=Metric.present(useful),
+        floor=LowerBoundFloor(minimum_ms=minimum, provenance="hardware_invocation" if minimum else "none"),
         memory_delta=MemoryFootprintDelta(
             workspace_peak_bytes=max(op.workspace_bytes, dequant_workspace,
                                      accumulator if fused and not arch.has_l0c_to_ub else 0),
@@ -1260,31 +1328,21 @@ SOURCE_ROOT = "repository://refs/ops-transformer"
 # sha256 and byte length of the exact pinned files read for this adapter.
 ScheduleSummaryField = str | int | tuple[int, ...] | tuple[dict[str, str | int], ...]
 _SOURCE_FILES: tuple[dict[str, str | int], ...] = (
-    {
-        "path": "gmm/grouped_matmul/op_kernel/grouped_matmul_apt.cpp",
+    {"path": "gmm/grouped_matmul/op_kernel/grouped_matmul_apt.cpp",
         "sha256": "320af4dac634a8c9398494cd484150801b67d3280861fda0dd945db1edef0175",
-        "bytes": 35169,
-    },
-    {
-        "path": "gmm/grouped_matmul/op_kernel/arch35/quant_adaptive_sliding_window_templates/quant_block_sch.h",
+        "bytes": 35169},
+    {"path": "gmm/grouped_matmul/op_kernel/arch35/quant_adaptive_sliding_window_templates/quant_block_sch.h",
         "sha256": "55196716e988e3d0b502e21795e0e82d6095a63a7d7d4a8a082ac442cc3f695e",
-        "bytes": 17987,
-    },
-    {
-        "path": "gmm/grouped_matmul/op_kernel/arch35/quant_adaptive_sliding_window_templates/gqmm_mix_online_dynamic.h",
+        "bytes": 17987},
+    {"path": "gmm/grouped_matmul/op_kernel/arch35/quant_adaptive_sliding_window_templates/gqmm_mix_online_dynamic.h",
         "sha256": "a2bd4d5b5c296b852c18aca0e09f0221567f530d067d14bd1d5d0304072b8465",
-        "bytes": 50576,
-    },
-    {
-        "path": "gmm/grouped_matmul/op_kernel/arch35/quant_adaptive_sliding_window_templates/quant_utils.h",
+        "bytes": 50576},
+    {"path": "gmm/grouped_matmul/op_kernel/arch35/quant_adaptive_sliding_window_templates/quant_utils.h",
         "sha256": "3d58d63fb0311012441259890454e0b331ea02a998e9414305bb92a81eeae952",
-        "bytes": 7659,
-    },
-    {
-        "path": "gmm/grouped_matmul/op_host/op_tiling/arch35/grouped_quant_matmul_tiling.cpp",
+        "bytes": 7659},
+    {"path": "gmm/grouped_matmul/op_host/op_tiling/arch35/grouped_quant_matmul_tiling.cpp",
         "sha256": "68714d9bc213d807cae10e1392693a08958ef39b20ac6a10a748167453680ad6",
-        "bytes": 89866,
-    },
+        "bytes": 89866},
 )
 
 _WINDOW_LEN = 4

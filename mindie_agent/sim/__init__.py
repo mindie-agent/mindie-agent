@@ -20,10 +20,43 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from functools import cache
 from types import ModuleType
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+from .prediction import execution as _prediction_execution
 
 if TYPE_CHECKING:
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+
     from .custom_hardware import _HardwareValue
+    from .ir.total_values import Slot
+    from .primitives.schema import PrimitiveTable
+    from .schema.case import Case
+    from .schema.step import StepRequest
+    from .schema.workload import IterationPlan
+
+
+def _admit_prediction(
+    case: Case, request: StepRequest | Mapping[int, IterationPlan], /, *,
+    mode: SimulationAdmissionMode, table: PrimitiveTable | Literal[False] | None,
+    resource_fusion: bool, captures: frozenset[str] = frozenset(),
+) -> Slot[_prediction_execution.AdmissionIdentity]:
+    from .hub.spine import CanonicalOriginSpine
+    from .ir.total_values import EMPTY_SLOT, Slot
+    from .schema.step import StepRequest
+
+    primitives = EMPTY_SLOT if table is None or table is False else Slot.of(table)
+    spine = CanonicalOriginSpine(case, primitive_table=primitives, resource_fusion=resource_fusion)
+    if isinstance(request, StepRequest):
+        spine.admit_step_request(request, captures)
+        return EMPTY_SLOT
+    admitted = spine.admit_serving_iteration(request, mode)
+    if not admitted.present:
+        return EMPTY_SLOT
+    result = admitted.value
+    return Slot.of((result.admission_mode.value, result.provenance_tier.value, result.ledger_sha256))
+
+
+_prediction_execution.admit_prediction = _admit_prediction
 
 __all__ = [
     '__version__',

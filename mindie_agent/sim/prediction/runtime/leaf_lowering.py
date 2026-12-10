@@ -21,7 +21,7 @@ from math import inf, isfinite, isinf
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeGuard, Unpack, runtime_checkable
 
-from mindie_agent.sim.ir import FabricPortKey, ResolvedHardwareEnv
+from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract
 from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
@@ -149,12 +149,6 @@ def resolve_leaf_service_modes(hw: ResolvedHardwareEnv) -> LeafServiceModes:
     )
 
 
-@runtime_checkable
-class _PortTerm(Protocol):
-    @property
-    def port(self) -> FabricPortKey: ...
-
-
 class LeafAccessSubmit(Protocol):
     def __call__(
         self, engine: Engine, name: str, ready: Event, owner: str, *,
@@ -207,7 +201,6 @@ class _StageLowering:
     hbm_policy: str
     local_die: int
     stream: StreamOverlapContract
-    triton_owns_transfers: bool
     pipe_modes: LeafServiceModes
     resources: Mapping[str, Resource] = field(default_factory=dict)
     use_c11_wave_accel: bool = False
@@ -276,13 +269,14 @@ class _StageLowering:
         for term in stage.work.extended:
             if not term.amount:
                 continue
-            if isinstance(term, _PortTerm):
-                port_row = term.port.engine_resource_name
+            if term.fabric.present:
+                port = term.fabric.value.port
+                port_row = port.engine_resource_name
                 if port_row in self.resources:
                     work[port_row] += term.amount
                     units[port_row] = term.unit
                 else:
-                    link_by_dir[term.port.direction] += term.amount
+                    link_by_dir[port.direction] += term.amount
             else:
                 row = self.row(term.pipe)
                 work[row] += term.amount * self.mode_scale(term.pipe, row)
@@ -317,12 +311,13 @@ class _StageLowering:
         placement.update(explicit_placement)
         caps: dict[str, float] = {}
         for cap in stage.caps:
-            row = self.row(cap.pipe)
-            active = len(placement.get(row, ()))
+            pipe_name = cap.pipe_name
+            row = self.row(pipe_name)
+            active = len(placement[row]) if row in placement else 0
             rate = (cap.resolved_chip_rate(self.hw.microarch.value, active_units=active or "installed")
                     if cap.rate_scope != "chip_total" and self.hw.microarch.present else cap.max_rate)
-            for row, physical_cap in self.cap_rows(cap.pipe, rate, stage):
-                caps[row] = min(caps.get(row, inf), physical_cap)
+            for row, physical_cap in self.cap_rows(pipe_name, rate, stage):
+                caps[row] = min(caps[row], physical_cap) if row in caps else physical_cap
         if stage.work.aicpu_ms and (resource := self.resources.get(aicpu_row)):
             single_core_rate = resource.rate / resource.units
             caps[aicpu_row] = min(caps.get(aicpu_row, single_core_rate), single_core_rate)
@@ -1050,7 +1045,7 @@ def lower_leaf_program(
     """Lower symbolic stages once. Peer providers supply topology-specific native bindings."""
     _, _, die, _ = leaf.occurrence_key
     lowering = _StageLowering(
-        hw, leaf.hbm_bus_policy, die, leaf.stream_overlap, leaf.family == "triton",
+        hw, leaf.hbm_bus_policy, die, leaf.stream_overlap,
         pipe_modes=resolve_leaf_service_modes(hw), use_c11_wave_accel=leaf.use_c11_wave_accel,
         live_accesses=options.get("live_accesses", {}),
     )
@@ -1073,8 +1068,8 @@ def lower_leaf_program(
         program = _lower_stage_program(leaf, lowering)
         if any(
             stage.work.aicpu_ms
-            or any(isinstance(term, _PortTerm) or lowering.pipe_modes.has(term.pipe) for term in stage.work.extended)
-            or any(lowering.pipe_modes.has(cap.pipe) for cap in stage.caps)
+            or any(term.fabric.present or lowering.pipe_modes.has(term.pipe) for term in stage.work.extended)
+            or any(lowering.pipe_modes.has(cap.pipe_name) for cap in stage.caps)
             or any(lowering.pipe_modes.has(access.copy_pipe) for access in stage.hbm_accesses)
             for stage in stages
         ):

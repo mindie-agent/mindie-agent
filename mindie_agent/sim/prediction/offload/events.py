@@ -24,12 +24,31 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, runtime_checkable
 
 from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import IterationWork
 
 from .accesses import StateAccess, _accesses_from_ops, _unique_accesses
 from .policy import _OffloadExecution
 
 _Issued: TypeAlias = dict[Hashable, tuple[Event, ...]]
+PreemptOffloadKey: TypeAlias = tuple[str, int, int]
+
+
+def _validate_preempt_offload_key(key: PreemptOffloadKey) -> None:
+    preemption_id, saved_generation, restore_episode = key
+    if (not preemption_id or not isinstance(preemption_id, str)
+            or type(saved_generation) is not int or saved_generation < 0
+            or type(restore_episode) is not int or restore_episode < 0):
+        raise ModelingError("preempt_offload_invalid_episode")
+
+
+@dataclass(slots=True)
+class _PreemptTransfer:
+    blocks_by_rank: tuple[tuple[int, tuple[int, ...]], ...]
+    source_ready: Event
+    saved: Event
+    destination_ready: Event | None = None
+    restored: Event | None = None
 
 
 @dataclass(slots=True)

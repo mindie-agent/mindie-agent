@@ -70,9 +70,11 @@ from mindie_agent.sim.ir.bindings import (
     ServiceModeRateEntry,
     ServiceModeRoleEntry,
     TileLangCalibrationBinding,
+    parse_dtype_code,
     parse_soc_arch,
 )
 from mindie_agent.sim.ir.leaf_program import ComputePrecision
+from mindie_agent.sim.ir.op_contracts import CaptureMode
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonObject,
@@ -89,7 +91,6 @@ from mindie_agent.sim.primitives.loader import (
     bind_loaded_primitive_table,
     bind_primitive_table,
     load_primitives,
-    require_dispatch_costs,
     resolve_sim_rate_overlay,
 )
 from mindie_agent.sim.primitives.schema import PrimitiveTable
@@ -448,23 +449,13 @@ def _band_at_clock(key: str, rate: float, ratio: float) -> float:
 
 
 def _resolve_dispatch(
-    binding: PrimitiveTableBinding, clock: Slot[ObservedClockSpec], runtime: RuntimeEnvSemantics,
+    binding: PrimitiveTableBinding, clock: Slot[ObservedClockSpec],
 ) -> PrimitiveTableBinding:
     ratio = clock.value.ratio_vs_calibration if clock.present else 1.0
     envelope = binding.dispatch_envelope.value if binding.dispatch_envelope.present else None
     if envelope is not None:
-        interval = envelope.issue_interval_ms
-        if runtime.task_queue_level == 1:
-            require_dispatch_costs(binding.dispatch_envelope, ("host_submit_burst_ms",))
-            interval = max(interval, envelope.host_submit_burst_ms)
-        elif runtime.task_queue_level == 0:
-            require_dispatch_costs(binding.dispatch_envelope, ("host_submit_ms",))
-            interval = max(interval, envelope.host_submit_ms)
         envelope = replace(
-            envelope, task_queue_level=runtime.task_queue_level, issue_interval_ms=interval,
-            aiv_min_block_floor_ms=interval,
-            aiv_full_die_floor_ms=(max(envelope.aiv_first_issue_ms, interval) + interval
-                                   if envelope.aiv_first_issue_ms > 0 else interval),
+            envelope,
             aiv_barrier_ms=envelope.aiv_barrier_ms / ratio, aic_barrier_ms=envelope.aic_barrier_ms / ratio,
             paired_sync_ms=envelope.paired_sync_ms / ratio,
             clock_period_ms=1000.0 / (clock.value.observed_clock_mhz * _MHZ_TO_HZ) if clock.present else envelope.clock_period_ms,
@@ -537,7 +528,7 @@ def _microarch(
         nominal_clock_hz=clock.value.nominal_clock_mhz * _MHZ_TO_HZ if clock.present else datapath.clock_hz.value_or(0.0),
         hbm_burst_granule_bytes=access.hbm_burst_granule_bytes if access else DEFAULT_HBM_BURST_GRANULE_BYTES,
         simt_ub_carveout_bytes=datapath.simt_ub_carveout_bytes,
-        native_matrix_dtypes=tuple(sorted({dtype for mode in die.compute_arch.native_modes
+        native_matrix_dtypes=tuple(sorted({parse_dtype_code(dtype) for mode in die.compute_arch.native_modes
                                            if mode.kind == "matrix" for dtype in mode.operands})),
         compute_peak_alias_entries=tuple(ComputePeakAliasEntry(ResourceKey(alias), ResourceKey(dtype))
                                          for alias, dtype in datapath.compute_peak_aliases),
@@ -622,16 +613,17 @@ def _scale_hbm_bands(
     limits = {
         "P01_datacopy.hbm_read_bytes_per_s": datapath.require_hbm_read_bytes_per_s(),
         "P01_datacopy.hbm_write_bytes_per_s": datapath.require_hbm_write_bytes_per_s(),
-        "P01_datacopy.hbm_rw11_bytes_per_s": datapath.require_hbm_read_bytes_per_s(),
-        "P01_datacopy.hbm_rw21_bytes_per_s": datapath.require_hbm_read_bytes_per_s(),
     }
     bandwidth_stats = literal_names(BandStat)
     bands = []
     for entry in binding.band_entries:
         value = entry.value
         metric, stat = entry.band.value.rsplit(".", 1)
-        if metric in limits and stat in bandwidth_stats:
-            value = min(value * ratio, limits[metric])
+        if stat in bandwidth_stats:
+            if metric in limits:
+                value = min(value * ratio, limits[metric])
+            elif metric in {"P01_datacopy.hbm_rw11_bytes_per_s", "P01_datacopy.hbm_rw21_bytes_per_s"}:
+                value *= ratio
         bands.append(replace(entry, value=value))
     return replace(binding, band_entries=tuple(bands))
 
@@ -728,6 +720,7 @@ def resolve_runtime_env_semantics(runtime: Software, arch: str) -> RuntimeEnvSem
     threshold = allocator.get("garbage_collection_threshold")
     return RuntimeEnvSemantics(
         parse_cann_version(declared.cann_version),
+        installed_providers=declared.installed_providers,
         hccl_op_expansion_mode=mode, hccl_op_expansion_origin=origin,
         hccl_buffsize_mib=declared.hccl_buffsize_mib,
         hccl_buffsize_ep_mib=declared.hccl_buffsize_ep_mib,
@@ -791,6 +784,7 @@ def resolve_hardware_env(
     link_overlays: Iterable[LinkCalibrationOverlay] = (),
     fabric_profile: Slot[Mapping[str, JsonValue]] = EMPTY_SLOT,
     runtime_env: Slot[RuntimeEnvSemantics] = EMPTY_SLOT,
+    capture_mode: CaptureMode = "eager",
     required_dispatch_costs: tuple[DispatchCost, ...] = (),
     observed_aicore_freq_mhz: Slot[float] = EMPTY_SLOT,
     driver_version: str = "",
@@ -856,6 +850,7 @@ def resolve_hardware_env(
             bundle=bundle if mode == "sealed_overlay" else Slot(), datapath=Slot.of(datapath),
             required_dispatch_costs=required_dispatch_costs,
             calibration_core_counts=calibration_cores,
+            capture_mode=capture_mode, task_queue_level=runtime.task_queue_level,
         )
         if binding.mode != "disabled":
             directory = overlay_dir if binding.mode == "sealed_overlay" else Slot()
@@ -873,6 +868,7 @@ def resolve_hardware_env(
         binding = bind_loaded_primitive_table(
             primitive_sku, primitive_table.value, datapath, required_dispatch_costs=required_dispatch_costs,
             calibration_core_counts=calibration_cores,
+            capture_mode=capture_mode, task_queue_level=runtime.task_queue_level,
         )
     if use_parent_table and hbm_rate_ratio != 1.0:
         binding = _scale_hbm_bands(binding, datapath, hbm_rate_ratio)
@@ -895,7 +891,7 @@ def resolve_hardware_env(
             "measured_probe" if die.observed_aicore_freq_mhz.present else "nominal",
         ))
     ratio = clock.value.observed_clock_mhz / materialized if clock.present else 1.0
-    binding = _resolve_dispatch(binding, clock, runtime)
+    binding = _resolve_dispatch(binding, clock)
     fabric = _resolve_fabric(machine, link_overlays, fabric_profile, runtime)
     node = tier_result.value if (tier_result := fabric.tier("d2d_intra_node")).found else None
     if arch == "A5" and (node is None or not is_ub_direct_protocol(node.protocol)):

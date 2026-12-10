@@ -17,15 +17,20 @@ from typing import TYPE_CHECKING
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.ops import vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName
-from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    SparseIndexerKernelSpec,
+    index_score_selection_work,
+    sort32_topk_work,
+)
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, SequenceLengthPair
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
     OpLoweringContract,
+    OpPointwiseContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
@@ -39,10 +44,7 @@ from mindie_agent.sim.prediction.frontend.gqa_indexer_geometry import (
     causal_owned_compressed_pairs,
 )
 from mindie_agent.sim.prediction.frontend.indexer_prefix_reads import apply_indexer_prefix_reads
-from mindie_agent.sim.prediction.program.primitive_lowering import (
-    SORT_BLOCK_ELEMS,
-    plan_sort32_mrgsort4,
-)
+from mindie_agent.sim.prediction.program.primitive_lowering import plan_sort32_mrgsort4
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.operators import OpSpec
@@ -64,9 +66,7 @@ def sort32_mrgsort4_topk_work(
     if rows <= 0 or width <= 0:
         return 0.0, EMPTY_PROVENANCE
     plan = plan_sort32_mrgsort4(width, elem_bytes=int(elem_bytes))
-    passes_per_row = 1 + plan.merge_passes + (1 if plan.needs_copyback else 0)
-    tail_ops_per_row = plan.tail_passes * SORT_BLOCK_ELEMS
-    vector_ops = float(rows) * float(plan.padded_n * passes_per_row + tail_ops_per_row)
+    vector_ops = float(sort32_topk_work(rows, width))
     return vector_ops, OpaqueProvenance.from_pairs((
         ("sort_algorithm", "sort32_mrgsort4"),
         ("sort_row_count", str(rows)),
@@ -145,7 +145,8 @@ def _build_msa_phase_pair(
         query_tokens=valid_q, scanned_rows=phase_scored_rows,
         index_heads=idx_heads, index_dim=idx_dim, block_size=cand_blk,
         topk_items=sel_topk, compress_ratio=idx_ratio,
-        query_dtype=quant.index_dtype, cache_dtype=quant.index_dtype, output_dtype="fp32",
+        query_dtype=parse_dtype_code(quant.index_dtype), cache_dtype=parse_dtype_code(quant.index_dtype),
+        output_dtype=DTypeCode.FP32,
         request_spans=tuple((view.q_len, view.kv_len) for view in phase_views),
     )
     idx_scores = OpSpec(
@@ -154,7 +155,7 @@ def _build_msa_phase_pair(
         requests=reqs, semantic_shape=shape, local_shape=shape,
         padded_shape=shape, launch_shape=shape,
         flops=float(2 * phase_scored_rows * idx_heads * idx_dim),
-        vector_ops=float(INDEX_SCORE_VECTOR_OPS_PER_ROW * phase_scored_rows * idx_heads),
+        vector_ops=score_geometry.block_max_work(*score_geometry.block_max_visibility()),
         hbm_bytes=float(l2_bounded_read + q_idx_bytes + score_bytes),
         mte2_bytes=float(phase_scored_rows * row_bytes + q_idx_bytes),
         mte3_bytes=score_bytes,
@@ -202,6 +203,7 @@ def _build_msa_phase_pair(
         execution=OpExecutionContract(
             lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(cann_symbols.Topk))),
             attention=OpAttentionContract(query_rows=Slot.of(valid_q), physical_query_rows=Slot.of(launch_q)),
+            pointwise=OpPointwiseContract(reduction_width=Slot.of(topk_row_width)),
         ),
         ports=OpPortContract(
             input_shape=Slot.of((idx_heads, launch_q, w_alloc)),
@@ -256,10 +258,7 @@ def _build_qsa_fused_indexer_op(
         padded_shape=shape,
         launch_shape=shape,
         flops=float(2 * scored_rows * idx_heads * idx_dim),
-        vector_ops=float(
-            INDEX_SCORE_VECTOR_OPS_PER_ROW * scored_rows * idx_heads
-            + scored_rows * TOPK_OPS_PER_ELEMENT
-        ),
+        vector_ops=float(index_score_selection_work(scored_rows, idx_heads, scored_rows)),
         hbm_bytes=float(l2_bounded_index_read + q_idx_bytes + weights_read_bytes + id_write_bytes),
         mte2_bytes=float(scored_rows * row_bytes + q_idx_bytes + weights_read_bytes),
         mte3_bytes=id_write_bytes,
@@ -278,7 +277,9 @@ def _build_qsa_fused_indexer_op(
                     variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=valid,
                     scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim, topk_items=sel_topk,
                     fused_topk=True, compress_ratio=idx_ratio, request_spans=prefill_spans,
-                    query_dtype=quant.index_dtype, cache_dtype=quant.index_dtype, head_weight_dtype="fp32",
+                    selection_scan_rows=Slot.of(scored_rows),
+                    query_dtype=parse_dtype_code(quant.index_dtype), cache_dtype=parse_dtype_code(quant.index_dtype),
+                    head_weight_dtype=DTypeCode.FP32,
                 )),
             )),
         ),
@@ -439,10 +440,7 @@ def _build_region_csa_score_op(
         padded_shape=shape, launch_shape=shape,
         flops=score_flops,
         matrix_flops_typed=(DTypeFlops(DTypeCode(region_dtype), score_flops),) if score_flops else (),
-        vector_ops=float(
-            INDEX_SCORE_VECTOR_OPS_PER_ROW * idx_heads * scored_rows
-            + TOPK_OPS_PER_ELEMENT * reload_score_rows
-        ),
+        vector_ops=float(index_score_selection_work(scored_rows, idx_heads, reload_score_rows)),
         hbm_bytes=float(
             l2_bounded_index_read + region_q_bytes + weights_read_bytes
             + score_write_bytes + score_reload_bytes + topk_write_bytes
@@ -464,7 +462,9 @@ def _build_region_csa_score_op(
                     variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=valid,
                     scanned_rows=scored_rows, index_heads=idx_heads, index_dim=idx_dim,
                     topk_items=sel_topk, fused_topk=True, compress_ratio=idx_ratio,
-                    query_dtype=region_dtype, cache_dtype=region_dtype, head_weight_dtype="fp32",
+                    selection_scan_rows=Slot.of(reload_score_rows),
+                    query_dtype=parse_dtype_code(region_dtype), cache_dtype=parse_dtype_code(region_dtype),
+                    head_weight_dtype=DTypeCode.FP32,
                 )),
             )),
         ),
@@ -533,7 +533,8 @@ def _build_index_score_and_topk_ops(
         )
         packed_width = sel_topk + max(1, idx_ratio) - 1
         read_groups = _qsa_pack_read_groups(views, idx_ratio=idx_ratio, sel_topk=sel_topk)
-        group_read_bytes = float(read_groups * INT32_INDEX_BYTES)
+        metadata_read_bytes = valid * (dtype_bytes("int64") + 2 * dtype_bytes("int32"))
+        pack_read_bytes = read_groups * INT32_INDEX_BYTES + metadata_read_bytes
         packed_write_bytes = float(valid * packed_width * INT32_INDEX_BYTES)
         pack = vector_op(
             op_id=prefix + ".index_pack",
@@ -547,8 +548,8 @@ def _build_index_score_and_topk_ops(
             family="elementwise",
             phase=mode,
             recipe="index_pack",
-            read_bytes_override=Slot.of(group_read_bytes) if group_read_bytes is not None else EMPTY_SLOT,
-            write_bytes_override=Slot.of(packed_write_bytes) if packed_write_bytes is not None else EMPTY_SLOT,
+            read_bytes_override=Slot.of(float(pack_read_bytes)),
+            write_bytes_override=Slot.of(packed_write_bytes),
             shape=Slot.of((valid, packed_width)),
             execution=OpExecutionContract(
                 lowering=OpLoweringContract(
@@ -624,6 +625,7 @@ def _build_index_score_and_topk_ops(
         phase=mode, recipe="index_topk", shape=Slot.of((valid, sel_topk)),
         read_bytes_override=Slot.of(topk_read_bytes) if topk_read_bytes is not None else EMPTY_SLOT, write_bytes_override=Slot.of(topk_write_bytes) if topk_write_bytes is not None else EMPTY_SLOT,
         quant_contract=OpQuantContract(selection_output_dtype=Slot.of(DTypeCode("int32"))),
+        execution=OpExecutionContract(pointwise=OpPointwiseContract(reduction_width=Slot.of(row_width))),
         provenance=sort_provenance,
     )
     return (idx_scores, idx_topk), idx_scores.op_id, idx_topk.op_id, False
@@ -632,7 +634,6 @@ def _build_index_score_and_topk_ops(
 INDEX_SCORE_VECTOR_OPS_PER_ROW: int = 3
 
 
-TOPK_OPS_PER_ELEMENT: int = 4
 
 
 REGION_WS_MIN_STRIDE: int = 8

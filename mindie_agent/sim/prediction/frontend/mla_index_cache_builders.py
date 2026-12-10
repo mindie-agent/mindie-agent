@@ -19,9 +19,17 @@ from mindie_agent.sim.catalog.cache import index_row_bytes
 from mindie_agent.sim.catalog.cache_format import cache_format
 from mindie_agent.sim.catalog.ops import gemm_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, parse_dtype_code
+from mindie_agent.sim.ir.conservation import DSA_INDEX_CARRY
 from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.op_contracts import OpQuantContract
+from mindie_agent.sim.ir.leaf_specs import ROTARY_MULTIPLY_ADD_PASSES, rotary_lane_work
+from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpLoweringContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_geometry import CP_DECODE_COMM_STREAM
@@ -37,8 +45,6 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     KV_SCATTER_EPILOG,
     MXFP4_INDEXER_NATIVE_KIND,
     NATIVE_KEYPOOL_IMPLEMENTATION,
-    ROPE_OPS,
-    _is_a5_runtime,
     _resolve_arch,
     raw_eager_requested,
 )
@@ -59,7 +65,11 @@ from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import (
     index_rms_norm,
 )
 from mindie_agent.sim.prediction.frontend.mla_view_geometry import owned_completed_rows
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    uses_v41_partial_rotary,
+)
 from mindie_agent.sim.prediction.frontend.software_bindings import Selection, select
+from mindie_agent.sim.prediction.projections import emit_affine_view
 from mindie_agent.sim.prediction.values.rewrite import set_input_ports
 from mindie_agent.sim.prediction.values.typed import produced_values
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -67,6 +77,7 @@ from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import validate_index_cache_page_geometry
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from mindie_agent.sim.catalog.cache_format import CacheFormat
@@ -267,13 +278,17 @@ def _emit_index_cache_store(
     raw_block: int | None, shipping_available: Callable[[str, str], bool] | None = None,
 ) -> str:
     if not quant_rows:
-        # The owner still supplies its resident cache to selection this step.
-        # No completed compression row means there is no cache write to launch.
         phase = b.placement["phase"]
         cache_dtype: str = index_cache_dtype(model, plan=plan, phase=phase)
         return b.work(
             "index_store", (normalized,), (index_rows, plan.index_dim),
-            family="view", dtype=cache_dtype,
+            family="view", dtype=cache_dtype, recipe=DSA_INDEX_CARRY,
+            ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId(normalized)),)),
+                                 materialized=Slot.of(False)),
+            execution=OpExecutionContract(
+                attention=OpAttentionContract(cache_kind=Slot.of("index_store"), valid_store_rows=Slot.of(0)),
+                lowering=OpLoweringContract(launch_count=Slot.of(0)),
+            ),
         )
     last = b.ops[-1]
     quantize_id = (last.op_id if last.family == "quantize"
@@ -340,10 +355,16 @@ def _emit_index_cache_store(
         if store_op is not None and store_op.family == "cache_store":
             source = replace(SCATTER_PA_KV_SOURCE, name=KV_SCATTER_EPILOG)
             execution = store_op.execution
+            slots_bytes = float(index_store_rows * dtype_bytes("int64"))
             upgraded = replace(
                 store_op, family="kv_cache_write", recipe=SCATTER_PA_KV_RECIPE,
+                mte2_bytes=store_op.mte2_bytes + slots_bytes,
+                hbm_bytes=store_op.hbm_bytes + slots_bytes,
+                quant=replace(store_op.quant, slot_dtype=Slot.of(DTypeCode.INT64)),
                 execution=replace(
-                    execution, lowering=replace(
+                    execution, attention=replace(execution.attention, valid_store_rows=Slot.of(index_store_rows)),
+                    memory=replace(execution.memory, slot_table_bytes=Slot.of(slots_bytes)),
+                    lowering=replace(
                         execution.lowering, native_kind=Slot.of(SymbolName(KV_SCATTER_EPILOG)),
                         native_source=Slot.of(source), zero_external_casts=Slot.of(True),
                     ),
@@ -450,22 +471,62 @@ def _produce_index_cache(
                     lowerings = dict(raw_lowerings)
                     explicit_quant_indexer = select(lowerings, "quant_lightning_indexer") is not None
                 fp32_wrapper = (
-                    not _is_a5_runtime(runtime, machine)
-                    and not explicit_quant_indexer
+                    not explicit_quant_indexer
                     and quant.index_dtype in {"bf16", "fp16"}
                 )
                 normalized = index_layer_norm(
                     b, source=projected, rows=producer_rows, width=plan.index_dim,
                     native=not fp32_wrapper,
                     explicit_fp32_wrapper=fp32_wrapper)
+                if fp32_wrapper and producer_rows > 0 and model.activation_dtype != "fp32":
+                    normalized = emit_affine_view(
+                        b, "index_norm_output", normalized,
+                        TensorLayout.contiguous((producer_rows, plan.index_dim)),
+                        DTypeCode.FP32,
+                        AffinePortRealization(
+                            "norm",
+                            required_dtype=parse_dtype_code(model.activation_dtype),
+                            accepts_strided=False,
+                        ),
+                    )
             if index_rope:
-                act_b = dtype_bytes(model.activation_dtype)
-                normalized = b.vector(
-                    "index_rotary", (normalized,), producer_rows * index_rope, ROPE_OPS,
-                    family="rotary", shape=Slot.of((producer_rows, plan.index_dim)),
-                    read_bytes_override=Slot.of(producer_rows * (
-                        index_rope * act_b + index_rope * CANDIDATE_BYTES)),
-                    write_bytes_override=Slot.of(producer_rows * index_rope * act_b))
+                partial_rotary = (
+                    select(runtime.kernels["lowerings"], "v41_rotary")
+                    if runtime is not None and "lowerings" in runtime.kernels and uses_v41_partial_rotary(runtime, plan, model)
+                    else None
+                )
+                if partial_rotary is not None:
+                    normalized = partial_rotary.module.declare(
+                        b, name="index_rotary", deps=(normalized,), tokens=producer_rows,
+                        heads=1, head_dim=plan.index_dim, rotary_width=index_rope,
+                    )
+                    declared = b.ops.pop()
+                    normalized = b.vector(
+                        "index_rotary", declared.deps, int(declared.vector_ops), 1,
+                        family="rotary", dtype=declared.dtype,
+                        shape=Slot.of((producer_rows, plan.index_dim)),
+                        execution=declared.execution,
+                        read_bytes_override=Slot.of(declared.mte2_bytes),
+                        write_bytes_override=Slot.of(declared.mte3_bytes),
+                    )
+                    b.ops[-1] = replace(
+                        b.ops[-1],
+                        hbm_bytes=declared.hbm_bytes,
+                        ports=declared.ports,
+                        semantics=declared.semantics,
+                        provenance=declared.provenance,
+                        source_boundary=declared.source_boundary,
+                    )
+                else:
+                    act_b = dtype_bytes(model.activation_dtype)
+                    normalized = b.vector(
+                        "index_rotary", (normalized,),
+                        rotary_lane_work(ROTARY_MULTIPLY_ADD_PASSES, producer_rows, index_rope, producer_rows, index_rope // 2), 1,
+                        family="rotary", shape=Slot.of((producer_rows, plan.index_dim)),
+                        execution=OpExecutionContract(attention=OpAttentionContract(rotary_dim=Slot.of(index_rope))),
+                        read_bytes_override=Slot.of(producer_rows * (
+                            index_rope * act_b + index_rope * CANDIDATE_BYTES)),
+                        write_bytes_override=Slot.of(producer_rows * index_rope * act_b))
             quant_rows = producer_rows
         if quant_rows:
             normalized = _represent_index(

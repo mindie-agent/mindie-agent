@@ -37,6 +37,7 @@ from mindie_agent.contracts.reconciliation import (
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import (
     DieMicroarchSpec,
+    DTypeCode,
     FabricTier,
     LinkCalibrationOverlay,
     ObservedClockSpec,
@@ -110,7 +111,7 @@ def _op(
         "test_kernel", f"aclnn_{name}", True, Slot(), "aclnn", "caller", Slot(),
         device_kernel_expansion=(f"device_{name}",),
     )
-    layout = PhysicalTensorLayout("activation", (3, 32), (1, 2, 16, 16), "NZ", "bf16", 192, 1024)
+    layout = PhysicalTensorLayout("activation", (3, 32), (1, 2, 16, 16), "NZ", DTypeCode.BF16, 192, 1024)
     return PhysicalKernelOp(
         (rank, 0, 0, name), (source or name,), family, abi, (layout,), (), spec,
         0, Slot(), 0, "eager", (), (),
@@ -147,7 +148,7 @@ def prediction() -> Prediction:
         PrimitiveTableBinding("disabled", sku, "", (), ()), microarch=Slot.of(arch),
         observed_clock=Slot.of(ObservedClockSpec(1400, 1350, 1325, "measured_probe")),
     )
-    dense_spec = MatrixKernelSpec(m=3, n=64, k=32, padded_m=16, dtype_b="int8", transpose_a=True)
+    dense_spec = MatrixKernelSpec(m=3, n=64, k=32, padded_m=16, dtype_b=DTypeCode.INT8, transpose_a=True)
     dense = _op("dense", dense_spec, family="matrix", source="linear")
     grouped = _op(
         "moe", replace(dense_spec, variant="grouped_gemm"),

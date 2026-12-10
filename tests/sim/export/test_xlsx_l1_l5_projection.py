@@ -14,6 +14,7 @@ import re
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.export.xlsx_exporter import export_bilingual_workbooks
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.optimization.contracts import (
@@ -93,6 +94,8 @@ def _assert_workbook_cells(book, lang):
 
 @pytest.mark.parametrize("comparison", [False, True], ids=["standalone", "comparison"])
 def test_tiered_physics_and_roi_in_bilingual_workbooks(bundle, tmp_path, comparison):
+    origin, = bundle.evaluated_origins
+    assert origin.admission_mode == SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     evidence = _evidence()
     if comparison:
         # The real report seals this payload in effective_config, on the target arm.

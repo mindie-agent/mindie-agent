@@ -10,15 +10,18 @@
 
 """Closed algebraic contracts for logical operator families."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from math import copysign, exp, fsum, isfinite, log1p, sqrt
+from math import copysign, exp, fsum, isfinite, log1p, prod, sqrt
 from struct import pack, unpack
+from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.ir.types import MeshAxisName
 
-from .bindings import CanonicalValueEncoder, DTypeCode, ModelingError
+from .bindings import BitAffineIndexMap, CanonicalValueEncoder, DTypeCode, ModelingError, PortName
+from .leaf_linkage import TensorPortContract
 from .total_values import EMPTY_SLOT, JsonObject, Slot
 from .window_lag import (
     BounceBufferLease,
@@ -61,7 +64,7 @@ __all__ = (
     "AuxiliaryModelSemantics", "CollectiveSemantics", "evaluate_moe_routing_weights",
     "RouterScoreTransform", "RouterScoreDomain", "RouterDenominatorMode",
     "MoeSelector", "MoeWeightLaw", "OpAlgebraicSemantics",
-    "OP_SEMANTICS_FAMILY_TAGS",
+    "OP_SEMANTICS_FAMILY_TAGS", "VectorSemantics", "VectorTermBinding",
 )
 
 
@@ -96,12 +99,9 @@ class ReductionTreeSpec:
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
-            "axes": encode(self.axes),
-            "order_kind": encode(self.order_kind),
-            "tile_extent": encode(self.tile_extent),
-            "accum_dtype": encode(self.accum_dtype),
-            "rounding_mode": encode(self.rounding_mode),
-            "saturation_mode": encode(self.saturation_mode),
+            "axes": encode(self.axes), "order_kind": encode(self.order_kind),
+            "tile_extent": encode(self.tile_extent), "accum_dtype": encode(self.accum_dtype),
+            "rounding_mode": encode(self.rounding_mode), "saturation_mode": encode(self.saturation_mode),
         }
 
 
@@ -304,12 +304,22 @@ class RotaryPositionalSemantics:
         }
 
 
+_SITU_OPS_PER_ELEMENT = 9
+_SITU_UP_CLIP_OPS_PER_ELEMENT = 3
+
+
 @dataclass(frozen=True, slots=True)
 class ActivationScalarSpec:
-    kind: Literal["none", "silu", "swiglu", "geglu", "gelu_tanh", "clipped_swiglu", "sigmoid", "softplus"]
+    kind: Literal["none", "silu", "swiglu", "geglu", "gelu_tanh", "clipped_swiglu", "sigmoid", "softplus", "situ"]
     alpha: float = 1.0
     beta: float = 0.0
     clamp_limit: Slot[float] = EMPTY_SLOT
+    linear_beta: Slot[float] = EMPTY_SLOT
+
+    def operations_per_element(self) -> int:
+        if self.kind != "situ":
+            raise ModelingError(f"activation_operations_per_element_unsupported:{self.kind}")
+        return _SITU_OPS_PER_ELEMENT + _SITU_UP_CLIP_OPS_PER_ELEMENT * self.linear_beta.present
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -317,6 +327,7 @@ class ActivationScalarSpec:
             "alpha": encode(self.alpha),
             "beta": encode(self.beta),
             "clamp_limit": encode(self.clamp_limit),
+            "linear_beta": encode(self.linear_beta),
         }
 
 
@@ -653,16 +664,160 @@ class CollectiveSemantics:
         }
 
 
+VectorPrimitive: TypeAlias = Literal[
+    "unary", "binary", "compare", "select", "reduce", "cast", "fill", "broadcast", "indexed_move",
+]
+VectorPipeWork: TypeAlias = Literal["alu", "sfu", "reduce", "cast", "sort", "move"]
+VectorOperation: TypeAlias = Literal[
+    "abs", "not", "neg", "tanh", "sigmoid", "exp", "rsqrt", "exponent", "mx_reciprocal",
+    "add", "sub", "mul", "div", "min", "max", "and", "or", "mx_scale", "mx_exponent",
+    "eq", "ne", "lt", "le", "gt", "ge",
+    "where",
+    "sum", "sort", "topk",
+    "convert",
+    "constant",
+    "expand",
+    "copy", "slice", "pad", "gather", "scatter",
+]
+
+_VECTOR_OPERATIONS: Mapping[VectorPrimitive, frozenset[VectorOperation]] = MappingProxyType({
+    "unary": frozenset({"abs", "not", "neg", "tanh", "sigmoid", "exp", "rsqrt", "exponent", "mx_reciprocal"}),
+    "binary": frozenset({"add", "sub", "mul", "div", "min", "max", "and", "or", "mx_scale", "mx_exponent"}),
+    "compare": frozenset({"eq", "ne", "lt", "le", "gt", "ge"}),
+    "select": frozenset({"where"}),
+    "reduce": frozenset({"sum", "max", "sort", "topk"}),
+    "cast": frozenset({"convert"}),
+    "fill": frozenset({"constant"}),
+    "broadcast": frozenset({"expand"}),
+    "indexed_move": frozenset({"copy", "slice", "pad", "gather", "scatter"}),
+})
+_VECTOR_ARITY: Mapping[VectorPrimitive, int] = MappingProxyType({
+    "unary": 1, "binary": 2, "compare": 2, "select": 3, "reduce": 1,
+    "cast": 1, "fill": 1, "broadcast": 1, "indexed_move": 1,
+})
+
+
+@dataclass(frozen=True, slots=True)
+class VectorTermBinding:
+    """An SSA definition. String operands name inputs or earlier definitions."""
+
+    result: str
+    kind: VectorPrimitive
+    operation: VectorOperation
+    operands: tuple[str | bool | int | float, ...]
+    iteration_shape: tuple[int, ...]
+    dtype: DTypeCode
+    result_dtype: Slot[DTypeCode] = EMPTY_SLOT
+    result_shape: Slot[tuple[int, ...]] = EMPTY_SLOT
+    conversion: Slot[CastConversionSpec] = EMPTY_SLOT
+    reduction: Slot[ReductionTreeSpec] = EMPTY_SLOT
+    source_index: Slot[BitAffineIndexMap] = EMPTY_SLOT
+    destination_index: Slot[BitAffineIndexMap] = EMPTY_SLOT
+    selected: int = 0
+
+    def __post_init__(self) -> None:
+        arity = 2 if (self.kind == "indexed_move" and self.operation in {
+            "pad", "gather", "scatter",
+        }) else _VECTOR_ARITY[self.kind]
+        if (not self.result or self.operation not in _VECTOR_OPERATIONS[self.kind]
+                or len(self.operands) != arity or any(extent < 0 for extent in self.iteration_shape)
+                or self.conversion.present != (self.kind == "cast")
+                or self.reduction.present != (self.kind == "reduce")
+                or (self.operation == "topk") != (self.selected > 0)):
+            raise ModelingError(f"invalid_vector_term:{self.result}:{self.operation}")
+        if self.reduction.present:
+            axes = self.reduction.value.axes
+            rank = len(self.iteration_shape)
+            if not axes or any(not -rank <= axis < rank for axis in axes) or len({axis % rank for axis in axes}) != len(axes):
+                raise ModelingError(f"invalid_vector_reduction_axes:{self.result}")
+
+    @property
+    def output_dtype(self) -> DTypeCode:
+        return self.conversion.value.dst_dtype if self.conversion.present else self.result_dtype.value_or(self.dtype)
+
+    @property
+    def reduction_extent(self) -> int:
+        return prod(self.iteration_shape[axis] for axis in self.reduction.value.axes) if self.reduction.present else 1
+
+    @property
+    def output_shape(self) -> tuple[int, ...]:
+        if self.result_shape.present:
+            return self.result_shape.value
+        if self.reduction.present and self.operation not in {"sort", "topk"}:
+            axes = {axis % len(self.iteration_shape) for axis in self.reduction.value.axes}
+            return tuple(extent for axis, extent in enumerate(self.iteration_shape) if axis not in axes)
+        return self.iteration_shape
+
+    @property
+    def pipe_work(self) -> VectorPipeWork:
+        if self.operation in {"tanh", "sigmoid", "exp", "rsqrt"}:
+            return "sfu"
+        if self.operation in {"sort", "topk"}:
+            return "sort"
+        if self.kind in {"cast", "reduce"}:
+            return self.kind
+        if self.kind in {"broadcast", "indexed_move"}:
+            return "move"
+        return "alu"
+
+    @property
+    def operations(self) -> int:
+        elements = prod(self.iteration_shape)
+        if self.pipe_work == "reduce":
+            return elements - prod(self.output_shape) if elements else 0
+        return 0 if self.pipe_work == "move" else elements
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "result": encode(self.result), "kind": encode(self.kind), "operation": encode(self.operation),
+            "operands": encode(self.operands), "iteration_shape": encode(self.iteration_shape),
+            "dtype": encode(self.dtype), "result_dtype": encode(self.result_dtype),
+            "result_shape": encode(self.result_shape), "conversion": encode(self.conversion),
+            "reduction": encode(self.reduction), "source_index": encode(self.source_index),
+            "destination_index": encode(self.destination_index), "selected": encode(self.selected),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class VectorSemantics:
+    """One launch's operations and its materialized input and output bindings."""
+
+    inputs: tuple[tuple[PortName, TensorPortContract], ...]
+    terms: tuple[VectorTermBinding, ...]
+    outputs: tuple[tuple[PortName, TensorPortContract], ...]
+    situ: Slot[ActivationScalarSpec] = EMPTY_SLOT
+    independent_rows: int = 0
+    family_tag: Literal["vector"] = field(default="vector", init=False)
+
+    def __post_init__(self) -> None:
+        defined = {name.value for name, _ in self.inputs}
+        if len(defined) != len(self.inputs) or self.independent_rows < 0:
+            raise ModelingError("duplicate_vector_input")
+        for term in self.terms:
+            if term.result in defined or any(isinstance(arg, str) and arg not in defined for arg in term.operands):
+                raise ModelingError(f"invalid_vector_ssa_definition:{term.result}")
+            defined.add(term.result)
+        if (any(name.value not in defined for name, _ in self.outputs)
+                or len({port.port_name for _, port in self.outputs}) != len(self.outputs)):
+            raise ModelingError("invalid_vector_output_binding")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "family_tag": encode(self.family_tag), "inputs": encode(self.inputs), "terms": encode(self.terms),
+            "outputs": encode(self.outputs), "situ": encode(self.situ), "independent_rows": encode(self.independent_rows),
+        }
+
+
 # The operator projection commits to this closed algebraic union independently
 # of execution placement and external diagnostic evidence.
 OpAlgebraicSemantics: TypeAlias = (
     LinearSemantics | AttentionSemantics | SparseIndexerSemantics | RotaryPositionalSemantics
     | NormPointwiseSemantics | RecurrentSemantics | MoeRoutingSemantics | SpeculationSamplingSemantics
-    | EmbeddingSemantics | AuxiliaryModelSemantics | CollectiveSemantics | TransferOffloadSemantics
+    | EmbeddingSemantics | AuxiliaryModelSemantics | CollectiveSemantics | TransferOffloadSemantics | VectorSemantics
 )
 OP_SEMANTICS_FAMILY_TAGS: frozenset[str] = frozenset({
     "linear", "attention", "sparse_indexer", "rotary", "norm_pointwise", "recurrent", "moe_routing",
-    "speculation_sampling", "embedding", "auxiliary_model", "collective", "transfer_offload",
+    "speculation_sampling", "embedding", "auxiliary_model", "collective", "transfer_offload", "vector",
 })
 
 _FP16_TINY = 2.0 ** -14

@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import replace
 
-from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.bindings import canonical_sha256, parse_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.program.stages import Stage
 from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
@@ -258,7 +258,7 @@ def _lower_catlass_impl(
             plan.add_ring(ring, after=(launch,))
     rid = region_id or spec.template_id
     semantic = [SemanticWorkItem(
-        rid + ":matrix", "matrix_mac", _cube_dtype(spec), 2 * p.m * p.n * p.k,
+        rid + ":matrix", "matrix_mac", parse_dtype_code(_cube_dtype(spec)), 2 * p.m * p.n * p.k,
         eligible_matrix_engines(p, datapath), (spec.scheduler,),
     )]
     kinds: dict[str, SemanticWorkKind] = {
@@ -266,7 +266,7 @@ def _lower_catlass_impl(
         "vec_reduce": "vector_reduce", "aiv_simt": "vector_alu",
     }
     semantic.extend(
-        SemanticWorkItem(rid + ":" + pipe, kinds[pipe], dtype_name(spec.dtype_acc), int(ops),
+        SemanticWorkItem(rid + ":" + pipe, kinds[pipe], parse_dtype_code(dtype_name(spec.dtype_acc)), int(ops),
                          ("aiv_simt",) if pipe == "aiv_simt" else ("aiv_simd",), (spec.scheduler,))
         for pipe, ops in plan.vector.items() if ops
         and not (pipe == "aiv_simt" and _is_simt_matrix(spec))

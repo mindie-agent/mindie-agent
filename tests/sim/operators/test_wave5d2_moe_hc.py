@@ -15,7 +15,12 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir.bindings import PortName, ResolvedAbiCapability
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    PortName,
+    ResolvedAbiCapability,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.leaf_linkage import (
     RoutingRealizationContract,
     TensorPortContract,
@@ -32,7 +37,11 @@ from mindie_agent.sim.ir.leaf_specs import (
 )
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.operators.hyper_connections.leaf import RegBaseHcLeaf
+from mindie_agent.sim.prediction.operators.hyper_connections import leaf as hc_leaf_module
+from mindie_agent.sim.prediction.operators.hyper_connections.leaf import (
+    HYPER_CONNECTIONS_DESCRIPTOR,
+    HyperConnectionsLeaf,
+)
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import MoeRoutingLeaf
 from mindie_agent.sim.prediction.operators.moe_transport import MoeTransportLeaf, bind_native_peer
 from mindie_agent.sim.schema.common import dtype_bytes
@@ -42,9 +51,10 @@ pytestmark = pytest.mark.tier0
 _A5 = "Ascend950DT_9582"
 
 
-def _port(name: str, shape: tuple[int, ...], dtype: str = "bf16") -> TensorPortContract:
-    size = int(prod(shape) * dtype_bytes(dtype))
-    return TensorPortContract(name, "ND", dtype, shape, shape, size, size)
+def _port(name: str, shape: tuple[int, ...], dtype: str | DTypeCode = DTypeCode.BF16) -> TensorPortContract:
+    dtype_code = parse_dtype_code(dtype)
+    size = int(prod(shape) * dtype_bytes(dtype_code))
+    return TensorPortContract(name, "ND", dtype_code, shape, shape, size, size)
 
 
 def _op(
@@ -141,6 +151,8 @@ def test_native_transport_records_directed_urma_queue_and_lowered_work() -> None
     assert [stage.stage_id for stage in program.stages] == [
         "peer_routes_ready", "issue_done", "peer_arrival", "drain_done", "consumer_ready",
     ]
+    assert program.core_type == "HCCL"
+    assert program.stages[0].stage_role == "launch"
     lowered = bind_native_peer(program, hw)
     work = dict(lowered.work)
     assert "link" not in work
@@ -184,7 +196,8 @@ def test_hc_post_binds_each_coefficient_plane_and_residual_output(sku: str) -> N
                 _port("post", (2, 4), "fp32"), _port("comb", (2, 4, 4), "fp32")),
         outputs=(_port("y", (2, 4, 64)),),
     )
-    leaf = RegBaseHcLeaf()
+    leaf = HyperConnectionsLeaf()
+    assert isinstance(HYPER_CONNECTIONS_DESCRIPTOR.kernel, HyperConnectionsLeaf)
     hw = resolve_hardware_env(sku)
     program = leaf.build_program(op, hw)
     if sku == _A5:
@@ -211,7 +224,7 @@ def test_hc_pre_keeps_split_k_workspace_unbound() -> None:
                 _port("hc_scale", (3,), "fp32"), _port("hc_base", (24,), "fp32")),
         outputs=(_port("y", (2, 256)), _port("post", (2, 4), "fp32"), _port("comb_frag", (2, 4, 4), "fp32")),
     )
-    program = RegBaseHcLeaf().build_program(op, resolve_hardware_env(_A5))
+    program = HyperConnectionsLeaf().build_program(op, resolve_hardware_env(_A5))
     assert program.execution_kind == "periodic_waves"
     assert program.memory_delta.workspace_peak_bytes > 0
     accesses = _wave_accesses(program)
@@ -236,7 +249,8 @@ def test_hc_attention_residual_binds_history_and_leaves_score_scratch_unbound() 
         outputs=(_port("hidden_states", (2, 64)),),
     )
     hw = resolve_hardware_env(_A5)
-    leaf = RegBaseHcLeaf()
+    leaf = HyperConnectionsLeaf()
+    assert isinstance(HYPER_CONNECTIONS_DESCRIPTOR.kernel, HyperConnectionsLeaf)
     program = leaf.build_program(op, hw)
     assert _stage_ports(program, "prefix_inputs") == _names("prefix_sum")
     assert _stage_ports(program, "history_inputs") == _names("block_residual")
@@ -246,3 +260,18 @@ def test_hc_attention_residual_binds_history_and_leaves_score_scratch_unbound() 
     assert _stage_ports(program, "prefix_output") == _names("hidden_states")
     legacy = leaf.build_program(replace(op, input_ports=(), output_ports=()), hw)
     assert legacy.total_work == program.total_work
+
+    fused_abi = replace(op.abi_binding, active_feature_flags=frozenset({"attn_res_prefix_fusion"}))
+    fused = leaf.build_program(replace(op, abi_binding=fused_abi), hw)
+    fused_stages = {stage.stage_id for stage in fused.stages}
+    assert "history_scores_store" not in fused_stages
+    assert "history_scores_reload" not in fused_stages
+    assert fused.memory_delta.ub_peak_bytes > 0
+    assert fused.total_work.total_aiv_ops == program.total_work.total_aiv_ops
+
+
+def test_hyper_connections_leaf_retires_concrete_subclass_inheritance() -> None:
+    assert "RegBaseHcLeaf" not in vars(hc_leaf_module)
+    assert HyperConnectionsLeaf.__subclasses__() == []
+    assert isinstance(HYPER_CONNECTIONS_DESCRIPTOR.kernel, HyperConnectionsLeaf)
+    assert "attn_res_prefix_fusion" in HYPER_CONNECTIONS_DESCRIPTOR.declared_feature_flags

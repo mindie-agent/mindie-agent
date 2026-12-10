@@ -31,6 +31,7 @@ from mindie_agent.sim.ir.leaf_program import (
     TileWaveSpec,
     WavePhaseSpec,
 )
+from mindie_agent.sim.ir.leaf_specs import MLA_PROLOG_ROTARY_PASSES
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.memory_physics import (
     AddressRun,
@@ -323,7 +324,7 @@ C8_BLOCK_SIZE = 128
 RMSNORM_OPS_PER_ELEM = 5
 MX_QUANT_OPS_PER_ELEM = 4
 C8_QUANT_OPS_PER_ELEM = 4
-ROPE_OPS_PER_ELEM = 6
+ROPE_OPS_PER_ELEM = MLA_PROLOG_ROTARY_PASSES
 COMPENSATED_SUM_OPS_PER_ELEM = 4
 MATRIX_N_MIN = 64
 KV_FIXED_N_MIN_AIC = 9

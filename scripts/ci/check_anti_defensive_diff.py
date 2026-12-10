@@ -484,6 +484,53 @@ class Scanner:
             node = node.args[0]
         return node
 
+    def narrows_declared_union(self, node: ast.Call, scope: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        if _dotted(node.func) != "isinstance" or len(node.args) != 2 or not isinstance(node.args[0], ast.Name):
+            return False
+        name = node.args[0].id
+        annotations = {arg.arg: arg.annotation for arg in (
+            *scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs,
+        )}
+        annotation = annotations.get(name)
+        origin: ast.AST = scope
+        for parent in self.ancestors(node):
+            if parent is scope:
+                break
+            if not isinstance(parent, ast.For):
+                continue
+            target, iterable = parent.target, parent.iter
+            if (isinstance(iterable, ast.Call) and _dotted(iterable.func) == "enumerate" and iterable.args
+                and isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2):
+                target, iterable = target.elts[1], iterable.args[0]
+            if _dotted(target) != name:
+                continue
+            container = annotations.get(_dotted(iterable))
+            if (
+                isinstance(container, ast.Subscript)
+                and self.qualified(container.value).rsplit(".", 1)[-1] in {"Sequence", "list"}
+            ):
+                annotation, origin = container.slice, parent
+            else:
+                return False
+            break
+        if not isinstance(annotation, ast.BinOp) or not isinstance(annotation.op, ast.BitOr):
+            return False
+        choices = set()
+        pending = [annotation]
+        while pending:
+            member = pending.pop()
+            if isinstance(member, ast.BinOp) and isinstance(member.op, ast.BitOr):
+                pending.extend((member.left, member.right))
+            elif _dotted(member) in self.classes:
+                choices.add(self.qualified(member))
+            else:
+                return False
+        return self.qualified(node.args[1]) in choices and not any(
+            isinstance(candidate, ast.Name) and isinstance(candidate.ctx, ast.Store) and candidate.id == name
+            and origin.lineno < candidate.lineno <= node.lineno and self.scope(candidate) is scope
+            for candidate in self.nodes
+        )
+
     def chains(self, node: ast.AST, typed: set[str]) -> None:
         if isinstance(node, ast.Call) and _probe(node) and node.args:
             name = _dotted(self.reflection_root(node))
@@ -645,7 +692,7 @@ class Scanner:
                 if isinstance(scope, _FUNCTIONS) and node.args:
                     if _reflection_guard(node):
                         reflection[scope].append(node)
-                    if probe or _dotted(node.func) == "isinstance":
+                    if probe or (_dotted(node.func) == "isinstance" and not self.narrows_declared_union(node, scope)):
                         guards[scope, ast.unparse(node.args[0])].append(node)
                 self.mutation(node)
                 if probe:

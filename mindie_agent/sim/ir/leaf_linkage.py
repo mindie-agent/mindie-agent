@@ -19,10 +19,17 @@ from math import gcd, isfinite
 from typing import Literal
 
 from mindie_agent.contracts.ir.types import MeshAxisName
-from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
+from mindie_agent.sim.ir.bindings import (
+    CanonicalBytesEncoder,
+    CanonicalValueEncoder,
+    DTypeCode,
+    OccurrenceKey,
+    _require_dtype_code,
+    _require_optional_dtype_code,
+)
 from mindie_agent.sim.ir.total_values import JsonObject
 
-from .bindings import OccurrenceKey
+from .op_enums import CollectiveKind, CommStage, KernelFamily
 from .total_values import Slot
 
 # ---------------------------------------------------------------------------
@@ -63,20 +70,25 @@ ScalePlaneKind = Literal[
 @dataclass(frozen=True, slots=True)
 class ScalePlane:
     kind: ScalePlaneKind
-    dtype: str
+    dtype: DTypeCode | Literal[""]
     packing: str
     shape: tuple[int, ...]
     byte_count: int
     group_size: int
+    bound_port: str = ""
+    expert_banks: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
+        _require_optional_dtype_code(self.dtype, "scale_plane_dtype")
         if min(self.byte_count, self.group_size, *self.shape, 0) < 0:
             raise ValueError("invalid_scale_plane_geometry")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "byte_count": encode(self.byte_count),
+            "bound_port": encode(self.bound_port),
             "dtype": encode(self.dtype),
+            "expert_banks": encode(self.expert_banks),
             "group_size": encode(self.group_size),
             "kind": encode(self.kind),
             "packing": encode(self.packing),
@@ -85,8 +97,8 @@ class ScalePlane:
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
         return (
-            wire(self.byte_count), wire(self.dtype), wire(self.group_size),
-            wire(self.kind), wire(self.packing), wire(self.shape),
+            wire(self.byte_count), wire(self.bound_port), wire(self.dtype), wire(self.expert_banks),
+            wire(self.group_size), wire(self.kind), wire(self.packing), wire(self.shape),
         )
 
 
@@ -94,7 +106,7 @@ class ScalePlane:
 class DirectedCell:
     source: int
     destination: int
-    phase: str
+    phase: CommStage
     payload_bytes: int
     protocol_bytes: int
     frames: int
@@ -107,17 +119,18 @@ class DirectedCell:
 
 @dataclass(frozen=True, slots=True)
 class CommIntent:
-    collective_kind: str
+    collective_kind: CollectiveKind | Literal["all_to_all"]
     group_axis: MeshAxisName
     transport_axis: MeshAxisName
     ranks: tuple[int, ...]
     source_stage: int
-    payload_dtype: str
+    payload_dtype: DTypeCode
     directed_cells: tuple[DirectedCell, ...] = ()
 
     def __post_init__(self) -> None:
+        _require_dtype_code(self.payload_dtype, "comm_intent_payload_dtype")
         members = frozenset(self.ranks)
-        if (not self.collective_kind or not self.payload_dtype or not members
+        if (not self.collective_kind or not members
                 or len(members) != len(self.ranks) or min(members) < 0 or self.source_stage < 0):
             raise ValueError("invalid_comm_intent")
         if any(cell.source not in members or cell.destination not in members for cell in self.directed_cells):
@@ -137,7 +150,7 @@ class TensorPortContract:
 
     port_name: str
     storage_format: StorageFormat
-    dtype: str
+    dtype: DTypeCode
     logical_shape: tuple[int, ...]
     physical_shape: tuple[int, ...]
     payload_bytes: int
@@ -148,12 +161,15 @@ class TensorPortContract:
     quant_already_materialized: bool = False
     onchip_ub_resident: bool = False
 
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "tensor_port_contract_dtype")
+
     @property
     def scale_plane(self) -> ScalePlaneKind:
         return self.scales.kind
 
     @property
-    def scale_dtype(self) -> str:
+    def scale_dtype(self) -> DTypeCode | Literal[""]:
         return self.scales.dtype
 
     @property
@@ -570,8 +586,8 @@ class CacheTransferContract:
     transfer_id: str
     state_plane: StatePlaneKind
     direction: TransferDirection
-    prefill_dtype: str
-    decode_dtype: str
+    prefill_dtype: DTypeCode
+    decode_dtype: DTypeCode
     prefill_layout: StorageFormat
     decode_layout: StorageFormat
     src_ranks: tuple[int, ...]
@@ -584,6 +600,10 @@ class CacheTransferContract:
     is_blocking_ttft: bool = False
     blocking_ttft_us: float = 0.0
     requires_cast_before_send: bool = False
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.prefill_dtype, "cache_transfer_prefill_dtype")
+        _require_dtype_code(self.decode_dtype, "cache_transfer_decode_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -810,7 +830,7 @@ class CaptureAndCalibrationLineage:
 
     occurrence_key: OccurrenceKey
     source_logical_ids: tuple[str, ...]
-    family: str
+    family: KernelFamily
     implementation_id: str
     aclnn_symbol: str
     core_type: CoreType

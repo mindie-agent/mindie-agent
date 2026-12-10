@@ -334,7 +334,9 @@ def prepare_msprof_trace(
         TraceExportSummary,
         _iter_msprof_trace_json_lines,
     )
+    from mindie_agent.sim.export.xlsx_summary import validate_export_bundle
 
+    bundle = validate_export_bundle(bundle)
     kpis = require_step_kpis(bundle)
     counts: Counter[str] = Counter()
     encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -359,7 +361,7 @@ def prepare_msprof_trace(
         flow_pairs=counts["s"], counter_events=counts["C"],
         step_span_us=ns_to_us_exact(kpis.step_span_ns), step_l_star_lean_us=ns_to_us_exact(kpis.step_l_star_ns),
         bytes_written=0, replayed_layers=len(replayed_layers),
-    ))
+    ), ledger_sha256=str(bundle.effective_config["ledger_sha256"]))
 
 
 prepare_trace = prepare_msprof_trace

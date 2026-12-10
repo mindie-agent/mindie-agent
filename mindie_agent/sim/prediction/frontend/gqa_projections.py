@@ -14,20 +14,30 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.attention_common import _allreduce, comm_op
 from mindie_agent.sim.catalog.context_parallel import layer_dcp_degree
+from mindie_agent.sim.catalog.glm import GQA_WITH_QKV_BIAS
 from mindie_agent.sim.catalog.ops import gemm_op, vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AxisName, NodeId, SymbolName
+from mindie_agent.sim.ir.leaf_specs import TRITON_QK_NORM_ROPE_CACHE_ABI, rms_work
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpShardingContract,
     PackedProjectionSlice,
     SequenceParallelDeclaration,
 )
-from mindie_agent.sim.ir.op_domain_contracts import IntSpan, TensorGeometry, TensorLayoutDeclaration
+from mindie_agent.sim.ir.op_domain_contracts import (
+    IntSpan,
+    NativeCallDeclaration,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
@@ -59,13 +69,24 @@ from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import (
     _qkv_views,
     uses_mrope_qkv_kernel,
 )
+from mindie_agent.sim.prediction.frontend.indexer_call_geometry import is_block_msa_indexer
+from mindie_agent.sim.prediction.frontend.native_norm_builders import (
+    declare_gemma_rmsnorm,
+    uses_gemma_swigluoai_norm,
+)
 from mindie_agent.sim.prediction.frontend.rotary_builders import text_rotary
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    build_affine_realization,
+)
 from mindie_agent.sim.prediction.values.rewrite import add_input_ports
-from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
@@ -121,21 +142,27 @@ def _lower_gqa_dcp_query(
             pf_only_views, parallel.pcp, local_rows=0)
         query_width = heads * width
         q_row_bytes = query_width * dtype_bytes(model.activation_dtype)
-        input_shape = (pcp_q_local, query_width)
-        output_shape = (pcp_q_local * parallel.pcp, query_width)
-        pcp_q_ag = comm_op(
-            op_id=f"{prefix}.pcp_query_allgather", deps=(query_producer,),
-            stage=stage, layer=plan.index, requests=requests, family="allgather",
-            phase=mode, recipe="pcp_query_allgather",
-            dtype=model.activation_dtype,
-            link_bytes=float(pcp_q_local) * q_row_bytes * float(parallel.pcp - 1),
-            shape=output_shape,
-            sharding=OpShardingContract(group_axis=Slot.of(AxisName("pcp")), sequence_parallel=Slot.of(SequenceParallelDeclaration(True))),
-            ports=OpPortContract(input_shape=Slot.of(input_shape), output_shape=Slot.of(output_shape)),
+        builder = LogicalGraphBuilder(
+            prefix=prefix, layer_idx=plan.index, role=_logical_role(mode),
+            stage=stage, requests=requests,
         )
-        ops.append(add_input_ports(
-            replace(pcp_q_ag, stream=CP_CHUNKED_PREFILL_STREAM),
-            ({"op": query_producer, "output": "query"},),
+        local_query = builder.input(
+            "query", (pcp_q_local, query_width), parse_dtype_code(model.activation_dtype),
+            producer=NodeId(query_producer), port=PortName("query"),
+        )
+        builder.collective(
+            local_query, kind="allgather", axis="pcp", group_size=parallel.pcp, dim=0,
+            name="pcp_query_allgather", recipe="pcp_query_allgather",
+        )
+        (pcp_q_ag,) = builder.emit_op_spec_bridge()
+        ops.append(replace(
+            pcp_q_ag,
+            phase=mode,
+            stream=CP_CHUNKED_PREFILL_STREAM,
+            sharding=replace(
+                pcp_q_ag.sharding,
+                sequence_parallel=Slot.of(SequenceParallelDeclaration(True)),
+            ),
         ))
         dcp_query_producer = emit_pcp_restore_unpermute(
             ops, prefix=prefix, name="pcp_query_restore", stage=stage, layer=plan.index,
@@ -187,32 +214,74 @@ def _text_qk_rope_fx(runtime: Software | None) -> bool:
     return mode != "fx" or (runtime.enable_torch_compile and runtime.enable_npugraph_ex)
 
 
-def _text_qk_slice(
-    *, prefix: str, name: str, source: str, layout: TensorLayout,
-    stage: int, layer: int, requests: tuple[str, ...], mode: str, dtype: str,
-) -> OpSpec:
-    return vector_op(
-        op_id=f"{prefix}.{name}_slice", deps=(source,), stage=stage, layer=layer,
-        requests=requests, phase=mode, dtype=dtype, elements=layout.elements, ops_per_element=0,
-        family="tensor_copy", recipe="tensor_slice", shape=Slot.of(layout.shape),
-        execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Slice")))),
-        ports=OpPortContract(
-            source_layout=Slot.of(TensorLayoutDeclaration(
-                shape=Slot.of(layout.shape), strides=layout.strides,
-                storage_shape=Slot.of(layout.storage_shape), offset=layout.offset,
-            )),
-            target_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(layout.shape))),
-            input_shape=Slot.of(layout.storage_shape), output_shape=Slot.of(layout.shape),
-        ),
+_MINIMAX_SPARSE_PREPARE = TRITON_QK_NORM_ROPE_CACHE_ABI
+_MINIMAX_SPARSE_PREPARE_MAX_ROWS = 262144
+_MINIMAX_SPARSE_HEAD_DIM = 128
+_MINIMAX_SPARSE_PREPARE_SOURCE = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="f76408ca5744871adfe43a15a31a458d973b45fd",
+    relative_path="vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py",
+    source_sha256="4eb04eab6f9aef96d9b4bf28f443d424fe8eda6d3056584e8a88718485d46c70",
+).to_declaration(_MINIMAX_SPARSE_PREPARE)
+
+
+_LOGICAL_ROLE_BY_PHASE: Mapping[str, LogicalRole] = MappingProxyType({
+    "prefill": "prefill",
+    "decode": "decode",
+    "mixed": "mixed",
+    "denoise": "denoise",
+    "text_encode": "text_encode",
+    "vae_decode": "vae_decode",
+    "vision_encode": "vision_encode",
+    "draft": "draft",
+    "draft_prefill": "draft",
+    "verify": "verify",
+})
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    if phase in _LOGICAL_ROLE_BY_PHASE:
+        return _LOGICAL_ROLE_BY_PHASE[phase]
+    raise ModelingError(f"unsupported_gqa_phase:{phase!r}")
+
+
+def _qkv_affine_realization(
+    *, ready: str, port: str, suffix: str, prefix: str, layout: TensorLayout,
+    dtype: str, stage: int, layer: int, requests: tuple[str, ...], mode: str,
+    force_slice: bool,
+) -> tuple[AffinePortRealization, ...]:
+    """Bind one packed QKV operand view via SSA narrow/reshape for affine legalization."""
+    if layout.elements <= 0 or not layout.storage_shape:
+        return ()
+    dtype_code = parse_dtype_code(dtype)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=layer, role=_logical_role(mode), stage=stage, requests=requests,
     )
+    packed = builder.input("packed", layout.storage_shape, dtype_code, producer=NodeId(ready))
+    tokens, head_count, head_dim = layout.shape
+    head_stride = layout.strides[1]
+    temporary = f"{prefix}.{suffix}_slice"
+    if head_stride == head_dim:
+        view = builder.narrow(
+            packed, axis=1, start=layout.offset, length=head_count * head_dim,
+            shared_temporary=temporary,
+        )
+    else:
+        grouped = builder.narrow(packed, axis=1, start=layout.offset, length=head_count * head_stride)
+        reshaped = builder.reshape(grouped, (tokens, head_count, head_stride))
+        view = builder.narrow(reshaped, axis=2, start=0, length=head_dim, shared_temporary=temporary)
+    realization = build_affine_realization(view, PortName(port), shared_temporary=temporary)
+    if force_slice:
+        realization = replace(realization, intent="slice")
+    return (realization,)
 
 
 def _emit_ordinary_qk_norm(
     prefix: str, plan: LayerPlan, stage: int, ready: str, model: ModelSpec, mode: str,
     requests: tuple[str, ...], width: int, shared: bool, split_views: Mapping[str, TensorLayout],
-    *, materialize: bool, force_slice: bool = False,
+    *, materialize: bool, force_slice: bool = False, gemma: bool = False,
 ) -> tuple[list[OpSpec], tuple[str, ...]]:
-    """Emit Q and K normalization with materialization at an unfused boundary."""
+    """Emit Q and K normalization with affine view realization at an unfused boundary."""
     act_bytes = dtype_bytes(model.activation_dtype)
     emitted: list[OpSpec] = []
     normalized: list[str] = []
@@ -220,34 +289,40 @@ def _emit_ordinary_qk_norm(
         layout = split_views[port]
         if port == "key" and (shared or not layout.elements):
             continue
-        source = ready
-        contiguous = TensorLayout.contiguous(layout.shape)
-        if materialize and (force_slice or any(
-            extent > 1 and stride != dense_stride
-            for extent, stride, dense_stride in zip(layout.shape, layout.strides, contiguous.strides, strict=True)
-        )):
-            sliced = _text_qk_slice(
-                prefix=prefix, name=suffix, source=ready, layout=layout,
-                stage=stage, layer=plan.index, requests=requests, mode=mode, dtype=model.activation_dtype,
+        realizations = (
+            _qkv_affine_realization(
+                ready=ready, port=port, suffix=suffix, prefix=prefix, layout=layout,
+                dtype=model.activation_dtype, stage=stage, layer=plan.index,
+                requests=requests, mode=mode, force_slice=force_slice,
             )
-            emitted.append(sliced)
-            source, layout = sliced.op_id, contiguous
+            if materialize
+            else ()
+        )
         op = vector_op(
-            op_id=f"{prefix}.{suffix}_norm", deps=(source,), stage=stage, layer=plan.index,
+            op_id=f"{prefix}.{suffix}_norm", deps=(ready,), stage=stage, layer=plan.index,
             requests=requests, elements=layout.elements,
             ops_per_element=RMS_NORM_OPS_PER_ELEMENT, dtype=model.activation_dtype,
+            vector_ops_override=Slot.of(sum(rms_work(layout.elements // width, width, weight_offset=True)))
+            if gemma else EMPTY_SLOT,
             family="rmsnorm", phase=mode, recipe=f"{suffix}_norm", shape=Slot.of(layout.shape),
             read_bytes_override=Slot.of((layout.elements + width) * act_bytes),
             write_bytes_override=Slot.of(layout.elements * act_bytes),
+            ports=OpPortContract(affine_realizations=realizations),
             execution=OpExecutionContract(
                 lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("RmsNorm")) if materialize else EMPTY_SLOT),
-                pointwise=OpPointwiseContract(norm_eps=Slot.of(model.norm_eps)),
+                pointwise=OpPointwiseContract(
+                    norm_eps=Slot.of(model.norm_eps), norm_weight_offset=Slot.of(1.0) if gemma else EMPTY_SLOT,
+                ),
             ),
         ).with_semantics(NormPointwiseSemantics(
-            op_kind="rmsnorm", eps=Slot.of(model.norm_eps), gamma_offset=0.0,
+            op_kind="rmsnorm", eps=Slot.of(model.norm_eps), gamma_offset=float(gemma),
             has_weight=True, has_norm_bias=False, residual_order="none", gated_norm_order="none",
             variance_reduction=EMPTY_SLOT, activation=ActivationScalarSpec("none"), cast_spec=EMPTY_SLOT,
         ))
+        if gemma:
+            op = declare_gemma_rmsnorm(
+                op, rows=layout.elements // width, width=width, gamma_dtype=model.activation_dtype,
+            )
         emitted.append(_with_norm_view(op, port, layout, width))
         normalized.append(op.op_id)
     return emitted, tuple(normalized)
@@ -319,10 +394,14 @@ def _gqa_projections(
         k=model.hidden_size, quant=quant, category="attn.qkv", phase=mode,
         family="qkv_projection", recipe="qkv_projection",
         ports=OpPortContract(packed_projection_slices=tuple(packed_slices)),
-        execution=OpExecutionContract(attention=OpAttentionContract(
-            k_eq_v_runtime_cloned_v=Slot.of(True) if plan.k_eq_v else EMPTY_SLOT,
-        )),
+        execution=OpExecutionContract(
+            attention=OpAttentionContract(k_eq_v_runtime_cloned_v=Slot.of(True) if plan.k_eq_v else EMPTY_SLOT),
+            pointwise=OpPointwiseContract(bias=Slot.of(True) if plan.architecture == GQA_WITH_QKV_BIAS else EMPTY_SLOT),
+        ),
     )
+    if plan.architecture == GQA_WITH_QKV_BIAS and padded_tokens:
+        bias_bytes = total_n * dtype_bytes(model.activation_dtype)
+        qkv = replace(qkv, mte2_bytes=qkv.mte2_bytes + bias_bytes, hbm_bytes=qkv.hbm_bytes + bias_bytes)
     ops = [qkv]
     ready = qkv.op_id
     separate_gate = None
@@ -353,8 +432,9 @@ def _gqa_projections(
     local_stats = None
     has_v_norm = _has_value_norm(plan, model)
     full_hidden_norm = plan.qk_norm and not shared and _full_hidden_qk_norm(model)
-    text_fx = not (has_v_norm or full_hidden_norm) and _text_qk_rope_fx(runtime)
-    mrope_active = not (has_v_norm or full_hidden_norm) and uses_mrope_qkv_kernel(model, plan)
+    gemma_qk = uses_gemma_swigluoai_norm(model, plan)
+    text_fx = not (has_v_norm or full_hidden_norm or gemma_qk) and _text_qk_rope_fx(runtime)
+    mrope_active = not (has_v_norm or full_hidden_norm or gemma_qk) and uses_mrope_qkv_kernel(model, plan)
     rope_deps: tuple[str, ...] = (ready,)
     if plan.qk_norm:
         split_views = _qkv_views(
@@ -394,7 +474,7 @@ def _gqa_projections(
             # V as a zero-copy view off QKV (no standalone V copy or MRoPE fusion).
             norm_ops, rope_deps = _emit_ordinary_qk_norm(
                 prefix, plan, stage, ready, model, mode, requests, width, shared, split_views,
-                materialize=not text_fx, force_slice=has_v_norm,
+                materialize=not text_fx, force_slice=has_v_norm, gemma=gemma_qk,
             )
             ops.extend(norm_ops)
     if has_v_norm and not shared and projected_kv_heads > 0:
@@ -402,27 +482,30 @@ def _gqa_projections(
         if not split_views:
             split_views = _qkv_views(padded_tokens, heads, projected_kv_heads, width, False, v_width=v_width)
         value_view = split_views["value"]
-        v_slice = _text_qk_slice(
-            prefix=prefix, name="v", source=qkv.op_id, layout=value_view,
-            stage=stage, layer=plan.index, requests=requests, mode=mode, dtype=model.activation_dtype,
+        v_realizations = _qkv_affine_realization(
+            ready=qkv.op_id, port="value", suffix="v", prefix=prefix, layout=value_view,
+            dtype=model.activation_dtype, stage=stage, layer=plan.index,
+            requests=requests, mode=mode, force_slice=True,
         )
         v_norm_elems = value_view.elements
         v_norm = vector_op(
-            op_id=prefix + ".v_norm", deps=(v_slice.op_id,), stage=stage, layer=plan.index,
+            op_id=prefix + ".v_norm", deps=(qkv.op_id,), stage=stage, layer=plan.index,
             requests=requests, elements=v_norm_elems,
             ops_per_element=RMS_NORM_OPS_PER_ELEMENT, dtype=model.activation_dtype,
             family="rmsnorm", phase=mode, recipe="v_norm",
             shape=Slot.of((padded_tokens, projected_kv_heads, v_width)),
             read_bytes_override=Slot.of(v_norm_elems * act_bytes),
             write_bytes_override=Slot.of(v_norm_elems * act_bytes),
+            ports=OpPortContract(affine_realizations=v_realizations),
             execution=OpExecutionContract(
                 lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("RmsNorm"))),
                 pointwise=OpPointwiseContract(reduction_width=Slot.of(v_width), norm_has_weight=Slot.of(False)),
             ),
         )
-        # Cache publication consumes the normalized V ID. Insert the two
-        # kernels after rotary when assembling the final GQA graph below.
-        split_copies = [v_norm, v_slice, *split_copies]
+        # Cache publication consumes the normalized V ID. Insert v_norm after
+        # rotary when assembling the final GQA graph below; affine legalization
+        # materializes the Slice transfer immediately before v_norm.
+        split_copies = [v_norm, *split_copies]
     # A declared partial-RoPE width rotates only that prefix of each head; the
     # remaining tail is an unchanged view, never a shrunk projection.
     rotary_width = (plan.qk_rope_head_dim
@@ -438,6 +521,13 @@ def _gqa_projections(
     )
     if not mrope_active:
         rope = text_rotary(rope, rotary_width, fused=text_fx or full_hidden_norm)
+    elif mode.startswith("draft") and not plan.q_output_gate:
+        rope = text_rotary(rope, rotary_width, fused=False)
+        rope = rope.with_execution(replace(
+            rope.execution, lowering=replace(
+                rope.execution.lowering, native_kind=Slot.of(SymbolName("_triton_rope")),
+            ),
+        ))
     if local_stats is not None:
         norm_elements = split_views["query"].elements + split_views["key"].elements
         weight_elements = (heads + projected_kv_heads) * width
@@ -475,20 +565,119 @@ def _gqa_projections(
     return ops, qkv, rope, separate_gate, split_views, split_copies, normalized
 
 
+def _declare_minimax_sparse_prepare(
+    ops: list[OpSpec], prefix: str, rope: OpSpec, qkv: OpSpec, plan: LayerPlan,
+    views: Mapping[str, TensorLayout], arch_family: str,
+) -> None:
+    """Publish the sealed BF16 prepare signature on the sparse rotary boundary."""
+    if arch_family not in {"A3", "A5"}:
+        return
+    if (not plan.qk_norm or plan.q_output_gate or plan.index_dim != plan.head_dim
+            or plan.head_dim != _MINIMAX_SPARSE_HEAD_DIM):
+        return
+    rows, packed_width, _ = qkv.local_shape
+    rotary_width = rope.execution.attention.rotary_dim.value_or(0)
+    if not (0 < rows <= _MINIMAX_SPARSE_PREPARE_MAX_ROWS and 0 < rotary_width <= plan.head_dim and rotary_width % 2 == 0):
+        return
+    if not qkv.precision_abi.present or qkv.precision_abi.value.output_dtype != "bf16":
+        return
+    cache = next((op for op in ops if op.op_id == prefix + ".cache"), None)
+    index = next((op for op in ops if op.op_id == prefix + ".index_store"), None)
+    if cache is None or index is None or index.dtype != "bf16":
+        return
+    cache_ports = cache.ports.kv_ports
+    if len(cache_ports) != 2 or any(port.dtype != DTypeCode.BF16 for port in cache_ports):
+        return
+    def tensor(role: str, shape: tuple[int, ...], dtype: DTypeCode = DTypeCode.BF16) -> TensorGeometry:
+        return TensorGeometry(PortName(role), dtype=Slot.of(dtype), shape=Slot.of(shape))
+
+    call = NativeCallDeclaration(
+        abi_id=Slot.of(_MINIMAX_SPARSE_PREPARE), source=Slot.of(_MINIMAX_SPARSE_PREPARE_SOURCE),
+        native_kinds=(_MINIMAX_SPARSE_PREPARE,), query_rows=Slot.of(rows),
+        inputs=(
+            replace(tensor("packed", (rows, packed_width)), producer=Slot.of(NodeId(qkv.op_id))),
+            tensor("cos_sin", (rows, rotary_width)),
+            tensor("positions", (rows,), DTypeCode.INT64),
+            tensor("q_weight", (plan.head_dim,)), tensor("k_weight", (plan.head_dim,)),
+        ),
+        outputs=(
+            tensor("query", views["query"].shape),
+            *(tensor(f"{port.port.value}_cache", (cache.local_shape[0], port.heads, port.width))
+              for port in cache_ports),
+        ),
+    )
+    ops[ops.index(rope)] = rope.with_execution(replace(
+        rope.execution, lowering=replace(
+            rope.execution.lowering, native_implementation=Slot.of(call),
+            native_kind=Slot.of(SymbolName(_MINIMAX_SPARSE_PREPARE)),
+        ),
+    ))
+
+
+def _pack_mixed_msa_index_projection(
+    ops: list[OpSpec], prefix: str, qkv: OpSpec, quant: QuantSpec,
+) -> None:
+    """Pack the separate index GEMM when both index views are contiguous."""
+    by_id = {op.op_id: position for position, op in enumerate(ops)}
+    query_position = by_id.get(prefix + ".index_wq")
+    key_position = by_id.get(prefix + ".index_wk")
+    if query_position is None or key_position is None:
+        return
+    query, key = ops[query_position], ops[key_position]
+    rows, query_width, hidden = query.local_shape
+    _, key_width, _ = key.local_shape
+    index_precision = query.precision_abi.value
+    if rows != 1 or index_precision == qkv.precision_abi.value or index_precision != key.precision_abi.value:
+        return
+    packed = gemm_op(
+        op_id=prefix + ".index_qk", deps=query.deps, stage=query.stage, layer=query.layer,
+        requests=query.requests, m=rows, n=query_width + key_width, k=hidden,
+        quant=quant, category="indexer", phase=query.phase, family="index_projection",
+        ports=OpPortContract(packed_projection_slices=(
+            PackedProjectionSlice(PortName("index_query"), IntSpan(0, rows), IntSpan(0, query_width)),
+            PackedProjectionSlice(PortName("index_key"), IntSpan(0, rows),
+                                  IntSpan(query_width, query_width + key_width)),
+        )),
+    )
+    dtype = packed.precision_abi.value.output_dtype
+    for position, source, columns, offset in (
+        (query_position, query, query_width, 0),
+        (key_position, key, key_width, query_width),
+    ):
+        shape = (rows, columns)
+        layout = TensorLayoutDeclaration(
+            shape=Slot.of(shape), storage_shape=Slot.of((rows, query_width + key_width)),
+            strides=(query_width + key_width, 1), offset=offset,
+        )
+        ops[position] = vector_op(
+            op_id=source.op_id, deps=(packed.op_id,), stage=source.stage, layer=source.layer,
+            requests=source.requests, phase=source.phase, elements=0, ops_per_element=0,
+            family="tensor_view", recipe="row_view", dtype=dtype, shape=Slot.of(shape),
+            ports=OpPortContract(
+                alias_of=Slot.of(NodeId(packed.op_id)), materialized=Slot.of(False),
+                source_layout=Slot.of(layout), output_layout=Slot.of(layout),
+            ),
+        )
+    ops.insert(min(query_position, key_position), packed)
+
+
 def _gqa_output(
     ops: list[OpSpec], attention: Sequence[str], prefix: str, separate_gate: str | None, stage: int,
     plan: LayerPlan, requests: tuple[str, ...], padded_tokens: int, heads: int, width: int,
     model: ModelSpec, mode: str, split_copies: Sequence[OpSpec], qkv: OpSpec, quant: QuantSpec,
     parallel: ParallelSpec, shared: bool, normalized: OpSpec | None, rope: OpSpec,
     split_views: Mapping[str, TensorLayout], gate_separate: bool, *, views: Sequence[RequestView] = (),
-    runtime: Software | None = None, deps: str = "", qsa_dispatch: bool = False,
+    runtime: Software | None = None, deps: str = "", qsa_dispatch: bool = False, arch_family: str = "",
 ) -> str:
+    if is_block_msa_indexer(plan):
+        _pack_mixed_msa_index_projection(ops, prefix, qkv, quant)
+        if uses_gemma_swigluoai_norm(model, plan) and not shared and layer_dcp_degree(plan, parallel) == 1 and parallel.pcp == 1:
+            _declare_minimax_sparse_prepare(ops, prefix, rope, qkv, plan, split_views, arch_family)
     v_width = int((plan.v_head_dim if plan is not None else 0) or width)
     act_bytes = dtype_bytes(model.activation_dtype)
     if split_copies and split_copies[0].recipe == "v_norm":
         offset = ops.index(rope) + 1
-        value_norm, value_slice, *_ = split_copies
-        ops[offset:offset] = [value_slice, value_norm]
+        ops.insert(offset, split_copies[0])
     if len(attention) == 1:
         for index in range(len(ops) - 1, -1, -1):
             producer = ops[index]
@@ -511,7 +700,7 @@ def _gqa_output(
             activation_concat_inputs=Slot.of(len(attention)),
         ))
     gate_elems = padded_tokens * heads * v_width
-    gate_shape = (padded_tokens, heads * v_width) if partitions.present else (gate_elems,)
+    gate_shape = (padded_tokens, heads * v_width)
     is_headwise_gate = (plan.q_output_gate_kind if plan is not None else "elementwise") == "headwise"
     if gate_separate:
         if TYPE_CHECKING:
@@ -523,7 +712,7 @@ def _gqa_output(
             elements=gate_elems,
             ops_per_element=GATE_APPLY_OPS_PER_ELEMENT,
             dtype=model.activation_dtype, family="elementwise", phase=mode,
-            recipe="attention_gate", shape=Slot.of(gate_shape) if gate_shape is not None else EMPTY_SLOT,
+            recipe="attention_gate", shape=Slot.of(gate_shape),
             read_bytes_override=Slot.of(gate_elems * act_bytes + sep_gate_in_elems * dtype_bytes("fp32")),
             write_bytes_override=Slot.of(gate_elems * act_bytes),
             ports=OpPortContract(input_tensor_count=Slot.of(2)),
@@ -539,16 +728,32 @@ def _gqa_output(
         packed_gate_in_elems = (
             padded_tokens * heads if is_headwise_gate else padded_tokens * heads * width
         )
+        external = not is_headwise_gate and not qsa_gated and width == v_width
+        if external:
+            sigmoid = vector_op(
+                op_id=prefix + ".output_gate_sigmoid", deps=(gate_ready,), stage=stage, layer=plan.index,
+                requests=requests, elements=packed_gate_in_elems, ops_per_element=OUTPUT_GATE_OPS_PER_ELEMENT - 1,
+                dtype=model.activation_dtype, family="sigmoid", phase=mode, recipe="sigmoid",
+                shape=Slot.of(gate_shape),
+                execution=OpExecutionContract(lowering=OpLoweringContract(
+                    aclnn_symbol=Slot.of(SymbolName(cann_symbols.Sigmoid)), native_kinds=(SymbolName("Sigmoid"),),
+                )),
+            )
+            ops.append(sigmoid)
+            gate_ready = sigmoid.op_id
         gate = vector_op(
             op_id=prefix + ".output_gate", deps=tuple(attention) + (gate_ready,),
             stage=stage, layer=plan.index, requests=requests,
-            elements=gate_elems, ops_per_element=OUTPUT_GATE_OPS_PER_ELEMENT,
-            dtype=model.activation_dtype, family="elementwise", phase=mode, recipe="attention_gate",
-            shape=Slot.of(gate_shape) if gate_shape is not None else EMPTY_SLOT,
+            elements=gate_elems, ops_per_element=1 if external else OUTPUT_GATE_OPS_PER_ELEMENT,
+            dtype=model.activation_dtype, family="multiply" if external else "elementwise", phase=mode,
+            recipe="mul" if external else "attention_gate",
+            shape=Slot.of(gate_shape),
             read_bytes_override=Slot.of((gate_elems + packed_gate_in_elems) * act_bytes),
             write_bytes_override=Slot.of(gate_elems * act_bytes),
             ports=OpPortContract(input_tensor_count=Slot.of(2)),
-            execution=OpExecutionContract(operands=partitions),
+            execution=OpExecutionContract(operands=partitions, lowering=OpLoweringContract(
+                aclnn_symbol=Slot.of(SymbolName(cann_symbols.Mul)), native_kinds=(SymbolName("Mul"),),
+            ) if external else OpLoweringContract()),
         )
         ops.append(gate)
         attention = [gate.op_id]
@@ -632,7 +837,8 @@ def _gqa_output(
             ops, qkv, normalized, rope, split_copies, split_views, model.activation_dtype)
     elif (plan.qk_norm and normalized is None and not shared and not plan.k_eq_v
           and split_views and not _has_value_norm(plan, model)
-          and not _full_hidden_qk_norm(model) and _text_qk_rope_fx(runtime)):
+          and not _full_hidden_qk_norm(model) and not uses_gemma_swigluoai_norm(model, plan)
+          and _text_qk_rope_fx(runtime)):
         norm_ids = tuple(
             op.op_id for op in ops if op.op_id in (prefix + ".q_norm", prefix + ".k_norm")
         )

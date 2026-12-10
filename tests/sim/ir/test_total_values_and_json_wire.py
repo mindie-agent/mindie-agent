@@ -15,6 +15,7 @@ from mindie_agent.sim.export.ooxml import _cell_to_xml, _CellRecord, _SharedStri
 from mindie_agent.sim.ir import (
     CommIntent,
     DirectedCell,
+    DTypeCode,
     FabricPortKey,
     FabricPortWork,
     LookupResult,
@@ -173,12 +174,12 @@ def test_parallel_and_directional_contracts():
     assert topology.pp_layer_partition == (7, 0)
     with pytest.raises(ValueError, match="rank_table_invalid"):
         ParallelTopology(4, 2, 2, 1, False, rank_table=((0, 0),))
-    plane = ScalePlane("per_group_fp16", "fp16", "ND", (2, 3), 12, 128)
-    port = TensorPortContract("weights", "ND", "int4", (2, 256), (2, 256), 256, 256, scales=plane)
+    plane = ScalePlane("per_group_fp16", DTypeCode.FP16, "ND", (2, 3), 12, 128)
+    port = TensorPortContract("weights", "ND", DTypeCode.INT4, (2, 256), (2, 256), 256, 256, scales=plane)
     assert port.scales is plane
     assert (port.scale_shape, port.scale_bytes, port.scale_group_size) == ((2, 3), 12, 128)
     cell = DirectedCell(2, 5, "dispatch", 128, 192, 3)
-    intent = CommIntent("all_to_all", "ep", "ep", (2, 5), 0, "int8", (cell,))
+    intent = CommIntent("all_to_all", "ep", "ep", (2, 5), 0, DTypeCode.INT8, (cell,))
     assert intent.directed_cells == (cell,)
     with pytest.raises(ValueError, match="cell_outside_group"):
-        CommIntent("all_to_all", "ep", "ep", (2, 4), 0, "int8", (cell,))
+        CommIntent("all_to_all", "ep", "ep", (2, 4), 0, DTypeCode.INT8, (cell,))

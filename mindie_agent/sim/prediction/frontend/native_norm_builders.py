@@ -13,21 +13,40 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import NotRequired, TypedDict
+from math import ceil, prod
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.ops import vector_op
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, NativeCallDeclaration
+from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
+from mindie_agent.sim.ir.leaf_specs import mx_quant_terms, vector_cast
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    NativeCallDeclaration,
+    TensorGeometry,
+)
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration, PortByteCount
+from mindie_agent.sim.ir.op_semantics import (
+    ReductionOrderKind,
+    ReductionTreeSpec,
+    RoundingMode,
+    SaturationMode,
+    VectorSemantics,
+    VectorTermBinding,
+)
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.operators import OpSpec
 
 from .mx_quant_work import group32_lane_ops
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 
 _CALLER_REVISION = "175ef4d49c2072f9233619636f0309f4f88b4e2c"
 ADD_SOURCE = SourceRef(
@@ -46,6 +65,13 @@ GAMMA_SOURCE = SourceRef(
     relative_path="vllm_ascend/ops/layernorm.py",
     source_sha256="3782d77a4d1a5493121ee51c676b455304ccfdcd1abccbe58b45f5d4ad861a1e",
 ).to_declaration("gamma_shift")
+_GEMMA_NORM = cann_symbols.GemmaRmsNorm.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
+_GEMMA_NORM_SOURCE = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="f76408ca5744871adfe43a15a31a458d973b45fd",
+    relative_path="vllm_ascend/ops/layernorm.py",
+    source_sha256="9e4ec2c9700a269e176439046c32a5234edb2d0324ef0dd31a34a77b3709db65",
+).to_declaration("AscendGemmaRMSNorm.forward_oot")
 
 
 _MX_GROUP = 32
@@ -66,8 +92,87 @@ _GENERIC_QUANT_OPS_PER_ELEMENT = 4
 _GENERIC_QUANT_ROW_REDUCE_OPS = 2
 
 
+def uses_gemma_swigluoai_norm(model: ModelSpec, plan: LayerPlan) -> bool:
+    """Recognize the unit-offset Gemma caller paired with SwiGLU-OAI."""
+    normalization = declared_field(model.catalog_facts, "normalization").value_or({})
+    return (
+        plan.ffn_activation == "swigluoai"
+        and isinstance(normalization, dict)
+        and normalization.get("norm_weight_offset") == 1.0
+        and normalization.get("norm_multiply_before_output_cast") is True
+    )
+
+
+def declare_gemma_rmsnorm(op: OpSpec, *, rows: int, width: int, gamma_dtype: str) -> OpSpec:
+    """Record the standalone Gemma caller signature for native ABI resolution."""
+    if op.dtype != gamma_dtype or op.dtype not in _QUANT_INPUT_DTYPES | {"fp32"}:
+        return op
+    dtype = Slot.of(DTypeCode(op.dtype))
+    shape = Slot.of((rows, width))
+    call = NativeCallDeclaration(
+        abi_id=Slot.of(cann_symbols.GemmaRmsNorm), source=Slot.of(_GEMMA_NORM_SOURCE),
+        native_kinds=(_GEMMA_NORM,),
+        inputs=(
+            TensorGeometry(PortName("x"), dtype=dtype, shape=shape),
+            TensorGeometry(PortName("gamma"), dtype=dtype, shape=Slot.of((width,))),
+        ),
+        outputs=(
+            TensorGeometry(PortName("y"), dtype=dtype, shape=shape),
+            TensorGeometry(PortName("rstd"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of((rows, 1))),
+        ),
+    )
+    return op.with_execution(replace(op.execution, lowering=replace(
+        op.execution.lowering, native_implementation=Slot.of(call),
+        native_kind=Slot.of(SymbolName(_GEMMA_NORM)),
+        rms_norm_source_class=Slot.of("GemmaRMSNorm"),
+    )))
+
+
 def _with(returns: tuple[str, ...], name: str) -> tuple[str, ...]:
     return returns if name in returns else (*returns, name)
+
+
+def rms_terms(
+    prefix: str, source: str, gamma: str, shape: tuple[int, ...], eps: float,
+) -> tuple[VectorTermBinding, ...]:
+    fp32 = DTypeCode.FP32
+    width = shape[-1]
+    rows = shape[:-1]
+    tree = ReductionTreeSpec((-1,), ReductionOrderKind.FIXED_TILE_TREE, width, fp32,
+                             RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW)
+    square, summed, mean, adjusted, inverse, scaled = (
+        f"{prefix}_{suffix}" for suffix in ("square", "sum", "mean", "eps", "inverse", "scaled")
+    )
+    inverse_view = f"{prefix}_inverse_view"
+    return (
+        VectorTermBinding(square, "binary", "mul", (source, source), shape, fp32),
+        VectorTermBinding(summed, "reduce", "sum", (square,), shape, fp32, reduction=Slot.of(tree)),
+        VectorTermBinding(mean, "binary", "mul", (summed, 1 / width), rows, fp32),
+        VectorTermBinding(adjusted, "binary", "add", (mean, eps), rows, fp32),
+        VectorTermBinding(inverse, "unary", "rsqrt", (adjusted,), rows, fp32),
+        VectorTermBinding(inverse_view, "broadcast", "expand", (inverse,), shape, fp32),
+        VectorTermBinding(scaled, "binary", "mul", (source, inverse_view), shape, fp32),
+        VectorTermBinding(prefix, "binary", "mul", (scaled, gamma), shape, fp32),
+    )
+
+
+def _rms_mx_semantics(
+    input_port: TensorPortContract, gamma: TensorPortContract, payload: TensorPortContract,
+    scales: TensorPortContract, eps: float, group_size: int,
+) -> VectorSemantics:
+    fp32 = DTypeCode.FP32
+    shape = payload.logical_shape
+    terms = (
+        vector_cast("x32", "x", shape, DTypeCode(input_port.dtype), fp32),
+        vector_cast("gamma32", "gamma", gamma.logical_shape, DTypeCode(gamma.dtype), fp32),
+        *rms_terms("norm", "x32", "gamma32", shape, eps),
+        *mx_quant_terms("norm", shape, scales.logical_shape, DTypeCode(payload.dtype), group_size),
+    )
+    return VectorSemantics(
+        ((PortName("x"), input_port), (PortName("gamma"), gamma)), terms,
+        ((PortName("mx_payload"), payload), (PortName("mx_scales"), scales)),
+        independent_rows=prod(shape[:-1]),
+    )
 
 
 def _mx_layout(width: int, rows: int) -> tuple[int, int, tuple[int, ...]]:
@@ -342,4 +447,17 @@ def lower_op(
         mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write,
         returns=returns, execution=execution,
     )
+    if kind == "RmsNormDynamicMxQuant" and qmeta is not None and width % (2 * _MX_GROUP) == 0:
+        def port(name: str, layout: tuple[int, ...], code: DTypeCode) -> TensorPortContract:
+            size = ceil(prod(layout) * dtype_bytes(code))
+            return TensorPortContract(name, "ND", code, layout, layout, size, size)
+
+        gamma_code = op.quant.norm_parameter_dtype.value_or(op.quant.norm_weight_dtype.value_or(DTypeCode(op.dtype)))
+        vector = _rms_mx_semantics(
+            port("x", (rows, width), DTypeCode(op.dtype)), port("gamma", (width,), gamma_code),
+            port("payload", (rows, width), DTypeCode.FP8_E4M3),
+            port("activation_scales", qmeta["scale_shape"], DTypeCode.FP8_E8M0),
+            pointwise.norm_eps.value_or(1e-6), _MX_GROUP,
+        )
+        selected = selected.with_semantics(vector)
     return (*prefix, selected)

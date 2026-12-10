@@ -19,19 +19,29 @@ from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, LowerBoundFloor
+from mindie_agent.sim.ir.leaf_program import (
+    LeafExecutionProgram,
+    LowerBoundFloor,
+    ResourceWorkTerms,
+)
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.logical_graph import logical_boundary_sha256
 from mindie_agent.sim.ir.physical_plan import (
     PhysicalKernelOp,
     PhysicalKernelPlan,
     executable_port_bindings,
+)
+from mindie_agent.sim.ir.subgraph_conservation import (
+    SemanticWorkItem,
+    SubgraphDemandEntry,
+    SubgraphDemandLedger,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.matrix import MATRIX_DESCRIPTOR
@@ -40,6 +50,8 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -219,8 +231,8 @@ def test_a3_warm_l2_compulsory_bound(bypass: bool) -> None:
     _predict(leaf, op, hw)
 
 
-def _port(name: str, shape: tuple[int, ...], size: int, dtype: str = "bf16") -> TensorPortContract:
-    return TensorPortContract(name, "ND", dtype, shape, shape, size, size)
+def _port(name: str, shape: tuple[int, ...], size: int, dtype: str | DTypeCode = DTypeCode.BF16) -> TensorPortContract:
+    return TensorPortContract(name, "ND", parse_dtype_code(dtype), shape, shape, size, size)
 
 
 def test_named_operand_accesses_and_unbound_split_k_scratch() -> None:
@@ -256,7 +268,9 @@ def test_named_operand_accesses_and_unbound_split_k_scratch() -> None:
 
 def test_standalone_mx_scale_reads_have_canonical_ports() -> None:
     hw = resolve_hardware_env(_A5)
-    op = _op(MatrixKernelSpec(m=4, n=256, k=512, dtype_a="mxfp8", dtype_b="mxfp8", compute_dtype="mxfp8"))
+    op = _op(MatrixKernelSpec(
+        m=4, n=256, k=512, dtype_a=DTypeCode.MXFP8, dtype_b=DTypeCode.MXFP8, compute_dtype=DTypeCode.MXFP8,
+    ))
     leaf = MATRIX_DESCRIPTOR.kernel.build_program(op, hw)
     assert {access.operand_port.value.value for stage, _ in leaf.stage_runs() for access in stage.hbm_accesses} == {
         "x", "weight", "scale_a", "scale_b", "output",
@@ -285,8 +299,8 @@ _TRAIN_CELLS = (
 
 @cache
 def _replay_context(sku: str) -> tuple[CanonicalOriginSpine, PhysicalKernelPlan]:
-    case = compose_case("qwen3-32b", sku, options={"tp": 1, "layers": 1})
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode"))
+    case = compose_case("qwen3-32b", sku, options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE))
     return spine, plan
 
 
@@ -295,12 +309,23 @@ def _standalone_plan(context: PhysicalKernelPlan, op: PhysicalKernelOp) -> Physi
     # The calibration boundary has one cold GEMM and no model dependencies.
     envelope = context.execution_envelope.value
     roots = ((0, op.occurrence_key[-1]),)
-    kernels = ((0, (op,)),)
+    spec = op.spec
+    assert isinstance(spec, MatrixKernelSpec)
+    flops = 2 * spec.m * spec.n * spec.k
+    kernels = ((0, (replace(op, declared_work=ResourceWorkTerms(
+        aic_flops=(("bf16", flops),),
+    )),)),)
+    demand = SubgraphDemandLedger.from_entries((SubgraphDemandEntry(
+        *op.occurrence_key, "gemm:compute", required_aic_flops=flops,
+        semantic_work=(SemanticWorkItem("gemm:matrix_mac:bf16", "matrix_mac", DTypeCode.BF16, flops, ("cube",)),),
+    ),))
     graph_sha = logical_boundary_sha256(envelope.logical_graph_payload_sha256, roots)
-    envelope = replace(envelope, logical_roots=roots, runner_schedule=replace(
+    envelope = replace(envelope, logical_roots=roots, subgraph_demand_sha256=demand.ledger_sha256,
+                       pre_contraction_demand_sha256=demand.ledger_sha256, runner_schedule=replace(
         envelope.runner_schedule, runner_io=False, transfers_by_replica=(),
     )).with_port_bindings(graph_sha, executable_port_bindings(kernels))
     return replace(context, logical_graph_sha256=graph_sha, kernels_by_rank=kernels, semantic_regions=(),
+                   subgraph_demand=Slot.of(demand), pre_contraction_demand=Slot.of(demand), structural_aliases=(),
                    persistent_buffers=(), capture_segments=(), capture_declarations=(), directed_wire_cuts_us=(),
                    replay_context=Slot.of(replace(context.replay_context.value, logical_op_ids=roots, runner_io=False)),
                    execution_envelope=Slot.of(envelope))

@@ -28,9 +28,11 @@ from mindie_agent.sim.export.trace_projection import (
     _ledger_filename,
     _ledger_header,
 )
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.export_format import ArtifactDescriptor
 from mindie_agent.sim.schema.json_wire import PlainJsonValue
 from mindie_agent.sim.schema.report import TraceExportSummary, TraceProjection
+from mindie_agent.sim.schema.stack import load_five_tuple_ledger
 
 _TRACE_MAX_BYTES = 25_000_000
 _HEADER_PREFIX = f'{{"{_LEDGER_HEADER_KEY}":'.encode()
@@ -168,6 +170,8 @@ def export_msprof_trace(projection: TraceProjection, output_path: str | Path) ->
     """Publish referenced ledger content before atomically publishing the trace."""
     if not str(output_path):
         raise ValueError("export_msprof_trace_requires_output_path")
+    if projection.ledger_sha256 != load_five_tuple_ledger().ledger_sha256:
+        raise ModelingError("export_receipt_admission_mismatch:ledger_sha256")
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     chunks = projection.chunks

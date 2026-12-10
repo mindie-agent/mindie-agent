@@ -13,6 +13,7 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -26,7 +27,7 @@ from mindie_agent.sim.hub.roofline import (
     step_roofline,
 )
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir import ResolvedAbiCapability
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -52,10 +53,11 @@ from mindie_agent.sim.ir.leaf_specs import (
 from mindie_agent.sim.ir.origin_receipt import StepSummaryMetrics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Metric, Slot
-from mindie_agent.sim.prediction.operators.collectives.aicpu_comm_leaf import (
+from mindie_agent.sim.prediction.operators.collectives import (
     AICPU_COMM_LEAF_DESCRIPTOR,
 )
 from mindie_agent.sim.prediction.operators.mla.leaf import PAIRED_SFA_FLOAT_LEAF
+from mindie_agent.sim.prediction.operators.triton import TRITON_BUFFER_FEATURE_FLAGS
 from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime.exposed_observer import ServiceGrantObserver
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
@@ -63,6 +65,8 @@ from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def _kernel():
@@ -95,11 +99,12 @@ def test_registry_has_single_implementation_and_feature_owners():
 
 def test_default_registry_allows_only_declared_shared_capabilities():
     registry = DefaultLeafFamilyRegistry()
-    assert len(registry.descriptors()) == 25
+    assert len(registry.descriptors()) == 24
+    assert not registry.descriptor_for_family("triton").found
     assert len(registry.owned_implementation_ids) >= 179
     assert all(not impl.endswith("_composite") for impl in registry.owned_implementation_ids)
     flags = frozenset({"sequence_parallel", "fused_recover_ssm", "recurrent_decode_native_kernels",
-                       "local_projection_tp", "weight_nz_mode", "tp_mc2_overlap"})
+                       "local_projection_tp", "weight_nz_mode", "tp_mc2_overlap"}) | TRITON_BUFFER_FEATURE_FLAGS
     first = LeafKernelDescriptor("test_a", frozenset({"matrix"}), frozenset({"gemm_a"}), _MatrixLeaf(), flags)
     second = replace(first, family_name="test_b", owned_implementation_ids=frozenset({"gemm_b"}))
     shared = DefaultLeafFamilyRegistry((first, second))
@@ -177,11 +182,11 @@ def test_triton_explicit_mte_work_owns_copy_and_preserves_overlay_dram_service()
     base = _MatrixLeaf().build_program(_kernel(), hw)
     read = DirectionalHbmAccess(0, "read", 128, 128, 32, 96, 32, 96, "mte2_aiv")
     stage = LeafStageSpec("read", ResourceWorkTerms(mte2_aiv_bytes=128), hbm_accesses=(read,))
-    lowered = lower_leaf_program(replace(base, family="triton", stages=(stage,)), hw)
+    lowered = lower_leaf_program(replace(base, family="vector", stages=(stage,)), hw)
     bus, = lowered.buses
     assert (bus.read_bytes_per_ms, bus.write_bytes_per_ms, bus.alpha_rw) == (128.0, 512.0, 0.0)
     engine = Engine((Resource("mte2_aiv", 128.0), Resource("l2", 128.0)), backend=Slot.of("python"))
-    done = lowered.start(engine, "triton", engine.submit("ready"))
+    done = lowered.start(engine, "vector", engine.submit("ready"))
     engine.advance()
     assert done.time == 1.0
     assert engine.serviced["mte2_aiv"] == 128
@@ -191,9 +196,11 @@ def test_triton_explicit_mte_work_owns_copy_and_preserves_overlay_dram_service()
 
 
 def test_spine_accepts_context_free_denoise_request():
-    case = parse_case(compose_case("hunyuan-video-dit", "A3", tp=4, layers=1))
+    case = parse_case(compose_case(
+        "hunyuan-video-dit", "A3", admission_mode=_PROBE, tp=4, layers=1, installed_providers=["mindie_sd"],
+    ))
     spine = CanonicalOriginSpine(case)
-    request = StepRequest("denoise_step", scope="model")
+    request = StepRequest("denoise_step", admission_mode=_PROBE, scope="model")
     environment = spine.resolve_environment(request)
     invocation = spine.resolve_invocation(request, environment=environment)
     graph = invocation.logical_graph
@@ -233,7 +240,7 @@ def test_directional_dram_uses_admitted_service_and_runs():
 
 
 def test_qfa_port_layout_survives_abi_lowering():
-    port = TensorPortContract("q_descale", "N2TGD", "fp8_e8m0", (1, 4, 8, 2, 2), (1, 4, 8, 2, 2), 128, 128)
+    port = TensorPortContract("q_descale", "N2TGD", DTypeCode.FP8_E8M0, (1, 4, 8, 2, 2), (1, 4, 8, 2, 2), 128, 128)
     sig, = _abi_ports(({"layout_kind": "N2TGD"},), (port,))
     nd, = _abi_ports(({"layout_kind": "ND"},), (replace(port, storage_format="ND"),))
     assert sig.layout == "N2TGD" and nd.layout == "ND"

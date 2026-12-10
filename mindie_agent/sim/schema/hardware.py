@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import hashlib
-from collections import Counter
 from collections.abc import Hashable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
@@ -32,6 +31,7 @@ from types import MappingProxyType
 from typing import TypeAlias
 
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.comm_group_algebra import RankLatticeSpec, map_groups_to_physical
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from .common import ModelingError, _positive_float
@@ -141,6 +141,13 @@ def _induced_links_for(
     return tuple(induced)
 
 
+_ACLRT_TOTAL_HBM_BYTES = {
+    "ascend910_9362": 65_798_000_000,
+    "ascend910_9382": 65_798_000_000,
+    "ascend950dt_9582": 98_515_812_352,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class Device:
     rank: int
@@ -221,6 +228,12 @@ class Device:
     @property
     def hbm_bytes(self) -> int:
         return self.memory_bytes
+
+    @property
+    def aclrt_total_hbm_bytes(self) -> int:
+        """Per-die capacity reported by ACL after the firmware reservation."""
+        sku = self.sku.casefold()
+        return min(self.memory_bytes, _ACLRT_TOTAL_HBM_BYTES[sku]) if sku in _ACLRT_TOTAL_HBM_BYTES else self.memory_bytes
 
     @property
     def cube_flops_per_s(self) -> float:
@@ -441,6 +454,10 @@ class PhysicalRankMap(_PhysicalRankMapFields):
             _freeze_channels(_transfer_channels) if _channels is None else _channels,
         )
 
+    @property
+    def _lattice(self) -> RankLatticeSpec:
+        return self.parallel.rank_lattice
+
     def __hash__(self) -> int:
         return hash((
             self.parallel, self.logical_to_physical,
@@ -473,15 +490,7 @@ class PhysicalRankMap(_PhysicalRankMapFields):
             raise ModelingError(f"hardware_placement_unknown:{rank}") from exc
 
     def stage_ranks(self, replica: int, stage: int = 0) -> tuple[GlobalRank, ...]:
-        p = self.parallel
-        if not (0 <= replica < p.external_dp * p.dp and 0 <= stage < p.pp):
-            raise ModelingError(f"placement_coordinate_unknown:{replica}:{stage}")
-        width = p.tp * p.pcp
-        start = (replica * p.pp + stage) * width
-        return tuple(
-            GlobalRank(int(rank))
-            for rank in self.logical_to_physical[start:start + width]
-        )
+        return tuple(map(GlobalRank, self._lattice.stage_ranks(replica, stage, self.logical_to_physical)))
 
     def ep_group_ranks(
         self, replica: int, stage: int = 0, *, lane: int = 0,
@@ -497,18 +506,8 @@ class PhysicalRankMap(_PhysicalRankMapFields):
                     return tuple(GlobalRank(int(rank)) for rank in group)
             raise ModelingError(f"rank_table_rank_unassigned:{local[lane]}")
         coords = p.ep_group_coords(replica, stage, ReplicaLocalRank(lane))
-        stage_cache: dict[tuple[int, int], tuple[GlobalRank, ...]] = {
-            (replica, stage): local,
-        }
-        ranks: list[GlobalRank] = []
-        for rep, stg, local_lane in coords:
-            key = (rep, stg)
-            stage_tuple = stage_cache.get(key)
-            if stage_tuple is None:
-                stage_tuple = self.stage_ranks(rep, stg)
-                stage_cache[key] = stage_tuple
-            ranks.append(stage_tuple[int(local_lane)])
-        return tuple(ranks)
+        logical = tuple(self._lattice.stage_rank(rep, stg, local_lane) for rep, stg, local_lane in coords)
+        return tuple(map(GlobalRank, map_groups_to_physical((logical,), self.logical_to_physical)[0]))
 
     def coord_for(
         self,
@@ -518,30 +517,13 @@ class PhysicalRankMap(_PhysicalRankMapFields):
     ) -> RankCoord:
         """Project logical ``(replica, stage, local_rank)`` to a typed ``RankCoord``."""
         p = self.parallel
-        local = self.stage_ranks(replica, stage)
         lane = int(local_rank)
-        if not 0 <= lane < len(local):
-            raise ModelingError(f"placement_lane_unknown:{lane}")
-        global_rank = local[lane]
+        logical_rank = self._lattice.stage_rank(replica, stage, lane)
+        global_rank = GlobalRank(self.logical_to_physical[logical_rank])
         die_index = self._die_index_by_rank.get(int(global_rank))
         if die_index is None:
             raise ModelingError(f"hardware_placement_unknown:{global_rank}")
         pcp_lane, tp_lane = divmod(lane, p.tp)
-        if p.cp <= 1:
-            dcp_lane = 0
-        else:
-            pcp_f = p.dcp_pcp_factor
-            tp_g = p.dcp_tp_gather
-            dp_w = p.dcp_dp_width
-            dp_i = replica % p.dp
-            if dp_w > 1:
-                dcp_lane = (
-                    (dp_i % dp_w) * (pcp_f * tp_g)
-                    + (pcp_lane % pcp_f) * tp_g
-                    + (tp_lane % tp_g)
-                ) % p.cp
-            else:
-                dcp_lane = ((tp_lane % tp_g) * pcp_f + (pcp_lane % pcp_f)) % p.cp
         if p.ep <= 1:
             ep_rank = 0
         else:
@@ -555,7 +537,7 @@ class PhysicalRankMap(_PhysicalRankMapFields):
             local_rank=ReplicaLocalRank(lane),
             tp_lane=tp_lane,
             pcp_lane=pcp_lane,
-            dcp_lane=dcp_lane,
+            dcp_lane=self._lattice.dcp_lane(replica, pcp_lane, tp_lane),
             ep_rank=ep_rank,
         )
 
@@ -565,11 +547,10 @@ class PhysicalRankMap(_PhysicalRankMapFields):
         logical_idx = self._physical_to_logical.get(rank_int)
         if logical_idx is None:
             raise ModelingError(f"hardware_placement_unknown:{rank_int}")
-        p = self.parallel
-        width = p.tp * p.pcp
-        stage_slot, lane = divmod(logical_idx, width)
-        replica, stage = divmod(stage_slot, p.pp)
-        return self.coord_for(replica, stage, ReplicaLocalRank(lane))
+        coord = self._lattice.logical_rank_to_coord(logical_idx)
+        replica = coord["external_dp"] * self.parallel.dp + coord["dp"]
+        lane = coord["pcp"] * self.parallel.tp + coord["tp"]
+        return self.coord_for(replica, coord["pp"], ReplicaLocalRank(lane))
 
     def physical_ranks_for_cohort(
         self, group: Sequence[int],
@@ -772,8 +753,14 @@ class Hardware(_HardwareFields):
         inventory = {device.rank: device for device in self.dies}
         if len(inventory) != len(self.dies):
             raise ModelingError("device_rank_duplicate")
-        parallel.validate_expert_placement()
         active = tuple(inventory)[:parallel.world_size]
+        if parallel.rank_table.present:
+            rank_table = parallel.rank_table.value
+            lattice = parallel.rank_lattice
+            lattice.ep_groups(active, rank_table=rank_table)
+            if parallel.etp > 1:
+                lattice.expert_tp_groups(active, rank_table=rank_table)
+        parallel.validate_expert_placement()
         placement = PhysicalRankMap(
             parallel,
             active,
@@ -783,25 +770,6 @@ class Hardware(_HardwareFields):
             _links=self.links,
             _channels=self._channels,
         )
-        if parallel.rank_table.present:
-            rank_table = parallel.rank_table.value
-            positions = {rank: pos for group in rank_table for pos, rank in enumerate(group)}
-            unknown = positions.keys() - placement.active_ranks
-            if unknown:
-                raise ModelingError(f"rank_table_member_outside_placement:{sorted(unknown)}")
-            width = parallel.tp * parallel.pcp
-            coordinates = {rank: divmod(index // width, parallel.pp)
-                           for index, rank in enumerate(active)}
-            for group in rank_table:
-                domains = {(replica // parallel.dp, stage)
-                           for replica, stage in (coordinates[rank] for rank in group)}
-                if len(domains) != 1:
-                    raise ModelingError("rank_table_crosses_pipeline_or_replica")
-            if parallel.etp > 1:
-                for start in range(0, len(active), parallel.tp):
-                    counts = Counter(positions[r] for r in active[start:start + parallel.tp] if r in positions)
-                    if any(count != parallel.etp for count in counts.values()):
-                        raise ModelingError("rank_table_expert_tp_width_mismatch")
         return placement
 
     @property

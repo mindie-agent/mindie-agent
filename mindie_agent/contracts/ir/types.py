@@ -272,6 +272,6 @@ Phase = Literal[
     "vae_decode",
     "vision_encode",
 ]
-DeploymentRole = Literal["colocated", "pd_prefill", "pd_decode", "diffusion"]
+DeploymentRole = Literal["colocated", "pd_disaggregated", "pd_prefill", "pd_decode", "diffusion"]
 FeatureTrack = Literal["raw_eager", "shipping", "proposed", "target"]
 LinkTier = Literal["sio", "hccs", "hccs_sw", "ub_direct", "ub_k8", "ub_superpod", "roce", "pcie"]

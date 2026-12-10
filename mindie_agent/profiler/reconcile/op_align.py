@@ -242,7 +242,7 @@ def _shape_matches(shape: tuple[int, ...], layout: str, expected: ExpectedTensor
 
 def _compatible_core(pred: ReconciliationCoreType, obs: ReconciliationCoreType | None, *, collective: bool = False) -> bool:
     return (obs is None or obs == pred
-            or (collective and (pred, obs) in (("AIV", "HCCL"), ("HCCL", "AIV")))
+            or (collective and (pred, obs) in (("AIV", "HCCL"), ("HCCL", "AIV"), ("AICPU", "HCCL"), ("HCCL", "AICPU")))
             or (obs in {"AIC", "AIV", "MIX"} and pred in {"AIC", "AIV", "MIX"} and "MIX" in (pred, obs)))
 
 

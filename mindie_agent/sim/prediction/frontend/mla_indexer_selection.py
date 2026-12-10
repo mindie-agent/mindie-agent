@@ -17,8 +17,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.sim.catalog.cache import index_row_bytes
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import SHARDED_QUANT_INDEXER_ABI
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
@@ -36,6 +36,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.frontend.indexer_call_contracts import sparse_values_dtype
 from mindie_agent.sim.prediction.frontend.indexer_prefix_reads import (
     RECIPE_NAME as BATCH_INDEXER_RECIPE,
 )
@@ -45,11 +46,11 @@ from mindie_agent.sim.prediction.frontend.mla_indexer_declaration import (
 from mindie_agent.sim.prediction.frontend.mla_indexer_geometry import (
     INDEX_IDENTITY_COMPRESSION,
     INDEX_QUERY_TILE,
-    _index_k_owner_plan,
+    UNQUANTIZED_INDEX_DTYPES,
+    _index_format_arithmetic_dtype,
+    _index_format_quantized,
+    _resolve_index_format,
     _resolve_index_phase,
-    index_arithmetic_dtype,
-    index_cache_is_packed,
-    index_operands_quantized,
     selected_pairs,
     unique_index_key_rows,
     visible_parts,
@@ -67,7 +68,7 @@ from mindie_agent.sim.prediction.frontend.mla_view_geometry import (
     MIN_LOG_TOPK,
     sparse_over_parts,
 )
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 
 if TYPE_CHECKING:
@@ -110,6 +111,14 @@ if TYPE_CHECKING:
 declare_indexer: _DeclareIndexer = _declare_indexer
 
 
+def _without_floating_index_scale(quant: QuantSpec) -> QuantSpec:
+    """Keep checkpoint descales out of a floating index operand declaration."""
+    if (quant.index_scale_dtype not in {"", "none"}
+            and canonical_format(quant.index_dtype) in UNQUANTIZED_INDEX_DTYPES):
+        return replace(quant, index_scale_dtype="none")
+    return quant
+
+
 def _lowering_pairs(
     entries: Sequence[JsonValue | tuple[JsonValue, ...]],
 ) -> Iterator[tuple[JsonValue, JsonValue]]:
@@ -131,18 +140,15 @@ def _has_kernel_selector(value: JsonValue, selector: str) -> bool:
     raise TypeError(f"argument of type '{type(value).__name__}' is not iterable")
 
 
-def _resolve_native_indexer_mode(
-    runtime: Software | None, machine: Hardware | None, quant: QuantSpec, model: ModelSpec,
-    *, plan: LayerPlan | None = None, phase: str | None = None,
-) -> tuple[bool, bool]:
+def _native_indexer_eligible(runtime: Software | None, machine: Hardware | None) -> bool:
     if runtime is None:
-        return False, False
+        return False
     # Imported lazily: the epilog module imports this builder for the
     # shared index representation, so a module-level edge would cycle.
     from mindie_agent.sim.prediction.frontend.mla_epilog_builders import native_fusion_active
     from mindie_agent.sim.prediction.frontend.software_bindings import select
     raw_lowerings: JsonValue | tuple[JsonValue | tuple[JsonValue, ...], ...]
-    raw_lowerings = runtime.kernels.get("lowerings", {}) or {}
+    raw_lowerings = (runtime.kernels["lowerings"] or {}) if "lowerings" in runtime.kernels else {}
     if isinstance(raw_lowerings, Mapping):
         lowerings: Mapping[str, JsonValue] = dict(raw_lowerings)
     elif isinstance(raw_lowerings, (list, str, tuple)):
@@ -152,12 +158,11 @@ def _resolve_native_indexer_mode(
     native_sel = select(lowerings, "native_fusion")
     roles = native_sel.options.get("roles") if native_sel is not None else None
     claimed_role = isinstance(roles, (list, tuple)) and "lightning_indexer" in roles
-    native_eligible = (native_fusion_active(runtime, machine)
-                       and not claimed_role
-                       and lowerings.get("lightning_indexer") != "analytical"
-                       and select(lowerings, "lightning_indexer") is None
-                       and select(lowerings, "quant_lightning_indexer") is None)
-    return native_eligible, index_operands_quantized(quant, model, plan=plan, phase=phase)
+    return (native_fusion_active(runtime, machine)
+            and not claimed_role
+            and lowerings.get("lightning_indexer") != "analytical"
+            and select(lowerings, "lightning_indexer") is None
+            and select(lowerings, "quant_lightning_indexer") is None)
 
 
 def semantic_index_selection(
@@ -203,8 +208,9 @@ def semantic_index_selection(
         else float(sum(pairs_by_view))
     divisor = 1 if local else max(1, int(shard))
     sel_phase = _resolve_index_phase(b.placement.get("phase"), views)
-    owner_plan = _index_k_owner_plan(model, plan)
-    row_b = index_row_bytes(model, plan.index_dim, plan=Slot.of(owner_plan), phase=sel_phase or "")
+    index_format = _resolve_index_format(model, quant, plan=plan, phase=sel_phase)
+    selection_quant = replace(quant, index_dtype=index_format.dtype, index_scale_dtype=index_format.scale_dtype)
+    row_b = index_format.row_bytes(plan.index_dim)
     # External HBM is the physical union of the tile key sets (deduplicated
     # only across a shared prefix); MTE2 keeps each tile's fetch service.
     cp = (
@@ -230,11 +236,12 @@ def semantic_index_selection(
         if working > float(l2_bytes):
             spill = max(0.0, 1 - float(l2_bytes) / working)
             hbm_rows += max(0.0, float(refill_rows) - hbm_rows) * spill
-    native_fused, quantized_index = _resolve_native_indexer_mode(
-        runtime, machine, quant, model, plan=owner_plan, phase=sel_phase)
-    packed_index = index_cache_is_packed(model, plan=owner_plan, phase=sel_phase)
+    native_fused = _native_indexer_eligible(runtime, machine)
+    quantized_index = _index_format_quantized(index_format)
+    packed_index = index_format.packed_elements > 1
     # Query and head-weight operands are real reads in both lowerings.
     by_id = {op.op_id: op for op in b.ops}
+    query_op = by_id.get(deps[0]) if deps else None
     operand_bytes = sum(float(by_id[dep].mte3_bytes)
                         for dep in deps[:2] if dep in by_id)
     weight_op = by_id.get(deps[1]) if len(deps) > 1 else None
@@ -244,24 +251,47 @@ def semantic_index_selection(
     )
     if not weight_dtype:
         raise ModelingError(f"indexer_head_weight_dtype_required:{prefix}")
-    arith_dtype = index_arithmetic_dtype(model, quant, plan=owner_plan, phase=sel_phase)
+    arith_dtype = _index_format_arithmetic_dtype(index_format)
+    query_dtype = arith_dtype
+    if native_fused and valid and not packed_index and query_op is not None:
+        payload_dtype = next((port.dtype.value.value for port in query_op.ports.tensor_outputs
+                              if port.port.value == "payload" and port.dtype.present), "")
+        query_dtype = canonical_format(payload_dtype or query_op.quant.output_format.text_or(query_op.dtype))
+        if query_dtype != arith_dtype:
+            raise ModelingError(f"indexer_query_key_dtype_mismatch:{prefix}:{query_dtype}:{arith_dtype}")
+        query_scale = query_op.quant.scale_format.text_or("")
+        if query_scale and query_scale != "none" and query_scale != index_format.scale_dtype:
+            raise ModelingError(f"indexer_query_key_scale_mismatch:{prefix}:{query_scale}:{index_format.scale_dtype}")
     if native_fused and quantized_index and arith_dtype == "int8" and not packed_index:
         # quant_lightning_indexer_tiling.cpp:468-491 requires fp16 weights for INT8 Q/K.
         weight_dtype = "fp16"
-    from mindie_agent.sim.prediction.frontend.mla_candidate_merge import _bind_sharded_indexer_ports
+    from mindie_agent.sim.prediction.frontend.mla_candidate_merge import (
+        _bind_sharded_indexer_ports,
+        _sharded_indexer_key_scale,
+    )
     from mindie_agent.sim.prediction.frontend.mla_epilog_builders import _resolve_arch
     arch = _resolve_arch(runtime, machine)
-    # Sharded DCP local selection returns both INT32 candidate IDs and local scores
-    # The A2 quantized ABI and A5 use BF16. A3 uses FP32.
+    quantized_native = native_fused and quantized_index
+    native_kind = cann_symbols.QuantLightningIndexerV2 if quantized_native else BF16_INDEXER_NATIVE_KIND
+    replicated_a2_int8 = arch == "A2" and quantized_native and not local and parallel.cp > 1 and arith_dtype == "int8"
     score_dtype: Literal["", "bf16", "fp32"] = ""
-    if local:
-        if arch == "A5" or (arch == "A2" and native_fused and quantized_index):
-            score_dtype, score_bytes = "bf16", BF16_BYTES
+    score_bytes = 0
+    if local or replicated_a2_int8:
+        if folded_candidates:
+            score_dtype = sparse_values_dtype(cann_symbols.QuantSparseLightningIndexer)
+        elif quantized_native:
+            score_abi = (
+                SHARDED_QUANT_INDEXER_ABI
+                if arch == "A3" and arith_dtype == "int8" and _sharded_indexer_key_scale(b, deps) is not None
+                else native_kind
+            )
+            score_dtype = sparse_values_dtype(score_abi)
+        elif native_fused:
+            score_dtype = sparse_values_dtype(cann_symbols.LightningIndexer)
         else:
-            score_dtype, score_bytes = "fp32", FP32_BYTES
-        selection_write_bytes = valid * plan.index_topk * (INT32_BYTES + score_bytes)
-    else:
-        selection_write_bytes = valid * plan.index_topk * INT32_BYTES
+            score_dtype = "fp32"
+        score_bytes = BF16_BYTES if score_dtype == "bf16" else FP32_BYTES
+    selection_write_bytes = valid * plan.index_topk * (INT32_BYTES + score_bytes)
 
     score_shape = (valid, plan.index_topk)
     selected_tokens = tuple(RequestTokenCount(view.request_id, int(amount))
@@ -294,9 +324,9 @@ def semantic_index_selection(
             scanned_rows=scanned, index_heads=plan.index_heads, index_dim=plan.index_dim,
             page_size=block_size, manager_block_size=block_size,
             topk_items=plan.index_topk, fused_topk=True, compress_ratio=ratio, request_spans=spans,
-            query_dtype=arith_dtype, cache_dtype=arith_dtype,
-            head_weight_dtype=weight_dtype, layout_key=layout_key,
-            return_values=False,
+            query_dtype=parse_dtype_code(query_dtype), cache_dtype=parse_dtype_code(arith_dtype),
+            head_weight_dtype=parse_dtype_code(weight_dtype), layout_key=layout_key,
+            return_values=bool(score_dtype),
         )
         if packed_candidates:
             spec = replace(spec, block_size=plan.candidate_block_size)
@@ -305,13 +335,13 @@ def semantic_index_selection(
                 TensorGeometry(PortName("sparse_indices"), Slot.of(DTypeCode.INT32), Slot.of(score_shape)),
                 TensorGeometry(
                     PortName("candidate_scores"), Slot.of(DTypeCode(score_dtype)), Slot.of(score_shape),
-                    storage_bytes=Slot.of(valid * plan.index_topk * int(dtype_bytes(score_dtype))),
+                    storage_bytes=Slot.of(valid * plan.index_topk * score_bytes),
                 ),
             ) if score_dtype else ()
         )
         ports = (
             OpPortContract(
-                primary_output=Slot.of(PortName("sparse_indices")), output_shape=Slot.of(score_shape),
+                primary_output=Slot.of(PortName("sparse_indices")),
                 tensor_outputs=outputs,
             ) if outputs else op.ports
         )
@@ -359,7 +389,7 @@ def semantic_index_selection(
             b.ops[-1], symbol=cann_symbols.QuantSparseLightningIndexer, packed_candidates=True,
         )
         declare_indexer(b.ops, prefix=prefix, plan=plan, parallel=parallel,
-                        model=model, quant=quant, views=views,
+                        model=model, quant=selection_quant, views=views,
                         padded_tokens=padded_tokens, scores=fused, topk=fused)
         return fused
     if native_fused:
@@ -369,13 +399,6 @@ def semantic_index_selection(
         # else BF16 npu_lightning_indexer.
         op_name = "index_quant_lightning" if quantized_index else "index_lightning"
         op_recipe = "quant_lightning_indexer" if quantized_index else "index_scores"
-        native_kind = (
-            cann_symbols.QuantLightningIndexerV2 if quantized_index else BF16_INDEXER_NATIVE_KIND
-        )
-        replicated_a2_int8 = arch == "A2" and not local and parallel.cp > 1 and arith_dtype == "int8"
-        if replicated_a2_int8:
-            score_dtype = "bf16"
-            selection_write_bytes = math.prod(score_shape) * (INT32_BYTES + BF16_BYTES)
         fused = b.work(
             op_name, deps, (valid, plan.index_heads, plan.index_dim),
             flops=2 * rows * plan.index_heads * plan.index_dim / divisor,
@@ -394,7 +417,7 @@ def semantic_index_selection(
         if shared_reads and union_rows < private_rows:
             b.ops[-1] = declare_prefix_refills(b.ops[-1])
         declare_indexer(b.ops, prefix=prefix, plan=plan, parallel=parallel,
-                        model=model, quant=quant, views=views,
+                        model=model, quant=selection_quant, views=views,
                         padded_tokens=padded_tokens, scores=fused, topk=fused)
         return fused
     scores = b.work("index_scores", deps, (valid, plan.index_heads, plan.index_dim),
@@ -403,7 +426,7 @@ def semantic_index_selection(
                     read=operand_bytes + float(refill_rows) * row_b / divisor,
                     hbm_read=operand_bytes + hbm_rows * row_b / divisor,
                     write=rows * FP32_BYTES / divisor, family="indexer",
-                    dtype=index_arithmetic_dtype(model, quant, plan=plan, phase=sel_phase),
+                    dtype=arith_dtype,
                     )
     b.ops[-1] = b.ops[-1].with_execution(OpExecutionContract(attention=attention))
     if shared_reads and union_rows < private_rows:
@@ -418,6 +441,6 @@ def semantic_index_selection(
                  )
     b.ops[-1] = declare_selection(b.ops[-1])
     declare_indexer(b.ops, prefix=prefix, plan=plan, parallel=parallel, model=model,
-                    quant=quant, views=views, padded_tokens=padded_tokens,
+                    quant=selection_quant, views=views, padded_tokens=padded_tokens,
                     scores=scores, topk=topk)
     return topk

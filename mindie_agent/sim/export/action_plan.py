@@ -312,6 +312,102 @@ class ComparisonPlan:
     codesign_note: str
     stage_waterfall: tuple[JsonObject, ...] = ()
     lang: Literal["en", "zh"] = "en"
+    counterfactual: ReplayCounterfactual | None = None
+    verified_actions: tuple[VerifiedActionReplay, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayCounterfactual:
+    baseline: _OriginReplay
+    candidate: _OriginReplay
+    saved_ns: int
+    saved_ns_by_category: tuple[tuple[str, int], ...]
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "baseline": self.baseline.to_dict(), "candidate": self.candidate.to_dict(),
+            "saved_ns": self.saved_ns, "saved_ns_by_category": dict(self.saved_ns_by_category),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedActionReplay:
+    action_id: str
+    saved_ns: int
+    replays: ReplayCounterfactual
+
+
+class _ClockTimeline(Protocol):
+    @property
+    def wall_ns(self) -> int: ...
+
+
+class _OriginReplay(Protocol):
+    @property
+    def receipt_sha256(self) -> str: ...
+
+    @property
+    def physical_plan_sha256(self) -> str: ...
+
+    @property
+    def clocks(self) -> _ClockTimeline: ...
+
+    @property
+    def kv_cache_dtypes(self) -> tuple[str, ...]: ...
+
+    @property
+    def kv_cache_bytes(self) -> int: ...
+
+    @property
+    def kv_allocation_sha256(self) -> str: ...
+
+    @property
+    def index_cache_dtypes(self) -> tuple[str, ...]: ...
+
+    @property
+    def exposed_ns_by_occurrence(self) -> Mapping[str, int]: ...
+
+    @property
+    def exposed_ns_by_category(self) -> Mapping[str, int]: ...
+
+    def to_dict(self) -> JsonObject: ...
+
+
+@runtime_checkable
+class _ReplayClocksSource(Protocol):
+    @property
+    def replay_clocks(self) -> _OriginReplay | None: ...
+
+
+def _replay_counterfactual(
+    before: ExportBundle, after: ExportBundle,
+) -> ReplayCounterfactual | None:
+    baseline = before.replay_clocks if isinstance(before, _ReplayClocksSource) else None
+    candidate = after.replay_clocks if isinstance(after, _ReplayClocksSource) else None
+    if baseline is None or candidate is None:
+        return None
+    if (not baseline.receipt_sha256 or not candidate.receipt_sha256
+            or not baseline.physical_plan_sha256 or not candidate.physical_plan_sha256
+            or baseline.receipt_sha256 == candidate.receipt_sha256
+            or baseline.physical_plan_sha256 == candidate.physical_plan_sha256):
+        return None
+    if (baseline.receipt_sha256 != before.origin_receipt_sha256
+            or candidate.receipt_sha256 != after.origin_receipt_sha256
+            or baseline.clocks.wall_ns != before.step_span_ns
+            or candidate.clocks.wall_ns != after.step_span_ns):
+        raise ModelingError("counterfactual_origin_replay_mismatch")
+    baseline_categories = baseline.exposed_ns_by_category
+    candidate_categories = candidate.exposed_ns_by_category
+    categories = dict.fromkeys(baseline_categories.keys() | candidate_categories.keys(), 0)
+    baseline_categories = {**categories, **baseline_categories}
+    candidate_categories = {**categories, **candidate_categories}
+    savings = tuple(
+        (category, baseline_categories[category] - candidate_categories[category]) for category in sorted(categories)
+    )
+    saved_ns = baseline.clocks.wall_ns - candidate.clocks.wall_ns
+    if sum(delta for _, delta in savings) != saved_ns:
+        raise ModelingError("counterfactual_exposure_does_not_conserve_wall")
+    return ReplayCounterfactual(baseline, candidate, saved_ns, savings)
 
 
 def format_signed_gain_text(saved_ms: float) -> str:
@@ -402,11 +498,12 @@ def _row_op_repeats(ops: Sequence[OperatorExportRow], fallback_rep: int) -> tupl
 
 def _row_exposed_metrics_ns(
     row: AlignedComparisonRow, before_ntok: float, after_ntok: float,
+    *, before_replay_ns: Mapping[str, int] | None = None, after_replay_ns: Mapping[str, int] | None = None,
 ) -> tuple[int, int, int, float, float, float, float, float, float]:
     b_reps = _row_op_repeats(row.before_ops, row.effective_before_repeat)
     a_reps = _row_op_repeats(row.after_ops, row.effective_after_repeat)
-    b_ns = sum(_op_exposed_ns(b, rep) for b, rep in zip(row.before_ops, b_reps, strict=True))
-    a_ns = sum(_op_exposed_ns(a, rep) for a, rep in zip(row.after_ops, a_reps, strict=True))
+    b_ns = sum(_action_row_ns(op, rep, before_replay_ns) for op, rep in zip(row.before_ops, b_reps, strict=True))
+    a_ns = sum(_action_row_ns(op, rep, after_replay_ns) for op, rep in zip(row.after_ops, a_reps, strict=True))
     saved_ns = b_ns - a_ns
     b_ms = float(b_ns) / float(NS_PER_MS)
     a_ms = float(a_ns) / float(NS_PER_MS)
@@ -414,6 +511,18 @@ def _row_exposed_metrics_ns(
     b_upt = float(b_ns) / (NS_PER_US * before_ntok)
     a_upt = float(a_ns) / (NS_PER_US * after_ntok)
     return b_ns, a_ns, saved_ns, b_ms, a_ms, saved_ms, b_upt, a_upt, b_upt - a_upt
+
+
+def _action_row_ns(op: OperatorExportRow, repeat: int, replay_ns: Mapping[str, int] | None) -> int:
+    if replay_ns is None:
+        return _op_exposed_ns(op, repeat)
+    occurrence = op.occurrence
+    if not occurrence.rank.present:
+        raise ModelingError(f"counterfactual_occurrence_rank_missing:{occurrence.op_id}")
+    key = f"kernel:{occurrence.replica}:{occurrence.stage}:{occurrence.rank.value}:{occurrence.op_id}"
+    if key not in replay_ns:
+        raise ModelingError(f"counterfactual_occurrence_not_replayed:{occurrence.op_id}")
+    return replay_ns[key]
 
 
 def _extract_clean_equations(raw_eqs: Sequence[str]) -> list[str]:
@@ -505,48 +614,25 @@ def _applied_fuse_outputs(after_bundle: ExportBundle) -> set[str]:
             continue
         if str(rec.get("status", "applied")).lower() != "applied":
             continue
-        if rec.get("verified") is False:
+        if rec.get("verified") is not True:
             continue
-        for key in ("output_occurrences", "members"):
-            for item in _receipt_occurrences(rec.get(key) or ()):
-                if item:
-                    out.add(str(item))
+        out.update(item for item in _receipt_occurrences(rec.get("output_occurrences") or ()) if isinstance(item, str))
     return out
 
 
 def _is_verified_new_fusion(
     row: AlignedComparisonRow,
     *,
-    is_comparison: bool,
-    saved_ms: float,
     fuse_outputs: set[str],
     rewrite_verified: bool = False,
 ) -> bool:
-    """Require real verified FuseRegion receipt or N->1 ABI extension."""
+    """Require a verified FuseRegion output from the replayed candidate."""
     if len(row.after_ops) != 1:
         return False
     a_op = row.after_ops[0]
     if not a_op.needs_new_kernel and a_op.is_shipping_abi:
         return False
-    if (
-        is_comparison
-        and a_op.needs_new_kernel
-        and not a_op.is_shipping_abi
-        and len(row.before_ops) >= MIN_FUSION_MEMBERS
-        and saved_ms > CONSERVATION_EPS_MS
-        and "abi_variant_extension" in (a_op.new_kernel_spec or "")
-    ):
-        return True
-    if not rewrite_verified or not fuse_outputs:
-        return False
-    if a_op.op_id in fuse_outputs:
-        return True
-    if (is_comparison and len(row.before_ops) >= MIN_FUSION_MEMBERS
-            and any(op.op_id in fuse_outputs for op in row.before_ops)):
-        return True
-    return len(a_op.absorbed_source_ops) >= MIN_FUSION_MEMBERS and any(
-        src in fuse_outputs for src in a_op.absorbed_source_ops
-    )
+    return rewrite_verified and a_op.op_id in fuse_outputs
 
 
 def _is_masking_only_change(row: AlignedComparisonRow) -> bool:
@@ -590,8 +676,7 @@ def _prelim_classify_row(
     rewrite_verified: bool = False,
 ) -> tuple[_ActionBucket, OperatorExportRow | None, str]:
     if _is_verified_new_fusion(
-        row, is_comparison=is_comparison, saved_ms=saved_ms,
-        fuse_outputs=fuse_outputs, rewrite_verified=rewrite_verified,
+        row, fuse_outputs=fuse_outputs, rewrite_verified=rewrite_verified,
     ):
         return "new", row.after_ops[0], "verified_new_fusion"
     if not is_comparison:
@@ -1155,6 +1240,7 @@ def _assemble_waterfall_and_accounting(
     qualified_tune_keys: set[str],
     card_id_by_key: Mapping[str, str],
     displayed_keys: set[str],
+    counterfactual: ReplayCounterfactual | None = None,
 ) -> tuple[list[GroupAccounting], WaterfallSummary, int, int]:
     accounting: list[GroupAccounting] = []
     totals_ns = {k: 0 for k in ("cfg", "new", "tune", "res", "s2_b", "s2_a")}
@@ -1196,10 +1282,16 @@ def _assemble_waterfall_and_accounting(
             totals_ns[pfx] += int(kern_ns)
             totals_upt[pfx] += kern_upt
 
-    b_step_ns, b_idle_ns = _bundle_step_and_idle_ns(before_bundle)
-    a_step_ns, a_idle_ns = _bundle_step_and_idle_ns(after)
-    idle_b_ns = max(0, b_step_ns - totals_ns["s2_b"]) if b_step_ns >= totals_ns["s2_b"] else b_idle_ns
-    idle_a_ns = max(0, a_step_ns - totals_ns["s2_a"]) if a_step_ns >= totals_ns["s2_a"] else a_idle_ns
+    if counterfactual is not None:
+        b_step_ns, a_step_ns = counterfactual.baseline.clocks.wall_ns, counterfactual.candidate.clocks.wall_ns
+        idle_b_ns, idle_a_ns = b_step_ns - totals_ns["s2_b"], a_step_ns - totals_ns["s2_a"]
+        if min(idle_b_ns, idle_a_ns) < 0:
+            raise ModelingError("counterfactual_occurrence_exposure_double_counted")
+    else:
+        b_step_ns, b_idle_ns = _bundle_step_and_idle_ns(before_bundle)
+        a_step_ns, a_idle_ns = _bundle_step_and_idle_ns(after)
+        idle_b_ns = max(0, b_step_ns - totals_ns["s2_b"]) if b_step_ns >= totals_ns["s2_b"] else b_idle_ns
+        idle_a_ns = max(0, a_step_ns - totals_ns["s2_a"]) if a_step_ns >= totals_ns["s2_a"] else a_idle_ns
     totals_ns["s2_b"] += idle_b_ns
     totals_ns["s2_a"] += idle_a_ns
     idle_saved_ns = idle_b_ns - idle_a_ns
@@ -1267,17 +1359,24 @@ def build_comparison_plan(
                 for op in before_bundle.operators
             )
     after = after_bundle or before_bundle
+    counterfactual = _replay_counterfactual(before_bundle, after) if is_comparison else None
+    before_replay_ns = after_replay_ns = None
+    if counterfactual is not None:
+        before_replay_ns = counterfactual.baseline.exposed_ns_by_occurrence
+        after_replay_ns = counterfactual.candidate.exposed_ns_by_occurrence
     b_ntok, a_ntok = max(float(before_bundle.n_tok_per_die or 1.0), MIN_DENOM_EPS), max(float(after.n_tok_per_die or 1.0), MIN_DENOM_EPS)
     same_config = (not is_comparison) or _is_same_deployment_config(before_bundle, after)
     same_geometry = same_config or _is_same_deployment_geometry(before_bundle, after)
     arch_tag, fuse_outputs = _arch_tag_from_bundle(after), _applied_fuse_outputs(after)
-    rewrite_verified = bool(after.rewrite_verification_passed)
+    rewrite_verified = counterfactual is not None and after.rewrite_verification_passed
 
     prelim_rows: list[_PreliminaryRow] = []
     new_groups: dict[str, _ActionGroup] = {}
     tune_groups: dict[str, _ActionGroup] = {}
     for r_idx, row in enumerate(aligned_rows):
-        b_ns, a_ns, saved_ns, b_ms, a_ms, saved_ms, b_upt, a_upt, saved_upt = _row_exposed_metrics_ns(row, b_ntok, a_ntok)
+        b_ns, a_ns, saved_ns, b_ms, a_ms, saved_ms, b_upt, a_upt, saved_upt = _row_exposed_metrics_ns(
+            row, b_ntok, a_ntok, before_replay_ns=before_replay_ns, after_replay_ns=after_replay_ns,
+        )
         pre_edit_ms = _after_pre_edit_exposed_ms(row) if (is_comparison and not same_config) else None
         cand_bucket, a_op, reason = _prelim_classify_row(
             row, is_comparison=is_comparison, same_config=same_config, same_geometry=same_geometry,
@@ -1341,6 +1440,7 @@ def build_comparison_plan(
         prelim_rows, before_bundle=before_bundle, after=after, same_config=same_config,
         b_ntok=b_ntok, a_ntok=a_ntok, qualified_new_keys=qualified_new_keys,
         qualified_tune_keys=qualified_tune_keys, card_id_by_key=card_id_by_key, displayed_keys=displayed_keys,
+        counterfactual=counterfactual,
     )
 
     prelim_cards = tuple(_materialize_card(p, e, card_id_by_key[e["kernel_key"]], {}, is_comparison=is_comparison, lang=lang) for p, e in enumerate(displayed_entries, 1))
@@ -1356,6 +1456,27 @@ def build_comparison_plan(
         )
         for item in final_cards[:MAX_ROADMAP_KERNEL_ITEMS]
     ]
+    verified_actions: list[VerifiedActionReplay] = []
+    if counterfactual is not None:
+        saved_by_card = {
+            card_id_by_key[entry["kernel_key"]]: sum(prelim_rows[index]["saved_ns"] for index in entry["source_row_indices"])
+            for entry in displayed_entries if entry["category"] == "new_fused_kernel"
+        }
+        verified_actions.extend(VerifiedActionReplay(card, saved, counterfactual) for card, saved in saved_by_card.items())
+        baseline, candidate = counterfactual.baseline, counterfactual.candidate
+        if (baseline.kv_cache_dtypes != candidate.kv_cache_dtypes
+                or baseline.index_cache_dtypes != candidate.index_cache_dtypes
+                or baseline.kv_allocation_sha256 != candidate.kv_allocation_sha256):
+            before_cache = f"{'/'.join(baseline.kv_cache_dtypes)}, {baseline.kv_cache_bytes:,} B"
+            after_cache = f"{'/'.join(candidate.kv_cache_dtypes)}, {candidate.kv_cache_bytes:,} B"
+            verified_actions.append(VerifiedActionReplay("kv_cache", counterfactual.saved_ns, counterfactual))
+            roadmap.insert(0, ActionRoadmapRow(
+                track=TRACK_CONFIG_ENV, track_label=THREE_TRACK_LABELS[TRACK_CONFIG_ENV],
+                title="KV cache counterfactual" if lang == "en" else "KV 缓存反事实评估",
+                expected_gain_ms=Slot.of(counterfactual.saved_ns / NS_PER_MS),
+                action_detail=f"{before_cache} → {after_cache}",
+                cross_ref="replay counterfactual", before_value=before_cache, after_value=after_cache,
+            ))
     anchored_stage_wf = (
         _project_canonical_stage_waterfall(
             before_bundle, after, b_step_ns=b_step_ns, a_step_ns=a_step_ns, same_config=same_config,
@@ -1368,7 +1489,8 @@ def build_comparison_plan(
         aligned_rows=tuple(aligned_rows), group_accounting=tuple(accounting), waterfall=waterfall,
         pending_items=final_cards, roadmap=tuple(roadmap),
         codesign_note=build_parallelism_codesign_note(before_bundle, after, lang=lang) if is_comparison else "",
-        stage_waterfall=anchored_stage_wf, lang=lang,
+        stage_waterfall=anchored_stage_wf, lang=lang, counterfactual=counterfactual,
+        verified_actions=tuple(verified_actions),
     )
 
 

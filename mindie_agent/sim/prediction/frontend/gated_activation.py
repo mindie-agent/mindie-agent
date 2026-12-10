@@ -19,20 +19,30 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
+from mindie_agent.sim.ir.leaf_specs import (
+    clipped_swiglu_gate_passes,
+    clipped_swiglu_passes,
+    mx_quant_terms,
+    situ_terms,
+    vector_cast,
+)
+from mindie_agent.sim.ir.logical_graph import LogicalRole
+from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
+    NativeCallDeclaration,
     StructureMembership,
     TensorGeometry,
-    TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
@@ -40,20 +50,28 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpLoweringContract,
     OpPointwiseContract,
 )
-from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwiseSemantics
+from mindie_agent.sim.ir.op_semantics import (
+    ActivationScalarSpec,
+    NormPointwiseSemantics,
+    VectorSemantics,
+    VectorTermBinding,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.prediction.operators.vector.leaf import CLAMPED_SWIGLU_KIND, STEP5_SWIGLU_KIND
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    bit_affine_index_map,
+)
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
-    from mindie_agent.sim.ir.total_values import JsonObject
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model_types import LayerPlan
     from mindie_agent.sim.schema.operators import OpSpec
@@ -70,32 +88,19 @@ SITU_SOURCE = MappingProxyType({
     "symbol": "SituAndMul.forward_native",
     "scope": "independent_source_semantics; not_capture_binary_identity",
 })
-#: A clamped gated activation adds ``min(gate, limit)`` and the two-sided
-#: ``clamp(up, -limit, limit)`` before the gate product.  ``swigluoai`` adds the
-#: declared ``alpha * g`` scaling and ``(u + beta)`` offset on top of that.
-SWIGLU_CLAMP_OPS_PER_ELEMENT = 3
-SWIGLU_ALPHA_SCALE_OPS_PER_ELEMENT = 1
 SWIGLU_BETA_OFFSET_OPS_PER_ELEMENT = 1
-SWIGLU_GATE_SIGMOID_OPS_PER_ELEMENT = 4
-SWIGLU_PRODUCT_OPS_PER_ELEMENT = 2
 _SWIGLU_OPS_PER_ELEMENT = 4
 _GEGLU_OPS_PER_ELEMENT = 8
-_SITU_OPS_PER_ELEMENT = 9
-_SITU_UP_CLIP_OPS_PER_ELEMENT = 3
 _FP32_BYTES = 4
 _FUSED_GATED_HBM_MULTIPLIER = 3.0
 _UNFUSED_CLIPPED_SWIGLU_HBM_MULTIPLIER = 9.0
 _CLIPPED_GATE_CLAMP_OPS = 1
 _CLIPPED_UP_CLAMP_OPS = 2
 _CLIPPED_FINAL_MUL_OPS = 1
-_SITU_EAGER_CAST_OPS = 1
-_SITU_EAGER_SLICE_OPS = 1
-_SITU_EAGER_DIV_OPS = 1
-_SITU_EAGER_TANH_OPS = 2
-_SITU_EAGER_MUL_OPS = 1
-_SITU_EAGER_SIGMOID_OPS = 4
-_SITU_EAGER_PAIR_TENSORS = 2
+_GATED_ACTIVATION_RANK = 2
 STEP5_SWIGLU_CLAMP_LIMIT = 7.0
+_GELU_TANH_CUBIC_COEFF = 0.044715
+_GELU_SIGMOID_SCALE = 2.0 * math.sqrt(2.0 / math.pi)
 
 
 SITU_QUANT_SOURCE = MappingProxyType({
@@ -116,46 +121,40 @@ _SITU_DECLARATION_SOURCE = DeclarationSource(
     symbol="SituAndMul.forward_native", line=Slot.of(155),
     sha256="157cb7610fba4237350daf7ec3b58c34c7f3fb38de8ff7b9e55584a69ca475c3",
 )
+_LOGICAL_ROLE_BY_PHASE: MappingProxyType[str, LogicalRole] = MappingProxyType({
+    "prefill": "prefill",
+    "decode": "decode",
+    "mixed": "mixed",
+    "denoise": "denoise",
+    "text_encode": "text_encode",
+    "vae_decode": "vae_decode",
+    "vision_encode": "vision_encode",
+    "draft": "draft",
+    "draft_prefill": "draft",
+    "verify": "verify",
+})
 
 
-@dataclass(frozen=True, slots=True)
-class _SituActivation(ActivationScalarSpec):
-    """SiTU parameters used by the frontend and its fused quantizer declaration."""
-
-    linear_beta: Slot[float] = EMPTY_SLOT
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            **ActivationScalarSpec.canonical_fields(self, encode),
-            "kind": "situ", "linear_beta": encode(self.linear_beta),
-        }
+def _logical_role(phase: str) -> LogicalRole:
+    if phase in _LOGICAL_ROLE_BY_PHASE:
+        return _LOGICAL_ROLE_BY_PHASE[phase]
+    raise ModelingError(f"unsupported_gated_activation_phase:{phase!r}")
 
 
-def _situ_semantics(plan: LayerPlan) -> NormPointwiseSemantics:
-    return _activation_semantics(_SituActivation(
-        "none", beta=plan.activation_situ_beta, linear_beta=plan.activation_situ_linear_beta,
-    ))
-
-
-def _situ_execution(native_kind: str = "") -> OpExecutionContract:
+def _situ_execution(native_kind: str = "", symbol: str = "") -> OpExecutionContract:
     return OpExecutionContract(
         pointwise=OpPointwiseContract(
             activation=Slot.of("situ"), formula=Slot.of("beta*tanh(gate/beta)*sigmoid(gate)*clipped_up"),
         ),
         lowering=OpLoweringContract(
+            aclnn_symbol=Slot.of(SymbolName(symbol)) if symbol else EMPTY_SLOT,
             native_source=Slot.of(_SITU_DECLARATION_SOURCE),
             native_kind=Slot.of(SymbolName(native_kind)) if native_kind else EMPTY_SLOT,
+            native_implementation=Slot.of(NativeCallDeclaration(
+                abi_id=Slot.of(symbol), source=Slot.of(_SITU_DECLARATION_SOURCE), native_kinds=(native_kind,),
+            )) if native_kind else EMPTY_SLOT,
         ),
     )
-
-
-def _clamped_activation_ops(alpha: float, beta: float) -> int:
-    """Exact scalar expression count of the declared clamped gate product."""
-    return (SWIGLU_CLAMP_OPS_PER_ELEMENT
-            + (SWIGLU_ALPHA_SCALE_OPS_PER_ELEMENT if alpha != 1.0 else 0)
-            + SWIGLU_GATE_SIGMOID_OPS_PER_ELEMENT
-            + (SWIGLU_BETA_OFFSET_OPS_PER_ELEMENT if beta else 0)
-            + SWIGLU_PRODUCT_OPS_PER_ELEMENT)
 
 
 def _activation_semantics(activation: ActivationScalarSpec) -> NormPointwiseSemantics:
@@ -171,6 +170,7 @@ def gated_activation(
     dtype: str, stage: int, requests: tuple[str, ...], phase: str, recipe: str,
 ) -> OpSpec:
     activation = plan.ffn_activation
+    deps = tuple(deps)
     # Ascend AIV upcasts BF16/FP16 gated activations to FP32 (4B/elem) in UB.
     semantics: Slot[NormPointwiseSemantics] = EMPTY_SLOT
     execution = OpExecutionContract()
@@ -188,7 +188,7 @@ def gated_activation(
             raise ModelingError("clamped_ffn_activation_requires_positive_limit")
         if activation == "swigluoai" and not alpha > 0.0:
             raise ModelingError("swigluoai_requires_positive_alpha")
-        per_element = _clamped_activation_ops(alpha, beta)
+        per_element = clipped_swiglu_passes(alpha, beta)
         if activation == "swigluoai":
             clamped_kind = "swigluoai"
         elif math.isclose(limit, STEP5_SWIGLU_CLAMP_LIMIT):
@@ -200,6 +200,24 @@ def gated_activation(
             "clipped_swiglu", alpha=alpha, beta=beta, clamp_limit=Slot.of(limit),
         )))
         execution = _swiglu_execution(clamped_kind, "fused_clipped_swiglu", use_sfu=True)
+        if clamped_kind != STEP5_SWIGLU_KIND and len(deps) == 1 and dtype in {"bf16", "fp16"}:
+            rows_rounded = math.ceil(rows)
+            call = NativeCallDeclaration(
+                abi_id=Slot.of(cann_symbols.ClippedSwiglu), native_kinds=("ClippedSwiglu",),
+                inputs=(TensorGeometry(
+                    PortName("x"), dtype=Slot.of(DTypeCode(dtype)), shape=Slot.of((rows_rounded, 2 * width)),
+                ),),
+                outputs=(TensorGeometry(
+                    PortName("y"), dtype=Slot.of(DTypeCode(dtype)), shape=Slot.of((rows_rounded, width)),
+                ),),
+            )
+            execution = replace(
+                execution,
+                pointwise=replace(
+                    execution.pointwise, activation=Slot.of(op_enums.parse_activation_kind(CLAMPED_SWIGLU_KIND)),
+                ),
+                lowering=replace(execution.lowering, native_implementation=Slot.of(call)),
+            )
     elif activation == "silu":
         family, per_element = "swiglu", _SWIGLU_OPS_PER_ELEMENT
         semantics = Slot.of(_activation_semantics(ActivationScalarSpec("swiglu")))
@@ -217,15 +235,15 @@ def gated_activation(
         family = "situ"
         # Two input casts, output cast, divide/tanh/scale/sigmoid/products;
         # the optional up-branch soft clip adds divide, tanh and multiply.
-        per_element = _SITU_OPS_PER_ELEMENT + (
-            _SITU_UP_CLIP_OPS_PER_ELEMENT if plan.activation_situ_linear_beta.present else 0)
-        semantics = Slot.of(_situ_semantics(plan))
+        situ = ActivationScalarSpec("situ", beta=plan.activation_situ_beta, linear_beta=plan.activation_situ_linear_beta)
+        per_element = situ.operations_per_element()
+        semantics = Slot.of(_activation_semantics(situ))
         execution = _situ_execution()
     else:
         raise ModelingError(f"unsupported_gated_ffn_activation:{activation}")
     count = rows * width
     op = vector_op(
-        op_id=op_id, deps=tuple(deps), stage=stage, layer=plan.index, requests=requests,
+        op_id=op_id, deps=deps, stage=stage, layer=plan.index, requests=requests,
         elements=math.ceil(count), ops_per_element=per_element,
         vector_ops_override=Slot.of(per_element * count), dtype=dtype, family=family,
         phase=phase, recipe=recipe.replace("swiglu", family),
@@ -235,6 +253,16 @@ def gated_activation(
         read_bytes_override=Slot.of(2 * count * dtype_bytes(dtype)),
         write_bytes_override=Slot.of(count * dtype_bytes(dtype)),
     )
+    if semantics.present and (situ_activation := semantics.value.activation).kind == "situ":
+        shape = (math.ceil(rows), width)
+        packed = (shape[0], 2 * width)
+        item = dtype_bytes(dtype)
+        dtype_code = parse_dtype_code(dtype)
+        source = TensorPortContract("x", "ND", dtype_code, packed, packed, math.ceil(math.prod(packed) * item),
+                                    math.ceil(math.prod(packed) * item))
+        output = TensorPortContract("output", "ND", dtype_code, shape, shape, math.ceil(math.prod(shape) * item),
+                                    math.ceil(math.prod(shape) * item))
+        return op.with_semantics(situ_vector_semantics(source, output, situ_activation))
     return op.with_semantics(semantics.value) if semantics.present else op
 
 
@@ -249,55 +277,63 @@ def unfused_geglu(
     *, op_id: str, deps: tuple[str, ...], rows: float, width: int, stage: int, layer: int,
     requests: tuple[str, ...], dtype: str, phase: str, split_projection: bool = False,
 ) -> list[OpSpec]:
-    """Materialize the GELU input and multiply by the up-projection view."""
+    """Apply GELU to the narrowed gate view and multiply by the up-projection view."""
     shape = (math.ceil(rows), width)
-    count = rows * width
-    tensor_bytes = count * dtype_bytes(dtype)
     gate_id, up_id = deps[0], deps[-1]
-    ops: list[OpSpec] = []
-    up_layout = Slot[TensorLayoutDeclaration]()
-    if not split_projection:
-        packed_shape = (shape[0], 2 * width)
-        gate_layout = TensorLayoutDeclaration(
-            shape=Slot.of(shape), storage_shape=Slot.of(packed_shape), strides=(packed_shape[-1], 1),
-        )
-        sliced = vector_op(
-            op_id=op_id + ".slice", deps=deps, stage=stage, layer=layer, requests=requests,
-            elements=math.ceil(count), ops_per_element=0, dtype=dtype, phase=phase,
-            family="tensor_copy", recipe="tensor_slice", shape=Slot.of(shape),
-            read_bytes_override=Slot.of(tensor_bytes), write_bytes_override=Slot.of(tensor_bytes),
-            ports=OpPortContract(
-                source_layout=Slot.of(gate_layout),
-                target_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(shape))),
-                input_shape=Slot.of(packed_shape), output_shape=Slot.of(shape),
-            ),
-            execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Slice")))),
-        )
-        ops.append(sliced)
-        gate_id = sliced.op_id
-        up_layout = Slot.of(replace(gate_layout, offset=width))
-    gelu = vector_op(
-        op_id=op_id + ".gelu", deps=(gate_id,), stage=stage, layer=layer, requests=requests,
-        elements=math.ceil(count), ops_per_element=_GEGLU_OPS_PER_ELEMENT - 1, dtype=dtype, phase=phase,
-        family="gelu", recipe="geglu_gelu", shape=Slot.of(shape),
-        read_bytes_override=Slot.of(tensor_bytes), write_bytes_override=Slot.of(tensor_bytes),
-        semantics=Slot.of(_activation_semantics(ActivationScalarSpec("gelu_tanh"))),
-        execution=OpExecutionContract(lowering=OpLoweringContract(
-            native_kind=Slot.of(SymbolName("Gelu")),
-        )),
+    dtype_code = parse_dtype_code(dtype)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    product = vector_op(
-        op_id=op_id, deps=(gelu.op_id, up_id), stage=stage, layer=layer, requests=requests,
-        elements=math.ceil(count), ops_per_element=1, dtype=dtype, phase=phase,
-        family="elementwise", recipe="geglu_product", shape=Slot.of(shape),
-        execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Mul")))),
-        read_bytes_override=Slot.of(2 * tensor_bytes), write_bytes_override=Slot.of(tensor_bytes),
-        ports=OpPortContract(tensor_inputs=(
-            TensorGeometry(PortName("x1"), shape=Slot.of(shape)),
-            TensorGeometry(PortName("x2"), shape=Slot.of(shape), layout=up_layout),
-        )),
+    if split_projection or len(deps) > 1:
+        gate_view = builder.input("gate", shape, dtype_code, producer=NodeId(gate_id))
+        up_view = builder.input("up", shape, dtype_code, producer=NodeId(up_id))
+    else:
+        packed = builder.input(
+            "packed", (shape[0], 2 * width), dtype_code, producer=NodeId(gate_id),
+        )
+        gate_view = builder.narrow(packed, axis=1, start=0, length=width, shared_temporary=f"{op_id}.gate")
+        up_view = builder.narrow(packed, axis=1, start=width, length=width, shared_temporary=f"{op_id}.up")
+    # gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    #              = x * sigmoid(2 * sqrt(2/pi) * (x + 0.044715 * x^3))
+    gelu_terms = (
+        VectorTermBinding("x_sq", "binary", "mul", ("x", "x"), shape, dtype_code),
+        VectorTermBinding("x_cube", "binary", "mul", ("x_sq", "x"), shape, dtype_code),
+        VectorTermBinding("cubic", "binary", "mul", ("x_cube", _GELU_TANH_CUBIC_COEFF), shape, dtype_code),
+        VectorTermBinding("inner", "binary", "add", ("x", "cubic"), shape, dtype_code),
+        VectorTermBinding("arg", "binary", "mul", ("inner", _GELU_SIGMOID_SCALE), shape, dtype_code),
+        VectorTermBinding("gate", "unary", "sigmoid", ("arg",), shape, dtype_code),
+        VectorTermBinding("gelu", "binary", "mul", ("x", "gate"), shape, dtype_code),
     )
-    return [*ops, gelu, product]
+    gelu_val = builder.vector_ssa(
+        gelu_terms, ((PortName("x"), gate_view),),
+        output_bindings=((PortName("gelu"), PortName("gelu")),),
+        name=op_id + ".gelu", recipe="geglu_gelu", family=OpFamilyId("gelu"),
+    )
+    if not split_projection and len(deps) > 1:
+        for extra_dep in deps[1:]:
+            builder.add_control_dep(gelu_val, NodeId(extra_dep))
+    builder.vector_ssa(
+        (VectorTermBinding("product", "binary", "mul", ("x1", "x2"), shape, dtype_code),),
+        ((PortName("x1"), gelu_val), (PortName("x2"), up_view)),
+        name=op_id, recipe="geglu_product", family=OpFamilyId("elementwise"),
+    )
+    bridged_gelu, bridged_product = builder.emit_op_spec_bridge()
+    gelu = replace(
+        bridged_gelu,
+        phase=phase,
+        execution=OpExecutionContract(
+            pointwise=OpPointwiseContract(activation=Slot.of("gelu_tanh")),
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Gelu"))),
+        ),
+    )
+    product = replace(
+        bridged_product,
+        phase=phase,
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Mul"))),
+        ),
+    )
+    return [gelu, product]
 
 
 def _swiglu_execution(
@@ -327,7 +363,7 @@ def clipped_swiglu_eager_chain(
     Keeps unfused eager ``ClipByValue`` + ``Sigmoid``/``Mul`` + ``Add``/``Mul``
     strictly distinct from fused ``aclnnSwiGlu`` / ``aclnnClippedSwiglu``:
     total HBM traffic is ``9 * rows * width * elem_bytes`` (3x fused ``3 * rows * width * elem_bytes``)
-    across 4 kernel launches while conserving exact ``_clamped_activation_ops(alpha, beta)``.
+    across 4 kernel launches while conserving exact ``clipped_swiglu_passes(alpha, beta)``.
     """
     activation = plan.ffn_activation
     alpha = float(plan.swiglu_alpha)
@@ -398,11 +434,7 @@ def clipped_swiglu_eager_chain(
         ),
         quant_contract=OpQuantContract(compute_dtype=Slot.of(DTypeCode.FP32)),
     )
-    gate_sig_ops = (
-        SWIGLU_GATE_SIGMOID_OPS_PER_ELEMENT
-        + (SWIGLU_ALPHA_SCALE_OPS_PER_ELEMENT if alpha != 1.0 else 0)
-        + _CLIPPED_FINAL_MUL_OPS
-    )
+    gate_sig_ops = clipped_swiglu_gate_passes(alpha)
     gate_sigmoid = vector_op(
         op_id=f"{op_id}.gate_sigmoid",
         deps=(clamp_gate.op_id,),
@@ -458,139 +490,125 @@ def situ_eager_chain(
     dtype: str, stage: int, requests: tuple[str, ...], phase: str,
     output_dtype: str | None = None,
 ) -> tuple[OpSpec, ...]:
-    """Unfused PyTorch eager ``SituAndMul.forward_native`` FP32 ``aclnn*`` chain.
-
-    Matches real ``torch_npu`` kernel dispatch (14 kernels with ``linear_beta``
-    up-clipping, 11 without for BF16/FP16; 12 / 9 for FP32 where ``.float()``
-    and ``.to(x.dtype)`` are no-ops): [Cast(in->f32) ->] Slice(gate) -> RealDiv
-    -> Tanh -> Muls -> Slice(gate) -> Sigmoid -> Mul -> Slice(up) -> [RealDiv
-    -> Tanh -> Muls] -> Mul [-> Cast(f32->out)].
-    """
+    """Lower the eager chunk, separate FP32 conversions and exact SiTU arithmetic."""
     if plan.activation_situ_beta <= 0 or (
-            plan.activation_situ_linear_beta.present
-            and plan.activation_situ_linear_beta.value <= 0):
+        plan.activation_situ_linear_beta.present and plan.activation_situ_linear_beta.value <= 0
+    ):
         raise ModelingError("situ_activation_parameters_must_be_positive")
-    out_dtype = dtype if output_dtype is None else output_dtype
-    in_is_fp32 = str(dtype).strip().lower() in {"fp32", "float32"}
-    out_is_fp32 = str(out_dtype).strip().lower() in {"fp32", "float32"}
-    count = rows * width
-    count_elems = math.ceil(count)
-    pair_elems = math.ceil(_SITU_EAGER_PAIR_TENSORS * count)
-    row_dim = math.ceil(rows)
-    act_bytes = dtype_bytes(dtype)
-    out_bytes = dtype_bytes(out_dtype)
-    fp32_half = count * _FP32_BYTES
-    fp32_pair = _SITU_EAGER_PAIR_TENSORS * fp32_half
-    act_pair = _SITU_EAGER_PAIR_TENSORS * count * act_bytes
-    out_half = count * out_bytes
-    semantics = _situ_semantics(plan)
-
-    def _emit(
-        suffix: str, step_deps: Iterable[str], *, family: str, recipe: str, elems: int,
-        work_elems: float, ops_per_elem: float, step_dtype: str,
-        read_bytes: float, write_bytes: float, shape: tuple[int, ...], native_kind: str,
-    ) -> OpSpec:
-        return vector_op(
-            op_id=f"{op_id}.{suffix}" if suffix else op_id,
-            deps=tuple(step_deps), stage=stage, layer=plan.index, requests=requests,
-            elements=elems, ops_per_element=ops_per_elem,
-            vector_ops_override=Slot.of(ops_per_elem * work_elems), dtype=step_dtype,
-            family=family, phase=phase, recipe=recipe, shape=Slot.of(shape),
-            read_bytes_override=Slot.of(read_bytes), write_bytes_override=Slot.of(write_bytes),
-            execution=_situ_execution(native_kind), semantics=Slot.of(semantics),
-            quant_contract=OpQuantContract(compute_dtype=Slot.of(DTypeCode.FP32)),
-        )
-
-    ops = []
-    if in_is_fp32:
-        slice_deps = deps
+    fp32 = DTypeCode.FP32
+    source_dtype = DTypeCode(dtype.replace("float", "fp"))
+    target_dtype = DTypeCode(output_dtype.replace("float", "fp")) if output_dtype is not None else source_dtype
+    shape = (math.ceil(rows), width)
+    packed_shape = (shape[0], 2 * width)
+    activation = ActivationScalarSpec("situ", beta=plan.activation_situ_beta, linear_beta=plan.activation_situ_linear_beta)
+    native_symbols = {
+        "convert": ("Cast", cann_symbols.Cast),
+        "div": ("RealDiv", cann_symbols.Divs), "tanh": ("Tanh", cann_symbols.Tanh),
+        "mul": ("Mul", cann_symbols.Mul), "sigmoid": ("Sigmoid", cann_symbols.Sigmoid),
+    }
+    source_deps = tuple(deps)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=plan.index, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    values: dict[str, TensorValue] = {}
+    if len(source_deps) > 1:
+        gate_src = builder.input("gate_src", shape, source_dtype, producer=NodeId(source_deps[0]))
+        up_src = builder.input("up_src", shape, source_dtype, producer=NodeId(source_deps[-1]))
     else:
-        cast_in = _emit(
-            "cast_in", deps, family="cast", recipe="situ_cast_fp32",
-            elems=pair_elems, work_elems=_SITU_EAGER_PAIR_TENSORS * count,
-            ops_per_elem=_SITU_EAGER_CAST_OPS,
-            step_dtype="fp32", read_bytes=act_pair, write_bytes=fp32_pair,
-            shape=(row_dim, _SITU_EAGER_PAIR_TENSORS * width), native_kind="Cast")
-        ops.append(cast_in)
-        slice_deps = (cast_in.op_id,)
-    gate_slice = _emit(
-        "gate_slice", slice_deps, family="tensor_copy", recipe="situ_gate_slice",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_SLICE_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="Slice")
-    gate_div = _emit(
-        "gate_div", (gate_slice.op_id,), family="elementwise", recipe="situ_gate_div",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_DIV_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="RealDiv")
-    gate_tanh = _emit(
-        "gate_tanh", (gate_div.op_id,), family="elementwise", recipe="situ_gate_tanh",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_TANH_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="Tanh")
-    gate_scale = _emit(
-        "gate_scale", (gate_tanh.op_id,), family="elementwise", recipe="situ_gate_scale",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_MUL_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="Mul")
-    sig_slice = _emit(
-        "sig_slice", slice_deps, family="tensor_copy", recipe="situ_sig_slice",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_SLICE_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="Slice")
-    gate_sig = _emit(
-        "gate_sigmoid", (sig_slice.op_id,), family="elementwise", recipe="situ_gate_sigmoid",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_SIGMOID_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="Sigmoid")
-    gate_act = _emit(
-        "gate_mul", (gate_scale.op_id, gate_sig.op_id), family="elementwise",
-        recipe="situ_gate_mul", elems=count_elems, work_elems=count,
-        ops_per_elem=_SITU_EAGER_MUL_OPS,
-        step_dtype="fp32", read_bytes=fp32_pair, write_bytes=fp32_half,
-        shape=(row_dim, width), native_kind="Mul")
-    up_slice = _emit(
-        "up_slice", slice_deps, family="tensor_copy", recipe="situ_up_slice",
-        elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_SLICE_OPS, step_dtype="fp32",
-        read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-        native_kind="Slice")
-    ops.extend((gate_slice, gate_div, gate_tanh, gate_scale,
-                sig_slice, gate_sig, gate_act, up_slice))
-    up_ready = up_slice.op_id
-    if plan.activation_situ_linear_beta.present:
-        up_div = _emit(
-            "up_div", (up_ready,), family="elementwise", recipe="situ_up_div",
-            elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_DIV_OPS, step_dtype="fp32",
-            read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-            native_kind="RealDiv")
-        up_tanh = _emit(
-            "up_tanh", (up_div.op_id,), family="elementwise", recipe="situ_up_tanh",
-            elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_TANH_OPS, step_dtype="fp32",
-            read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-            native_kind="Tanh")
-        up_scale = _emit(
-            "up_scale", (up_tanh.op_id,), family="elementwise", recipe="situ_up_scale",
-            elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_MUL_OPS, step_dtype="fp32",
-            read_bytes=fp32_half, write_bytes=fp32_half, shape=(row_dim, width),
-            native_kind="Mul")
-        ops.extend((up_div, up_tanh, up_scale))
-        up_ready = up_scale.op_id
-    prod = _emit(
-        "" if out_is_fp32 else "prod_mul", (gate_act.op_id, up_ready), family="elementwise",
-        recipe="situ_prod_mul", elems=count_elems, work_elems=count,
-        ops_per_elem=_SITU_EAGER_MUL_OPS,
-        step_dtype="fp32", read_bytes=fp32_pair, write_bytes=fp32_half,
-        shape=(row_dim, width), native_kind="Mul")
-    ops.append(prod)
-    if not out_is_fp32:
-        cast_out = _emit(
-            "", (prod.op_id,), family="cast", recipe="situ_cast_out",
-            elems=count_elems, work_elems=count, ops_per_elem=_SITU_EAGER_CAST_OPS,
-            step_dtype=out_dtype,
-            read_bytes=fp32_half, write_bytes=out_half, shape=(row_dim, width),
-            native_kind="Cast")
-        ops.append(cast_out)
-    return tuple(ops)
+        packed = builder.input(
+            "packed", packed_shape, source_dtype,
+            producer=NodeId(source_deps[0]) if source_deps else None,
+        )
+        gate_src = builder.narrow(packed, axis=1, start=0, length=width, shared_temporary=f"{op_id}.gate")
+        up_src = builder.narrow(packed, axis=1, start=width, length=width, shared_temporary=f"{op_id}.up")
+    extra_specs: dict[str, tuple[str, Slot[DTypeCode]]] = {}
+    last_val: TensorValue | None = None
+
+    def emit(term: VectorTermBinding, *, terminal: bool = False) -> None:
+        nonlocal last_val
+        refs = tuple(arg for arg in term.operands if isinstance(arg, str))
+        named_inputs = tuple((PortName(ref), values[ref]) for ref in refs)
+        name = op_id if terminal else f"{op_id}.{term.result}"
+        native, symbol = native_symbols[term.operation]
+        if term.operation == "mul" and len(refs) == 1:
+            symbol = cann_symbols.Muls
+        family = OpFamilyId("cast" if term.operation == "convert" else "elementwise")
+        call = NativeCallDeclaration(
+            abi_id=Slot.of(symbol), source=Slot.of(_SITU_DECLARATION_SOURCE), native_kinds=(native,),
+        )
+        emitted = builder.vector_ssa(
+            (term,), named_inputs, name=name, recipe=f"situ_{term.result}", family=family,
+            native_call=Slot.of(call), situ=Slot.of(activation), compute_dtype=Slot.of(fp32),
+        )
+        if last_val is not None and last_val.producer not in {val.producer for _, val in named_inputs}:
+            builder.add_control_dep(emitted, last_val)
+        semantic_family = term.operation if term.operation in {"sigmoid", "tanh"} else ""
+        src_dt = Slot.of(term.conversion.value.src_dtype) if term.conversion.present else EMPTY_SLOT
+        extra_specs[name] = (semantic_family, src_dt)
+        values[term.result] = emitted
+        last_val = emitted
+
+    for branch, branch_src in (("gate", gate_src), ("up", up_src)):
+        if source_dtype != fp32:
+            in_name = f"{branch}_in"
+            values[in_name] = branch_src
+            emit(vector_cast(branch, in_name, shape, source_dtype, fp32))
+        else:
+            values[branch] = branch_src
+    for term in situ_terms("gate", "up", shape, activation):
+        emit(term, terminal=term.result == "situ_product" and target_dtype == fp32)
+    if target_dtype != fp32:
+        emit(vector_cast("cast_out", "situ_product", shape, fp32, target_dtype), terminal=True)
+
+    pointwise = OpPointwiseContract(
+        activation=Slot.of("situ"), formula=Slot.of("beta*tanh(gate/beta)*sigmoid(gate)*clipped_up"),
+    )
+    bridged: list[OpSpec] = []
+    for spec in builder.emit_op_spec_bridge():
+        if spec.op_id not in extra_specs:
+            bridged.append(replace(spec, phase=phase) if spec.phase != phase else spec)
+            continue
+        semantic_family, src_dt = extra_specs[spec.op_id]
+        lowering = spec.execution.lowering
+        if semantic_family:
+            lowering = replace(lowering, semantic_family=Slot.of(OpFamilyId(semantic_family)))
+        execution = replace(spec.execution, pointwise=pointwise, lowering=lowering)
+        quant = replace(spec.quant, input_dtype=src_dt) if src_dt.present else spec.quant
+        bridged.append(replace(spec, phase=phase, execution=execution, quant=quant))
+    return tuple(bridged)
+
+
+def situ_vector_semantics(
+    source: TensorPortContract, payload: TensorPortContract, activation: ActivationScalarSpec, *,
+    scales: Slot[TensorPortContract] = EMPTY_SLOT, group_size: int = 0,
+) -> VectorSemantics:
+    rows, width = payload.logical_shape
+    shape = (rows, width)
+    packed_shape = (rows, 2 * width)
+    packed = TensorLayout.contiguous(packed_shape)
+    dtype, fp32 = DTypeCode(source.dtype), DTypeCode.FP32
+    terms: list[VectorTermBinding] = []
+    for index, branch in enumerate(("gate", "up")):
+        name = branch if dtype == fp32 else f"{branch}_narrow"
+        terms.append(VectorTermBinding(
+            name, "indexed_move", "slice", ("packed",), shape, dtype,
+            source_index=Slot.of(bit_affine_index_map(packed.narrow(-1, index * width, width), dtype)) if rows else EMPTY_SLOT,
+        ))
+        if dtype != fp32:
+            terms.append(vector_cast(branch, name, shape, dtype, fp32))
+    terms.extend(situ_terms("gate", "up", shape, activation))
+    outputs: tuple[tuple[PortName, TensorPortContract], ...]
+    if scales.present:
+        terms.append(vector_cast("situ_narrow", "situ_product", shape, fp32, dtype))
+        terms.extend(mx_quant_terms("situ_narrow", shape, scales.value.logical_shape, DTypeCode(payload.dtype),
+                                    group_size, input_dtype=dtype))
+        outputs = ((PortName("mx_payload"), payload), (PortName("mx_scales"), scales.value))
+    elif payload.dtype != fp32:
+        terms.append(vector_cast("situ_output", "situ_product", shape, fp32, DTypeCode(payload.dtype)))
+        outputs = ((PortName("situ_output"), payload),)
+    else:
+        outputs = ((PortName("situ_product"), payload),)
+    return VectorSemantics(((PortName("packed"), source),), tuple(terms), outputs, situ=Slot.of(activation))
 
 
 def declare_situ_quant(
@@ -606,8 +624,8 @@ def declare_situ_quant(
             or "activation_quantization" not in runtime.lowering_passes):
         return
     algebra = activation.semantics.value if activation.semantics.present else None
-    params = algebra.activation if isinstance(algebra, NormPointwiseSemantics) else None
-    if not isinstance(params, _SituActivation):
+    params = algebra.situ.value if isinstance(algebra, VectorSemantics) and algebra.situ.present else None
+    if params is None or params.kind != "situ":
         raise ModelingError("situ_quant_requires_declared_activation_parameters")
     membership = StructureMembership(
         key, role=Slot.of("situ_quant"), block=Slot.of("ffn"), kind=Slot.of("situ"),
@@ -635,3 +653,92 @@ def declare_situ_quant(
         source=freeze_json(project_json(SITU_QUANT_SOURCE)),
         coverage=freeze_json(project_json({"kind": "complete_subgraph",
                   "limitations": ["native_scalar_parameters_and_quantization_layout_not_observed"]})))
+
+
+def _clipped_swiglu_launches(op: OpSpec, activation: ActivationScalarSpec) -> tuple[OpSpec, ...]:
+    rows, width = op.local_shape
+    shape = (rows, width)
+    dtype = DTypeCode(op.dtype)
+    limit = activation.clamp_limit.value
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=op.layer, role=_logical_role(op.phase), stage=op.stage, requests=op.requests,
+    )
+    prod_id = NodeId(op.deps[0]) if op.deps else None
+    prod_port = PortName("output")
+    if op.ports.input_bindings.present and len(op.ports.input_bindings.value) == 1:
+        binding = op.ports.input_bindings.value[0]
+        prod_id, prod_port = binding.producer, binding.port
+    packed = builder.input("packed", (rows, 2 * width), dtype, producer=prod_id, port=prod_port)
+    gate = builder.narrow(packed, axis=1, start=0, length=width, shared_temporary=f"{op.op_id}.gate")
+    up = builder.narrow(packed, axis=1, start=width, length=width, shared_temporary=f"{op.op_id}.up")
+    values: dict[str, TensorValue] = {"gate": gate, "up": up}
+    last_val: TensorValue | None = None
+
+    def emit(symbol: str, kernel: str, *terms: VectorTermBinding, terminal: bool = False) -> None:
+        nonlocal last_val
+        result = terms[-1].result
+        internal = {term.result for term in terms}
+        refs = tuple(dict.fromkeys(
+            arg for term in terms for arg in term.operands if isinstance(arg, str) and arg not in internal
+        ))
+        named_inputs = tuple((PortName(ref), values[ref]) for ref in refs)
+        call = NativeCallDeclaration(abi_id=Slot.of(symbol), native_kinds=(kernel,))
+        emitted = builder.vector_ssa(
+            terms, named_inputs, name=op.op_id if terminal else f"{op.op_id}.{result}",
+            recipe=result, family=OpFamilyId("elementwise"), native_call=Slot.of(call),
+            stream=op.stream, capture=op.capture,
+        )
+        if last_val is not None and last_val.producer not in {val.producer for _, val in named_inputs}:
+            builder.add_control_dep(emitted, last_val)
+        if terminal and op.ports.component_exit.value_or(False):
+            builder.mark_component_exit(
+                emitted,
+                published_port=op.ports.published_call_output.value if op.ports.published_call_output.present else None,
+            )
+        values[result] = emitted
+        last_val = emitted
+
+    emit(cann_symbols.Clamp, "ClipByValueV2", VectorTermBinding("gate_clamp", "binary", "min", ("gate", limit), shape, dtype))
+    emit(cann_symbols.Clamp, "ClipByValueV2",
+         VectorTermBinding("up_clamp_lo", "binary", "max", ("up", -limit), shape, dtype),
+         VectorTermBinding("up_clamp", "binary", "min", ("up_clamp_lo", limit), shape, dtype))
+    emit(cann_symbols.Muls, "Muls", VectorTermBinding("gate_muls", "binary", "mul", ("gate_clamp", activation.alpha), shape, dtype))
+    emit(cann_symbols.Sigmoid, "Sigmoid", VectorTermBinding("gate_sigmoid", "unary", "sigmoid", ("gate_muls",), shape, dtype))
+    emit(cann_symbols.Mul, "Mul", VectorTermBinding("gate_mul", "binary", "mul", ("gate_clamp", "gate_sigmoid"), shape, dtype))
+    emit(cann_symbols.Adds, "Add", VectorTermBinding("up_add", "binary", "add", ("up_clamp", activation.beta), shape, dtype))
+    emit(cann_symbols.Mul, "Mul", VectorTermBinding("prod_mul", "binary", "mul", ("gate_mul", "up_add"), shape, dtype), terminal=True)
+
+    bridged = builder.emit_op_spec_bridge()
+    launches: list[OpSpec] = []
+    for index, step in enumerate(bridged):
+        terminal = index == len(bridged) - 1
+        ports = step.ports
+        if index == 0 and op.ports.control_edges.present:
+            existing_ctrl = ports.control_edges.value_or(())
+            ports = replace(ports, control_edges=Slot.of((*op.ports.control_edges.value, *existing_ctrl)))
+        if terminal and op.ports.published_call_output.present and not ports.published_call_output.present:
+            ports = replace(ports, published_call_output=op.ports.published_call_output)
+        execution = replace(step.execution, moe=op.execution.moe) if terminal else step.execution
+        launches.append(replace(
+            step, phase=op.phase, ports=ports, execution=execution, sharding=op.sharding,
+        ))
+    return tuple(launches)
+
+
+def expand_a5_clipped_swiglu_chain(ops: Iterable[OpSpec]) -> tuple[OpSpec, ...]:
+    """Expand standalone A5 dense/shared ``clipped_swiglu`` to the 9-kernel ``device_op.py:1525`` chain."""
+    expanded: list[OpSpec] = []
+    for op in ops:
+        semantics = op.semantics.value if op.semantics.present else None
+        if (op.family != "swiglu" or op.plan_required or op.source_boundary
+                or op.execution.moe.ffn_category.text_or("") not in {"dense", "dense_mlp", "mlp", "ffn", "shared_expert"}
+                or op.execution.pointwise.clipped_swiglu_stage.present
+                or any(dep.startswith(f"{op.op_id}.") for dep in op.deps)
+                or not isinstance(semantics, NormPointwiseSemantics)
+                or semantics.activation.kind != "clipped_swiglu"
+                or len(op.local_shape) != _GATED_ACTIVATION_RANK
+                or min(op.local_shape) <= 0):
+            expanded.append(op)
+            continue
+        expanded.extend(_clipped_swiglu_launches(op, semantics.activation))
+    return tuple(expanded)

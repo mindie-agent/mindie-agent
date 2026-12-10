@@ -48,6 +48,7 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_CALL_NAMESPACE,
 )
 from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.sim.ir.origin_receipt import ObsWallTiming
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS
 from mindie_agent.sim.schema.json_wire import (
@@ -1365,6 +1366,11 @@ def _project_step_kpis(raw: _Stringifiable) -> dict[str, PlainJsonValue]:
     projected["sla_dimensions"] = [
         _brief_record(item, _receipt_fields(SlaDimensionReceipt), complete=True) for item in dimensions
     ]
+    if "obs_wall" in raw:
+        obs_wall = raw["obs_wall"]
+        projected["obs_wall"] = (
+            None if obs_wall is None else _brief_record(obs_wall, ObsWallTiming.__match_args__, complete=True)
+        )
     ns_fields = ("step_span_ns", "idle_or_wait_ns", "step_l_star_ns", "step_conservation_err_ns",
                  "exposed_cube_ns", "exposed_vector_ns", "exposed_hbm_ns", "exposed_comm_ns",
                  "exposed_aicpu_ns", "exposed_host_bubble_ns")

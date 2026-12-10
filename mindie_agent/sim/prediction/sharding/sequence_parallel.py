@@ -34,9 +34,11 @@ from mindie_agent.sim.catalog import implementation_evidence as evidence
 from mindie_agent.sim.catalog.attention_common import comm_op
 from mindie_agent.sim.catalog.ops import barrier_op, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.leaf_specs import sequence_right_pad_work
 from mindie_agent.sim.ir.op_contracts import CollectiveKind, SequenceParallelDeclaration
+from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import (
     Mc2MatrixDeclaration,
     TransportExecutionDeclaration,
@@ -49,7 +51,7 @@ from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerPlan
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.operators import OpSpec, replace_input_ports
 from mindie_agent.sim.schema.parallel import (
     AxisPartition,
     ParallelSpec,
@@ -881,11 +883,16 @@ def input_shard(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...]
         op = vector_op(
             op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
             phase=phase, dtype=str(dtype), family="pad", recipe="sequence_parallel_right_pad",
-            elements=(global_rows - input_rows) * width, ops_per_element=1,
+            elements=sequence_right_pad_work(input_rows, global_rows, width), ops_per_element=1,
             shape=Slot.of((local_rows, width)), read_bytes_override=Slot.of(read_bytes),
             write_bytes_override=Slot.of(write_bytes),
             notes=("source right-padding copies existing physical rows and zeros only added rows; TP slicing is a view",),
         )
+        op = replace(op, padded_shape=(global_rows, width), ports=replace(
+            op.ports, target_layout=Slot.of(TensorLayoutDeclaration(
+                shape=Slot.of((local_rows, width)), storage_shape=Slot.of((global_rows, width)),
+            )),
+        ))
         return _declare_sequence_parallel(
             op, plan, input_shape=(input_rows, width), output_shape=(local_rows, width),
             materialization="right_padding_then_shard_view", native_kinds=("MemSet", "PadV3"),
@@ -912,7 +919,11 @@ def input_shard(*, plan: SequenceParallelPlan, op_id: str, deps: tuple[str, ...]
         notes=("full rows enter as a declared TP view; no copy payload is modeled",),
     )
     return _declare_sequence_parallel(
-        replace(op, dtype=str(dtype)), plan, input_shape=(global_rows, width),
+        replace_input_ports(
+            replace(op, dtype=str(dtype), ports=replace(op.ports, alias_of=Slot.of(NodeId(deps[0])))),
+            ((deps[0], "output"),),
+        ),
+        plan, input_shape=(global_rows, width),
         output_shape=(local_rows, width), materialization="view",
     )
 

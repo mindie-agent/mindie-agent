@@ -23,7 +23,9 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import Literal, TypeAlias
 
-from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
+from mindie_agent.contracts.stage_e_admission import ProvenanceTier
+from mindie_agent.sim.ir.bindings import normalize_provider_names
+from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR, ResolvedMoeComm
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
@@ -85,6 +87,7 @@ _RUNTIME_FIELDS = frozenset({
     "metadata", "collective_startup_mode", "matrix_compute_policy", "prefix_cache_mode",
     "prefix_read_mode", "homogeneous_graph_reuse",
 })
+PROVIDER_DECLARATION_FIELDS = ("installed_providers", "installed_providers_declared", "config_package_evidence")
 
 
 def _capture_sizes(value: JsonValue, reason: str) -> tuple[int, ...]:
@@ -316,6 +319,90 @@ def _acceptance_source(value: JsonValue, code: str) -> SpeculativeAcceptanceSour
     raise ModelingError(code)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ProviderPackageDeclarationFields:
+    installed_providers: tuple[str, ...] = ()
+    installed_providers_declared: bool = False
+    provider_evidence: tuple[tuple[str, bool], ...] = ()
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ProviderPackageDeclaration(_ProviderPackageDeclarationFields):
+    """Installed providers and the observations that establish package availability."""
+
+    def __init__(
+        self, *, installed_providers: tuple[str, ...] = (),
+        installed_providers_declared: bool = False,
+        provider_evidence: tuple[tuple[str, bool], ...] = (),
+    ) -> None:
+        declared = _flag(installed_providers_declared, "installed_providers_declared_requires_bool")
+        installed = set(normalize_provider_names(installed_providers))
+        evidence: dict[str, bool] = {}
+        for name, present in provider_evidence:
+            normalized = _string(name, "config_package_evidence_requires_package_names").strip()
+            if not normalized:
+                raise ModelingError("config_package_evidence_requires_package_names")
+            evidence[normalized] = _flag(present, f"config_package_evidence_requires_bool:{normalized}")
+        for name, present in evidence.items():
+            if present:
+                installed.add(name)
+            else:
+                installed.discard(name)
+        _ProviderPackageDeclarationFields.__init__(
+            self, installed_providers=tuple(sorted(installed)), installed_providers_declared=declared,
+            provider_evidence=tuple(sorted(evidence.items())),
+        )
+
+    def package_state(self, name: str) -> bool | None:
+        """Return present, absent, or unobserved for a package."""
+        name = name.strip()
+        if name in self.installed_providers:
+            return True
+        if self.installed_providers_declared or any(key == name for key, _ in self.provider_evidence):
+            return False
+        return None
+
+    @staticmethod
+    def from_layers(
+        *layers: Mapping[str, JsonValue], default_providers: tuple[str, ...] = (),
+    ) -> ProviderPackageDeclaration:
+        """Fold package declarations from lowest to highest priority."""
+        installed = set(normalize_provider_names(default_providers))
+        evidence: dict[str, bool] = {}
+        declared = False
+        for layer in layers:
+            inventory = _value(layer, "installed_providers")
+            if not is_wire_null(inventory):
+                complete: JsonValue = True
+                if "installed_providers_declared" in layer:
+                    complete = layer["installed_providers_declared"]
+                if _flag(complete, "installed_providers_declared_requires_bool"):
+                    installed.clear()
+                    evidence.clear()
+                    declared = True
+                for name in normalize_provider_names(wire_array(inventory, "installed_providers_requires_array")):
+                    installed.add(name)
+                    evidence.pop(name, None)
+            for name, present in _optional_mapping(
+                _value(layer, "config_package_evidence"), "config_package_evidence_requires_mapping",
+            ).items():
+                evidence[name.strip()] = _flag(present, f"config_package_evidence_requires_bool:{name}")
+        return ProviderPackageDeclaration(
+            installed_providers=tuple(installed), installed_providers_declared=declared,
+            provider_evidence=tuple(evidence.items()),
+        )
+
+    def metadata_fields(self) -> JsonObject:
+        """Project the resolved declaration while preserving partial observations."""
+        fields: JsonObject = {
+            "installed_providers": list(self.installed_providers),
+            "installed_providers_declared": self.installed_providers_declared,
+        }
+        if self.provider_evidence:
+            fields["config_package_evidence"] = {name: present for name, present in self.provider_evidence}
+        return fields
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeEnvironmentDeclaration:
     """Launch controls selected before architecture-specific defaults are applied."""
@@ -331,6 +418,26 @@ class RuntimeEnvironmentDeclaration:
     hccl_algo_overrides: tuple[tuple[str, str], ...]
     allocator_settings: str
     cann_version: str
+    packages: ProviderPackageDeclaration = field(default_factory=ProviderPackageDeclaration)
+    configured_hccl_buffsize_mib: Slot[int] = EMPTY_SLOT
+
+    @property
+    def installed_providers(self) -> tuple[str, ...]:
+        return self.packages.installed_providers
+
+    @property
+    def installed_providers_declared(self) -> bool:
+        return self.packages.installed_providers_declared
+
+    @property
+    def provider_evidence(self) -> tuple[tuple[str, bool], ...]:
+        return self.packages.provider_evidence
+
+    def package_state(self, name: str) -> bool | None:
+        return self.packages.package_state(name)
+
+    def metadata_fields(self) -> JsonObject:
+        return self.packages.metadata_fields()
 
 
 def _environment_pairs(value: JsonValue, label: str) -> JsonObject:
@@ -405,6 +512,7 @@ class Software:
     memory: JsonObject = field(default_factory=dict)
     metadata: tuple[tuple[str, JsonValue], ...] = ()
     engine_feature_essence: Slot[EngineFeatureEssenceIR] = field(default=EMPTY_SLOT, repr=False, kw_only=True)
+    resolved_moe_comm: Slot[ResolvedMoeComm] = field(default=EMPTY_SLOT, repr=False, kw_only=True)
     #: AllToAll/AllToAllV startup model: legacy, ring, log2, concurrent
     #: (direct/concurrent normalize here) or topology (declared by hardware).
     collective_startup_mode: str = "legacy"
@@ -441,6 +549,11 @@ class Software:
         runtime_env = _environment_pairs(
             declared_field(self.metadata, "runtime_env").value_or(JsonNull.NULL), "runtime_env",
         )
+        provider_metadata: JsonObject = {
+            key: declaration.value for key in PROVIDER_DECLARATION_FIELDS
+            if (declaration := declared_field(self.metadata, key)).present
+        }
+        providers = ProviderPackageDeclaration.from_layers(stack, provider_metadata, env_vars, runtime_env)
         overrides = (
             *self.metadata, *env_vars.items(), *runtime_env.items(),
         )
@@ -457,6 +570,11 @@ class Software:
                                if (mode := str(declared_field(overrides, key).value_or("")).strip().upper())
                                not in {"", "UNSPECIFIED"}), "")
         ep = declared("HCCL_BUFFSIZE_EP", "hccl_buffsize_ep_mib", JsonNull.NULL)
+        hccl_buffer = declared("HCCL_BUFFSIZE", "hccl_buffsize_mib", JsonNull.NULL)
+        configured_hccl_buffer = (
+            EMPTY_SLOT if is_wire_null(hccl_buffer)
+            else Slot.of(_environment_integer(hccl_buffer, "hccl_buffsize_mib"))
+        )
         algorithms = effective("HCCL_ALGO")
         algo_overrides: list[tuple[str, str]] = []
         if is_wire_null(algorithms):
@@ -468,8 +586,9 @@ class Software:
             expansion_mode=expansion_mode,
             stack_expansion_mode=str(stack.get("HCCL_OP_EXPANSION_MODE", "")).strip().upper(),
             task_queue_level=_environment_integer(declared("TASK_QUEUE_ENABLE", "task_queue_level", 2), "task_queue_level"),
-            hccl_buffsize_mib=_environment_integer(declared("HCCL_BUFFSIZE", "hccl_buffsize_mib", 512), "hccl_buffsize_mib"),
+            hccl_buffsize_mib=configured_hccl_buffer.value_or(512),
             hccl_buffsize_ep_mib=Slot.of(_environment_integer(ep, "hccl_buffsize_ep_mib")) if not is_wire_null(ep) else Slot(),
+            configured_hccl_buffsize_mib=configured_hccl_buffer,
             hccl_intra_roce_enable=str(declared("HCCL_INTRA_ROCE_ENABLE", "hccl_intra_roce_enable", False)).lower()
             in {"1", "true"},
             hccl_intra_pcie_enable=str(declared("HCCL_INTRA_PCIE_ENABLE", "hccl_intra_pcie_enable", False)).lower()
@@ -478,6 +597,7 @@ class Software:
             hccl_algo_overrides=tuple(sorted(algo_overrides)),
             allocator_settings=_optional_text(effective("PYTORCH_NPU_ALLOC_CONF")),
             cann_version=_optional_text(effective("cann_version")) or "9.3",
+            packages=providers,
         )
 
     @property
@@ -566,12 +686,15 @@ class Software:
 
         defaults = _DEFAULT_SOFTWARE
         raw = runtime_features.normalize_runtime_features(stack_wire_codec().normalize_wire(raw))
-        aliases = {"compilation_config", "all2all_backend", "block_size"}
+        aliases = {"compilation_config", "all2all_backend", "block_size", *PROVIDER_DECLARATION_FIELDS}
         unknown = raw.keys() - _RUNTIME_FIELDS - _PARALLEL_FIELDS - aliases
         if unknown:
             raise ModelingError("runtime_unknown_fields:" + ",".join(sorted(unknown)))
         kwargs: JsonObject = {key: value for key, value in raw.items() if key in _RUNTIME_FIELDS}
         extensions = _declarations(_value(raw, "metadata"))
+        for key in PROVIDER_DECLARATION_FIELDS:
+            if key in raw:
+                _merge_extension(extensions, key, raw[key])
         compiled = _compilation_fields(raw, extensions, defaults.graph_capture_mode)
         for key, value in compiled.items():
             if key in kwargs and key in {"graph_capture_keys", "piecewise_capture_keys",
@@ -782,3 +905,13 @@ class Case:
             "runtime": self.runtime.to_dict(),
             "slo": self.slo.to_dict(),
         }
+
+
+def reject_diagnostic_case(case: Case) -> None:
+    """Reject diagnostic runtime declarations at execution boundaries."""
+    metadata = case.runtime.metadata
+    if (any(declared_field(metadata, name).value_or("") == ProvenanceTier.DIAGNOSTIC_UNSEALED
+            for name in ("provenance_tier", "admission_mode", "stage_e_admission_mode"))
+            or declared_field(metadata, "production_prediction").value_or(True) is False
+            or declared_field(metadata, "diagnostic_mode").value_or(False) is True):
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")

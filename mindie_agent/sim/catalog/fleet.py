@@ -32,15 +32,19 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from itertools import pairwise
 from typing import Literal, TypeAlias
 
 from mindie_agent.sim.catalog.config import (
     _float,
     _int,
+    _language_model_only,
+    _profile,
     _required_int,
+    _with_language_model_scope,
     config_mapping,
     config_sequence,
     flatten_config,
@@ -87,6 +91,7 @@ FLEET_CATALOG_ENTRIES: dict[str, str] = {
 
 CORE_CATALOG_ENTRIES: dict[str, str] = {
     "llama-3.1-8b": "llama-3.1-8b.json", "glm-4.5": "glm-4.5.json", "minimax-m2": "minimax-m2.json",
+    "glm-4.6": "glm-4.6.json", "glm-4.7": "glm-4.7.json",
     "deepseek-v4-10t": "deepseek-v4-10t.json", "deepseek-v4-flash-0731": "deepseek-v4-flash-0731.json",
     "deepseek-v4-pro-0813": "deepseek-v4-pro-0813.json", "deepseek-v4.1-flash": "deepseek-v4.1-flash.json",
     "deepseek-v2-lite": "deepseek-v2-lite.json", "deepseek-v3.2-prune-3l": "deepseek-v3.2-prune-3l.json",
@@ -98,6 +103,8 @@ CORE_CATALOG_ENTRIES: dict[str, str] = {
     "kimi-k2": "kimi-k2.json", "kimi-k2-thinking": "kimi-k2-thinking.json", "kimi-k2.5": "kimi-k2.5.json",
     "kimi-k2.6": "kimi-k2.6.json",
     "qwen3-30b-a3b": "qwen3-30b-a3b.json", "qwen3-32b": "qwen3-32b.json",
+    "qwen2.5-vl-72b": "qwen2.5-vl-72b.json", "qwen3-0.6b": "qwen3-0.6b.json",
+    "qwen4-35b-a3b": "qwen4-35b-a3b.json",
     "qwen3-235b-a22b": "qwen3-235b-a22b.json", "qwen3-next-80b-a3b": "qwen3-next-80b-a3b.json",
     "qwen3.5-27b": "qwen3.5-27b.json", "qwen3.5-35b-a3b": "qwen3.5-35b-a3b.json",
     "qwen3.5-122b-a10b": "qwen3.5-122b-a10b.json",
@@ -127,6 +134,7 @@ FLEET_MODEL_ALIASES: dict[str, str] = {
     "minimax_m3": "minimax-m3", "MiniMax-M3": "minimax-m3",
     "MiniMax-M3-VL": "minimax-m3", "MiniMax-M3-MXFP8": "minimax-m3",
     "minimax-m3-mxfp8": "minimax-m3", "minimax_m31_flash": "minimax-m3.1-flash",
+    "minimax-m3.1": "minimax-m3.1-flash",
     "minimax-m31-flash": "minimax-m3.1-flash", "minimax_m3_1_flash": "minimax-m3.1-flash",
     "MiniMax-M3.1-Flash": "minimax-m3.1-flash", "MiniMax-M3.1-Flash-BF16": "minimax-m3.1-flash",
     "Minimax-M3.1-Flash-w8a8-mxfp8": "minimax-m3.1-flash", "MiniMax-M3.1-Flash-w8a8-mxfp8": "minimax-m3.1-flash",
@@ -153,6 +161,12 @@ FLEET_MODEL_ALIASES: dict[str, str] = {
     "Qwen3.8-Flash-Next-w4a8-mxfp": "qwen3.8-flash-next", "qwen3.8-flash-next-w8a8-mtp": "qwen3.8-flash-next",
     "qwen3.8-flash-next-w4a8": "qwen3.8-flash-next", "qwen3.8-flash-next-w4a8-mxfp": "qwen3.8-flash-next",
     "qwen38-flash-next-mxfp8": "qwen3.8-flash-next", "qwen38-flash-next-mxfp4": "qwen3.8-flash-next",
+    "qwen3-next": "qwen3-next-80b-a3b", "qwen3.6": "qwen3.6-35b-a3b",
+    "qwen3.8-24t": "qwen3.8-2.4t-a95b",
+    "qwen4-exp-48l": "qwen3.8-flash-next", "qwen4-exp": "qwen3.8-flash-next",
+    "qwen4-exp-flash-next": "qwen3.8-flash-next",
+    "qwen4-moe": "qwen4-35b-a3b", "qwen4_moe": "qwen4-35b-a3b",
+    "qwen2.5-vl-72b-instruct": "qwen2.5-vl-72b",
     # Step-5-Preview.
     "step5_preview": "step-5-preview", "step5-preview": "step-5-preview",
     "Step-5-Preview": "step-5-preview", "Step-5-Preview-BF16": "step-5-preview",
@@ -291,7 +305,7 @@ def _model(key: str, family: str, config: Mapping[str, JsonValue], c: Mapping[st
         state_bytes_per_request=float(sum(p.state_bytes_total for p in plans)),
         catalog_facts=tuple(sorted(model_facts)), metadata=metadata,
     )
-    return _finish(model, model_facts)
+    return model
 
 
 def _gemma4(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
@@ -767,54 +781,37 @@ def _step5_auxiliary(c: Mapping[str, JsonValue], plans: Sequence[LayerPlan], *, 
     return Slot.of(AuxiliarySpec(mtp=Slot.of(spec)))
 
 
-_SANDWICH_SLIDING_SCHEMA_KEYS = frozenset({
-    "global_head_dim", "attention_k_eq_v", "enable_moe_block",
-    "num_kv_shared_layers", "hidden_size_per_layer_input",
-    "use_double_wide_mlp", "num_global_key_value_heads",
-    "top_k_experts", "vocab_size_per_layer_input",
-    "hidden_activation", "final_logit_softcapping",
-})
-_REGION_SPARSE_SCHEDULE_KEYS = frozenset({
-    "sparse_config", "use_head_wise_attn_gate", "swiglu_limits",
-    "swiglu_limits_shared", "moe_layer_list", "moe_layers_enum",
-    "use_moe", "moe_num_experts", "moe_top_k", "num_attention_groups",
-    "need_fp32_gate", "use_moe_router_bias", "moe_router_scaling_factor",
-    "share_expert_dim", "head_dim_full_attention", "head_dim_sliding_attention",
-    "num_sliding_attention_heads", "partial_rotary_factors",
-    "att_impl_type", "attention_other_setting", "yarn_only_types",
-})
-_SANDWICH_WIDE_HEAD_DIM_MIN = 256
-_SANDWICH_SLIDING_WINDOW_MIN = 1024
+class _FleetProfile(StrEnum):
+    PER_LAYER_EMBEDDING = "gemma4"
+    HYBRID_SPARSE_ATTENTION = "minimax_m3"
+    ATTENTION_RESIDUAL = "step5"
 
 
-def build_fleet_model(key: str, config: Mapping[str, JsonValue], family: str = "") -> ModelSpec:
-    """Lower a fleet HF config through the native structural adapter."""
-    del family
+_FLEET_BUILDERS: dict[_FleetProfile, Callable[[str, Mapping[str, JsonValue]], ModelSpec]] = {
+    _FleetProfile.PER_LAYER_EMBEDDING: _gemma4,
+    _FleetProfile.HYBRID_SPARSE_ATTENTION: _minimax_m3,
+    _FleetProfile.ATTENTION_RESIDUAL: _step5,
+}
+
+
+def build_fleet_model(
+    key: str, config: Mapping[str, JsonValue], family: str = "", *,
+    language_model_only: bool = False,
+) -> ModelSpec:
+    """Lower a fleet HF config through its declared architecture adapter."""
     c, _, _ = flatten_config(config)
-    layer_types = config_sequence(c.get("layer_types", JsonNull.NULL), "layer_types")
-    if (
-        not layer_types
-        or "sparse_attention_config" in c
-        or "num_mtp_modules" in c
-        or str(c.get("hidden_act", "")).strip().lower() == "swigluoai"
-    ):
-        return _minimax_m3(key, config)
-    if any(field in c for field in _SANDWICH_SLIDING_SCHEMA_KEYS):
-        return _gemma4(key, config)
-    if any(field in c for field in _REGION_SPARSE_SCHEDULE_KEYS):
-        return _step5(key, config)
-    act = str(c.get("hidden_act") or c.get("hidden_activation") or "").strip().lower()
-    if "gelu" in act:
-        return _gemma4(key, config)
-    if "silu" in act:
-        return _step5(key, config)
-    if "sliding_attention" in (str(v) for v in layer_types):
-        declared_window = _int(c, "sliding_window")
-        if declared_window >= _SANDWICH_SLIDING_WINDOW_MIN or (
-            declared_window == 0 and _int(c, "head_dim") >= _SANDWICH_WIDE_HEAD_DIM_MIN
-        ):
-            return _gemma4(key, config)
-    return _step5(key, config)
+    profile = _profile(config, c)
+    if family and family != profile:
+        raise ModelingError(f"model_catalog_profile_mismatch:{family}:{profile}")
+    try:
+        structural_profile = _FleetProfile(profile)
+    except ValueError as exc:
+        raise ModelingError(f"model_catalog_profile_unsupported:{profile}") from exc
+    builder = _FLEET_BUILDERS[structural_profile]
+    model = builder(key, config)
+    scoped = _with_language_model_scope(model, _language_model_only(config, language_model_only))
+    return _finish(scoped, scoped.catalog_facts)
+
 
 # INV-REDUCED-HOMOMORPHISM. Vertices are typed at the joint layer-motif abstraction.
 StageTaggedMotif: TypeAlias = tuple[int, str]

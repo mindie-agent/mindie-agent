@@ -23,11 +23,10 @@ from typing import (
     SupportsIndex,
 )
 
-from mindie_agent.sim.catalog.attention_common import comm_op
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.ops import barrier_op, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, SymbolName
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
@@ -55,6 +54,7 @@ from mindie_agent.sim.prediction.frontend.expert_overlap import (
     down_overlap_columns,
     overlap_row_cut,
 )
+from mindie_agent.sim.prediction.frontend.local_expert_reduce import ssa_logical_role
 from mindie_agent.sim.prediction.frontend.moe_caller_plan import (
     ALLGATHER_KIND,
     ALLTOALL_KIND,
@@ -63,6 +63,7 @@ from mindie_agent.sim.prediction.frontend.moe_caller_plan import (
 from mindie_agent.sim.prediction.frontend.moe_caller_plan import MC2_PARTITION_KIND as KIND
 from mindie_agent.sim.prediction.frontend.moe_transport_config import allgather_input_quantization
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import RoutingPolicy
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -249,7 +250,12 @@ class _MoeTokenPartition:
             ))
             logits_id = cast_id
         def view(suffix: str, dependency: str, columns: int, element_dtype: str) -> OpSpec:
-            if self.allocated_rows != self.full_rows:
+            dtype_code = parse_dtype_code(element_dtype)
+            padded = self.allocated_rows != self.full_rows
+            builder = LogicalGraphBuilder(
+                layer_idx=layer, role=ssa_logical_role(phase), stage=stage, requests=requests,
+            )
+            if padded:
                 # Source revisions use either a persistent zero tensor or
                 # functional padding. Only concatenation reads the zero rows;
                 # functional padding zero-initializes the full allocation and
@@ -275,65 +281,83 @@ class _MoeTokenPartition:
                     ),
                 ))
                 dependency = pad_id
-            return replace(barrier_op(
-                op_id=prefix + suffix, deps=(dependency,), stage=stage, layer=layer,
-                requests=requests, phase=phase, recipe=f"{self.caller}_tp_token_view",
-                shape=(self.local_rows, columns),
-                sharding=self._sharding(),
-                execution=self._execution(),
-                ports=OpPortContract(
-                    materialization=Slot.of("view"), input_shape=Slot.of((self.allocated_rows, columns)),
-                    output_shape=Slot.of((self.local_rows, columns)),
+            src_val = builder.input("x", (self.allocated_rows, columns), dtype_code, producer=NodeId(dependency))
+            sliced = builder.narrow(src_val, axis=0, start=0, length=self.local_rows)
+            builder.materialize_view(sliced, name=prefix + suffix, recipe=f"{self.caller}_tp_token_view")
+            (bridged_view,) = builder.emit_op_spec_bridge()
+            return replace(
+                bridged_view, phase=phase, family="tensor_view", dtype=element_dtype,
+                sharding=self._sharding(), execution=self._execution(),
+                ports=replace(
+                    bridged_view.ports, materialization=Slot.of("view"), input_bindings=EMPTY_SLOT,
+                    tensor_inputs=(), tensor_outputs=(), materialized=EMPTY_SLOT,
+                    affine_realizations=bridged_view.ports.affine_realizations if padded else (),
                 ),
-            ), family="tensor_view", dtype=element_dtype)
-        hidden = view(f".{self.caller}_input_view", input_id, width, dtype)
+            )
+        activations = view(f".{self.caller}_input_view", input_id, width, dtype)
         logits = view(f".{self.caller}_logits_view", logits_id, experts, resolved_logits_dtype)
-        return (*prepared, hidden, logits)
+        return (*prepared, activations, logits)
 
     def finalize(
         self, *, prefix: str, source: str, width: int, stage: int, layer: int,
         requests: tuple[str, ...], phase: str, dtype: str,
     ) -> tuple[OpSpec, ...]:
         local_bytes = self.local_rows * width * dtype_bytes(dtype)
-        gathered = comm_op(
-            op_id=prefix + f".{self.caller}_tp_gather", deps=(source,), stage=stage, layer=layer,
-            requests=requests, phase=phase, family="allgather", recipe="ring_allgather",
-            link_bytes=(self.tp - 1) * local_bytes, dtype=dtype,
-            shape=(self.allocated_rows, width),
-            sharding=self._sharding(gathered=True), execution=self._execution(),
-            ports=OpPortContract(
-                input_shape=Slot.of((self.local_rows, width)), output_shape=Slot.of((self.allocated_rows, width)),
-            ),
+        dtype_code = parse_dtype_code(dtype)
+        builder = LogicalGraphBuilder(
+            prefix=prefix, layer_idx=layer, role=ssa_logical_role(phase), stage=stage, requests=requests,
         )
-        if self.gather_output_materialization == "view":
+        src_val = builder.input("x", (self.local_rows, width), dtype_code, producer=NodeId(source))
+        gathered_val = builder.collective(
+            src_val, kind="allgather", axis="tp", group_size=self.tp, dim=0,
+            name=f"{self.caller}_tp_gather", recipe="ring_allgather",
+        )
+        base_sharding = self._sharding(gathered=True)
+        gather_sharding = replace(
+            base_sharding, comm_axis=Slot.of(AxisName("tp_sp")), comm_group_size=Slot.of(self.tp),
+        )
+        use_rank_materialization = self.gather_output_materialization != "view" and bool(local_bytes)
+        if use_rank_materialization:
+            # Some callers materialize each gathered rank slice via affine dense_copy.
+            for rank in range(self.tp):
+                rank_slice = builder.narrow(
+                    gathered_val, axis=0, start=rank * self.local_rows, length=self.local_rows,
+                )
+                builder.materialize_view(
+                    rank_slice, name=f"{self.caller}_gather_copy{rank}", recipe="tensor_copy",
+                )
+        bridged = builder.emit_op_spec_bridge()
+        bridged_gather = bridged[0]
+        gathered = replace(
+            bridged_gather, phase=phase, dtype=dtype,
+            sharding=gather_sharding, execution=self._execution(),
+            ports=replace(bridged_gather.ports, input_bindings=EMPTY_SLOT, tensor_inputs=(), tensor_outputs=()),
+        )
+        if not use_rank_materialization:
             return self._trim((gathered,), prefix, width, stage, layer, requests, phase, dtype)
-        # Some callers materialize each gathered rank slice. The capture-backed
-        # choice is explicit; no batch threshold or hidden copy multiplier.
-        copies = tuple(vector_op(
-            op_id=prefix + f".{self.caller}_gather_copy{rank}", deps=(gathered.op_id,),
-            stage=stage, layer=layer, requests=requests, phase=phase, dtype=dtype,
-            family="tensor_materialization", recipe="tensor_copy",
-            elements=self.local_rows * width, ops_per_element=0,
-            shape=Slot.of((self.local_rows, width)), read_bytes_override=Slot.of(local_bytes),
-            write_bytes_override=Slot.of(local_bytes),
-            sharding=self._sharding(gathered=True),
-            execution=self._execution(kernel="TensorMove", vector=True),
-            ports=OpPortContract(
-                output_layout=Slot.of(TensorLayoutDeclaration(
-                    shape=Slot.of((self.local_rows, width)), format="ND",
-                )),
-                source_layout=Slot.of(TensorLayoutDeclaration(
-                    shape=Slot.of((self.local_rows, width)), strides=(width, 1),
-                    storage_shape=Slot.of((self.allocated_rows, width)), offset=rank * self.local_rows * width,
-                    format="ND",
-                )),
-            ))
-            for rank in range(self.tp))
+        # Keep family="view", zero HBM/MTE bytes, and materialized=False so only
+        # the affine dense_copy TensorMove transfers execute (zero double emission).
+        copies = tuple(
+            replace(
+                bridged_rank_op, phase=phase, dtype=dtype,
+                sharding=base_sharding, execution=self._execution(vector=True),
+                ports=replace(
+                    bridged_rank_op.ports, input_bindings=EMPTY_SLOT, tensor_inputs=(), tensor_outputs=(),
+                    source_output=Slot.of(PortName("output")),
+                    output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of((self.local_rows, width)), format="ND")),
+                    affine_realizations=tuple(
+                        replace(realization, intent="dense_copy")
+                        for realization in bridged_rank_op.ports.affine_realizations
+                    ),
+                ),
+            )
+            for bridged_rank_op in bridged[1:]
+        )
         complete = replace(barrier_op(
             op_id=prefix + f".{self.caller}_gather_complete", deps=tuple(op.op_id for op in copies),
             stage=stage, layer=layer, requests=requests, phase=phase,
             recipe=f"{self.caller}_gather_copies_complete", shape=(self.allocated_rows, width),
-            sharding=self._sharding(gathered=True), execution=self._execution()), dtype=dtype)
+            sharding=base_sharding, execution=self._execution()), dtype=dtype)
         return self._trim((gathered, *copies, complete), prefix, width,
                           stage, layer, requests, phase, dtype)
 
@@ -343,17 +367,25 @@ class _MoeTokenPartition:
     ) -> tuple[OpSpec, ...]:
         if self.allocated_rows == self.full_rows:
             return ops
-        trimmed = replace(barrier_op(
-            op_id=prefix + f".{self.caller}_output_trim", deps=(ops[-1].op_id,),
-            stage=stage, layer=layer, requests=requests, phase=phase,
-            recipe=f"{self.caller}_tp_output_view", shape=(self.full_rows, width),
-            sharding=self._sharding(gathered=True),
-            execution=self._execution(),
-            ports=OpPortContract(
-                materialization=Slot.of("view"), input_shape=Slot.of((self.allocated_rows, width)),
-                output_shape=Slot.of((self.full_rows, width)),
+        dtype_code = parse_dtype_code(dtype)
+        builder = LogicalGraphBuilder(
+            prefix=prefix, layer_idx=layer, role=ssa_logical_role(phase), stage=stage, requests=requests,
+        )
+        src_val = builder.input("x", (self.allocated_rows, width), dtype_code, producer=NodeId(ops[-1].op_id))
+        sliced = builder.narrow(src_val, axis=0, start=0, length=self.full_rows)
+        builder.materialize_view(
+            sliced, name=f"{self.caller}_output_trim", recipe=f"{self.caller}_tp_output_view",
+        )
+        (bridged_trim,) = builder.emit_op_spec_bridge()
+        trimmed = replace(
+            bridged_trim, phase=phase, family="tensor_view", dtype=dtype,
+            sharding=self._sharding(gathered=True), execution=self._execution(),
+            ports=replace(
+                bridged_trim.ports, materialization=Slot.of("view"), input_bindings=EMPTY_SLOT,
+                tensor_inputs=(), tensor_outputs=(), materialized=EMPTY_SLOT,
+                affine_realizations=bridged_trim.ports.affine_realizations if ops[-1].family != "barrier" else (),
             ),
-        ), family="tensor_view", dtype=dtype)
+        )
         return (*ops, trimmed)
 
     def expected_traffic(self, top_k: int) -> _MaskedSourceTraffic | None:
@@ -491,9 +523,8 @@ def select_token_partition(
             or (sequence_plan is not None and sequence_plan.applies_to_moe) or reduce_after_join
             or runtime.moe_recipe != "alltoall"):
         raise ModelingError("mc2_tp_slice_requires_dp1_ep_equals_tp_without_sequence_parallel")
-    if (plan.expert_latent_size not in (0, None, model.hidden_size)
-            or (kind == KIND and kernels.get("moe_transport"))):
-        raise ModelingError("mc2_tp_slice_requires_direct_hidden_rows_without_separate_transport")
+    if kind == KIND and kernels.get("moe_transport"):
+        raise ModelingError("mc2_tp_slice_disallows_separate_transport")
     padding = raw.get("padding", "none")
     padding_implementation = raw.get("padding_implementation", "concat")
     if padding_implementation not in {"concat", "pad_v3"}:

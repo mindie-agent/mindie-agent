@@ -16,6 +16,7 @@ from random import Random
 from typing import get_args, get_type_hints
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import logical_graph, op_semantics
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, canonical_sha256
@@ -58,6 +59,8 @@ from mindie_agent.sim.schema import operators
 from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.structure_native import StructureOperator
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 REDUCTION = ReductionTreeSpec(
     (-1,), ReductionOrderKind.PAIRWISE_TREE, 1, DTypeCode.FP32,
@@ -228,9 +231,9 @@ def test_evaluated_plans_carry_family_specific_algebra(model, sku, phase, tp, pr
     }
     if proposals:
         options.update(spec_method="mtp", mtp_acceptance_length=1.5)
-    case = compose_case(model, sku, options=options)
+    case = compose_case(model, sku, options={"admission_mode": _PROBE, **options})
     request = StepRequest(
-        phase, tokens=32 if phase == "prefill" else 1 + proposals,
+        phase, admission_mode=_PROBE, tokens=32 if phase == "prefill" else 1 + proposals,
         context=0 if phase == "prefill" else 32, scope="model",
     )
     spine = CanonicalOriginSpine(case)

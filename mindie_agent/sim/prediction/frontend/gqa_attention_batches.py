@@ -17,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindie_agent.sim.catalog.context_parallel import owned_positions
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, PagedAttentionParams
 from mindie_agent.sim.ir.op_contracts import (
@@ -55,7 +56,6 @@ from mindie_agent.sim.prediction.frontend.gqa_request_geometry import (
     _gqa_rank_work,
 )
 from mindie_agent.sim.prediction.frontend.gqa_sparse_attention import _emit_qsa_fia_group
-from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.catalog.cache_format import CacheFormat
@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.stack import StackPairs
@@ -270,7 +271,8 @@ def _bind_dense_fia_prefill_op(
             head_dim=contract.head_dim, v_head_dim=contract.v_head_dim, sequences=contract.sequences,
             causal=contract.causal, kv_layout="TND" if kv_layout == "TND" else "PA_BSND",
             return_lse=contract.return_lse,
-            kv_dtype=fia_dtype, query_dtype=fia_dtype, output_dtype=fia_dtype,
+            kv_dtype=parse_dtype_code(fia_dtype), query_dtype=parse_dtype_code(fia_dtype),
+            output_dtype=parse_dtype_code(fia_dtype),
             paged=Slot.of(PagedAttentionParams(page_size=contract.block_size, block_table=block_table))
             if block_table else EMPTY_SLOT,
         ),
@@ -283,23 +285,23 @@ def _bind_dense_fia_prefill_op(
     certified = base_execution.memory.cert_hbm_bytes
     returns = tuple({ret: None for ret in (*base_op.returns, *fia_op.returns)})
     return replace(
-        fia_op,
+        base_op,
+        phase=fia_op.phase,
         recipe=RECIPE_BY_ABI[FIA_ABI],
-        semantic_shape=base_op.semantic_shape,
-        local_shape=base_op.local_shape,
-        padded_shape=base_op.padded_shape,
-        launch_shape=base_op.launch_shape,
+        dtype=fia_op.dtype,
+        layout=fia_op.layout,
+        source_boundary=fia_op.source_boundary,
+        precision_abi=fia_op.precision_abi,
         flops=fia_op.flops,
+        matrix_flops_typed=fia_op.matrix_flops_typed,
         vector_ops=fia_op.vector_ops,
         hbm_bytes=bound_hbm,
         mte2_bytes=max(float(fia_op.mte2_bytes), float(base_op.mte2_bytes)),
         mte3_bytes=float(fia_op.mte3_bytes),
         returns=returns,
-        stream=base_op.stream,
-        ports=base_op.ports,
-        capture=base_op.capture,
-        sharding=base_op.sharding,
-        provenance=base_op.provenance,
+        quant=fia_op.quant,
+        semantics=fia_op.semantics,
+        notes=fia_op.notes,
         execution=replace(
             base_execution,
             attention=replace(base_execution.attention, attention_contract=Slot.of(native)),

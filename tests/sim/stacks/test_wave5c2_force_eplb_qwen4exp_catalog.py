@@ -13,9 +13,11 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import pairwise, product
+from platform import machine
 
 import pytest
 from mindie_agent.contracts.ir.capability import QualificationContext
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case, evaluate_step
 from mindie_agent.sim.catalog.fleet import (
     build_fleet_model,
@@ -62,6 +64,8 @@ from mindie_agent.sim.stacks.registry import RuntimeStackRegistry
 from mindie_agent.sim.stacks.vllm_ascend import capability_catalog as ascend_catalog
 from mindie_agent.sim.stacks.vllm_ascend.adapter import VllmAscendStackAdapter
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _A3 = "Ascend910_9362"
 _A3_9382 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
@@ -70,8 +74,8 @@ _QWEN4 = "qwen3.8-flash-next"
 
 
 def test_feature_composition_exact_rational_and_adverse_witnesses():
-    case = compose_case(_QWEN3, _A3, options={"layers": 1})
-    env = CanonicalOriginSpine(case).resolve_environment(StepRequest("decode", context=16))
+    case = compose_case(_QWEN3, _A3, options={"admission_mode": _PROBE, "layers": 1})
+    env = CanonicalOriginSpine(case).resolve_environment(StepRequest("decode", context=16, admission_mode=_PROBE))
     pred = (
         FeaturePredecessor(0, 1, "data"), FeaturePredecessor(0, 1, "effect"),
         FeaturePredecessor(0, 1, "fifo"), FeaturePredecessor(1, 0, "arbitration", 1),
@@ -141,6 +145,7 @@ def test_feature_diagnostics_and_bindings_are_input_order_invariant():
     assert select(bindings, **kwargs) == select(bindings[::-1], **kwargs)
 
 
+_ARM64 = machine().lower() in {"aarch64", "arm64"}
 _FROZEN_WORKLOADS = (
     ("a3_9382_qwen3_30b_a3b_forced_lb_aclgraph", "dp1_tp2_ep2_eager", "decode_c1_p256_o32", _A3_9382, 1, 2, 2, 1, 256),
     ("a3_9382_qwen3_30b_a3b_forced_lb_aclgraph", "dp1_tp2_ep2_eager", "decode_c4_p512_o32", _A3_9382, 1, 2, 2, 4, 512),
@@ -185,17 +190,24 @@ def _physical_routing(evaluation):
 
 @pytest.mark.parametrize("eager", [{"raw_eager": True}, {"feature_track": "eager"}], ids=("raw_eager", "feature_track"))
 @pytest.mark.parametrize("hw,dp,tp,ep,concurrency,prompt", [
-    pytest.param(*row[3:], id="::".join(row[:3])) for row in _FROZEN_WORKLOADS
+    pytest.param(
+        *row[3:],
+        id="::".join(row[:3]),
+        marks=pytest.mark.case_timeout(60) if _ARM64 and row[1] == "dp4_tp1_ep4_eager" else (),
+    )
+    for row in _FROZEN_WORKLOADS
 ])
 def test_all_frozen_force_eplb_eager_ids(hw, dp, tp, ep, concurrency, prompt, eager):
     case = compose_case(_QWEN3, hw, options={
+        "admission_mode": _PROBE,
         "dp": dp, "tp": tp, "ep": ep, "prompt_tokens": prompt, "output_tokens": 32,
         "concurrency": concurrency, "enable_force_eplb": True, **eager,
     })
     layer = case.model.layer_plans[0]
     assert declared_field(case.runtime.metadata, "moe_comm_mode").value == "mc2"
-    request = StepRequest("decode", tokens=1, context=prompt, sequences=(concurrency // dp,) * dp, scope="model")
+    request = StepRequest("decode", tokens=1, context=prompt, sequences=(concurrency // dp,) * dp, scope="model", admission_mode=_PROBE)
     evaluation = evaluate_step(case, request)
+    assert evaluation.admission_mode == _PROBE
     assert evaluation.span_ms > 0
     routed = _physical_routing(evaluation)
     assert routed
@@ -228,6 +240,7 @@ def test_all_frozen_force_eplb_eager_ids(hw, dp, tp, ep, concurrency, prompt, ea
 
 def test_p4_b_composes_force_eplb_across_pipeline_stages():
     case = compose_case(_QWEN3, _A3, options={
+        "admission_mode": _PROBE,
         "dp": 1, "tp": 2, "ep": 2, "pp": 2, "enable_force_eplb": True,
         "graph_capture_mode": "decode_only_graph_capture", "prompt_tokens": 512,
         "output_tokens": 32, "concurrency": 4,
@@ -238,6 +251,7 @@ def test_p4_b_composes_force_eplb_across_pipeline_stages():
 
 def test_force_eplb_explicit_allgather():
     case = compose_case(_QWEN3, _A3, options={
+        "admission_mode": _PROBE,
         "dp": 2, "ep": 2, "layers": 1, "enable_force_eplb": True,
         "raw_eager": True, "moe_comm_mode": "allgather",
     })
@@ -245,7 +259,7 @@ def test_force_eplb_explicit_allgather():
     source = select_realization(case.runtime, case.model.layer_plans[0], phase="decode", tokens=1, valid_tokens=1)
     assert isinstance(source, SourceForceEplb)
     assert source.transport == source.caller_mode == "allgather"
-    result = evaluate_step(case, StepRequest("decode", context=256, sequences=(2, 2), scope="model"))
+    result = evaluate_step(case, StepRequest("decode", context=256, sequences=(2, 2), scope="model", admission_mode=_PROBE))
     assert _physical_routing(result)
     symbols = {kernel.abi_binding.aclnn_symbol for _, group in result.physical_plan.kernels_by_rank for kernel in group}
     assert {"HcclAllGather", "aclnnMoeInitRoutingV3", "aclnnMoeTokenUnpermute", "HcclReduceScatter"} <= symbols
@@ -258,21 +272,22 @@ def test_a5_force_eplb_dp_ep_communicator():
         "graph_capture_mode": "decode_only_graph_capture", "concurrency": 8,
         "prompt_tokens": 4096, "output_tokens": 32,
     }
-    case = compose_case("deepseek-v4.1-flash", _A5, options=options)
+    case = compose_case("deepseek-v4.1-flash", _A5, options={**options, "admission_mode": _PROBE})
     assert declared_field(case.runtime.metadata, "force_eplb_mode").value == "dp_ep"
     assert declared_field(case.runtime.metadata, "force_eplb_transport").value == "mc2"
     with pytest.raises(ModelingError, match="force_eplb_requires_compatible_communicator"):
-        compose_case("deepseek-v4.1-flash", _A5, options={**options, "ep": 1})
+        compose_case("deepseek-v4.1-flash", _A5, options={"admission_mode": _PROBE, **options, "ep": 1})
 
 
 def test_a5_force_eplb_mtp_draft_uses_ordinary_routing():
     case = compose_case("deepseek-v3.2", _A5, options={
+        "admission_mode": _PROBE,
         "dp": 1, "tp": 8, "ep": 8, "quant": "fp8", "layers": 16, "enable_force_eplb": True,
         "graph_capture_mode": "decode_only_graph_capture", "spec_method": "mtp",
         "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.0, "concurrency": 4,
         "prompt_tokens": 512, "output_tokens": 32,
     })
-    result = evaluate_step(case, StepRequest("decode", 4, 512, 4, scope="model"))
+    result = evaluate_step(case, StepRequest("decode", 4, 512, 4, scope="model", admission_mode=_PROBE))
     routed = _physical_routing(result)
     assert any(row.occurrence.op_id.startswith("draft") for row in result.operators)
     forced = [row for row, ledger in routed if ledger.basis == "source_force_eplb_masked_integer_counts"]
@@ -281,11 +296,12 @@ def test_a5_force_eplb_mtp_draft_uses_ordinary_routing():
 
 def test_pipeline_mtp_proposal_transfer_is_a_component_exit():
     case = compose_case("deepseek-v3.2", _A3, options={
+        "admission_mode": _PROBE,
         "dp": 2, "tp": 4, "ep": 8, "pp": 2, "quant": "w8a8", "layers": 4, "spec_method": "mtp",
         "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.0, "concurrency": 4,
         "prompt_tokens": 512, "output_tokens": 32,
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 4, 512, 4, scope="model"))
+    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 4, 512, 4, scope="model", admission_mode=_PROBE))
     graph = invocation.logical_graph
     transfers = [(rank, node) for rank, nodes in graph.nodes_by_rank for node in nodes
                  if node.op_id == "draft_proposal_transfer"]
@@ -302,7 +318,7 @@ def test_pipeline_mtp_proposal_transfer_is_a_component_exit():
     ((1, 2), (1, 2), (2, 1)),
 ])
 def test_force_eplb_rotated_loads(allocated, valid, expected):
-    case = compose_case(_QWEN3, _A3, options={"dp": 2, "ep": 2, "enable_force_eplb": True, "raw_eager": True})
+    case = compose_case(_QWEN3, _A3, options={"admission_mode": _PROBE, "dp": 2, "ep": 2, "enable_force_eplb": True, "raw_eager": True})
     layer = replace(case.model.layer_plans[0], num_experts=4, top_k=1)
     source = select_realization(case.runtime, layer, phase="decode", tokens=1, valid_tokens=1,
                                 source_geometry=_Geometry(allocated, valid))
@@ -318,13 +334,14 @@ def test_force_eplb_pgf_and_transport_controls():
     peak = Fraction(sum(max(Counter(pair).values()) for pair in choices), len(choices))
     assert independent_topk_peak((2, 2), 2, 1) == peak == Fraction(3, 2)
     with pytest.raises(ModelingError, match="requires_compatible_communicator"):
-        compose_case(_QWEN3, _A3, options={"ep": 1, "raw_eager": True, "enable_force_eplb": True})
+        compose_case(_QWEN3, _A3, options={"admission_mode": _PROBE, "ep": 1, "raw_eager": True, "enable_force_eplb": True})
     case = compose_case(_QWEN3, _A3, options={
+        "admission_mode": _PROBE,
         "dp": 2, "ep": 2, "layers": 1, "enable_force_eplb": True, "feature_track": "eager", "moe_comm_mode": "alltoall",
     })
     source = select_realization(case.runtime, case.model.layer_plans[0], phase="decode", tokens=1, valid_tokens=1)
     assert isinstance(source, SourceForceEplb) and source.transport == source.caller_mode == "alltoall"
-    request = StepRequest("decode", context=256, sequences=(2, 2), scope="model")
+    request = StepRequest("decode", context=256, sequences=(2, 2), scope="model", admission_mode=_PROBE)
     result = evaluate_step(case, request)
     assert _physical_routing(result)
     assert any("alltoall" in row.family for row in result.operators)
@@ -347,11 +364,12 @@ def test_force_eplb_pgf_and_transport_controls():
                          ids=("ngram_spec3_acc2", "mtp_spec3_acc2"))
 def test_qwen4_exp_selector_and_step_evidence(hardware, method, selector):
     case = compose_case(_QWEN4, hardware, options={
+        "admission_mode": _PROBE,
         "tp": 4, "ep": 4, "pcp": 1, "dcp": 1, "spec_method": method,
         "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2, "sparse_kv_offload": False,
         "enable_force_eplb": True,
     })
-    request = StepRequest("decode", scope="model", requests=(RequestView("r", 4, 256, True, "decode", draft_proposal_tokens=3),))
+    request = StepRequest("decode", scope="model", requests=(RequestView("r", 4, 256, True, "decode", draft_proposal_tokens=3),), admission_mode=_PROBE)
     plan = CanonicalOriginSpine(case).resolve_environment(request).qwen4_exp_length_sync.value
     assert plan.effective_selector is selector and plan.init_sync_required is selector
     assert plan.steady_copy_and_wait is not selector
@@ -379,7 +397,7 @@ def test_qwen4_exp_selector_and_step_evidence(hardware, method, selector):
 
 def test_qwen4_exp_memfabric_specific_negative():
     with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_requires_uncompressed_index_topk"):
-        compose_case(_QWEN4, _A3, options={"tp": 4, "ep": 4, "spec_method": "mtp", "mtp_proposal_tokens": 3,
+        compose_case(_QWEN4, _A3, options={"admission_mode": _PROBE, "tp": 4, "ep": 4, "spec_method": "mtp", "mtp_proposal_tokens": 3,
                                           "sparse_kv_offload": True})
 
 

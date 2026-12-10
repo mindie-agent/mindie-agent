@@ -25,7 +25,7 @@ from mindie_agent.sim.ir import (
     PrimitiveId,
     ResolvedHardwareEnv,
 )
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code, parse_weight_format
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -278,10 +278,11 @@ def _operand(
     dtype: str, layout: str, mx: bool, group_size: int, scale_bytes: int, *, nvfp4: bool
 ) -> PostLoadWeightABI:
     nz = layout in _NZ
+    weight_fmt = parse_weight_format(dtype)
     return PostLoadWeightABI(
         "matrix_operand",
-        dtype,
-        dtype,
+        weight_fmt,
+        weight_fmt,
         "FRACTAL_NZ" if nz else "ND",
         nz_m_align=_FRACTAL_NZ_M_ALIGN if nz else 1,
         nz_k_align=_FRACTAL_NZ_C0_BITS // _BITS[dtype] if nz else 1,
@@ -347,12 +348,15 @@ def _output(
         TensorPortContract(
             "output",
             "ND",
-            dtype,
+            parse_dtype_code(dtype),
             (rows, width),
             (rows, width),
             payload,
             payload,
-            ScalePlane(plane, "e8m0" if scale_shape else "", "", scale_shape, scale_bytes, _MX_GROUP if scale_shape else 0),
+            ScalePlane(
+                plane, DTypeCode.FP8_E8M0 if scale_shape else "", "",
+                scale_shape, scale_bytes, _MX_GROUP if scale_shape else 0,
+            ),
             quant_already_materialized=bool(mx.epilogue_quant_dtype),
         ),
     ), EMPTY_SLOT
@@ -531,17 +535,23 @@ def _read_access(
 def _panel_reads(
     rank: int, sector: int, burst: int, panel: _Panels, copy: PipeName, bypass: bool,
     payload_port: TensorPortContract | None, scale_port: TensorPortContract | None, *,
-    packed_scale: bool = False,
+    packed_scale: bool = False, scale_name: str,
 ) -> tuple[DirectionalHbmAccess, ...]:
     if not panel.requests or (payload_port is not None and payload_port.onchip_ub_resident):
         return ()
-    if panel.scales and (scale_port is not None or (packed_scale and payload_port is not None)):
-        payload = _Panels(panel.requests - panel.scales, panel.misses - panel.scale_misses, 0)
+    if panel.scales and (scale_port is not None or packed_scale or payload_port is not None):
         scales = _Panels(panel.scales, panel.scale_misses, 0)
+        scale_name = scale_port.port_name if scale_port is not None and not packed_scale else scale_name
+        scale = _read_access(rank, sector, burst, scales, copy, bypass, operand_port=Slot.of(PortName(scale_name)))
+        payload = _Panels(panel.requests - panel.scales, panel.misses - panel.scale_misses, 0)
+        data = _read_access(rank, sector, burst, payload, copy, bypass, operand_port=_operand_port(payload_port))
+        if scale_port is None and not packed_scale:
+            total = _read_access(rank, sector, burst, panel, copy, bypass, operand_port=data.operand_port)
+            data = replace(data, aligned_bytes=total.aligned_bytes - scale.aligned_bytes,
+                           hit_bytes=total.hit_bytes - scale.hit_bytes, miss_bytes=total.miss_bytes - scale.miss_bytes,
+                           dram_service_bytes=total.dram_service_bytes - scale.dram_service_bytes)
         return (
-            _read_access(rank, sector, burst, payload, copy, bypass, operand_port=_operand_port(payload_port)),
-            _read_access(rank, sector, burst, scales, copy, bypass,
-                         operand_port=EMPTY_SLOT if packed_scale else _operand_port(scale_port)),
+            data, scale,
         )
     return (_read_access(rank, sector, burst, panel, copy, bypass, operand_port=_operand_port(payload_port)),)
 
@@ -657,13 +667,20 @@ def _matrix_operand(
     if nvfp4:
         if dtype.lower() not in _NVFP4 | {"fp4_e2m1"}:
             raise ValueError("nvfp4_requires_fp4_e2m1")
-        dtype = "fp4_e2m1"
+        dtype = DTypeCode.FP4_E2M1
     mx_scaled = (
         mx_scaled or (native_mx and not scale_format and not group)
         or dtype in _MX_DTYPES or scale_format in _E8M0
         or (port is not None and port.scale_plane == "e8m0_block1x32")
     )
     scale_bytes = _SCALE_BYTES.get("int64" if packed_scale else scale_format, 0)
+    if port is not None and port.scales.packing == "scale_offset" and not packed_scale:
+        scale_bytes = port.scale_bytes // spec.n
+    elif (weight and spec.n and not packed_scale and not group and not spec.grouped.present
+          and port is not None and port.scale_plane == "per_channel_fp32" and len(port.scale_shape) == 3):
+        scale_bytes, remainder = divmod(port.scale_bytes, spec.n)
+        if remainder:
+            raise ModelingError("batched_weight_scale_channels_not_uniform")
     if not scale_bytes and pack == "per_token":
         scale_bytes = _SCALE_BYTES["fp32"]
     return _operand(dtype, layout, mx_scaled, group, scale_bytes, nvfp4=nvfp4)
@@ -691,19 +708,20 @@ def _quantized_ports(
     rows, width = prod(shape[:-1]), shape[-1]
     payload_bytes = _ceil(rows * width * _BITS[dtype], 8)
     plane: ScalePlaneKind
+    scale_dtype: DTypeCode
     if flat:
         scale_shape, scale_bytes = shape[:-1], rows * _SCALE_BYTES["fp32"]
-        plane, scale_dtype, group_size = "per_token_fp32", "fp32", width
+        plane, scale_dtype, group_size = "per_token_fp32", DTypeCode.FP32, width
     else:
         scale_shape = (*shape[:-1], _ceil(width, _MX_PAIR), 2)
         scale_bytes = prod(scale_shape)
-        plane, scale_dtype, group_size = "e8m0_block1x32", "e8m0", _MX_GROUP
+        plane, scale_dtype, group_size = "e8m0_block1x32", DTypeCode.FP8_E8M0, _MX_GROUP
     output = _port(op.output_ports, _OUTPUT_PORTS)
     scale = _port(op.output_ports, _OUTPUT_SCALES)
     if output is None:
         if op.output_ports:
             raise ValueError("mx_quantizer_output_port_required")
-        output = TensorPortContract("y", "ND", dtype, shape, shape, payload_bytes, payload_bytes)
+        output = TensorPortContract("y", "ND", parse_dtype_code(dtype), shape, shape, payload_bytes, payload_bytes)
     if scale is not None:
         shape_matches = prod(scale.logical_shape) == rows if flat else scale.logical_shape == scale_shape
         if not shape_matches or scale.physical_bytes < scale_bytes:
@@ -1077,11 +1095,11 @@ class MxQuantMatrix:
         burst = arch.hbm_burst_granule_bytes
         activation_reads = _panel_reads(
             rank, sector, burst, left, "mte2_aic", False,
-            activation_port, _port(op.input_ports, _ACTIVATION_SCALES),
+            activation_port, _port(op.input_ports, _ACTIVATION_SCALES), scale_name="scale_a",
         )
         weight_reads = _panel_reads(
             rank, sector, burst, right, weight_copy, spec.l2_weight_cache_disable,
-            weight_port, _port(op.input_ports, _WEIGHT_SCALES), packed_scale=prologue is not None,
+            weight_port, _port(op.input_ports, _WEIGHT_SCALES), scale_name="scale_b", packed_scale=prologue is not None,
         )
         accesses = activation_reads + weight_reads
         read = sum(int(access.dram_service_bytes) for access in accesses)

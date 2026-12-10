@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from mindie_agent.sim.catalog.attention_common import AttentionResult
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code, state_input_node_id
 from mindie_agent.sim.ir.domain_types import NodeId, PortName
 from mindie_agent.sim.ir.leaf_specs import (
     CausalConvParams,
@@ -183,9 +183,9 @@ KDA_DECAY_OPS = 5
 
 
 KDA_PRODUCT_COUNT = 2
-
-
 KDA_SOLVE_COST_EXPONENT: Final = 3
+
+
 
 
 FLOPS_PER_MAC = 2
@@ -249,19 +249,13 @@ GDN_CONV_UPDATE_TAP_OPS = 3
 BF16_BYTES = dtype_bytes("bf16")
 
 
-KDA_SCORE_GATE_OPS_PER_LANE = 3
-
-
-GDN_SCORE_EPILOGUE_OPS = 4
 
 
 KDA_SCORE_INPUT_TENSORS = 3
 
 
-TRIANGULAR_FLOP_COEFFICIENT = 2.0 / KDA_SOLVE_COST_EXPONENT
 
 
-KDA_SOLVE_OPS_PER_PAIR = 256
 
 
 KDA_SOLVE_BYTES_PER_PAIR = 32
@@ -291,9 +285,6 @@ KDA_HEAD_TILE_ALIGNMENT = 16
 KDA_VALUE_TILE_ALIGNMENT = 8
 
 
-KDA_BETA_ALIGN = 8
-
-
 KDA_SYNC_BUFFER_BYTES = 64
 
 
@@ -304,24 +295,6 @@ KDA_DECLARED_UB_BYTES = 253_952
 
 
 KDA_HOST_KEY_WORKSPACE_ROWS = 3
-
-
-KDA_GATE_QUEUE_OPS = 3
-
-
-KDA_SAFE_GATE_OPS = 7
-
-
-KDA_GATE_OPS = 4
-
-
-KDA_A_LOG_OPS = 3
-
-
-KDA_QK_PREP_OPS = 3
-
-
-KDA_QK_NORM_EXTRA_OPS = 6
 
 
 def emit_commit_op(
@@ -339,7 +312,7 @@ def emit_commit_op(
         input_version = f"{owner}:per_request[" + ",".join(f"{req}:v{ver}" for req, ver in versions) + "]"
     publications = tuple((view.request_id, view.previous_state_publication)
                          for view in verify if view.previous_state_publication)
-    dependencies = tuple(dict.fromkeys((f"state_input.{pub}" for _, pub in publications), False))
+    dependencies = tuple(dict.fromkeys((state_input_node_id(pub).value for _, pub in publications), False))
     scan_op = b.ops[-1]
     if scan_op.op_id != scan:
         raise ModelingError(f"recover_ssm_scan_must_precede_intent:{scan}")
@@ -358,7 +331,7 @@ def emit_commit_op(
     requests = tuple(view.request_id for view in verify)
     width = b.plan.conv_kernel
     kernel = RecurrentKernelSpec(
-        variant="recover_ssm_commit", dtype=dtype, state_dtype=state_dtype,
+        variant="recover_ssm_commit", dtype=parse_dtype_code(dtype), state_dtype=parse_dtype_code(state_dtype),
         gdn=Slot.of(GdnParams(keys, keys, heads, dk, dv)) if kind == "gdn" else EMPTY_SLOT,
         kda=Slot.of(KdaParams(heads, keys, dk, dv)) if kind == "kda" else EMPTY_SLOT,
         causal_conv=Slot.of(CausalConvParams(
@@ -366,7 +339,7 @@ def emit_commit_op(
         )),
         recover_ssm=Slot.of(RecoverSsmParams(
             max_num_seqs=len(verify), record_bytes_per_token=heads * record,
-            kg_dtype="fp32" if kind == "gdn" else dtype,
+            kg_dtype=DTypeCode.FP32 if kind == "gdn" else parse_dtype_code(dtype),
         )),
         cache_indices=tuple(view.state_slot for view in verify),
     )
@@ -415,7 +388,8 @@ def _analytical_prefill_views(
                 recurrent=Slot.of(RecurrentKernelSpec(
                     variant="kda_chunk_prefill" if kda else
                     "gdn_prefill_chunk32" if chunk == GDN_CHUNK32_TOKENS else "gdn_prefill_chunk64",
-                    lengths=(q,), dtype=b.model.activation_dtype, state_dtype=b.plan.recurrent_state_dtype,
+                    lengths=(q,), dtype=parse_dtype_code(b.model.activation_dtype),
+                    state_dtype=parse_dtype_code(b.plan.recurrent_state_dtype),
                     cache_indices=(view.state_slot,),
                     has_initial_state=(bool(view.context or view.state_version),),
                     gdn=EMPTY_SLOT if kda else Slot.of(GdnParams(keys, keys, heads, dk, dv, chunk_size=chunk, bt=chunk)),
@@ -424,23 +398,24 @@ def _analytical_prefill_views(
             )),
         )
         pairs = full * chunk**2 + tail**2
-        cubes = full * chunk**KDA_SOLVE_COST_EXPONENT + tail**KDA_SOLVE_COST_EXPONENT
         shape = (q, heads, dk, dv)
-        issued_pairs = pairs if kda else chunks * chunk * chunk
         stored_pairs = pairs if kda else q * chunk
         products = KDA_PRODUCT_COUNT if kda else 1
         product_write = stored_pairs * heads * products * fp32
+        recurrent = execution.kernels.value.recurrent.value
+        product_flops, product_vector = (
+            (0, recurrent.kda_chunk_products_work()) if kda else recurrent.gdn_chunk_products_work()
+        )
         product = b.work(
             f"chunk_products{index}", (gated, normalized), shape, family="recurrent_local",
-            flops=FLOPS_PER_MAC * products * issued_pairs * heads * dk,
-            vector=stored_pairs * heads * (KDA_SCORE_GATE_OPS_PER_LANE * dk if kda else GDN_SCORE_EPILOGUE_OPS),
+            flops=product_flops, vector=product_vector,
             read=q * heads * (KDA_SCORE_INPUT_TENSORS if kda else QK_INPUTS) * dk * item,
             write=product_write, execution=execution,
         )
+        solve_work = recurrent.triangular_solve_work()
         solved = b.work(
             f"triangular_solve{index}", (product,), (chunks, heads, chunk, chunk),
-            family="triangular_solve", flops=TRIANGULAR_FLOP_COEFFICIENT * cubes * heads,
-            vector=pairs * heads * (KDA_SOLVE_OPS_PER_PAIR if kda else QK_INPUTS),
+            family="triangular_solve", flops=solve_work[0], vector=solve_work[1],
             read=pairs * heads * KDA_SOLVE_BYTES_PER_PAIR if kda else product_write,
             write=pairs * heads * (KDA_SOLVE_BYTES_PER_PAIR if kda else QK_INPUTS),
             execution=execution,
@@ -475,7 +450,11 @@ def _analytical_prefill_views(
                     if kda else pairs * heads),
             read=chunks * state_bytes + ((pairs if kda else 0) + q * (QK_INPUTS * dk + dv)) * heads * BF16_BYTES,
             write=q * heads * dv * BF16_BYTES,
-            execution=execution, ports=OpPortContract(output_shape=Slot.of((q, heads, dv))),
+            execution=execution, ports=OpPortContract(tensor_outputs=(
+                TensorGeometry(
+                    PortName("output"), Slot.of(parse_dtype_code(b.model.activation_dtype)), Slot.of((q, heads, dv)),
+                ),
+            )),
         )
         outputs.append(output)
     if not outputs:

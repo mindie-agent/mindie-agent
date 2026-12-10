@@ -14,10 +14,11 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _admit_output_ports, _bind_l2_reads, _residency_access
 from mindie_agent.sim.hub.roofline import dram_service
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, StreamWaitHandle
-from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
+from mindie_agent.sim.ir.leaf_specs import RecurrentKernelSpec, VectorNormKernelSpec, gdn_gate_work
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
@@ -26,6 +27,8 @@ from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
 from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -37,7 +40,7 @@ _A2 = "Ascend910B4"
 def _step(
     model: str, sku: str, request: StepRequest, *, tp: int, layers: int, quant: str = "bf16",
 ) -> tuple[PhysicalKernelPlan, tuple[EvaluatedKernelReceipt, ...]]:
-    case = compose_case(model, sku, options={"quant": quant, "tp": tp, "layers": layers})
+    case = compose_case(model, sku, options={"admission_mode": _PROBE, "quant": quant, "tp": tp, "layers": layers})
     spine, _, _, plan = compile_origin_step(case, request)
     return plan, evaluate_origin_step(spine, plan, request, ReplayOptions()).kernels
 
@@ -48,7 +51,7 @@ def _kernel(plan: PhysicalKernelPlan, row: EvaluatedKernelReceipt) -> PhysicalKe
 
 @pytest.fixture(scope="module")
 def qwen_prefill() -> tuple[PhysicalKernelPlan, tuple[EvaluatedKernelReceipt, ...]]:
-    return _step("qwen3-32b", _A3, StepRequest("prefill", tokens=2048, scope="model"),
+    return _step("qwen3-32b", _A3, StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"),
                  tp=2, layers=1, quant="w8a8")
 
 
@@ -102,7 +105,7 @@ def test_producer_backed_swiglu_scales_across_dag_and_waves() -> None:
     previous_floor = previous_duration = 0.0
     kinds = set()
     for batch in (16, 20, 24, 25):
-        request = StepRequest("decode", tokens=1, context=1024, sequences=batch, scope="model")
+        request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=batch, scope="model")
         plan, receipts = _step("qwen3-32b", _A3, request, tp=2, layers=1, quant="w8a8")
         row = next(row for row in receipts if row.family == "swiglu" and row.occurrence_key[2] == 0)
         op = _kernel(plan, row)
@@ -154,7 +157,7 @@ def test_wave_reads_follow_l2_eviction_and_retire_once(qwen_prefill) -> None:
     (_A2, {"swiglu": (4.5, 5.0), "quantize": (4.5, 5.5), "add_rmsnorm_quant": (5.5, 6.6), "rotary": (10.0, 15.0)}),
 ))
 def test_vector_decode_executes_aiv_with_compulsory_floor(sku, bands) -> None:
-    request = StepRequest("decode", tokens=1, context=1024, sequences=4, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=4, scope="model")
     plan, receipts = _step("qwen3-32b", sku, request, tp=2, layers=1, quant="w8a8")
     for family, (lo, hi) in bands.items():
         row = next(row for row in receipts if row.family == family and row.occurrence_key[2] == 0)
@@ -178,7 +181,7 @@ def test_vector_decode_executes_aiv_with_compulsory_floor(sku, bands) -> None:
 
 
 def test_vector_decode_control_orders_a2_a3_a5() -> None:
-    request = StepRequest("decode", tokens=1, context=1024, sequences=4, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=4, scope="model")
     by_chip = [_step("qwen3-32b", sku, request, tp=2, layers=1, quant="w8a8")[1] for sku in (_A2, _A3, _A5)]
     for family in ("swiglu", "quantize"):
         a2, a3, a5 = (next(row.duration_us for row in receipts if row.family == family and row.occurrence_key[2] == 0)
@@ -188,8 +191,19 @@ def test_vector_decode_control_orders_a2_a3_a5() -> None:
 
 @pytest.mark.parametrize("sku", (_A5, _A3, _A2))
 def test_gdn_gating_executes_a_full_masked_tile(sku) -> None:
-    request = StepRequest("decode", tokens=1, context=1024, sequences=4, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=4, scope="model")
     plan, receipts = _step("qwen3.5-35b-a3b", sku, request, tp=1, layers=1)
+    if sku == _A5:
+        assert all(row.family != "gdn_gating" for row in receipts)
+        row, = (row for row in receipts if row.family == "recurrent_vector")
+        op = _kernel(plan, row)
+        assert op.abi_binding.implementation_id == "ascend_gdn_decode"
+        assert isinstance(op.spec, RecurrentKernelSpec)
+        gdn = op.spec.gdn.value
+        assert op.spec.fused_gdn_gate_ops == sum(gdn_gate_work(sum(op.spec.lengths) * gdn.hv, "bf16", "bf16", "bf16"))
+        assert op.spec.fused_qk_l2norm_ops > 0
+        assert row.core_type == "AIV" and 0 < row.l_star_us <= row.duration_us
+        return
     row = next(row for row in receipts if row.family == "gdn_gating")
     op = _kernel(plan, row)
     leaf = VECTOR_DESCRIPTOR.kernel.build_program(op, plan.hardware_env)
@@ -213,7 +227,7 @@ def test_fused_qkv_rotary_vector_prefill_stays_bounded(qwen_prefill) -> None:
 
 @pytest.mark.parametrize("tokens", (488, 512))
 def test_fused_qkv_rotary_prefill_replays_both_qk_norms_and_rotation(tokens: int) -> None:
-    plan, receipts = _step("qwen3.5-27b", _A5, StepRequest("prefill", tokens=tokens, scope="model"), tp=1, layers=4)
+    plan, receipts = _step("qwen3.5-27b", _A5, StepRequest("prefill", admission_mode=_PROBE, tokens=tokens, scope="model"), tp=1, layers=4)
     row = next(row for row in receipts if row.implementation_id == "split_qkv_rmsnorm_mrope_kernel")
     op = _kernel(plan, row)
     leaf = VECTOR_DESCRIPTOR.kernel.build_program(op, plan.hardware_env)

@@ -17,12 +17,12 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.reconciliation import SuperKernelAdmissionEvidence
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import (
     CanonicalOriginSpine,
-    evaluate_physical_plan,
     project_origin_step,
 )
-from mindie_agent.sim.ir.bindings import ValidatedDomainId
+from mindie_agent.sim.ir.bindings import L2AccessIdentity, PortName, ValidatedDomainId
 from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
     LeafStageSpec,
@@ -36,7 +36,6 @@ from mindie_agent.sim.optimization import (
     SuperKernelRegionSpec,
     collect_codesign_opportunities,
     solve_target_step_receipt,
-    solve_tiered_optimization_ladder,
 )
 from mindie_agent.sim.optimization import ladder as ladder_module
 from mindie_agent.sim.optimization.codesign import (
@@ -47,12 +46,15 @@ from mindie_agent.sim.optimization.codesign import (
 )
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.public import sdk
+from mindie_agent.sim.public.origin import origin_exposed_clocks
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import RequestView
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -61,8 +63,8 @@ _COMPILER_DIGEST = "a" * 64
 
 @pytest.fixture(scope="module")
 def decode():
-    case = sdk.compose_case("qwen3-32b", "A5", options={"layers": 1, "tp": 1, "quant": "bf16"})
-    request = StepRequest("decode", context=16, scope="model")
+    case = sdk.compose_case("qwen3-32b", "A5", options={"layers": 1, "tp": 1, "quant": "bf16", "admission_mode": _PROBE})
+    request = StepRequest("decode", context=16, scope="model", admission_mode=_PROBE)
     table = load_primitives(case.machine.sku)
     spine = CanonicalOriginSpine(case, primitive_table=Slot.of(table))
     invocation = spine.resolve_invocation(request)
@@ -78,7 +80,7 @@ def decode():
 
 def _candidate(step, *, dcci=None):
     (rank, kernels), = step.physical_plan.kernels_by_rank
-    members = tuple((op.occurrence_key[0], op.occurrence_key[-1]) for op in kernels[:2])
+    members = tuple((op.occurrence_key[0], op.occurrence_key[-1]) for op in kernels[1:3])
     dcci_policy = (".*",) if dcci is not None else ()
     spec = SuperKernelRegionSpec(
         "decode-prefix", members, "test-compiler", "test-superkernel",
@@ -90,39 +92,18 @@ def _candidate(step, *, dcci=None):
     return SuperKernelCandidate(spec, admission, rank, Slot.of(dcci) if dcci is not None else Slot.empty())
 
 
-def _unexpected_rewrite(*_args):
-    pytest.fail("physical SuperKernel candidate entered the rewrite callback")
-
-
-def test_l2_superkernel_rejects_unbound_evidence_and_replays_the_winner_once(decode):
-    case, request, _, table, step = decode
-    good = _candidate(step)
-    bad_compiler = replace(good, admission=replace(good.admission, compiler_revision="other-revision"))
-    wrong_order = replace(good, region=replace(good.region, members=tuple(reversed(good.region.members))))
-    bogus_transfer = ElimWitness("unknown:port", "ub", 0, 1, 8, 8)
-    bad_elimination = replace(good, region=replace(good.region, eliminations=(bogus_transfer,)))
-    selected, ladder, _, _, _, coverage = solve_tiered_optimization_ladder(
-        case, request, step, _unexpected_rewrite, primitive_table=table,
-        replay=ReplayOptions(include_submission=False), max_trials=1,
-        superkernel_candidates=(bad_compiler, wrong_order, bad_elimination, good),
-    )
-    proposals = [row for row in ladder.proposals if row.category == "superkernel"]
-    assert {row.tier for row in proposals} == {"l2_graph_redundancy_tradeoffs"}
-    assert {row.title for row in proposals if row.status == "rejected"} == {
-        "superkernel_compiler_receipt_mismatch",
-        "superkernel_region_order_or_placement_invalid",
-        "superkernel_elimination_transaction_unknown",
-    }
-    winner, = [row for row in proposals if row.status == "committed"]
-    assert len(proposals) == 4
-    assert winner.target_block == good.region.region_id
-    assert winner.replaces_op_ids == tuple(op_id for _, op_id in good.region.members)
-    assert winner.after_exposed_ms == ladder.l2_step_ms == selected.span_ms
-    assert winner.before_exposed_ms == ladder.l1_step_ms == step.span_ms
-    assert winner.saved_kernel_launches == 1
-    assert selected.evaluated_origin.physical_plan_sha256 == selected.physical_plan.physical_plan_sha256
-    assert evaluate_physical_plan(selected.physical_plan).receipt_sha256 == selected.evaluated_origin.receipt_sha256
-    assert coverage.realized_evals == coverage.covered_frontier_count == 1
+def test_l2_superkernel_rejects_unbound_evidence_and_unpriced_ub(decode):
+    *_, step = decode
+    candidate = _candidate(step)
+    bad_compiler = replace(candidate, admission=replace(candidate.admission, compiler_revision="other-revision"))
+    wrong_order = replace(candidate, region=replace(candidate.region, members=tuple(reversed(candidate.region.members))))
+    for value, reason in (
+        (bad_compiler, "superkernel_compiler_receipt_mismatch"),
+        (wrong_order, "superkernel_region_order_or_placement_invalid"),
+        (candidate, "fuse_region_ub_liveness_missing"),
+    ):
+        with pytest.raises(ModelingError, match=reason):
+            ladder_module._lower_superkernel_candidate(step, value)
 
 
 def test_removed_transaction_requires_a_placed_elimination_witness(decode):
@@ -131,17 +112,23 @@ def test_removed_transaction_requires_a_placed_elimination_witness(decode):
     producer, consumer = kernels[1:3]
     output, = producer.output_ports
     size = output.physical_bytes
-    write = DirectionalHbmAccess(rank, "write", size, size, 0, size, 128, size, "mte3")
-    read = replace(write, direction="read", copy_pipe="mte2_aiv")
+    identity = L2AccessIdentity(rank, PortName(output.port_name), producer.outputs[0].name, 0, size,
+                                version=0, access_kind="write")
+    write = DirectionalHbmAccess(rank, "write", size, size, 0, size, 128, size, "mte3",
+                                 access_identity=Slot.of(identity))
+    read = replace(write, direction="read", copy_pipe="mte2_aiv",
+                   access_identity=Slot.of(replace(identity, access_kind="read")))
     members = (producer, consumer)
+    traffic = (ResourceWorkTerms(hbm_write_bytes=size, aiv_ops=1), ResourceWorkTerms(hbm_read_bytes=size, aiv_ops=1))
     original = tuple(
         replace(
             spine.lower_kernel(kernel, step.physical_plan.hardware_env).source,
-            execution_kind="dag", total_work=ResourceWorkTerms(aiv_ops=1), memory_delta=MemoryFootprintDelta(),
-            stages=(LeafStageSpec("transfer", hbm_accesses=(access,)),), sync_edges=(),
+            execution_kind="dag", total_work=work,
+            memory_delta=MemoryFootprintDelta(ub_peak_bytes=size),
+            stages=(LeafStageSpec("transfer", work=work, hbm_accesses=(access,)),), sync_edges=(),
             branches=(), tile_waves=(), use_c11_wave_accel=False,
         )
-        for kernel, access in zip(members, (write, read), strict=True)
+        for kernel, access, work in zip(members, (write, read), traffic, strict=True)
     )
     producer_id, consumer_id = (member.occurrence_key[-1] for member in members)
     users = defaultdict(list)
@@ -153,6 +140,22 @@ def test_removed_transaction_requires_a_placed_elimination_witness(decode):
         members, users, leaves.__getitem__, step.physical_plan.hardware_env, datapath_for_die(case.machine.dies[0]),
         active_parallelism="TP1", boundaries=(), layouts=("bound_tensor_ports",),
     )
+    assert contraction.program.proof.pipeline_sram_fits
+    assert size <= contraction.program.proof.ub_peak_bytes <= contraction.program.proof.ub_budget_bytes
+    assert len(contraction.program.phases) == len(original)
+    assert len(contraction.program.handoff_ms) == len(original)
+    assert contraction.program.handoff_ms[0] == 0
+    assert contraction.program.handoff_ms[1] > 0
+    assert all(leaf.total_work.total_hbm_bytes == 0 for leaf in contraction.program.phases)
+    assert all(leaf.total_work.total_aiv_ops == 1 for leaf in contraction.program.phases)
+    stale = replace(read, access_identity=Slot.of(replace(read.access_identity.value, version=1)))
+    stale_consumer = replace(original[1], stages=(replace(original[1].stages[0], hbm_accesses=(stale,)),))
+    with pytest.raises(ModelingError, match="fuse_region_private_version_unproven"):
+        ladder_module.contract_physical_region(
+            members, users, {producer: original[0], consumer: stale_consumer}.__getitem__,
+            step.physical_plan.hardware_env, datapath_for_die(case.machine.dies[0]),
+            active_parallelism="TP1", boundaries=(), layouts=("bound_tensor_ports",),
+        )
     candidate = _candidate(step)
     region = replace(candidate.region, members=((0, producer_id), (0, consumer_id)))
     witness = ElimWitness(
@@ -169,8 +172,8 @@ def test_removed_transaction_requires_a_placed_elimination_witness(decode):
         verify(replace(candidate, region=replace(region, eliminations=(bad_witness,))), members, users, original, contraction)
 
 
-def test_dcci_program_is_required_and_measured_by_canonical_replay(decode):
-    case, request, spine, table, step = decode
+def test_dcci_program_is_required_and_cannot_substitute_for_ub_evidence(decode):
+    _, _, spine, _, step = decode
     (_, kernels), = step.physical_plan.kernels_by_rank
     source = spine.lower_kernel(kernels[1], step.physical_plan.hardware_env).source
     overhead_ms = 0.01
@@ -184,19 +187,8 @@ def test_dcci_program_is_required_and_measured_by_canonical_replay(decode):
     with pytest.raises(ModelingError, match="superkernel_compiler_receipt_mismatch"):
         ladder_module._lower_superkernel_candidate(step, replace(candidate, dcci_program=Slot.empty()))
 
-    off_plan, _ = ladder_module._lower_superkernel_candidate(step, _candidate(step))
-    off_span = spine.evaluate(off_plan, request.scope).summary.step_span_ns
-    selected, ladder, *_ = solve_tiered_optimization_ladder(
-        case, request, step, _unexpected_rewrite, primitive_table=table,
-        replay=ReplayOptions(include_submission=False), max_trials=1, superkernel_candidates=(candidate,),
-    )
-    proposal, = [row for row in ladder.proposals if row.category == "superkernel"]
-    assert proposal.status == "rejected"
-    on_plan, _ = ladder_module._lower_superkernel_candidate(step, candidate)
-    on_span = evaluate_physical_plan(on_plan).summary.step_span_ns
-    assert proposal.after_exposed_ms == pytest.approx(on_span / 1_000_000)
-    assert on_span > off_span
-    assert selected is step
+    with pytest.raises(ModelingError, match="fuse_region_ub_liveness_missing"):
+        ladder_module._lower_superkernel_candidate(step, candidate)
 
 
 def test_canonical_target_receipt_conserves_step_and_exposure(decode):
@@ -211,6 +203,13 @@ def test_canonical_target_receipt_conserves_step_and_exposure(decode):
         assert stage.step_eval.present and stage.memory_receipt.present
         assert stage.step_eval.value.primitive_table_digest == receipt.primitive_table_digest
         assert stage.idle_or_wait_ns + sum(ns for _, ns in stage.exposed_ns_by_occ) == stage.span_ns
+        step = stage.step_eval.value
+        assert isinstance(step, OriginStepEvaluation)
+        assert step.evaluated_origin.physical_plan_sha256 == step.physical_plan.physical_plan_sha256
+        clocks = origin_exposed_clocks(step)
+        assert clocks.wall_ns == stage.span_ns
+        assert sum(row.exposed_ns for row in clocks.occurrences) == stage.span_ns
+        assert sum(row.exclusive_ns for row in clocks.occurrences) == sum(lane.busy_ns for lane in clocks.lane_busy_ns)
     receipt.assert_zero_ns_empty_identity()
 
 
@@ -226,7 +225,7 @@ def test_codesign_uses_placed_verify_rows_and_explicit_state_commit(decode):
     retired = replace(verify, request_id="retired", draft_acceptance_resolved=True, draft_advanced_tokens=0)
     padded = replace(verify, request_id="padding", padding=True)
     request = StepRequest(
-        "decode", scope="model", requests_by_replica=((0, (verify, padded)), (1, (committed, retired))),
+        "decode", scope="model", admission_mode=_PROBE, requests_by_replica=((0, (verify, padded)), (1, (committed, retired))),
     )
     assert _resolve_recover_ssm_k_buckets_by_replica(case, request) == ({0: {2: 1}, 1: {1: 1, 2: 1}}, 2, 2)
     assert _min_emitted_decode_tokens_per_seq(case, request) == 0.0
@@ -249,10 +248,10 @@ def test_codesign_uses_placed_verify_rows_and_explicit_state_commit(decode):
 def test_unpriced_recover_ssm_opportunity_requires_receipt_for_feasibility():
     case = sdk.compose_case(
         "kimi-k3", "Ascend950DT_9582",
-        options={"layers": 1, "tp": 1, "ep": 1, "mtp_proposal_tokens": 2, "recover_ssm": True},
+        options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "ep": 1, "mtp_proposal_tokens": 2, "recover_ssm": True},
     )
     view = RequestView.create("speculate", 1, 16, True, "decode", draft_proposal_tokens=2)
-    request = StepRequest("decode", scope="model", requests=(view,))
+    request = StepRequest("decode", scope="model", admission_mode=_PROBE, requests=(view,))
     options = collect_codesign_opportunities(case, step_request=request)
     ring, = [item for item in options if item.opportunity_id == "space_time_recover_ssm_snapshot_ring"]
     assert ring.space_time.value.delta_hbm_bytes > 0

@@ -72,12 +72,14 @@ from mindie_agent.sim.schema.json_wire import (
     wire_number,
 )
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.parallel import (
     right_padded_sequence_parallel,
     validate_right_padded_sequence_parallel,
 )
 from mindie_agent.sim.schema.scenario import (
     ConcurrencyLimits,
+    DeploymentModeOrigin,
     ReadyStateAssumption,
     ScenarioContract,
     SLAContract,
@@ -85,9 +87,14 @@ from mindie_agent.sim.schema.scenario import (
 )
 from mindie_agent.sim.schema.stack import (
     CAPTURE_MODE_TO_RUNTIME,
+    PD_TRANSFER_MODES,
+    PD_TRANSPORT_KINDS,
     STACK_HOOKS,
     WORK_UNIT_KINDS,
     WORKLOAD_DOMAINS,
+    PdConnectorProtocol,
+    PdReleasePolicy,
+    PdTransportPath,
     RuntimeQuantPlan,
     StackDefaultTrack,
     StackLoweringPlan,
@@ -461,6 +468,7 @@ def resolve_case_contracts(
     phase: str | None = None,
     prompt_tokens: int | None = None,
     publish_scenario: bool = True,
+    deployment_mode_origin: DeploymentModeOrigin = "api_argument",
 ) -> tuple[ScenarioContract | None, RuntimeQuantPlan, StackLoweringPlan]:
     """Single authoritative publisher rehydrating ``(ScenarioContract, RuntimeQuantPlan, StackLoweringPlan)``."""
 
@@ -505,6 +513,7 @@ def resolve_case_contracts(
         phase=phase,
         prompt_tokens_override=prompt_tokens,
         publish_scenario=publish_scenario,
+        deployment_mode_origin=deployment_mode_origin,
     )
 
 
@@ -515,6 +524,7 @@ def resolve_step_contracts(
     stack_id: str | None = None,
     tier: str = "mainline",
     phase: str | None = None,
+    deployment_mode_origin: DeploymentModeOrigin = "api_argument",
 ) -> tuple[ScenarioContract, RuntimeQuantPlan, StackLoweringPlan]:
     """Resolve contracts consumed by ``ResolvedStepEnvironment``.
 
@@ -522,11 +532,14 @@ def resolve_step_contracts(
     declaration intact and keeps capture and precision in the returned plans.
     """
     eff_phase = phase or (step.phase if step is not None else None)
-    sc, qp, lp = resolve_case_contracts(case_or_dict, stack_id=stack_id, tier=tier, phase=eff_phase)
+    sc, qp, lp = resolve_case_contracts(
+        case_or_dict, stack_id=stack_id, tier=tier, phase=eff_phase, deployment_mode_origin=deployment_mode_origin,
+    )
     if sc is None:
         hint = max(1, int((step.context or step.tokens or 1) if step is not None else 1))
         sc, qp, lp = resolve_case_contracts(
             case_or_dict, stack_id=stack_id, tier=tier, phase=eff_phase, prompt_tokens=hint,
+            deployment_mode_origin=deployment_mode_origin,
         )
     if sc is None:
         raise ModelingError("single_spine_scenario_contract_required")
@@ -562,6 +575,44 @@ def _resolve_stack_plans(
     return quant, adapter.select_lowering_plan(model, quant, hardware, parallel, options)
 
 
+def _effective_stack_sp(
+    options: ResolvedStackOptions, parallel: ParallelSpec, requested: JsonObject,
+) -> ResolvedStackOptions:
+    """Keep FlashComm1's launch option and publish effective SP on the resolved mesh."""
+    if parallel.tp != 1 or requested.get("enable_flashcomm1") is not True:
+        return options
+    return replace(options, effective_mechanisms=tuple(
+        (name, False if name == "sp" else value) for name, value in options.effective_mechanisms
+    ))
+
+
+_PD_PROTOCOLS: tuple[PdConnectorProtocol, ...] = ("v1", "v2")
+_PD_TRANSPORT_PATHS: tuple[PdTransportPath, ...] = ("ubmem", "roce")
+_PD_RELEASE_POLICIES: tuple[PdReleasePolicy, ...] = ("ack", "delayed_free")
+
+
+def _pd_transfer_options(value: JsonValue) -> JsonObject:
+    fields = wire_mapping(value, "pd_kv_transfer_requires_mapping")
+    unknown = tuple(key for key in fields if key not in {"protocol", "transport_path", "release_policy", "mode", "transport"})
+    if unknown:
+        raise ModelingError("pd_kv_transfer_unknown_fields:" + ",".join(sorted(unknown)))
+    return fields
+
+
+def _bind_pd_transfer(lowering: StackLoweringPlan, fields: JsonObject) -> StackLoweringPlan:
+    current = lowering.scheduling.pd_kv_transfer
+    if not current.present:
+        raise ModelingError("pd_kv_transfer_requires_pd_stack")
+    protocol = operator_choice(_wire_text(fields.get("protocol")), _PD_PROTOCOLS)
+    path = operator_choice(_wire_text(fields.get("transport_path")), _PD_TRANSPORT_PATHS)
+    policy = fields.get("release_policy")
+    transfer = replace(
+        current.value, protocol=protocol, transport_path=path,
+        release_policy="ack" if policy is None else operator_choice(_wire_text(policy), _PD_RELEASE_POLICIES),
+    )
+    return replace(lowering, scheduling=replace(lowering.scheduling, pd_kv_transfer=Slot.of(transfer)))
+
+
 def _bind_case_contracts(
     parsed: Case,
     single_spine: Mapping[str, _CaseValue],
@@ -572,6 +623,7 @@ def _bind_case_contracts(
     phase: str | None = None,
     prompt_tokens_override: int | None = None,
     publish_scenario: bool = True,
+    deployment_mode_origin: DeploymentModeOrigin = "api_argument",
 ) -> tuple[ScenarioContract | None, RuntimeQuantPlan, StackLoweringPlan]:
     """Bind the scenario and plans to the final parsed case on compose and replay."""
     inputs = wire_mapping(project_json(single_spine["contract_inputs"]), "single_spine_contract_inputs_missing")
@@ -592,6 +644,15 @@ def _bind_case_contracts(
     if eff_phase not in cap.supported_phases:
         eff_phase = cap.supported_phases[0]
     req_opts = _optional_record(inputs.get("requested_options"), "stack_requested_options")
+    pd_transfer = (
+        Slot.of(_pd_transfer_options(req_opts.pop("pd_kv_transfer"))) if "pd_kv_transfer" in req_opts else EMPTY_SLOT
+    )
+    if pd_transfer.present:
+        fields = pd_transfer.value
+        if "mode" in fields:
+            req_opts["pd_kv_transfer_mode"] = operator_choice(_wire_text(fields["mode"]), PD_TRANSFER_MODES)
+        if "transport" in fields:
+            req_opts["pd_kv_transport"] = operator_choice(_wire_text(fields["transport"]), PD_TRANSPORT_KINDS)
     req_opts["phase"] = eff_phase
     if tier == "unmerge":
         req_opts["enforce_eager"] = True
@@ -615,10 +676,13 @@ def _bind_case_contracts(
         parsed.model, parsed.machine, parsed.runtime.parallel,
         role=eff_role, track=adapter_track, requested_options=req_opts, field_origins=field_origins,
     )
+    resolved_opts = _effective_stack_sp(resolved_opts, parsed.runtime.parallel, req_opts)
     quant_plan, lowering_plan = _resolve_stack_plans(
         adapter, parsed.model, parsed.machine, parsed.runtime.parallel, checkpoint_map, resolved_opts,
         role=eff_role, phase=eff_phase,
     )
+    if pd_transfer.present:
+        lowering_plan = _bind_pd_transfer(lowering_plan, pd_transfer.value)
     if not publish_scenario:
         return None, quant_plan, lowering_plan
     canonical_track = (
@@ -645,6 +709,7 @@ def _bind_case_contracts(
         quant_plan=quant_plan,
         lowering_plan=lowering_plan,
         eff_role=eff_role,
+        deployment_mode_origin=deployment_mode_origin,
         norm_role=_wire_text(inputs.get("norm_role")) or None,
         prompt_tokens=eff_prompt_tokens,
         concurrency=None if is_wire_null(concurrency) else wire_integer(concurrency, "concurrency"),
@@ -661,7 +726,7 @@ def bind_prefill_cache_store(case: Case, abi: CacheDtypeBinding) -> Case:
         return case
     fields = {key: value for key, value in case.model.metadata}
     formats = _optional_record(fields.get("cache_representations"), "cache_representations_invalid")
-    formats["gqa_kv:prefill"] = {"dtype": abi.main_kv_dtype}
+    formats["gqa_kv:prefill"] = {"dtype": abi.main_kv_dtype.value}
     fields["cache_representations"] = formats
     return replace(case, model=replace(case.model, metadata=tuple(fields.items())))
 
@@ -885,6 +950,23 @@ def va_recommended_config(
     }
 
 
+def _sequence_parallel_mesh_supported(model: ModelSpec, *, tp: int, ep: int, pp: int, pcp: int) -> bool:
+    dense_tp = ep == 1 and all(layer.ffn != "moe" for layer in model.layer_plans)
+    pipeline_supported = pp == 1 or (
+        not dense_tp and not any(layer.attention == "kda" and layer.hyper_connections for layer in model.layer_plans)
+    )
+    return (
+        pcp >= 1 and tp > 1 and (dense_tp or (ep >= tp and ep % tp == 0))
+        and pipeline_supported
+    )
+
+
+def _sequence_parallel_topology(model: ModelSpec, *, tp: int, ep: int, pp: int, pcp: int) -> None:
+    if not _sequence_parallel_mesh_supported(model, tp=tp, ep=ep, pp=pp, pcp=pcp):
+        raise ModelingError(f"sequence_parallel_invalid_topology:tp={tp},ep={ep},pp={pp},pcp={pcp}")
+    validate_right_padded_sequence_parallel(model)
+
+
 def _supports_sequence_parallel(
     model_spec: ModelSpec, profile: Mapping[str, _CaseValue], *,
     tp: int, ep: int, pp: int, pcp: int, notes: Iterable[Mapping[str, _CaseValue]],
@@ -893,8 +975,7 @@ def _supports_sequence_parallel(
     del notes
     if profile.get("sp") is False:
         return False
-    # vllm-ascend/vllm_ascend/ascend_config.py:869-874 requires one pipeline stage for FlashComm1.
-    if not (pcp >= 1 and pp == 1 and tp > 1 and ep >= tp and ep % tp == 0):
+    if ep < tp or not _sequence_parallel_mesh_supported(model_spec, tp=tp, ep=ep, pp=pp, pcp=pcp):
         return False
     return bool(model_spec.layer_plans) and all(
         layer.scope in _VALID_SP_SCOPES for layer in model_spec.layer_plans
@@ -908,26 +989,26 @@ def rebind_sequence_parallel(case: Case, parallel: ParallelSpec) -> Case:
     policy = _optional_record(execution, "execution_policy_invalid")
     source = policy.get("sp_source", JsonNull.NULL)
     kernels = dict(runtime.kernels)
-    enabled = bool(kernels.get("sequence_parallel"))
+    was_enabled = bool(kernels.get("sequence_parallel"))
+    enabled = was_enabled
+    flags = _optional_record(policy.get("tutorial_flags_applied"), "tutorial_flags_applied_invalid")
+    flashcomm = source == "explicit" and flags.get("enable_flashcomm1") is True
+    tp, ep, pp, pcp = parallel.tp, parallel.ep, parallel.pp, parallel.pcp
     if is_wire_null(source) or source in ("explicit", "structural"):
+        if flashcomm:
+            enabled = tp > 1 and (was_enabled or (
+                runtime.parallel.tp == 1 and "sp" not in _sequence_parallel_options(runtime.metadata)
+            ))
         if enabled:
-            tp, ep, pp, pcp = parallel.tp, parallel.ep, parallel.pp, parallel.pcp
-            dense = ep == 1 and all(layer.ffn != "moe" for layer in case.model.layer_plans)
-            if tp <= 1 or (not dense and (ep < tp or ep % tp)):
-                raise ModelingError(
-                    f"sequence_parallel_invalid_topology:tp={tp},ep={ep},pp={pp},pcp={pcp}"
-                )
-            validate_right_padded_sequence_parallel(case.model)
-        return case
-
-    profile = declared_field(runtime.metadata, "va_profile").value_or(JsonNull.NULL)
-    enabled = (
-        source in ("default", "production") and isinstance(profile, dict)
-        and _supports_sequence_parallel(
-            case.model, profile, tp=parallel.tp, ep=parallel.ep,
-            pp=parallel.pp, pcp=parallel.pcp, notes=[],
+            _sequence_parallel_topology(case.model, tp=tp, ep=ep, pp=pp, pcp=pcp)
+        if enabled == was_enabled:
+            return case
+    else:
+        profile = declared_field(runtime.metadata, "va_profile").value_or(JsonNull.NULL)
+        enabled = (
+            source in ("default", "production") and isinstance(profile, dict)
+            and _supports_sequence_parallel(case.model, profile, tp=tp, ep=ep, pp=pp, pcp=pcp, notes=[])
         )
-    )
     if enabled:
         kernels["sequence_parallel"] = dict(right_padded_sequence_parallel())
     else:
@@ -939,11 +1020,23 @@ def rebind_sequence_parallel(case: Case, parallel: ParallelSpec) -> Case:
     spine = dict(wire_mapping(fields["single_spine"], "single_spine_invalid"))
     inputs = dict(wire_mapping(spine["contract_inputs"], "single_spine_contract_inputs_missing"))
     options = dict(wire_mapping(inputs["requested_options"], "stack_requested_options"))
-    options["sp"] = enabled
+    if flashcomm and tp == 1:
+        options.pop("sp", None)
+    else:
+        options["sp"] = enabled
     inputs["requested_options"] = options
     spine["contract_inputs"] = inputs
     fields["single_spine"] = spine
     return replace(case, runtime=replace(runtime, kernels=kernels, metadata=tuple(fields.items())))
+
+
+def _sequence_parallel_options(metadata: tuple[tuple[str, JsonValue], ...]) -> JsonObject:
+    spine = declared_field(metadata, "single_spine").value_or(JsonNull.NULL)
+    if is_wire_null(spine):
+        return {}
+    inputs = wire_mapping(wire_mapping(spine, "single_spine_invalid")["contract_inputs"],
+                          "single_spine_contract_inputs_missing")
+    return wire_mapping(inputs["requested_options"], "stack_requested_options")
 
 
 def filter_fp4_norm_quant_domain(
@@ -1187,6 +1280,7 @@ def _build_scenario_contract(
     canonical_track: str,
     mtp_tokens: int = 0,
     require_scenario: bool = False,
+    deployment_mode_origin: DeploymentModeOrigin = "api_argument",
 ) -> ScenarioContract | None:
     """Validate all 4 deployment modes strictly via ``schema.scenario`` (zero 4096 fallback)."""
     mode = validate_deployment_mode(eff_role)
@@ -1210,7 +1304,7 @@ def _build_scenario_contract(
         ttft_boundary, tpot_boundary = "prefill_completion_only", "unavailable"
     return ScenarioContract(
         deployment_mode=mode,
-        deployment_mode_origin="api_argument",
+        deployment_mode_origin=deployment_mode_origin,
         workload_domain=workload_domain,
         work_unit_kind=work_unit_kind,
         model=case.model,

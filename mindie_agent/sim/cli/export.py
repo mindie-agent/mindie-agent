@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, Unpack
 
 from mindie_agent.contracts.ir.types import Phase
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.defaults import (
     DEFAULT_SCENARIO_OUTPUT_TOKENS,
@@ -47,6 +48,7 @@ from .options import (
     CliSyntaxError,
     SimArgumentParser,
     SimulationRun,
+    add_admission_mode,
     add_execution_arguments,
     simulation_run,
 )
@@ -189,6 +191,7 @@ def _add_trace_args(cmd: argparse.ArgumentParser) -> None:
 
 
 def _add_common_export_args(cmd: argparse.ArgumentParser, *, comparison: bool = False) -> None:
+    add_admission_mode(cmd)
     cmd.add_argument("case", help="path to MindIE-Sim case JSON file")
     cmd.add_argument(
         "--out", "--output", "-o", dest="export_output", action=_Destination,
@@ -215,6 +218,7 @@ def _add_oneshot_export_command(subparsers: _ExportSubparsers) -> None:
         help="one-shot scenario export generating human-native comparison .xlsx and/or msprof trace_view.json",
         conflict_handler="resolve",
     )
+    add_admission_mode(cmd)
     cmd.add_argument("--model", required=True, help="catalog model, alias, HF config.json, or model directory")
     cmd.add_argument("--hardware", required=True, help="hardware SKU or alias (e.g. 950dt, a5-pod, a3, a2)")
     cmd.add_argument("--topology-preset", default=None, help="optional topology preset override (e.g. a5_pod, a3_16p)")
@@ -361,6 +365,7 @@ _ExportReceipt: TypeAlias = dict[str, JsonTree]
 
 
 class _ExportArguments(_DestinationArguments, Protocol):
+    admission_mode: SimulationAdmissionMode
     command: str
     trace_side: str
     lang: Literal["en", "zh", "both"]
@@ -594,7 +599,33 @@ def _export_destinations(args: argparse.Namespace) -> ArtifactSetReceipt:
     return plan_artifact_set(destinations, out_dir=directory)
 
 
+def _stdout_resident_weight_failure(
+    raw_case: Mapping[str, JsonTree], request: StepRequest, command: str,
+) -> _ExportReceipt | None:
+    from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.public.workflow_screen import check_resident_weights
+
+    phase = request.phase
+    if phase != "prefill" and phase != "decode":
+        return None
+    case = parse_case(raw_case)
+    memory = check_resident_weights(case, phase)
+    if memory is None:
+        return None
+    return {
+        "ok": False, "command": command, "model_name": case.model.name,
+        "hardware_sku": case.machine.sku, "domain_outcome": "infeasible",
+        "error_code": "SIM_INFEASIBLE_HBM_OOM",
+        "artifact_availability": "not_published_stdout_only",
+        "infeasible_receipt": {
+            "reason": "hbm_capacity_oom", "failed_arms": 1,
+            "required_hbm_bytes": memory.weights_bytes, "usable_hbm_bytes": memory.usable_hbm_budget_bytes,
+        },
+    }
+
+
 class _ComposeOptions(TypedDict):
+    admission_mode: SimulationAdmissionMode
     topology_preset: str | None
     dp: int
     tp: int
@@ -708,6 +739,7 @@ def _run_oneshot_export(args: argparse.Namespace, execution: SimulationRun) -> _
     eff_idx = policy["indexer_kv_dtype"]
     replay = ReplayOptions(deadline_mono=EMPTY_SLOT if execution.deadline is None else Slot.of(execution.deadline))
     common_kw: _ComposeOptions = dict(
+        admission_mode=flags.admission_mode,
         topology_preset=flags.topology_preset,
         dp=int(flags.dp), tp=int(flags.tp), dcp=int(flags.dcp),
         ep=int(flags.ep), pp=int(flags.pp), pcp=int(flags.pcp),
@@ -747,6 +779,9 @@ def _run_oneshot_export(args: argparse.Namespace, execution: SimulationRun) -> _
         flags.model, flags.hardware, feature_track=_report_execution_track(flags.compare_track), **common_kw,
     )
     raw_before, step_req = composed_before
+    if (flags.stdout_only and not (flags.compare_case or flags.target_track or flags.observations)
+            and (failure := _stdout_resident_weight_failure(raw_before, step_req, flags.command)) is not None):
+        return failure
     before_eval = _evaluate_export_baseline(raw_before, step_req, replay=replay) if guard_target else None
     before = _evaluate_export_arm(
         raw_before, step_req, flags.observations, step_eval=before_eval,
@@ -806,7 +841,7 @@ def run_export_command(args: argparse.Namespace) -> _ExportReceipt:
     case_data = _read_bounded_json_object(case_args.case, "case")
     request = StepRequest(
         phase=case_args.phase, tokens=case_args.tokens, context=case_args.context,
-        sequences=case_args.sequences, scope=case_args.scope,
+        sequences=case_args.sequences, scope=case_args.scope, admission_mode=flags.admission_mode,
     )
     options: _EvaluationOptions = {}
     after = None

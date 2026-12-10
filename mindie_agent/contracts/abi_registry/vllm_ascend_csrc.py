@@ -15,7 +15,7 @@
 
 [Invariants]
   Profiler slot order is stable. Torch schemas follow vllm-ascend revision
-  0744daac050fc7708e16a7d823e693fa4b55aace.
+  0744daac050fc7708e16a7d823e693fa4b55aace unless cited otherwise.
 
 [Timeouts & Locks]
   No waits or locks.
@@ -36,6 +36,8 @@ from ..abi_signatures import (
 
 PACKAGED_QUANT_LIGHTNING_INDEXER: Final = "vllm_ascend::quant_lightning_indexer"
 PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER: Final = "vllm_ascend::quant_sparse_lightning_indexer"
+SHARDED_QUANT_INDEXER_ABI: Final = "VllmAscendQuantLightningIndexerV2"
+SHARDED_QUANT_INDEXER_CANN_ALIAS: Final = "aclnnVllmAscendQuantLightningIndexerV2"
 SCATTER_PA_KV_CACHE: Final = "_C_ascend.npu_scatter_pa_kv_cache"
 
 
@@ -111,6 +113,15 @@ _PACKAGED_INDEXER_OUTPUTS = (_output("sparse_indices", "index"), _output("sparse
 
 
 TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
+    AbiSignatureTemplate(
+        abi_id="_C_ascend.swap_blocks_batch",
+        family="comm_fabric_offload",
+        ecosystem="vllm_ascend_csrc",
+        aliases=("torch.ops._C_ascend.swap_blocks_batch",),
+        inputs=(_input("src_ptrs", c_name="x"), _input("dst_ptrs", c_name="y"), _input("sizes", c_name="z")),
+        attrs=(AbiAttrTemplate("direction", "int", required=True), AbiAttrTemplate("prefer_small_async", "bool")),
+        notes="vllm-ascend@f76408ca:csrc/torch_binding.cpp#L2846. CPU int64 ND descriptors address the copied blocks.",
+    ),
     AbiSignatureTemplate(
         abi_id="_C_ascend.npu_hc_pre_v2",
         family="residual_mixer",
@@ -374,10 +385,10 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         notes="Profiler tensor projection.",
     ),
     AbiSignatureTemplate(
-        abi_id="VllmAscendQuantLightningIndexerV2",
+        abi_id=SHARDED_QUANT_INDEXER_ABI,
         family="sparse_indexer",
         ecosystem="vllm_ascend_csrc",
-        aliases=("aclnnVllmAscendQuantLightningIndexerV2",),
+        aliases=(SHARDED_QUANT_INDEXER_CANN_ALIAS,),
         inputs=(
             _input("query"),
             _input("key", "kv_cache"),
@@ -520,7 +531,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         abi_id="SparseFlashMla",
         family="attention",
         ecosystem="vllm_ascend_csrc",
-        aliases=("aclnnSparseFlashMla",),
+        aliases=("aclnnSparseFlashMla", "SparseFlashMlaVllm", "aclnnSparseFlashMlaVllm"),
         inputs=(
             _input("query"),
             _input("kv_cache", "kv_cache"),

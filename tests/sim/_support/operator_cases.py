@@ -27,7 +27,12 @@ from pathlib import Path
 
 from mindie_agent.sim import operator_costs, target_graphs
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
-from mindie_agent.sim.ir.bindings import LayerQuantBinding, validate_executable_abi
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    LayerQuantBinding,
+    parse_dtype_code,
+    validate_executable_abi,
+)
 from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId, SymbolName
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, ContextParallelParams
@@ -120,7 +125,7 @@ def resolve_attention_abi(hw, family, phase, *, symbol=None):
         )
     binding = DefaultAbiCapabilityResolver().resolve_abi(
         logical_op=node, hw=hw, cann_abi_snapshot=snapshot,
-        stack_policy=policy, quant_binding=LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", "bf16", "curated_checkpoint"),
+        stack_policy=policy, quant_binding=LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "curated_checkpoint"),
         requested_layout="PA_BSND", abi_query=Slot.of(query),
     )
     return validate_executable_abi(binding)
@@ -279,7 +284,7 @@ def gqa_decode_op(requests, *, heads=4, kv_heads=2, dim=8, recipe=RECIPE_ID,
         variant="gqa_decode", phase="decode", batch_size=len(requests), query_tokens=tokens,
         num_q_heads=heads, num_kv_heads=kv_heads, head_dim=dim, v_head_dim=dim,
         sequences=tuple((query, context + query) for query, context in requests),
-        query_dtype=query_dtype, kv_dtype=kv_dtype, causal=causal, window_size=window,
+        query_dtype=parse_dtype_code(query_dtype), kv_dtype=parse_dtype_code(kv_dtype), causal=causal, window_size=window,
         cp=Slot.of(ContextParallelParams(1, cp)) if cp > 1 else Slot(),
     )
     return OpSpec(

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.quant import projection_quant
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import (
@@ -83,6 +84,20 @@ _FULL_EAGER_GROUPED = "full_eager_allocation"
 _ROUTING_INDEX_BYTES = int(dtype_bytes("int32"))
 
 _RAW_EXPERT_COUNT_BYTES = int(dtype_bytes("int32"))
+
+
+def ssa_logical_role(phase: str) -> LogicalRole:
+    """Map frontend phase tokens onto closed ``LogicalRole`` literals."""
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise"
+            | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 _CAST_EXPERT_COUNT_BYTES = int(dtype_bytes("int64"))
 
 
@@ -703,15 +718,18 @@ def select(
             raise ModelingError(
                 "local_expert_reduce_rejects_shared_expert_data_parallel_layout")
         raise ModelingError("local_expert_reduce_rejects_sequence_parallel_declaration")
+    if runtime.engine_feature_essence.present and runtime.engine_feature_essence.value.expert_placement.shared_expert_dp:
+        raise ModelingError("local_expert_reduce_rejects_shared_expert_data_parallel_layout")
+    declarations = runtime.metadata
     layouts = ("tp_sharded", "tensor_parallel", "TENSOR_PARALLEL")
     for key in ("shared_expert_layout", "shared_expert_parallel_mode"):
-        layout_field = declared_field(runtime.metadata, key)
+        layout_field = declared_field(declarations, key)
         if layout_field.present and layout_field.value not in layouts:
             raise ModelingError(
                 "local_expert_reduce_rejects_shared_expert_data_parallel_layout")
-    if declared_field(runtime.metadata, "enable_shared_expert_dp").value_or(False):
+    if declared_field(declarations, "enable_shared_expert_dp").value_or(False):
         raise ModelingError("local_expert_reduce_rejects_shared_expert_data_parallel_layout")
-    if declared_field(runtime.metadata, "moe_dispatch_quantization").value_or(False):
+    if declared_field(declarations, "moe_dispatch_quantization").value_or(False):
         raise ModelingError("local_expert_reduce_rejects_dispatch_transport_metadata")
     if parallel.dp != 1:
         raise ModelingError(f"local_expert_reduce_requires_dp1:{parallel.dp}")
@@ -739,7 +757,7 @@ def select(
     # caller that does not declare it keeps the heaviest contiguous bank.
     full_buffer = (
         path == "w8a8"
-        and declared_field(runtime.metadata, "moe_grouped_gemm_rows").value_or("") == _FULL_EAGER_GROUPED
+        and declared_field(declarations, "moe_grouped_gemm_rows").value_or("") == _FULL_EAGER_GROUPED
     )
     slots = _resolve_slot_plan(model, plan, parallel, runtime) if eplb_slots_active(parallel, runtime) else None
     policy = LocalExpertReduce(tokens=tokens, top_k=plan.top_k,

@@ -20,10 +20,11 @@ from pkgutil import walk_packages
 from sys import version_info
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import ir
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import ModelingError
-from mindie_agent.sim.ir.leaf_program import FabricPipeWork
+from mindie_agent.sim.ir.leaf_program import FabricPortBinding, PipeWorkTerm, fabric_pipe_work
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull
 from mindie_agent.sim.public.sdk import compose_case
@@ -31,19 +32,22 @@ from mindie_agent.sim.schema.json_wire import encode_json, project_json
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
 @pytest.fixture(scope="module")
 def qwen_spine():
     return CanonicalOriginSpine(compose_case("qwen3-32b", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend",
     }))
 
 
 @pytest.fixture(scope="module")
 def qwen(qwen_spine):
-    request = StepRequest("decode", context=128, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, context=128, scope="model")
     env = qwen_spine.resolve_environment(request)
     invocation = qwen_spine.resolve_invocation(request, environment=env)
     graph = invocation.logical_graph
@@ -65,7 +69,7 @@ def test_physical_ports_closed(qwen):
     assert port.producer_op_id == "embedding"
     for broken, error in (
         (replace(port, producer_port_name="nonexistent_output"), "dangling_input_port_producer_port"),
-        (replace(port, dtype="fp32"), "input_port_dtype_mismatch"),
+        (replace(port, dtype=ir.DTypeCode.FP32), "input_port_dtype_mismatch"),
         (replace(port, producer_port_name=""), "missing_input_port_producer_port_name"),
     ):
         candidate = _with_op(plan, op, replace(op, input_ports=(broken, *rest)))
@@ -90,11 +94,18 @@ def test_physical_wire_transfers_and_fabric_pipe_work_are_sealed(qwen):
     assert first.physical_plan_sha256 != second.physical_plan_sha256
     assert ir.canonical_json_value(first) != ir.canonical_json_value(second)
 
-    work = FabricPipeWork("hccl_tx", 64, "bytes", port, 1.0)
-    assert ir.canonical_sha256(work) != ir.canonical_sha256(replace(work, port_rate=2.0))
+    work = fabric_pipe_work("hccl_tx", 64, port, 1.0)
+    assert isinstance(work, PipeWorkTerm) and work.fabric.present
+    assert ir.canonical_sha256(work) != ir.canonical_sha256(replace(work, fabric=EMPTY_SLOT))
     assert ir.canonical_sha256(work) != ir.canonical_sha256(
-        replace(work, port=replace(port, port_or_rail_id="rail1"))
+        replace(work, fabric=ir.Slot.of(replace(work.fabric.value, port_rate=2.0)))
     )
+    assert ir.canonical_sha256(work) != ir.canonical_sha256(
+        replace(work, fabric=ir.Slot.of(replace(work.fabric.value, port=replace(port, port_or_rail_id="rail1"))))
+    )
+    for bad_rate in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="invalid_fabric_port_rate"):
+            FabricPortBinding(port, bad_rate)
 
 
 def test_canonical_wire_bijection():
@@ -323,7 +334,7 @@ def test_moe_router_numerics():
 
 def test_logical_admission_rejects_phantom_nodes_and_swapped_ports(qwen):
     base, _ = qwen
-    tensor = ir.TensorSpec("hidden", (8,), "bf16", 16)
+    tensor = ir.TensorSpec("hidden", (8,), ir.DTypeCode.BF16, 16)
     producer = ir.LogicalOpNode("producer", "linear", 0, "decode", (), (tensor,), (), (), "linear")
     consumer = ir.LogicalOpNode(
         "consumer", "attention", 0, "decode", (tensor, replace(tensor, name="key"), replace(tensor, name="value")),
@@ -336,7 +347,7 @@ def test_logical_admission_rejects_phantom_nodes_and_swapped_ports(qwen):
     nodes = (producer, consumer, cache)
     graph = replace(base, nodes_by_rank=((0, nodes),), state_effects=(), published_outputs=())
     edge = ir.LogicalPortEdge(ir.NodeId("producer"), ir.PortName("hidden"), ir.NodeId("consumer"),
-                              ir.PortName("hidden"), "bf16")
+                              ir.PortName("hidden"), ir.DTypeCode.BF16)
     bit_map = ir.BitAffineIndexMap((8,), 4, (16,), 16)
     assert bit_map.bit_offset((7,)) == 116
     key = ir.DirectedInputBinding(
@@ -364,7 +375,7 @@ def test_logical_admission_rejects_phantom_nodes_and_swapped_ports(qwen):
     with pytest.raises(ModelingError, match="forged_verified_logical_program"):
         replace(verified, _token=object())
     with pytest.raises(ModelingError, match="invalid_logical_output_port"):
-        ir.admit_logical_graph(graph, ledger, **(options | {"port_edges": (replace(edge, dtype="fp32"),)}))
+        ir.admit_logical_graph(graph, ledger, **(options | {"port_edges": (replace(edge, dtype=ir.DTypeCode.FP32),)}))
     with pytest.raises(ModelingError, match="invalid_logical_input_port"):
         ir.admit_logical_graph(
             graph, ledger, **(options | {"port_edges": (replace(edge, consumer_port=ir.PortName("absent")),)}),

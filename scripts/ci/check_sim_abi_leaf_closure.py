@@ -31,7 +31,7 @@ from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import _bind_triton_profile
-from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
+from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
 from mindie_agent.sim.ir.hub_contracts import LayerQuantBinding, StackBindingPolicy
 from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
@@ -46,7 +46,15 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL_LEAF
 from mindie_agent.sim.prediction.operators.rotary import ROTARY_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.rotary.common import ROTARY_MUL_ABI
-from mindie_agent.sim.prediction.operators.triton import TRITON_AIV_LEAF_DESCRIPTOR, TritonKernel
+from mindie_agent.sim.prediction.operators.triton import (
+    ATTENTION_TRITON_KERNELS,
+    MOE_ROUTING_TRITON_KERNELS,
+    RECURRENT_TRITON_KERNELS,
+    ROTARY_TRITON_KERNELS,
+    TRITON_BUFFER_FEATURE_FLAGS,
+    VECTOR_TRITON_KERNELS,
+    TritonKernel,
+)
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.operators import OpSpec
 
@@ -129,9 +137,10 @@ def resolver_implementation_ids() -> frozenset[str]:
     return frozenset(runtime | _ast_ids(getsource(abi_resolver), namespace) | abi_resolver._CATALOG_IMPLEMENTATIONS)
 
 
-def _tensor(name: str, shape: tuple[int, ...], dtype: str = "bf16") -> PhysicalTensorLayout:
-    size = int(prod(shape) * dtype_bytes(dtype))
-    return PhysicalTensorLayout(name, shape, shape, "ND", dtype, size, size)
+def _tensor(name: str, shape: tuple[int, ...], dtype: str | DTypeCode = DTypeCode.BF16) -> PhysicalTensorLayout:
+    dtype_code = parse_dtype_code(dtype)
+    size = int(prod(shape) * dtype_bytes(dtype_code.value))
+    return PhysicalTensorLayout(name, shape, shape, "ND", dtype_code, size, size)
 
 
 def _profile_operands(kernel: TritonKernel) -> tuple[
@@ -199,7 +208,7 @@ def triton_witness(kernel: TritonKernel) -> tuple[PhysicalKernelOp, OpSpec]:
     """Use the resolver's candidate route even for capture-only catalog symbols."""
     node = LogicalOpNode(kernel, kernel, 0, "decode", (), (), (), (), "")
     policy = StackBindingPolicy("abi-leaf-closure", "decode", "colocated")
-    quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", "bf16", "stack_default")
+    quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default")
     call = abi_resolver._Call(node, "A5", quant, "ND", policy, Slot(), frozenset())
     candidates, _reason = abi_resolver._candidates(call, Slot())
     if tuple(abi.implementation for abi in candidates) != (kernel.value,):
@@ -210,7 +219,7 @@ def triton_witness(kernel: TritonKernel) -> tuple[PhysicalKernelOp, OpSpec]:
     shape = outputs[0].logical_shape
     op = PhysicalKernelOp(
         (0, 0, 0, kernel), (kernel,), "observed", binding, inputs, outputs,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=prod(shape[:-1]), width=shape[-1]),
+        VectorNormKernelSpec(variant="triton", rows=prod(shape[:-1]), width=shape[-1]),
         0, Slot(), 0, "eager", (), (), logical_attrs=attrs,
     )
     execution = OpExecutionContract()
@@ -234,12 +243,42 @@ def check_closure(registry: DefaultLeafFamilyRegistry) -> tuple[str, ...]:
     owners = [d for d in registry.descriptors() if ROTARY_MUL_ABI in d.owned_implementation_ids]
     if owners != [ROTARY_DESCRIPTOR]:
         issues.append(f"{ROTARY_MUL_ABI} must be owned by rotary")
+    if registry.descriptor_for_family("triton").found:
+        issues.append("legacy 'triton' pseudo-family must not be registered")
+    expected_triton_owners = (
+        ("vector", VECTOR_TRITON_KERNELS),
+        ("rotary", ROTARY_TRITON_KERNELS),
+        ("moe_routing", MOE_ROUTING_TRITON_KERNELS),
+        ("attention", ATTENTION_TRITON_KERNELS),
+        ("recurrent", RECURRENT_TRITON_KERNELS),
+    )
+    expected_family_by_impl: dict[str, str] = {}
+    for family, kernels in expected_triton_owners:
+        descriptor_lookup = registry.descriptor_for_family(family)
+        if not descriptor_lookup.found:
+            issues.append(f"missing Triton domain leaf: {family}")
+            continue
+        descriptor = descriptor_lookup.value
+        if not descriptor.declared_feature_flags.issuperset(TRITON_BUFFER_FEATURE_FLAGS):
+            issues.append(f"{family}: missing Triton buffer feature flags")
+        if not descriptor.supports_periodic_waves:
+            issues.append(f"{family}: must support periodic waves for Triton kernels")
+        for kernel in kernels:
+            expected_family_by_impl[kernel.value] = family
+            if kernel.value not in descriptor.owned_implementation_ids:
+                issues.append(f"{kernel.value}: must be owned by {family}")
     hw = resolve_hardware_env("a5")
-    for implementation in sorted(TRITON_AIV_LEAF_DESCRIPTOR.owned_implementation_ids):
+    for implementation in sorted(kernel.value for kernel in TritonKernel):
         try:
             op, attrs = triton_witness(TritonKernel(implementation))
             op = leaf_occurrence(_bind_triton_profile(op, attrs), registry)
-            program = registry.lookup(op).kernel.build_program(op, hw)
+            descriptor = registry.lookup(op)
+            expected_family = expected_family_by_impl[implementation]
+            if descriptor.family_name != expected_family:
+                issues.append(f"{implementation}: routed to {descriptor.family_name}, expected {expected_family}")
+            program = descriptor.kernel.build_program(op, hw)
+            if program.family != expected_family:
+                issues.append(f"{implementation}: program family {program.family}, expected {expected_family}")
             if (not program.tile_waves or program.total_work.hbm_read_bytes <= 0
                     or program.total_work.hbm_write_bytes <= 0):
                 issues.append(f"{implementation}: Triton launch lacks physical read/write waves")
@@ -258,7 +297,7 @@ def main() -> int:
             print(f"sim_abi_leaf_closure: {issue}", file=sys.stderr)
         return 1
     print(f"sim_abi_leaf_closure: PASS ({len(resolver_implementation_ids())} resolver IDs, "
-          f"{len(TRITON_AIV_LEAF_DESCRIPTOR.owned_implementation_ids)} Triton programs)")
+          f"{len(TritonKernel)} Triton programs)")
     return 0
 
 

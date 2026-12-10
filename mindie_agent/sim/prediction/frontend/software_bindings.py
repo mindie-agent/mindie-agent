@@ -162,15 +162,15 @@ _SOFTWARE_BINDINGS = MappingProxyType({
         'kda_projection_builders', blocks=("kda_input_projection",)),
     'ascend_recurrent_kda_arch22': _BindingDeclaration(
         '', blocks=("kda",),
-        options=("safe_gate", "use_beta_sigmoid", "gate_dtype", "beta_dtype",
+        options=("safe_gate", "use_beta_sigmoid", "output_writeback", "gate_dtype", "beta_dtype",
                  "has_a_log", "has_dt_bias", "allow_neg_eigval", "state_selection")),
     'ascend_recurrent_kda_arch35': _BindingDeclaration(
         '', blocks=("kda",),
-        options=("safe_gate", "use_beta_sigmoid", "gate_dtype", "beta_dtype",
+        options=("safe_gate", "use_beta_sigmoid", "output_writeback", "gate_dtype", "beta_dtype",
                  "has_a_log", "has_dt_bias", "allow_neg_eigval", "state_selection")),
     'ascend_fla_kda_recurrent': _BindingDeclaration(
         '', blocks=("kda",),
-        options=("safe_gate", "use_beta_sigmoid", "gate_dtype", "beta_dtype",
+        options=("safe_gate", "use_beta_sigmoid", "output_writeback", "gate_dtype", "beta_dtype",
                  "has_a_log", "has_dt_bias", "allow_neg_eigval", "state_selection")),
     'ascend_gdn_decode': _BindingDeclaration(
         '', blocks=("gdn_decode",),

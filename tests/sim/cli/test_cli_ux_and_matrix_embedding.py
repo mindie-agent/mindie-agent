@@ -66,7 +66,7 @@ def test_matrix_llama_embedding_replays_for_both_concurrencies(capsys):
         "sim", "matrix", "--models", "llama-3.1-8b", "--layers", "2",
         "--phases", "decode", "--seq-range", "2048", "--concurrencies", "1,8",
         "--parallel-arms", "tp1", "--stages", "after", "--no-fabric", "--stdout-only",
-        "--allow-slow-local",
+        "--allow-slow-local", "--admission-mode", "uncertified_structural_probe",
     ])
     captured = capsys.readouterr()
     assert "MATRIX_OPERATOR_MICROARCH_REQUIRED:embedding" not in captured.out + captured.err

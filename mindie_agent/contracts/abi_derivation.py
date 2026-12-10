@@ -1477,12 +1477,14 @@ def derive_captured_abi_invocation(
         or any(item.state in {"missing", "invalid"} for item in arg.list_items)
         for arg in (*bound_inputs, *bound_outputs)
     )
+    # Standalone AllReduce has a complete collective projection without a reduction kind.
+    kernel_attrs = KERNEL_DEFINING_ATTRS - {"reduce_op"} if tmpl.abi_id == "HcclAllReduce" else KERNEL_DEFINING_ATTRS
     if missing_req_inputs or extra_in or extra_out or descriptors_invalid:
         status: Literal[
             "complete", "partial_missing_attrs", "partial_missing_shapes"
         ] = "partial_missing_shapes"
     elif missing_req_attrs or any(
-        attr.name in KERNEL_DEFINING_ATTRS and attr.provenance == "unobserved" for attr in attrs
+        attr.name in kernel_attrs and attr.provenance == "unobserved" for attr in attrs
     ):
         status = "partial_missing_attrs"
     else:

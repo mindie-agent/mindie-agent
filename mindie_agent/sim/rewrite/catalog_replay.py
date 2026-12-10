@@ -664,7 +664,7 @@ def _region_stage(stage: LeafStageSpec) -> Stage:
     return Stage(
         stage.stage_id, {name: amount for name, amount in work.items() if amount},
         latency=stage.latency_ms, latency_from_first_service=stage.latency_from_first_service,
-        caps={cap.pipe: cap.max_rate for cap in stage.caps},
+        caps={cap.pipe_name: cap.max_rate for cap in stage.caps},
         placement={placement.pipe: placement.units for placement in stage.placement},
         acquire=tuple(Allocation(row.name, row.pool, row.size_bytes, row.units) for row in stage.allocations if row.action == "acquire"),
         free=tuple(Allocation(row.name, row.pool, row.size_bytes, row.units) for row in stage.allocations if row.action == "release"),

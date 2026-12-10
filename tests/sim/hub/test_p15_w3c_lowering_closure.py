@@ -13,6 +13,8 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.catalog.subgraph_obligations import project_subgraph_demand
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _directed_cuts, build_typed_replay
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -84,28 +86,19 @@ from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 
-
-class _ProjectionScope:
-    name = "admitted_projection_scope"
-
-    def apply(self, ops, base, /):
-        selected = {"embedding_allreduce", "s0.l0.norm1", "logits"}
-        return tuple(replace(op, deps=tuple(dep for dep in op.deps if dep in selected))
-                     for op in ops if op.op_id in selected)
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
-def _pipeline(registry=None, *, project=True):
-    case = compose_case("qwen3-32b", "A3", tp=2, layers=1, prompt_tokens=16, output_tokens=2)
+def _pipeline(registry=None):
+    case = compose_case("qwen3-32b", "A3", admission_mode=_PROBE, tp=2, layers=1, prompt_tokens=16, output_tokens=2)
     spine = CanonicalOriginSpine(
         parse_case(case), leaf_registry=Slot.of(registry) if registry is not None else EMPTY_SLOT,
     )
-    request = StepRequest("decode", context=16, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
     environment = spine.resolve_environment(request)
     invocation = spine.resolve_invocation(request, environment=environment)
     graph = invocation.logical_graph
-    compiled = spine.compile_invocation(
-        invocation.program, invocation, rewrite_plan=(_ProjectionScope(),) if project else (),
-    )
+    compiled = spine.compile_invocation(invocation.program, invocation)
     return spine, graph, compiled.physical_plan, compiled
 
 
@@ -181,7 +174,7 @@ def test_matrix_epilogue_geometry_and_rotary_slice(pipeline):
                 group_rows=(24, 96), dual_batch_overlap=True, base_m=32, base_n=64, dbo_cohort_rows=(24, 96),
             )),
             mx_quant=Slot.of(MxQuantEpilogueParams(
-                epilogue_activation="swiglu", epilogue_quant_dtype="mxfp8", epilogue_scale_plane="e8m0_block1x32",
+                epilogue_activation="swiglu", epilogue_quant_dtype=DTypeCode.MXFP8, epilogue_scale_plane="e8m0_block1x32",
             )),
         )),
     ))
@@ -194,7 +187,7 @@ def test_matrix_epilogue_geometry_and_rotary_slice(pipeline):
     assert (mx.variant, mx.layout_b, mx.mx_quant.value.weight_scale_group_size) == ("mxfp4_gemm", "ND", 32)
     rotary = _spec(graph, pipeline, "rotary", (2, 8, 512), execution=OpExecutionContract(
         attention=OpAttentionContract(rope_parameters=Slot.of(RotaryParams(
-            64, 64, 8, 512, coefficient_dtype="bf16", partial_inplace=True, interleaved=True,
+            64, 64, 8, 512, coefficient_dtype=DTypeCode.BF16, partial_inplace=True, interleaved=True,
         ))),
     ))
     assert rotary.variant == "inplace_partial_rotary_mul"
@@ -207,11 +200,11 @@ def test_recurrent_sequence_slots_and_distinct_state_dtypes(pipeline):
     spine, graph, _, _ = pipeline
     quant = graph.checkpoint_quant
     graph = replace(graph, checkpoint_quant=replace(quant, cache_state_abi=replace(
-        quant.cache_state_abi, mamba_conv_state_dtype="bf16", mamba_ssm_state_dtype="fp32")),
+        quant.cache_state_abi, mamba_conv_state_dtype=DTypeCode.BF16, mamba_ssm_state_dtype=DTypeCode.FP32)),
         speculative=SpeculativeContract("mtp", 2, 1.0, mrv2_aligned_ssm_copy=True))
     conv = _spec(graph, pipeline, "causal_conv1d_fn", (11, 512), phase="prefill", execution=_kernel_geometry(
         recurrent=Slot.of(RecurrentKernelSpec(
-            variant="causal_conv_prefill", lengths=(8, 3), state_dtype="bf16",
+            variant="causal_conv_prefill", lengths=(8, 3), state_dtype=DTypeCode.BF16,
             cache_indices=(Slot.of(2), Slot.of(7)), has_initial_state=(True, False),
             causal_conv=Slot.of(CausalConvParams(512, 4, "varlen", state_rows=32, seq_lengths=(8, 3))),
         )),
@@ -259,7 +252,7 @@ def test_router_transport_witness_and_protocol_geometry(pipeline):
             moe=OpMoeContract(routing_realization=Slot.of(routing)),
             transport=Slot.of(TransportExecutionDeclaration(moe_dispatch=Slot.of(MoeDispatchKernelSpec(
                 variant=variant, stage=kind, hidden_size=512, tokens=2, intermediate_size=1792,
-                combine_dtype="fp16", symmetric_recv_buffer_bytes=8192, top_k=2,
+                combine_dtype=DTypeCode.FP16, symmetric_recv_buffer_bytes=8192, top_k=2,
             )))),
         ))
         for kind, variant in (("dispatch", "mc2_dispatch"), ("combine", "mc2_combine"))
@@ -309,7 +302,7 @@ def test_sparse_indexer_hyper_connections_and_diffusion(pipeline):
     assert (prefix.capacity, prefix.valid_history, prefix.token_stride) == (8, 6, 17)
     sparse = _spec(graph, pipeline, "diffusion", (2, 8, 64, 128), recipe="eagle_qbsa", execution=_kernel_geometry(
         diffusion=Slot.of(DiffusionKernelSpec(variant="eagle_qbsa", sparse_attn=Slot.of(
-            DiffusionSparseAttnParams(2, 8, 128, 64, 64, 16, 32, .5, 7, 16, kv_dtype="fp8_e4m3"),
+            DiffusionSparseAttnParams(2, 8, 128, 64, 64, 16, 32, .5, 7, 16, kv_dtype=DTypeCode.FP8_E4M3),
         ))),
     ))
     sparse_params = sparse.sparse_attn.value
@@ -350,12 +343,12 @@ def test_precision_vector_rates_and_sealed_template_views():
 
 
 def test_capacity_bills_the_same_backing_once():
-    spine, graph, plan, execution = _pipeline(project=False)
+    spine, graph, plan, execution = _pipeline()
     memory = spine.evaluate(plan, "model").memory
     cpu = memory.ledger.value.bottleneck_die
     assert memory.comm_buffer_bytes == cpu.persistent_buffers.hccl_comm_buffer_bytes
     assert memory.total_used_bytes == cpu.total_used_bytes
-    layout = PhysicalTensorLayout("checkpoint", (512,), (512,), "ND", "fp32", 2048, 2048)
+    layout = PhysicalTensorLayout("checkpoint", (512,), (512,), "ND", DTypeCode.FP32, 2048, 2048)
     buffer = PersistentBufferSpec("checkpoint", "gdn_prefill_checkpoint_workspace", cpu.die_id, layout)
     replay = build_typed_replay(plan, tuple(op for _, ops in plan.kernels_by_rank for op in ops), spine.lower_kernel,
                            primitive_table=spine._replay_primitive_table(plan))
@@ -398,7 +391,9 @@ def test_typed_replay_uses_executed_leaf_work_and_shared_precedence(pipeline):
             return lower_leaf_program(_VectorLeaf().build_program(op, hw).bind_vector_service(dict(hw.vector_peaks_tflops)), hw)
         return spine.lower_kernel(op, hw)
 
-    result = build_typed_replay(replace(plan, kernels_by_rank=((rank, ops),)), ops, lower)
+    retained = ((rank, ops),)
+    demand = project_subgraph_demand(plan.subgraph_demand, plan.kernels_by_rank, retained)
+    result = build_typed_replay(replace(plan, kernels_by_rank=retained, subgraph_demand=demand), ops, lower)
     n1, collective, matrix = result.kernels
     assert (n1.traffic_basis, collective.traffic_basis, matrix.traffic_basis) == ("executed_leaf",) * 3
     assert n1.l_star_us == pytest.approx(5)
@@ -412,7 +407,9 @@ def test_typed_collective_uses_directed_transport_cut(pipeline):
     _, _, plan, execution = pipeline
     kernel = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "embedding_allreduce")
     kernel = replace(kernel, data_deps=(), control_deps=())
-    plan = replace(plan, kernels_by_rank=((kernel.occurrence_key[2], (kernel,)),))
+    retained = ((kernel.occurrence_key[2], (kernel,)),)
+    demand = project_subgraph_demand(plan.subgraph_demand, plan.kernels_by_rank, retained)
+    plan = replace(plan, kernels_by_rank=retained, subgraph_demand=demand)
     directed_us = 52.0
     transport = next(op for op in execution.executable[0].ops if op.op_id == "embedding_allreduce")
     rate = transport.link_bytes / (directed_us / 1000)
@@ -432,7 +429,7 @@ def test_typed_collective_uses_directed_transport_cut(pipeline):
     replay = build_typed_replay(plan, (kernel,), lower)
     receipt, = replay.kernels
     assert receipt.l_star_us == pytest.approx(directed_us)
-    assert receipt.link_util == pytest.approx(1)
+    assert receipt.link_util * receipt.duration_us == pytest.approx(directed_us)
     assert receipt.bound_type == "link"
     assert receipt.implementation_id == kernel.abi_binding.implementation_id
     assert receipt.abi_invocation.present

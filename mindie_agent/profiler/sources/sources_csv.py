@@ -801,6 +801,7 @@ class CsvSource:
                     yield event
 
     def scan_windows(self, windows, consume, *, max_rows: int, timeout_s: float, transform=iter,
+                     fetch_windows: list[Window] | None = None,
                      retain_evidence: Callable[[], bool] | None = None):
         """Scan selected windows, counting bound PMU even when its values are no longer needed."""
         started = time.perf_counter()
@@ -815,7 +816,8 @@ class CsvSource:
             return window_stats
         events = self.iter_events(
             max_rows=max_rows, timeout_s=timeout_s, stats=scan_stats,
-            _window_index=window_index, _retain_evidence=retain_evidence,
+            _window_index=window_index if fetch_windows is None else _index_windows(fetch_windows),
+            _retain_evidence=retain_evidence,
         )
         single = windows[0] if len(windows) == 1 else None
         for event in transform(events):

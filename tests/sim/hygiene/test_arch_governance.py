@@ -323,7 +323,8 @@ def test_governance_checks_registered_implementation_ids_and_kernel_family():
 
 def test_composed_decode_dispatches_recurrence_inside_linear_attention():
     registry = DefaultLeafFamilyRegistry()
-    spine, environment, kernels = runtime_checks._gdn_decode_probe(registry)
+    spine, environment, kernels, external = runtime_checks._gdn_decode_probe(registry)
+    assert external == ()
     op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
     program, modules = runtime_checks._observe_leaf_program(spine, op, environment.hardware)
     assert op.validate_executable_abi().abi_available is True
@@ -349,7 +350,7 @@ def test_governance_rejects_external_gdn_dispatch_callback():
 
 def test_governance_rejects_unowned_gdn_recipe():
     registry = DefaultLeafFamilyRegistry()
-    _, _, kernels = runtime_checks._gdn_decode_probe(registry)
+    _, _, kernels, _ = runtime_checks._gdn_decode_probe(registry)
     op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
     descriptor = replace(LINEAR_ATTENTION_DESCRIPTOR, owned_implementation_ids=frozenset({"gdn_prefill_arch35"}))
     incomplete = DefaultLeafFamilyRegistry((descriptor,))
@@ -495,11 +496,12 @@ def test_lightning_defaults_execute_through_the_sparse_indexer_owner():
 
 @pytest.mark.parametrize(("recipe_id", "family", "implementation"), (
     (CONV, "causal_conv", CONV),
-    (GATING, "vector", "fused_gdn_gating_kernel"),
+    (GDN_RECURRENT_RECIPE, "linear_attention", "ascend_gdn_decode"),
 ))
 def test_decode_kernel_requires_executable_abi_and_uses_registered_leaf(recipe_id, family, implementation):
     registry = DefaultLeafFamilyRegistry()
-    spine, environment, kernels = runtime_checks._gdn_decode_probe(registry)
+    spine, environment, kernels, external = runtime_checks._gdn_decode_probe(registry)
+    assert GATING not in external
     op, = (op for recipe, op in kernels if recipe == recipe_id)
     abi = op.validate_executable_abi()
     assert abi.abi_available is True
@@ -702,7 +704,7 @@ def test_fail_closed_physical_defaults_across_geometry_memory_binding_loader_and
     )
 
     (op,) = make_call("conv_prefill", {"lengths": [8], "conv_width": 128, "kernel": 4, "input_dtype": "bf16"}).ops
-    spine, env, kernels = runtime_checks._gdn_decode_probe(DefaultLeafFamilyRegistry())
+    spine, env, kernels, _ = runtime_checks._gdn_decode_probe(DefaultLeafFamilyRegistry())
     (conv,) = (kernel for recipe, kernel in kernels if recipe == CONV)
     with pytest.raises(ValueError, match="causal_conv_requires_die_microarch"):
         spine.lower_kernel(conv, replace(env.hardware, microarch=EMPTY_SLOT))

@@ -26,6 +26,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, TypeGuard
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.origin_receipt import MemoryCapacityReceipt
 from mindie_agent.sim.ir.sla_ramp import (
     SlaCertificationReceipt,
@@ -110,6 +111,7 @@ class SlaSizingOptions(TypedDict, total=False):
     jobs: int | str
     fast_span_probes: bool
     base_b_hint: int
+    admission_mode: SimulationAdmissionMode
 
 
 SlaReportValue: TypeAlias = JsonTree
@@ -211,6 +213,7 @@ def solve_sla_sizing(
     jobs: int | str = 1,
     fast_span_probes: bool = True,
     base_b_hint: int = 1,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     arrival_rps: float | None = None,
     evaluate_step: Callable[[CaseSpec, StepRequest], EvaluatedOriginReceipt] | None = None,
 ) -> SlaSizingReport:
@@ -296,7 +299,7 @@ def solve_sla_sizing(
         deadline_token = ACTIVE_DEADLINE_MONO.set(Slot.of(deadline_monotonic) if deadline_monotonic is not None else EMPTY_SLOT)
         table_token = ACTIVE_PRIMITIVE_TABLE.set(table if table is not None else ACTIVE_PRIMITIVE_TABLE.get())
         try:
-            return evaluate_step(case, request)
+            return evaluate_step(case, replace(request, admission_mode=admission_mode))
         finally:
             ACTIVE_PRIMITIVE_TABLE.reset(table_token)
             ACTIVE_DEADLINE_MONO.reset(deadline_token)

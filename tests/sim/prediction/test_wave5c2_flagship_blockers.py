@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import pytest
 from mindie_agent.contracts.reconciliation import execution_slice_for_capture_mode
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
@@ -29,10 +32,11 @@ pytestmark = pytest.mark.case_timeout(150)
 
 def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
     case = api.compose_case(_DEEPSEEK, _A5, options={
+        "admission_mode": _PROBE,
         "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1, "prompt_tokens": 4096,
         "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
     })
-    request = StepRequest("decode", 1, 4096, 8, scope="model")
+    request = StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE)
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
     quantizers = [
@@ -48,10 +52,11 @@ def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
 
 def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
     case = api.compose_case(_DEEPSEEK, _A5, options={
+        "admission_mode": _PROBE,
         "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1,
         "prompt_tokens": 4096, "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
     })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 4096, 8, scope="model"))
+    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE))
     assert isinstance(evaluation, OriginStepEvaluation)
     for _, ops in evaluation.physical_plan.kernels_by_rank:
         by_id = {op.occurrence_key[-1]: op for op in ops}
@@ -72,11 +77,12 @@ def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
 @pytest.mark.parametrize(("model", "quant"), [("glm-5.3-flash", "w8a8"), ("deepseek-v3.2", "w4a8")])
 def test_tp2_mtp_feature_projection_is_replicated(model: str, quant: str) -> None:
     case = api.compose_case(model, _A3, options={
+        "admission_mode": _PROBE,
         "layers": 16, "quant": quant, "dp": 1, "tp": 2, "ep": 2, "pp": 1,
         "prompt_tokens": 512, "output_tokens": 32, "concurrency": 2,
         "spec_method": "mtp", "mtp_proposal_tokens": 3, "graph_capture_mode": _CAPTURE_MODE,
     })
-    request = StepRequest("decode", 4, 512, 2, scope="model")
+    request = StepRequest("decode", 4, 512, 2, scope="model", admission_mode=_PROBE)
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
     hidden = case.model.auxiliary.value.mtp.value.hidden_size
@@ -94,10 +100,10 @@ def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
         "mtp_proposal_tokens": 7, "mtp_acceptance_length": 4.0, "enable_force_eplb": True,
     }
     with pytest.raises(ModelingError, match=r"speculative_tokens_exceed_companion_limit:mtp:k=7>max=3"):
-        api.compose_case(_DEEPSEEK, _A3, options={**options, "spec_method": "mtp"})
+        api.compose_case(_DEEPSEEK, _A3, options={"admission_mode": _PROBE, **options, "spec_method": "mtp"})
 
-    case = api.compose_case(_DEEPSEEK, _A3, options={**options, "spec_method": "dspark"})
-    request = StepRequest("decode", 8, 256, 8, scope="model")
+    case = api.compose_case(_DEEPSEEK, _A3, options={"admission_mode": _PROBE, **options, "spec_method": "dspark"})
+    request = StepRequest("decode", 8, 256, 8, scope="model", admission_mode=_PROBE)
     spine = CanonicalOriginSpine(case)
     graph = spine.resolve_invocation(request, environment=spine.resolve_environment(request)).logical_graph
     proposals = [entry for entry in graph.published_outputs if entry[3] == "proposals"]
@@ -112,11 +118,12 @@ def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
 
 def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
     case = api.compose_case(_DEEPSEEK, _A3, options={
+        "admission_mode": _PROBE,
         "quant": "w8a8", "dp": 4, "tp": 4, "ep": 16, "pp": 1, "prompt_tokens": 512,
         "output_tokens": 32, "concurrency": 16, "graph_capture_mode": _CAPTURE_MODE,
         "enable_force_eplb": True,
     })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 16, scope="model"))
+    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 16, scope="model", admission_mode=_PROBE))
     assert isinstance(evaluation, OriginStepEvaluation)
     gathers = [
         op for _, ops in evaluation.physical_plan.kernels_by_rank for op in ops
@@ -132,10 +139,12 @@ def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
 
 def test_msa_topk_binds_fp32_values_and_int64_indices() -> None:
     case = api.compose_case("minimax-m3", _A3, options={
+        "admission_mode": _PROBE,
+        "language_model_only": True,
         "layers": 16, "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "pp": 1,
         "prompt_tokens": 512, "output_tokens": 32, "concurrency": 4, "graph_capture_mode": "piecewise",
     })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 4, scope="model"))
+    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 4, scope="model", admission_mode=_PROBE))
     assert isinstance(evaluation, OriginStepEvaluation)
     ops = tuple(op for _, rank_ops in evaluation.physical_plan.kernels_by_rank for op in rank_ops)
     topk = [op for op in ops if op.occurrence_key[-1].endswith(".index_topk")]
@@ -159,11 +168,12 @@ def test_kda_decode_capture_replays_only_admitted_batches(
     graph_mode: str, max_num_seqs: int | None, expected: str,
 ) -> None:
     case = api.compose_case("glm-5.3-flash", _A5, options={
+        "admission_mode": _PROBE,
         "layers": 16, "quant": "w8a8", "dp": 1, "tp": 8, "ep": 8, "pp": 1,
         "prompt_tokens": 512, "output_tokens": 48, "concurrency": 8, "graph_capture_mode": graph_mode,
         "max_num_seqs": max_num_seqs,
     })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 8, scope="model"))
+    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 8, scope="model", admission_mode=_PROBE))
     assert isinstance(evaluation, OriginStepEvaluation)
     receipt = evaluation.evaluated_origin
     plan = api.project_expected_step_plan(receipt, evaluation.physical_plan, rank=0, scope="model")

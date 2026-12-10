@@ -21,6 +21,7 @@ from typing import Final, Literal, cast, get_args
 
 from .abi_signatures import lookup_abi_signature
 from .cann_op_taxonomy import (
+    classify_cann_broadcast,
     classify_cann_op,
     extract_cann_compound_api_stem,
     strip_cann_host_api_prefix,
@@ -1080,7 +1081,8 @@ _DEEP_GEMM_SIGNATURE = re_compile(r"zn9deepgemm(?:14bf16|13fp8)gemmimpl.*gemmtyp
 _HCCL_AICPU_KERNEL = re_compile(r"hcom_(?P<op>[a-z_]+)_aicpukernel(?:(?:_\d+)*|_[a-z0-9-]+_\d+_\d+)")
 _HCCL_AICPU_SCHEDULERS = frozenset({
     "allreduceaicpukernel", "allgatheraicpukernel", "reducescatteraicpukernel",
-    "alltoallvaicpukernel", "sendaicpukernel", "broadcastaicpukernel", "hccllaunchaicpukernel",
+    "alltoallaicpukernel", "alltoallvaicpukernel", "sendaicpukernel",
+    "receiveaicpukernel", "broadcastaicpukernel", "hccllaunchaicpukernel",
 })
 _COLLECTIVE_SIGNATURES: tuple[tuple[str, ReconciliationCollectiveKind], ...] = (
     ("matmulallreduce", "matmul_allreduce"),
@@ -1089,7 +1091,7 @@ _COLLECTIVE_SIGNATURES: tuple[tuple[str, ReconciliationCollectiveKind], ...] = (
     ("moedistributecombine", "mc2_combine"), ("mc2combine", "mc2_combine"),
     ("alltoallv", "alltoallv"), ("alltoall", "alltoall"),
     ("allgather", "allgather"), ("allreduce", "allreduce"),
-    ("reducescatter", "reducescatter"), ("broadcast", "broadcast"),
+    ("reducescatter", "reducescatter"),
     ("ringsendrecv", "pp_p2p"), ("sendrecv", "pp_p2p"), ("send", "pp_p2p"), ("recv", "pp_p2p"),
     ("receive", "pp_p2p"),
     ("ppp2p", "pp_p2p"), ("pcpdcp", "pcp_dcp"), ("directpeer", "direct_peer"),
@@ -1190,6 +1192,7 @@ _EXACT_KERNEL_FAMILIES: dict[str, ObservedKernelFamily] = {
     "selectorwalkkernelascend": "sampling", "round": "elementwise",
     "buildkeypoolmetadatakernel": "sparse_indexer", "compressqsagroupskernel": "sparse_indexer",
     "gatherpoolcache": "sparse_indexer",
+    "scatterkscalekernel": "cache_store",
     "packqsagroupindiceskernel": "sparse_indexer", "preparenonemptykeypoolinputskernel": "sparse_indexer",
     "storeqsarowskernel": "sparse_indexer", "writekeypoolcacheskernel": "sparse_indexer",
     "buildwindowindiceskernel": "sparse_indexer", "expandidxmappingkernel": "sparse_indexer",
@@ -1200,6 +1203,7 @@ _EXACT_KERNEL_FAMILIES: dict[str, ObservedKernelFamily] = {
     "packsortedcandidates": "sparse_indexer",
     "updatedecode": "sparse_indexer", "updateprefill": "sparse_indexer", "updateverify": "sparse_indexer",
     "chunklocalcumsumvectorkernel": "linear_attention", "chunkglafwdkernelo": "linear_attention",
+    "fusedqkvzbasplitreshapecatkernel": "elementwise", "fusedgdnpreparekernel": "linear_attention",
     "chunkfwdkernelo": "linear_attention", "chunkscaleddotkktfwdkernel": "linear_attention",
     "merge16x16to64x64inversekernel": "linear_attention",
     "gatherinitialstateskernel": "linear_attention", "recomputewufwdkernel": "linear_attention",
@@ -1217,6 +1221,9 @@ _EXACT_KERNEL_FAMILIES: dict[str, ObservedKernelFamily] = {
     "buildc2ringmetadatakernel": "cache_store", "buildpackedcacheslotmappingkernel": "cache_store",
     "gatherblocktableskernel": "cache_store", "prepareposseqlenskernel": "elementwise",
     "prepareprefillinputskernel": "elementwise",
+    "offloadentrygatherops": "cache_transfer", "offloadkvexchangeops": "cache_transfer",
+    "offloadsparsecopyops": "cache_transfer",
+    "aclrtmemcpyasync": "sdma", "aclrtmemcpybatchasync": "sdma",
 }
 
 def _operator_label(label: str) -> str:
@@ -1246,6 +1253,11 @@ def classify_observed_kernel_signature(name: str, kernel_type: str) -> tuple[Obs
     if kernel_type.strip().casefold() in {"ai_cpu", "aicpu"}:
         kernel_type = ""
     canonical = classify_cann_op(name, kernel_type)
+    broadcast = classify_cann_broadcast(name, kernel_type)
+    if broadcast in {"HCCL_Comm", "HCCL_AICPU_Sched"}:
+        return "collective", "broadcast"
+    if canonical.family == broadcast == "Copy_Layout":
+        return "elementwise", None
     if (canonical.family == "HCCL_AICPU_Sched"
             or _SIGNATURE_SEPARATOR.sub("", kernel_type.casefold()) in _HCCL_AICPU_SCHEDULERS):
         # The collective type and its numbered device occurrences are transport records.

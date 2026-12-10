@@ -13,9 +13,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import prod
+from types import MappingProxyType
 from typing import Protocol, TypeAlias
 
 from mindie_agent.sim.ir.bindings import (
@@ -24,7 +25,6 @@ from mindie_agent.sim.ir.bindings import (
     LogicalSourceBinding,
     ResolvedCheckpointQuant,
     canonical_sha256,
-    domain_id_text,
 )
 from mindie_agent.sim.ir.conservation import (
     CutTensorContract,
@@ -33,6 +33,7 @@ from mindie_agent.sim.ir.conservation import (
     LayerSliceBoundary,
     NodeId,
     ObligationKind,
+    ObligationScope,
     PortName,
     PublishedExitObligation,
     SourceKind,
@@ -105,6 +106,11 @@ from .state_obligations import (
     state_reader_planes,
     state_transition,
 )
+from .subgraph_obligations import (
+    bind_implicit_weight_scale_declaration as bind_implicit_weight_scale_declaration,
+)
+from .subgraph_obligations import derive_subgraph_demand_ledger as derive_subgraph_demand_ledger
+from .subgraph_obligations import select_component_exit_publication
 from .weight_layer_terms import dit_latent_width
 from .weight_terms import WeightTerm
 from .weights import engram_table_terms, stage_weight_terms, vision_weight_terms
@@ -265,12 +271,19 @@ def _cache_model(model: ModelSpec, resolved: Slot[ResolvedCheckpointQuant]) -> M
         return model
     abi = resolved.value.cache_state_abi
     quant = model.quant.value
-    cache_quant = replace(
-        quant, kv_dtype=abi.main_kv_dtype,
-        index_dtype=abi.index_cache_dtype.value_or(quant.index_dtype),
-        index_scale_dtype=abi.index_scale_dtype.value_or(quant.index_scale_dtype),
+    kv_str = (
+        "turboquant_4bit_nc"
+        if abi.fa_quant_mode in {"turboquant_v4", "turboquant_sfa"}
+        else abi.main_kv_dtype.value
     )
-    return replace(model, quant=Slot.of(cache_quant), kv_dtype=abi.main_kv_dtype)
+    index_str = abi.index_cache_dtype.value.value if abi.index_cache_dtype.present else quant.index_dtype
+    index_scale_str = abi.index_scale_dtype.value.value if abi.index_scale_dtype.present else quant.index_scale_dtype
+    cache_quant = replace(
+        quant, kv_dtype=kv_str,
+        index_dtype=index_str,
+        index_scale_dtype=index_scale_str,
+    )
+    return replace(model, quant=Slot.of(cache_quant), kv_dtype=kv_str)
 
 
 def _layer_groups(
@@ -654,6 +667,7 @@ def _draft_state_calls(
 
 def bind_logical_boundary(
     graph: LogicalModelGraph, model: ModelSpec, ctx: ObligationDerivationContext, request: StepRequest, boundary: Boundary,
+    *, packed_projection_ports: Mapping[tuple[int, str], tuple[PortName, ...]] = MappingProxyType({}),
 ) -> LogicalModelGraph:
     """Attach source bindings, state effects and exits to actual graph operations."""
     formal = _formal_boundary(model, boundary, ctx.parallel)
@@ -688,7 +702,8 @@ def bind_logical_boundary(
             draft = node.role == "draft"
             if draft == component.draft.present:
                 layer = parameter_consumer_layer(node)
-                for role in parameter_consumer_roles(node):
+                ports = packed_projection_ports.get((replica, node.op_id))
+                for role in parameter_consumer_roles(node, ports if ports is not None else ()):
                     consumers.setdefault((layer, role), i)
                 if entry is None and (
                     "analysis_input" in (*node.data_deps, *node.control_deps)
@@ -730,39 +745,13 @@ def bind_logical_boundary(
             node = nodes[i]
             sources = tuple(LogicalSourceBinding(binding, node.op_id) for binding in inputs)
             nodes[i] = replace(node, source_bindings=(*node.source_bindings, *sources))
-        logits_role = "draft_logits" if component.draft.present else "logits"
-        candidates = ((i, out) for i, node in reversed(tuple(enumerate(nodes)))
-                      if (node.role == "draft") == component.draft.present
-                      and (exit_port.value != "logits" or node.semantic_kind == "logits" or node.op_id == "logits_gather"
-                           or (node.semantic_kind == "alltoall" and node.logical_attrs.group_axis.present
-                               and node.logical_attrs.group_axis.value.value == "local_tp"
-                               and domain_id_text(node.logical_attrs.projection_role) == logits_role))
-                      for out in node.logical_outputs if out.shape == exit_shape
-                      or (len(out.shape) == 1 and prod(out.shape) == prod(exit_shape)))
-        publication = None
-        if exit_port.value == "hidden_states" and len(exit_shape) == 2:
-            index = next((i for i in range(len(nodes) - 1, -1, -1)
-                          if (nodes[i].role == "draft") == component.draft.present), None)
-            if index is not None:
-                node = nodes[index]
-                abi = node.logical_attrs.abi
-                captured_rows = abi.value.graph_physical_query_rows.value_or(0) if abi.present else 0
-                captured_shape = (captured_rows, exit_shape[1])
-                if (node.logical_outputs and captured_rows > exit_shape[0]
-                        and node.logical_outputs[0].shape in (captured_shape, (prod(captured_shape),))):
-                    output = node.logical_outputs[0]
-                    # Publish the final residual's valid rows ahead of intermediate outputs
-                    # that already have the active shape.
-                    valid = replace(output, name=f"{output.name}.valid", shape=exit_shape,
-                                    logical_bytes=output.logical_bytes * exit_shape[0] // captured_rows)
-                    nodes[index] = replace(node, logical_outputs=(*node.logical_outputs, valid), is_component_exit=True)
-                    publication = (index, valid)
-        if publication is None:
-            publication = next(candidates, None)
+        stage = component.stages[max(selection.layers)]
+        exit_id = f"{formal.component}.replica{replica}.stage{stage}.exit"
+        publication = select_component_exit_publication(
+            nodes, exit_port, exit_shape, draft=component.draft.present, exit_id=exit_id,
+        )
         if publication is not None:
             index, output = publication
-            stage = component.stages[max(selection.layers)]
-            exit_id = f"{formal.component}.replica{replica}.stage{stage}.exit"
             publications.append(((replica, nodes[index].op_id), output.name, exit_id, exit_port.value, exit_shape))
         for node in nodes:
             if (port := node.published_call_output_port.value_or("")) and node.logical_outputs:
@@ -773,7 +762,7 @@ def bind_logical_boundary(
         used = {dep for node in nodes for dep in (*node.data_deps, *node.control_deps)}
         bound.append((replica, tuple(
             replace(node, is_component_exit=True)
-            if node.op_id not in used and node.semantic_kind in {"logits", "token_commit"}
+            if node.op_id not in used and node.semantic_kind == "token_commit"
             and not node.is_component_exit else node for node in nodes
         )))
     return replace(graph, nodes_by_rank=tuple(bound), state_effects=tuple(effects), published_outputs=tuple(publications))
@@ -803,7 +792,7 @@ def _synthetic(out: _Obligations, boundary: SyntheticMicroGraphBoundary) -> None
 
 def _finish(
     out: _Obligations, checkpoint: str, geometry: StepBoundary, formal: StepBoundaryContract,
-    env: Environment, boundary: Boundary, scope: str,
+    env: Environment, boundary: Boundary, scope: ObligationScope,
 ) -> SourceObligationLedger:
     if not out.inputs or not out.exits:
         raise ModelingError("source_boundary_has_no_active_bindings")
@@ -855,10 +844,9 @@ def derive_source_ledger(
         raise ModelingError("source_state_version_invalid")
     formal = _formal_boundary(model, boundary, ctx.parallel)
     out = _Obligations()
-    boundary_kind = formal.boundary_kind
     if isinstance(formal, SyntheticMicroGraphBoundary):
         _synthetic(out, formal)
-        return _finish(out, checkpoint, geometry, formal, env, boundary, boundary_kind)
+        return _finish(out, checkpoint, geometry, formal, env, boundary, formal.boundary_kind)
     model = normalize_model(model)
     component = _component(model, ctx, formal.component, include_weights=True)
     if component.draft.present and not manifest.present:

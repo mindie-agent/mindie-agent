@@ -53,12 +53,19 @@ from typing import (
 
 from mindie_agent.contracts.ir.types import Phase as PhaseKind
 from mindie_agent.contracts.reconciliation import error_percent
+from mindie_agent.contracts.stage_e_admission import (
+    CertificationScope,
+    FiveTupleKey,
+    ProvenanceTier,
+    SimulationAdmissionMode,
+    StackReleasePin,
+)
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 from mindie_agent.sim.catalog.cache import DEFAULT_CACHE_BLOCK_SIZE
 from mindie_agent.sim.catalog.npu_checkpoints import normalize_hw_family
 from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.compose.runtime import resolve_step_contracts
+from mindie_agent.sim.compose.runtime import resolve_case_contracts, resolve_step_contracts
 from mindie_agent.sim.coverage import model_coverage
 from mindie_agent.sim.export import export_comparison_xlsx as _publish_comparison_xlsx
 from mindie_agent.sim.export import export_msprof_trace as _publish_msprof_trace
@@ -112,21 +119,30 @@ from mindie_agent.sim.export.matrix_writer import (
 from mindie_agent.sim.export.xlsx_exporter import XlsxExportSummary, prepare_comparison_xlsx
 from mindie_agent.sim.export.xlsx_summary import (
     TamperedSurfaceProjectionError,
+    admission_payload,
     project_surface_metrics,
     surface_evidence,
+    validate_export_bundle,
     verify_surface_projection,
 )
-from mindie_agent.sim.hub.evaluator import evaluate_plan
+from mindie_agent.sim.hub.evaluator import (
+    _reject_diagnostic_input,
+    _validate_plan_admission,
+    _validate_receipt_plan,
+    evaluate_plan,
+)
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import seal_execution
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine, _validate_case_plan
 from mindie_agent.sim.ir.bindings import (
     CacheDtypeBinding,
+    DTypeCode,
     ResolvedAbiCapability,
     ResolvedCheckpointQuant,
     ResolvedHardwareEnv,
     canonical_sha256,
+    parse_dtype_code,
 )
 from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, FirstTokenCommitBoundary
@@ -234,6 +250,7 @@ from mindie_agent.sim.schema.hardware_links import Link
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
     PlainJsonValue,
+    encode_json,
     is_wire_null,
     json_payload,
     normalize_json_object,
@@ -244,6 +261,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_mapping,
 )
 from mindie_agent.sim.schema.model import ModelSpec, WorkloadSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import GlobalRank, ParallelSpec
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
@@ -263,7 +281,14 @@ from mindie_agent.sim.schema.report import (
     XlsxProjection,
 )
 from mindie_agent.sim.schema.scenario import CoDesignOpportunity, DualTrackBoundSummary
-from mindie_agent.sim.schema.stack import StackTrackSpec, _SummarizeCompanion, stack_runtime_policy
+from mindie_agent.sim.schema.stack import (
+    StackTrackSpec,
+    _SummarizeCompanion,
+    compute_model_checkpoint_fingerprint,
+    evaluate_five_tuple_admission,
+    load_five_tuple_ledger,
+    stack_runtime_policy,
+)
 from mindie_agent.sim.schema.step import (
     NS_PER_MS,
     CaseInput,
@@ -279,6 +304,7 @@ from mindie_agent.sim.schema.step import (
 )
 
 from .api_support import (
+    _request_admission,
     case_for_sealed_plan,
     compile_origin_step,
     evaluate_origin_step,
@@ -753,6 +779,99 @@ class _ReplaceBundleConfig(Protocol):
     ) -> ExportBundle: ...
 
 
+def require_step_report(value: OriginStepEvaluation, request: StepRequest, requested: Case) -> StepEvaluation:
+    from .errors import ExtensionError
+
+    if value.request != request:
+        raise ExtensionError("extension_step_result_requires_matching_step_evaluation")
+    effective = parse_case(value.effective_case.value_or(requested))
+    stack = resolve_case_contracts(effective, phase=request.phase, publish_scenario=False)[2].stack_id
+    requested_stack = stack if requested == effective else resolve_case_contracts(
+        requested, phase=request.phase, publish_scenario=False,
+    )[2].stack_id
+    ideal = stack == StackReleasePin.IDEAL_TARGET.value
+    shipping = request.admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING
+    if (requested_stack == StackReleasePin.IDEAL_TARGET.value) != ideal:
+        raise ExtensionError("extension_step_report_stack_plane_mismatch")
+    if ideal != (value.provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND):
+        raise ExtensionError("extension_step_report_ideal_provenance_mismatch")
+    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE if ideal else request.admission_mode
+    if value.admission_mode != mode or (shipping and not ideal) != (value.provenance_tier == ProvenanceTier.SEALED_SIMULATION):
+        raise ExtensionError("extension_step_report_admission_mismatch")
+    if value.five_tuple_key.present:
+        key = value.five_tuple_key.value
+        if ideal != (key.stack_pin_and_cann == StackReleasePin.IDEAL_TARGET.value):
+            raise ExtensionError("extension_step_report_stack_key_mismatch")
+        for case in (requested, effective):
+            if (key.family, key.model_checkpoint_fingerprint, key.hw_sku) != (
+                case.model.name, compute_model_checkpoint_fingerprint(case.model), case.machine.sku or case.machine.name,
+            ):
+                raise ExtensionError("extension_step_report_case_mismatch")
+        ledger = load_five_tuple_ledger()
+        if value.scope_sha256 != key.scope.scope_sha256() or value.ledger_sha256 != ledger.ledger_sha256:
+            raise ExtensionError("extension_step_report_seal_mismatch")
+        decision = evaluate_five_tuple_admission(
+            key, admission_mode=mode, runtime_stack=stack, ledger=ledger,
+        )
+        if decision.provenance_tier != value.provenance_tier:
+            raise ExtensionError("extension_step_report_provenance_mismatch")
+    elif shipping and not ideal:
+        raise ExtensionError("extension_step_report_certification_required")
+    for arm in (requested,) if requested == effective else (requested, effective):
+        try:
+            _validate_export_step(arm, request, value)
+        except ModelingError as exc:
+            raise ExtensionError(str(exc)) from exc
+    if shipping and not ideal:
+        for case in (requested,) if requested == effective else (requested, effective):
+            _, _, _, plan = compile_origin_step(case, request)
+            if plan.execution_envelope.value.five_tuple_key != value.five_tuple_key:
+                raise ExtensionError("extension_step_report_certified_scope_mismatch")
+    return value
+
+
+def require_headroom_alignment(simulator: Case, ideal: Case) -> None:
+    from mindie_agent.sim.compose import _stage_e_quant_class
+
+    def identity(case: Case) -> tuple[str, str, str, str, str, QuantSpec | None]:
+        model = case.model
+        quant = replace(model.quant.value, name="", source=(), notes=()) if model.quant.present else None
+        return (compute_model_checkpoint_fingerprint(model), _stage_e_quant_class(model),
+                model.weight_dtype, model.activation_dtype, model.kv_dtype, quant)
+
+    if (identity(simulator) != identity(ideal) or simulator.machine != ideal.machine
+            or simulator.runtime.parallel != ideal.runtime.parallel
+            or simulator.runtime.pp_layer_partition != ideal.runtime.pp_layer_partition
+            or simulator.workload != ideal.workload):
+        raise ModelingError("headroom_arm_identity_mismatch")
+
+
+def require_headroom_modeler(ideal: Case, request: StepRequest, simulator_role: str) -> None:
+    ideal_scenario, _, _ = resolve_step_contracts(ideal, request)
+    if ideal_scenario.stack_id != StackReleasePin.IDEAL_TARGET.value:
+        raise ModelingError("headroom_modeler_requires_ideal_target")
+    if simulator_role != ideal_scenario.deployment_mode:
+        raise ModelingError("headroom_arm_deployment_role_mismatch")
+
+
+def _validate_export_step(case: Case, request: StepRequest, step: StepEvaluation) -> OriginStepEvaluation:
+    _reject_diagnostic_input(step)
+    if step.provenance_tier == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+    if not isinstance(step, OriginStepEvaluation):
+        raise ModelingError("reporting_requires_origin_step_evaluation")
+    plan, receipt = step.physical_plan, step.evaluated_origin
+    _validate_plan_admission(plan)
+    _validate_case_plan(case, request, plan)
+    _validate_receipt_plan(receipt, plan, request.scope)
+    if (step.graph_id != receipt.physical_plan_sha256 or step.stack_id != plan.stack_id
+            or step.provenance_tier != receipt.provenance_tier or step.admission_mode != receipt.admission_mode
+            or step.five_tuple_key != receipt.five_tuple_key or step.scope_sha256 != receipt.scope_sha256
+            or step.ledger_sha256 != receipt.ledger_sha256):
+        raise ModelingError("export_receipt_admission_mismatch")
+    return step
+
+
 def evaluate_origin(
     case: CaseInput,
     *,
@@ -783,8 +902,10 @@ def evaluate_origin(
     dual_track_bounds: DualTrackBoundSummary | None = None,
     include_dual_track_bounds: bool = False,
     t_obs_ns: int | None = None,
+    admission_mode: SimulationAdmissionMode | str | None = None,
 ) -> OriginReceipt:
     """[Cohesive-Pipeline] Evaluate through the spine, then finalize the reporting receipt."""
+    _reject_diagnostic_input(case, step_eval, engine_step_receipt, comparison_baseline)
     parsed = case if isinstance(case, Case) else parse_case(dict(case))
     if step_eval is None and engine_step_receipt is not None:
         select_stage: Callable[[EngineStepReceipt], tuple[StageReceipt | None, StageReceipt, bool]] = _select_final_receipt_stage
@@ -793,11 +914,20 @@ def evaluate_origin(
             raise ModelingError(f"target_stage_missing_step_eval:{final_stage.stage_id}")
         step_eval = final_stage.step_eval.value
     if step_eval is not None:
-        if request is not None and request != step_eval.request:
+        step_req = _request_admission(request if request is not None else step_eval.request, admission_mode)
+        if step_req != step_eval.request:
             raise ModelingError("export_request_mismatch_step_eval")
-        step_req = step_eval.request
+        verified_step = _validate_export_step(parsed, step_req, step_eval)
+        pt = verified_step.primitive_table
+        source_spine = CanonicalOriginSpine(
+            parsed, primitive_table=Slot.of(pt.value) if pt.present and isinstance(pt.value, PrimitiveTable) else EMPTY_SLOT,
+        )
+        source = source_spine.resolve_invocation(step_req)
+        source_digest = logical_boundary_sha256(source.program.graph_payload_sha256, source.logical_graph.boundary_roots)
+        if source_digest != verified_step.physical_plan.logical_graph_sha256:
+            raise ModelingError("export_receipt_logical_graph_mismatch")
     elif request is not None:
-        step_req = request
+        step_req = _request_admission(request, admission_mode)
     else:
         raise ModelingError(
             "missing_explicit_step_request: build_export_bundle requires explicit request or step_eval "
@@ -805,6 +935,14 @@ def evaluate_origin(
         )
     if rewrite_plan is not None and apply_target_envelope is False:
         raise ModelingError("rewrite_plan_conflicts_with_apply_target_envelope_false")
+    if engine_step_receipt is not None:
+        for stage in engine_step_receipt.stages:
+            if stage.step_eval.present and stage.step_eval.value is not step_eval:
+                stage_step = stage.step_eval.value
+                _reject_diagnostic_input(stage_step)
+                if stage_step.request.admission_mode != step_req.admission_mode:
+                    raise ModelingError(f"export_stage_admission_mode_mismatch:{stage.stage_id}")
+                _validate_export_step(parsed, stage_step.request, stage_step)
     ext_plan = load_rewrite_plan(rewrite_plan) if rewrite_plan is not None else None
     has_explicit_edits = ext_plan is not None and bool(ext_plan.edits)
     track_name = _resolve_case_stack_track(parsed)
@@ -893,6 +1031,7 @@ def evaluate_origin(
 
     if eff_eval is None:
         raise ModelingError("reporting_requires_step_evaluation")
+    eff_eval = _validate_export_step(eff_case, eff_req, eff_eval)
     summarize = stack_runtime_policy(eff_eval.stack_id).speculation.summarize
     va_summary = (
         _compute_va_serving_rules_summary(eff_case, step_req=eff_req, cache_dtype=cache_dtype, summarize=summarize.value)
@@ -931,6 +1070,7 @@ def evaluate_origin(
     )
     bundle = origin.bundle
     config: dict[str, _WireValue] = dict(bundle.effective_config)
+    config.update(admission_payload(eff_eval.evaluated_origin))
     if tiered_ladder is not None:
         tiered_payload: dict[str, _WireValue] = dict(tiered_ladder.to_dict())
         config["tiered_optimization_ladder"] = tiered_payload
@@ -959,6 +1099,7 @@ def evaluate_origin(
 
 
 class _OriginOptions(TypedDict, total=False):
+    admission_mode: SimulationAdmissionMode | str | None
     request: StepRequest | None
     step_eval: StepEvaluation | None
     engine_step_receipt: EngineStepReceipt | None
@@ -990,6 +1131,7 @@ class _OriginOptions(TypedDict, total=False):
 
 def build_export_bundle(case: CaseInput | OriginReceipt | ExportBundle, **kwargs: Unpack[_OriginOptions]) -> ExportBundle:
     """Project a finalized origin, or finalize a caller-supplied evaluation."""
+    _reject_diagnostic_input(case)
     if isinstance(case, (OriginReceipt, ExportBundle)):
         if kwargs:
             raise ModelingError("origin_receipt_projection_does_not_accept_evaluation_options")
@@ -1001,8 +1143,7 @@ def build_export_bundle(case: CaseInput | OriginReceipt | ExportBundle, **kwargs
 
 def _report_bundle(source: ExportBundle | OriginReceipt) -> ExportBundle:
     bundle = source if isinstance(source, ExportBundle) else project_bundle(source)
-    verify_surface_projection(surface_evidence(bundle), bundle)
-    return bundle
+    return validate_export_bundle(bundle)
 
 
 def export_msprof_trace(
@@ -1063,7 +1204,7 @@ class _SolveAutoSla(Protocol):
         self, model: str | Mapping[str, _WireValue], hardware: str, /, *,
         num_devices: int, topology_preset: str | None, prompt_tokens: int, output_tokens: int,
         ttft_sla_ms: float | None, tpot_sla_ms: float | None, deployment_mode: str,
-        layers: int | None, allow_unconstrained_ttft: bool,
+        layers: int | None, allow_unconstrained_ttft: bool, admission_mode: SimulationAdmissionMode,
     ) -> Mapping[str, _WireValue]: ...
 
 
@@ -1077,6 +1218,7 @@ def _solve_auto_sla_arm(
     seq_len: int = DEFAULT_SEQ_MIN,
     layers: int | None = None,
     num_devices: int | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> tuple[ParallelArmSpec | None, str]:
     from mindie_agent.sim.sweep.pd import solve_optimal_deployment
 
@@ -1100,7 +1242,7 @@ def _solve_auto_sla_arm(
         tpot_sla_ms=tpot_slo_ms,
         deployment_mode=deployment_mode,
         layers=layers,
-        allow_unconstrained_ttft=(ttft_slo_ms is None),
+        allow_unconstrained_ttft=(ttft_slo_ms is None), admission_mode=admission_mode,
     )
     best = (
         solved.get("best_configuration")
@@ -1141,6 +1283,7 @@ def enumerate_parallel_arms(
     seq_len: int = DEFAULT_SEQ_MIN,
     layers: int | None = None,
     feature_track: str = "shipping",
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> tuple[tuple[ParallelArmSpec, ...], tuple[dict[str, str], ...]]:
     'Expand parallel arms (solving any ``auto_sla`` requests outside ``mindie_agent.sim.export``).'
     resolved_req: list[ParallelArmSpec | str] = []
@@ -1161,7 +1304,7 @@ def enumerate_parallel_arms(
             deployment_mode=arm_mode or deployment_mode,
             ttft_slo_ms=ttft_slo_ms, tpot_slo_ms=tpot_slo_ms,
             seq_len=seq_len, layers=layers,
-            num_devices=num_devices,
+            num_devices=num_devices, admission_mode=admission_mode,
         )
         if solved is not None:
             resolved_req.append(solved)
@@ -1198,6 +1341,7 @@ def _compose_cell_case(
     spec: MatrixSpec,
     layers: int | None,
     feature_track: str,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     topology_preset_override: str | None = None,
 ) -> tuple[Case, StepRequest]:
     resolved_sku, alias_preset = resolve_hardware_alias(sku)
@@ -1221,7 +1365,7 @@ def _compose_cell_case(
         ttft_slo_ms=spec.ttft_slo_ms.value if spec.ttft_slo_ms.present else None, tpot_slo_ms=spec.tpot_slo_ms.value if spec.tpot_slo_ms.present else None,
         linear_sharding=arm.linear_sharding,
         graph_capture_mode=("full" if phase == "decode" else "none"),
-        feature_track=feature_track,
+        feature_track=feature_track, admission_mode=admission_mode,
         deployment_mode=arm.deployment_mode or spec.deployment_mode,
         _stack_phase=str(phase),
     )
@@ -1239,9 +1383,11 @@ def _compose_cell_case(
     parsed = parse_case(raw_case)
     if phase == "prefill":
         chunk = min(prompt_tok, DEFAULT_PREFILL_CHUNK_CAP)
-        step_req = StepRequest(phase="prefill", tokens=chunk, context=max(0, prompt_tok - chunk), sequences=max(1, int(concurrency)), scope="model")
+        step_req = StepRequest(phase="prefill", tokens=chunk, context=max(0, prompt_tok - chunk),
+                               sequences=max(1, int(concurrency)), scope="model", admission_mode=admission_mode)
     else:
-        step_req = StepRequest(phase="decode", tokens=q_tok, context=prompt_tok, sequences=max(1, int(concurrency)), scope="model")
+        step_req = StepRequest(phase="decode", tokens=q_tok, context=prompt_tok, sequences=max(1, int(concurrency)),
+                               scope="model", admission_mode=admission_mode)
     return parsed, step_req
 
 
@@ -1300,6 +1446,7 @@ def _evaluate_matrix_cell(
     layers: int | None,
     feature_track: str,
     usable_host_ddr_bytes: int | None,
+    admission_mode: SimulationAdmissionMode,
 ) -> tuple[
     HbmAdmissibilityReceipt,
     StepSummary,
@@ -1314,7 +1461,7 @@ def _evaluate_matrix_cell(
     parsed_case, step_req = _compose_cell_case(
         model_ref, sku, arm=arm, phase=phase, seq_len=cliff.seq_len,
         concurrency=concurrency, spec=spec, layers=layers, feature_track=feature_track,
-        topology_preset_override=topo_preset,
+        topology_preset_override=topo_preset, admission_mode=admission_mode,
     )
     if requested_concurrency == "auto_max":
         resolved = _matrix_capacity_batch(parsed_case, step_req, phase=phase, seq_len=cliff.seq_len,
@@ -1324,6 +1471,7 @@ def _evaluate_matrix_cell(
             parsed_case, step_req = _compose_cell_case(
                 model_ref, sku, arm=arm, phase=phase, seq_len=cliff.seq_len, concurrency=concurrency,
                 spec=spec, layers=layers, feature_track=feature_track, topology_preset_override=topo_preset,
+                admission_mode=admission_mode,
             )
     receipt, _ledger = evaluate_hbm_admissibility(
         parsed_case, phase=phase, seq_len=cliff.seq_len, concurrency=concurrency,
@@ -1376,6 +1524,7 @@ def _evaluate_arm_grid(
     feature_track: str,
     include_abi_rejection: bool,
     usable_host_ddr_bytes: int | None,
+    admission_mode: SimulationAdmissionMode,
     cell_dispositions: list[MatrixCellDisposition],
     all_cliffs: list[SeqCliffPoint],
     all_receipts: list[HbmAdmissibilityReceipt],
@@ -1404,7 +1553,7 @@ def _evaluate_arm_grid(
                 topo_preset=topo_preset, nom_spec=nom_spec,
                 arm=arm, arm_display_id=arm_disp, phase=phase, cliff=cliff,
                 conc=conc, stage=stage, spec=spec, layers=layers,
-                feature_track=feature_track, usable_host_ddr_bytes=usable_host_ddr_bytes,
+                feature_track=feature_track, usable_host_ddr_bytes=usable_host_ddr_bytes, admission_mode=admission_mode,
             )
             cell_dispositions.append(MatrixCellDisposition(
                 receipt.cell_id, model_id, r_sku, phase, cliff.seq_len, conc, arm_disp, stage,
@@ -1518,6 +1667,7 @@ def build_operator_matrix(
     feature_track: str = "shipping",
     include_abi_rejection: bool = False,
     usable_host_ddr_bytes: int | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> OperatorMatrixManifest:
     """[Cohesive-Pipeline] Evaluate a multi-model operator matrix via ``PredictionSpine`` and pure export view."""
     profiles = ascend_profiles()
@@ -1556,7 +1706,7 @@ def build_operator_matrix(
                 model_spec, raw_sku, spec.parallel_arms,
                 model_ref=model_ref, deployment_mode=spec.deployment_mode,
                 ttft_slo_ms=spec.ttft_slo_ms.value if spec.ttft_slo_ms.present else None, tpot_slo_ms=spec.tpot_slo_ms.value if spec.tpot_slo_ms.present else None,
-                seq_len=spec.seq_min, layers=layers, feature_track=feature_track,
+                seq_len=spec.seq_min, layers=layers, feature_track=feature_track, admission_mode=admission_mode,
             )
             if spec.parallel_arms and not arms:
                 raise ModelingError(f"no_feasible_parallel_arms:{model_id}:{raw_sku}:{skipped_arms}")
@@ -1569,7 +1719,7 @@ def build_operator_matrix(
                     device=devices_by_sku[r_sku], arm=arm, arm_disp=arm_disp, spec=spec,
                     layers=layers, feature_track=feature_track,
                     include_abi_rejection=include_abi_rejection,
-                    usable_host_ddr_bytes=usable_host_ddr_bytes,
+                    usable_host_ddr_bytes=usable_host_ddr_bytes, admission_mode=admission_mode,
                     cell_dispositions=cell_dispositions, all_cliffs=all_cliffs, all_receipts=all_receipts,
                     all_rows=all_rows, all_steps=all_steps,
                     rev_index=rev_index, canonical_keys=canonical_keys, step_dags=step_dags,
@@ -1631,7 +1781,7 @@ _FABRIC_MODEL = ModelSpec(
 )
 _FABRIC_QUANT = ResolvedCheckpointQuant(
     _FABRIC_MODEL.name, EMPTY_SLOT, (),
-    CacheDtypeBinding("fp32", EMPTY_SLOT, EMPTY_SLOT, "fp32", "fp32", False, "ND", "none"),
+    CacheDtypeBinding(DTypeCode.FP32, EMPTY_SLOT, EMPTY_SLOT, DTypeCode.FP32, DTypeCode.FP32, False, "ND", "none"),
 )
 
 
@@ -1646,6 +1796,7 @@ def build_fabric_operator_curve_rows(
     nominal_specs: Mapping[str, HardwareNominalSpec],
     *,
     measured_by_case_id: Mapping[str, tuple[float, float]] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> list[FabricOperatorCurvePoint]:
     """Price each fabric invocation on the Hub's typed collective clock."""
     meas_map = measured_by_case_id if measured_by_case_id is not None else {}
@@ -1710,7 +1861,7 @@ def build_fabric_operator_curve_rows(
                 effective_rank_peak_gbps=peak_gbps,
             )
             spec = CollectiveKernelSpec(
-                collective=coll_name, payload_bytes=payload_b, dtype=dtype,
+                collective=coll_name, payload_bytes=payload_b, dtype=parse_dtype_code(dtype),
                 payload_matrix_bytes=tuple(tuple(map(float, row)) for row in matrix),
                 send_counts=splits, recv_counts=splits,
             )
@@ -1743,8 +1894,18 @@ def build_fabric_operator_curve_rows(
             plan = replace(plan, logical_graph_sha256=logical_boundary_sha256(
                 replay_graph.graph_payload_sha256, context.logical_op_ids,
             ))
-            plan = replace(plan, execution_envelope=Slot.of(seal_execution(
-                plan, replay_graph, replay_cases[participants], {}, scope="subgraph",
+            sealed_execution = seal_execution(plan, replay_graph, replay_cases[participants], {}, scope="subgraph")
+            scope = CertificationScope(
+                encode_json(project_json(context.parallel)), "decode", "eager",
+                tuple(sorted((coll_name, route, f"payload_bytes={payload_b}"))), 1,
+                (participants, participants), (0, 0), (1, 1),
+            )
+            key = FiveTupleKey(_FABRIC_MODEL.name, plan.logical_graph_sha256, "fp32", hardware.canonical_sku,
+                               plan.stack_id, scope)
+            decision = evaluate_five_tuple_admission(key, admission_mode=admission_mode, ledger=load_five_tuple_ledger())
+            plan = replace(plan, execution_envelope=Slot.of(replace(
+                sealed_execution, admission_mode=decision.admission_mode, provenance_tier=decision.provenance_tier,
+                five_tuple_key=Slot.of(key), scope_sha256=decision.scope_sha256, ledger_sha256=decision.ledger_sha256,
             )))
             receipt = evaluate_plan(plan, "subgraph", registry=registry, lower=lower)
             pred_us = receipt.summary.step_span_us
@@ -1788,6 +1949,7 @@ def prepare_operator_matrix_export(
     include_fabric: bool = True,
     layers: int | None = None,
     feature_track: str = "shipping",
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> MatrixExportProjection:
     """Prepare matrix tables and optional acquisition plans before entering the writer."""
     if compat_v1:
@@ -1799,14 +1961,14 @@ def prepare_operator_matrix_export(
             manifest, verified_campaign = enrich_manifest_with_campaign(manifest, campaign)
     else:
         manifest = build_operator_matrix(
-            spec_or_manifest, campaign=campaign, layers=layers, feature_track=feature_track,
+            spec_or_manifest, campaign=campaign, layers=layers, feature_track=feature_track, admission_mode=admission_mode,
         )
     measured = {
         case.case_id: (case.p50_us, case.p99_us)
         for case in verified_campaign.cases if case.status == "ok" and case.qualified
     } if verified_campaign is not None else None
     fabric_points = (
-        build_fabric_operator_curve_rows(manifest.nominal_specs, measured_by_case_id=measured)
+        build_fabric_operator_curve_rows(manifest.nominal_specs, measured_by_case_id=measured, admission_mode=admission_mode)
         if include_fabric and not plan_only else ()
     )
     plans = _build_bench_plans_by_sku_pure(manifest, include_fabric=include_fabric) if plan_only or emit_bench_plan else {}
@@ -1832,6 +1994,7 @@ def export_operator_matrix(
     tar_gz: bool = False,
     layers: int | None = None,
     feature_track: str = "shipping",
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> MatrixExportReceipt:
     """Evaluate a matrix specification or write a prepared matrix projection."""
     projection = (
@@ -1839,7 +2002,7 @@ def export_operator_matrix(
         else prepare_operator_matrix_export(
             spec_or_manifest, campaign=campaign, plan_only=plan_only, compat_v1=compat_v1,
             emit_bench_plan=emit_bench_plan_dir is not None, include_fabric=include_fabric,
-            layers=layers, feature_track=feature_track,
+            layers=layers, feature_track=feature_track, admission_mode=admission_mode,
         )
     )
     return _export_operator_matrix_pure(
@@ -1878,8 +2041,8 @@ def _project_sealed_winner(
     receipt: EvaluatedOriginReceipt, plan: PhysicalKernelPlan, request: StepRequest | None,
     *, case: Case | None = None,
 ) -> ExportBundle:
-    if receipt.physical_plan_sha256 != plan.physical_plan_sha256:
-        raise ModelingError("origin_evaluation_plan_mismatch")
+    _validate_plan_admission(plan)
+    _validate_receipt_plan(receipt, plan, receipt.scope)
     context = plan.replay_context.value
     if request is None:
         if context.logical_phase == "mixed":
@@ -1889,9 +2052,11 @@ def _project_sealed_winner(
         request = StepRequest(
             phase, context.prompt_tokens, context.context_tokens,
             sequences[0] if len(sequences) == 1 else sequences, _step_scope(receipt.scope),
+            admission_mode=receipt.admission_mode,
         )
     if case is None:
         case = case_for_sealed_plan(context.checkpoint_quant.model_id, plan)
+    _validate_case_plan(case, request, plan)
     table = CanonicalOriginSpine._replay_primitive_table(plan)
     step_eval = project_origin_step(
         case, request, None, plan, receipt, rewritten=plan, primitive_table=table.value if table.present else None,
@@ -1907,17 +2072,20 @@ def _sealed_solution_bundle(solution: Mapping[str, _SealedSolutionValue] | _Seal
     source: _SealedSolutionValue = solution if not isinstance(solution, Mapping) else None
     serving_plan = None
     request = None
+    case = None
     if isinstance(solution, Mapping):
         serving_plan = solution.get("serving_plan")
         source = solution.get("export_bundle", serving_plan)
         request = solution.get("step_request")
+        case = solution.get("export_case")
     if isinstance(source, (OriginReceipt, ExportBundle)):
         bundle = _report_bundle(source)
     elif (isinstance(source, tuple) and len(source) == 2
           and isinstance(source[0], EvaluatedOriginReceipt) and isinstance(source[1], PhysicalKernelPlan)):
         if request is not None and not isinstance(request, StepRequest):
             raise ModelingError("solution_export_invalid_step_request")
-        bundle = _project_sealed_winner(*source, request)
+        parsed = parse_case(wire_mapping(project_json(case), "solution_export_invalid_case")) if case is not None else None
+        bundle = _project_sealed_winner(*source, request, case=parsed)
     else:
         raise ModelingError("solution_export_requires_sealed_winner_bundle")
     if isinstance(serving_plan, (ServingPlanReceipt, Mapping)):
@@ -2042,6 +2210,7 @@ class _SolveArtifactWriter(Protocol):
 
 
 class _SolveOptionsWithoutMode(TypedDict, total=False):
+    admission_mode: SimulationAdmissionMode
     num_devices: int | None
     prompt_tokens: int | None
     output_tokens: int | None

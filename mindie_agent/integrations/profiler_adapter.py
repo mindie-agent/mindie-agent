@@ -633,6 +633,7 @@ def local_npu_runtime_available() -> bool:
 
 
 def run_calibration_bench(argv: list[str], *, timeout_s: float | None = None) -> int:
+    import os
     import sys
 
     from mindie_agent.core.process import SpawnSpec, spawn_owned
@@ -643,8 +644,10 @@ def run_calibration_bench(argv: list[str], *, timeout_s: float | None = None) ->
         "raise SystemExit(main(sys.argv[1:]))",
         *argv,
     )
-    with spawn_owned(SpawnSpec(argv=command, stdin_pipe=False,
-                               stdout_pipe=False, stderr_pipe=False)) as child:
+    # Single-die calibration launcher exports LOCAL_RANK=0 only when absent; preserve explicit (including invalid/blank) values to fail closed.
+    env_overrides: tuple[tuple[str, str], ...] = (("LOCAL_RANK", "0"),) if "LOCAL_RANK" not in os.environ else ()
+    with spawn_owned(SpawnSpec(argv=command, env_overrides=env_overrides,
+                               stdin_pipe=False, stdout_pipe=False, stderr_pipe=False)) as child:
         try:
             return child.wait(timeout=timeout_s)
         except BaseException:

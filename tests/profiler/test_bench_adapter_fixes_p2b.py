@@ -40,7 +40,9 @@ def compile_cache(tmp_path_factory):
 
 @pytest.fixture
 def npu(monkeypatch, compile_cache):
-    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] in {"5", "5,6"}
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    visible_live_phy_ids(min_count=1)
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setenv("TRITON_CACHE_DIR", str(compile_cache / "triton"))
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(compile_cache / "inductor"))
@@ -394,7 +396,9 @@ def _child(tmp_path, source, *, without_site=False, pythonpath=()):
 
 @pytest.mark.live_npu
 def test_require_kernel_lazy_bootstraps_vllm_ascend_custom_ops(tmp_path):
-    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] in {"5", "5,6"}
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    visible_live_phy_ids(min_count=1)
     pytest.importorskip("torch")
     pytest.importorskip("torch_npu")
     result = _child(tmp_path, """

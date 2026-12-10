@@ -41,6 +41,7 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_CALL_NAMESPACE,
     CANN_ERROR_CALL_REQUIRES_CANN_BUILDER,
 )
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity import Memory, MemoryPolicy
 from mindie_agent.sim.prediction.evaluation import (
@@ -625,9 +626,25 @@ def _cann_definition(value: object) -> CallDefinition | GroupedCallback | None:
     return None
 
 
+def _request_admission(
+    request: StepRequest, admission_mode: SimulationAdmissionMode | str | None,
+) -> StepRequest:
+    from mindie_agent.sim.hub.evaluator import _reject_diagnostic_input
+
+    _reject_diagnostic_input(request)
+    if admission_mode is None:
+        return request
+    try:
+        mode = SimulationAdmissionMode(admission_mode)
+    except ValueError as exc:
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{admission_mode!r}") from exc
+    return replace(request, admission_mode=mode)
+
+
 def compile_origin_step(
     case: Case, request: StepRequest, /, *, primitives: PrimitiveStore | None = None,
     primitive_table: PrimitiveTable | Literal[False] | None = None, resource_fusion: bool = True,
+    admission_mode: SimulationAdmissionMode | str | None = None,
 ) -> tuple[CanonicalOriginSpine, ResolvedStepEnvironment, LogicalModelGraph, PhysicalKernelPlan]:
     from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
     from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
@@ -635,6 +652,7 @@ def compile_origin_step(
 
     if primitive_table is False:
         raise ModelingError("canonical_step_disable_primitive_table_unavailable")
+    request = _request_admission(request, admission_mode)
     # Existing SDK callers can still pass primitives. Canonical compilation uses the sealed primitive table.
     spine = CanonicalOriginSpine(
         case, primitive_table=Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT,
@@ -642,18 +660,29 @@ def compile_origin_step(
     )
     environment = spine.resolve_environment(request)
     invocation = spine.resolve_invocation(request, environment=environment)
-    physical = spine.compile_physical_plan(invocation.program, invocation, Slot.of(DefaultAbiCapabilityResolver()))
+    physical = spine.compile_physical_plan(
+        invocation.program, invocation, Slot.of(DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry)),
+    )
     return spine, environment, invocation.logical_graph, physical
 
 
-def evaluate_origin_step(spine: CanonicalOriginSpine, plan: PhysicalKernelPlan, request: StepRequest,
-                         replay: ReplayOptions, /) -> EvaluatedOriginReceipt:
+def evaluate_origin_step(
+    spine: CanonicalOriginSpine, plan: PhysicalKernelPlan, request: StepRequest, replay: ReplayOptions, /, *,
+    admission_mode: SimulationAdmissionMode | str | None = None,
+) -> EvaluatedOriginReceipt:
+    from mindie_agent.sim.hub.evaluator import _validate_receipt_plan
+    from mindie_agent.sim.hub.spine import _validate_case_plan
+
+    request = _request_admission(request, admission_mode)
+    _validate_case_plan(spine.case, request, plan)
     if replay.isolated:
         raise ModelingError("canonical_step_isolated_replay_unavailable")
     token = ACTIVE_DEADLINE_MONO.set(replay.deadline_mono if replay.deadline_mono.present else ACTIVE_DEADLINE_MONO.get())
     try:
         check_active_deadline()
-        return spine.evaluate(plan, request.scope)
+        receipt = spine.evaluate(plan, request.scope)
+        _validate_receipt_plan(receipt, plan, request.scope)
+        return receipt
     finally:
         ACTIVE_DEADLINE_MONO.reset(token)
 
@@ -700,10 +729,12 @@ def case_for_sealed_plan(model_id: str, plan: PhysicalKernelPlan) -> Case:
     from mindie_agent.sim.prediction.structure import parse_case
 
     parallel = plan.replay_context.value.parallel
+    envelope = plan.execution_envelope.value
     return parse_case(compose_case(
         model_id, plan.hardware_env.canonical_sku, tp=parallel.tp, dp=parallel.dp,
         ep=parallel.ep, pp=parallel.pp, dcp=parallel.dcp, pcp=parallel.pcp,
         num_devices=max(len(plan.kernels_by_rank), parallel.world_size * parallel.external_dp), layers=sum(parallel.pp_layer_partition) or None,
+        runtime_stack=plan.stack_id, admission_mode=envelope.admission_mode,
     ))
 
 
@@ -843,10 +874,11 @@ def project_origin_step(
 ) -> OriginStepEvaluation:
     """Project the evaluated occurrences against the same plan used for structure."""
     from mindie_agent.sim.export.xlsx_summary import verify_surface_projection
-    from mindie_agent.sim.hub.evaluator import RankExecutables
+    from mindie_agent.sim.hub.evaluator import RankExecutables, _reject_diagnostic_input
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 
+    _reject_diagnostic_input(receipt, plan, request, case)
     if isinstance(rewritten, PhysicalKernelPlan):
         _, _, executable, _ = origin_executables(case, request, environment)
     elif isinstance(rewritten, tuple):

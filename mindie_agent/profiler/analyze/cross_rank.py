@@ -60,11 +60,13 @@ from .cross_rank_clock import (
     p50,
 )
 from .cross_rank_span import (
+    _extract_collective_groups_from_observations,
+    collective_entry_skew,
     local_communication_windows,
     rank_summaries,
     slowest_rank,
 )
-from .cross_rank_stragglers import attribute_cluster_stragglers_and_links
+from .cross_rank_stragglers import attribute_cluster_stragglers_and_links as _attribute_cluster
 
 
 def _parse_routed_tokens_from_shapes(input_shapes: str | None) -> int | None:
@@ -111,8 +113,11 @@ def evaluate_ep_load_balance(
             if isinstance(val, (int, float)):
                 by_rank_tokens.setdefault(rk, []).append(float(val))
             elif isinstance(val, Mapping):
-                if val.get("tokens") is not None or val.get("routed_tokens") is not None:
-                    by_rank_tokens.setdefault(rk, []).append(float(val.get("tokens") or val.get("routed_tokens")))
+                tokens = val.get("tokens")
+                if tokens is None:
+                    tokens = val.get("routed_tokens")
+                if tokens is not None:
+                    by_rank_tokens.setdefault(rk, []).append(float(tokens))
                 if val.get("moe_compute_ms") is not None:
                     by_rank_moe_ms.setdefault(rk, []).append(float(val["moe_compute_ms"]))
                 if val.get("comm_masking_ratio") is not None:
@@ -152,13 +157,13 @@ def evaluate_ep_load_balance(
     reference_data = _reference_projections(observations) if observations else None
     projections = reference_data[1] if reference_data is not None else None
     duration_domain = reference_data[0] if reference_data is not None else "local"
-    duration_available = bool(projections is not None) and all(
+    duration_available = projections is not None and observations is not None and all(
         projections[id(obs)].get("complete", False) for obs in observations
     )
     duration_unmapped = sum(
         projections[id(obs)].get("unmapped_event_count", 0)
         for obs in observations
-    ) if projections is not None else 0
+    ) if projections is not None and observations is not None else 0
     local_by_rank_moe_ms: dict[str, list[float]] = {}
     if observations:
         for obs in observations:
@@ -202,6 +207,8 @@ def evaluate_ep_load_balance(
             comparison_events = projection["events"] if projection is not None else obs.events
             window = projection["window"] if projection is not None else obs.window
             for ev in comparison_events:
+                if ev.is_hccl_aicpu_shadow:
+                    continue
                 text = f"{ev.op_type} {ev.name}".lower()
                 keyword_match = any(kw in text for kw in MOE_OP_KEYWORDS)
                 if ev.block != "MoE" and not keyword_match:
@@ -335,11 +342,37 @@ def evaluate_ep_load_balance(
         "findings": findings,
     }
 
+def attribute_cluster_stragglers_and_links(
+    observations: Sequence[Observation] | None = None,
+    *,
+    collective_groups: Sequence[Mapping[str, object]] | None = None,
+    min_skew_ms: float = 0.005,
+    entry_skew_share_threshold: float = 0.30,
+    tight_exit_ratio_threshold: float = 0.35,
+) -> dict:
+    groups = collective_groups
+    if groups is None:
+        groups = _extract_collective_groups_from_observations(observations) if observations is not None else ()
+    result = _attribute_cluster(
+        collective_groups=groups, min_skew_ms=min_skew_ms,
+        entry_skew_share_threshold=entry_skew_share_threshold,
+        tight_exit_ratio_threshold=tight_exit_ratio_threshold,
+    )
+    for call in result["collectives"]:
+        call.update(collective_entry_skew(groups[call["collective_index"]]))
+    result["entry_skew_unavailable_reason"] = (
+        None if any(call["wire_est_us"] is not None for call in result["collectives"])
+        else "insufficient_per_call_peer_durations"
+    )
+    return result
+
+
 def cross_rank_stats(observations: Sequence[Observation]) -> dict:
     summaries = rank_summaries(observations)
     local_communication = local_communication_windows(observations)
     for row in summaries:
-        row["local_communication_windows"] = local_communication.get(row["rank_id"], [])
+        windows = local_communication.get(row["rank_id"])
+        row["local_communication_windows"] = windows if windows is not None else []
     walls = [row["wall_ms_p50"] for row in summaries if row["wall_ms_p50"] is not None]
     local_walls = [
         row["local_wall_ms_p50"]

@@ -18,6 +18,7 @@ from dataclasses import fields, replace
 from itertools import product
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.compose.inputs import _resolve_model_spec
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -50,7 +51,7 @@ from mindie_agent.sim.stacks.vllm_ascend.config_solver import (
     RejectedConfigError,
     RuntimeConversionEvent,
     RuntimeReplay,
-    SealedAscendStackState,
+    VllmAscendResolvedConfig,
     resolve_vllm_ascend_config,
 )
 from mindie_agent.sim.stacks.vllm_ascend.config_solver_rules import (
@@ -67,7 +68,7 @@ pytestmark = pytest.mark.tier0
 _CANN = "cann_ops_transformer"
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
-_BASELINE = SealedAscendStackState(sparse_kv_offload_config=SparseKVOffloadConfig(topk_buffer_size=2048))
+_BASELINE = VllmAscendResolvedConfig(sparse_kv_offload_config=SparseKVOffloadConfig(topk_buffer_size=2048))
 
 
 def test_stage_zero_exact_types_and_bounds() -> None:
@@ -105,7 +106,7 @@ def test_stage_zero_exact_types_and_bounds() -> None:
     assert not calls
     limit = 2**63 - 1
     good = resolve_vllm_ascend_config({"pa_shape_list": [None, False, -limit, limit, 2.0, "x", b"x", ({1: []},)]})
-    assert isinstance(good, SealedAscendStackState)
+    assert isinstance(good, VllmAscendResolvedConfig)
     assert good.pa_shape_list[0] is JsonNull.NULL
     for bad in (limit + 1, -limit - 1):
         error = resolve_vllm_ascend_config({"pa_shape_list": [bad]})
@@ -113,7 +114,7 @@ def test_stage_zero_exact_types_and_bounds() -> None:
     leaf: object = 1
     for _ in range(63):
         leaf = [leaf]
-    assert isinstance(resolve_vllm_ascend_config({"pa_shape_list": leaf}), SealedAscendStackState)
+    assert isinstance(resolve_vllm_ascend_config({"pa_shape_list": leaf}), VllmAscendResolvedConfig)
     error = resolve_vllm_ascend_config({"pa_shape_list": [leaf]})
     assert isinstance(error, RejectedConfigError) and error.stage == "0"
     cycle: list[object] = []
@@ -152,7 +153,7 @@ def test_stage_one_order_and_forwarding() -> None:
         AscendConfigContext(hardware="a5", shutdown_timeout=20),
         packages=PackageEvidence(vllm_omni=True),
     )
-    assert isinstance(explicit, SealedAscendStackState)
+    assert isinstance(explicit, VllmAscendResolvedConfig)
     assert explicit.scheduler_config.enable_balance_scheduling
     assert explicit.megamoe_shared_expert_fusion and not explicit.mega_moe_supported
     assert explicit.dump_config_path == ".vllm_ascend/msprobe/msprobe_dump_config.json"
@@ -190,19 +191,22 @@ def test_stage_two_order_and_effective_mc2() -> None:
     assert resolve_vllm_ascend_config(config, a5) == ConfigCapabilityGap(_CANN, "2a", "package availability was not observed")
     supported = PackageEvidence(cann_ops_transformer=True)
     fused = resolve_vllm_ascend_config({"enable_fused_mc2": 2}, a5, packages=supported)
-    assert isinstance(fused, SealedAscendStackState) and fused.mc2_method == "FUSED_MC2"
+    assert isinstance(fused, VllmAscendResolvedConfig) and fused.mc2_method == "FUSED_MC2"
     hierarchy = resolve_vllm_ascend_config(config, a5, packages=supported)
     assert isinstance(hierarchy, RejectedConfigError) and hierarchy.stage == "2c-2d"
     wider = replace(a5, model=replace(a5.model, hidden_size=4352))
     plain = resolve_vllm_ascend_config(config, wider, packages=supported)
-    assert isinstance(plain, SealedAscendStackState) and plain.mc2_method == "MC2"
+    assert isinstance(plain, VllmAscendResolvedConfig) and plain.mc2_method == "MC2"
     assert plain.mc2_comm_alg == "hierarchy"
-    fusion = resolve_vllm_ascend_config({"enable_fused_mc2": 3}, replace(a5, hardware="a3"), packages=supported)
+    a3 = replace(a5, hardware="a3")
+    modeled = resolve_vllm_ascend_config({"enable_fused_mc2": 3}, a3, packages=supported)
+    assert isinstance(modeled, VllmAscendResolvedConfig) and modeled.mc2_method == "FUSED_MC2"
+    fusion = resolve_vllm_ascend_config({"enable_fused_mc2": 3}, a3, packages=supported, reference=True)
     assert isinstance(fusion, RejectedConfigError)
     assert (fusion.stage, fusion.error_type) == ("2e", "NotImplementedError")
     comm_before_fusion = resolve_vllm_ascend_config({
         "enable_fused_mc2": 3, "mc2_comm_alg": "hierarchy",
-    }, replace(a5, hardware="a3"), packages=supported)
+    }, a3, packages=supported, reference=True)
     assert isinstance(comm_before_fusion, RejectedConfigError) and comm_before_fusion.stage == "2c-2d"
 
 
@@ -222,7 +226,7 @@ def test_stage_three_order_and_writebacks(monkeypatch: pytest.MonkeyPatch) -> No
     assert isinstance(bad_dp, RejectedConfigError) and (bad_dp.stage, bad_dp.error_type) == ("3c", "AssertionError")
     context = replace(context, dp=4)
     good = resolve_vllm_ascend_config(config, context, environment=flash)
-    assert isinstance(good, SealedAscendStackState)
+    assert isinstance(good, VllmAscendResolvedConfig)
     assert good.weight_nz_mode == 0 and not good.quantized_all_reduce_config.enable
     assert good.vllm_write_backs.disable_expandable_segments and good.vllm_write_backs.batch_invariant
     for method, detail in (("eagle3", "sequential causal chain"), ("extract_hidden_states", "intermediate hidden states")):
@@ -244,7 +248,7 @@ def test_finegrained_body_tp_capture_bound(field: str, capture: int | None) -> N
     resolved = resolve_vllm_ascend_config(
         {"finegrained_tp_config": {field: 2}, "recompute_scheduler_enable": True}, context,
     )
-    assert isinstance(resolved, SealedAscendStackState)
+    assert isinstance(resolved, VllmAscendResolvedConfig)
     assert getattr(resolved.finegrained_tp_config, field) == (2 if capture == 8 else 1)
 
 
@@ -280,7 +284,7 @@ def test_conversion_wrapping_bootstrap_recovery_and_long_decimal() -> None:
     raw_runtime = {"runtime_config": {"ascend_log": {"debug": [giant]}}, "runtime_dump_dir": "dumps"}
     recovery = resolve_vllm_ascend_config(raw_runtime, reference=True, replay=RuntimeReplay(conversions=(
         RuntimeConversionEvent("str_or_repr", "runtime_config.ascend_log", ConversionError("ModuleNotFoundError")),)))
-    assert isinstance(recovery, SealedAscendStackState)
+    assert isinstance(recovery, VllmAscendResolvedConfig)
     assert recovery.runtime_config.recovered_defaults and not recovery.runtime_config.ascend_log_debug
     assert recovery.runtime_config.dump_dir == "dumps"
     gap = resolve_vllm_ascend_config(raw_runtime, reference=True, replay=RuntimeReplay(conversions=(
@@ -289,7 +293,7 @@ def test_conversion_wrapping_bootstrap_recovery_and_long_decimal() -> None:
     port = {"shared_engram": {"backend": "a2", "endpoint": "host:" + "0" * 10_000 + "1"}}
     context = AscendConfigContext(shutdown_timeout=1)
     parsed = resolve_vllm_ascend_config(port, context, reference=True, replay=RuntimeReplay(int_max_str_digits=0))
-    assert isinstance(parsed, SealedAscendStackState) and parsed.shared_engram is not None
+    assert isinstance(parsed, VllmAscendResolvedConfig) and parsed.shared_engram is not None
     limited = resolve_vllm_ascend_config(port, context, reference=True)
     assert isinstance(limited, RejectedConfigError) and (limited.stage, limited.error_type) == ("1d", "ValidationError")
     missing = resolve_vllm_ascend_config(port, context, reference=True, replay=RuntimeReplay(conversions=(
@@ -300,7 +304,7 @@ def test_conversion_wrapping_bootstrap_recovery_and_long_decimal() -> None:
 def _matrix_expected(
     request: int, package: bool | None, context: AscendConfigContext, algorithm: MC2Algorithm, deprecated: bool,
     shared_fusion: bool | None, overlap: bool, offload: bool, flash: bool, eplb: EplbConfig,
-) -> SealedAscendStackState | tuple[str, str] | ConfigCapabilityGap:
+) -> VllmAscendResolvedConfig | tuple[str, str] | ConfigCapabilityGap:
     """Expected observations from the pinned CPU matrix and guard boundaries."""
     if request < 0 or request > 3:
         return ("ValidationError", "1d")
@@ -378,7 +382,7 @@ _BOOL = (False, True)
 
 
 def test_pinned_30960_config_matrix_including_4608_expert_offload_rows() -> None:
-    assert len(fields(SealedAscendStackState)) - 3 == 59
+    assert len(fields(VllmAscendResolvedConfig)) - 3 == 59
     count = Counter(
         _matrix_case(req, pkg, board, alg, deprecated, fusion, overlap, width, minimax, routed, flash)
         for req, pkg, board, (alg, deprecated), fusion, overlap, width, minimax, routed, flash in product(
@@ -568,7 +572,7 @@ def test_mtp_spec3_has_four_physical_tp_head_gathers() -> None:
     })
     assert declared_field(case.runtime.metadata, "mtp_lm_head_allgather_passes").value == 4
     spine = CanonicalOriginSpine(case)
-    request = StepRequest("decode", scope="model", requests=(
+    request = StepRequest("decode", scope="model", admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE, requests=(
         RequestView("r0", 4, 16, True, "decode", draft_proposal_tokens=3, next_draft_proposal_tokens=Slot.of(3)),
     ))
     invocation = spine.resolve_invocation(request)

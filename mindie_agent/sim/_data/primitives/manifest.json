@@ -73,9 +73,10 @@
           "mxfp4"
         ]
       },
-      "envelope_sha256": "237c9ba32616f52e2fb6e1b531c0d2bf9e1a5e450423f117025d9d043a59cdc1",
+      "envelope_sha256": "5184636d6fc50bbd4d728d5dc69afbd101a3aaa8d3c457a9beb31b662b841ee1",
       "file": "arch22_a3_9362.json",
       "ini_sha256": "c070a85dd8063e034e772b178caf798b3f8fae4c4024f2afdf983eb4117a9fa3",
+      "sha256": "831c9c47cd4000af122bb14a9cbdcfb1d34bb79fd140f84f97f1e1a7ca56a94c",
       "sku": "Ascend910_9362",
       "total_primitives": 20,
       "unmeasured_primitive_count": 4,
@@ -114,9 +115,10 @@
           "mxfp4"
         ]
       },
-      "envelope_sha256": "845723aba9942688ea26dfdfc1b221a2e9c64995c83af33bbf1da9c8abac45ce",
+      "envelope_sha256": "97eb479ea56f42deb9100c5c7a4d34da235c7b01bc0943f1cb555cfa63c6b18d",
       "file": "arch22_a3_9382.json",
       "ini_sha256": "d2d84c0ded236393ef40284673cb62bc234e503ed4f0967f31a637f965aadd29",
+      "sha256": "61cb85b53e2663d5f5d4315f9a6776ac0052219358fa9708e928f50381c2e722",
       "sku": "Ascend910_9382",
       "total_primitives": 20,
       "unmeasured_primitive_count": 3,
@@ -155,9 +157,10 @@
           "int4"
         ]
       },
-      "envelope_sha256": "ca661bc524cd078e007a3521569f84fe289d429958e315632908ca6067a032ff",
+      "envelope_sha256": "b56ea3f40aa95d97109d512c5c50734682f9bce320c4a9dd083c666d5f1542a8",
       "file": "arch35_a5_950dt.json",
       "ini_sha256": "26a9caca4d1854e5eb95dbc5725249ddf0d7fcd85676f2f377149d38cb3ed251",
+      "sha256": "2ad9b2b600662e86492da7179db507b5776131e33633258ada0786411ceb72a5",
       "sku": "Ascend950DT_9582",
       "total_primitives": 20,
       "unmeasured_primitive_count": 2,

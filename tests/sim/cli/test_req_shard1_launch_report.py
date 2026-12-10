@@ -20,7 +20,7 @@ from mindie_agent.cli import main
 pytestmark = pytest.mark.tier1
 
 _REPORT = (
-    "sim", "report", "--hardware", "a3", "--tp", "1", "--dp", "1", "--ep", "1",
+    "sim", "report", "--admission-mode", "uncertified_structural_probe", "--hardware", "a3", "--tp", "1", "--dp", "1", "--ep", "1",
     "--prompt-tokens", "32", "--output-tokens", "4", "--concurrency", "1",
     "--mode", "simulation", "--target-track", "shipping", "--json",
 )
@@ -33,7 +33,7 @@ def model(tmp_path):
         "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
         "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 1,
         "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 128,
-        "vocab_size": 151936, "max_position_embeddings": 4096, "torch_dtype": "bfloat16",
+        "vocab_size": 151936, "max_position_embeddings": 4096, "torch_dtype": "bfloat16", "qkv_bias": False,
     }), encoding="utf-8")
     return config
 
@@ -127,7 +127,7 @@ def test_screen_contains_unsupported_phase(tmp_path, model, capsys):
         {**base, "candidate_id": "unsupported", "phase": "denoise"},
         {**base, "candidate_id": "valid", "phase": "prefill"},
     ]), encoding="utf-8")
-    assert main(["sim", "screen", "--input-file", str(candidates), "--json"]) == 0
+    assert main(["sim", "screen", "--admission-mode", "uncertified_structural_probe", "--input-file", str(candidates), "--json"]) == 0
     rejected, valid = json.loads(capsys.readouterr().out)["payload"]["candidates"]
     assert rejected["candidate_id"] == "unsupported"
     assert rejected["status"] == "pending"

@@ -173,6 +173,8 @@ def test_replica_straggler_maximizes_absolute_duration_gap(tmp_path):
         "fastest_rank": "rank_0", "slowest_rank": "rank_1",
         "duration_ns_by_rank": {"rank_0": 100_000, "rank_1": 120_000},
         "duration_ratio": 1.2, "duration_spread_ns": 20_000,
+        "wire_est_us": 100, "entry_skew_us": 20, "entry_skew_us_by_rank": {"rank_0": 0, "rank_1": 20},
+        "entry_skew_unavailable_reason": None,
     }
 
 

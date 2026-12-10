@@ -26,6 +26,10 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from textwrap import dedent
+
+import pytest
+from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "check_zero_fallback_hard_gates.py"
@@ -125,13 +129,17 @@ def test_zh006_catches_mocks_and_synthetic_fakes() -> None:
         "from unittest.mock import MagicMock\n"
         "class FakeRunner:\n"
         "    pass\n"
+        "class _StubBuilder:\n"
+        "    pass\n"
+        "class _HelperRunner:\n"
+        "    pass\n"
         "def test_x(monkeypatch):\n"
         "    monkeypatch.setattr('os.name', 'posix')\n"
         "    _ = MagicMock()\n"
     )
     hits = gate.scan_file_content("tests/sim/test_bad_mock.py", bad_test, root=ROOT)
     syms = {h.symbol for h in hits if h.rule == "ZH006"}
-    assert {"unittest.mock", "FakeRunner", "monkeypatch.setattr", "MagicMock"} <= syms
+    assert syms == {"unittest.mock", "FakeRunner", "_StubBuilder", "monkeypatch.setattr", "MagicMock"}
 
 
 def test_zh005_catches_conditional_swallow_guard() -> None:
@@ -300,3 +308,108 @@ def test_zh004_catches_profiler_named_const_dtype_defaults() -> None:
         if h.rule == "ZH004"
     ]
     assert len(hits) == 2
+
+
+@pytest.mark.parametrize("prefix", [
+    "mindie_agent/sim", "mindie_agent/contracts", "mindie_agent/profiler",
+    "mindie_agent/integrations", "scripts/dev",
+])
+def test_zh004_diff_flags_non_sensitive_contract_keys(tmp_path: Path, prefix: str) -> None:
+    gate = _load_gate()
+    path = f"{prefix}/reader.py"
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    target.write_text('connector = config.get("connector", "kv_handoff_v1")\n', encoding="utf-8")
+    findings = gate.scan_diff_ratchet(tmp_path, tmp_path, [path], None)
+    assert [item.rule for item in findings] == ["ZH004_DIFF_GET_DEFAULT"]
+
+
+@pytest.mark.parametrize(("key", "expected"), [
+    ("connector", {"ZH004_DIFF_GET_DEFAULT"}),
+    ("dtype", {"ZH004", "ZH004_DIFF_GET_DEFAULT"}),
+])
+def test_zh004_diff_sees_changed_multiline_default(tmp_path: Path, key: str, expected: set[str]) -> None:
+    gate = _load_gate()
+    path = "mindie_agent/sim/reader.py"
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    old = f'result = config.get(\n    "{key}",\n    "bf16",\n)\n'
+    target.write_text(old, encoding="utf-8")
+    for args in (
+        ("init", "-q"), ("add", path),
+        ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "base"),
+    ):
+        result = run_owned(ProcessSpec(("git", *args), Deadline.from_timeout(15), cwd=tmp_path))
+        assert result.exit_code == 0, result.stderr
+    assert gate.scan_diff_ratchet(tmp_path, tmp_path, [path], "HEAD") == []
+    target.write_text(old.replace('"bf16"', '"float16"'), encoding="utf-8")
+    findings = gate.scan_diff_ratchet(tmp_path, tmp_path, [path], "HEAD")
+    assert {item.rule for item in findings} == expected
+    assert {(item.line, item.end_line) for item in findings} == {(1, 4)}
+
+
+def test_zh004_diff_exempts_accumulators_and_graph_adjacency() -> None:
+    gate = _load_gate()
+    source = dedent("""
+        counts[k] = counts.get(k, 0) + 1
+        totals[k] = totals.get(k, 0.0) + magnitude * count
+        highs[k] = max(highs.get(k, 0), magnitude)
+        lows[k] = min(lows.get(k, floor), magnitude)
+        for node in TopologicalSorter(dependencies).static_order():
+            predecessors = dependencies.get(node, ())
+        other = adj.get(node, ())
+        count = config.get("workers", 0) + 1
+        plugins = config.get("plugins", ())
+    """)
+    findings = gate.scan_file_content("mindie_agent/sim/example.py", source)
+    assert {item.snippet for item in findings} == {"config.get('workers', 0)", "config.get('plugins', ())"}
+
+
+def test_zh004_diff_requires_validation_of_the_field_at_json_ingress() -> None:
+    gate = _load_gate()
+    path = "mindie_agent/integrations/reader.py"
+    source = dedent("""
+        # JSON_INGRESS_BOUNDARY: worker/1
+        def decode(raw):
+            connector = raw.get("connector", "kv_handoff_v1")
+            if not isinstance(connector, str):
+                raise ValueError("invalid connector")
+            return connector
+
+        def decode_count(raw):  # JSON_INGRESS_BOUNDARY: worker/1
+            count = raw.get("workers", 1)
+            if count < 1:
+                raise ValueError("invalid worker count")
+            return count
+
+        def unvalidated(raw):  # JSON_INGRESS_BOUNDARY: worker/1
+            if not isinstance(raw, dict):
+                raise ValueError("invalid payload")
+            return raw.get("connector", "kv_handoff_v1")
+    """)
+    findings = gate.scan_file_content(path, source)
+    assert [(item.rule, item.symbol) for item in findings] == [("ZH004_DIFF_GET_DEFAULT", "unvalidated")]
+
+
+@pytest.mark.parametrize("subtree", ["prediction", "hub", "ir", "stacks"])
+def test_zh004_diff_forbids_ingress_markers_in_sim_internals(subtree: str) -> None:
+    gate = _load_gate()
+    source = dedent("""
+        def decode(raw):  # JSON_INGRESS_BOUNDARY: worker/1
+            connector = raw.get("connector", "kv_handoff_v1")
+            assert isinstance(connector, str)
+            return connector
+    """)
+    findings = gate.scan_file_content(f"mindie_agent/sim/{subtree}/reader.py", source)
+    assert [(item.rule, item.symbol) for item in findings] == [
+        ("ZH004_DIFF_GET_DEFAULT", "JSON_INGRESS_BOUNDARY"), ("ZH004_DIFF_GET_DEFAULT", "decode"),
+    ]
+
+
+def test_zh004_diff_full_scans_scripts_dev_without_changed_paths(tmp_path: Path) -> None:
+    gate = _load_gate()
+    target = tmp_path / "scripts/dev/check.py"
+    target.parent.mkdir(parents=True)
+    target.write_text('profile = config.get("profile", DEFAULT_PROFILE)\n', encoding="utf-8")
+    findings = gate.scan_diff_ratchet(tmp_path, tmp_path, [], None)
+    assert [item.path for item in findings] == ["scripts/dev/check.py"]

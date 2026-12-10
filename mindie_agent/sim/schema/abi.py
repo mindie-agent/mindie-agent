@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeAlias
 
+from mindie_agent.contracts.abi_invocation import L1_BACKEND_KINDS, L1BackendKind
+from mindie_agent.contracts.abi_registry.symbols import CANN_API_BACKEND
 from mindie_agent.contracts.cann_abi import CannVersionSpec, cann_version_in_window
+from mindie_agent.contracts.stage_e_admission import is_valid_nonzero_sha256
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, SocArchId
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.json_wire import encode_json, slot_wire_value
@@ -46,11 +48,11 @@ from .stack import STACK_TRACKS, StackTrack
 ABI_CATALOG_SCHEMA = "mindie-sim.abi-catalog/1"
 ABI_MATRIX_SCHEMA = "mindie-sim.abi-catalog/2"
 SHA256_HEX_LENGTH = 64
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Keep wire labels as strings for durable ABI records and legacy callers.
 SocArch: TypeAlias = str
 SOC_ARCHS: frozenset[SocArch] = frozenset({"A2", "A3", "A5"})
+_CANN_L1_BACKEND = L1BackendKind(CANN_API_BACKEND)
 
 
 def validate_soc_arch(value: SocArch, code: str) -> SocArch:
@@ -64,22 +66,27 @@ def validate_soc_arch(value: SocArch, code: str) -> SocArch:
 AbiBackendKind: TypeAlias = Literal[
     "cann_aclnn",
     "ascend_custom_ops",
+    "vllm_ascend_csrc",
     "triton",
+    "triton_ascend",
     "torch_npu",
     "catlass",
     "third_party_wheel",
     "hccl_mc2",
     "tilelang",
+    "tilelang_pto",
     "ascendc",
     "logical",
 ]
 CANN_PACKAGE_ABI_BACKENDS: frozenset[AbiBackendKind] = frozenset({
-    "cann_aclnn",
+    CANN_API_BACKEND,
     "hccl_mc2",
 })
 NON_CANN_ABI_BACKENDS: frozenset[AbiBackendKind] = frozenset({
     "ascend_custom_ops",
+    "vllm_ascend_csrc",
     "triton",
+    L1BackendKind.TRITON_ASCEND.value,
     "torch_npu",
     "catlass",
     "third_party_wheel",
@@ -89,6 +96,7 @@ HARDWARE_USABLE_ABI_BACKENDS: frozenset[AbiBackendKind] = (
 )
 OPEN_SYNTHESIS_ABI_BACKENDS: frozenset[AbiBackendKind] = frozenset({
     "tilelang",
+    L1BackendKind.TILELANG_PTO.value,
     "ascendc",
     "catlass",
 })
@@ -96,15 +104,50 @@ ABI_BACKEND_KINDS: frozenset[AbiBackendKind] = (
     HARDWARE_USABLE_ABI_BACKENDS | OPEN_SYNTHESIS_ABI_BACKENDS | frozenset({"logical"})
 )
 
+_L1_BACKEND_BY_ABI_KIND: dict[str, L1BackendKind] = {
+    _CANN_L1_BACKEND: _CANN_L1_BACKEND,
+    "torch_npu": _CANN_L1_BACKEND,
+    "catlass": _CANN_L1_BACKEND,
+    "ascendc": _CANN_L1_BACKEND,
+    "ascend_custom_ops": L1BackendKind.CUSTOM_CSRC,
+    L1BackendKind.CUSTOM_CSRC: L1BackendKind.CUSTOM_CSRC,
+    "third_party_wheel": L1BackendKind.CUSTOM_CSRC,
+    "triton": L1BackendKind.TRITON_ASCEND,
+    L1BackendKind.TRITON_ASCEND: L1BackendKind.TRITON_ASCEND,
+    "tilelang": L1BackendKind.TILELANG_PTO,
+    L1BackendKind.TILELANG_PTO: L1BackendKind.TILELANG_PTO,
+    "hccl_mc2": L1BackendKind.COMM_FABRIC_OFFLOAD,
+}
+_OFFLOAD_ABI_MARKERS = (
+    "memfabric", "swapblocksbatch", "kvoffload", "commfabricoffload",
+    "offloadkv", "offloadmoe", "offloadsparsecopy", "offloadentrygather",
+)
+
+
+def resolve_l1_backend_kind(
+    backend_kind: AbiBackendKind, *, role: str = "", abi_id: str = "", symbol: str = "",
+) -> L1BackendKind:
+    """Classify an executable ABI, including transfers exported by a compute backend."""
+    backend = _L1_BACKEND_BY_ABI_KIND.get(backend_kind)
+    if backend is None:
+        raise ModelingError(f"unmappable_l1_backend_kind:{backend_kind!r}")
+    names = (value.casefold().replace("-", "").replace("_", "") for value in (role, abi_id, symbol))
+    if any(marker in name for name in names for marker in _OFFLOAD_ABI_MARKERS):
+        return L1BackendKind.COMM_FABRIC_OFFLOAD
+    return backend
+
 RegionBackendTarget: TypeAlias = Literal[
     "cann_aclnn",
     "ascend_custom_ops",
+    "vllm_ascend_csrc",
     "triton",
+    "triton_ascend",
     "torch_npu",
     "catlass",
     "third_party_wheel",
     "hccl_mc2",
     "tilelang",
+    "tilelang_pto",
     "ascendc",
 ]
 REGION_BACKEND_TARGETS: frozenset[str] = (
@@ -233,7 +276,7 @@ def _sha256_canonical(payload: JsonObject) -> str:
 
 
 def _validate_sha256(value: str, code: str) -> str:
-    if not isinstance(value, str) or not _SHA256_HEX_RE.fullmatch(value):
+    if not is_valid_nonzero_sha256(value):
         raise ModelingError(f"{code}:{value!r}")
     return value
 
@@ -924,11 +967,16 @@ class ProbedAbiEntry:
         if self.upstream_track == "unmerged_pr" and not self.required_mechanism_id.strip():
             raise ModelingError(f"abi_entry_proposed_missing_mechanism_id:{self.entry_id}")
         if not self.available_on_device:
+            if self.source_ref.source_sha256:
+                _validate_sha256(self.source_ref.source_sha256, f"abi_entry_source_sha256_invalid:{self.entry_id}")
+            if self.probe_signature_sha256:
+                _validate_sha256(self.probe_signature_sha256, f"abi_entry_probe_sha256_invalid:{self.entry_id}")
             return
         if self.backend_kind not in HARDWARE_USABLE_ABI_BACKENDS:
             raise ModelingError(
                 f"abi_entry_non_device_backend_marked_available:{self.entry_id}:{self.backend_kind}"
             )
+        resolve_l1_backend_kind(self.backend_kind, role=self.role, abi_id=self.abi_id, symbol=self.symbol_or_kernel)
         _validate_nonempty_source_ref(self.source_ref, f"abi_entry_source_ref_incomplete:{self.entry_id}")
         _validate_sha256(self.probe_signature_sha256, f"abi_entry_probe_sha256_invalid:{self.entry_id}")
         if not self.device_kernel_expansion:
@@ -1132,12 +1180,16 @@ class AbiSupportVerdict:
         return result
 
     def __post_init__(self) -> None:
-        if self.status in {"admitted_shipping", "admitted_proposed_pr"}:
+        admitted = self.status in {"admitted_shipping", "admitted_proposed_pr"}
+        if self.probe_manifest_sha256 or admitted:
+            _validate_sha256(self.probe_manifest_sha256, f"abi_verdict_probe_manifest_sha256_invalid:{self.abi_id}")
+        if not admitted and self.source_ref.present and self.source_ref.value.source_sha256:
+            _validate_sha256(self.source_ref.value.source_sha256, f"abi_verdict_source_sha256_invalid:{self.abi_id}")
+        if admitted:
             if not self.available_on_device:
                 raise ModelingError(f"abi_verdict_admitted_requires_available_on_device:{self.abi_id}")
             if self.backend_kind not in HARDWARE_USABLE_ABI_BACKENDS:
                 raise ModelingError(f"abi_verdict_admitted_requires_hardware_backend:{self.backend_kind}")
-            _validate_sha256(self.probe_manifest_sha256, f"abi_verdict_probe_manifest_sha256_invalid:{self.abi_id}")
             if not (self.matched_entry_id.strip() and self.symbol_or_kernel.strip() and self.device_kernel_expansion):
                 raise ModelingError(f"abi_verdict_incomplete_admission_evidence:{self.abi_id}:{self.status}")
             if not (self.act_dtype.strip() and self.weight_dtype.strip() and self.quant_mode.strip()):
@@ -1206,6 +1258,10 @@ class AbiCatalogSnapshot:
     schema_version: str = ABI_CATALOG_SCHEMA
     payload_sha256: str = ""
 
+    def __post_init__(self) -> None:
+        if self.payload_sha256 != "":
+            _validate_sha256(self.payload_sha256, "abi_catalog_sha256_invalid")
+
     @classmethod
     def create(
         cls,
@@ -1246,7 +1302,6 @@ class AbiCatalogSnapshot:
         computed = result._compute_payload_sha256()
         if not payload_sha256:
             return replace(result, payload_sha256=computed)
-        _validate_sha256(payload_sha256, "abi_catalog_sha256_invalid")
         if payload_sha256 != computed:
             raise ModelingError(
                 f"abi_catalog_sha256_mismatch:declared={payload_sha256}:computed={computed}"
@@ -1341,6 +1396,7 @@ __all__ = [
     "CANN_PACKAGE_ABI_BACKENDS",
     "FUSION_TIERS",
     "HARDWARE_USABLE_ABI_BACKENDS",
+    "L1_BACKEND_KINDS",
     "MANIFEST_ENTRY_TRACKS",
     "MLA_VARIANT_KINDS",
     "MODEL_SCOPES",
@@ -1357,6 +1413,7 @@ __all__ = [
     "AbiSupportVerdict",
     "AbiVerdictStatus",
     "FusionTier",
+    "L1BackendKind",
     "ManifestEntryTrack",
     "MlaVariantKind",
     "ModelScope",
@@ -1368,6 +1425,7 @@ __all__ = [
     "ShippingAbiVariant",
     "ShippingAbiVerdict",
     "SocArch",
+    "resolve_l1_backend_kind",
     "validate_soc_arch",
     "validate_fusion_tier_verdict",
 ]

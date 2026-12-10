@@ -13,7 +13,7 @@
 [Role] Convert prefix marginals or conditional probabilities to accepted counts.
 [Invariants] Commit = accepted prefix + one verified bonus token. No step-time
   constants or output-rate formulas participate in this declaration.
-[Timeouts & Locks] O(proposal length), no I/O.
+[Timeouts & Locks] Pure probability arithmetic, no I/O.
 [Side-Effect Policy] Immutable records.
 """
 import math
@@ -25,6 +25,9 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, J
 from mindie_agent.sim.schema.json_wire import WireEncoder
 
 from .common import ModelingError
+
+_PMF_SUM_TOLERANCE = 1e-8
+_GEOMETRIC_CANCELLATION_THRESHOLD = 1e-6
 
 
 def _probabilities(values: Sequence[JsonValue]) -> tuple[float, ...]:
@@ -54,7 +57,7 @@ class SpeculativeSpec:
             raise ModelingError("speculative_acceptance_ambiguous")
         if self.accepted_distribution.present:
             values = self.accepted_distribution.value
-            if len(values) != self.draft_len + 1 or abs(sum(values) - 1) > 1e-8:
+            if len(values) != self.draft_len + 1:
                 raise ModelingError("speculative_distribution_must_cover_all_accepted_counts")
         else:
             values = self.acceptance
@@ -64,6 +67,10 @@ class SpeculativeSpec:
                 raise ModelingError("prefix_acceptance_must_be_nonincreasing")
         if any(not math.isfinite(v) or not 0 <= v <= 1 for v in values):
             raise ModelingError("acceptance_probability_invalid")
+        if self.accepted_distribution.present:
+            total = math.fsum(values)
+            if total <= 0 or abs(total - 1.0) > _PMF_SUM_TOLERANCE:
+                raise ModelingError("speculative_distribution_must_cover_all_accepted_counts")
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, JsonValue | Sequence[JsonValue]]) -> "SpeculativeSpec":
@@ -102,8 +109,10 @@ class SpeculativeSpec:
 
     def acceptance_marginals(self) -> tuple[float, ...]:
         if self.accepted_distribution.present:
-            values = self.accepted_distribution.value
-            return tuple(math.fsum(values[index + 1:]) for index in range(self.draft_len))
+            normalized = self.acceptance_distribution()
+            return tuple(
+                min(1.0, math.fsum(normalized[index + 1:])) for index in range(self.draft_len)
+            )
         if self.acceptance_mode == "marginal":
             return self.acceptance
         result: list[float] = []
@@ -115,12 +124,14 @@ class SpeculativeSpec:
 
     def acceptance_distribution(self) -> tuple[float, ...]:
         if self.accepted_distribution.present:
-            return self.accepted_distribution.value
+            values = self.accepted_distribution.value
+            total = math.fsum(values)
+            return tuple(value / total for value in values)
         survival = (1.0, *self.acceptance_marginals(), 0.0)
         return tuple(a - b for a, b in pairwise(survival))
 
     def expected_committed_tokens(self) -> float:
-        return 1 + math.fsum(self.acceptance_marginals())
+        return 1.0 + math.fsum(self.acceptance_marginals())
 
     def wire_fields(self, encode: WireEncoder) -> JsonObject:
         return {
@@ -134,9 +145,9 @@ class SpeculativeSpec:
 
 
 def compute_speculative_accept_step(accept_rate: JsonValue, draft_tokens: JsonValue) -> float:
-    """Expected accepted tokens in one verification step.
+    """Expected committed tokens in one verification step.
 
-    ``(1 - a**(d+1)) / (1 - a)`` with an exact ``a == 1`` branch.
+    Use the stable exponential difference near one to avoid cancellation.
     """
     if isinstance(accept_rate, bool) or not isinstance(accept_rate, (int, float)):
         raise ModelingError("speculative_accept_rate_invalid")
@@ -146,6 +157,13 @@ def compute_speculative_accept_step(accept_rate: JsonValue, draft_tokens: JsonVa
     if (not isinstance(draft_tokens, int) or isinstance(draft_tokens, bool)
             or draft_tokens < 0):
         raise ModelingError("speculative_draft_tokens_invalid")
-    if math.isclose(rate, 1.0):
-        return float(draft_tokens + 1)
-    return (1.0 - rate ** (draft_tokens + 1)) / (1.0 - rate)
+    if rate == 0.0 or draft_tokens == 0:
+        return 1.0
+    count = draft_tokens + 1
+    if rate == 1.0:
+        return float(count)
+    gap = 1.0 - rate
+    if gap < _GEOMETRIC_CANCELLATION_THRESHOLD:
+        expected = -math.expm1(count * math.log1p(-gap)) / gap
+        return min(expected, math.nextafter(float(count), 0.0))
+    return (1.0 - rate ** count) / gap

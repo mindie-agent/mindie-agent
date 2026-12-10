@@ -24,10 +24,13 @@ from mindie_agent.sim.catalog.context_parallel import (
 )
 from mindie_agent.sim.catalog.ops import compute_dtype_for
 from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.leaf_specs import ROTARY_MULTIPLY_ADD_PASSES, rotary_lane_work
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
+from mindie_agent.sim.ir.op_execution_contracts import OpAttentionContract, OpExecutionContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.index_pool_builders import _represent_index
 from mindie_agent.sim.prediction.frontend.mla_candidate_merge import (
@@ -39,7 +42,6 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     FP32_WEIGHT_DTYPE,
     INT32_BYTES,
     NATIVE_KEYPOOL_IMPLEMENTATION,
-    ROPE_OPS,
     _is_a5_runtime,
     _selection_reference,
     native_indexer_active,
@@ -67,7 +69,13 @@ from mindie_agent.sim.prediction.frontend.mla_view_geometry import (
     FOLDED_INDEX_RECORD_BYTES,
     owned_completed_rows,
 )
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    uses_v41_partial_rotary,
+)
+from mindie_agent.sim.prediction.frontend.software_bindings import select
+from mindie_agent.sim.prediction.projections import packed_slice_realization
 from mindie_agent.sim.prediction.values.rewrite import set_input_ports
+from mindie_agent.sim.prediction.values.typed import produced_values
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 if TYPE_CHECKING:
@@ -118,27 +126,33 @@ def _weight_vector(
     return op_id
 
 
+def _dep_output_port(builder: _IndexPathBuilder, producer: str) -> str:
+    op = next((item for item in reversed(builder.ops) if item.op_id == producer), None)
+    outputs = produced_values(op) if op is not None else ()
+    if outputs:
+        return str(outputs[0]["output"])
+    return "norm" if producer.endswith((".norm1", "_norm")) else "output"
+
+
 def index_head_weights(
     builder: _IndexPathBuilder, *, plan: LayerPlan, model: ModelSpec, quant: QuantSpec,
-    deps: str, pool_weights: str | None, tokens: int, native: bool,
+    deps: str, pool_weights: str | None, tokens: int, active_tokens: int, native: bool,
 ) -> str:
-    """Project indexer head weights and never wrap a native consumer in casts."""
+    """Project indexer head weights and legalize required dtype/slice conversions."""
     # The per-layer resolved projection format is the operand contract; the
     # model-level preset may still be W8A8 while indexer head weights stay BF16.
     weights_dtype = compute_dtype_for(builder.quant, "indexer.weights")[1]
-    weights_input = deps
-    if (not native and pool_weights is None and weights_dtype in {"fp32", "fp16", "bf16"}
-            and weights_dtype != model.activation_dtype):
-        weights_input = _weight_vector(
-            builder, "index_weights_input_cast", deps,
-            shape=(tokens, model.hidden_size), input_dtype=model.activation_dtype,
-            output_dtype=weights_dtype, family="cast",
-        )
-    # The KPool producer's fused [K, head weights] projection exposes a
-    # strided column view. Its legacy consumer cast reads only the head slice.
     weights = pool_weights or builder.matrix(
-        "index_weights", (weights_input,), tokens, plan.index_heads, model.hidden_size,
+        "index_weights", (deps,), tokens, plan.index_heads, model.hidden_size,
         category="indexer.weights")
+    if (pool_weights is None and weights_dtype in {"fp32", "fp16", "bf16"}
+            and weights_dtype != model.activation_dtype):
+        input_realization = AffinePortRealization(
+            _dep_output_port(builder, deps), required_dtype=DTypeCode(weights_dtype), accepts_strided=False,
+        )
+        builder.ops[-1] = builder.ops[-1].with_ports(replace(
+            builder.ops[-1].ports, affine_realizations=(input_realization,),
+        ))
     w_op = next((item for item in reversed(builder.ops) if item.op_id == weights), None)
     w_out_dtype = (
         str(w_op.quant.output_format.text_or("") or w_op.dtype or weights_dtype).strip().lower()
@@ -153,20 +167,25 @@ def index_head_weights(
     int8_qli_fp16 = (
         plan.index_kpool <= 1 and operands_quantized and eff_index_dtype == "int8" and not packed_fp32
     )
-    if native and not mode1 and not packed_fp32 and not int8_qli_fp16:
+    target_weight_dtype = (
+        quant.index_dtype if quant.index_dtype in {"bf16", "fp16"} else model.activation_dtype
+    )
+    kpool_cast_scale = plan.index_kpool > 1 and w_out_dtype != target_weight_dtype
+    if native and not mode1 and not packed_fp32 and not int8_qli_fp16 and not kpool_cast_scale:
         # ``aclnnPoolKeyIndexer`` and BF16/FP8 non-mode1 consumers consume the
         # checkpoint head-weight projection directly.
         return weights
     if mode1 or packed_fp32:
+        weight_rows = min(tokens, active_tokens)
         if w_out_dtype != FP32_WEIGHT_DTYPE:
             weights = _weight_vector(
-                builder, "index_weights_fp32", weights, shape=(tokens, plan.index_heads),
+                builder, "index_weights_fp32", weights, shape=(weight_rows, plan.index_heads),
                 input_dtype=w_out_dtype, output_dtype=FP32_WEIGHT_DTYPE, family="cast",
             )
         if packed_fp32:
             # deepseek_v41/indexer.py:184: self._output(weights_proj, hidden).float() * self.weights_scale
             weights = _weight_vector(
-                builder, "index_weights_scale", weights, shape=(tokens, plan.index_heads),
+                builder, "index_weights_scale", weights, shape=(weight_rows, plan.index_heads),
                 input_dtype=FP32_WEIGHT_DTYPE, output_dtype=FP32_WEIGHT_DTYPE, family="elementwise",
             )
         return weights
@@ -174,18 +193,33 @@ def index_head_weights(
         if w_out_dtype == "fp16":
             return weights
         return _weight_vector(
-            builder, "index_weights_fp16", weights, shape=(tokens, plan.index_heads),
+            builder, "index_weights_fp16", weights, shape=(min(tokens, active_tokens), plan.index_heads),
             input_dtype=w_out_dtype, output_dtype="fp16", family="cast",
         )
     if plan.index_kpool > 1:
-        if w_out_dtype != quant.index_dtype:
-            weights = _weight_vector(
-                builder, "index_weights_cast", weights, shape=(tokens, plan.index_heads),
-                input_dtype=w_out_dtype, output_dtype=quant.index_dtype, family="cast",
-            )
-        return builder.vector(
+        scale_realizations: tuple[AffinePortRealization, ...] = ()
+        if w_out_dtype != target_weight_dtype:
+            if pool_weights is not None and (
+                resolved := packed_slice_realization(
+                    builder, weights, ("index_weights",),
+                    required_dtype=DTypeCode(target_weight_dtype), accepts_strided=False,
+                )
+            ) is not None:
+                scale_realizations = (resolved[2],)
+            else:
+                scale_realizations = (AffinePortRealization(
+                    _dep_output_port(builder, weights),
+                    required_dtype=DTypeCode(target_weight_dtype), accepts_strided=False,
+                ),)
+        scaled = builder.vector(
             "index_weights_scale", (weights,), tokens * plan.index_heads, 1,
-            dtype=quant.index_dtype, shape=Slot.of((tokens, plan.index_heads)))
+            dtype=target_weight_dtype, shape=Slot.of((tokens, plan.index_heads)),
+        )
+        if scale_realizations:
+            builder.ops[-1] = builder.ops[-1].with_ports(replace(
+                builder.ops[-1].ports, affine_realizations=scale_realizations,
+            ))
+        return scaled
     return weights
 
 
@@ -336,17 +370,30 @@ def lower_index_path(
             category=_indexer_matrix_category(b.quant, "indexer.wq"),
         )
         if plan.index_kpool == 1 and index_rope:
-            q_index = b.vector(
-                "index_query_rotary", (q_index,),
-                valid * plan.index_heads * index_rope, ROPE_OPS,
-                family="rotary", shape=Slot.of((valid, plan.index_heads, plan.index_dim)))
+            partial_rotary = (
+                select(runtime.kernels["lowerings"], "v41_rotary")
+                if runtime is not None and "lowerings" in runtime.kernels and uses_v41_partial_rotary(runtime, plan, model)
+                else None
+            )
+            if partial_rotary is not None:
+                q_index = partial_rotary.module.declare(
+                    b, name="index_query_rotary", deps=(q_index,), tokens=valid,
+                    heads=plan.index_heads, head_dim=plan.index_dim, rotary_width=index_rope,
+                )
+            else:
+                q_index = b.vector(
+                    "index_query_rotary", (q_index,),
+                    rotary_lane_work(ROTARY_MULTIPLY_ADD_PASSES, valid * plan.index_heads, index_rope, valid, index_rope // 2), 1,
+                    family="rotary", shape=Slot.of((valid, plan.index_heads, plan.index_dim)),
+                    execution=OpExecutionContract(attention=OpAttentionContract(rotary_dim=Slot.of(index_rope))),
+                )
         q_index = _represent_index(
             b, "index_query", q_index,
             (score_q if plan.index_kpool > 1 else valid) * plan.index_heads, plan.index_dim,
             quant=quant, model=model, rotate_basis=_indexer_rotates_basis(plan, model))
         weights = index_head_weights(
             b, plan=plan, model=model, quant=quant, deps=deps,
-            pool_weights=pool_weights, tokens=score_q, native=native_indexer)
+            pool_weights=pool_weights, tokens=score_q, active_tokens=valid, native=native_indexer)
         selection_deps = [q_index, weights, index_store]
         folded_candidates = (plan.candidate_filter and plan.candidate_source_layer_id >= 0
                              and _is_a5_runtime(runtime, machine)

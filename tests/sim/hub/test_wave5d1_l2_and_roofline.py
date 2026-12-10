@@ -15,6 +15,7 @@ from dataclasses import replace
 from itertools import pairwise
 
 import pytest
+from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.hub.evaluator import (
     _bind_l2_reads,
@@ -27,6 +28,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.roofline import dram_service, kernel_roofline, step_roofline
 from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
     FabricPortKey,
     L2AccessIdentity,
     PortName,
@@ -35,7 +37,6 @@ from mindie_agent.sim.ir.bindings import (
 from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, TensorPortContract
 from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
-    FabricPipeWork,
     FabricPortWork,
     LeafStageSpec,
     LowerBoundFloor,
@@ -44,6 +45,7 @@ from mindie_agent.sim.ir.leaf_program import (
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
+    fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import (
     CollectiveKernelSpec,
@@ -79,7 +81,7 @@ def _hardware():
 
 
 def _port(name, size, producer=""):
-    return TensorPortContract(name, "ND", "int8", (size,), (size,), size, size,
+    return TensorPortContract(name, "ND", DTypeCode.INT8, (size,), (size,), size, size,
                               producer_op_id=producer, producer_port_name="out" if producer else "")
 
 
@@ -99,7 +101,8 @@ def _source(op, hw, stages, work=None, edges=()):
 
 
 def _plan(hw, *ops):
-    return PhysicalKernelPlan("logical", hw, "fixture", "rewrite", ((0, ops),), (), ())
+    plan = PhysicalKernelPlan("logical", hw, "fixture", "rewrite", ((0, ops),), (), ())
+    return seal_kernel_probe(plan)
 
 
 def _read(stage, size, *, identity=EMPTY_SLOT, port=EMPTY_SLOT, hit=0, on_copy=False):
@@ -166,7 +169,7 @@ def test_fabric_resource_cut_groups_distinct_ports(shared_port):
     second = first if shared_port else FabricPortKey("switch_rail", 0, "rail1", "tx")
     rows, demands = [], []
     for number, work in enumerate((
-        ResourceWorkTerms(extended=(FabricPipeWork("hccl_tx", 1000, "bytes", first, 1e6),)),
+        ResourceWorkTerms(extended=(fabric_pipe_work("hccl_tx", 1000, first, 1e6),)),
         ResourceWorkTerms(fabric_work=(FabricPortWork(second, "hccl_tx", 1000, explicit_bytes_per_ms=(1e6,)),)),
     )):
         op = _op(str(number))
@@ -217,7 +220,7 @@ def test_scalar_transport_cut_supplies_kernel_and_step_bounds(transport_cut):
     hw = _hardware()
     op = _op()
     port = FabricPortKey("switch_rail", 0, "rail0", "tx")
-    work = ResourceWorkTerms(extended=(FabricPipeWork("hccl_tx", 1000, "bytes", port, 1e6),))
+    work = ResourceWorkTerms(extended=(fabric_pipe_work("hccl_tx", 1000, port, 1e6),))
     leaf = _source(op, hw, (LeafStageSpec("wire", work),), work)
     row, demand = kernel_roofline(op, hw, 0, 2, Slot.of(leaf), transport_cut_us=Slot.of(transport_cut))
     summary = StepSummaryMetrics(2, 0, 0, 0, 0, 0, 1, Metric.unobserved(), Metric.unobserved(), 0, 0)
@@ -370,6 +373,7 @@ def test_grouped_builder_distinguishes_equal_sized_activation_and_weight_in_repl
     spec = MatrixKernelSpec(m=16, n=16, k=32, grouped=Slot.of(GroupedMatrixParams(group_rows=(16,), group_list_type="none")))
     grouped = _op("grouped", family="grouped_gemm", impl="grouped_gemm", symbol=symbols.GroupedMatmul, spec=spec,
                   inputs=(_port("activation", 1024, "activation_source"), _port("weight", 1024, "weight_source")))
+    grouped = replace(grouped, declared_work=ResourceWorkTerms(aic_flops=(("bf16", 2 * spec.m * spec.n * spec.k),)))
     leaf = GroupedMoeKernel().build_program(grouped, hw)
     loads = tuple(access for stage, _ in leaf.stage_runs() for access in stage.hbm_accesses if access.direction == "read")
     assert [(access.operand_port.value.value, access.logical_bytes) for access in loads] == [
@@ -406,7 +410,7 @@ def test_grouped_builder_distinguishes_equal_sized_activation_and_weight_in_repl
 
 def test_grouped_dequant_emits_separate_parameters_and_output_scale():
     hw = _hardware()
-    spec = MatrixKernelSpec(m=16, n=32, k=0, dtype_a="int32", variant="dequant_swiglu_quant",
+    spec = MatrixKernelSpec(m=16, n=32, k=0, dtype_a=DTypeCode.INT32, variant="dequant_swiglu_quant",
                             grouped=Slot.of(GroupedMatrixParams(group_rows=(16,), group_list=(16,))))
     names = ("x", "group_list", "activation_scale", "weight_scale", "bias")
     op = _op("dequant", family="grouped_moe", impl=symbols.DequantSwigluQuant, symbol=symbols.DequantSwigluQuant,
@@ -436,7 +440,7 @@ def test_vector_and_rotary_emit_real_operand_ports():
     assert writes == {"y", "residual"}
 
     abi = "ApplyRotaryPosEmb"
-    key = TensorPortContract("key", "ND", "bf16", (1, 1, 128), (1, 1, 128), 256, 256)
+    key = TensorPortContract("key", "ND", DTypeCode.BF16, (1, 1, 128), (1, 1, 128), 256, 256)
     rope = _op("rope", family="rotary", impl=abi, symbol=abi,
                spec=VectorNormKernelSpec(variant="rotary_embedding", rows=1, width=128,
                                          rotary=Slot.of(RotaryParams(128, 128, 1, 128))),
@@ -446,11 +450,11 @@ def test_vector_and_rotary_emit_real_operand_ports():
     ports = {access.operand_port.value.value for stage, _ in rotary_leaf.stage_runs() for access in stage.hbm_accesses}
     assert ports == {"query", "key", "cos", "sin", "out_q", "out_k"}
 
-    position = TensorPortContract("positions", "ND", "int64", (1,), (1,), 8, 8)
-    cache = TensorPortContract("cos_sin_cache", "ND", "fp32", (1, 128), (1, 128), 512, 512)
+    position = TensorPortContract("positions", "ND", DTypeCode.INT64, (1,), (1,), 8, 8)
+    cache = TensorPortContract("cos_sin_cache", "ND", DTypeCode.FP32, (1, 128), (1, 128), 512, 512)
     precompute = replace(rope, abi_binding=replace(
         rope.abi_binding, implementation_id=PRECOMPUTE_ABI, aclnn_symbol=PRECOMPUTE_ABI, launch_path="triton",
-    ), spec=VectorNormKernelSpec(rows=1, width=128, input_dtype="fp32", output_dtype="fp32"),
+    ), spec=VectorNormKernelSpec(rows=1, width=128, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32),
         input_ports=(position, cache), output_ports=(replace(cache, port_name="cos_sin_table"),))
     precompute_leaf = RotaryPhysics().build_program(precompute, hw)
     ports = {access.operand_port.value.value for stage, _ in precompute_leaf.stage_runs() for access in stage.hbm_accesses}

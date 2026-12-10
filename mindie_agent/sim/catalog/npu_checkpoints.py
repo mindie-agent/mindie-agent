@@ -36,12 +36,8 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from sys import getsizeof
 from types import MappingProxyType
-
-from mindie_agent.sim.schema.json_wire import wire_integer
-from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json, project_json, wire_array, wire_mapping
 
 from mindie_agent.sim.catalog.checkpoint_reader import (
     FP8_DEFAULT_BLOCK_SIZE as FP8_BLOCK_SIZE,
@@ -56,6 +52,7 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     curated_checkpoint_data,
     curated_default_rows,
     curated_weight_pattern_map,
+    iter_json_object_items,
     list_curated_checkpoint_ids,
     lookup_curated_checkpoint,
     normalize_quant_tag_strict,
@@ -74,10 +71,23 @@ from mindie_agent.sim.catalog.fleet import (
     CORE_CATALOG_ENTRIES,
     CORE_MODEL_ALIASES,
 )
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
-from mindie_agent.sim.schema.checkpoint import ModelScope, TensorQuantRule
-from mindie_agent.sim.schema.checkpoint import CheckpointProvenance, CheckpointQuantMap
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.schema.checkpoint import (
+    CheckpointProvenance,
+    CheckpointQuantMap,
+    ModelScope,
+    TensorQuantRule,
+)
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import (
+    normalize_json,
+    project_json,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+)
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import QuantSpec, merge_source
 
@@ -91,6 +101,7 @@ from .hf_config import canonical_kv_dtype, exact_quant_preset
 
 DEFAULT_HTTP_TIMEOUT_S = 5.0
 MAX_LOCAL_METADATA_BYTES = 50 * 1024 * 1024
+_MAX_RETAINED_QUANT_CONFIG_BYTES = 256 * 1024 * 1024
 CACHE_HASH_HEX_LEN = 16
 CACHE_STEM_MAX_CHARS = 64
 MIN_REPO_PATH_SEGMENTS = 2
@@ -135,9 +146,10 @@ def dense_c8_channel_quantization(
             or kv_tag.lower() not in {"c8", "kv_c8"} or compute_dtype not in {"bf16", "fp16"}
             or any(dim % DENSE_C8_NZ_D0 for dim in (key_dim, value_dim, block_size))):
         return EMPTY_SLOT
+    compute_code = parse_dtype_code(compute_dtype)
     return Slot.of((
-        KvChannelQuantization((local_heads, key_dim), compute_dtype),
-        KvChannelQuantization((local_heads, value_dim), compute_dtype),
+        KvChannelQuantization((local_heads, key_dim), compute_code),
+        KvChannelQuantization((local_heads, value_dim), compute_code),
     ))
 
 
@@ -523,7 +535,8 @@ def _ckpt(
     raw_pats = SCANNED_QUANT_PATTERNS.get(repo_id)
     alts = tuple(str(value) for value in wire_array(opts.get("alternatives", []), "invalid_alternatives"))
     w8, w4 = _infer_pair_repo_ids(
-        repo_id, quant_preset, alts, str(opts["w8a8_repo_id"] if "w8a8_repo_id" in opts else ""), str(opts["w4a8_repo_id"] if "w4a8_repo_id" in opts else ""),
+        repo_id, quant_preset, alts,
+        str(opts.get("w8a8_repo_id") or ""), str(opts.get("w4a8_repo_id") or ""),
     )
     spec = NpuCheckpointSpec(
         canonical_model=canonical_model, hw_family=hw_family, repo_id=repo_id,
@@ -1039,13 +1052,40 @@ def _standalone_quant_config(qcfg: Mapping[str, JsonValue]) -> Slot[dict[str, Js
     return Slot.of(out) if out.get("quant_method") else EMPTY_SLOT
 
 
+def _quant_config_value_bytes(value: JsonValue) -> int:
+    size = getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(getsizeof(key) + _quant_config_value_bytes(item) for key, item in value.items())
+    elif isinstance(value, (list, tuple)):
+        size += sum(_quant_config_value_bytes(item) for item in wire_array(value, "quant_config_array_invalid"))
+    return size
+
+
+def _stream_standalone_quant_config(path: Path) -> Slot[dict[str, JsonValue]]:
+    """Read standalone quant metadata while bounding the retained decoded object."""
+    if not path.exists() and not path.is_symlink():
+        return EMPTY_SLOT
+    items, _digest = iter_json_object_items(path)
+    out: dict[str, JsonValue] = {}
+    retained = 0
+    for key, value in items:
+        if key in out:
+            retained -= getsizeof(key) + _quant_config_value_bytes(out[key])
+        retained += getsizeof(key) + _quant_config_value_bytes(value)
+        if retained + getsizeof(out) > _MAX_RETAINED_QUANT_CONFIG_BYTES:
+            raise ModelingError(f"checkpoint_quant_config_retained_size_exceeded:{path.name}")
+        out[key] = value
+    return Slot.of(out)
+
+
 def _resolve_local_checkpoint(path: Path, hw_family: str) -> CheckpointMetadataResult:
     hw = normalize_hw_family(hw_family)
     base_dir = path if path.is_dir() else path.parent
     cfg = _read_local_json_bounded(path if path.is_file() and path.name == "config.json" else base_dir / "config.json").value_or({})
     desc_path = path if path.is_file() and "quant_model_description" in path.name else base_dir / "quant_model_description.json"
-    qcfg = _read_local_json_bounded(path if path.is_file() and path.name == "quantize_config.json" else base_dir / "quantize_config.json")
-    if qcfg.present and not _standalone_quant_config(qcfg.value).present:
+    qcfg = _stream_standalone_quant_config(path if path.is_file() and path.name == "quantize_config.json" else base_dir / "quantize_config.json")
+    standalone_q = _standalone_quant_config(qcfg.value) if qcfg.present else EMPTY_SLOT
+    if qcfg.present and not standalone_q.present:
         raise ModelingError(f"checkpoint_quantization_invalid:{base_dir.name}:quantize_config.json")
     repo_label = base_dir.name
     canon = normalize_model_key(repo_label)
@@ -1063,7 +1103,7 @@ def _resolve_local_checkpoint(path: Path, hw_family: str) -> CheckpointMetadataR
             cfg, checkpoint_id=f"local://{repo_label or 'checkpoint'}",
         ))
         qspec = Slot.of(quant_spec_from_checkpoint_map(qmap.value, base_config=cfg))
-    elif (standalone_q := _standalone_quant_config(qcfg.value_or({}))).present:
+    elif standalone_q.present:
         qmap = Slot.of(read_hf_quantization_config(
             standalone_q.value,
             checkpoint_id=f"local://{repo_label or 'checkpoint'}",

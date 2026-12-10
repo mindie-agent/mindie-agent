@@ -16,6 +16,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
 from mindie_agent.sim.catalog.ops import compute_dtype_for
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaPrologParams
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_QUANT_CONTRACT
@@ -31,6 +32,7 @@ from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import (
 )
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
 
@@ -69,6 +71,11 @@ if TYPE_CHECKING:
 
 
 LEGACY_V3_IMPLEMENTATION = "ascend_mla_prolog_v3"
+
+_MLAPO_SOURCE = SourceRef(
+    "vllm-project/vllm-ascend", "f76408ca5744871adfe43a15a31a458d973b45fd",
+    "vllm_ascend/attention/sfa_v1.py", "59ae03ec5debed9714a565ad1439df298f5c40681cfde91c37b737d0f5375e44",
+)
 
 
 DEFAULT_PROLOG_HIDDEN = 7168
@@ -407,8 +414,8 @@ def declare(
             AttentionKernelSpec(
                 variant="mla_prolog", phase="decode" if by_id[q_a].phase == "decode" else "prefill",
                 query_tokens=tokens, num_q_heads=local_heads, head_dim=plan.kv_lora_rank,
-                v_head_dim=plan.kv_lora_rank, query_dtype=qa.activation_format.value.value,
-                kv_dtype=quant.kv_dtype, output_dtype=model.activation_dtype,
+                v_head_dim=plan.kv_lora_rank, query_dtype=qa.activation_format.value,
+                kv_dtype=parse_dtype_code(quant.kv_dtype), output_dtype=parse_dtype_code(model.activation_dtype),
                 prolog=Slot.of(MlaPrologParams(
                     model.hidden_size, plan.q_lora_rank, plan.kv_lora_rank,
                     plan.qk_nope_head_dim, plan.qk_rope_head_dim,
@@ -447,7 +454,14 @@ def declare_semantic(
     kva = by_id[kv_a].quant if kv_a in by_id else EMPTY_OP_QUANT_CONTRACT
     absorb = by_id[q_absorb].quant if q_absorb in by_id else EMPTY_OP_QUANT_CONTRACT
     do_rope = bool(plan.mla_do_rope)
-    native_kind = _native_kind(False, quant, do_rope=do_rope)
+    mlapo_selected = reason == "mlapo_selected"
+    native_kinds: tuple[str, ...]
+    if mlapo_selected:
+        native_kind, native_kinds = "MlaPreprocess", ("MlaPreprocess",)
+    else:
+        native_kind = _native_kind(False, quant, do_rope=do_rope)
+        native_kinds = ((native_kind, "MlaPrologV4WeightNz", "MlaPrologV4")
+                        if native_kind.endswith("V4WeightNz") else (native_kind, "MlaPrologV3"))
     query_norm_output = bool(
         plan.indexer or plan.owns_topk or plan.index_query_per_layer)
     default_fmt = quant.format_for("mla")
@@ -475,11 +489,7 @@ def declare_semantic(
         })),
         implementation=freeze_json(project_json({
             "native_kind": native_kind,
-            "native_kinds": (
-                (native_kind, "MlaPrologV4WeightNz", "MlaPrologV4")
-                if native_kind.endswith("V4WeightNz")
-                else (native_kind, "MlaPrologV3")
-            ),
+            "native_kinds": native_kinds,
             "selection": None,
             "conditions": {
                 "cache_mode": plan.cache_kind,
@@ -490,8 +500,8 @@ def declare_semantic(
                 "timing_boundary": "unfused_semantic_mla_prolog_decomposition",
             },
         })),
-        source={"kind": "semantic_builder",
-                "module": __name__},
+        source=project_json(_MLAPO_SOURCE.to_dict()) if mlapo_selected
+        else {"kind": "semantic_builder", "module": __name__},
         fusion_status="unfused_decomposed",
         fusion_reason=reason,
         native_fusion_eligible=False,

@@ -16,9 +16,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.backends.abi_registry import registered_soc_archs
-from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
-from mindie_agent.sim.prediction.frontend.gated_activation import SITU_SOURCE, _SituActivation
+from mindie_agent.sim.hub.abi_resolver import grouped_swiglu_abi
+from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, VectorSemantics
+from mindie_agent.sim.prediction.frontend.gated_activation import SITU_SOURCE
 from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.prediction.structure_groups import declare_group, source_reference
 from mindie_agent.sim.schema.abi import (
@@ -32,8 +34,6 @@ from mindie_agent.sim.schema.json_wire import project_json
 
 from .moe_router_builders import (
     _ABI_ARCH_SEARCH_ORDER,
-    _GROUPED_SWIGLU,
-    _GROUPED_SWIGLU_V2,
     _MOE_MLP_SOURCE,
     _SITU_ADAPTER_SOURCE,
     MX32_SCALE_GROUP,
@@ -71,8 +71,10 @@ def declare_gate_up_fusion_group(
     weight_format = gate_quant.weight_format.text_or(model.quant.value.expert_weight_format)
     intermediate_format = gate_quant.output_format.text_or(model.activation_dtype)
     semantic = activation.semantics.value if activation.semantics.present else None
-    scalar = semantic.activation if isinstance(semantic, NormPointwiseSemantics) else None
-    linear_beta = scalar.linear_beta.value_or(0.0) if isinstance(scalar, _SituActivation) else 0.0
+    scalar = semantic.activation if isinstance(semantic, NormPointwiseSemantics) else (
+        semantic.situ.value if isinstance(semantic, VectorSemantics) and semantic.situ.present else None
+    )
+    linear_beta = scalar.linear_beta.value_or(0.0) if scalar is not None and scalar.kind == "situ" else 0.0
     activation_fields = {
         "activation_kind": activation.execution.pointwise.activation.text_or(activation.family),
         "activation_alpha": scalar.alpha if scalar is not None else 1.0,
@@ -166,7 +168,7 @@ def declare_gate_up_fusion_group(
         runtime is not None and not raw_eager
         and "gmm_swiglu_quant" in runtime.lowering_passes
         and f_reason.startswith("probed_abi_shipping:")
-        and activation.family == "swiglu" and weight_format != "int4"
+        and activation.family == "swiglu"
         and len(gate_ops) == 1 and gate_ops[0].recipe == "balanced_grouped_gate_up"
         and not runtime.kernels.get("recipes")
     ):
@@ -251,7 +253,25 @@ def _build_moe_abi_query(
     in_group: tuple[int, ...],
 ) -> AbiQueryKey:
     operands: tuple[OperandPortSig, ...]
-    if abi_id == _GROUPED_SWIGLU:
+    situ = abi_id == "GroupedMatmulSituQuant"
+    if situ:
+        input_scales = (rows, latent // MX32_SCALE_PAIR, 2)
+        weight_scales = (local_experts, 2 * expert_width, latent // MX32_SCALE_PAIR, 2)
+        operands = (
+            OperandPortSig.create(
+                role="x", dtype=in_dt, layout="ND", transposed=False, shape=(rows, latent),
+                quant_mode="mx_fp8", group_shape=in_group, scale_dtype=in_scale, scale_shape=input_scales,
+            ),
+            OperandPortSig.create(
+                role="weight", dtype=w_dt, layout="FRACTAL_NZ", transposed=False,
+                shape=(local_experts, latent, 2 * expert_width), quant_mode="mx_fp4",
+                group_shape=in_group, scale_dtype=in_scale, scale_shape=weight_scales,
+            ),
+            OperandPortSig.create("weight_scale", in_scale, "ND", False, weight_scales, "dense", (), "none", ()),
+            OperandPortSig.create("x_scale", in_scale, "ND", False, input_scales, "dense", (), "none", ()),
+            OperandPortSig.create("group_list", "int64", "ND", False, (local_experts,), "none", (), "none", ()),
+        )
+    elif abi_id == cann_symbols.GroupedMatmulSwigluQuant:
         w_qmode = "w4a8_int" if w_dt == "int4" else "per_channel_int8"
         ws_dt = "uint64" if w_dt == "int4" else "fp32"
         ws_qmode = "none" if w_dt == "int4" else "dense"
@@ -314,7 +334,7 @@ def _build_moe_abi_query(
         ),
         OperandPortSig.create(
             role="y_scale", dtype=out_scale, layout="ND", transposed=False,
-            shape=(rows,), quant_mode="none",
+            shape=(rows, expert_width // MX32_SCALE_PAIR, 2) if situ else (rows,), quant_mode="none",
             group_shape=(), scale_dtype="none", scale_shape=(),
         ),
     )
@@ -322,7 +342,7 @@ def _build_moe_abi_query(
         soc_arch=target_arch,
         sku_id=sku,
         abi_id=abi_id,
-        graph_motif=f"moe_grouped_gate_up_{act_kind}_quant",
+        graph_motif="grouped_matmul_situ_quant" if situ else f"moe_grouped_gate_up_{act_kind}_quant",
         model_scope="target",
         draft_quant_mode="none",
         pr_track="shipping",
@@ -334,7 +354,7 @@ def _build_moe_abi_query(
         comm_domain_width=1,
         comm_dtype="none",
         reduction_kind="none",
-        activation_kind=act_kind,
+        activation_kind="none" if situ else act_kind,
         activation_params=(),
         has_bias=False,
         has_active_mask=False,
@@ -352,6 +372,18 @@ def _build_moe_abi_query(
         is_act_and_mul=True,
         enabled_stack_passes=frozenset(),
         stack_or_cann_version=stack_or_cann_version,
+    )
+
+
+def grouped_situ_abi_query(
+    *, sku: str, release: str, rows: int, input_width: int, expert_width: int, experts: int,
+    payload_dtype: str,
+) -> AbiQueryKey:
+    return _build_moe_abi_query(
+        target_arch="A5", sku=sku, stack_or_cann_version=release, abi_id="GroupedMatmulSituQuant",
+        act_kind="situ", rows=rows, latent=input_width, expert_width=expert_width, local_experts=experts,
+        in_dt="fp8_e4m3fn", w_dt="fp4_e2m1", out_dt=_normalize_abi_dtype(payload_dtype),
+        in_scale="fp8_e8m0", out_scale="fp8_e8m0", in_group=(MX32_SCALE_GROUP,),
     )
 
 
@@ -394,8 +426,9 @@ def _probe_grouped_moe_fusion_status(
     in_scale = in_scale or "none"
     group_size = gate_quant.activation_group_size.value_or(0) or 0
     in_group = (MX32_SCALE_GROUP,) if int(group_size) == MX32_SCALE_GROUP else ()
-    del situ_mx_domain
     act_kind = "situ" if activation.family == "situ" else "swiglu"
+    if act_kind == "situ" and not situ_mx_domain:
+        return "unfused_decomposed", "grouped_situ_quant_requires_mx_geometry"
     # Grouped gate-up + activation fusion strictly requires an ABI with both
     # input and weight ports (never activation-only ``aclnnDequantSituQuant``).
     target_archs = (arch,) if arch else (
@@ -406,12 +439,14 @@ def _probe_grouped_moe_fusion_status(
     for target_arch in target_archs:
         snapshot = abi_registry.get_snapshot(target_arch)
         probe_sku = sku or (snapshot.sku_id if arch and arch not in _ABI_ARCH_SEARCH_ORDER else "generic_sku")
+        candidates: tuple[str, ...]
         if activation.family == "situ":
             candidates = ("GroupedMatmulSituQuant",)
-        elif target_arch in {"A2", "A3"} and w_dt == "int8":
-            candidates = (_GROUPED_SWIGLU,)
+        elif target_arch in {"A2", "A3"} and w_dt == "int4":
+            candidates = (cann_symbols.GroupedMatmulSwigluQuantV2,)
         else:
-            candidates = (_GROUPED_SWIGLU_V2,)
+            fused = grouped_swiglu_abi(target_arch)
+            candidates = (fused.symbol,) if fused is not None else ()
         for abi_id in candidates:
             query = _build_moe_abi_query(
                 target_arch=target_arch, sku=probe_sku, abi_id=abi_id, act_kind=act_kind,

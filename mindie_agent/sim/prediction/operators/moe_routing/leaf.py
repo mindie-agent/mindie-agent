@@ -53,9 +53,17 @@ from mindie_agent.sim.ir.leaf_specs import (
     MoeRoutingKernelSpec,
     SpecializedVectorAbi,
     VectorNormKernelSpec,
+    router_topk_work,
+    sort32_topk_work,
 )
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.prediction.operators.triton import (
+    MOE_ROUTING_TRITON_KERNELS,
+    TRITON_BUFFER_FEATURE_FLAGS,
+    evaluate_triton_program,
+    triton_program_for_op,
+)
 from mindie_agent.sim.prediction.runtime.primitive_program import (
     UB_BLOCK_BYTES,
     plan_sort32_mrgsort4,
@@ -75,6 +83,7 @@ from mindie_agent.sim.schema.runtime_features import split_routing_features
 
 SORT_BLOCK_ROWS = 32
 INDEX_BYTES = int(dtype_bytes("int32"))
+_MOE_ROUTING_TRITON_IDS = frozenset(kernel.value for kernel in MOE_ROUTING_TRITON_KERNELS)
 
 
 # CANN 9.3 ops-transformer/moe/moe_init_routing_v3/op_host/moe_init_routing_v3_tiling_arch35.{h,cpp}
@@ -691,14 +700,13 @@ def _gating(spec: MoeRoutingKernelSpec, hw: ResolvedHardwareEnv, owners: int) ->
             top_two = groups * ((group_width - 1) + (group_width - 2))
             group_work = groups + experts
             stages.append(_vector(
-                "group_select", rows * (top_two + group_work),
+                "group_select", rows * (top_two + group_work) + router_topk_work(rows, groups, group_topk, "expert_topk"),
                 _service_ms(hw, _REDUCE, rows_per_owner * top_two)
                 + _sort_ms(hw, groups, rows_per_owner)
                 + _service_ms(hw, _ALU, rows_per_owner * group_work),
             ))
-        stages.append(LeafStageSpec("expert_topk", latency_ms=_sort_ms(
-            hw, experts, rows_per_owner, element_passes=register_path,
-        )))
+        stages.append(_vector("expert_topk", router_topk_work(rows, experts, top_k, "expert_topk"),
+                              _sort_ms(hw, experts, rows_per_owner, element_passes=register_path)))
 
     renorm = spec.renormalize or spec.norm_type == "sqrtsoftplus"
     reduce = (top_k - 1) if renorm else 0
@@ -846,12 +854,8 @@ def _group_list(spec: MoeRoutingKernelSpec, hw: ResolvedHardwareEnv) -> _Routing
 def _unpermute(
     spec: MoeRoutingKernelSpec, hw: ResolvedHardwareEnv, owners: int, op: PhysicalKernelOp,
 ) -> tuple[int, int, tuple[int, ...], tuple[int, ...], tuple[LeafStageSpec, ...], int]:
-    rows, width, top_k = spec.tokens, spec.hidden_size, spec.top_k
-    if op.output_ports and len(output_shape := op.output_ports[0].logical_shape) == 2:
-        rows, width = output_shape
     weights = next((port for port in op.input_ports if port.port_name in {"probs", "weights"}), None)
-    if weights is not None and len(weights.logical_shape) == 2:
-        top_k = weights.logical_shape[1]
+    rows, width, top_k = spec.unpermute_shape(op.output_ports, weights)
     choices = rows * top_k
     index_dtype = next((port.dtype for port in op.input_ports
                         if port.port_name in {"idx", "inverse_indices"}), "int32")
@@ -865,7 +869,7 @@ def _unpermute(
     casts += width if dtype_bytes(spec.output_dtype) < _FP32_BYTES else 0
     casts += top_k if dtype_bytes(weight_dtype) < _FP32_BYTES else 0
     owned_rows = ceil(rows / owners)
-    combine_ms = (_service_ms(hw, _ALU, owned_rows * ops)
+    combine_ms = (_service_ms(hw, _ALU, owned_rows * (ops + top_k))
                   + _service_ms(hw, _REDUCE, owned_rows * casts))
     copies = 1
     if a5 and rows and width:
@@ -885,14 +889,49 @@ def _unpermute(
         stores = rates.get("reg_ub_stores")
         if loads and stores:
             combine_ms = max(combine_ms, 1_000 * max(2 * registers / loads, registers / stores))
-    return rows, choices, reads, writes, (_vector("weighted_reduce", rows * (ops + casts), combine_ms),), copies
+    return rows, choices, reads, writes, (_vector("weighted_reduce", rows * (ops + casts + top_k), combine_ms),), copies
+
+
+def _topk_sort_elements(
+    spec: VectorNormKernelSpec | MoeRoutingKernelSpec,
+    op: PhysicalKernelOp,
+    rows: int,
+    width: int,
+    scanned_sort: int,
+) -> int:
+    """Derive exact sort element-ops from typed TopK spec, recipe, and bound tensor ports."""
+    if scanned_sort:
+        return scanned_sort
+    if spec.kind != "vector_norm":
+        return rows * width
+    in_shape = op.input_ports[0].logical_shape if op.input_ports and op.input_ports[0].logical_shape else ()
+    input_width = in_shape[-1] if in_shape else width
+    recipe = op.logical_attrs.source_recipe.value_or("")
+    if recipe == "router_group_score_top2":
+        experts = math.prod(in_shape[1:]) if len(in_shape) >= 2 else input_width
+        return router_topk_work(rows, experts, width, "group_score")
+    if recipe == "router_group_topk":
+        return router_topk_work(rows, input_width, width, "group_topk")
+    if recipe in {"router_expert_topk", "select_expert_logits"} or spec.output_dtype in {"int32", "int64"}:
+        selected = op.logical_attrs.top_k.value_or(width)
+        return router_topk_work(rows, input_width, selected, "expert_topk")
+    if len(op.output_ports) == 2:
+        return rows * input_width * max(1, (width - 1).bit_length())
+    if input_width > width:
+        return router_topk_work(rows, input_width, width, "group_score")
+    return router_topk_work(rows, input_width, width, "group_topk")
 
 
 def _topk(spec: VectorNormKernelSpec | MoeRoutingKernelSpec, hw: ResolvedHardwareEnv,
           owners: int, op: PhysicalKernelOp, write_points: DmaRampPoints) -> _RoutingStages:
-    if isinstance(spec, VectorNormKernelSpec):
+    scanned_sort = 0
+    if spec.kind == "vector_norm":
         rows, width, dtype = spec.rows, spec.width, spec.input_dtype
         index_bytes = spec.gather_index_dtype_bytes
+        if spec.reduction_extent:
+            shape = next((port.logical_shape for port in op.output_ports if port.logical_shape), ())
+            rows, width = math.prod(shape[:-1]) if shape else rows, spec.reduction_extent
+            scanned_sort = sort32_topk_work(rows, width)
     else:
         rows, width, dtype = spec.tokens, spec.num_experts, spec.dtype
         index_bytes = 2 * _INDEX_BYTES  # aclnnTopk returns Long indices.
@@ -902,16 +941,17 @@ def _topk(spec: VectorNormKernelSpec | MoeRoutingKernelSpec, hw: ResolvedHardwar
     if not rows or not width:
         return (), (), ()
     value_bytes = int(dtype_bytes(dtype))
-    work = op.declared_work
     if len(op.output_ports) > 1:
         index_bytes = int(dtype_bytes(op.output_ports[1].dtype))
-    read = (ceil(work.hbm_read_bytes or rows * width * value_bytes),)
-    write = (tuple(port.physical_bytes + port.scale_bytes for port in op.output_ports) or
-             ((ceil(work.mte3_bytes),) if work.mte3_bytes else
-              (rows * top_k * value_bytes, rows * top_k * index_bytes)))
-    if (hw.soc_arch != "A5" or dtype not in {"bf16", "bfloat16", "fp16", "float16"}
+    input_bytes = sum(port.physical_bytes + port.scale_bytes for port in op.input_ports)
+    read = (input_bytes if input_bytes > 0 else rows * width * value_bytes,)
+    write = (
+        tuple(port.physical_bytes + port.scale_bytes for port in op.output_ports)
+        if op.output_ports else (rows * top_k * value_bytes, rows * top_k * index_bytes)
+    )
+    if (scanned_sort or hw.soc_arch != "A5" or dtype not in {"bf16", "bfloat16", "fp16", "float16"}
             or width <= _TOPK_MERGE_MAX_AXIS):
-        elements = ceil(work.total_aiv_ops) or rows * width
+        elements = _topk_sort_elements(spec, op, rows, width, scanned_sort)
         latency = _service_ms(hw, _SORT, ceil(elements / min(rows, owners)), mode="sort32_mrgsort4")
         return read, write, (_vector("sort", elements, latency),)
 
@@ -1056,10 +1096,16 @@ class MoeRoutingLeaf:
     dma_ramp: Callable[[ResolvedHardwareEnv], tuple[DmaRampPoints, DmaRampPoints]] | None = None
 
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
+        """[Cohesive-Pipeline] Lower typed MoE routing, gating, and Triton dispatch ops."""
         abi = op.validate_executable_abi()
         if abi.implementation_id not in MOE_ROUTING_DESCRIPTOR.owned_implementation_ids:
             raise ValueError(f"moe_routing_unregistered_implementation:{abi.implementation_id}")
         spec = op.spec
+        match spec:
+            case MoeRoutingKernelSpec() | VectorNormKernelSpec() if spec.triton_program.present:
+                return evaluate_triton_program(spec.triton_program.value, hw, op=op)
+        if abi.implementation_id in _MOE_ROUTING_TRITON_IDS:
+            return evaluate_triton_program(triton_program_for_op(op), hw, op=op)
         if not hw.microarch.present:
             raise ValueError("moe_routing_requires_die_microarchitecture")
         arch = hw.microarch.value
@@ -2143,7 +2189,10 @@ MOE_ROUTING_DESCRIPTOR = LeafKernelDescriptor(
         "moe_gating_topk", "moe_gating_topk_hash", "moe_init_routing_v2", "moe_init_routing_v3",
         "ascend_moe_init_routing_v3_mxfp8", "expert_group_list_cumsum", "moe_unpermute_finalize",
         cann_symbols.MoeTokenUnpermute, _INIT_ROUTING_V3, _TOPK_IMPLEMENTATION,
-    }), MoeRoutingLeaf(), upstream_sources=(
+    }) | _MOE_ROUTING_TRITON_IDS, MoeRoutingLeaf(),
+    declared_feature_flags=TRITON_BUFFER_FEATURE_FLAGS,
+    supports_periodic_waves=True,
+    upstream_sources=(
         "ops-transformer/moe/moe_gating_top_k", "ops-transformer/moe/moe_init_routing_v2",
         "ops-transformer/moe/moe_token_unpermute",
     ),

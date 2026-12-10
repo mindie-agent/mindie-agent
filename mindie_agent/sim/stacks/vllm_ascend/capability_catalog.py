@@ -28,8 +28,14 @@ from mindie_agent.contracts.ir.capability import (
     ResolvedDeploymentBinding,
 )
 from mindie_agent.contracts.ir.types import Phase
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
+from mindie_agent.sim.catalog.expert_slots import flashcomm1_pipeline_supported
 from mindie_agent.sim.ir.bindings import canonical_sha256
-from mindie_agent.sim.ir.feature_plan import CaptureBoundaryPolicy, EngineFeatureEssenceIR
+from mindie_agent.sim.ir.feature_plan import (
+    CaptureBoundaryPolicy,
+    EngineFeatureEssenceIR,
+    qualified_force_eplb_mode,
+)
 from mindie_agent.sim.ir.linear_sharding import MeshAxisSpec, MeshTopology
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
@@ -64,9 +70,9 @@ _RULES = (
     MutualExclusionRule("MX-02", (_on("sequence_parallel"),), (_off("quantized_allreduce"),),
                         "FlashComm1 conflicts with quantized allreduce", "Disable either feature"),
     MutualExclusionRule("MX-03", (_on("sequence_parallel"),), (
-        ConditionExpr("mesh.tp", "ge", 2), ConditionExpr("mesh.pp", "eq", 1),
-        ConditionExpr("arch", "in", _SUPPORTED_ARCHES),
-    ), "FlashComm1 requires a supported TP group", "Use TP >= 2 and PP = 1 on A2, A3 or A5"),
+        ConditionExpr("mesh.tp", "ge", 2), _on("sequence_parallel_pipeline_supported"),
+        ConditionExpr("arch", "in", _SUPPORTED_ARCHES), _on("sequence_parallel_ep_supported"),
+    ), "FlashComm1 requires a supported TP group and caller", "Use TP >= 2 on A2, A3 or A5 with a supported caller"),
     MutualExclusionRule("MX-04", (_on("fused_dispatch"),), (_off("shared_expert_overlap"),),
                         "Fused dispatch conflicts with shared expert overlap", "Disable either feature"),
     MutualExclusionRule("MX-05", (_on("fused_dispatch"),), (_on("fused_dispatch_supported"),),
@@ -105,6 +111,8 @@ _RULES = (
     MutualExclusionRule("MX-15", (_on("kv_nz"),), (
         _on("model.has_mla"), _off("model.is_sparse"), ConditionExpr("role", "eq", "pd_decode"),
     ), "KV NZ requires dense MLA PD decode", "Disable KV NZ for this caller"),
+    MutualExclusionRule("kv_trace_release_pin", (_on("model.kv_trace"),), (_on("kv_trace_supported"),),
+                        "KV trace requires the v0.34.0rc1 release pin", "Select the supported release or disable KV trace"),
 )
 
 
@@ -125,6 +133,10 @@ class FrameworkCapabilityCatalog:
     max_concurrent_graphs: int = 6
 
 
+def kv_trace_supported(stack_revision: str) -> bool:
+    return stack_revision == StackReleasePin.ASCEND_V0340RC1.value
+
+
 def capability_catalog(stack_revision: str = DEFAULT_STACK_REVISION) -> FrameworkCapabilityCatalog:
     return FrameworkCapabilityCatalog(
         STACK_ID, stack_revision, DEFAULT_CAPTURE,
@@ -132,9 +144,9 @@ def capability_catalog(stack_revision: str = DEFAULT_STACK_REVISION) -> Framewor
             "capture", "sequence_parallel", "sharding", "fused_dispatch", "shared_expert_overlap",
             "mla_prolog", "sparse_kv_offload", "context_parallel", "recover_state", "force_eplb",
             "eplb", "quantized_allreduce", "kv_nz", "kv_transfer", "speculative", "async_scheduling",
-        }),
+        }) | ({"kv_trace"} if kv_trace_supported(stack_revision) else frozenset()),
         supported_quant_formats=frozenset({
-            "BF16", "FP16", "W8A8_DYNAMIC", "W8A8_STATIC", "W4A8_DYNAMIC", "W4A16", "INT8_KV",
+            "BF16", "FP16", "W8A8_DYNAMIC", "W8A8_STATIC", "W4A8_DYNAMIC", "INT8_KV",
             "W4A4_FLATQUANT_DYNAMIC", "MXFP4", "MXFP8", "NVFP4", "FP8", "FP8_KV",
         }),
         shipped_abi_symbols=frozenset(symbol for _, symbol in _FUSIONS) | {
@@ -179,7 +191,9 @@ def _matches(expr: ConditionExpr, facts: dict[str, int | float | bool | str]) ->
 def _facts(policy: EngineFeatureEssenceIR, ctx: QualificationContext, modes: CaptureModes) -> dict[str, int | float | bool | str]:
     model = dict(ctx.model_facts)
     axes = dict(ctx.mesh_axis_sizes)
-    tp, dp, ep, pp, pcp, dcp = (axes.get(axis, 1) for axis in ("tp", "dp", "ep", "pp", "pcp", "dcp"))
+    tp, dp, ep, pp, pcp, dcp, expert_tp = (
+        axes.get(axis, 1) for axis in ("tp", "dp", "ep", "pp", "pcp", "dcp", "expert_tp")
+    )
     arch = ctx.hw_arch.upper()
     moe, mla, sparse = (bool(model.get(key)) for key in ("is_moe", "has_mla", "is_sparse"))
     eager = ctx.raw_eager_baseline or ctx.track == "raw_eager"
@@ -203,14 +217,23 @@ def _facts(policy: EngineFeatureEssenceIR, ctx: QualificationContext, modes: Cap
         "mesh.pcp": pcp, "mesh.dcp": dcp,
         "dbo": bool(model.get("dual_batch_overlap")),
         "sequence_parallel": sp, "quantized_allreduce": qar is not None,
+        "sequence_parallel_ep_supported": ep % tp == 0 if moe else ep == 1,
+        "sequence_parallel_pipeline_supported": flashcomm1_pipeline_supported(
+            pp, moe, kda_with_hyper_connections=bool(model.get("has_kda") and model.get("has_mhc_sinkhorn")),
+        ),
         "shared_expert_overlap": bool(model.get("shared_expert_overlap")),
         "fused_dispatch": fused > 0,
-        "fused_dispatch_supported": moe and ep >= 2 and (arch == "A5" or (arch in {"A2", "A3"} and fused == 1)),
+        "fused_dispatch_supported": moe and ep > 1 and arch in {"A3", "A5"} and (
+            fused == 1 or (fused in {2, 3} and ep <= 64)
+        ),
+        "kv_trace_supported": kv_trace_supported(ctx.stack_revision),
         "mla_prolog": bool(model.get("enable_mlapo")),
         "mla_prolog_abi": bool(ctx.available_abi_symbols & {"aclnnMlaPrologV3WeightNz", "aclnnMlaPrologV4WeightNz"}),
         "mla_prolog_dtype_supported": all(
             dtype.lower() in ({"bf16", "bfloat16", "int8", "w8a8", "mxfp8", "fp8_e4m3", "float8_e4m3fn"}
-                               if arch == "A5" else {"int8", "w8a8"})
+                               if arch == "A5" else {"int8", "w8a8"} |
+                               ({"bf16", "bfloat16"} if arch == "A3" and "aclnnMlaPrologV3WeightNz"
+                                in ctx.available_abi_symbols else set()))
             for role, dtype in ctx.operand_dtypes if role in {"weight", "attention_weight"}
         ) and arch in _SUPPORTED_ARCHES,
         "sparse_dcp": sparse and dcp > 1,
@@ -221,13 +244,15 @@ def _facts(policy: EngineFeatureEssenceIR, ctx: QualificationContext, modes: Cap
         "sparse_kv_offload": bool(model.get("sparse_kv_offload")),
         "context_parallel": pcp > 1 or dcp > 1,
         "context_parallel_supported": (pcp == 1 or not model.get("has_gdn")) and (
-            dcp == 1 or (dcp <= tp * pcp and (mla or bool(model.get("gqa_dcp_supported")))
+            dcp == 1 or (dcp <= tp and (mla or sparse)
                          and policy.kv_cache.kvpp_group_size == 1 and not model.get("has_engram"))),
         "recover_state": policy.speculative.recover_recurrent_state_enabled,
         "recover_state_supported": policy.speculative.num_speculative_tokens > 0 and pp == dcp == 1
         and bool((model.get("has_gdn") and pcp == 1) or model.get("has_kda")),
         "force_eplb": bool(model.get("force_eplb")),
-        "force_eplb_supported": force_eplb_mode(arch, moe=moe, sp=sp, tp=tp, dp=dp, ep=ep, dcp=dcp).present,
+        "force_eplb_supported": force_eplb_mode(
+            arch, moe=moe, sp=sp, tp=tp, dp=dp, ep=ep, dcp=dcp, pcp=pcp, expert_tp=expert_tp,
+        ).present,
         "eplb": policy.expert_placement.enable_dynamic_rebalance,
         "quantized_allreduce_supported": qar is not None and (
             (qar.format_id.lower() in {"int8", "w8a8"} and ((arch == "A2" and 2 <= tp <= 8) or
@@ -252,19 +277,12 @@ def eligible_qwen4_exp_builders(layers: Iterable[LayerPlan]) -> bool:
     return any(map(qsa, inventory)) and all(layer.attention == "gdn" or qsa(layer) for layer in inventory)
 
 
-def force_eplb_mode(arch: str, *, moe: bool, sp: bool, tp: int, dp: int, ep: int, dcp: int) -> Slot[str]:
-    if not moe or min(tp, dp) <= 0 or dcp != 1 or ep < 2 or (tp * dp) % ep:
-        return EMPTY_SLOT
-    if arch.upper() == "A3" or (arch.upper() == "A2" and tp == 1 and dp == ep and not sp):
-        return Slot.of("dp_ep")
-    if arch.upper() == "A5" and ep % tp == 0:
-        if sp and tp > 1:
-            return Slot.of("sp_mc2")
-        if dp == 1 and ep == tp:
-            return Slot.of("mc2_tp")
-        if dp > 1:
-            return Slot.of("dp_ep")
-    return EMPTY_SLOT
+def force_eplb_mode(
+    arch: str, *, moe: bool, sp: bool, tp: int, dp: int, ep: int, dcp: int, pcp: int = 1,
+    expert_tp: int = 1,
+) -> Slot[str]:
+    mode = qualified_force_eplb_mode(arch, moe, sp, tp, dp, ep, dcp, pcp, expert_tp=expert_tp)
+    return EMPTY_SLOT if mode == "off" else Slot.of(mode)
 
 
 def capture_modes(capture: CaptureBoundaryPolicy, *, eager: bool = False) -> CaptureModes:

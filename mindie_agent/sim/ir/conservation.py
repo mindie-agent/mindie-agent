@@ -26,6 +26,7 @@ from .bindings import (
     CanonicalValueEncoder,
     DTypeCode,
     ModelingError,
+    _require_dtype_code,
     canonical_sha256,
 )
 from .bindings import (
@@ -58,6 +59,7 @@ from .bindings import (
 from .bindings import (
     ValidatedDomainId as ValidatedDomainId,
 )
+from .leaf_linkage import StorageFormat
 from .logical_graph import (
     LogicalModelGraph,
     LogicalNodeKey,
@@ -65,10 +67,17 @@ from .logical_graph import (
     call_exit_id,
 )
 from .logical_graph import StateObligationPlane as StateObligationPlane
+from .op_enums import ExecutionPhase
 from .op_semantics import RecurrentSemantics
+from .subgraph_conservation import SubgraphDemandLedger
 from .total_values import EMPTY_SLOT, JsonObject, Slot
 
 ObligationKind = Literal["weight", "bias", "scale", "kv_state_write", "recurrent_state_write", "commit_output"]
+StepBoundaryPhase: TypeAlias = ExecutionPhase | Literal["checkpoint"]
+StepBoundaryScope: TypeAlias = Literal["model", "body", "subgraph"]
+StepComponent: TypeAlias = Literal["target", "draft_mtp", "draft_eagle3", "vision_encoder", "dit_backbone"]
+ObligationScope: TypeAlias = StepComponent | Literal["synthetic_micro_graph", "draft", "vision", "projector", "body", "model"]
+CutTensorLayout: TypeAlias = StorageFormat | Literal["nd", "nz"]
 _EntryTuple = tuple[str, tuple[int, ...], tuple[int, ...], str, str, ObligationKind, str, tuple[int, int]]
 
 
@@ -76,11 +85,11 @@ _EntryTuple = tuple[str, tuple[int, ...], tuple[int, ...], str, str, ObligationK
 class StepBoundary:
     """Request geometry and declared outputs for the source obligations."""
 
-    phase: str
+    phase: StepBoundaryPhase
     tokens: int
     context: int
     sequences: int
-    scope: str
+    scope: StepBoundaryScope
     commit_outputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -107,7 +116,7 @@ class StepBoundary:
 class SourceObligationEntry:
     """A source parameter, state write, or committed output at its native coordinates."""
 
-    scope: str
+    scope: ObligationScope
     layer_idx: Slot[int]
     expert_idx: Slot[int]
     role: str
@@ -137,9 +146,6 @@ class SourceObligationEntry:
             "raw_tag": encode(self.raw_tag),
             "version_transition": encode(self.version_transition),
         }
-
-
-StepComponent: TypeAlias = Literal["target", "draft_mtp", "draft_eagle3", "vision_encoder", "dit_backbone"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +191,7 @@ class CutTensorContract:
     cut_port: PortName
     dtype: DTypeCode
     shape: tuple[int, ...]
-    layout: str
+    layout: CutTensorLayout
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -279,6 +285,7 @@ class SourceObligationLedger:
     state_transitions: tuple[StateTransitionObligation, ...] = ()
     published_exits: tuple[PublishedExitObligation, ...] = ()
     formal_boundary: Slot[StepBoundaryContract] = EMPTY_SLOT
+    subgraph_demand: Slot[SubgraphDemandLedger] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -290,6 +297,7 @@ class SourceObligationLedger:
             "state_transitions": encode(self.state_transitions),
             "published_exits": encode(self.published_exits),
             "formal_boundary": encode(self.formal_boundary),
+            "subgraph_demand": encode(self.subgraph_demand),
         }
 
     def verify_bijection(
@@ -313,18 +321,22 @@ def derive_source_obligation_ledger(
     parameter_entries: Sequence[SourceObligationEntry],
     *,
     state_writes: Sequence[SourceObligationEntry] = (),
+    subgraph_demand: Slot[SubgraphDemandLedger] = EMPTY_SLOT,
 ) -> SourceObligationLedger:
     """Hash the boundary and source entries independently of the compiled graph."""
     entries = tuple(sorted((*parameter_entries, *state_writes), key=SourceObligationEntry.sort_key))
-    digest = canonical_sha256({
+    fields = {
         "checkpoint_id": checkpoint_id,
         "boundary": (
             boundary.phase, boundary.tokens, boundary.context, boundary.sequences,
             boundary.scope, boundary.commit_outputs,
         ),
         "entries": tuple(entry.to_canonical_tuple() for entry in entries),
-    })
-    return SourceObligationLedger(checkpoint_id, boundary, entries, digest)
+    }
+    digest = canonical_sha256({**fields, "subgraph_demand": subgraph_demand} if subgraph_demand.present else fields)
+    return SourceObligationLedger(
+        checkpoint_id, boundary, entries, digest, subgraph_demand=subgraph_demand,
+    )
 
 
 __all__ = (
@@ -342,7 +354,10 @@ class LogicalPortEdge:
     producer_port: PortName
     consumer_op_id: NodeId
     consumer_port: PortName
-    dtype: str
+    dtype: DTypeCode
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "logical_port_edge_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -400,6 +415,20 @@ _STATE_ROOT_PLANE_BY_KIND: MappingProxyType[str, StateObligationPlane] = Mapping
     "recover_ssm": "ssm",
     "offload_tier_write": "offload_tier",
 })
+
+DSA_INDEX_CARRY = "dsa_index_carry"
+
+
+def is_dsa_index_carry(node: LogicalOpNode) -> bool:
+    attrs = node.logical_attrs
+    return (
+        node.semantic_kind == "view"
+        and attrs.source_recipe.value_or("") == DSA_INDEX_CARRY
+        and attrs.cache_kind.text_or("") == "index_store"
+        and attrs.abi.present and attrs.abi.value.valid_store_rows == Slot.of(0)
+    )
+
+
 def logical_state_planes(node: LogicalOpNode) -> tuple[StateObligationPlane, ...]:
     """Recognize state effects by their typed frontend declaration."""
     if plane := _STATE_ROOT_PLANE_BY_KIND.get(node.semantic_kind):
@@ -423,7 +452,8 @@ def logical_state_planes(node: LogicalOpNode) -> tuple[StateObligationPlane, ...
         return ("conv",)
     if cache in {"mla", "latent", "swa"} or node.semantic_kind == "mla_prolog":
         return ("local_window_kv", "kv_latent")
-    if cache == "index_store" or node.semantic_kind == "kv_cache_write":
+    if (is_dsa_index_carry(node) or (cache == "index_store" and node.semantic_kind != "view")
+            or node.semantic_kind == "kv_cache_write"):
         return ("dsa_index",)
     if source_recipe in {"compress_pool", "index_compress_pool", "short_convolution", "ple_conv"} or node.semantic_kind in {
         "short_convolution", "causal_conv1d_fn", "conv1d",
@@ -438,8 +468,19 @@ def logical_state_planes(node: LogicalOpNode) -> tuple[StateObligationPlane, ...
 
 
 def _state_root(rank: int, node: LogicalOpNode, transition: StateTransitionObligation) -> bool:
-    return (rank == transition.replica and node.native_layer_id.value_or(node.layer_idx)
-            == transition.owner_native_layer_id and transition.plane_kind in logical_state_planes(node))
+    native = node.native_layer_id.value_or(node.layer_idx)
+    if (rank != transition.replica or native != transition.owner_native_layer_id
+            or transition.plane_kind not in logical_state_planes(node)):
+        return False
+    if not is_dsa_index_carry(node):
+        return True
+    return transition.invocation_write_bytes == 0 and any(
+        row.binding.source_kind == "state_plane"
+        and row.binding.plane_kind == "dsa_index"
+        and row.binding.source_id.value.endswith(f".replica{rank}.layer{native}.dsa_index")
+        and row.binding.read_version == transition.version_from
+        for row in node.source_bindings
+    )
 
 
 def _kv_port_plane(port: str) -> str:
@@ -616,9 +657,10 @@ def admit_logical_graph(
                 state_owners[key[0], node.native_layer_id.value_or(node.layer_idx), plane].append(key)
         for transition in graph_state_transitions:
             owners = state_owners.get((transition.replica, transition.owner_native_layer_id, transition.plane_kind))
-            if not owners:
+            valid_owners = tuple(key for key in owners or () if _state_root(key[0], nodes[key], transition))
+            if not valid_owners:
                 raise ModelingError(f"missing_state_transition_root:{transition}")
-            roots.update(owners)
+            roots.update(valid_owners)
 
     live: set[LogicalNodeKey] = set()
     pending = list(roots)

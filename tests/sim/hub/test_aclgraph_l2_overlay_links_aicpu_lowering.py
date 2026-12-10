@@ -13,6 +13,8 @@
 from dataclasses import replace
 
 import pytest
+from _support.kernel_invocation import seal_kernel_probe
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import (
     _cohort_engine,
@@ -51,6 +53,9 @@ from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+_DEFAULT_SUBMISSION = SubmissionPolicy()
+
 
 def _op(name, rank=0, replica=0, **changes):
     abi = ResolvedAbiCapability("gemm", "aclnnMm", True, Slot(), "aclnn", "caller", Slot())
@@ -60,12 +65,13 @@ def _op(name, rank=0, replica=0, **changes):
     ), **changes)
 
 
-def _plan(hw, *ops):
+def _plan(hw, *ops, submission=_DEFAULT_SUBMISSION):
     by_rank = {}
     for op in ops:
         by_rank.setdefault(op.occurrence_key[2], []).append(op)
-    return PhysicalKernelPlan("logical", hw, "test", "rewrite",
+    plan = PhysicalKernelPlan("logical", hw, "test", "rewrite",
                               tuple((rank, tuple(kernels)) for rank, kernels in sorted(by_rank.items())), (), ())
+    return seal_kernel_probe(plan, submission=submission)
 
 
 def _lower(work, core="AIC"):
@@ -84,9 +90,9 @@ def _lower(work, core="AIC"):
 
 @pytest.fixture
 def symmetric_tp4():
-    case = compose_case("qwen3-32b", "A5", tp=4, num_devices=4, layers=1, prompt_tokens=128, output_tokens=4)
+    case = compose_case("qwen3-32b", "A5", admission_mode=_PROBE, tp=4, num_devices=4, layers=1, prompt_tokens=128, output_tokens=4)
     spine = CanonicalOriginSpine(parse_case(case))
-    request = StepRequest("decode", context=128, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, context=128, scope="model")
     environment = spine.resolve_environment(request)
     invocation = spine.resolve_invocation(request, environment=environment)
     return spine, spine.compile_physical_plan(invocation.program, invocation)
@@ -99,8 +105,8 @@ def test_aicpu_uses_physical_die_and_completes_at_one_core_rate():
     lower = _lower(work, "AICPU")
     engine, _, _ = _cohort_engine(hw, {}, {0: 4, 1: 6}, {})
     submission = SubmissionPolicy(device_only=True)
-    a = submit_iteration_plan(_plan(hw, first), (first,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 4}), namespace="p:", submission=submission)
-    b = submit_iteration_plan(_plan(hw, second), (second,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 6}), namespace="d:", submission=submission)
+    a = submit_iteration_plan(_plan(hw, first, submission=submission), (first,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 4}), namespace="p:")
+    b = submit_iteration_plan(_plan(hw, second, submission=submission), (second,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 6}), namespace="d:")
     engine.advance()
     assert tuple(event.time for iteration in (a, b) for event in iteration.completion.values()) == (0.008, 0.008)
     assert engine.serviced["die:4:aicpu"] == engine.serviced["die:6:aicpu"] == 0.008
@@ -134,8 +140,8 @@ def test_shared_engine_keeps_stars_fifo_across_iterations():
     engine, _, _ = _cohort_engine(hw, {}, {0: 4}, {})
     submission = SubmissionPolicy(device_only=True)
     iterations = [
-        submit_iteration_plan(_plan(hw, op), (op,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 4}),
-                              namespace=f"{iteration}:", submission=submission)
+        submit_iteration_plan(_plan(hw, op, submission=submission), (op,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 4}),
+                              namespace=f"{iteration}:")
         for iteration in range(3)
     ]
     engine.advance()
@@ -170,7 +176,7 @@ def test_leaf_only_wire_bytes_provision_physical_fabric():
     names = {name for name, amount in scheduled.engine.serviced.items() if amount}
     assert any(name.startswith(("hccs_port:", "sio_link:", "switch_rail:")) for name in names)
     assert "link" not in scheduled.engine.resources
-    assert all(isinstance(term.port, FabricPortKey)
+    assert all(term.fabric.present and isinstance(term.fabric.value.port, FabricPortKey)
                for stage, _ in scheduled.leaves[(0, "gather")].source.stage_runs() for term in stage.work.extended)
 
 
@@ -207,12 +213,10 @@ def test_piecewise_explicit_segment_seals_once_per_graph():
 def test_piecewise_sync_charges_once_per_graph(device_only, overhead_us):
     hw = resolve_hardware_env("Ascend910_9382")
     kernels = tuple(_op(name, capture_mode="aclgraph_piecewise") for name in ("first", "second"))
-    plan = _plan(hw, *kernels)
     lower = _lower(ResourceWorkTerms(aicpu_ms=0.001), "AICPU")
-    baseline = build_typed_replay(plan, kernels, lower, submission=SubmissionPolicy(device_only=device_only))
-    replay = build_typed_replay(plan, kernels, lower, submission=SubmissionPolicy(
-        device_only=device_only, piecewise_sync_ms=5.0,
-    ))
+    baseline = build_typed_replay(_plan(hw, *kernels, submission=SubmissionPolicy(device_only=device_only)), kernels, lower)
+    synchronized = _plan(hw, *kernels, submission=SubmissionPolicy(device_only=device_only, piecewise_sync_ms=5.0))
+    replay = build_typed_replay(synchronized, kernels, lower)
     assert replay.capture.graph_replay_count == 1
     assert replay.host_dispatch_work_us - baseline.host_dispatch_work_us == pytest.approx(overhead_us)
     assert replay.duration_us - baseline.duration_us == pytest.approx(overhead_us)
@@ -230,12 +234,16 @@ def test_step_conservation_at_half_nanosecond(symmetric_tp4):
     spine, step_plan = symmetric_tp4
     envelope = step_plan.execution_envelope.value
     schedule = replace(envelope.runner_schedule, runner_io=False, submission=SubmissionScheduleSpec(device_only=True))
-    op = next(kernel for _, kernels in step_plan.kernels_by_rank for kernel in kernels
-              if isinstance(kernel.spec, MatrixKernelSpec))
-    op = replace(op, capture_mode="eager", data_deps=(), control_deps=(), input_ports=())
+    work = ResourceWorkTerms(aicpu_ms=0.0002295)
+    matrix = next(kernel for _, kernels in step_plan.kernels_by_rank for kernel in kernels
+                  if isinstance(kernel.spec, MatrixKernelSpec))
+    op = replace(matrix, spec=MatrixKernelSpec(), declared_work=work, capture_mode="eager",
+                 data_deps=(), control_deps=(), input_ports=(), output_ports=())
     plan = _plan(step_plan.hardware_env, op)
-    lower = _lower(ResourceWorkTerms(aicpu_ms=0.0002295), "AICPU")
-    envelope = replace(envelope, runner_schedule=schedule, logical_roots=((op.occurrence_key[0], op.occurrence_key[-1]),))
+    lower = _lower(work, "AICPU")
+    envelope = replace(envelope, runner_schedule=schedule, logical_roots=((op.occurrence_key[0], op.occurrence_key[-1]),),
+                       subgraph_demand_sha256=plan.execution_envelope.value.subgraph_demand_sha256,
+                       pre_contraction_demand_sha256=plan.execution_envelope.value.pre_contraction_demand_sha256)
     graph_sha = logical_boundary_sha256(envelope.logical_graph_payload_sha256, envelope.logical_roots)
     plan = replace(plan, logical_graph_sha256=graph_sha, replay_context=step_plan.replay_context,
                    execution_envelope=Slot.of(envelope.with_port_bindings(

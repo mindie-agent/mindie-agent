@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from . import op_enums
+from .affine_legalize import AffinePortRealization
 from .bindings import (
     CanonicalBytesEncoder,
     CanonicalValueEncoder,
@@ -351,6 +352,7 @@ class OpPortContract:
     input_port_versions: tuple[TensorGeometry, ...] = ()
     output_port_aliases: tuple[TensorGeometry, ...] = ()
     producer_link: Slot[PortBindingRecord] = EMPTY_SLOT
+    affine_realizations: tuple[AffinePortRealization, ...] = ()
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -381,6 +383,7 @@ class OpPortContract:
             "vision_slice_start": encode(self.vision_slice_start), "outputs": encode(self.outputs),
             "kv_ports": encode(self.kv_ports), "request_shapes": encode(self.request_shapes),
             "packed_projection_slices": encode(self.packed_projection_slices),
+            "affine_realizations": encode(self.affine_realizations),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -395,7 +398,7 @@ class OpPortContract:
             wire(self.native_tensor_views), wire(self.tensor_inputs), wire(self.tensor_outputs), wire(self.source_views),
             wire(self.compact_indices_shape), wire(self.input_shape), wire(self.output_shape), wire(self.vision_slice_shape),
             wire(self.vision_slice_start), wire(self.outputs), wire(self.kv_ports), wire(self.request_shapes),
-            wire(self.packed_projection_slices),
+            wire(self.packed_projection_slices), wire(self.affine_realizations),
         )
 
 EMPTY_OP_PORT_CONTRACT = OpPortContract()
@@ -642,9 +645,10 @@ class PeerTraffic:
 
 
 @dataclass(frozen=True, slots=True)
-class FusedExpertTransportGeometry(MoeTransportGeometry):
+class FusedExpertTransportGeometry:
     """Fused expert routing's two directed exchanges and expert matrix geometry."""
 
+    base: MoeTransportGeometry = MoeTransportGeometry()
     intermediate: int = 0
     shared_intermediate: int = 0
     routed_rows: float = 0
@@ -656,9 +660,16 @@ class FusedExpertTransportGeometry(MoeTransportGeometry):
     gmm2_msd_w4a8: bool = False
     abi_variant_extension: bool = False
 
+    def projection_flops(self, width: int, *, ungated: bool, mode_one: bool) -> float:
+        up = self.intermediate if ungated and mode_one else 2 * self.intermediate
+        down = 2 * self.intermediate if ungated and not mode_one else self.intermediate
+        routed = self.routed_rows * (up * (1 + self.gmm1_msd_w4a8) + down * (1 + self.gmm2_msd_w4a8))
+        shared = self.base.logical_rows.value_or(0) * self.shared_intermediate * (4 if ungated else 3)
+        return 2 * width * (routed + shared)
+
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
-            **MoeTransportGeometry.canonical_fields(self, encode),
+            "base": encode(self.base),
             "intermediate": encode(self.intermediate), "shared_intermediate": encode(self.shared_intermediate),
             "routed_rows": encode(self.routed_rows), "dispatch_link_bytes": encode(self.dispatch_link_bytes),
             "combine_link_bytes": encode(self.combine_link_bytes), "dispatch_traffic": encode(self.dispatch_traffic),

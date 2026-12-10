@@ -29,21 +29,25 @@ from typing import (
     TYPE_CHECKING,
     Literal,
     NotRequired,
-    Protocol,
     SupportsIndex,
     SupportsInt,
     TypedDict,
     TypeGuard,
     TypeVar,
-    runtime_checkable,
 )
 
 from mindie_agent.sim.catalog.projection_roles import tag_parameter_op
-from mindie_agent.sim.ir.bindings import domain_id_text
-from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
+from mindie_agent.sim.ir.bindings import DTypeCode, domain_id_text, parse_dtype_code
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
-from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTraffic, PeerTrafficRow
+from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec
+from mindie_agent.sim.ir.op_contracts import (
+    OpQuantContract,
+    OpShardingContract,
+    PeerTraffic,
+    PeerTrafficRow,
+)
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
+from mindie_agent.sim.ir.op_enums import OperandLayoutKind, parse_operand_layout_kind
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
     MatrixBackingDeclaration,
@@ -51,7 +55,7 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     OperandExecutionDeclaration,
     TransportExecutionDeclaration,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.features import _TRIGGERS, SERVICE_FAMILIES
 from mindie_agent.sim.prediction.results import _TransportRecord as _TransportRecord
 from mindie_agent.sim.prediction.results import _TransportValue as _TransportValue
@@ -74,9 +78,6 @@ from mindie_agent.sim.schema.parallel import (
     ReshardAction,
     TensorShardingSpec,
     derive_reshard,
-)
-from mindie_agent.sim.schema.parallel import (
-    MeshAxis as MeshAxis,
 )
 from mindie_agent.sim.schema.stack import CacheStateABI, RuntimeQuantPlan
 from mindie_agent.sim.schema.subgraphs import (
@@ -117,25 +118,42 @@ _GEMM_SHAPE_RANK = 3
 _MATRIX_2D_RANK = 2
 _PAIR_LEN = 2
 _BITS_PER_BYTE = 8
+_FP4_BITS = 4
+_FP16_BITS = 16
+_FP32_BITS = 32
 _MX_BLOCK_GROUP = 32
 _FRACTAL_NZ_M0 = 16
 _MAX_EXPLICIT_STRIDE_ROWS = 256
 _CEIL_EPS = 1e-12
-_COMPOSITE_MX_PAYLOAD_BYTES: Mapping[str, float] = MappingProxyType({
-    "mxfp8": 1.0,
-    "mx_fp8": 1.0,
-    "mxfp8_e4m3": 1.0,
-    "mxfp4": 0.5,
-    "mx_fp4": 0.5,
-    "mxfp4_e2m1": 0.5,
+_VALID_QUANT_PAYLOAD_BITS = frozenset({_FP4_BITS, _BITS_PER_BYTE, _FP16_BITS, _FP32_BITS})
+_VALID_QUANT_SCALE_BITS = frozenset({_BITS_PER_BYTE, _FP16_BITS, _FP32_BITS})
+_SCALE_PORT_NAMES = frozenset({
+    "scale", "scales", "x_scale", "input_scale", "activation_scales",
+    "output_scale", "output_scales", "scale_out", "scales_out",
 })
-_COMPOSITE_MX_PAYLOAD_BITS: Mapping[str, int] = MappingProxyType({
-    "mxfp8": 8,
-    "mx_fp8": 8,
-    "mxfp8_e4m3": 8,
-    "mxfp4": 4,
-    "mx_fp4": 4,
-    "mxfp4_e2m1": 4,
+_SCALE_FORMAT_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType({
+    "none": "",
+    "ue8m0": "fp8_e8m0",
+    "uint64": "int64",
+    "packed_int64_fp32": "int64",
+    "packed_uint64_fp32": "int64",
+})
+_COMPOSITE_MX_PAYLOAD_BYTES: Mapping[str, float] = MappingProxyType({
+    "mxfp8": 1.0, "mx_fp8": 1.0, "mxfp8_e4m3": 1.0,
+    "mxfp4": 0.5, "mx_fp4": 0.5, "mxfp4_e2m1": 0.5,
+})
+def _mx_quant_format(format_id: str, bits: int) -> QuantFormatSpec:
+    return QuantFormatSpec(
+        format_id=format_id, payload_bits=bits, activation_bits=bits,
+        scale_dtype=DTypeCode.FP8_E8M0, scale_elem_bits=_BITS_PER_BYTE, group_shape=(1, _MX_BLOCK_GROUP),
+    )
+
+
+_MXFP8_QUANT_FORMAT = _mx_quant_format("mxfp8", _BITS_PER_BYTE)
+_MXFP4_QUANT_FORMAT = _mx_quant_format("mxfp4", _FP4_BITS)
+_COMPOSITE_MX_QUANT_FORMATS: Mapping[str, QuantFormatSpec] = MappingProxyType({
+    "mxfp8": _MXFP8_QUANT_FORMAT, "mx_fp8": _MXFP8_QUANT_FORMAT, "mxfp8_e4m3": _MXFP8_QUANT_FORMAT,
+    "mxfp4": _MXFP4_QUANT_FORMAT, "mx_fp4": _MXFP4_QUANT_FORMAT, "mxfp4_e2m1": _MXFP4_QUANT_FORMAT,
 })
 _FRACTAL_NZ_C0_BY_BITS: Mapping[int, int] = MappingProxyType({32: 8, 16: 16, 8: 32, 4: 64})
 _KNOWN_STRIDED_LAYOUTS = frozenset({
@@ -147,7 +165,6 @@ _KNOWN_PACKED_SUBBYTE_LAYOUTS = frozenset({
     "mxfp8", "mx_fp8", "mxfp8_e4m3", "packed_subbyte",
 })
 _KNOWN_NZ_LAYOUT_PREFIXES = ("nz", "fractal_nz", "fractal")
-_WEIGHT_ID_KEYS = ("weight_allocation_id", "allocation_id")
 _SPEC_CONTROL_FAMILIES = frozenset({"acceptance", "token_commit", "recover_ssm"})
 _SPEC_COMMIT_STAGES = frozenset({"commit_intent", "commit", "state_publish", "plan", "conv_compact"})
 _MOE_SIGNAL_FAMILIES = frozenset({
@@ -195,9 +212,7 @@ _SLOT_PREFERRED_REGIONS: Mapping[StateSlotKind, tuple[SemanticRegionKind, ...]] 
     "recover_ssm_ring": ("speculative_control", "linear_attention", "softmax_attention"),
     "stateless_dit": ("dit_denoise", "softmax_attention", "linear_projection"),
 })
-_LOCAL_TP_AXES = frozenset({
-    "etp", "tp_x_pcp", "local_tp",
-})
+_LOCAL_TP_AXES = frozenset({"etp", "tp_x_pcp", "local_tp"})
 _DCP_SUB_AXES = frozenset({"dcp_tp", "dcp_pcp", "dcp_dp", "dcp_a2a"})
 _CP_AXES = frozenset({"cp", *_DCP_SUB_AXES})
 
@@ -281,76 +296,179 @@ def _resolve_mesh_axis_and_width(
         return ("pcp" if use_pcp else "dcp"), max(1, width)
     mesh = axis if _is_mesh_axis_name(axis) else "tp"
     default_widths = {
-        "dp": int(parallel.dp),
-        "pp": int(parallel.pp),
-        "tp": int(parallel.tp),
-        "pcp": int(parallel.pcp),
-        "dcp": int(parallel.dcp),
-        "ep": int(parallel.ep),
-        "local_tp": int(parallel.tp),
-        "replicated": 1,
+        "dp": int(parallel.dp), "pp": int(parallel.pp), "tp": int(parallel.tp),
+        "pcp": int(parallel.pcp), "dcp": int(parallel.dcp), "ep": int(parallel.ep),
+        "local_tp": int(parallel.tp), "replicated": 1,
     }
     return mesh, max(1, explicit_w or default_widths[mesh])
 
 
-def _resolve_collective_dtype_token(op: OpSpec) -> str:
-    """Resolve raw collective wire dtype token."""
-    return _require_port_dtype(
-        op.dtype or (op.quant.payload_dtype.value.value if op.quant.payload_dtype.present else "")
-        or op.quant.output_format.text_or("")
-        or (op.quant.comm_dtype.value.value if op.quant.comm_dtype.present else ""),
-        f"collective_payload_dtype_required:{op.op_id}",
+def _is_collective_op(op: OpSpec) -> bool:
+    return op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier")
+
+
+def _payload_elem_bytes(dtype_str: str) -> float:
+    norm = dtype_str.strip().lower()
+    if norm in _COMPOSITE_MX_PAYLOAD_BYTES:
+        return _COMPOSITE_MX_PAYLOAD_BYTES[norm]
+    return float(dtype_bytes(dtype_str))
+
+
+def _scale_dtype_text(quant: OpQuantContract, port: TensorGeometry | None = None) -> str:
+    if port is not None and port.dtype.present:
+        raw = port.dtype.value.value
+    elif quant.scale_dtype.present:
+        raw = quant.scale_dtype.value.value
+    else:
+        raw = quant.activation_scale_format.text_or("")
+    norm = raw.strip().lower()
+    if norm in _SCALE_FORMAT_DTYPE_ALIASES:
+        return _SCALE_FORMAT_DTYPE_ALIASES[norm]
+    return raw
+
+
+def _layout_wire_shape(layout: TensorLayoutDeclaration) -> tuple[int, ...]:
+    slot = layout.storage_shape if (layout.storage_shape.present and layout.storage_shape.value) else layout.shape
+    return tuple(max(0, dim) for dim in slot.value) if (slot.present and slot.value) else ()
+
+
+def _geometry_shape(port: TensorGeometry) -> tuple[int, ...]:
+    wire = _layout_wire_shape(port.layout.value) if port.layout.present else ()
+    if wire:
+        return wire
+    return tuple(max(0, dim) for dim in port.shape.value) if (port.shape.present and port.shape.value) else ()
+
+
+def _primary_tensor_port(ports: Sequence[TensorGeometry]) -> TensorGeometry | None:
+    non_scale = next((p for p in ports if p.port.value not in _SCALE_PORT_NAMES and _geometry_shape(p)), None)
+    if non_scale is not None:
+        return non_scale
+    any_shaped = next((p for p in ports if _geometry_shape(p)), None)
+    return any_shaped if any_shaped is not None else (ports[0] if ports else None)
+
+
+def _paired_scale_port(
+    op: OpSpec, *, prefer_outputs: bool = False,
+) -> tuple[TensorGeometry, TensorGeometry] | None:
+    """Return ``(payload_port, scale_port)`` when typed ports declare an explicit SSA scale tensor."""
+    groups = (
+        (op.ports.tensor_outputs, op.ports.tensor_inputs)
+        if prefer_outputs else (op.ports.tensor_inputs, op.ports.tensor_outputs)
     )
+    for group in groups:
+        if len(group) < _PAIR_LEN:
+            continue
+        payload = next((p for p in group if p.port.value not in _SCALE_PORT_NAMES), None)
+        scale = next((p for p in group if p.port.value in _SCALE_PORT_NAMES and _geometry_shape(p)), None)
+        if payload is not None and scale is not None:
+            return payload, scale
+    return None
+
+
+def _typed_port_shape(
+    ports: Sequence[TensorGeometry],
+    layout: Slot[TensorLayoutDeclaration],
+    legacy: Slot[tuple[int, ...]],
+) -> tuple[int, ...]:
+    """Read primary shape from typed ``TensorGeometry`` / layout before legacy ``input_shape``/``output_shape``."""
+    primary = _primary_tensor_port(ports)
+    if primary is not None:
+        shape = _geometry_shape(primary)
+        if shape:
+            return shape
+    if layout.present:
+        shape = _layout_wire_shape(layout.value)
+        if shape:
+            return shape
+    return tuple(max(0, dim) for dim in legacy.value) if (legacy.present and legacy.value) else ()
+
+
+def _resolve_collective_dtype_token(op: OpSpec) -> str:
+    """Resolve raw collective wire dtype token, preferring explicit SSA payload port dtypes."""
+    paired = _paired_scale_port(op, prefer_outputs=op.family == "allgather")
+    if paired is not None and paired[0].dtype.present:
+        return _require_port_dtype(paired[0].dtype.value.value, f"collective_payload_dtype_required:{op.op_id}")
+    raw = op.dtype
+    if not raw:
+        primary = _primary_tensor_port(op.ports.tensor_outputs if op.ports.tensor_outputs else op.ports.tensor_inputs)
+        if primary is not None and primary.dtype.present:
+            raw = primary.dtype.value.value
+    if not raw and op.quant.payload_dtype.present:
+        raw = op.quant.payload_dtype.value.value
+    if not raw:
+        raw = op.quant.output_format.text_or("")
+    if not raw and op.quant.comm_dtype.present:
+        raw = op.quant.comm_dtype.value.value
+    return _require_port_dtype(raw, f"collective_payload_dtype_required:{op.op_id}")
 
 
 def _resolve_collective_elem_bytes(op: OpSpec) -> float:
     """Resolve exact wire element width (preserving FP4 ``0.5`` and byte-shaped CP ops)."""
-    raw_dtype = _resolve_collective_dtype_token(op)
-    if raw_dtype in _COMPOSITE_MX_PAYLOAD_BYTES:
-        return _COMPOSITE_MX_PAYLOAD_BYTES[raw_dtype]
-    return float(dtype_bytes(raw_dtype))
+    return _payload_elem_bytes(_resolve_collective_dtype_token(op))
 
 
 def _resolve_collective_shape(op: OpSpec, width: int) -> tuple[int, ...]:
-    """Resolve global activation shape for a collective occurrence without K-fold or 1/TP distortion."""
-    raw = tuple(max(0, int(d)) for d in (op.local_shape or op.semantic_shape or ()))
+    """Resolve global activation shape for a collective occurrence, preferring typed SSA port geometry."""
+    raw = tuple(max(0, int(d)) for d in (op.local_shape if op.local_shape else op.semantic_shape))
     if op.family == "matmul_reduce_scatter":
-        in_shape = op.ports.input_shape.value_or(())
-        if isinstance(in_shape, (tuple, list)) and len(in_shape) == _MATRIX_2D_RANK:
-            return tuple(max(0, _field_int(d)) for d in in_shape)
+        if op.ports.input_shape.present and len(op.ports.input_shape.value) == _MATRIX_2D_RANK:
+            return tuple(max(0, dim) for dim in op.ports.input_shape.value)
         if len(raw) >= _GEMM_SHAPE_RANK:
             return (raw[0], raw[1])
-        return raw
+        if raw:
+            return raw
+        typed_out = _typed_port_shape(op.ports.tensor_outputs, op.ports.output_layout, op.ports.output_shape)
+        return (typed_out[0] * width, *typed_out[1:]) if (typed_out and width > 1) else typed_out
     if op.family in {"allgather_matmul", "all_gather_matmul"}:
-        if len(raw) >= _GEMM_SHAPE_RANK:
-            return (raw[0], raw[2])
-        return raw
+        return (raw[0], raw[2]) if len(raw) >= _GEMM_SHAPE_RANK else raw
     if op.family == "reduce_scatter":
-        in_shape = op.ports.input_shape.value_or(())
-        if isinstance(in_shape, (tuple, list)) and in_shape:
-            return tuple(max(0, _field_int(d)) for d in in_shape)
+        typed_in = _typed_port_shape(op.ports.tensor_inputs, op.ports.source_layout, op.ports.input_shape)
+        if typed_in:
+            return typed_in
         if raw and width > 1 and (
             op.sharding.local_tp_applied.value_or(False) or op.sharding.sequence_parallel.present
         ):
             return (raw[0] * width, *raw[1:])
-    if op.family == "alltoall" and width > 1 and raw:
-        if (
-            op.recipe in {"dcp_output_lse_exchange", "dcp_output_alltoall"}
-        ):
+        return raw
+    if op.family == "allgather":
+        typed_out = _typed_port_shape(op.ports.tensor_outputs, op.ports.output_layout, op.ports.output_shape)
+        if typed_out:
+            return typed_out
+        if raw:
+            return raw
+        typed_in = _typed_port_shape(op.ports.tensor_inputs, op.ports.source_layout, op.ports.input_shape)
+        return (typed_in[0] * width, *typed_in[1:]) if (typed_in and width > 1) else ()
+    if op.family == "alltoall" and width > 1:
+        if op.recipe in {"dcp_output_lse_exchange", "dcp_output_alltoall"} and raw:
             if op.execution.memory.row_bytes.present:
                 eb = _resolve_collective_elem_bytes(op)
                 row_bytes = op.execution.memory.row_bytes.value
                 if eb > 0.0 and row_bytes % eb == 0:
                     return (width, width, *raw[:-1], int(row_bytes // eb))
             return (width, width, *raw)
-        if (
-            op.sharding.local_tp_applied.value_or(False)
-        ) and len(raw) == _MATRIX_2D_RANK:
+        in_port = _primary_tensor_port(op.ports.tensor_inputs)
+        if in_port is not None:
+            typed_in = _geometry_shape(in_port)
+            typed_out = _typed_port_shape(op.ports.tensor_outputs, op.ports.output_layout, op.ports.output_shape)
+            if (
+                len(typed_in) == _MATRIX_2D_RANK
+                and len(typed_out) == _MATRIX_2D_RANK
+                and typed_in != typed_out
+                and (
+                    (typed_in[0] == width * typed_out[0] and typed_out[1] == width * typed_in[1])
+                    or (typed_out[0] == width * typed_in[0] and typed_in[1] == width * typed_out[1])
+                )
+            ):
+                return (max(typed_in[0], typed_out[0]), max(typed_in[1], typed_out[1]))
+        if op.sharding.local_tp_applied.value_or(False) and len(raw) == _MATRIX_2D_RANK:
             part = op.sharding.local_tp_partition.value_or("column")
             if part in {"group_pair_a", "row"} or op.op_id.endswith(":local_tp:exchange"):
                 return (raw[0], width * raw[1])
             return (width * raw[0], raw[1])
-    return raw
+    if raw:
+        return raw
+    typed_out = _typed_port_shape(op.ports.tensor_outputs, op.ports.output_layout, op.ports.output_shape)
+    return typed_out if typed_out else _typed_port_shape(op.ports.tensor_inputs, op.ports.source_layout, op.ports.input_shape)
 
 
 def _resolve_allgather_shard_dim(
@@ -361,15 +479,16 @@ def _resolve_allgather_shard_dim(
     ndim = len(shape)
     if ndim == 0:
         return None
-    in_s = op.ports.input_shape.value_or(())
-    out_s = op.ports.output_shape.value_or(())
-    if isinstance(in_s, (tuple, list)) and isinstance(out_s, (tuple, list)) and len(in_s) == len(out_s) == ndim:
-        grown = [idx for idx in range(ndim) if _field_int(out_s[idx]) > _field_int(in_s[idx])]
+    in_s = _typed_port_shape(op.ports.tensor_inputs, op.ports.source_layout, op.ports.input_shape)
+    out_s = _typed_port_shape(op.ports.tensor_outputs, op.ports.output_layout, op.ports.output_shape)
+    if not out_s:
+        out_s = shape
+    if len(in_s) == len(out_s) == ndim:
+        grown = [idx for idx in range(ndim) if out_s[idx] > in_s[idx]]
         if len(grown) == 1:
             return grown[0]
     if ndim >= _MATRIX_2D_RANK and (
-        op.recipe == "dcp_query_allgather"
-        or op.recipe == "draft_features_gather"
+        op.recipe in {"dcp_query_allgather", "draft_features_gather"}
         or op.op_id.endswith("logits_gather")
     ):
         return 1
@@ -440,7 +559,7 @@ def _parse_declared_group_ranks(op: OpSpec) -> tuple[int, ...]:
     raw = op.sharding.group_ranks or _collective_execution(op).explicit_group_ranks.value_or(())
     if any(type(r) is not int or r < 0 for r in raw):
         raise ModelingError(f"collective_group_ranks_invalid:{raw}")
-    ranks = tuple(_field_int(r) for r in raw)
+    ranks = tuple(raw)
     if len(set(ranks)) != len(ranks):
         raise ModelingError(f"collective_group_ranks_duplicate:{ranks}")
     return ranks
@@ -613,63 +732,64 @@ def _enrich_reshard_action(
     )
 
 
-def _combine_mx_reshard_actions(action: ReshardAction, s_act: ReshardAction, op_id: str) -> ReshardAction:
-    """Combine payload and MX scale ``ReshardAction``s without losing shards, local copies, or peer edges."""
-    total_b = action.directional_bytes_per_rank + s_act.directional_bytes_per_rank
-    combined_shards = (
-        tuple(p + s for p, s in zip(action.partition_shards, s_act.partition_shards, strict=True))
-        if (action.partition_shards and len(action.partition_shards) == len(s_act.partition_shards))
-        else ()
-    )
-    combined_local = (
-        tuple(p + s for p, s in zip(action.local_copy_bytes, s_act.local_copy_bytes, strict=True))
-        if (action.local_copy_bytes and len(action.local_copy_bytes) == len(s_act.local_copy_bytes))
-        else ()
-    )
-    combined_packed = (
-        (action.packed_bytes.value + s_act.packed_bytes.value)
-        if (action.packed_bytes.present and s_act.packed_bytes.present)
-        else None
-    )
-    combined_matrix: tuple[tuple[int, ...], ...] = ()
-    if action.peer_matrix_bytes and len(action.peer_matrix_bytes) == len(s_act.peer_matrix_bytes):
-        combined_matrix = tuple(
-            tuple(p + s for p, s in zip(p_row, s_row, strict=True))
-            for p_row, s_row in zip(action.peer_matrix_bytes, s_act.peer_matrix_bytes, strict=True)
-        )
-    edge_map: dict[tuple[int, int], int] = {}
-    for src_r, dst_r, nbytes in (*action.directed_peer_bytes, *s_act.directed_peer_bytes):
-        edge_map[(src_r, dst_r)] = edge_map.get((src_r, dst_r), 0) + nbytes
-    combined_edges = tuple((src_r, dst_r, nbytes) for (src_r, dst_r), nbytes in edge_map.items() if nbytes > 0)
-    return ReshardAction(
-        action.kind, action.axis, action.group_width, total_b,
-        action.irreducible and s_act.irreducible and total_b > 0,
-        action.reason, op_id=op_id,
-        group_ranks=action.group_ranks or s_act.group_ranks,
-        directed_peer_bytes=combined_edges,
-        packed_bytes=Slot.of(combined_packed) if combined_packed is not None else Slot(),
-        partition_shards=combined_shards,
-        local_copy_bytes=combined_local,
-        peer_matrix_bytes=combined_matrix,
-    )
+def _resolve_collective_quant_format(
+    op: OpSpec, shape: tuple[int, ...], payload_dtype: str,
+) -> QuantFormatSpec | None:
+    """Resolve single-source L0 ``QuantFormatSpec`` from explicit SSA scale ports or composite MX dtype."""
+    paired = _paired_scale_port(op, prefer_outputs=op.family == "allgather")
+    if paired is not None and shape:
+        payload_port, scale_port = paired
+        ref_shape = _geometry_shape(payload_port)
+        if not ref_shape:
+            ref_shape = shape
+        scale_shape = _geometry_shape(scale_port)
+        ndim = len(ref_shape)
+        if ndim >= 1 and scale_shape:
+            cols = ref_shape[-1]
+            payload_bits = (
+                _COMPOSITE_MX_QUANT_FORMATS[payload_dtype].payload_bits
+                if payload_dtype in _COMPOSITE_MX_QUANT_FORMATS else _elem_bits_for_dtype(payload_dtype)
+            )
+            scale_dt = (
+                scale_port.dtype.value if scale_port.dtype.present
+                else (op.quant.scale_dtype.value if op.quant.scale_dtype.present else DTypeCode.FP8_E8M0)
+            )
+            scale_bits = _elem_bits_for_dtype(scale_dt.value)
+            group_c: int | None = None
+            pack = 1
+            if len(scale_shape) == ndim - 1 and scale_shape == ref_shape[:-1]:
+                group_c = 0
+            elif len(scale_shape) >= ndim and scale_shape[:ndim - 1] == ref_shape[:-1]:
+                tail = scale_shape[ndim - 1:]
+                units = math.prod(tail)
+                if units == 1:
+                    group_c = 0
+                elif cols > 0 and units > 0:
+                    pack = tail[1] if (len(tail) == _PAIR_LEN and tail[1] > 1) else 1
+                    cand = (
+                        op.quant.scale_group.value if op.quant.scale_group.present
+                        else (cols // units if cols % units == 0 else math.ceil(cols / units))
+                    )
+                    if cand > 0 and ((math.ceil(cols / cand) + pack - 1) // pack) * pack == units:
+                        group_c = cand
+            if group_c is not None and payload_bits in _VALID_QUANT_PAYLOAD_BITS and scale_bits in _VALID_QUANT_SCALE_BITS:
+                return QuantFormatSpec(
+                    format_id=payload_dtype, payload_bits=payload_bits, activation_bits=payload_bits,
+                    scale_dtype=scale_dt, scale_elem_bits=scale_bits, group_shape=(1, group_c), scale_pack_multiple=pack,
+                )
+    if payload_dtype in _COMPOSITE_MX_QUANT_FORMATS:
+        return _COMPOSITE_MX_QUANT_FORMATS[payload_dtype]
+    return None
 
-
-_MX_GROUP_SIZE = 32
 
 _INT_ROW_TOL = 1e-9
-
 _STATISTICAL_TRAFFIC_MODELS = frozenset({
-    "probability_moments",
-    "declared_peer_expectation",
-    "conditional_source_destination_marginals",
-    "conditional_uniform_destination",
+    "probability_moments", "declared_peer_expectation",
+    "conditional_source_destination_marginals", "conditional_uniform_destination",
 })
-
 _REALIZED_ROUTING_BASES = frozenset({
-    "explicit_token_routing_integer",
-    "source_force_eplb_masked_integer_counts",
-    "exact_local",
-    "explicit_peer_counts",
+    "explicit_token_routing_integer", "source_force_eplb_masked_integer_counts",
+    "exact_local", "explicit_peer_counts",
 })
 
 
@@ -693,19 +813,6 @@ def _routing_peer_counts(op: OpSpec) -> tuple[tuple[tuple[int, ...], ...], int, 
     return tuple(tuple(row) for row in cells), _resolve_ep_source_rank(op, None), moe.routing_basis.text_or("explicit_token_routing_integer")
 
 
-@dataclass(frozen=True, slots=True)
-class _OrderedMoeRoute:
-    witnesses: tuple[TokenRouteWitness, ...]
-
-    def json_fields(self) -> dict[str, JsonValue]:
-        return {"ordered_routes": [project_json(witness) for witness in self.witnesses]}
-
-
-def _token_route_from_op(op: OpSpec) -> _OrderedMoeRoute | None:
-    route = op.execution.moe.routing_realization
-    return _OrderedMoeRoute(route.value.ordered_routes) if route.present and route.value.ordered_routes else None
-
-
 def _resolve_ep_width(op: OpSpec, parallel: ParallelSpec) -> int:
     return max(1, _transport(op).moe_ep_size.value_or(
         op.sharding.comm_group_size.value_or(op.sharding.ep.value_or(parallel.ep)),
@@ -715,31 +822,54 @@ def _resolve_ep_width(op: OpSpec, parallel: ParallelSpec) -> int:
 def _resolve_ep_payload_spec(
     op: OpSpec, *, shape: tuple[int, ...], is_combine: bool,
 ) -> tuple[float, int, float, int, int]:
-    """Resolve payload element width, scale geometry, and framed row bytes."""
-    quant = op.quant
-    moe = op.execution.moe
-    memory = op.execution.memory
-    route = moe.moe_route
+    """Resolve payload element width, scale geometry, and framed row bytes, preferring typed SSA ports."""
+    quant, memory, route = op.quant, op.execution.memory, op.execution.moe.moe_route
     frame = route.value.row_bytes.value_or(0) if route.present else 0
-    scale_op = op.recipe == "expert_scale_dispatch" or memory.payload_kind.text_or("") in {"block_scale", "row_scale"}
+    all_ports = (*op.ports.tensor_inputs, *op.ports.tensor_outputs)
+    scale_only = (
+        all_ports[0]
+        if all_ports and all(p.port.value in _SCALE_PORT_NAMES for p in all_ports)
+        else None
+    )
+    scale_op = (
+        op.recipe == "expert_scale_dispatch"
+        or memory.payload_kind.text_or("") in {"block_scale", "row_scale"}
+        or scale_only is not None
+    )
     dtype = quant.combine_dtype if is_combine and quant.combine_dtype.present else quant.payload_dtype
     if scale_op and not dtype.present:
         dtype = quant.scale_dtype
-    raw_dt = dtype.value.value if dtype.present else (
-        quant.dispatch_dtype.value.value if quant.dispatch_dtype.present and not is_combine else op.dtype
-    )
+    if scale_only is not None and scale_only.dtype.present:
+        raw_dt = scale_only.dtype.value.value
+    elif dtype.present:
+        raw_dt = dtype.value.value
+    elif quant.dispatch_dtype.present and not is_combine:
+        raw_dt = quant.dispatch_dtype.value.value
+    else:
+        raw_dt = op.dtype
     if scale_op:
-        return float(dtype_bytes(raw_dt)), math.prod(shape[1:]), 0.0, 0, frame
+        eff_shape = _geometry_shape(scale_only) if scale_only is not None else ()
+        return float(dtype_bytes(raw_dt)), math.prod((eff_shape if eff_shape else shape)[1:]), 0.0, 0, frame
+    paired = None if (is_combine or frame) else _paired_scale_port(op, prefer_outputs=True)
+    if paired is not None:
+        payload_port, scale_port = paired
+        p_shape, s_shape = _geometry_shape(payload_port), _geometry_shape(scale_port)
+        p_dt = payload_port.dtype.value.value if payload_port.dtype.present else raw_dt
+        width = op.execution.token_work.row_elements.value_or(p_shape[-1] if p_shape else (shape[-1] if shape else 0))
+        s_dt = _scale_dtype_text(quant, scale_port)
+        return _payload_elem_bytes(p_dt), max(0, width), (float(dtype_bytes(s_dt)) if s_dt else 1.0), (math.prod(s_shape[1:]) if s_shape else 0), frame
     width = op.execution.token_work.row_elements.value_or(shape[-1] if shape else 0)
-    mx = _COMPOSITE_MX_PAYLOAD_BYTES.get(raw_dt.strip().lower())
-    if mx is not None:
-        return mx, max(0, width), 1.0, math.ceil(width / max(1, quant.scale_group.value_or(_MX_GROUP_SIZE))), frame
+    if not is_combine and not frame and quant.activation_scale_shape.present and quant.activation_scale_shape.value:
+        s_dt = _scale_dtype_text(quant)
+        return _payload_elem_bytes(raw_dt), max(0, width), (float(dtype_bytes(s_dt)) if s_dt else 1.0), math.prod(quant.activation_scale_shape.value[1:]), frame
+    raw_norm = raw_dt.strip().lower()
+    if raw_norm in _COMPOSITE_MX_PAYLOAD_BYTES:
+        return _COMPOSITE_MX_PAYLOAD_BYTES[raw_norm], max(0, width), 1.0, math.ceil(width / max(1, quant.scale_group.value_or(_MX_BLOCK_GROUP))), frame
     payload_bytes = float(dtype_bytes(raw_dt))
     row_bytes = memory.row_bytes.value_or(memory.payload_row_bytes.value_or(0.0))
     if not is_combine and not frame and row_bytes > payload_bytes * width and width > 0:
-        scale_bytes = row_bytes - payload_bytes * width
         scale_width = float(dtype_bytes(quant.scale_dtype.value.value)) if quant.scale_dtype.present else 1.0
-        return payload_bytes, width, scale_width, round(scale_bytes / scale_width), frame
+        return payload_bytes, width, scale_width, round((row_bytes - payload_bytes * width) / scale_width), frame
     return payload_bytes, max(0, width), 0.0, 0, frame
 
 
@@ -841,6 +971,8 @@ def _extract_peer_route_evidence(
 
 
 def _reshard_from_active_uniform_bytes(
+    src: TensorShardingSpec,
+    dst: TensorShardingSpec,
     *,
     tensor_role: str,
     shape: tuple[int, ...],
@@ -852,34 +984,23 @@ def _reshard_from_active_uniform_bytes(
 ) -> ReshardAction:
     """Derive exact uniform EP ReshardAction for active routed bytes without padded-shape inflation."""
     uniform_rf = (ep_width - 1) / float(ep_width)
-    token_dim = 0 if shape else None
     if target_dir_bytes <= 0.0:
-        src0 = TensorShardingSpec(tensor_role, shape, (AxisPartition("token", "dp", ep_width, dim=Slot.of(token_dim) if token_dim is not None else Slot()),))
-        dst0 = TensorShardingSpec(tensor_role, shape, (AxisPartition("expert", "ep", ep_width, dim=Slot.of(token_dim) if token_dim is not None else Slot()),))
-        return derive_reshard(src0, dst0, elem_bytes=Slot.of(payload_eb), ep_remote_fraction=Slot.of(0.0), op_id=op_id)
-    if row_bytes > 0.0 and uniform_rf > 0.0:
+        return derive_reshard(src, dst, elem_bytes=Slot.of(payload_eb), ep_remote_fraction=Slot.of(0.0), op_id=op_id)
+    if row_bytes > 0.0 and uniform_rf > 0.0 and shape:
         active_rows_f = target_dir_bytes / (row_bytes * uniform_rf)
         active_rows_i = int(round(active_rows_f))
-        if (
-            active_rows_i > 0
-            and math.isclose(active_rows_f, float(active_rows_i), rel_tol=1e-9, abs_tol=_INT_ROW_TOL)
-            and shape
-        ):
+        if active_rows_i > 0 and math.isclose(active_rows_f, float(active_rows_i), rel_tol=1e-9, abs_tol=_INT_ROW_TOL):
             active_shape = (active_rows_i, *shape[1:])
             a_src = TensorShardingSpec(tensor_role, active_shape, (AxisPartition("token", "dp", ep_width, dim=Slot.of(0)),))
             a_dst = TensorShardingSpec(tensor_role, active_shape, (AxisPartition("expert", "ep", ep_width, dim=Slot.of(0)),))
             return derive_reshard(a_src, a_dst, elem_bytes=Slot.of(payload_eb), op_id=op_id)
-    src = TensorShardingSpec(tensor_role, shape, (AxisPartition("token", "dp", ep_width, dim=Slot.of(token_dim) if token_dim is not None else Slot()),))
-    dst = TensorShardingSpec(tensor_role, shape, (AxisPartition("expert", "ep", ep_width, dim=Slot.of(token_dim) if token_dim is not None else Slot()),))
     full_bytes = (float(shape[0]) * row_bytes) if (shape and row_bytes > 0.0) else 0.0
     if full_bytes > 0.0 and 0.0 < (target_dir_bytes / full_bytes) < 1.0:
         return derive_reshard(
             src, dst, elem_bytes=Slot.of(payload_eb),
-            ep_remote_fraction=Slot.of(target_dir_bytes / full_bytes),
-            op_id=op_id,
+            ep_remote_fraction=Slot.of(target_dir_bytes / full_bytes), op_id=op_id,
         )
-    dir_int = int(round(target_dir_bytes))
-    return ReshardAction("alltoall", "ep", ep_width, dir_int, False, "ep_active_uniform_traffic", op_id=op_id)
+    return ReshardAction("alltoall", "ep", ep_width, int(round(target_dir_bytes)), False, "ep_active_uniform_traffic", op_id=op_id)
 
 
 def _pack_exact_peer_rows(
@@ -974,7 +1095,7 @@ def project_ep_exchange_action(
         )
         if not shape_matches:
             return _reshard_from_active_uniform_bytes(
-                tensor_role=tensor_role, shape=shape, ep_width=ep_width,
+                src, dst, tensor_role=tensor_role, shape=shape, ep_width=ep_width,
                 target_dir_bytes=src_b, payload_eb=payload_eb, row_bytes=row_bytes,
                 op_id=op.op_id,
             )
@@ -1062,20 +1183,20 @@ def _reshard_for_collective_op(
         )
         if emitted_raw <= 0.0:
             action = derive_reshard(
-                spec, spec, elem_bytes=Slot.of(elem_bytes) if elem_bytes is not None else Slot(), pp_stage_delta=delta,
+                spec, spec, elem_bytes=Slot.of(elem_bytes), pp_stage_delta=delta,
                 remote_slice_shape=Slot.of((0,)), op_id=op.op_id,
-                source_stage=Slot.of(src_stage) if src_stage is not None else Slot(), destination_stage=Slot.of(dest) if dest is not None else Slot(),
+                source_stage=Slot.of(src_stage), destination_stage=Slot.of(dest),
             )
         elif shape and math.prod(shape) > 0:
             action = derive_reshard(
-                spec, spec, elem_bytes=Slot.of(elem_bytes) if elem_bytes is not None else Slot(), pp_stage_delta=delta, op_id=op.op_id,
-                source_stage=Slot.of(src_stage) if src_stage is not None else Slot(), destination_stage=Slot.of(dest) if dest is not None else Slot(),
+                spec, spec, elem_bytes=Slot.of(elem_bytes), pp_stage_delta=delta, op_id=op.op_id,
+                source_stage=Slot.of(src_stage), destination_stage=Slot.of(dest),
             )
         else:
             action = derive_reshard(
                 spec, spec, elem_bytes=Slot.of(1), pp_stage_delta=delta,
                 remote_slice_shape=Slot.of((int(math.ceil(emitted_raw - _CEIL_EPS)),)),
-                op_id=op.op_id, source_stage=Slot.of(src_stage) if src_stage is not None else Slot(), destination_stage=Slot.of(dest) if dest is not None else Slot(),
+                op_id=op.op_id, source_stage=Slot.of(src_stage), destination_stage=Slot.of(dest),
             )
         return _enrich_reshard_action(action, op, source_stage=src_stage, destination_stage=dest)
     raw_axis = _collective_axis(op, default="tp" if op.family == "tp_allreduce" else "")
@@ -1111,17 +1232,15 @@ def _reshard_for_collective_op(
         src = TensorShardingSpec(op.family, shape, (AxisPartition("src_shard", mesh_axis, width),), declared_ranks)
         dst = TensorShardingSpec(op.family, shape, (AxisPartition("dst_shard", mesh_axis, width),), declared_ranks)
     if emitted_raw <= 0.0:
-        action = derive_reshard(src, dst, elem_bytes=Slot.of(elem_bytes) if elem_bytes is not None else Slot(), remote_slice_shape=Slot.of((0,)), op_id=op.op_id)
+        action = derive_reshard(src, dst, elem_bytes=Slot.of(elem_bytes), remote_slice_shape=Slot.of((0,)), op_id=op.op_id)
         return _enrich_reshard_action(action, op)
     if shape and math.prod(shape) > 0:
-        action = derive_reshard(src, dst, elem_bytes=Slot.of(elem_bytes) if elem_bytes is not None else Slot(), op_id=op.op_id)
         raw_dt = _resolve_collective_dtype_token(op)
-        if raw_dt in _COMPOSITE_MX_PAYLOAD_BYTES:
-            scale_shape = (*shape[:-1], math.ceil(shape[-1] / _MX_BLOCK_GROUP))
-            s_src = TensorShardingSpec(op.family, scale_shape, src.axis_partitions, declared_ranks)
-            s_dst = TensorShardingSpec(op.family, scale_shape, dst.axis_partitions, declared_ranks)
-            s_act = derive_reshard(s_src, s_dst, elem_bytes=Slot.of(1), op_id=op.op_id)
-            action = _combine_mx_reshard_actions(action, s_act, op.op_id)
+        quant_format = _resolve_collective_quant_format(op, shape, raw_dt)
+        if quant_format is not None:
+            action = derive_reshard(src, dst, quant_format=Slot.of(quant_format), op_id=op.op_id)
+        else:
+            action = derive_reshard(src, dst, elem_bytes=Slot.of(elem_bytes), op_id=op.op_id)
         return _enrich_reshard_action(action, op)
     action = derive_reshard(
         src, dst, elem_bytes=Slot.of(1),
@@ -1140,7 +1259,7 @@ def project_rank_reshard_actions(
     """Project final rank-local per-occurrence ``ReshardAction``s keyed by ``op_id``."""
     actions: dict[str, ReshardAction] = {}
     for op in ops:
-        if op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier"):
+        if _is_collective_op(op):
             action = _reshard_for_collective_op(op, parallel, source_rank=source_rank)
             if action is not None:
                 actions[op.op_id] = action
@@ -1310,9 +1429,7 @@ def project_directed_transport_obligations(
         if op.family == "barrier":
             continue
         is_mega = op.execution.moe.megamoe_geometry.present
-        is_comm = (bound_plan is not None or is_mega or op.family in _COLLECTIVE_FAMILIES
-                   or op.link_bytes > 0.0)
-        if not is_comm:
+        if not (bound_plan is not None or is_mega or _is_collective_op(op)):
             continue
         src_stage = op.sharding.source_stage.value_or(op.stage)
         stage_ranks = topology.ranks(replica, src_stage)
@@ -1371,28 +1488,16 @@ def project_directed_transport_obligations(
             resolved_size = action.group_size
         receipt = (
             _transport_record(publish_evaluated_transport_receipt(
-                obligations,
-                op_id=op.op_id,
-                replica=int(replica),
-                stage=src_stage,
-                family=op.family,
-                group_axis=resolved_axis,
-                group_size=resolved_size,
+                obligations, op_id=op.op_id, replica=int(replica), stage=src_stage,
+                family=op.family, group_axis=resolved_axis, group_size=resolved_size,
             ))
             if obligations is not None else None
         )
         out[op.op_id] = {
-            "op_id": op.op_id,
-            "family": op.family,
-            "replica": int(replica),
-            "stage": src_stage,
-            "group_axis": resolved_axis,
-            "group_size": resolved_size,
-            "reshard": action,
-            "plan": plan,
+            "op_id": op.op_id, "family": op.family, "replica": int(replica), "stage": src_stage,
+            "group_axis": resolved_axis, "group_size": resolved_size, "reshard": action, "plan": plan,
             "lowered": tuple(g.lowered for g in plan.groups) if plan is not None else (),
-            "obligations": obligations,
-            "receipt": receipt,
+            "obligations": obligations, "receipt": receipt,
         }
         if memo_key is not None and receipt is not None and ep_projections is not None:
             ep_projections[memo_key] = out[op.op_id]
@@ -1506,7 +1611,8 @@ def _classify_op_region(
     role = op.execution.lowering.structure_role.text_or("")
     lkey = (op_scope, int(op.layer))
     style = attn_style.get(lkey, "gqa")
-    is_collective = op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier")
+    is_collective = _is_collective_op(op)
+    norm_sub = "hyper_connection" if op.family == "mhc" else ("attn_residual" if op.family == "attn_res_prefix" else "layernorm")
 
     if op_scope == "vision":
         return ("reshard_collective" if is_collective else "vision_projector", "mm_encoder_projector", "vision")
@@ -1535,15 +1641,13 @@ def _classify_op_region(
         return "embedding_table", "per_layer_embedding", "engram_ple"
     if block == "ffn" and lkey in moe_layers:
         if role == "residual" or op.family in _NORM_RESIDUAL_FAMILIES:
-            sub = "hyper_connection" if op.family == "mhc" else ("attn_residual" if op.family == "attn_res_prefix" else "layernorm")
-            return "norm_residual", sub, "ffn_norm"
+            return "norm_residual", norm_sub, "ffn_norm"
         return "moe_block", "routed_experts", "moe"
     if is_collective:
         sub = "mlp" if block == "ffn" else ("kda_linear_attn" if style == "kda" else ("gdn_linear_attn" if style == "gdn" else "gqa_attention"))
         return "reshard_collective", sub, f"coll:{op.family}"
     if role == "residual" or op.family in _NORM_RESIDUAL_FAMILIES:
-        sub = "hyper_connection" if op.family == "mhc" else ("attn_residual" if op.family == "attn_res_prefix" else "layernorm")
-        return "norm_residual", sub, block or "norm"
+        return "norm_residual", norm_sub, block or "norm"
     if op.family in _LINEAR_ATTN_FAMILIES or (block == "attention" and style in {"gdn", "kda"} and op.family not in _LINEAR_PROJ_FAMILIES and op.family != "quantize"):
         return "linear_attention", ("kda_linear_attn" if style == "kda" else "gdn_linear_attn"), "linear_attn"
     if op.family in _LATENT_ATTN_FAMILIES or (op.family in _SOFTMAX_ATTN_FAMILIES and style in {"mla", "dsa"}):
@@ -1678,6 +1782,22 @@ def _attach_state_slots(
             ))
 
 
+def _region_reshards(
+    ops: Iterable[OpSpec],
+    parallel: ParallelSpec,
+    source_rank: int | None,
+    *,
+    unbound: Iterable[ReshardAction] = (),
+) -> tuple[ReshardAction, ...]:
+    reshards: list[ReshardAction] = list(unbound)
+    for op in ops:
+        if _is_collective_op(op):
+            action = _reshard_for_collective_op(op, parallel, source_rank=source_rank)
+            if action is not None and action.irreducible:
+                reshards.append(action)
+    return tuple(reshards)
+
+
 def build_semantic_regions(
     ops: Sequence[OpSpec],
     *,
@@ -1738,14 +1858,10 @@ def build_semantic_regions(
         else:
             r_idx = len(draft_regions)
             draft_regions.append({
-                "scope": op_sc,
-                "stage": max(0, int(op.stage)),
-                "layer": int(op.layer),
-                "kind": kind,
-                "subgraph_kind": sub_kind,
+                "scope": op_sc, "stage": max(0, int(op.stage)), "layer": int(op.layer),
+                "kind": kind, "subgraph_kind": sub_kind,
                 "sibling_group_key": sib_key if kind == "linear_projection" else "",
-                "ops": [op],
-                "state_slots": [],
+                "ops": [op], "state_slots": [],
             })
             op_to_reg[op.op_id] = r_idx
             new_anc = {r_idx}
@@ -1760,13 +1876,10 @@ def build_semantic_regions(
         recover_layers=recover_layers,
     )
     all_consumed = {dep for op in ordered for dep in op.deps}
-    external_consumers: dict[str, bool] = {}
-    for op in ordered:
-        r_idx = op_to_reg[op.op_id]
-        for dep in op.deps:
-            if dep in op_to_reg and op_to_reg[dep] != r_idx:
-                external_consumers[dep] = True
-
+    external_consumers = {
+        dep for op in ordered for dep in op.deps
+        if dep in op_to_reg and op_to_reg[dep] != op_to_reg[op.op_id]
+    }
     regions: list[SemanticRegion] = []
     for idx, entry in enumerate(draft_regions):
         r_ops: list[OpSpec] = entry["ops"]
@@ -1776,27 +1889,15 @@ def build_semantic_regions(
         exit_ids = _unique_op_ids(
             op.op_id for op in r_ops if op.op_id in external_consumers or op.op_id not in all_consumed
         ) or (op_ids[-1],)
-        reshards: list[ReshardAction] = []
-        for op in r_ops:
-            if op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier"):
-                action = _reshard_for_collective_op(op, parallel, source_rank=source_rank)
-                if action is not None and action.irreducible:
-                    reshards.append(action)
+        reshards = _region_reshards(r_ops, parallel, source_rank)
         moe_phases = derive_moe_phase_op_ids(r_ops) if entry["kind"] == "moe_block" else ()
         layer_tag = f"l{entry['layer']}" if entry["layer"] >= 0 else "boundary"
         regions.append(SemanticRegion(
             region_id=f"{entry['scope']}:s{entry['stage']}.{layer_tag}.{entry['kind']}#{idx}",
-            kind=entry["kind"],
-            subgraph_kind=entry["subgraph_kind"],
-            scope=entry["scope"],
-            stage=entry["stage"],
-            layer=entry["layer"],
-            op_ids=op_ids,
-            entry_op_ids=entry_ids,
-            exit_op_ids=exit_ids,
-            sibling_group_key=entry["sibling_group_key"],
-            state_slots=tuple(entry["state_slots"]),
-            irreducible_reshards=tuple(reshards),
+            kind=entry["kind"], subgraph_kind=entry["subgraph_kind"], scope=entry["scope"],
+            stage=entry["stage"], layer=entry["layer"], op_ids=op_ids, entry_op_ids=entry_ids,
+            exit_op_ids=exit_ids, sibling_group_key=entry["sibling_group_key"],
+            state_slots=tuple(entry["state_slots"]), irreducible_reshards=reshards,
             moe_phase_op_ids=moe_phases,
         ))
     return tuple(regions)
@@ -1819,28 +1920,22 @@ def _reattach_region_reachability(
     n_regs: int,
 ) -> tuple[dict[str, int], dict[str, int], list[int]]:
     """Compute bitmask op-level ancestor/descendant regions and transitive region ancestors."""
-    op_anc: dict[str, int] = {}
-    for op in ordered:
-        anc = 0
-        for dep in op.deps:
-            reg = op_to_reg.get(dep)
-            if reg is not None:
-                anc |= 1 << reg
-            dep_anc = op_anc.get(dep)
-            if dep_anc:
-                anc |= dep_anc
-        op_anc[op.op_id] = anc
-    op_desc: dict[str, int] = {}
-    for op in reversed(ordered):
-        desc = 0
-        for nxt in succs.get(op.op_id, ()):
-            reg = op_to_reg.get(nxt)
-            if reg is not None:
-                desc |= 1 << reg
-            nxt_desc = op_desc.get(nxt)
-            if nxt_desc:
-                desc |= nxt_desc
-        op_desc[op.op_id] = desc
+    def _propagate(ops_seq: Iterable[OpSpec], neighbors: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        masks: dict[str, int] = {}
+        for op in ops_seq:
+            mask = 0
+            for nbr in neighbors[op.op_id]:
+                reg = op_to_reg.get(nbr)
+                if reg is not None:
+                    mask |= 1 << reg
+                nbr_mask = masks.get(nbr)
+                if nbr_mask:
+                    mask |= nbr_mask
+            masks[op.op_id] = mask
+        return masks
+
+    op_anc = _propagate(ordered, {op.op_id: op.deps for op in ordered})
+    op_desc = _propagate(reversed(ordered), {op.op_id: succs[op.op_id] for op in ordered})
     reg_preds: list[int] = [0] * n_regs
     for op in ordered:
         r_idx = op_to_reg.get(op.op_id)
@@ -1853,11 +1948,7 @@ def _reattach_region_reachability(
         while frontier:
             anc_mask |= frontier
             next_frontier = 0
-            m = frontier
-            while m:
-                lsb = m & -m
-                cur = lsb.bit_length() - 1
-                m ^= lsb
+            for cur in _iter_mask_bits(frontier):
                 if cur < idx:
                     anc_mask |= reg_anc[cur]
                 else:
@@ -1879,8 +1970,7 @@ def _reattach_candidate_regions(
     """Rank enclosing candidate regions for one newly inserted op."""
     stage = max(0, int(op.stage))
     layer = int(op.layer)
-    is_coll = op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier")
-    want_kind: SemanticRegionKind = "reshard_collective" if is_coll else "norm_residual"
+    want_kind: SemanticRegionKind = "reshard_collective" if _is_collective_op(op) else "norm_residual"
     ordered_cands: list[int] = []
     seen: set[int] = set()
 
@@ -1907,12 +1997,8 @@ def _reattach_candidate_regions(
     for idx in same_layer_neighbors:
         if kept_pairs[idx][0].kind == want_kind:
             _add(idx)
-    for idx in sorted(dep_regs):
-        if kept_pairs[idx][0].stage == stage and kept_pairs[idx][0].layer == layer:
-            _add(idx)
-    for idx in sorted(succ_regs):
-        if kept_pairs[idx][0].stage == stage and kept_pairs[idx][0].layer == layer:
-            _add(idx)
+    for idx in same_layer_neighbors:
+        _add(idx)
     for idx in range(len(kept_pairs) - 1, -1, -1):
         reg = kept_pairs[idx][0]
         if reg.stage == stage and reg.layer == layer:
@@ -1934,14 +2020,7 @@ def _can_attach_acyclic(
     if reg_anc[cand] & other_out:
         return False
     forbidden = cand_bit | other_out
-    m = other_in
-    while m:
-        lsb = m & -m
-        r_in = lsb.bit_length() - 1
-        m ^= lsb
-        if reg_anc[r_in] & forbidden:
-            return False
-    return True
+    return not any(reg_anc[r_in] & forbidden for r_in in _iter_mask_bits(other_in))
 
 
 def _attach_new_ops_acyclic(
@@ -1977,8 +2056,7 @@ def _attach_new_ops_acyclic(
                 break
         if chosen is None:
             chosen = len(kept_pairs)
-            is_coll = op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier")
-            r_kind: SemanticRegionKind = "reshard_collective" if is_coll else "norm_residual"
+            r_kind: SemanticRegionKind = "reshard_collective" if _is_collective_op(op) else "norm_residual"
             stage = max(0, int(op.stage))
             layer_tag = f"l{int(op.layer)}" if int(op.layer) >= 0 else "boundary"
             rid = f"{default_scope}:s{stage}.{layer_tag}.{r_kind}#reattach_{chosen}"
@@ -1987,15 +2065,9 @@ def _attach_new_ops_acyclic(
             used_ids.add(rid)
             kept_pairs.append((
                 SemanticRegion(
-                    region_id=rid,
-                    kind=r_kind,
-                    subgraph_kind="layernorm",
-                    scope=default_scope,
-                    stage=stage,
-                    layer=int(op.layer),
-                    op_ids=(op.op_id,),
-                    entry_op_ids=(),
-                    exit_op_ids=(op.op_id,),
+                    region_id=rid, kind=r_kind, subgraph_kind="layernorm", scope=default_scope,
+                    stage=stage, layer=int(op.layer), op_ids=(op.op_id,),
+                    entry_op_ids=(), exit_op_ids=(op.op_id,),
                 ),
                 [],
             ))
@@ -2005,11 +2077,7 @@ def _attach_new_ops_acyclic(
         unattached.discard(op.op_id)
         chosen_bit = 1 << chosen
         chosen_anc = reg_anc[chosen]
-        m = in_regs & ~chosen_bit
-        while m:
-            lsb = m & -m
-            r_in = lsb.bit_length() - 1
-            m ^= lsb
+        for r_in in _iter_mask_bits(in_regs & ~chosen_bit):
             chosen_anc |= reg_anc[r_in]
         reg_anc[chosen] = chosen_anc
         trigger = out_regs | chosen_bit
@@ -2046,15 +2114,10 @@ def _reattach_semantic_regions(
         updated: list[SemanticRegion] = []
         changed = False
         for reg in regions:
-            unbound = [action for action in reg.irreducible_reshards if not action.op_id]
-            recomputed: list[ReshardAction] = list(unbound)
-            for oid in reg.op_ids:
-                op = op_by_id[oid]
-                if op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier"):
-                    action = _reshard_for_collective_op(op, parallel, source_rank=source_rank)
-                    if action is not None and action.irreducible:
-                        recomputed.append(action)
-            next_reshards = tuple(recomputed)
+            next_reshards = _region_reshards(
+                (op_by_id[oid] for oid in reg.op_ids), parallel, source_rank,
+                unbound=(a for a in reg.irreducible_reshards if not a.op_id),
+            )
             if next_reshards != reg.irreducible_reshards:
                 changed = True
                 updated.append(replace(reg, irreducible_reshards=next_reshards))
@@ -2102,27 +2165,18 @@ def _reattach_semantic_regions(
         )
         moe_phases = tuple((phase, oids) for phase, oids in moe_phases if oids)
         if parallel is not None:
-            reshards: list[ReshardAction] = [
-                action for action in reg.irreducible_reshards if not action.op_id
-            ]
-            for oid in surviving_ids:
-                op = op_by_id[oid]
-                if op.family in _COLLECTIVE_FAMILIES or (op.link_bytes > 0.0 and op.family != "barrier"):
-                    action = _reshard_for_collective_op(op, parallel, source_rank=source_rank)
-                    if action is not None and action.irreducible:
-                        reshards.append(action)
+            reshards = _region_reshards(
+                (op_by_id[oid] for oid in surviving_ids), parallel, source_rank,
+                unbound=(a for a in reg.irreducible_reshards if not a.op_id),
+            )
         else:
-            reshards = [
+            reshards = tuple(
                 action for action in reg.irreducible_reshards
                 if (not action.op_id) or (action.op_id in s_set)
-            ]
+            )
         rebuilt.append(replace(
-            reg,
-            op_ids=surviving_ids,
-            entry_op_ids=entry_ids,
-            exit_op_ids=exit_ids,
-            irreducible_reshards=tuple(reshards),
-            moe_phase_op_ids=moe_phases,
+            reg, op_ids=surviving_ids, entry_op_ids=entry_ids, exit_op_ids=exit_ids,
+            irreducible_reshards=reshards, moe_phase_op_ids=moe_phases,
         ))
     return tuple(rebuilt)
 
@@ -2215,6 +2269,10 @@ def _merge_half_open_intervals(intervals: Sequence[tuple[int, int]]) -> tuple[tu
     return tuple(merged)
 
 
+def _elem_span_bytes(lo_el: int, hi_el: int, elem_bits: int) -> tuple[int, int]:
+    return (lo_el * elem_bits) // _BITS_PER_BYTE, (hi_el * elem_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
+
+
 def _byte_intervals_for_2d_view(
     shape: tuple[int, int],
     strides: tuple[int, int],
@@ -2225,41 +2283,18 @@ def _byte_intervals_for_2d_view(
     u, k = int(shape[0]), int(shape[1])
     if u <= 0 or k <= 0 or elem_bits <= 0:
         return ()
-    s_o, s_k = int(strides[0]), int(strides[1])
-    off = int(offset)
+    s_o, s_k, off = int(strides[0]), int(strides[1]), int(offset)
     if s_o == 0 and s_k == 0:
-        lo_b = (off * elem_bits) // _BITS_PER_BYTE
-        hi_b = ((off + 1) * elem_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
+        lo_b, hi_b = _elem_span_bytes(off, off + 1, elem_bits)
         return ((lo_b, hi_b),) if lo_b >= 0 and hi_b > lo_b else ()
-    if (
-        (s_o == k and s_k == 1)
-        or (s_k == u and s_o == 1)
-        or (u == 1 and s_k == 1)
-        or (k == 1 and s_o == 1)
-    ):
-        lo_b = (off * elem_bits) // _BITS_PER_BYTE
-        hi_b = ((off + u * k) * elem_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
+    if (s_o == k and s_k == 1) or (s_k == u and s_o == 1) or (u == 1 and s_k == 1) or (k == 1 and s_o == 1):
+        lo_b, hi_b = _elem_span_bytes(off, off + u * k, elem_bits)
         return ((lo_b, hi_b),) if lo_b >= 0 and hi_b > lo_b else ()
     if s_k == 1 and s_o >= 0 and u <= _MAX_EXPLICIT_STRIDE_ROWS:
-        rows = [
-            (
-                ((off + idx * s_o) * elem_bits) // _BITS_PER_BYTE,
-                (((off + idx * s_o + k) * elem_bits) + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE,
-            )
-            for idx in range(u)
-        ]
-        return _merge_half_open_intervals(rows)
-    corners = (
-        off,
-        off + (u - 1) * s_o,
-        off + (k - 1) * s_k,
-        off + (u - 1) * s_o + (k - 1) * s_k,
-    )
-    lo_el = min(corners)
-    hi_el = max(corners) + 1
-    if lo_el < 0:
-        return ()
-    return (((lo_el * elem_bits) // _BITS_PER_BYTE, (hi_el * elem_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE),)
+        return _merge_half_open_intervals([_elem_span_bytes(off + idx * s_o, off + idx * s_o + k, elem_bits) for idx in range(u)])
+    corners = (off, off + (u - 1) * s_o, off + (k - 1) * s_k, off + (u - 1) * s_o + (k - 1) * s_k)
+    lo_el, hi_el = min(corners), max(corners) + 1
+    return (_elem_span_bytes(lo_el, hi_el, elem_bits),) if lo_el >= 0 else ()
 
 
 def _chase_value_alias(
@@ -2313,6 +2348,44 @@ class _ContractionBinding(TypedDict):
     block_shape: NotRequired[tuple[int, int]]
 
 
+def _make_contraction_binding(
+    *,
+    role: Literal["a", "b"],
+    alloc_id: str,
+    version: int,
+    shape: tuple[int, int],
+    strides: tuple[int, ...],
+    offset: int,
+    dtype: str,
+    elem_bits: int,
+    layout_kind: str,
+    byte_intervals: tuple[tuple[int, int], ...],
+    backing_kind: str,
+    k_injective_map: bool,
+    broadcast: bool,
+    producer: str,
+    port: str,
+    quant: str = "",
+) -> _ContractionBinding:
+    tv_strides = (strides[0], strides[1]) if len(strides) == _MATRIX_2D_RANK else (shape[1], 1)
+    tv = TensorValue(
+        producer=producer,
+        dtype=parse_dtype_code(dtype),
+        layout=TensorLayout(shape, tv_strides, offset, shape),
+        output=port,
+        quant=quant,
+        layout_kind=parse_operand_layout_kind(layout_kind),
+        storage=alloc_id,
+        state_version=Slot.of(version),
+    )
+    return {
+        "role": role, "allocation_id": alloc_id, "version": version, "shape": shape, "strides": strides,
+        "offset": offset, "dtype": dtype, "elem_bits": elem_bits, "layout_kind": layout_kind,
+        "byte_intervals": byte_intervals, "tensor_value": tv, "backing_kind": backing_kind,
+        "k_injective_map": k_injective_map, "broadcast": broadcast, "producer": producer, "port": port,
+    }
+
+
 def _bind_explicit_contraction_port(
     port: TensorGeometry,
     *,
@@ -2340,7 +2413,7 @@ def _bind_explicit_contraction_port(
     layout_kind = layout.format or "strided"
     alloc_id = ""
     backing_kind = ""
-    if not alloc_id and raw_prod and raw_prod in outputs_by_id:
+    if raw_prod and raw_prod in outputs_by_id:
         candidates = outputs_by_id[raw_prod]
         matched = next(
             (cand for cand in candidates if raw_port_name and str(cand.get("output") or "") == raw_port_name),
@@ -2370,34 +2443,12 @@ def _bind_explicit_contraction_port(
         span_b = (shape_2d[0] * shape_2d[1] * elem_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
         base_b = (offset * elem_bits) // _BITS_PER_BYTE
         byte_intervals = ((base_b, base_b + span_b),) if span_b > 0 else ()
-    tv_strides = eff_strides or (shape_2d[1], 1)
-    tv = TensorValue(
-        producer=raw_prod,
-        dtype=dtype,
-        layout=TensorLayout(shape_2d, tv_strides, offset, shape_2d),
-        output=raw_port_name or role,
-        layout_kind=layout_kind,
-        storage=alloc_id,
-        state_version=Slot.of(version) if version is not None else EMPTY_SLOT,
+    return _make_contraction_binding(
+        role=role, alloc_id=alloc_id, version=version, shape=shape_2d, strides=eff_strides,
+        offset=offset, dtype=dtype, elem_bits=elem_bits, layout_kind=layout_kind,
+        byte_intervals=byte_intervals, backing_kind=backing_kind, k_injective_map=False,
+        broadcast=any(stride == 0 for stride in eff_strides), producer=raw_prod, port=raw_port_name or role,
     )
-    return {
-        "role": role,
-        "allocation_id": alloc_id,
-        "version": version,
-        "shape": shape_2d,
-        "strides": eff_strides,
-        "offset": offset,
-        "dtype": dtype,
-        "elem_bits": elem_bits,
-        "layout_kind": layout_kind,
-        "byte_intervals": byte_intervals,
-        "tensor_value": tv,
-        "backing_kind": backing_kind,
-        "k_injective_map": False,
-        "broadcast": any(stride == 0 for stride in eff_strides),
-        "producer": raw_prod,
-        "port": raw_port_name or role,
-    }
 
 
 def _classify_weight_layout(
@@ -2408,7 +2459,7 @@ def _classify_weight_layout(
     k: int,
     bits_b: int,
     weight_bytes: float,
-) -> tuple[str, tuple[int, ...], tuple[int, int] | None, bool]:
+) -> tuple[OperandLayoutKind, tuple[int, ...], tuple[int, int] | None, bool]:
     """Return ``(layout_kind, strides, block_shape, k_injective_map)`` for placed checkpoint weights."""
     has_full_bytes = weight_bytes * _BITS_PER_BYTE >= n * k * bits_b
     tok = str(raw_layout or "").strip().lower().replace("-", "_")
@@ -2424,7 +2475,7 @@ def _classify_weight_layout(
         return "fractal_nz", (), (_FRACTAL_NZ_M0, c0), has_full_bytes
     if tok in _KNOWN_PACKED_SUBBYTE_LAYOUTS or wt_tok in _KNOWN_PACKED_SUBBYTE_LAYOUTS:
         return "packed_subbyte", (k, 1), None, has_full_bytes
-    return (tok or "opaque"), (), None, False
+    return "opaque", (), None, False
 
 
 def _lowering_layout_shape_matches(layout: _Value, m: int, k: int) -> bool:
@@ -2486,45 +2537,12 @@ def _bind_activation_from_producer(
         if strides
         else ((((chased_off * elem_bits) // _BITS_PER_BYTE), ((chased_off + m * k) * elem_bits + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE),)
     )
-    tv = TensorValue(
-        producer=root_prod,
-        dtype=dtype,
-        layout=TensorLayout((m, k), strides or (k, 1), chased_off, (m, k)),
-        output=root_out,
-        layout_kind=layout_kind,
-        storage=alloc_id,
-        state_version=Slot.of(version) if version is not None else EMPTY_SLOT,
+    return _make_contraction_binding(
+        role="a", alloc_id=alloc_id, version=version, shape=(m, k), strides=strides,
+        offset=chased_off, dtype=dtype, elem_bits=elem_bits, layout_kind=layout_kind,
+        byte_intervals=byte_intervals, backing_kind="activation_producer",
+        k_injective_map=layout_kind == "strided", broadcast=False, producer=root_prod, port=root_out,
     )
-    return {
-        "role": "a",
-        "allocation_id": alloc_id,
-        "version": version,
-        "shape": (m, k),
-        "strides": strides,
-        "offset": chased_off,
-        "dtype": dtype,
-        "elem_bits": elem_bits,
-        "layout_kind": layout_kind,
-        "byte_intervals": byte_intervals,
-        "tensor_value": tv,
-        "backing_kind": "activation_producer",
-        "k_injective_map": layout_kind == "strided",
-        "broadcast": False,
-        "producer": root_prod,
-        "port": root_out,
-    }
-
-
-@runtime_checkable
-class _WeightBaseByte(Protocol):
-    @property
-    def b_base_byte(self) -> int: ...
-
-
-@runtime_checkable
-class _WeightVersion(Protocol):
-    @property
-    def b_version(self) -> int: ...
 
 
 def _bind_placed_checkpoint_weight(
@@ -2582,34 +2600,12 @@ def _bind_placed_checkpoint_weight(
     span_bytes = int(math.ceil(weight_bytes - _CEIL_EPS))
     byte_intervals = ((base_byte, base_byte + span_bytes),) if span_bytes > 0 else ()
     offset_elems = (base_byte * _BITS_PER_BYTE) // elem_bits if elem_bits > 0 else 0
-    tv = TensorValue(
-        producer="",
-        dtype=dtype,
-        layout=TensorLayout((n, k), strides if len(strides) == _MATRIX_2D_RANK else (k, 1), offset_elems, (n, k)),
-        output="weight",
-        quant=cat,
-        layout_kind=layout_kind,
-        storage=alloc_id,
-        state_version=Slot.of(version) if version is not None else EMPTY_SLOT,
+    binding = _make_contraction_binding(
+        role="b", alloc_id=alloc_id, version=version, shape=(n, k), strides=strides,
+        offset=offset_elems, dtype=dtype, elem_bits=elem_bits, layout_kind=layout_kind,
+        byte_intervals=byte_intervals, backing_kind="checkpoint_weight",
+        k_injective_map=k_injective_map, broadcast=False, producer="", port="weight", quant=cat,
     )
-    binding: _ContractionBinding = {
-        "role": "b",
-        "allocation_id": alloc_id,
-        "version": version,
-        "shape": (n, k),
-        "strides": strides,
-        "offset": offset_elems,
-        "dtype": dtype,
-        "elem_bits": elem_bits,
-        "layout_kind": layout_kind,
-        "byte_intervals": byte_intervals,
-        "tensor_value": tv,
-        "backing_kind": "checkpoint_weight",
-        "k_injective_map": k_injective_map,
-        "broadcast": False,
-        "producer": "",
-        "port": "weight",
-    }
     if op.execution.lowering.linear_role.present:
         binding["linear_role"] = op.execution.lowering.linear_role.value.value
     if op.execution.token_work.parameter_id.present:
@@ -2742,18 +2738,16 @@ class ModelProgram:
     layer_scope: str
     semantic_regions: tuple[SemanticRegion, ...] = ()
 
+    def _program_scope(self) -> Literal["target", "draft", "vision", "diffusion"]:
+        return "diffusion" if any(reg.scope == "diffusion" for reg in self.semantic_regions) else "target"
+
     def contraction_operands(
         self,
         *,
         quant_plan: RuntimeQuantPlan | None = None,
     ) -> dict[str, tuple[_ContractionBinding, _ContractionBinding]]:
         """Project physical contraction operand bindings without mutating ``work.ops``."""
-        prog_scope: Literal["target", "draft", "vision", "diffusion"] = (
-            "diffusion"
-            if any(reg.scope == "diffusion" for reg in self.semantic_regions)
-            else "target"
-        )
-        return bind_contraction_operands(self.work.ops, quant_plan=quant_plan, scope=prog_scope)
+        return bind_contraction_operands(self.work.ops, quant_plan=quant_plan, scope=self._program_scope())
 
     def semantic_region_graph(self, *, graph_id: str = "model_program") -> SemanticRegionGraph:
         """Assemble the validated acyclic ``SemanticRegionGraph`` for this program."""
@@ -2764,14 +2758,9 @@ class ModelProgram:
                 if slot.slot_id not in seen:
                     seen.add(slot.slot_id)
                     slots.append(slot)
-        graph_scope: Literal["target", "draft", "vision", "diffusion"] = (
-            "diffusion"
-            if any(reg.scope == "diffusion" for reg in self.semantic_regions)
-            else "target"
-        )
         return SemanticRegionGraph(
             graph_id=graph_id,
-            scope=graph_scope,
+            scope=self._program_scope(),
             regions=self.semantic_regions,
             state_slots=tuple(slots),
         )

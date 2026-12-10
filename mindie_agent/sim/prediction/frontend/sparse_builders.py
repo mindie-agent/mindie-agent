@@ -17,7 +17,7 @@ from dataclasses import replace
 from typing import Literal
 
 from mindie_agent.sim.catalog.attention_common import _floor_sum
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import BufferName, DTypeFlops, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
@@ -75,16 +75,14 @@ def before_forward(ops: list[OpSpec], ready: str) -> list[OpSpec]:
 def strip_case(model: ModelSpec, runtime: Software) -> tuple[ModelSpec, Software]:
     """Remove derived sparse_kv_offload metadata when unselected on case reuse."""
     memory_cfg = dict(runtime.memory)
-    for name, value in reversed(runtime.metadata):
-        if name == "sparse_kv_offload_base_page_groups":
+    runtime_meta: list[tuple[str, JsonValue]] = []
+    for key, value in runtime.metadata:
+        if key == "sparse_kv_offload_base_page_groups":
             memory_cfg["cache_page_groups"] = value
-            break
+        elif key != "sparse_kv_offload":
+            runtime_meta.append((key, value))
     model_meta = tuple((k, v) for k, v in model.metadata if k != "sparse_kv_offload")
-    runtime_meta = tuple(
-        (k, v) for k, v in runtime.metadata
-        if k not in {"sparse_kv_offload", "sparse_kv_offload_base_page_groups"}
-    )
-    return replace(model, metadata=model_meta), replace(runtime, memory=memory_cfg, metadata=runtime_meta)
+    return replace(model, metadata=model_meta), replace(runtime, memory=memory_cfg, metadata=tuple(runtime_meta))
 
 
 def is_block_msa_indexer(plan: LayerPlan | None) -> bool:
@@ -496,7 +494,8 @@ def make_bf16_lightning_op(
         scanned_rows=key_rows, index_heads=heads, index_dim=head_dim,
         block_size=1, page_size=page_size, manager_block_size=page_size, topk_items=topk,
         fused_topk=True, compress_ratio=compression, request_spans=tuple((q, q + c) for q, c in spans),
-        cache_dtype=cache_dtype, query_dtype=query_dtype, head_weight_dtype=weight_dtype,
+        cache_dtype=parse_dtype_code(cache_dtype), query_dtype=parse_dtype_code(query_dtype),
+        head_weight_dtype=parse_dtype_code(weight_dtype),
         layout_query="TND", layout_key="PA_BBND", sparse_mode=Slot.of(_CAUSAL_MASK_MODE),
     )
     evidence = OpaqueProvenance.from_pairs((
@@ -531,7 +530,7 @@ def make_bf16_lightning_op(
         ports=OpPortContract(
             layout_query=Slot.of("TND"), layout_key=Slot.of("PA_BBND"),
             native_tensor_view=Slot.of(query_port), tensor_inputs=native_call.inputs,
-            tensor_outputs=native_call.outputs, output_shape=Slot.of(output_shape),
+            tensor_outputs=native_call.outputs,
         ),
         quant=OpQuantContract(
             query_dtype=Slot.of(DTypeCode.BF16), kv_cache_dtype=Slot.of(DTypeCode.BF16),

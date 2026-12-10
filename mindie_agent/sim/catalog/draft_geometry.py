@@ -31,8 +31,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.catalog.draft_spec import optional_draft_spec
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, LayerSequence
 
@@ -118,9 +118,10 @@ def _draft_layer_plan(
         elif ref is not None:
             ref = replace(ref, cache_kind="window_compressed", compress_ratio=explicit_ratio, owns_long_kv=True)
 
-    mhc = int(draft.mhc_mult or (ref.hc_mult if ref and ref.hyper_connections else ZERO))
-    mhc_lr = int(draft.mhc_lowrank or (ref.hc_lowrank if ref and ref.hyper_connections else ZERO))
-    mhc_iters = int(draft.mhc_sinkhorn_iters or (ref.hc_sinkhorn_iters if ref and ref.hyper_connections else ZERO))
+    opt_out_mhc = str(draft.mhc_final_collapse or "") == "none" and not int(draft.mhc_mult or ZERO)
+    mhc = ZERO if opt_out_mhc else int(draft.mhc_mult or (ref.hc_mult if ref and ref.hyper_connections else ZERO))
+    mhc_lr = ZERO if opt_out_mhc else int(draft.mhc_lowrank or (ref.hc_lowrank if ref and ref.hyper_connections else ZERO))
+    mhc_iters = ZERO if opt_out_mhc else int(draft.mhc_sinkhorn_iters or (ref.hc_sinkhorn_iters if ref and ref.hyper_connections else ZERO))
     hc_collapse = str(
         draft.mhc_final_collapse
         or (ref.hc_final_collapse if ref and ref.hyper_connections else "learned")
@@ -132,9 +133,13 @@ def _draft_layer_plan(
             if draft.attention_kind == "gqa" and int(draft.num_kv_heads) > 0
             else 0)
     )
-    qk_norm = bool(draft.qk_norm or (ref.qk_norm if ref else False))
-    q_gate = bool(draft.q_output_gate or (ref.q_output_gate if ref else False))
-    mla_gate = bool(ref.mla_output_gate) if ref else False
+    independent_draft = draft.kind == "dspark" or bool(draft.independent_context)
+    qk_norm = bool(draft.qk_norm) if independent_draft else bool(draft.qk_norm or (ref.qk_norm if ref else False))
+    q_gate = (
+        bool(draft.q_output_gate) if independent_draft
+        else bool(draft.q_output_gate or (ref.q_output_gate if ref else False))
+    )
+    mla_gate = False if independent_draft else (bool(ref.mla_output_gate) if ref else False)
     # A draft block executes the target's MLA subgraph.  Its fused QKV-A
     # projection and NoPE declaration are properties of that subgraph, not of
     # the draft's own short declaration.
@@ -142,7 +147,7 @@ def _draft_layer_plan(
         bool(ref.packed_input_projection) if ref
         else bool(draft.attention_kind == "mla" and int(draft.q_lora_rank or ZERO) > ZERO)
     )
-    mla_use_nope = bool(ref.mla_use_nope) if ref else False
+    mla_use_nope = False if independent_draft else (bool(ref.mla_use_nope) if ref else False)
     rope_dim = draft.qk_rope_head_dim
     nope_dim = draft.qk_nope_head_dim
     if ref is not None and rope_dim <= ZERO and ref.qk_rope_head_dim > ZERO:

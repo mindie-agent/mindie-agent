@@ -13,10 +13,12 @@
 
 import json
 
+import pytest
 from scripts.ci.check_sim_total_typing import SIM_PATH, git
 from tests.sim.spec_oracle.wave_schedule import MANIFEST, ROOT, WAVES, partition, schedule
 
 
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="tracked source ownership requires Git metadata")
 def test_current_wave_ownership_is_exhaustive() -> None:
     groups = schedule()
     tracked = git(ROOT, "ls-files", "-z", "--", SIM_PATH).decode().split("\0")

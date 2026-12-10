@@ -17,8 +17,9 @@ from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, domain_id_text
 from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId
+from mindie_agent.sim.ir.leaf_specs import prolog_vector_work
 from mindie_agent.sim.ir.op_domain_contracts import (
     FusionBoundaryDeclaration,
     FusionPhaseDeclaration,
@@ -30,7 +31,6 @@ from mindie_agent.sim.prediction.frontend.packed_prolog import (
 )
 from mindie_agent.sim.prediction.frontend.packed_prolog import validate_view
 from mindie_agent.sim.prediction.frontend.packed_prolog import view as packed_view
-from mindie_agent.sim.prediction.fusion.ports import full_operand_ports, replace_input_ports
 from mindie_agent.sim.prediction.fusion_regions import resolve_subgraph_groups
 from mindie_agent.sim.prediction.mechanism import Work
 from mindie_agent.sim.prediction.program.implementation_audit import (
@@ -43,7 +43,7 @@ from mindie_agent.sim.prediction.values.uses import consumer_index, external_val
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonValue, project_json, wire_integer, wire_mapping
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.operators import OpSpec, full_operand_ports, replace_input_ports
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.frontend.packed_prolog import _PackedDeclaration
@@ -57,6 +57,9 @@ RECIPE = "declared_native_fusion"
 _ROLE = "mla_prolog"
 _ARCH35_PROFILE = "mla_prolog_arch35_split_m_n_ae923905"
 _PROFILES = frozenset({"preserve_workspaces", PACKED_PROFILE, _ARCH35_PROFILE})
+_INPUT_NORM_PORT = PortName("input_norm_weight")
+_INPUT_NORM_PORTS = frozenset({"input_norm", "input_norm_weight", "weight_input_norm", "rmsnorm_gamma_input"})
+_WEIGHTED_NORM_FAMILIES = frozenset({"rmsnorm", "rmsnorm_quant", "add_rmsnorm", "add_rmsnorm_quant", "layernorm"})
 
 
 def _geometry_value(view: Mapping[str, JsonValue], key: str) -> int:
@@ -102,7 +105,10 @@ def _resource_work(op: OpSpec) -> Work:
     if not extended.present and not op.execution.memory.mte1_bytes.present:
         return Work.from_op(op)
     terms = extended.value if extended.present else None
-    matrix = {item.dtype.value: item.flops for item in op.matrix_flops_typed}
+    matrix: dict[str, float] = {}
+    for item in op.matrix_flops_typed:
+        precision = item.dtype.value
+        matrix[precision] = matrix.get(precision, 0.0) + item.flops
     if not matrix and op.flops:
         matrix[op.dtype] = op.flops
     resources = {
@@ -158,9 +164,46 @@ def _profile(options: Mapping[str, JsonValue]) -> str:
     return traffic
 
 
+def _prolog_input_views(
+    members: Sequence[OpSpec], member_ids: Mapping[str, int],
+) -> tuple[tuple[TensorGeometry, ...], tuple[TensorGeometry, ...]]:
+    tensor_inputs: dict[TensorGeometry, None] = {}
+    source_views: dict[TensorGeometry, None] = {}
+    for member in members:
+        ports = member.ports
+        call = member.execution.lowering.native_call
+        declared = (*ports.tensor_inputs, *ports.source_views, *(call.value.inputs if call.present else ()))
+        input_norms = tuple(view for view in declared if view.port.value in _INPUT_NORM_PORTS)
+        pointwise = member.execution.pointwise
+        absorbs_norm = pointwise.norm_has_weight.value_or(member.family in _WEIGHTED_NORM_FAMILIES) and (
+            member.recipe == "input_norm" or any(
+                source_id.rsplit(".", 1)[-1] in {"norm1", "input_norm"} for source_id in member.contraction_source_ids
+            )
+        )
+        if absorbs_norm and not input_norms:
+            gamma = next((view for view in declared if view.port.value in {"gamma", "weight"}), None)
+            if gamma is None:
+                width = pointwise.reduction_width.value_or(member.local_shape[-1] if member.local_shape else 0)
+                dtype = member.quant.norm_weight_dtype.value_or(DTypeCode(member.dtype))
+                gamma = TensorGeometry(
+                    _INPUT_NORM_PORT, Slot.of(dtype), Slot.of((width,)), producer=Slot.of(NodeId(member.op_id)),
+                )
+            input_norms = (replace(gamma, port=_INPUT_NORM_PORT),)
+        for view in input_norms:
+            source_views[view] = None
+            if domain_id_text(view.producer) in member_ids:
+                view = replace(view, producer=EMPTY_SLOT, producer_port=EMPTY_SLOT)
+            tensor_inputs[view] = None
+        for view in ports.tensor_inputs:
+            producer = domain_id_text(view.producer)
+            if producer and producer not in member_ids and view.port.value not in _INPUT_NORM_PORTS:
+                tensor_inputs[view] = None
+    return tuple(tensor_inputs), tuple(source_views)
+
+
 def lower_native_fusions(
     ops: tuple[OpSpec, ...], runtime: Software, options: Mapping[str, JsonValue],
-    *, public_outputs: tuple[str, ...] = (),
+    *, public_outputs: tuple[str, ...] = (), binding_required: bool = True,
 ) -> tuple[OpSpec, ...]:
     """Contract the declared MLA group with one launch and the retained phase DAG."""
     profile = _profile(options)
@@ -171,7 +214,7 @@ def lower_native_fusions(
         if group.get("native_fusion_eligible", True) is not False
     )
     if not eligible:
-        if groups or runtime.parallel.pp > 1 or all(
+        if not binding_required or groups or runtime.parallel.pp > 1 or all(
             op.phase in {"draft", "draft_prefill"} or op.family == "native_fusion" for op in ops
         ):
             return ops
@@ -235,6 +278,10 @@ def lower_native_fusions(
         quant = anchor.quant
         if prolog.present and prolog.value.call.present:
             prolog_view = prolog.value
+            native_vector_ops = sum(prolog_vector_work(prolog_view.call.value.geometry))
+            resources = dict(work.resources)
+            resources["vector"] = max(resources.get("vector", 0.0), native_vector_ops)
+            work = Work(work.matrix, resources)
             attention = replace(attention, attention_contract=prolog_view.call)
             lowering = replace(lowering, native_kind=Slot.of(prolog_view.call.value.abi),
                                native_implementation=EMPTY_SLOT, program_kind=EMPTY_SLOT)
@@ -245,10 +292,20 @@ def lower_native_fusions(
         outputs = tuple(TensorGeometry(
             PortName(str(value["port"])), Slot.of(DTypeCode(value["dtype"])), Slot.of(tuple(value["logical_shape"])),
         ) for value in external["values"])
+        inputs, input_norm_views = _prolog_input_views(members, ids)
+        input_views = (*(
+            view for view in anchor.ports.tensor_inputs
+            if domain_id_text(view.producer) not in ids and view.port.value not in _INPUT_NORM_PORTS
+        ), *inputs)
+        source_views = (*(
+            view for view in anchor.ports.source_views
+            if domain_id_text(view.producer) not in ids and view.port.value not in _INPUT_NORM_PORTS
+        ), *input_norm_views)
         fused = work.apply(replace(
             anchor, op_id=op_id, family="native_fusion", recipe=RECIPE, deps=deps,
             source_boundary="kernel", coverage="declared_native_resource_phases", returns=tuple(returns),
-            ports=replace(anchor.ports, tensor_outputs=outputs, native_tensor_view=EMPTY_SLOT),
+            ports=replace(anchor.ports, tensor_outputs=outputs, native_tensor_view=EMPTY_SLOT,
+                          tensor_inputs=tuple({view: None for view in input_views}), source_views=source_views),
             execution=replace(anchor.execution, lowering=lowering, attention=attention), quant=quant,
             precision_abi=EMPTY_SLOT, kernel_binding=EMPTY_SLOT, owner_schedule=EMPTY_SLOT,
         ))

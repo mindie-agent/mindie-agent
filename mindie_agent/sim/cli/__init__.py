@@ -57,6 +57,7 @@ from .options import (
 )
 from .parser import DELEGATED_COMMANDS, build_parser, parse_placement, resolve_route
 from .parser import PUBLIC_COMMANDS as PUBLIC_COMMANDS
+from .sku import SKU_COMMANDS, run_sku_command
 
 __all__ = ["PUBLIC_COMMANDS", "_main", "main", "parser", "run"]
 
@@ -68,6 +69,10 @@ def parser() -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace) -> object:
     """Dispatch a parsed ``argparse.Namespace`` and return the report object."""
+    command: str = args.command
+    if command in SKU_COMMANDS:
+        return run_sku_command(args)
+
     from .commands import dispatch
 
     return dispatch(args)

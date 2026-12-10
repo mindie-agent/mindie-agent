@@ -22,6 +22,7 @@ from zipfile import ZipFile
 import pytest
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec, AbiTensorArg
 from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.export import matrix_writer, xlsx_exporter
@@ -71,6 +72,8 @@ from mindie_agent.sim.schema.step import StepRequest
 from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 NS = {"s": NS_MAIN, "c": NS_CHART}
 TABS = (
@@ -85,10 +88,11 @@ ZH_TABS = (
 @pytest.fixture(scope="module")
 def bundle() -> OriginExportBundle:
     case = api.compose_case("qwen3-32b", "Ascend910B4", options={
+        "admission_mode": _PROBE,
         "layers": 1, "num_devices": 1, "quant": "bf16", "prompt_tokens": 64,
         "output_tokens": 16, "concurrency": 1,
     })
-    origin = reporting.evaluate_origin(case, request=StepRequest(phase="decode", tokens=1, context=64))
+    origin = reporting.evaluate_origin(case, request=StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=64))
     base = reporting.build_export_bundle(origin)
     assert isinstance(base, OriginExportBundle)
     evaluated, = base.evaluated_origins

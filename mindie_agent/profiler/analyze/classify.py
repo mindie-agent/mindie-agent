@@ -14,12 +14,19 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 
 from mindie_agent.contracts.abi_registry import resolve_captured_signature
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
 from mindie_agent.contracts.cann_op_taxonomy import CannOpFamily, classify_cann_op
+from mindie_agent.profiler.sources.comm_normalize import (
+    CommEventRole,
+    classify_comm_event_role,
+    parse_hccl_wrapper_identity,
+)
+from mindie_agent.profiler.sources.events import Event
 
 EVENT_BLOCKS: tuple[str, ...] = (
     "Attention",
@@ -47,7 +54,6 @@ _BLOCK_BY_FAMILY: dict[CannOpFamily, str] = {
     "MoE_Routing": "MoE",
     "Norm_Quant": "Norm",
     "HCCL_Comm": "Comm",
-    "HCCL_AICPU_Sched": "Comm",
     "Copy_Layout": "Copy_Layout",
     "SDMA": "SDMA",
     "Framework_Overhead": "Unclassified",
@@ -95,6 +101,33 @@ class Classification:
     is_comm: bool
     is_aicpu: bool
     cann_family: CannOpFamily | None = None
+    is_hccl_aicpu_shadow: bool = False
+
+
+def event_comm_role(event: Event) -> CommEventRole:
+    """Resolve communication from the original evidence or a classified shadow."""
+    if event.is_hccl_aicpu_shadow:
+        return "hccl_aicpu_schedule_shadow"
+    return classify_comm_event_role(
+        name=event.name, op_type=event.op_type, core=event.core, table=event.table,
+        transport=str(event.locator.get("transport") or ""),
+    )
+
+
+def collective_event_name(event: Event) -> str:
+    wrapper = event.locator.get("hccl_wrapper")
+    name = wrapper.get("name") if isinstance(wrapper, dict) else None
+    return name if isinstance(name, str) else event.name
+
+
+def collective_event_binding(event: Event) -> tuple[str, str | None, int | None]:
+    operation, _, embedded_group = collective_event_name(event).partition("@")
+    group = event.locator.get("group_name") or embedded_group
+    normalized_group = event.locator.get("hccl_group_name")
+    if not group and normalized_group and normalized_group != parse_hccl_wrapper_identity(operation)[0]:
+        group = normalized_group
+    sequence = event.locator.get("hccl_op_seq")
+    return operation, group if isinstance(group, str) and group else None, sequence if type(sequence) is int else None
 
 
 def _execution_engine(
@@ -145,13 +178,17 @@ def classify_event(
     folded_core = fold_text(core)
     folded_task_type = fold_text(task_type)
     tokens = (fold_text(op_type).removeprefix("aclnn"), fold_text(name).removeprefix("aclnn"))
-    is_comm_source = (
-        table in {"COMMUNICATION_OP", "COMMUNICATION_SCHEDULE_TASK_INFO"}
-        or "communication" in folded_core or "hccl" in folded_core or bool(transport)
-    )
+    role = classify_comm_event_role(name=name, op_type=op_type, core=core, table=table, transport=transport)
+    if role == "hccl_aicpu_schedule_shadow":
+        return Classification(
+            block="Unclassified", mapping_rule="hccl_aicpu_schedule_shadow",
+            execution_engine="aicpu", bound_family="unknown", is_comm=False, is_aicpu=True,
+            cann_family="HCCL_AICPU_Sched", is_hccl_aicpu_shadow=True,
+        )
+    is_comm = role == "physical_comm"
     taxonomy_type = "SDMA" if "sdma" in folded_core + folded_task_type else op_type
     family = classify_cann_op(name, taxonomy_type).family
-    if (family == "HCCL_Comm" and not is_comm_source
+    if (family == "HCCL_Comm" and not is_comm
             and any(token == "broadcast" or token.startswith("broadcastto") for token in tokens)
             and not any(token.startswith(("hcom", "hccl")) for token in tokens)):
         family = "Copy_Layout"
@@ -162,11 +199,12 @@ def classify_event(
     is_aicpu = family == "HCCL_AICPU_Sched" or any(
         "aicpu" in fold_text(value) for value in (name, op_type, core, task_type)
     )
-    is_comm = is_comm_source or family in {"HCCL_Comm", "HCCL_AICPU_Sched"}
-    if is_comm_source and family is None:
+    if is_comm and family is None:
         family = "HCCL_AICPU_Sched" if is_aicpu else "HCCL_Comm"
-    block = _BLOCK_BY_FAMILY[family] if family is not None else "Unclassified"
-    if is_comm_source and family != "SDMA":
+    block = "Unclassified"
+    if family is not None and family in _BLOCK_BY_FAMILY:
+        block = _BLOCK_BY_FAMILY[family]
+    if is_comm and (family not in {"MoE_MC2", "SDMA"} or table.upper() == "COMMUNICATION_OP"):
         block = "Comm"
     elif family in {"Norm_Quant", "Copy_Layout"} and any(
         token.startswith(_ATTENTION_REPORT_PREFIXES) for token in tokens
@@ -203,7 +241,7 @@ _PATTERNS = (
     ("FFN", ("matmul", "gelu", "matmul")),
     ("FFN", ("matmul", "mul", "matmul")),
 )
-_PATTERN_BLOCKS = {pattern: block for block, pattern in _PATTERNS}
+_PATTERN_BLOCKS: dict[tuple[str, ...], str] = {pattern: block for block, pattern in _PATTERNS}
 _PATTERN_LENGTHS = {
     end: tuple(dict.fromkeys(len(pattern) for _, pattern in _PATTERNS if pattern[-1] == end))
     for end in {pattern[-1] for _, pattern in _PATTERNS}
@@ -253,8 +291,8 @@ def model_block(block: str) -> str:
     return "FFN" if block == "MoE" else block
 
 
-def _finalize_pending(member):
-    if member.block == "Unclassified" and not member.in_ffn_pattern and (
+def _finalize_pending(member: Event) -> Event:
+    if member.block == "Unclassified" and not member.is_hccl_aicpu_shadow and not member.in_ffn_pattern and (
         operator_family(member) in {"matmul", "mul"}
         or classify_cann_op(member.name, member.op_type).family == "GEMM_FFN"
     ):
@@ -262,10 +300,10 @@ def _finalize_pending(member):
     return member
 
 
-def classify_ordered(events):
+def classify_ordered(events: Iterable[Event]) -> Iterator[Event]:
     """Classify a chronological stream with bounded operator-pattern lookahead."""
-    pending = deque()
-    compute_pending = deque(maxlen=10)
+    pending: deque[Event] = deque()
+    compute_pending: deque[tuple[Event, str]] = deque(maxlen=10)
     for event in events:
         result = classify_event(
             name=event.name, op_type=event.op_type, task_type=event.task_type,
@@ -278,6 +316,7 @@ def classify_ordered(events):
         event.bound_family = result.bound_family
         event.is_comm = result.is_comm
         event.is_aicpu = result.is_aicpu
+        event.is_hccl_aicpu_shadow = result.is_hccl_aicpu_shadow
         event.in_ffn_pattern = False
         pending.append(event)
         if event.is_comm:
@@ -285,7 +324,7 @@ def classify_ordered(events):
             while pending:
                 yield _finalize_pending(pending.popleft())
             continue
-        if event.block != "Copy_Layout":
+        if event.block != "Copy_Layout" and not event.is_hccl_aicpu_shadow:
             family_now = operator_family(event)
             compute_pending.append((event, family_now))
             for size in _PATTERN_LENGTHS.get(family_now, ()):
@@ -343,7 +382,7 @@ def classify_ordered(events):
         yield _finalize_pending(pending.popleft())
 
 
-def apply(events: list) -> None:
+def apply(events: list[Event]) -> None:
     """Classify events in place without reordering the caller's list."""
     for _ in classify_ordered(sorted(events, key=lambda event: (event.start_ns, event.end_ns))):
         pass

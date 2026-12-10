@@ -49,6 +49,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.contracts.wire import canonical_bytes
 from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.core.outcome import Deadline
@@ -147,10 +148,12 @@ def disable_evaluation():
         yield
 
 
-def build_fixture() -> ExportBundle:
-    case = api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1})
+def build_fixture(*, admission_mode: SimulationAdmissionMode) -> ExportBundle:
+    mode = admission_mode
+    case = api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1, "admission_mode": mode})
     bundle = api.evaluate_origin(
-        case, request=StepRequest("decode", tokens=1, context=2048), replay=ReplayOptions(include_submission=True),
+        case, request=StepRequest("decode", tokens=1, context=2048, admission_mode=mode),
+        replay=ReplayOptions(include_submission=True),
     ).bundle
     kpis = require_step_kpis(bundle)
     span, floor = kpis.step_span_ns, kpis.step_l_star_ns
@@ -1076,7 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with TemporaryDirectory(prefix="mindie-sim-visual-") as temporary:
             output = Path(temporary).resolve()
-            bundle = build_fixture()
+            bundle = build_fixture(admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE)
             receipt = export_generation(bundle, output)
             failures: list[str] = []
 

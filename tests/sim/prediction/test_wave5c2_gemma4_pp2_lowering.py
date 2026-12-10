@@ -13,20 +13,30 @@
 from collections import Counter
 
 import pytest
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api, target_graphs, target_operators
+from mindie_agent.sim.hub.lowering import _rank_inputs
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
 from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.step import RankOps, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _A5 = "Ascend950DT_9582"
 _A3 = "Ascend910_9362"
 
 
-def _decode_ops(model: str, *, tp: int, ep: int = 1, layers: int = 1, sequences: int = 1):
+def _decode_ops(model: str, *, tp: int, ep: int = 1, layers: int = 1, sequences: int = 1,
+                runtime_stack: str | None = None):
     case = api.compose_case(
         model, _A5,
-        options={"tp": tp, "ep": ep, "quant": "bf16", "layers": layers, "sp": False,
-                 "graph_capture_mode": "decode_only_graph_capture"},
+        options={
+            "admission_mode": _PROBE, "language_model_only": True, "runtime_stack": runtime_stack,
+            "tp": tp, "ep": ep, "quant": "bf16", "layers": layers, "sp": False,
+            "graph_capture_mode": "decode_only_graph_capture",
+        },
     )
     graphs = target_graphs(case, phase="decode", tokens=1, sequences=sequences, context=512, scope="model")
     return graphs[0]
@@ -38,16 +48,33 @@ def _decode_ops(model: str, *, tp: int, ep: int = 1, layers: int = 1, sequences:
 ])
 def test_value_norm_gqa_and_sandwich_ffn(model, ep, activations):
     ops = _decode_ops(model, tp=4, ep=ep, layers=6)
+    prepared = _rank_inputs(RankOps(0, ops))
     for layer in (0, 5):  # Sliding and full attention, including cloned V.
         motif = [op for op in ops if op.layer == layer]
         by_suffix = {op.op_id.removeprefix(f"s0.l{layer}."): op for op in motif}
         qkv = by_suffix["qkv"]
-        expected = ["q_slice", "q_norm", "k_slice", "k_norm", "rope", "v_slice", "v_norm", "cache"]
+        expected = ["q_norm", "k_norm", "rope", "v_norm", "cache"]
         assert sorted(expected, key=lambda suffix: motif.index(by_suffix[suffix])) == expected
-        for port in ("q", "k", "v"):
-            sliced, normalized = (by_suffix[f"{port}_{operation}"] for operation in ("slice", "norm"))
-            assert sliced.deps == (qkv.op_id,)
-            assert normalized.deps == (sliced.op_id,)
+        for port_name, port in (("query", "q"), ("key", "k"), ("value", "v")):
+            assert f"{port}_slice" not in by_suffix
+            normalized = by_suffix[f"{port}_norm"]
+            assert normalized.deps == (qkv.op_id,)
+            assert len(normalized.ports.affine_realizations) == 1
+            real = normalized.ports.affine_realizations[0]
+            assert real.port_name == port_name
+            assert real.intent == "slice"
+            assert real.shared_temporary == f"s0.l{layer}.{port}_slice"
+            verdict = prepared.affine.verdicts[normalized.op_id, port_name]
+            assert isinstance(verdict, MaterializeGlueOpWitness)
+            assert verdict.kind == "Slice"
+            assert verdict.before_stages[0].aclnn_symbol == cann_symbols.Slice
+            transfers = [
+                transfer for transfer in prepared.affine.transfers.values()
+                if transfer.consumer_op_id == normalized.op_id
+            ]
+            assert len(transfers) == 1
+            assert transfers[0].kind == "Slice" and transfers[0].aclnn_symbol == cann_symbols.Slice
+            assert transfers[0].source_auth.value.producer_op_id == qkv.op_id
         rope = by_suffix["rope"]
         assert rope.execution.lowering.kernel.value.value == "_triton_rope"
         assert rope.deps == (by_suffix["q_norm"].op_id, by_suffix["k_norm"].op_id)
@@ -94,9 +121,10 @@ def test_parallel_dense_and_experts_route_from_independent_norms():
 def test_parallel_dense_pre_ffn_norm_retains_its_checkpoint_binding():
     case = api.compose_case(
         "gemma-4-26b-a4b", _A5,
-        options={"layers": 1, "tp": 4, "ep": 4, "graph_capture_mode": "decode_only_graph_capture"},
+        options={"admission_mode": _PROBE, "language_model_only": True, "layers": 1, "tp": 4, "ep": 4,
+                 "graph_capture_mode": "decode_only_graph_capture"},
     )
-    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 1, 512, 1, scope="model"))
+    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
     norm, = (node for _, nodes in invocation.logical_graph.nodes_by_rank for node in nodes
              if node.op_id == "s0.l0.norm2")
     assert tuple(item.binding.consumer_role for item in norm.source_bindings) == ("pre_ffn_norm",)
@@ -104,7 +132,7 @@ def test_parallel_dense_pre_ffn_norm_retains_its_checkpoint_binding():
 
 @pytest.mark.parametrize("tp", [1, 8])
 def test_layer_wide_qk_norm_reduces_only_fp32_statistics(tp):
-    ops = _decode_ops("minimax-m2", tp=tp, ep=tp)
+    ops = _decode_ops("minimax-m2", tp=tp, ep=tp, runtime_stack="ideal-target")
     by_suffix = {op.op_id.removeprefix("s0.l0."): op for op in ops if op.layer == 0}
     local = by_suffix["qk_local_stats"]
     rope = by_suffix["rope"]
@@ -134,7 +162,7 @@ def test_ordinary_per_head_qk_norm_keeps_its_existing_path():
 def test_pp2_plain_residual_keeps_single_conserved_boundary_transfer():
     case = api.compose_case(
         "qwen3-32b", _A3,
-        options={"pp": 2, "tp": 2, "quant": "bf16", "layers": 2, "sp": False,
+        options={"admission_mode": _PROBE, "pp": 2, "tp": 2, "quant": "bf16", "layers": 2, "sp": False,
                  "graph_capture_mode": "none"},
     )
     ops = target_operators(case, phase="decode", tokens=1, sequences=2, context=512, scope="model")
@@ -142,5 +170,5 @@ def test_pp2_plain_residual_keeps_single_conserved_boundary_transfer():
     assert send.stage == 0
     assert send.sharding.destination_stage.value == 1
     assert send.link_bytes == 2 * case.model.hidden_size * dtype_bytes(send.dtype) / case.runtime.parallel.tp
-    step = api.evaluate_step(case, StepRequest("decode", context=512, sequences=2, scope="model"))
+    step = api.evaluate_step(case, StepRequest("decode", context=512, sequences=2, scope="model", admission_mode=_PROBE))
     assert step.span_ms > 0

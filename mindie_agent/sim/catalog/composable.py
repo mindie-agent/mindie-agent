@@ -22,14 +22,18 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from typing import Protocol, TypedDict
 from dataclasses import replace
+from typing import Protocol, TypedDict
 
-from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
-from mindie_agent.sim.ir.total_values import JsonValue
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import is_wire_null, plain_json_object
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    plain_json_object,
+    wire_array,
+    wire_integer,
+    wire_number,
+)
 from mindie_agent.sim.schema.model import LayerPlan, MlaSpec, ModelSpec
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, QuantSpec, merge_source
 
@@ -42,9 +46,9 @@ from .hf_config import (
     unrecognized_fields,
 )
 
-_LONGCAT_MODEL_TYPES = frozenset({"longcat_flash", "longcat_flash_ngram"})
 _LONGCAT_SUBLAYERS_PER_BLOCK = 2
 _DSA_FIELDS = ("index_topk", "index_n_heads", "index_head_dim")
+_CHECKPOINT_MTP_FIELDS = ("use_mtp", "num_mtp_modules", "mtp_transformer_layers")
 _GENERIC_MTP_COUNT_KEYS = (
     "num_nextn_predict_layers", "num_mtp_layers", "mtp_num_hidden_layers", "num_mtp_modules",
 )
@@ -145,12 +149,6 @@ def _generic_declared_nextn(c: Mapping[str, JsonValue]) -> int:
         if val > 0:
             return val
     return 0
-
-
-def _is_dual_sublayer_block_config(c: Mapping[str, JsonValue]) -> bool:
-    return bool(c.get("dual_sublayers_per_block")) or (
-        str(c.get("model_type", "")).lower() in _LONGCAT_MODEL_TYPES
-    )
 
 
 def _longcat_plans(c: Mapping[str, JsonValue]) -> tuple[list[LayerPlan], list[str]]:
@@ -516,7 +514,8 @@ def _composable_metadata(
 
 
 def _composable_plans(
-    c: Mapping[str, JsonValue], family: str, dit_config: Slot[Mapping[str, JsonValue]],
+    c: Mapping[str, JsonValue], family: str, dit_config: Slot[Mapping[str, JsonValue]], *,
+    open_modeling: bool,
 ) -> tuple[list[LayerPlan], list[str], Slot[AuxiliarySpec]]:
     if family == "standard_deepseek":
         from .deepseek import (
@@ -535,46 +534,65 @@ def _composable_plans(
             plans = _standard_glm_plans(c)
         return plans, list(_standard_glm_gaps(c)), _aux_standard_glm(c)
     if family == "standard_minimax_m2":
+        from .config import _bool
         from .qwen import _standard_qwen_plans
 
-        standard = {
+        head_dim = _positive(c, "head_dim")
+        rotary_dim = _positive(c, "rotary_dim")
+        if rotary_dim > head_dim or rotary_dim % 2:
+            raise ModelingError(f"model_config_minimax_rotary_dim_invalid:{rotary_dim}/{head_dim}")
+        if "qk_norm_type" in c and c["qk_norm_type"] != "per_layer":
+            raise ModelingError(f"model_config_minimax_qk_norm_type_unsupported:{c['qk_norm_type']}")
+        use_routing_bias = _bool(c, "use_routing_bias", False)
+        standard: Mapping[str, JsonValue] = {
             **c, "num_experts": c["num_local_experts"],
             "moe_intermediate_size": c["intermediate_size"],
-            "partial_rotary_factor": wire_integer(c["rotary_dim"], "invalid_rotary_dim")
-            / wire_integer(c["head_dim"], "invalid_head_dim"),
+            "partial_rotary_factor": rotary_dim / head_dim,
+            "use_qk_norm": _bool(c, "use_qk_norm", True),
         }
         plans = [
-            replace(plan, router_mode=str(c["scoring_func"]), router_noaux_tc=bool(c["use_routing_bias"]))
+            replace(plan, router_mode=str(c["scoring_func"]), router_noaux_tc=use_routing_bias,
+                    router_norm_topk=True, router_dtype="fp32")
             for plan in _standard_qwen_plans(standard)
         ]
-        return plans, ["minimax_m2_tp_qk_norm", "optional_draft_structure_unresolved:num_mtp_modules"], EMPTY_SLOT
+        return plans, [], EMPTY_SLOT
     if family == "standard_qwen":
+        from .config import _standard_gqa_schema_defaults
         from .qwen import _aux_standard_qwen, _standard_qwen_gaps, _standard_qwen_plans
-        return _standard_qwen_plans(c), list(_standard_qwen_gaps(c)), Slot.of(_aux_standard_qwen(c))
+
+        standard = _standard_gqa_schema_defaults(c)
+        return _standard_qwen_plans(standard), list(_standard_qwen_gaps(standard)), Slot.of(_aux_standard_qwen(standard))
     if family == "standard_kimi":
         from .kimi import _aux_standard_kimi, _standard_kimi_gaps, _standard_kimi_plans
         return _standard_kimi_plans(c), list(_standard_kimi_gaps(c)), Slot.of(_aux_standard_kimi(c))
-    if _is_dual_sublayer_block_config(c):
+    if family == "standard_longcat":
         plans, gaps = _longcat_plans(c)
         return plans, gaps, EMPTY_SLOT
+    if family == "bailing_v3" and not (c.get("layer_attention_schedule") or c.get("layer_types")):
+        raise ModelingError("model_bailing_attention_schedule_required")
+    if family not in {"standard_llama", "diffusion_dit", "bailing_v3", "hunyuan_dense_v1"}:
+        raise ModelingError(f"model_catalog_profile_unsupported:{family}")
     plans, gaps = generic_plans(c, dit_config=dit_config)
-    if not dit_config.present and str(c.get("model_type", "")) not in {"llama", "mistral"}:
-        gaps.append("generic_architecture_semantics_not_fully_verified")
+    if family == "diffusion_dit" and not dit_config.present and not c.get("dit_config"):
+        gaps.append("model_dit_structure_required")
+    if family == "bailing_v3":
+        if {plan.attention for plan in plans} != {"kda", "mla"}:
+            gaps.append("model_bailing_attention_schedule_incomplete")
+        if not open_modeling:
+            gaps.append("model_shipping_architecture_unmerged:bailing_v3")
     return plans, gaps, EMPTY_SLOT
 
 
-def _composable_mtp(config: Mapping[str, JsonValue], plans: list[LayerPlan]) -> Slot[AuxiliarySpec]:
+def _composable_mtp(config: Mapping[str, JsonValue], plans: list[LayerPlan], family: str) -> Slot[AuxiliarySpec]:
     """Declare NextN MLA/GQA geometry for native dense and routed draft blocks."""
-    native_mtp = _is_dual_sublayer_block_config(config) or config.get("model_type") in {
-        "bailing_moe_v3", "bailing_hybrid",
-    }
+    native_mtp = family in {"standard_longcat", "bailing_v3"}
     field = "num_mtp_layers" if native_mtp else "num_nextn_predict_layers"
     raw_count = wire_integer(config.get(field) or 0, "catalog_numeric_value_invalid")
     decl_key = field if raw_count > 0 else next(
         (k for k in _GENERIC_MTP_COUNT_KEYS if wire_integer(config.get(k) or 0, "catalog_numeric_value_invalid") > 0), field,
     )
     count = raw_count if raw_count > 0 else _generic_declared_nextn(config)
-    dense = _is_dual_sublayer_block_config(config)
+    dense = family == "standard_longcat"
     if count <= 0:
         return EMPTY_SLOT
     donor = next((plan for plan in plans if plan.attention == "mla"), None)
@@ -638,14 +656,41 @@ def _resolve_composable_quant(config: Mapping[str, JsonValue]) -> tuple[QuantSpe
     return native, gaps
 
 
-def build_composable(key: str, config: Mapping[str, JsonValue], family: str = "generic") -> ModelSpec:
+def build_composable(
+    key: str, config: Mapping[str, JsonValue], family: str = "", *,
+    language_model_only: bool = False, open_modeling: bool = False,
+) -> ModelSpec:
+    from .config import (
+        _language_model_only,
+        _profile,
+        _with_language_model_scope,
+        entry_value,
+        flatten_config,
+    )
+
+    merged, _, _ = flatten_config(config)
+    profile = _profile(config, merged)
+    if family and family != profile:
+        raise ModelingError(f"model_catalog_profile_mismatch:{family}:{profile}")
+    family = profile
     normalize: Callable[[Mapping[str, JsonValue]], JsonObject] = normalize_config
     c = normalize(config)
-    dit_config = _dit_config(c)
-    plans, gaps, aux = _composable_plans(c, family, dit_config)
+    dit_config = _dit_config(c) if family == "diffusion_dit" else EMPTY_SLOT
+    plans, gaps, aux = _composable_plans(c, family, dit_config, open_modeling=open_modeling)
     plans = shared_owners(c, plans, gaps)
-    if not aux.present:
-        aux = _composable_mtp(c, plans)
+    model_facts: JsonObject = {}
+    if family == "standard_minimax_m2":
+        from .minimax_draft import minimax_checkpoint_mtp
+
+        model_facts = {
+            "qk_norm_scope": "full_hidden",
+            "checkpoint_mtp": minimax_checkpoint_mtp(c),
+        }
+        nextn_layers = 0
+    else:
+        nextn_layers = _generic_declared_nextn(c)
+    if not aux.present and nextn_layers:
+        aux = _composable_mtp(c, plans, family)
         if aux.present:
             declaration = dict(aux.value.mtp.value.source)["declaration"]
             gaps = [gap for gap in gaps if gap != f"optional_draft_structure_unresolved:{declaration}"]
@@ -659,9 +704,11 @@ def build_composable(key: str, config: Mapping[str, JsonValue], family: str = "g
     if c.get("hidden_act", "silu") not in {"silu", "swiglu", "situ"}:
         gaps.append(f"ffn_activation:{c['hidden_act']}:silu_proxy")
     consumed_extra: set[str] = set()
+    if family == "standard_minimax_m2":
+        consumed_extra.update((*_CHECKPOINT_MTP_FIELDS, "qk_norm_type", "rotary_dim", "use_routing_bias"))
     if family in {"standard_deepseek", "standard_glm"} or any(p.indexer for p in plans):
         consumed_extra.update(_DSA_FIELDS)
-    if _is_dual_sublayer_block_config(c):
+    if family == "standard_longcat":
         consumed_extra.update(("zero_expert_num", "ngram_embedding", "dual_sublayers_per_block", "routed_scaling_factor"))
     if any(p.attention == "mamba" for p in plans):
         consumed_extra.update(("mamba_num_heads", "mamba_d_state", "mamba_d_conv", "mamba_head_dim"))
@@ -683,8 +730,6 @@ def build_composable(key: str, config: Mapping[str, JsonValue], family: str = "g
         vision_spec = kimi_patch_merger(config, text)
     if not vision_spec.present and (vision or config.get("vision_tower")):
         gaps.append("vision_encoder_and_projector:language_backbone_only")
-    if c.get("rope_scaling"):
-        gaps.append("rope_scaling_variant")
     gaps = sorted(set(gaps))
     h = _positive(c, "hidden_size")
     first = plans[0]
@@ -718,14 +763,16 @@ def build_composable(key: str, config: Mapping[str, JsonValue], family: str = "g
     )
     from .model_facts import _model_weight_totals, with_catalog_facts
     from .weights import cache_row_bytes_by_layer
+    model = _with_language_model_scope(model, _language_model_only(config, language_model_only))
     params, weights, draft_params, draft_weights = _model_weight_totals(model)
     model = with_catalog_facts(model, (
         ("profile", family), ("model_type", c.get("model_type", "")),
-        ("num_nextn_predict_layers", _generic_declared_nextn(c)),
+        ("num_nextn_predict_layers", nextn_layers),
+        *model_facts.items(),
         ("parameter_count_body", params), ("resident_weight_bytes_body", weights),
         ("parameter_count_optional_draft", draft_params), ("optional_draft_weight_bytes", draft_weights),
         ("cache_row_bytes_by_layer", [[layer, size] for layer, size in cache_row_bytes_by_layer(model)]),
-        ("model_coverage", "partial" if gaps else "complete"),
+        ("model_coverage", entry_value(model.metadata, "model_coverage").value),
         ("attention_types", {kind: sum(p.attention == kind for p in plans)
                              for kind in sorted({p.attention for p in plans})}),
         ("ffn_types", {kind: sum(p.ffn == kind for p in plans)

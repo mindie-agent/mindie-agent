@@ -1094,6 +1094,7 @@ def test_release_audit_subjects_exist_in_current_sources(path, symbol):
 
 @pytest.mark.tier1
 def test_efficiency_and_phase_validation():
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
     from mindie_agent.core.outcome import PreconditionError
     from mindie_agent.integrations import sim_adapter
 
@@ -1104,6 +1105,7 @@ def test_efficiency_and_phase_validation():
         tokens=1,
         context=2048,
         sequences=4,
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
     )
     assert efficiency["schema"] == "mindie-sim.efficiency-4d/1"
     assert efficiency["roofline"]["realized_ms"] > 0

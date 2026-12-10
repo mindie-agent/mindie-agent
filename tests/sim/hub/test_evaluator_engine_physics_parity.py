@@ -13,6 +13,8 @@
 from dataclasses import replace
 
 import pytest
+from _support.kernel_invocation import seal_kernel_probe
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import (
@@ -24,7 +26,7 @@ from mindie_agent.sim.hub.evaluator import (
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import ResourceKey, ServiceModeRateEntry
+from mindie_agent.sim.ir.bindings import DTypeCode, ResourceKey, ServiceModeRateEntry
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
     CaptureEligibility,
@@ -70,6 +72,8 @@ from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 
 def _op(name, stream=0, die=0, **fields):
     abi = ResolvedAbiCapability("gemm", "aclnnMm", True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT)
@@ -79,11 +83,12 @@ def _op(name, stream=0, die=0, **fields):
     ), **fields)
 
 
-def _plan(hw, ops):
+def _plan(hw, ops, *, machine=None):
     dies = sorted({op.occurrence_key[2] for op in ops})
-    return PhysicalKernelPlan("logical", hw, "test", "rewrite", tuple(
+    plan = PhysicalKernelPlan("logical", hw, "test", "rewrite", tuple(
         (die, tuple(op for op in ops if op.occurrence_key[2] == die)) for die in dies
     ), (), ())
+    return seal_kernel_probe(plan, machine=machine)
 
 
 def _source(op, stages, *, wave=EMPTY_SLOT, accelerate=False):
@@ -101,6 +106,7 @@ def _source(op, stages, *, wave=EMPTY_SLOT, accelerate=False):
 def _case():
     return parse_case(compose_case(
         "qwen3-32b", "A5", tp=2, num_devices=2, layers=1,
+        admission_mode=_PROBE,
     ))
 
 
@@ -112,7 +118,7 @@ def _hardware():
 
 def _port(name, size, *, producer=""):
     return TensorPortContract(
-        name, "ND", "uint8", (size,), (size,), size, size,
+        name, "ND", DTypeCode.UINT8, (size,), (size,), size, size,
         producer_op_id=producer, producer_port_name="output" if producer else "",
     )
 
@@ -224,9 +230,9 @@ def test_disjoint_replica_replay_projects_settled_traffic(monkeypatch):
         stage = _access("read", size, die=op.occurrence_key[2])
         return lower_leaf_program(_source(op, (stage,)), hardware)
 
-    _, _, _, source = compile_origin_step(_case(), StepRequest("decode"))
+    _, _, _, source = compile_origin_step(_case(), StepRequest("decode", admission_mode=_PROBE))
     context = source.replay_context.value
-    plan = replace(_plan(hw, ops), replay_context=Slot.of(replace(
+    plan = replace(_plan(hw, ops, machine=machine), replay_context=Slot.of(replace(
         context, parallel=replace(context.parallel, tp=1, dp=2, ep=2, expert_tp=1, rank_table=()),
     )))
     replay = submit_iteration_plan(plan, ops, lower, machine=Slot.of(machine), reuse_replay=True)
@@ -267,8 +273,8 @@ def test_live_transfer_keeps_hbm_cap_and_copy_placement(monkeypatch):
 
 
 def test_capped_matrix_store_reaches_same_die_consumer() -> None:
-    case = api.compose_case("qwen3-8b", "A3", options={"tp": 2, "layers": 1})
-    result = api.evaluate_step(case, StepRequest("prefill", tokens=512, context=0, sequences=1))
+    case = api.compose_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
+    result = api.evaluate_step(case, StepRequest("prefill", tokens=512, context=0, sequences=1, admission_mode=_PROBE))
     rows = {row.occurrence_key[-1]: row for row in result.evaluated_origin.kernels if row.occurrence_key[2] == 0}
     producer = rows["s0.l0.gate_up"]
     consumer = rows["s0.l0.swiglu"]
@@ -310,8 +316,8 @@ def _assert_exposure_and_native_rollup(origin: EvaluatedOriginReceipt) -> None:
 
 
 def test_streamed_swiglu_pays_one_cold_read_rtt() -> None:
-    case = api.compose_case("qwen3-8b", "A3", options={"tp": 2, "layers": 1})
-    origin = api.evaluate_step(case, StepRequest("prefill", tokens=8192, context=0, sequences=1)).evaluated_origin
+    case = api.compose_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
+    origin = api.evaluate_step(case, StepRequest("prefill", tokens=8192, context=0, sequences=1, admission_mode=_PROBE)).evaluated_origin
     swiglu = next(row for row in origin.kernels if row.occurrence_key[2:] == (0, "s0.l0.swiglu"))
     assert swiglu.hbm_read_bytes > 0
     assert 210 <= swiglu.duration_us <= 220
@@ -337,8 +343,8 @@ def test_a5_copy_service_modes_scale_with_observed_clock() -> None:
 
 
 def test_a5_decode_live_store_preserves_read_floor_and_fixpipe_bytes() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"dp": 1, "tp": 8, "ep": 8, "layers": 1})
-    request = StepRequest("decode", tokens=1, context=512, sequences=1)
+    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8, "layers": 1})
+    request = StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     hw = plan.hardware_env
     primitive_table = load_primitives(hw.canonical_sku)
@@ -417,9 +423,10 @@ def test_sub_burst_read_retains_rounded_hbm_service() -> None:
 
 def test_aclgraph_replay_keeps_scoped_stars_pacing_out_of_host_submit() -> None:
     case = api.compose_case("qwen3-8b", "A3", options={
+        "admission_mode": _PROBE,
         "tp": 2, "layers": 1, "graph_capture_mode": "decode_only_graph_capture",
     })
-    origin = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1)).evaluated_origin
+    origin = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
     norm = next(row for row in origin.kernels if row.occurrence_key[2:] == (0, "s0.l0.norm1"))
     assert norm.capture_lineage.value.capture.effective_capture_mode == "aclgraph_full"
     assert norm.host_submit_ns == 1153
@@ -427,8 +434,8 @@ def test_aclgraph_replay_keeps_scoped_stars_pacing_out_of_host_submit() -> None:
 
 
 def test_a3_moe_exposure_conserves_step_span() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "A3", options={"dp": 1, "tp": 8, "ep": 8, "layers": 1})
-    origin = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1)).evaluated_origin
+    case = api.compose_case("qwen3-30b-a3b", "A3", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8, "layers": 1})
+    origin = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
     _assert_exposure_and_native_rollup(origin)
 
 
@@ -437,7 +444,7 @@ def test_overlapping_kernel_intervals_share_exposure() -> None:
     ops = (_op("short"), _op("long", 1))
 
     def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
-        stage = LeafStageSpec("launch", latency_ms=0.001) if op.stream_id == 0 else LeafStageSpec("timer", latency_ms=0.003)
+        stage = LeafStageSpec("launch", latency_ms=0.001, stage_role="launch") if op.stream_id == 0 else LeafStageSpec("timer", latency_ms=0.003)
         return lower_leaf_program(_source(op, (stage,)), hardware)
 
     replay = build_typed_replay(_plan(hw, ops), ops, lower)
@@ -513,7 +520,7 @@ def test_stars_shares_package_lanes_and_credits(monkeypatch, lanes, first_issues
     def lower(op, hardware):
         return lower_leaf_program(_source(op, (LeafStageSpec("kernel", latency_ms=0.01),)), hardware)
 
-    submitted = submit_iteration_plan(_plan(hw, ops), ops, lower, machine=Slot.of(case.machine))
+    submitted = submit_iteration_plan(_plan(hw, ops, machine=case.machine), ops, lower)
     engine = submitted.engine
     engine.advance()
     issues = [submitted.dispatch[(op.occurrence_key[0], op.occurrence_key[-1])][-1].time for op in ops]
@@ -537,7 +544,7 @@ def test_stars_placeholder_uses_net_calibrated_dispatch(monkeypatch):
     def lower(kernel, hardware):
         return lower_leaf_program(_source(kernel, (LeafStageSpec("kernel", latency_ms=0.02),)), hardware)
 
-    submitted = submit_iteration_plan(_plan(hw, (op,)), (op,), lower, machine=Slot.of(case.machine))
+    submitted = submit_iteration_plan(_plan(hw, (op,), machine=case.machine), (op,), lower)
     submitted.engine.advance()
     _, _, credit, issued = submitted.dispatch[(0, "kernel")]
     assert issued.time - credit.time == pytest.approx(0.004)
@@ -545,8 +552,8 @@ def test_stars_placeholder_uses_net_calibrated_dispatch(monkeypatch):
 
 
 def test_settled_grouped_gemm_preserves_hbm_bound() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"dp": 1, "tp": 8, "ep": 8})
-    result = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1))
+    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8})
+    result = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE))
     expert_up = next(row for row in result.evaluated_origin.kernels
                      if row.occurrence_key[2:] == (0, "s0.l0.expert_up"))
     assert expert_up.implementation_id == "grouped_gemm"
@@ -555,11 +562,12 @@ def test_settled_grouped_gemm_preserves_hbm_bound() -> None:
 
 def test_settled_grouped_gemm_preserves_hbm_bound_at_observed_clock() -> None:
     case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "dp": 1, "tp": 8, "ep": 8, "quant": "bf16", "sp": False,
         "graph_capture_mode": "decode_only_graph_capture",
         "prompt_tokens": 512, "output_tokens": 24, "concurrency": 8,
     })
-    request = StepRequest("decode", tokens=1, context=512, sequences=8, scope="model")
+    request = StepRequest("decode", tokens=1, context=512, sequences=8, scope="model", admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     hw = resolve_hardware_env(case.machine, runtime_env=plan.hardware_env.runtime_env,
                               observed_aicore_freq_mhz=Slot.of(304.3))

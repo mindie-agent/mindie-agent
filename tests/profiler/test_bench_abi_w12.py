@@ -39,9 +39,11 @@ def _run_probe(site, code, *args):
 
 @pytest.fixture
 def live_package_site(tmp_path, monkeypatch):
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
-    assert os.environ[abi.VISIBLE_DEVICES_ENV].split(",")[0] == "5"
+    visible_live_phy_ids(min_count=1)
     pytest.importorskip("torch")
     pytest.importorskip("torch_npu")
 
@@ -51,11 +53,14 @@ def live_package_site(tmp_path, monkeypatch):
 
 
 def _probe_optional_import(site, error_type, message):
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    phy_id = visible_live_phy_ids()[0]
     (site / "flash_attn_npu.py").write_text(
         f"raise {error_type.__name__}({message!r})\n", encoding="utf-8",
     )
     out = site.parent / "receipt.json"
-    code = """
+    code = f"""
 import json
 import sys
 from pathlib import Path
@@ -64,12 +69,12 @@ import torch
 import torch_npu
 from mindie_agent.profiler.bench import abi
 
-receipt = abi.build_abi_receipt(torch=torch, torch_npu=torch_npu, allowed_phy_ids=(5,))
+receipt = abi.build_abi_receipt(torch=torch, torch_npu=torch_npu, allowed_phy_ids=({phy_id},))
 Path(sys.argv[1]).write_text(json.dumps(receipt), encoding="utf-8")
 """
     _run_probe(site, code, str(out))
     receipt = json.loads(out.read_text(encoding="utf-8"))
-    assert receipt["device"]["physical_id"] == 5
+    assert receipt["device"]["physical_id"] == phy_id
     return receipt
 
 

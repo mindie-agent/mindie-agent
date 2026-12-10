@@ -24,7 +24,7 @@ from mindie_agent.contracts.ir.types import LinkTier, MeshAxisName
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
-from .bindings import ModelingError, NodeId
+from .bindings import DTypeCode, ModelingError, NodeId, _require_dtype_code
 from .total_values import EMPTY_SLOT, LookupResult, Slot
 
 EMPTY_LINEAR_SHARDING = LinearShardingPlan()
@@ -54,16 +54,8 @@ _bounded_lru_cache: _CacheFactory = lru_cache
 
 LinearScope = Literal["body", "draft", "vision", "diffusion", "head", "embed", "engram"]
 ParameterKind = Literal[
-    "linear",
-    "grouped_linear",
-    "embedding",
-    "norm",
-    "bias",
-    "per_head",
-    "conv",
-    "modulation",
-    "router",
-    "state",
+    "linear", "grouped_linear", "embedding", "norm", "bias",
+    "per_head", "conv", "modulation", "router", "state",
 ]
 CollectiveKind = Literal[
     "none",
@@ -683,15 +675,17 @@ class ReshardAction:
         }
 
 
-
 @dataclass(frozen=True, slots=True)
 class TransformSpec:
     """Explicit rotation and transform buffers (e.g., FlatQuant 64x64 and 80x80 BF16 Kronecker HBM tables)."""
 
     op: QuantTransformOp = "none"
     kronecker_factor_shapes: tuple[tuple[int, int], ...] = ()
-    transform_dtype: str = "BF16"
+    transform_dtype: DTypeCode = DTypeCode.BF16
     transform_bytes_per_role: int = 0
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.transform_dtype, "transform_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -710,7 +704,7 @@ class QuantFormatSpec:
     payload_bits: int                               # 4, 8, 16, 32
     activation_bits: int                            # 4, 8, 16, 32
     accumulator_bits: int = 32
-    scale_dtype: str = "NONE"                       # "NONE" | "FP32" | "BF16" | "FP8_E4M3" | "E8M0"
+    scale_dtype: DTypeCode | Literal["none"] = "none"  # "none" | DTypeCode (FP32 / BF16 / FP8_E4M3 / FP8_E8M0)
     scale_elem_bits: int = 0                        # Exact integer bits (0/8/16/32) — zero float hash hazard!
     second_level_scale_bits: int = 0                # e.g. 32 for NVFP4 global FP32 tensor scale
     group_shape: tuple[int, int] = (1, 0)           # (rows, cols); 0 = full dim along group_axis
@@ -729,6 +723,9 @@ class QuantFormatSpec:
     kv_cache_applicable: bool = False
 
     def __post_init__(self) -> None:
+        if not (isinstance(self.scale_dtype, DTypeCode)
+                or (type(self.scale_dtype) is str and self.scale_dtype == "none")):
+            raise ModelingError(f"quant_format_scale_dtype_requires_dtype_code:{self.scale_dtype!r}")
         if self.payload_bits not in (4, 8, 16, 32):
             raise ValueError(f"unsupported payload_bits={self.payload_bits}")
         if self.scale_elem_bits not in (0, 8, 16, 32) or self.scale_pack_multiple < 1:
@@ -783,14 +780,14 @@ class QuantFormatSpec:
             groups_r = (hi - 1) // row_group - lo // row_group + 1
         else:
             groups_r = 1
-        col_lo, col_hi = box[-1]
-        groups_c = (col_hi - 1) // col_group - col_lo // col_group + 1 if col_group > 0 else 1
-        pack = self.scale_pack_multiple
-        groups_c = (groups_c + pack - 1) // pack * pack
+        groups_c = self.scale_pack_multiple
+        if col_group:
+            col_lo, col_hi = box[-1]
+            span = col_group * groups_c
+            groups_c *= (col_hi - 1) // span - col_lo // span + 1
         payload_bytes = (prod(shape) * self.payload_bits + 7) // 8
         scale_bytes = (groups_r * groups_c * self.scale_elem_bits + 7) // 8
-        scale_bytes += (self.second_level_scale_bits + 7) // 8 if self.second_level_scale_bits > 0 else 0
-        return payload_bytes, scale_bytes, self.transform.transform_bytes_per_role
+        return payload_bytes, scale_bytes + (max(0, self.second_level_scale_bits) + 7) // 8, self.transform.transform_bytes_per_role
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {

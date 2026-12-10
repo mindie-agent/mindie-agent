@@ -10996,6 +10996,7 @@ def _stage_b_probe_diffusion_hccl_and_vector(
     from mindie_agent.sim.catalog.quant import quant_preset
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
     from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+    from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.domain_types import AxisName
     from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
     from mindie_agent.sim.ir.leaf_specs import (
@@ -11123,7 +11124,8 @@ def _stage_b_probe_diffusion_hccl_and_vector(
             ))
             vector.build_program(op, hw)
         ring = VectorNormKernelSpec(variant="ring_attention_update", rows=256, width=128,
-                                    num_heads=16, head_dim=128, input_dtype="bf16", output_dtype="bf16")
+                                    num_heads=16, head_dim=128,
+                                    input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.BF16)
         op_ru = _stage_b_leaf_op("stage_b.ru", "vector", cann_symbols.RingAttentionUpdateV2, ring,
                                 implementation="ring_attention_update")
         VectorPhysicsKernel().build_program(op_ru, resolve_hardware_env(case_a5.machine))
@@ -11340,7 +11342,7 @@ def _stage_b_probe_sparse_kda_and_conv(
     from mindie_agent.sim import compose_case, parse_case
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-    from mindie_agent.sim.ir import ResolvedAbiCapability
+    from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
     from mindie_agent.sim.ir.leaf_specs import (
         CausalConvParams,
         KdaParams,
@@ -11355,9 +11357,9 @@ def _stage_b_probe_sparse_kda_and_conv(
 
     def _run_sparse_indexer() -> None:
         for case, dtype, symbol, implementation in (
-            (case_a3, "bf16", LIGHTNING_ABI, "bf16_lightning_indexer_v2"),
-            (case_a5, "bf16", LIGHTNING_ABI, "bf16_lightning_indexer_v2"),
-            (case_a5, "int8", QLI_V2_ABI, QLI_V2_ABI),
+            (case_a3, DTypeCode.BF16, LIGHTNING_ABI, "bf16_lightning_indexer_v2"),
+            (case_a5, DTypeCode.BF16, LIGHTNING_ABI, "bf16_lightning_indexer_v2"),
+            (case_a5, DTypeCode.INT8, QLI_V2_ABI, QLI_V2_ABI),
         ):
             spec = SparseIndexerKernelSpec(
                 variant="lightning_indexer_fused_topk", batch_size=2, query_tokens=64,
@@ -11400,7 +11402,7 @@ def _stage_b_probe_sparse_kda_and_conv(
             EMPTY_SLOT, "fla_npu", "caller", EMPTY_SLOT)
         for variant in ("kda_prepare", "kda_chunk_prefill", "kda_state_gather_scatter"):
             spec = RecurrentKernelSpec(
-                variant=variant, lengths=(64,), dtype="bf16", state_dtype="fp32",
+                variant=variant, lengths=(64,), dtype=DTypeCode.BF16, state_dtype=DTypeCode.FP32,
                 kda=Slot.of(KdaParams(16, 16, 128, 128, 64)),
                 has_initial_state=(True,))
             op = PhysicalKernelOp(
@@ -11411,7 +11413,7 @@ def _stage_b_probe_sparse_kda_and_conv(
                 raise ValueError(f"stage_b_kda_leaf_has_no_stages:{variant}")
         for case in (case_a3, case_a5):
             spec = RecurrentKernelSpec(
-                variant="causal_conv_update", lengths=(1,), state_dtype="bf16",
+                variant="causal_conv_update", lengths=(1,), state_dtype=DTypeCode.BF16,
                 causal_conv=Slot.of(CausalConvParams(
                     channels=2048, kernel_width=4, state_history_slots=3, state_rows=1,
                 )),
@@ -11438,6 +11440,7 @@ def _stage_b_probe_moe_quant_and_wrappers(
     from mindie_agent.contracts.abi_registry import symbols
     from mindie_agent.sim import operator_costs
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.leaf_specs import (
         GroupedMatrixParams,
         MatrixKernelSpec,
@@ -11459,7 +11462,7 @@ def _stage_b_probe_moe_quant_and_wrappers(
         (gating,) = gdn_call.ops
         rows, heads = gating.local_shape
         spec = VectorNormKernelSpec(variant="gdn_gating", rows=rows, width=heads,
-                                    input_dtype="fp32", output_dtype="fp32")
+                                    input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32)
         op = _stage_b_leaf_op(gating.op_id, "vector", "fused_gdn_gating_kernel", spec)
         spine.lower_kernel(replace(op, abi_binding=replace(op.abi_binding, launch_path="triton")), hw_a5)
         qgc = build_quantized_grouped_source_call({
@@ -11474,9 +11477,9 @@ def _stage_b_probe_moe_quant_and_wrappers(
         op = _stage_b_leaf_op("stage_b.gg", "grouped_moe", symbols.GroupedMatmul, spec,
                               implementation="grouped_gemm")
         spine.lower_kernel(op, hw_a3)
-        dequant = replace(spec, variant="dequant_swiglu_quant", n=1024, dtype_a="int32",
+        dequant = replace(spec, variant="dequant_swiglu_quant", n=1024, dtype_a=DTypeCode.INT32,
                           mx_quant=Slot.of(MxQuantEpilogueParams(epilogue_activation="swiglu",
-                                                                 epilogue_quant_dtype="int8")))
+                                                                 epilogue_quant_dtype=DTypeCode.INT8)))
         op = _stage_b_leaf_op("stage_b.gq", "grouped_moe", symbols.DequantSwigluQuant, dequant)
         spine.lower_kernel(op, hw_a5)
 
@@ -11494,20 +11497,20 @@ def _stage_b_probe_moe_quant_and_wrappers(
         spine.lower_kernel(op, hw_a5)
         m4 = MatrixKernelSpec(
             variant="grouped_gemm", m=64, n=2048, k=4096, grouped=grouped,
-            dtype_a="mxfp8", dtype_b="mxfp4", compute_dtype="mxfp4",
+            dtype_a=DTypeCode.MXFP8, dtype_b=DTypeCode.MXFP4, compute_dtype=DTypeCode.MXFP4,
             mx_quant=Slot.of(MxQuantEpilogueParams(act_mx_scaled=True, weight_mx_scaled=True)),
         )
         op = _stage_b_leaf_op("stage_b.mxfp4", "grouped_moe", symbols.GroupedMatmul, m4,
                               implementation="grouped_gemm")
         spine.lower_kernel(op, hw_a5)
-        w4 = replace(m4, n=4096, k=2048, dtype_a="int8", dtype_b="int4", compute_dtype="int4",
-                     mx_quant=Slot.of(MxQuantEpilogueParams(weight_scale_dtype="fp32")))
+        w4 = replace(m4, n=4096, k=2048, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT4, compute_dtype=DTypeCode.INT4,
+                     mx_quant=Slot.of(MxQuantEpilogueParams(weight_scale_dtype=DTypeCode.FP32)))
         op = _stage_b_leaf_op("stage_b.w4d", "grouped_moe", symbols.GroupedMatmul, w4,
                               implementation="grouped_gemm")
         spine.lower_kernel(op, hw_a3)
         mx = MatrixKernelSpec(
             variant="mxfp8_gemm", m=16, n=1024, k=4096,
-            dtype_a="mxfp8", dtype_b="mxfp8", compute_dtype="mxfp8",
+            dtype_a=DTypeCode.MXFP8, dtype_b=DTypeCode.MXFP8, compute_dtype=DTypeCode.MXFP8,
             mx_quant=Slot.of(MxQuantEpilogueParams(act_mx_scaled=True, weight_mx_scaled=True)),
         )
         op = _stage_b_leaf_op("stage_b.lp", "mx_quant_matrix", symbols.QuantBatchMatmulV3, mx)

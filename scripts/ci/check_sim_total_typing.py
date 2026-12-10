@@ -33,6 +33,7 @@ import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
+from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 from functools import cache, lru_cache
 from importlib.util import resolve_name
@@ -161,10 +162,10 @@ ALLOWED_ZERO_OR_ONE_SLOTS = (
 CANONICAL_OWNERS = {
     "FabricPortWork": f"{SIM}.ir.leaf_program.FabricPortWork",
     "ParallelTopology": f"{SIM}.ir.logical_graph.ParallelTopology",
+    "RecurrentStateTransfer": f"{SIM}.ir.leaf_specs.RecurrentStateTransfer",
     "ResolvedHardwareEnv": f"{SIM}.ir.bindings.ResolvedHardwareEnv",
 }
-PORT_SHADOWS = {"_PortWork", "_FabricWork", "RecurrentPortWork",
-                "AicpuCommTransfer", "RecurrentStateTransfer"}
+PORT_SHADOWS = {"_PortWork", "_FabricWork", "RecurrentPortWork", "AicpuCommTransfer"}
 REFLECTION = {"getattr", "hasattr", "setattr", "delattr", "vars"}
 DYNAMIC = {"eval", "exec", "globals", "__import__"}
 TYPING_NAMES = {"Any", "Optional", "Union", "Literal", "Annotated", "TypeAlias",
@@ -2726,12 +2727,219 @@ def emit(args: argparse.Namespace, scan: Scan | None, findings: list[Finding], e
     return int(status == "FAIL")
 
 
+_EXTERNAL_FULL = ("mindie_agent/contracts", "scripts/dev")
+_EXTERNAL_RATCHET = ("mindie_agent/profiler/sim_export", "mindie_agent/integrations")
+_EXTERNAL_REFLECTION = {"getattr", "hasattr"}
+
+
+def _external_sites(path: str, source: str, ratchet: bool) -> list[tuple[Finding, int]]:
+    tree = ast.parse(source, filename=path)
+    nodes = list(ast.walk(tree))
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    typing_modules = set(TYPING_MODULES)
+    builtin_modules = {"builtins"}
+    any_names = {"Any"}
+    reflections = set(_EXTERNAL_REFLECTION)
+    typing_refs: dict[str, str] = {}
+    dict_names = {"dict"}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in TYPING_MODULES:
+                    typing_modules.add(alias.asname or alias.name)
+                elif alias.name == "builtins":
+                    builtin_modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if node.module in TYPING_MODULES:
+                    typing_refs[local] = alias.name
+                    if alias.name == "Any":
+                        any_names.add(local)
+                    elif alias.name == "Dict":
+                        dict_names.add(local)
+                elif node.module == "builtins" and alias.name in _EXTERNAL_REFLECTION:
+                    reflections.add(local)
+                elif node.module == "builtins" and alias.name == "dict":
+                    dict_names.add(local)
+
+    allowed_lines = {
+        token.start[0] for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT and token.string.startswith("# ALLOWED_REFLECT:")
+    } if "# ALLOWED_REFLECT:" in source else set()
+    result: list[tuple[Finding, int]] = []
+
+    def typing_name(node: ast.AST) -> str:
+        ref = dotted(node)
+        module, _, name = ref.rpartition(".")
+        return name if module in typing_modules else typing_refs.get(ref, ref)
+
+    def reflection_ref(node: ast.AST) -> bool:
+        name = dotted(node)
+        module, _, attr = name.rpartition(".")
+        return name in reflections or module in builtin_modules and attr in _EXTERNAL_REFLECTION
+
+    def record(rule: str, expr: ast.AST, origin: ast.AST) -> None:
+        scopes: list[str] = []
+        enclosing = parents.get(origin)
+        while enclosing is not None:
+            if isinstance(enclosing, DEFS):
+                scopes.append(enclosing.name)
+            enclosing = parents.get(enclosing)
+        owner = ".".join(reversed(scopes)) or "<module>"
+        expression = ast.unparse(expr)
+        stable = f"{rule}:{owner}:{ast.dump(expr)}"
+        result.append((
+            Finding(rule, path, owner, origin.lineno, origin.col_offset + 1, expression, stable),
+            origin.end_lineno or origin.lineno,
+        ))
+
+    def annotation_strings(node: ast.AST, origin: ast.AST | None = None) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if (parsed := forward_ref(node.value)) is not None:
+                annotation_strings(parsed, origin or node)
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            if origin is not None and (dotted(node) in any_names or typing_name(node) == "Any"):
+                record("EXTERNAL_ANY", node, origin)
+        elif isinstance(node, ast.Subscript):
+            name = typing_name(node.value)
+            if name == "Literal":
+                return
+            parts = tuple_items(node.slice)
+            if origin is not None:
+                check_dict(node, origin)
+            for part in parts[:1] if name == "Annotated" else parts:
+                annotation_strings(part, origin)
+        elif isinstance(node, (ast.BinOp, ast.Tuple, ast.List, ast.Starred)):
+            for child in ast.iter_child_nodes(node):
+                annotation_strings(child, origin)
+
+    def check_dict(node: ast.Subscript, origin: ast.AST) -> None:
+        if ratchet and (dotted(node.value) in dict_names or typing_name(node.value) == "Dict"):
+            parts = [alias_body(part) for part in tuple_items(node.slice)]
+            if [dotted(part) for part in parts] == ["str", "object"]:
+                record("EXTERNAL_OPEN_DICT", node, origin)
+
+    for node in nodes:
+        if isinstance(node, (ast.Name, ast.Attribute)) and (
+            dotted(node) in any_names or typing_name(node) == "Any"
+        ):
+            record("EXTERNAL_ANY", node, node)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module in TYPING_MODULES:
+            for alias in node.names:
+                if alias.name == "Any":
+                    record("EXTERNAL_ANY", alias, alias)
+        elif isinstance(node, ast.Subscript):
+            check_dict(node, node)
+        elif isinstance(node, ast.Call):
+            if node.lineno not in allowed_lines and reflection_ref(node.func):
+                record("EXTERNAL_REFLECTION", node, node)
+            if node.args and typing_name(node.func) in {"cast", "ForwardRef", "TypeAliasType"}:
+                for arg in node.args[1:2] if typing_name(node.func) == "TypeAliasType" else node.args[:1]:
+                    annotation_strings(arg)
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            if (
+                node.lineno not in allowed_lines and reflection_ref(node)
+                and not (isinstance(parent, ast.Call) and parent.func is node)
+            ):
+                record("EXTERNAL_REFLECTION", node, node)
+        if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation is not None:
+            annotation_strings(node.annotation)
+            if isinstance(node, ast.AnnAssign) and node.value is not None and typing_name(node.annotation) == "TypeAlias":
+                annotation_strings(node.value)
+        elif isinstance(node, FUNCTIONS) and node.returns is not None:
+            annotation_strings(node.returns)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Constant, ast.Subscript, ast.BinOp)):
+            if isinstance(node.value, (ast.Subscript, ast.BinOp)) or any(
+                isinstance(target, ast.Name) and target.id[:1].isupper() for target in node.targets
+            ):
+                annotation_strings(node.value)
+        elif type(node).__name__ == "TypeAlias":
+            annotation_strings(node.value)
+    return result
+
+
+def _external_typing(
+    root: Path, git_root: Path, base_ref: str | None, target_ref: str | None,
+) -> tuple[list[Finding], int]:
+    prefixes = (*_EXTERNAL_FULL, *_EXTERNAL_RATCHET)
+    base = git_commit(git_root, base_ref) if base_ref else None
+    target = git_commit(git_root, target_ref) if target_ref and target_ref.upper() != "WORKTREE" else None
+    if target:
+        paths = {os.fsdecode(path) for path in git(
+            git_root, "ls-tree", "-rz", "--name-only", target, "--", *prefixes,
+        ).split(b"\0") if path.endswith(b".py")}
+    else:
+        paths = {path.relative_to(root).as_posix() for prefix in prefixes for path in (root / prefix).rglob("*.py")
+                 if path.is_file() and "__pycache__" not in path.parts}
+    changed = paths
+    old_paths: set[str] = set()
+    if base:
+        changed = {os.fsdecode(path) for path in git(
+            git_root, "diff", "--no-renames", "--name-only", "-z", base, *([target] if target else []),
+            "--", *_EXTERNAL_RATCHET,
+        ).split(b"\0")}
+        old_paths = {os.fsdecode(path) for path in git(
+            git_root, "ls-tree", "-rz", "--name-only", base, "--", *_EXTERNAL_RATCHET,
+        ).split(b"\0")}
+        changed.update(paths - old_paths)
+    findings: list[Finding] = []
+    scanned = 0
+    for path in sorted(paths):
+        ratchet = any(under(path, prefix) for prefix in _EXTERNAL_RATCHET)
+        if ratchet and path not in changed and (target or root == git_root):
+            continue
+        source = (git(git_root, "show", f"{target}:{path}").decode() if target
+                  else (root / path).read_text(encoding="utf-8"))
+        if not source.strip():
+            continue
+        scanned += 1
+        current = _external_sites(path, source, ratchet)
+        if not (current and ratchet and base and path in old_paths):
+            findings.extend(item for item, _ in current)
+            continue
+        previous = git(git_root, "show", f"{base}:{path}").decode()
+        remaining = Counter(item.stable_id for item, _ in _external_sites(path, previous, ratchet))
+        changed_lines = {
+            line for op, _, _, start, end in SequenceMatcher(
+                None, previous.splitlines(), source.splitlines(), autojunk=False,
+            ).get_opcodes() if op != "equal" for line in range(start + 1, end + 1)
+        }
+        for item, _ in sorted(current, key=lambda site: any(
+            line in changed_lines for line in range(site[0].line, site[1] + 1)
+        )):
+            if remaining[item.stable_id]:
+                remaining[item.stable_id] -= 1
+            else:
+                findings.append(item)
+    return findings, scanned
+
+
+def _emit_external(args: argparse.Namespace, findings: list[Finding], errors: list[str], scanned: int = 0) -> int:
+    status = "FAIL" if findings or errors else "PASS"
+    if args.json:
+        print(json.dumps({
+            "status": status, "files_scanned": scanned,
+            "findings": [asdict(item) for item in findings], "errors": errors,
+        }, sort_keys=True))
+    else:
+        for item in findings[:30]:
+            print(f"[{item.rule}] {item.path}:{item.line}:{item.col} {item.qualname}: {item.expression}")
+        for error in errors:
+            print(error)
+        print(f"external_typing: {status} ({scanned} files, {len(findings)} findings)")
+    return int(status == "FAIL")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--generate-baseline", type=Path)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--check-external-typing", action="store_true",
+                        help="Scan Stage-E typing outside Sim independently of the protected baseline.")
     parser.add_argument("--base", help="Protected Git commit containing the previous baseline")
     parser.add_argument("--check-locked-mypy", action="store_true")
     parser.add_argument("--require-mypy", action="store_true")
@@ -2739,12 +2947,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--git-repo", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--target", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if not (args.generate_baseline or args.verify or args.base or args.check_locked_mypy or args.require_mypy or args.json):
-        parser.error("choose --verify, --generate-baseline, --base, --check-locked-mypy or --json")
+    if not (args.generate_baseline or args.verify or args.base or args.check_locked_mypy or args.require_mypy
+            or args.json or args.check_external_typing):
+        parser.error("choose --verify, --check-external-typing, --generate-baseline, --base, --check-locked-mypy or --json")
+    if args.check_external_typing and (
+        args.verify or args.generate_baseline or args.baseline or args.check_locked_mypy or args.require_mypy
+    ):
+        parser.error("--check-external-typing is independent of simulator baseline and mypy modes")
     if args.generate_baseline and (args.verify or args.base or args.check_locked_mypy or args.require_mypy):
         parser.error("--generate-baseline cannot be combined with verification modes")
     root = args.repo.resolve()
     git_root = args.git_repo.resolve() if args.git_repo else root
+    if args.check_external_typing:
+        try:
+            findings, scanned = _external_typing(root, git_root, args.base, args.target)
+            return _emit_external(args, findings, [], scanned)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, SyntaxError, RecursionError, tokenize.TokenError) as exc:
+            return _emit_external(args, [], [str(exc)])
     path = args.baseline or root / BASELINE
     scan = None
     try:

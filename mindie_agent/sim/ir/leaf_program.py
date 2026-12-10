@@ -29,14 +29,18 @@ from .bindings import (
     PhysicalRouteKey,
     PortName,
     RateUnitScope,
+    ResourceKey,
     cached_canonical_sha256,
 )
 from .leaf_linkage import (
     CaptureAndCalibrationLineage,
+    CoreType,
+    StorageFormat,
     StreamOverlapContract,
     TensorPortContract,
     UrmaQueueTrace,
 )
+from .op_enums import KernelFamily
 from .total_values import EMPTY_SLOT, Metric, Slot
 
 # Compact native descriptors retain their ABI limits.
@@ -114,8 +118,44 @@ ExtendedPipeName = Literal[
 ]
 
 PipeName = PrimaryPipeName | ExtendedPipeName
+PipeCapTarget = PipeName | Literal["link"] | ResourceKey
 WorkUnit = Literal["flops", "ops", "bytes", "lanes", "instructions", "calls", "ms", "row_fraction"]
 BufferPoolKind = Literal["l1", "l0a", "l0b", "l0c", "ub", "l2", "hbm", "ssbuffer"]
+StageRole = Literal["work", "launch", "fixpipe_setup", "sync", "aicpu"]
+
+_AIC_CORE_PIPES = frozenset({"aic", "mte1", "mte2_aic", "fixpipe"})
+_AIC_COPY_PIPES = frozenset({"mte2_aic", "fixpipe"})
+_AIC_EXTENDED_PIPES = frozenset({
+    "mte1_l0a", "mte1_l0b", "mte1_l0b_transpose", "mte1_l1_ub", "mte2_aic_l2", "mte2_aic_dram",
+})
+_AIV_CORE_PIPES = frozenset({"aiv", "mte2_aiv", "mte3"})
+_AIV_COPY_PIPES = frozenset({"mte2_aiv", "mte3"})
+_AIV_EXTENDED_PIPES = frozenset({
+    "mte2_aiv_l2", "mte2_aiv_dram", "mte3_ub_gm", "mte3_ub_l1", "hbm_atomic_rmw",
+    "reg_data_writes", "reg_ub_accesses", "reg_ub_stores", "reg_alu_lanes", "reg_special_lanes",
+    "reg_reduce_lanes", "reg_shuffle_lanes", "reg_issue_slots", "scalar_store_issue",
+    "ub_copy", "pipe_v_lanes", "pipe_v_issue", "ub_read_bytes", "ub_write_bytes",
+    "pipe_s_issue", "simt_ops",
+})
+_FABRIC_CORE_PIPES = frozenset({"hccl", "hccl_tx", "hccl_rx", "switch_plane", "h2d_dma", "d2h_dma", "offload_ssd"})
+
+
+@dataclass(frozen=True, slots=True)
+class FabricPortBinding:
+    """Physical fabric port binding and optional explicit service rate for a pipe work term."""
+
+    port: FabricPortKey
+    port_rate: float = 0.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.port_rate, bool) or not isfinite(self.port_rate) or self.port_rate < 0.0:
+            raise ValueError("invalid_fabric_port_rate")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "port": encode(self.port),
+            "port_rate": encode(self.port_rate),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,30 +165,27 @@ class PipeWorkTerm:
     pipe: ExtendedPipeName
     amount: float
     unit: WorkUnit
+    fabric: Slot[FabricPortBinding] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "amount": encode(self.amount),
+            "fabric": encode(self.fabric),
             "pipe": encode(self.pipe),
             "unit": encode(self.unit),
         }
 
 
-@dataclass(frozen=True, slots=True)
-class FabricPipeWork(PipeWorkTerm):
-    """Pipe demand whose service is charged to a physical fabric port."""
-
-    port: FabricPortKey
-    port_rate: float = 0.0
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "pipe": encode(self.pipe),
-            "amount": encode(self.amount),
-            "unit": encode(self.unit),
-            "port": encode(self.port),
-            "port_rate": encode(self.port_rate),
-        }
+def fabric_pipe_work(
+    pipe: ExtendedPipeName,
+    amount: float,
+    port: FabricPortKey,
+    port_rate: float = 0.0,
+    *,
+    unit: WorkUnit = "bytes",
+) -> PipeWorkTerm:
+    """Construct a PipeWorkTerm bound to a physical fabric port."""
+    return PipeWorkTerm(pipe, amount, unit, fabric=Slot.of(FabricPortBinding(port, port_rate)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,9 +333,13 @@ class BufferAllocation:
 class PipeCapTerm:
     """Service ceiling on a logical pipe or a bound physical resource row."""
 
-    pipe: str
+    pipe: PipeCapTarget
     max_rate: float
     rate_scope: RateUnitScope = "chip_total"
+
+    @property
+    def pipe_name(self) -> str:
+        return self.pipe.value if isinstance(self.pipe, ResourceKey) else self.pipe
 
     def resolved_chip_rate(self, arch: DieMicroarchSpec, *, active_units: int | Literal["installed"] = "installed") -> float:
         """Resolve this cap with the same unit conversion as the die rate table."""
@@ -440,6 +481,7 @@ class LeafStageSpec:
     allocations: tuple[BufferAllocation, ...] = ()
     deliveries: tuple[DeliveryTerm, ...] = ()
     hbm_accesses: tuple[DirectionalHbmAccess, ...] = ()
+    stage_role: StageRole = "work"
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -455,6 +497,7 @@ class LeafStageSpec:
             "placement": encode(self.placement),
             "priority": encode(self.priority),
             "stage_id": encode(self.stage_id),
+            "stage_role": encode(self.stage_role),
             "stream_id": encode(self.stream_id),
             "work": encode(self.work),
         }
@@ -670,8 +713,8 @@ class ShippingTilingSpec:
     split_k: int = 1
     active_cores: int = 1
     swizzle_m: int = 1
-    layout_a: str = "ND"
-    layout_b: str = "ND"
+    layout_a: StorageFormat = "ND"
+    layout_b: StorageFormat = "ND"
     evidence_ref: str = ""
 
     def __post_init__(self) -> None:
@@ -734,7 +777,7 @@ class LeafExecutionProgram:
     """Frozen L0 execution program emitted by every L3 OperatorPhysicsKernel.build_program()."""
 
     occurrence_key: OccurrenceKey
-    family: str
+    family: KernelFamily
     implementation_id: str
     execution_kind: Literal["dag", "parallel_branches", "periodic_waves", "native_peer"]
     total_work: ResourceWorkTerms
@@ -800,6 +843,78 @@ class LeafExecutionProgram:
                        branches=tuple(replace(branch, stages=tuple(map(stage_service, branch.stages)),
                                               tile_waves=tuple(map(wave_service, branch.tile_waves)))
                                       for branch in self.branches))
+
+    @property
+    def core_type(self) -> CoreType:
+        """Derive execution core class solely from scheduled stages and total work."""
+        runs = tuple(self.stage_runs())
+        work = self.total_work
+        if (work.aicpu_ms > 0
+                or any(stage.work.aicpu_ms > 0 or stage.stage_role == "aicpu"
+                       or any(place.pipe == "aicpu" for place in stage.placement)
+                       for stage, _ in runs)):
+            return "AICPU"
+        has_aic = (
+            work.total_aic_flops > 0 or work.mte1_bytes > 0 or work.mte2_aic_bytes > 0
+            or work.fixpipe_bytes > 0
+            or any(term.pipe in _AIC_EXTENDED_PIPES for term in work.extended)
+            or any(
+                stage.work.total_aic_flops > 0 or stage.work.mte1_bytes > 0
+                or stage.work.mte2_aic_bytes > 0 or stage.work.fixpipe_bytes > 0
+                or stage.stage_role == "fixpipe_setup"
+                or any(place.pipe in _AIC_CORE_PIPES for place in stage.placement)
+                or any(access.copy_pipe in _AIC_COPY_PIPES for access in stage.hbm_accesses)
+                or any(term.pipe in _AIC_EXTENDED_PIPES for term in stage.work.extended)
+                for stage, _ in runs
+            )
+        )
+        has_stage_aiv = any(
+            stage.work.total_aiv_ops > 0 or stage.work.mte2_aiv_bytes > 0 or stage.work.mte3_bytes > 0
+            or any(place.pipe in _AIV_CORE_PIPES for place in stage.placement)
+            or any(access.copy_pipe in _AIV_COPY_PIPES for access in stage.hbm_accesses)
+            or any(term.pipe in _AIV_EXTENDED_PIPES for term in stage.work.extended)
+            for stage, _ in runs
+        )
+        has_total_aiv = (
+            work.total_aiv_ops > 0 or work.mte2_aiv_bytes > 0 or work.mte3_bytes > 0
+            or any(term.pipe in _AIV_EXTENDED_PIPES for term in work.extended)
+        )
+        has_link = (
+            work.hccl_bytes > 0 or bool(work.fabric_work)
+            or any(term.pipe in _FABRIC_CORE_PIPES or term.fabric.present for term in work.extended)
+            or self.execution_kind == "native_peer"
+            or any(
+                stage.work.hccl_bytes > 0 or bool(stage.work.fabric_work)
+                or any(term.pipe in _FABRIC_CORE_PIPES or term.fabric.present for term in stage.work.extended)
+                for stage, _ in runs
+            )
+        )
+        has_aiv = has_stage_aiv or (not has_link and has_total_aiv)
+        if has_aic and has_aiv:
+            return "MIX"
+        if has_aic:
+            return "AIC"
+        if has_link and (
+            self.execution_kind == "native_peer"
+            or self.family == "moe_transport"
+            or not has_stage_aiv
+        ):
+            return "HCCL"
+        if has_aiv:
+            return "AIV"
+        if has_link:
+            return "HCCL"
+        has_any_work = (
+            work.total_hbm_bytes > 0 or work.l2_bytes > 0 or bool(work.extended)
+            or any(
+                stage.work.total_hbm_bytes > 0 or stage.work.l2_bytes > 0
+                or bool(stage.hbm_accesses) or bool(stage.work.extended) or stage.latency_ms > 0
+                for stage, _ in runs
+            )
+        )
+        if not runs and not has_any_work:
+            return "LAUNCH"
+        return "AIV"
 
     @property
     def program_sha256(self) -> str:

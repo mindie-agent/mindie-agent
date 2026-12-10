@@ -31,14 +31,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Protocol
 from dataclasses import replace
+from typing import Protocol
 
-from mindie_agent.sim.schema.json_wire import wire_required_integer
-from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
-from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.catalog.config import _int, _profile, flatten_config
+from mindie_agent.sim.catalog.config import (
+    _UNMERGED_SHIPPING_PROFILES,
+    _int,
+    _language_model_only,
+    _model_identity,
+    _profile,
+    _with_language_model_scope,
+    flatten_config,
+    replace_declarations,
+)
 from mindie_agent.sim.catalog.deepseek import _aux_deepseek, _deepseek_dims, _deepseek_plans
 from mindie_agent.sim.catalog.glm import _aux_glm, _glm_plans
 from mindie_agent.sim.catalog.kimi import _aux_kimi, _kimi_plans
@@ -56,8 +61,15 @@ from mindie_agent.sim.catalog.qwen import (
     _qwen_plans,
 )
 from mindie_agent.sim.catalog.vision import _engram, _vision_kimi, _vision_qwen, _vision_v41
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import is_wire_null, project_json
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    wire_array,
+    wire_integer,
+    wire_number,
+    wire_required_integer,
+)
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import (
     AuxiliarySpec,
@@ -82,7 +94,7 @@ ENGRAM_SOURCE_ROW_BYTES = 264
 class _NativeCoverage(Protocol):
     def __call__(
         self, config: Mapping[str, JsonValue], gaps: Sequence[str], *,
-        plans: Sequence[LayerPlan], quant: QuantSpec,
+        plans: Sequence[LayerPlan], quant: QuantSpec, consumed: frozenset[str] = frozenset(),
     ) -> tuple[tuple[str, JsonValue], ...]: ...
 
 
@@ -93,11 +105,26 @@ def _model_config(config: Mapping[str, JsonValue]) -> tuple[JsonObject, Slot[Jso
     return merged, Slot.of(vision) if isinstance(vision, dict) else EMPTY_SLOT
 
 
-def build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
+def build_model_spec(
+    key: str, config: Mapping[str, JsonValue], *,
+    language_model_only: bool = False, open_modeling: bool = False,
+) -> ModelSpec:
     """Lower one raw config and declare its native auxiliary plans once."""
     from .draft import declare_native_auxiliary_plans
-    model = _build_model_spec(key, config)
-    c, _vision = _model_config(config)
+    model = _build_model_spec(
+        key, config, language_model_only=_language_model_only(config, language_model_only),
+        open_modeling=open_modeling,
+    )
+    c, vision = _model_config(config)
+    architectures, model_types = _model_identity(config, c)
+    model = replace(model, catalog_facts=replace_declarations(model.catalog_facts, {
+        "architectures": list(architectures),
+        "declared_model_types": list(model_types),
+        "use_cla": c.get("use_cla") is True,
+        "vision_declared": (
+            vision.present or bool(config.get("vision_tower")) or any(name.endswith("_vl") for name in model_types)
+        ),
+    }))
     facts = dict(model.catalog_facts)
     if "normalization" not in facts and (
             bool(c.get("use_gemma_norm")) or bool(c.get("apply_layernorm_1p"))):
@@ -282,22 +309,27 @@ def _normalize_family_plans(
     return plans
 
 
-def _build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
+def _build_model_spec(
+    key: str, config: Mapping[str, JsonValue], *,
+    language_model_only: bool, open_modeling: bool,
+) -> ModelSpec:
     c, vision_raw = _model_config(config)
     family = _profile(config, c)
-    if config.get("model_type") == "qwen2_5_vl":
-        family = "standard_qwen"
+    if family in _UNMERGED_SHIPPING_PROFILES - {"bailing_v3"}:
+        raise ModelingError(f"model_shipping_architecture_unmerged:{family}")
+    if family == "standalone_draft":
+        raise ModelingError(f"model_standalone_draft_unsupported:{family}")
     if family in {"gemma4", "minimax_m3", "step5"}:
         from .fleet import build_fleet_model
-        return build_fleet_model(key, config, family)
-    if family == "generic" or family.startswith("standard_"):
+        return build_fleet_model(key, config, family, language_model_only=language_model_only)
+    if family.startswith("standard_") or family in {"diffusion_dit", "bailing_v3", "hunyuan_dense_v1"}:
         from .composable import build_composable
-        return build_composable(key, config, family)
+        return build_composable(
+            key, config, family, language_model_only=language_model_only, open_modeling=open_modeling,
+        )
     plans, quant, attention, ffn, aux, vision, engram = _dispatch_family_adapter(
         family, config, c, vision_raw,
     )
-    if bool(config.get("language_model_only", c.get("language_model_only", False))):
-        aux = Slot.of(replace(aux.value_or(AuxiliarySpec()), include_vision_weights=False))
     from .hf_config import (
         declared_weight_dtype,
         native_coverage,
@@ -358,6 +390,15 @@ def _build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     if not native_dtype.strip():
         raise ModelingError(f"model_catalog_native_dtype_required:{key}")
     coverage: _NativeCoverage = native_coverage
+    dsa = c.get("dsa_config")
+    consumed: set[str] = set()
+    if family == "kimi":
+        if isinstance(dsa, dict) and dsa and dsa.keys() <= {
+            "dsa_layers", "index_num_heads", "index_head_dim", "index_topk", "index_rope_dim", "index_topk_freq",
+        }:
+            consumed.add("dsa_config")
+        if c.get("dspark_attention_kind") == "mla" and aux.present and aux.value.dspark.present:
+            consumed.add("dspark_attention_kind")
     model = ModelSpec(
         name=key, layers=body_layers, hidden_size=h, num_heads=heads,
         head_dim=head_dim, intermediate_size=resolved_intermediate,
@@ -376,9 +417,8 @@ def _build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
         body_layers=body_layers, quant=Slot.of(quant), vision=vision,
         engram=engram, auxiliary=aux,
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
-        metadata=coverage(config, coverage_gaps, plans=plans, quant=quant),
+        metadata=coverage(config, coverage_gaps, plans=plans, quant=quant, consumed=frozenset(consumed)),
     )
-    dsa = c.get("dsa_config")
     if family == "kimi" and isinstance(dsa, dict) and dsa:
         model = replace(model, metadata=model.metadata + (
             ("cache_allocator", "paired_sfa"),
@@ -393,7 +433,9 @@ def _build_model_spec(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
         vision_raw=vision_raw, vision=vision, engram=engram, aux=aux,
         state_bytes=state_bytes,
     )
-    return with_weight_facts(with_catalog_facts(model, facts))
+    return with_weight_facts(with_catalog_facts(
+        _with_language_model_scope(model, language_model_only), facts,
+    ))
 
 
 def _counts(values: Iterable[str]) -> JsonObject:

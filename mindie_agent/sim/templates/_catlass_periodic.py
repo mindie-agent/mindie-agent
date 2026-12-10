@@ -33,6 +33,7 @@ from fractions import Fraction
 from math import floor, gcd
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.program.pipeline import (
     PipelinePhase,
@@ -4432,7 +4433,7 @@ def lower_catlass_periodic(
     )
     rid = region_id or spec.template_id
     semantic = (SemanticWorkItem(
-        rid + ":matrix", "matrix_mac", cube_dt, _OPERAND_PAIR_COUNT * p.m * p.n * p.k,
+        rid + ":matrix", "matrix_mac", parse_dtype_code(cube_dt), _OPERAND_PAIR_COUNT * p.m * p.n * p.k,
         eligible_matrix_engines(p, datapath), (spec.scheduler,), die=die,
     ),)
     summary = FusedRegionSummary(

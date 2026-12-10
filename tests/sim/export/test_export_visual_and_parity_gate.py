@@ -16,14 +16,30 @@ import json
 import os
 import re
 import sys
+from dataclasses import replace
 from decimal import Decimal
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import pytest
 import yaml
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.export.comparison import build_macro_module_breakdown
+from mindie_agent.sim.export.kernel_catalog import classify_macro_module, classify_submodule
 from mindie_agent.sim.export.ooxml import STYLE_FLOAT2
 from mindie_agent.sim.export.public_view import project_export_surface
+from mindie_agent.sim.export.xlsx_exporter import export_bilingual_workbooks
+from mindie_agent.sim.export.xlsx_summary import SUMMARY_ZH
+from mindie_agent.sim.public.origin import _describe_layer_plan
+from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS
+from mindie_agent.sim.schema.model_types import LayerPlan
+from mindie_agent.sim.schema.report import (
+    CANONICAL_EXPORT_SUBMODULES,
+    MACRO_L1_HIERARCHY,
+    MACRO_MOD_COLLECTIVES,
+    MACRO_MOD_GATED_O_PROJ,
+    SUB_GATED_MLA_O,
+)
 from scripts.ci import verify_sim_export_visuals as gate
 
 pytestmark = pytest.mark.tier0
@@ -31,7 +47,7 @@ pytestmark = pytest.mark.tier0
 
 @pytest.fixture(scope="module")
 def generation(tmp_path_factory):
-    bundle = project_export_surface(gate.build_fixture())
+    bundle = project_export_surface(gate.build_fixture(admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE))
     directory = tmp_path_factory.mktemp("visual-gate")
     return bundle, directory, gate.export_generation(bundle, directory)
 
@@ -348,3 +364,54 @@ def test_docs_gate_rejects_missing_or_empty_required_doc(tmp_path, required_doc,
             target.write_text(contents, encoding="utf-8")
     with pytest.raises(gate.VerificationError, match=f"nonempty in-repo documentation {re.escape(required_doc)}"):
         gate.verify_workflow_docs(tmp_path)
+
+
+def test_gated_dsa_and_mla_oproj_export_labels_truthful(generation, tmp_path):
+    base_plan = LayerPlan(index=0, attention="mla", ffn="moe")
+    assert _describe_layer_plan(replace(base_plan, mla_output_gate=True, indexer=True)) == (
+        "Gated-DSA (MLA + Lightning Indexer) + MoE", "Gated-DSA+MoE",
+    )
+    assert _describe_layer_plan(replace(base_plan, mla_output_gate=True, indexer=False)) == (
+        "Gated-MLA + MoE", "Gated-MLA+MoE",
+    )
+    assert _describe_layer_plan(replace(base_plan, mla_output_gate=False, indexer=True)) == (
+        "MLA + DSA (Lightning Indexer) + MoE", "MLA+DSA+MoE",
+    )
+    assert _describe_layer_plan(replace(base_plan, mla_output_gate=False, indexer=False)) == (
+        "MLA + MoE", "MLA+MoE",
+    )
+
+    assert SUB_GATED_MLA_O == "MLA / DSA O-Proj, Gate & TP Comm"
+    assert MACRO_MOD_GATED_O_PROJ == "MLA / DSA O-Proj & Output Gate"
+    assert SUB_GATED_MLA_O in CANONICAL_EXPORT_SUBMODULES
+    assert "Gated-MLA O-Proj & TP Comm" not in CANONICAL_EXPORT_SUBMODULES
+    for _, children in MACRO_L1_HIERARCHY:
+        for mod in children:
+            key = f"L2 · {mod}"
+            assert key in SUMMARY_ZH
+            assert all(term not in SUMMARY_ZH[key] for term in BANNED_ZH_TECH_TRANSLATIONS)
+
+    assert classify_submodule("s0.l0.output", "gemm", layer_attention="mla") == SUB_GATED_MLA_O
+    assert classify_submodule("s0.l0.gated_output", "elementwise", layer_attention="mla") == SUB_GATED_MLA_O
+    assert classify_submodule("s0.l0.output_reduce", "allreduce", layer_attention="mla") == SUB_GATED_MLA_O
+
+    bundle, _, _ = generation
+    base_op = bundle.operators[0]
+    oproj_op = replace(base_op, op_id="s0.l0.output", family="gemm", task_type="AI_CORE", submodule=SUB_GATED_MLA_O)
+    gate_op = replace(base_op, op_id="s0.l0.gated_output", family="elementwise", task_type="AI_VECTOR_CORE", submodule=SUB_GATED_MLA_O)
+    tp_op = replace(base_op, op_id="s0.l0.output_reduce", family="allreduce", task_type="HCCL", submodule=SUB_GATED_MLA_O)
+    assert classify_macro_module(oproj_op) == MACRO_MOD_GATED_O_PROJ
+    assert classify_macro_module(gate_op) == MACRO_MOD_GATED_O_PROJ
+    assert classify_macro_module(tp_op) == MACRO_MOD_COLLECTIVES
+
+    mla_bundle = replace(bundle, operators=(oproj_op, *bundle.operators[1:]))
+    assert any(row.module_name == MACRO_MOD_GATED_O_PROJ for row in build_macro_module_breakdown(mla_bundle))
+    export_bilingual_workbooks(mla_bundle, tmp_path / "mla_labels.xlsx", lang="both")
+    with ZipFile(tmp_path / "mla_labels_en.xlsx") as archive:
+        en_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
+    with ZipFile(tmp_path / "mla_labels_zh.xlsx") as archive:
+        zh_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
+    assert "L2 · MLA / DSA O-Proj &amp; Output Gate" in en_strings
+    assert "L2 · MLA / DSA 输出投影与门控" in zh_strings
+    assert "Gated-MLA" not in en_strings
+    assert "门控 MLA" not in zh_strings

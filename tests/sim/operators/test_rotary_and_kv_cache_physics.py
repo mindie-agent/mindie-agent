@@ -14,12 +14,13 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
+from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import RotaryParams, VectorNormKernelSpec
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
@@ -35,13 +36,15 @@ from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case as compose_origin_case
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
 _SPLIT_MROPE = "split_qkv_rmsnorm_mrope_kernel"
 
 
 def _qwen_cache(sku, request):
-    case = compose_case("qwen3-32b", sku, tp=2, layers=1, quant="w8a8",
+    case = compose_case("qwen3-32b", sku, admission_mode=_PROBE, tp=2, layers=1, quant="w8a8",
                         prompt_tokens=2048, output_tokens=2)
     spine = CanonicalOriginSpine(parse_case(case))
     env = spine.resolve_environment(request)
@@ -60,7 +63,7 @@ def _qwen_cache(sku, request):
 def test_cache_store_decode_scales_with_aiv_owners(sku, limits):
     durations = []
     for batch in (1, 4, 16):
-        cache, leaf, receipt, hw = _qwen_cache(sku, StepRequest("decode", context=1024, sequences=batch, scope="model"))
+        cache, leaf, receipt, hw = _qwen_cache(sku, StepRequest("decode", admission_mode=_PROBE, context=1024, sequences=batch, scope="model"))
         assert cache.spec.tokens == batch
         read, store = leaf.stages
         cores = tuple(range(min(batch, hw.microarch.value.aiv_count)))
@@ -80,7 +83,7 @@ def test_cache_store_decode_scales_with_aiv_owners(sku, limits):
 
 @pytest.mark.tier0
 def test_cache_store_prefill_keeps_paged_writes_within_budget():
-    cache, leaf, receipt, hw = _qwen_cache(_A3, StepRequest("prefill", tokens=2048, scope="model"))
+    cache, leaf, receipt, hw = _qwen_cache(_A3, StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     assert cache.spec.tokens == 2048
     assert len(leaf.stages[-1].placement[0].units) == hw.microarch.value.aiv_count
     assert 4.0 <= receipt.duration_us <= 12.0
@@ -108,7 +111,7 @@ def _triton_rotary(sku, symbol, tokens=4):
     head_dim, q_heads = 128, 32
     rotary = Slot.of(RotaryParams(head_dim, head_dim, q_heads, head_dim))
     if symbol == PRECOMPUTE_ABI:
-        spec = VectorNormKernelSpec(rows=tokens, width=head_dim, input_dtype="fp32", output_dtype="fp32")
+        spec = VectorNormKernelSpec(rows=tokens, width=head_dim, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32)
     else:
         assert symbol == SISO_ABI
         spec = VectorNormKernelSpec(variant="rotary_embedding", rows=tokens * q_heads, width=head_dim,
@@ -119,7 +122,7 @@ def _triton_rotary(sku, symbol, tokens=4):
         (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
     )
     hw = resolve_hardware_env(sku)
-    lower = CanonicalOriginSpine(parse_case(compose_case("qwen3-32b", sku)))
+    lower = CanonicalOriginSpine(parse_case(compose_case("qwen3-32b", sku, admission_mode=_PROBE)))
     program = lower.lower_kernel(op, hw)
     engine = _typed_engine(hw, (op,))
     done = program.start(engine, symbol, engine.submit("ready"))
@@ -153,8 +156,8 @@ def test_triton_rotary_decode_keeps_service_above_launch(sku, symbol):
 
 @pytest.fixture(scope="module")
 def fused_rotary():
-    request = StepRequest("decode", tokens=1, context=1024, sequences=8, scope="model")
-    case = compose_origin_case("qwen3-32b", _A3, options={"quant": "w8a8", "tp": 2, "layers": 1})
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=8, scope="model")
+    case = compose_origin_case("qwen3-32b", _A3, options={"admission_mode": _PROBE, "quant": "w8a8", "tp": 2, "layers": 1})
     spine, env, _, plan = compile_origin_step(case, request)
     op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.abi_binding.implementation_id == _SPLIT_MROPE)
     assert _SPLIT_MROPE not in ROTARY_LEAF_ABIS
@@ -198,7 +201,7 @@ def test_fused_rotary_flattened_and_portless_heads_keep_qkv_work(fused_rotary, h
     def port(name, heads):
         shape = (rows, heads * head_dim)
         size = rows * heads * head_dim * 2
-        return TensorPortContract(name, "ND", "bf16", shape, shape, size, size)
+        return TensorPortContract(name, "ND", DTypeCode.BF16, shape, shape, size, size)
 
     v = port("value", kv_heads)
     explicit = (v, port("query", q_heads), port("key", kv_heads))

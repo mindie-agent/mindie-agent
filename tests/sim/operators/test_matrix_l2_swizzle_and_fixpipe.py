@@ -15,10 +15,11 @@ from math import prod
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import dram_service, kernel_roofline
-from mindie_agent.sim.ir import ResolvedAbiCapability
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
@@ -33,6 +34,8 @@ from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_or
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -99,13 +102,13 @@ def test_a5_small_matmul_uses_fixpipe_setup_and_l0c_input_service() -> None:
 
 
 def _qwen_step(sku: str, quant: str, request: StepRequest, *, tp: int = 1) -> EvaluatedOriginReceipt:
-    case = compose_case("qwen3-32b", sku, options={"quant": quant, "tp": tp, "layers": 1})
+    case = compose_case("qwen3-32b", sku, options={"admission_mode": _PROBE, "quant": quant, "tp": tp, "layers": 1})
     spine, _, _, plan = compile_origin_step(case, request)
     return evaluate_origin_step(spine, plan, request, ReplayOptions())
 
 
 def test_a3_qwen_w8a8_decode_streamed_weights_have_warm_l2_floor() -> None:
-    request = StepRequest("decode", tokens=4, context=1024, sequences=4, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
     receipt = _qwen_step("Ascend910_9382", "w8a8", request, tp=2)
     down = next(row for row in receipt.kernels if row.occurrence_key[2:] == (0, "s0.l0.down"))
     assert down.hbm_read_bytes == 65_751_168
@@ -114,7 +117,7 @@ def test_a3_qwen_w8a8_decode_streamed_weights_have_warm_l2_floor() -> None:
 
 
 def test_a5_qwen_w8a8_decode_gate_up_is_pure_aic() -> None:
-    request = StepRequest("decode", tokens=4, context=1024, sequences=4, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
     receipt = _qwen_step("Ascend950DT_9582", "w8a8", request)
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
     assert gate_up.core_type == "AIC"
@@ -128,7 +131,7 @@ def test_a5_qwen_w8a8_decode_gate_up_is_pure_aic() -> None:
     ("Ascend910_9362", 2000, 2800),
 ))
 def test_arch22_qwen_w8a8_prefill_reuses_l2_weights(sku: str, gate_min_us: int, gate_max_us: int) -> None:
-    receipt = _qwen_step(sku, "w8a8", StepRequest("prefill", tokens=2048, scope="model"))
+    receipt = _qwen_step(sku, "w8a8", StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
     down = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.down")
     assert gate_min_us <= gate_up.duration_us <= gate_max_us
@@ -141,7 +144,7 @@ def test_arch22_qwen_w8a8_prefill_reuses_l2_weights(sku: str, gate_min_us: int, 
 
 
 def test_arch22_qwen_bf16_prefill_loads_whole_sectors() -> None:
-    receipt = _qwen_step("Ascend910_9382", "bf16", StepRequest("prefill", tokens=2048, scope="model"))
+    receipt = _qwen_step("Ascend910_9382", "bf16", StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
     assert gate_up.hbm_read_bytes < 700_000_000
     assert 0 < gate_up.l2_hit_bytes < 15_000_000_000
@@ -155,8 +158,8 @@ def test_arch22_qwen_bf16_prefill_loads_whole_sectors() -> None:
 ))
 def test_arch22_int8_weight_bypass_preserves_compulsory_floor(sku: str, symbol: str) -> None:
     hw = resolve_hardware_env(sku)
-    spec = MatrixKernelSpec(m=2048, n=51200, k=5120, dtype_a="int8", dtype_b="int8",
-                            compute_dtype="int8", transpose_b=True)
+    spec = MatrixKernelSpec(m=2048, n=51200, k=5120, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8,
+                            compute_dtype=DTypeCode.INT8, transpose_b=True)
     binding = ResolvedAbiCapability(symbol, symbol, True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT)
     op = replace(_matrix(spec), family="mx_quant_matrix", abi_binding=binding)
     kernel = MX_QUANT_MATRIX_DESCRIPTOR.kernel
@@ -183,8 +186,8 @@ def test_arch22_int8_weight_bypass_preserves_compulsory_floor(sku: str, symbol: 
 def test_int8_weight_bypass_keeps_single_strip_pipelined(sku: str) -> None:
     hw = resolve_hardware_env(sku)
     symbol = symbols.QuantMatmulV4
-    spec = MatrixKernelSpec(m=128, n=5120, k=5120, dtype_a="int8", dtype_b="int8",
-                            compute_dtype="int8", transpose_b=True)
+    spec = MatrixKernelSpec(m=128, n=5120, k=5120, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8,
+                            compute_dtype=DTypeCode.INT8, transpose_b=True)
     binding = ResolvedAbiCapability(symbol, symbol, True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT)
     op = replace(_matrix(spec), family="mx_quant_matrix", abi_binding=binding)
     durations = []

@@ -208,6 +208,58 @@ def _verify_dies_idle(
         raise RuntimeError(f"NPU dies not idle during {phase}-check: {', '.join(busy)}")
 
 
+def _build_remote_execution_command(
+    *,
+    dies_csv: str,
+    remote_tar: str,
+    remote_dir: str,
+    timeout_s: float,
+    marker: str,
+    pytest_args: list[str],
+    container_mode: ContainerMode,
+    container: str,
+) -> str:
+    """Build deterministic remote stage + execute command exporting MINDIE_LIVE_NPU=1."""
+    pytest_cmd = " ".join(shlex.quote(a) for a in pytest_args)
+    inner_script = (
+        f"{_CUSTOM_OPP_ENV_SCRIPT}; "
+        f"export MINDIE_LIVE_NPU=1 "
+        f"ASCEND_RT_VISIBLE_DEVICES={shlex.quote(dies_csv)} "
+        f"MINDIE_ALLOWED_PHY_IDS={shlex.quote(dies_csv)} "
+        f"PYTHONPATH={shlex.quote(remote_dir)}; "
+        f"cd {shlex.quote(remote_dir)} && "
+        f"exec timeout --signal=TERM --kill-after=15 {int(timeout_s)} "
+        f"python3 -m pytest -m {shlex.quote(marker)} --no-header {pytest_cmd}"
+    )
+    if container_mode is not ContainerMode.NONE:
+        extract_cmd = (
+            f"set -euo pipefail; "
+            f"rm -rf {shlex.quote(remote_dir)} && mkdir -p {shlex.quote(remote_dir)} && "
+            f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(remote_dir)} && "
+            f"rm -f {shlex.quote(remote_tar)}"
+        )
+        return f"{extract_cmd} && bash -c {shlex.quote(inner_script)}"
+
+    # Host SSH + docker exec: stream tarball directly into container so containers without
+    # a host /tmp bind-mount still stage and execute cleanly.
+    stage_in_container = (
+        f"rm -rf {shlex.quote(remote_dir)} && mkdir -p {shlex.quote(remote_dir)} && "
+        f"tar -xzf - -C {shlex.quote(remote_dir)}"
+    )
+    return (
+        f"set -euo pipefail; "
+        f"docker exec -i {shlex.quote(container)} bash -c {shlex.quote(stage_in_container)} < {shlex.quote(remote_tar)} && "
+        f"rm -f {shlex.quote(remote_tar)} && "
+        f"docker exec "
+        f"-e MINDIE_LIVE_NPU=1 "
+        f"-e ASCEND_RT_VISIBLE_DEVICES={shlex.quote(dies_csv)} "
+        f"-e MINDIE_ALLOWED_PHY_IDS={shlex.quote(dies_csv)} "
+        f"-e PYTHONPATH={shlex.quote(remote_dir)} "
+        f"-w {shlex.quote(remote_dir)} "
+        f"{shlex.quote(container)} bash -c {shlex.quote(inner_script)}"
+    )
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run live NPU pytest via MindIE host registry, coord NPU lease, and MDRP v2 remote."
@@ -230,7 +282,14 @@ def main(argv: list[str] | None = None) -> int:
     if pytest_args and pytest_args[0] == "--":
         pytest_args = pytest_args[1:]
     if not pytest_args:
-        pytest_args = ["tests/profiler", "-ra"]
+        pytest_args = [
+            "tests/workflows/test_profile_capture_live_npu.py",
+            "tests/profiler",
+            "tests/sim/test_stage_e_foundation_live_npu.py",
+            "tests/sim/runtime/test_math_constraints_live_npu.py",
+            "tests/scripts/test_stage_e_closure_clis_live_npu.py",
+            "-ra",
+        ]
 
     worktree = Path(args.worktree).resolve()
     explicit_devices = tuple(int(d.strip()) for d in args.devices.split(",") if d.strip())
@@ -284,34 +343,16 @@ def main(argv: list[str] | None = None) -> int:
             artifact_push(target_spec, local_tar, remote_tar, overwrite=True, pool=pool)
 
         dies_csv = ",".join(str(d) for d in dies)
-        pytest_cmd = " ".join(shlex.quote(a) for a in pytest_args)
-        inner_script = (
-            f"{_CUSTOM_OPP_ENV_SCRIPT}; "
-            f"export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(dies_csv)} "
-            f"MINDIE_ALLOWED_PHY_IDS={shlex.quote(dies_csv)} "
-            f"PYTHONPATH={shlex.quote(remote_dir)}; "
-            f"cd {shlex.quote(remote_dir)} && "
-            f"exec timeout --signal=TERM --kill-after=15 {int(args.timeout)} "
-            f"python3 -m pytest -m {shlex.quote(args.marker)} --no-header {pytest_cmd}"
+        host_cmd = _build_remote_execution_command(
+            dies_csv=dies_csv,
+            remote_tar=remote_tar,
+            remote_dir=remote_dir,
+            timeout_s=args.timeout,
+            marker=args.marker,
+            pytest_args=pytest_args,
+            container_mode=target_spec.container_mode,
+            container=container,
         )
-        extract_cmd = (
-            f"set -euo pipefail; "
-            f"rm -rf {shlex.quote(remote_dir)} && mkdir -p {shlex.quote(remote_dir)} && "
-            f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(remote_dir)} && "
-            f"rm -f {shlex.quote(remote_tar)}"
-        )
-        if target_spec.container_mode is not ContainerMode.NONE:
-            host_cmd = f"{extract_cmd} && bash -c {shlex.quote(inner_script)}"
-        else:
-            host_cmd = (
-                f"{extract_cmd} && "
-                f"docker exec "
-                f"-e ASCEND_RT_VISIBLE_DEVICES={shlex.quote(dies_csv)} "
-                f"-e MINDIE_ALLOWED_PHY_IDS={shlex.quote(dies_csv)} "
-                f"-e PYTHONPATH={shlex.quote(remote_dir)} "
-                f"-w {shlex.quote(remote_dir)} "
-                f"{shlex.quote(container)} bash -c {shlex.quote(inner_script)}"
-            )
         rc, out, err = _run_remote_cmd(
             args.host,
             host_cmd,
@@ -328,13 +369,24 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         try:
             try:
-                _run_remote_cmd(
+                cleanup_cmd = f"rm -rf {shlex.quote(remote_dir)} {shlex.quote(remote_tar)}"
+                if target_spec.container_mode is ContainerMode.NONE and container:
+                    cleanup_cmd = (
+                        f"{cleanup_cmd} && "
+                        f"docker exec {shlex.quote(container)} rm -rf {shlex.quote(remote_dir)}"
+                    )
+                cleanup_rc, _cleanup_out, cleanup_err = _run_remote_cmd(
                     args.host,
-                    f"rm -rf {shlex.quote(remote_dir)} {shlex.quote(remote_tar)}",
+                    cleanup_cmd,
                     pool=pool,
                     timeout_s=20.0,
                     description="cleanup remote stage",
                 )
+                if cleanup_rc != 0:
+                    print(
+                        f"[live-npu] cleanup warning (rc={cleanup_rc}): {cleanup_err.strip()}",
+                        file=sys.stderr,
+                    )
             except TimeoutError:
                 raise
             except (OSError, RuntimeError, RemoteError) as exc:

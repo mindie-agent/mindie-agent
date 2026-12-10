@@ -17,7 +17,7 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate
@@ -31,25 +31,71 @@ from mindie_agent.contracts.abi_registry.hccl_mc2 import (
     DISPATCH_FFN_COMBINE_BF16_KERNEL,
 )
 from mindie_agent.contracts.ir.types import MeshAxisName
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
+from mindie_agent.sim.catalog.cache_format import C8_MLA_SCALE_DTYPE, C8_MLA_SCALE_GROUP
+from mindie_agent.sim.catalog.draft import draft_quant
 from mindie_agent.sim.catalog.draft_spec import optional_draft_spec
+from mindie_agent.sim.catalog.obligation_deriver import (
+    bind_implicit_weight_scale_declaration,
+    derive_subgraph_demand_ledger,
+)
 from mindie_agent.sim.catalog.ops import gemm_op
+from mindie_agent.sim.catalog.quant import apply_layer_quant_override
+from mindie_agent.sim.catalog.subgraph_obligations import (
+    freeze_pre_contraction_demand,
+    project_frozen_subgraph_demand,
+    source_output_address_runs,
+)
 from mindie_agent.sim.catalog.weight_terms import vocab_parallel_rows
 from mindie_agent.sim.hub.abi_resolver import (
+    _OFFLOAD_EXCHANGE,
+    _OFFLOAD_GATHER,
+    _OFFLOAD_SPARSE_KV,
+    _OFFLOAD_SPARSE_MOE,
     _RECURRENT_ABIS,
+    _SWAP_BLOCKS,
     DCCI_AFTER_KERNEL_END,
+    NEG_ABI_ID,
     SUPERKERNEL_FAMILY,
     SourceLogicalAbi,
     SuperKernelAbiBinding,
     _binding_for,
     _release,
+    grouped_swiglu_abi,
     resolve_abi_registry,
     superkernel_capability_gap,
     superkernel_dcci_floor,
 )
-from mindie_agent.sim.hub.graph_rewrite import contraction_features
+from mindie_agent.sim.hub.graph_rewrite import (
+    CAST_ABSORBING_ABIS,
+    HC_RECIPES,
+    QKV_AFFINE_ABIS,
+    AffineRankRewrite,
+    affine_leaf_spec,
+    affine_parent_id,
+    affine_transfer_demands,
+    bind_affine_transfer,
+    bind_mc2_call,
+    contraction_features,
+    executable_edges,
+    has_affine_ports,
+    hc_physical_inputs,
+    hc_query_ports,
+    materialize_affine_op,
+    native_hc_iterations,
+    prepare_affine_ports,
+    rewrite_hyper_connections,
+    seal_affine_inputs,
+    text_gated_admitted,
+    validate_affine_contraction,
+)
+from mindie_agent.sim.hub.graph_rewrite import (
+    bound_operand as _bound_operand,
+)
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.affine_legalize import (
     AbsorbedByFusedKernelWitness,
+    AffineTransfer,
     AliasZeroCopyWitness,
     AuthorizedBitRegion,
     BitAffineLayout,
@@ -60,6 +106,7 @@ from mindie_agent.sim.ir.affine_legalize import (
     legalize_affine_edge,
 )
 from mindie_agent.sim.ir.bindings import (
+    BitAffineIndexMap,
     CacheDtypeBinding,
     CanonicalValueEncoder,
     DTypeCode,
@@ -69,6 +116,8 @@ from mindie_agent.sim.ir.bindings import (
     RuntimeEnvSemantics,
     ValidatedDomainId,
     domain_id_text,
+    parse_dtype_code,
+    parse_optional_dtype_code,
 )
 from mindie_agent.sim.ir.conservation import (
     NodeId,
@@ -76,8 +125,20 @@ from mindie_agent.sim.ir.conservation import (
     PublishedExitObligation,
     VerifiedLogicalProgram,
 )
-from mindie_agent.sim.ir.domain_types import AxisName, HostDmaRateEntry, ResourceKey, SymbolName
-from mindie_agent.sim.ir.feature_plan import DiffusionFeatureConfig, ResolvedFeaturePlan, StepPhase
+from mindie_agent.sim.ir.domain_types import (
+    AxisName,
+    DTypeFlops,
+    HostDmaRateEntry,
+    KernelId,
+    ResourceKey,
+    SymbolName,
+)
+from mindie_agent.sim.ir.feature_plan import (
+    AbiPinBinding,
+    DiffusionFeatureConfig,
+    ResolvedFeaturePlan,
+    StepPhase,
+)
 from mindie_agent.sim.ir.hub_contracts import (
     AbiCapabilityResolver,
     CannAbiSnapshot,
@@ -107,6 +168,12 @@ from mindie_agent.sim.ir.leaf_program import (
     ResourceWorkTerms,
 )
 from mindie_agent.sim.ir.leaf_specs import (
+    GENERIC_ELEMENTWISE_FAMILIES,
+    ROTARY_COEFFICIENT_PORTS,
+    ROTARY_PARTIAL_ABI,
+    ROTARY_PRECOMPUTE_ABI,
+    VECTOR_NORM_VARIANTS,
+    AicpuCommKernelSpec,
     AttentionKernelSpec,
     AttnResParams,
     CacheCommitKernelSpec,
@@ -137,6 +204,10 @@ from mindie_agent.sim.ir.leaf_specs import (
     SpecializedVectorAbi,
     TextGatedResidualParams,
     VectorNormKernelSpec,
+    VectorNormVariant,
+    mx_quant_terms,
+    resolve_vector_norm_variant,
+    vector_cast,
 )
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
@@ -155,11 +226,14 @@ from mindie_agent.sim.ir.op_contracts import (
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
     AttentionIndexGeometry,
+    LogicalMatrixGeometry,
     LogicalOpAttributes,
     MoeTransportGeometry,
+    NativeCallDeclaration,
     TensorGeometry,
     TensorLayoutDeclaration,
 )
+from mindie_agent.sim.ir.op_enums import parse_execution_phase, parse_kernel_family
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
     KernelExecutionDeclarations,
@@ -203,9 +277,14 @@ from mindie_agent.sim.ir.op_semantics import (
     TopkScoreSelector,
     TransferOffloadSemantics,
     TransferPlaneKind,
+    VectorSemantics,
+    VectorTermBinding,
 )
 from mindie_agent.sim.ir.physical_plan import (
+    FUSED_MOE_IMPLEMENTATIONS,
+    FloatingTransposePrecision,
     HcclCommGroup,
+    OutputAddressRunBinding,
     PersistentBufferSpec,
     PhysicalKernelOp,
     PhysicalKernelPlan,
@@ -226,7 +305,19 @@ from mindie_agent.sim.ir.physical_plan import (
     SealedRunnerSchedule,
     SealedRunnerTransfers,
     SemanticRegion,
+    StructuralAliasWitness,
+    abi_cube_work,
+    abi_rotary_work,
     executable_port_bindings,
+    parse_physical_storage_format,
+    vector_semantic_work,
+)
+from mindie_agent.sim.ir.subgraph_conservation import (
+    CUBE_WORK_KINDS,
+    PrecisionTransition,
+    SemanticWorkItem,
+    SubgraphDemandEntry,
+    SubgraphDemandLedger,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.capacity import Memory
@@ -237,20 +328,36 @@ from mindie_agent.sim.prediction.collectives.ports import (
 from mindie_agent.sim.prediction.execution.capture_barriers import capture_eligibility
 from mindie_agent.sim.prediction.execution.submission import is_zero_kernel_view
 from mindie_agent.sim.prediction.feedforward import bind_moe_transport
+from mindie_agent.sim.prediction.frontend import gdn_call_builders
+from mindie_agent.sim.prediction.frontend.gated_activation import situ_vector_semantics
+from mindie_agent.sim.prediction.frontend.moe_ffn_rewrite import grouped_swiglu_candidate
+from mindie_agent.sim.prediction.frontend.moe_fusion_declarations import grouped_situ_abi_query
+from mindie_agent.sim.prediction.frontend.moe_router_builders import MX32_SCALE_GROUP
+from mindie_agent.sim.prediction.frontend.native_norm_builders import rms_terms
+from mindie_agent.sim.prediction.frontend.quant_indexer_builders import bind_indexer_v2_operands
+from mindie_agent.sim.prediction.frontend.shared_expert_builders import (
+    shared_gate_inputs,
+    shared_swiglu_inputs,
+    swiglu_boundary,
+)
+from mindie_agent.sim.prediction.frontend.sparse_offload_builders import KV_COPY_MIN_ENTRIES
 from mindie_agent.sim.prediction.fusion_regions import fold_fusion_execution
 from mindie_agent.sim.prediction.operators.attention.leaf import qfa_query_scale
+from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
+    resolve_aicpu_kernel_expansion,
+)
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import (
     DEQUANT_SWIGLU_IMPLEMENTATIONS,
+    GROUPED_SITU_IMPLEMENTATION,
     GROUPED_SWIGLU_IMPLEMENTATIONS,
 )
-from mindie_agent.sim.prediction.operators.mc2.leaf import Mc2ProtocolDeclaration, native_peer_bytes
+from mindie_agent.sim.prediction.operators.mc2.leaf import (
+    Mc2ProtocolDeclaration,
+    native_mc2_quant_mode,
+    native_peer_bytes,
+)
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL
-from mindie_agent.sim.prediction.operators.mla_prolog.leaf import (
-    _layer_rotary_dim,
-)
-from mindie_agent.sim.prediction.operators.moe_transport.leaf import (
-    project_native_dispatch_ports,
-)
+from mindie_agent.sim.prediction.operators.mla_prolog.leaf import _layer_rotary_dim
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
     FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS,
 )
@@ -259,8 +366,8 @@ from mindie_agent.sim.prediction.operators.rotary.common import (
     combined_rotary_shape,
 )
 from mindie_agent.sim.prediction.operators.triton import (
-    TRITON_AIV_LEAF_DESCRIPTOR,
-    TritonKernelSpec,
+    ALL_TRITON_IMPLEMENTATION_IDS,
+    VECTOR_TRITON_KERNELS,
 )
 from mindie_agent.sim.prediction.operators.triton.profiles import (
     TritonLaunchGeometry,
@@ -268,12 +375,6 @@ from mindie_agent.sim.prediction.operators.triton.profiles import (
 )
 from mindie_agent.sim.prediction.program.implementation_audit import input_ports
 from mindie_agent.sim.prediction.rewrite import RewrittenStep
-from mindie_agent.sim.prediction.rewrite_mhc_rules import (
-    HC_POST_FUSED,
-    HC_PRE_FUSED,
-    HC_SCALE_PARAMETERS,
-    fuse_native_hyper_connections,
-)
 from mindie_agent.sim.prediction.runtime.host_submission import (
     RunnerTransfers,
     requires_pre_replay_sync,
@@ -291,7 +392,13 @@ from mindie_agent.sim.prediction.values.typed import (
 from mindie_agent.sim.prediction.values.uses import consumer_index, producer_input_values
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.abi import OPERAND_LAYOUTS, AbiQueryKey, OperandLayout, OperandPortSig
+from mindie_agent.sim.schema.abi import (
+    OPERAND_LAYOUTS,
+    AbiQueryKey,
+    OperandLayout,
+    OperandPortSig,
+    resolve_l1_backend_kind,
+)
 from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
@@ -300,7 +407,7 @@ from mindie_agent.sim.schema.device_input import MemoryAccessSpec, StarsSpec
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.json_wire import encode_json, literal_names
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec
 from mindie_agent.sim.schema.operators import (
     OpSpec,
     TensorPrecisionABI,
@@ -309,8 +416,6 @@ from mindie_agent.sim.schema.operators import (
     input_port_entries,
     operator_choice,
 )
-from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.scenario import resolve_layer_geometry
 from mindie_agent.sim.schema.stack import ManifestBinding
 from mindie_agent.sim.schema.step import RankOps
 from mindie_agent.sim.schema.tensors import TensorLayout
@@ -334,6 +439,11 @@ class PlanAbiResolver(AbiCapabilityResolver, Protocol):
 
 def _ordered_edges(op: OpSpec, by_id: _RankOpsById) -> _Edges:
     controls = control_dependency_names(op, by_id)
+    if op.execution.attention.cache_kind.text_or("") == "index_store":
+        controls |= frozenset(
+            dep for dep in op.deps if dep in by_id
+            and by_id[dep].execution.attention.cache_kind.text_or("") == "index_scale_store"
+        )
     data_aliases = {}
     if op.phase == "draft" and (op.family in {"rmsnorm", "add_rmsnorm"} or op.recipe == "residual_add"):
         for dep in op.deps:
@@ -361,11 +471,6 @@ def _ordered_edges(op: OpSpec, by_id: _RankOpsById) -> _Edges:
         explicit = {dep for dep, _ in input_port_entries(op.ports)}
         branch_norms = {f"{prefix}.pre_experts_norm", f"{prefix}.router_norm"}
         controls |= branch_norms.intersection(op.deps) - explicit
-    if op.family in {"rmsnorm", "rmsnorm_quant", "add_rmsnorm", "add_rmsnorm_quant", "mhc"} or op.recipe == "residual_add":
-        controls -= frozenset(
-            dep for dep in op.deps if dep in by_id
-            and by_id[dep].recipe in {"sp_shard", "sequence_parallel_view", "sequence_parallel_output_view"}
-        )
     order = (*op.deps, *declared_control_order(op.ports))
     data = (data_aliases.get(dep, dep) for dep in op.deps if dep not in controls or dep in data_aliases)
     return tuple(dict.fromkeys(data, True)), tuple(dict.fromkeys((dep for dep in order if dep in controls), True))
@@ -417,14 +522,14 @@ def _produced(op: OpSpec, by_id: _RankOpsById) -> _Values:
         source = by_id.get(op.deps[0])
         if source is not None and (values := produced_values(source)):
             op = op.with_ports(replace(op.ports, output_shape=Slot.of(tuple(values[0]["logical_shape"]))))
-    if not op.dtype and not op.mte3_bytes:
+    if op.execution.recurrent.state_contract.text_or() == "state_publish" or not (op.dtype or op.mte3_bytes):
         return ()
     return produced_values(op)
 
 
 def _tensors(values: _Values) -> tuple[TensorSpec, ...]:
     return tuple(TensorSpec(
-        value["value_id"], tuple(value["logical_shape"]), value["dtype"], ceil(value["bytes"]),
+        value["value_id"], tuple(value["logical_shape"]), parse_dtype_code(value["dtype"]), ceil(value["bytes"]),
     ) for value in values)
 
 
@@ -463,7 +568,8 @@ def _inputs(op: OpSpec, data_deps: tuple[str, ...], values: _ValuesById, by_id: 
     if width := _kernels(op).vision_bias_width.value_or(0):
         activation, = producer_input_values(op, values, op.dtype)
         return activation, _vision_input("bias", op.dtype, (width,))
-    if _kernels(op).paired_float_sfa.value_or(False) or _sparse_mla_prefill(op):
+    sparse_metadata = any(binding.port.value == "metadata" for binding in op.ports.input_bindings.value_or(()))
+    if _kernels(op).paired_float_sfa.value_or(False) or _sparse_mla_prefill(op) or sparse_metadata:
         inputs = producer_input_values(op, values, op.dtype)
         bound: list[LoweringValue] = []
         for value in inputs:
@@ -473,6 +579,9 @@ def _inputs(op: OpSpec, data_deps: tuple[str, ...], values: _ValuesById, by_id: 
                          or source_op.recipe in {"index_topk", "sparse_index_remap", "candidate_merge"})):
                 value = value.copy()
                 value["consumer_field"] = "sparse_indices"
+            elif sparse_metadata and source_op is not None and source_op.family in {"cache_store", "kv_cache_write"}:
+                value = value.copy()
+                value["consumer_field"] = "ori_kv"
             bound.append(value)
         return tuple(bound)
     if op.recipe == "candidate_blocks":
@@ -485,6 +594,14 @@ def _inputs(op: OpSpec, data_deps: tuple[str, ...], values: _ValuesById, by_id: 
             {"op": query_id, "output": "payload"},
             {"op": query_id, "output": "index_scales"},
         ))
+    if (op.family == "cast" and len(data_deps) == 1 and data_deps[0] in values
+            and not (op.ports.source_output.present or input_ports(op))):
+        source_dtype = op.quant.input_dtype.text_or(op.quant.input_format.text_or(""))
+        matched = tuple(str(value["output"]) for value in values[data_deps[0]]
+                        if source_dtype and _abi_dtype(value["dtype"]) == _abi_dtype(source_dtype)
+                        and tuple(value["logical_shape"]) == op.local_shape)
+        if len(matched) == 1:
+            op = replace(op, ports=replace(op.ports, source_output=Slot.of(PortName(matched[0]))))
     if op.recipe == "draft_features":
         # Readiness edges can carry token IDs or individual feature slices.
         # The projection reads the assembled feature matrix declared by the GEMM.
@@ -673,12 +790,19 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
     if op.family == "attention" and len(op.local_shape) == 4:
         rows, _, heads, width = op.local_shape
         num_tokens, local_heads, head_dim = Slot.of(rows), Slot.of(heads), Slot.of(width)
+    elif op.family == "attention" and not local_heads.present:
+        if attention.heads.present:
+            local_heads = attention.heads
+        elif geometry.present and geometry.value.num_q_heads > 0:
+            local_heads = Slot.of(geometry.value.num_q_heads)
     group_axis = sharding.group_axis if sharding.group_axis.present else sharding.comm_axis
     norm_offset = pointwise.norm_weight_offset
     if (not norm_offset.present and op.family == "rmsnorm"
             and pointwise.hc_mult.value_or(0) and pointwise.hidden_size.value_or(0)):
         norm_offset = Slot.of(1.0)
     plane_count = attention.kv_plane_count
+    if attention.cache_kind.text_or("") in {"index_store", "index_scale_store"} and not plane_count.present:
+        plane_count = Slot.of(1)
     if (op.recipe == "kv_store" and not op.ports.kv_ports
             and not attention.direct_cache_write.value_or(False) and op.dtype == "bf16"):
         plane_count = Slot.of(1)
@@ -699,9 +823,8 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
     launch_block = lowering.kernel_block_size if lowering.kernel_block_size.present else (
         native_call.block_size if native_call is not None else EMPTY_SLOT
     )
-    comm_mode = quant.comm_quant_mode
-    mode_value = comm_mode.value if comm_mode.present else ""
-    comm_quant_mode = Slot.of(int(mode_value)) if mode_value.isdecimal() else EMPTY_SLOT
+    mode_value = quant.comm_quant_mode.value_or("")
+    comm_quant_mode = Slot.of(int(mode_value)) if mode_value.isdecimal() else native_mc2_quant_mode(transport.mc2_phase)
     dispatch_mode = quant.dispatch_quant_mode.value_or("")
     dispatch_quant_mode = Slot.of(int(dispatch_mode)) if dispatch_mode.isdecimal() else EMPTY_SLOT
     normalize: NormPointwiseSemantics | None = None
@@ -754,7 +877,10 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
         ),
         graph_captured=capture.graph_captured if capture is not None else EMPTY_SLOT,
         native_tensor_view_kind=Slot.of(op_enums.parse_attention_view_kind(view_kind)) if view_kind else EMPTY_SLOT,
-        is_mla=Slot.of(geometry.value.mla.present or variant in {"mla_prefill", "mla_decode", "paged_mla", "flash_mla", "dsa_sparse_mla"})
+        is_mla=Slot.of(
+            geometry.value.mla.present
+            or variant in {"mla_prefill", "mla_decode", "paged_mla", "flash_mla", "dsa_sparse_mla", "mqsmla_v41"}
+        )
         if variant else EMPTY_SLOT,
         mrv2=Slot.of(True) if variant == "flash_mla" else EMPTY_SLOT,
         native_norm_kind=Slot.of(SymbolName(native_kind.value.value)) if normalize is not None and native_kind.present else EMPTY_SLOT,
@@ -775,12 +901,17 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
         native_quantize_and_scatter=attention.direct_cache_write,
         pcp_restore_idx=Slot.of(True) if op.recipe in _PCP_RESTORE_RECIPES else EMPTY_SLOT,
         candidate_scores_dtype=kernels.score_dtype,
-        dcp_int8_indexer_ports=Slot.of(True) if op.recipe == "quant_lightning_indexer"
-        and any(binding.port.value == "index_scales" for binding in op.ports.input_bindings.value_or(())) else EMPTY_SLOT,
+        dcp_int8_indexer_ports=Slot.of(True) if native_kind == Slot.of(SymbolName("VllmAscendQuantLightningIndexerV2"))
+        or (native_kind == Slot.of(SymbolName(cann_symbols.QuantLightningIndexerV2)) and any(binding.port.value == "index_scales"
+            for binding in op.ports.input_bindings.value_or(()))) else EMPTY_SLOT,
         norm_has_bias=pointwise.norm_has_bias, reduction_width=pointwise.reduction_width,
         active_requests=kernels.native_requests, token_aligned_rows=op.execution.token_work.token_aligned_rows,
-        metadata_batch=lowering.metadata_batch, semantic_family=lowering.semantic_family,
-        kernel=Slot.of(lowering.kernel.value.value) if lowering.kernel.present else EMPTY_SLOT,
+        metadata_batch=lowering.metadata_batch, semantic_family=lowering.semantic_family, swiglu_boundary=swiglu_boundary(op),
+        kernel=(
+            Slot.of(lowering.kernel.value.value) if lowering.kernel.present
+            else Slot.of(native_call.native_kinds[0]) if native_call is not None and len(native_call.native_kinds) == 1
+            else EMPTY_SLOT
+        ),
         output_format=quant.output_format, activation_group_size=quant.activation_group_size,
         linear_method=Slot.of(linear.linear_method) if linear is not None else quant.linear_method,
         graph_physical_query_rows=native_rows,
@@ -799,11 +930,11 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
         block_size=launch_block, cache_kind=attention.cache_kind, causal=Slot.of(geometry.value.causal) if geometry.present else EMPTY_SLOT,
         comm_dtype=quant.comm_dtype, comm_quant_mode=comm_quant_mode,
         destination_stage=sharding.destination_stage, dispatch_quant_mode=dispatch_quant_mode,
-        enable_fused_mc2=moe.fused_mc2_level if moe.fused_mc2_level.present else megamoe.effective_enable_fused_mc2,
-        ep=sharding.ep if sharding.ep.present else megamoe.world_size, fa_quant_mode=Slot.of(op_enums.parse_fa_quant_mode(cache.fa_quant_mode)),
+        enable_fused_mc2=moe.fused_mc2_level if moe.fused_mc2_level.present else megamoe.base.effective_enable_fused_mc2,
+        ep=sharding.ep if sharding.ep.present else megamoe.base.world_size, fa_quant_mode=Slot.of(op_enums.parse_fa_quant_mode(cache.fa_quant_mode)),
         group_axis=group_axis, has_bias=pointwise.bias, head_dim=head_dim, hidden_size=pointwise.hidden_size,
-        hc_mult=pointwise.hc_mult, has_active_mask=megamoe.use_active_mask,
-        kv_dtype=quant.kv_cache_dtype if quant.kv_cache_dtype.present else Slot.of(DTypeCode(cache.main_kv_dtype)),
+        hc_mult=pointwise.hc_mult, has_active_mask=megamoe.base.use_active_mask,
+        kv_dtype=quant.kv_cache_dtype if quant.kv_cache_dtype.present else Slot.of(cache.main_kv_dtype),
         kv_plane_count=plane_count, kv_pointwise_kind=op.kv_pointwise_kind,
         linear_role=lowering.linear_role, local_q_heads=local_heads, materialization_reason=op.ports.materialization_reason,
         projection_role=lowering.linear_role if group_axis == Slot.of(AxisName("local_tp")) else EMPTY_SLOT,
@@ -813,10 +944,11 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
         norm_weight_dtype=quant.norm_weight_dtype,
         norm_gamma_runtime_format=Slot.of(op_enums.parse_numeric_format(_text(quant.norm_parameter_dtype))) if quant.norm_parameter_dtype.present else EMPTY_SLOT,
         norm_weight_offset=norm_offset, num_experts=moe.num_experts, num_tokens=num_tokens,
-        prefill_kv_handoff_dtype=Slot.of(DTypeCode(cache.prefill_kv_handoff_dtype.value))
+        prefill_kv_handoff_dtype=cache.prefill_kv_handoff_dtype
         if op.family == "cache_store" and cache.prefill_kv_handoff_dtype.present else EMPTY_SLOT,
         program_kind=lowering.program_kind, qk_rope_head_dim=attention.rotary_dim,
         sequence_count=sequence_count, source_recipe=Slot.of(op.recipe) if op.recipe else EMPTY_SLOT,
+        vocab_size=op.execution.token_work.vocab_size,
         sample_probabilistic=Slot.of(sampling.consumes_rng) if sampling is not None else EMPTY_SLOT,
         k=speculation.draft_proposal_tokens if speculation.draft_proposal_tokens.present else
         Slot.of(sampling.num_speculative_tokens) if sampling is not None else EMPTY_SLOT,
@@ -824,7 +956,11 @@ def _logical_attributes(op: OpSpec, cache: CacheDtypeBinding) -> LogicalOpAttrib
         history_tokens=attention.context_rows,
         selection_index_read_bytes=attention.selection_index_read_bytes,
         sfa_dcp_active=selection.sharded_indexer if selection is not None else EMPTY_SLOT,
-        has_kpool_indexer=Slot.of(True) if attention.pool_key_indexer.present else EMPTY_SLOT,
+        has_kpool_indexer=Slot.of(True) if (
+            attention.pool_key_indexer.present
+            or (attention.packed_cache.present
+                and attention.packed_cache.value.region in {"index_pool", "index_pool_scale"})
+        ) else EMPTY_SLOT,
         source_views=op.ports.source_views,
         transpose_a=transpose_a,
         transpose_b=transpose_b,
@@ -865,8 +1001,18 @@ def declared_call_outputs(
                     )
 
 
+_ROUTER_TOPK_RECIPES = frozenset({"router_group_score_top2", "router_group_topk", "router_expert_topk"})
+
+
 def _semantic_kind(op: OpSpec) -> str:
     family = op.execution.fusion.fusion_role.text_or(op.family)
+    if (op.semantics.present and isinstance(vector := op.semantics.value, VectorSemantics)
+            and len(vector.terms) == 1 and (vector.situ.present or vector.terms[0].operation == "slice")):
+        planned = op.execution.lowering.semantic_family
+        if planned.present:
+            return planned.value.value
+    if op.execution.recurrent.state_contract.text_or() == "state_publish" and op.execution.recurrent.recurrent_attention_kind.text_or() == "gdn":
+        return "ssm_state_commit"
     if op.execution.moe.megamoe_geometry.present:
         return "megamoe"
     if op.recipe == "recover_ssm_commit":
@@ -876,7 +1022,10 @@ def _semantic_kind(op: OpSpec) -> str:
             or family == "mla_prolog_composite" or op.recipe == "draft_context_mla_prolog_v3"):
         return "mla_prolog"
     native = _text(op.execution.lowering.native_kind)
-    if family == "topk" and (op.recipe.startswith(("moe_gating", "router_")) or "moegating" in native.lower()):
+    if (family == "topk" and op.recipe not in _ROUTER_TOPK_RECIPES
+            and (op.recipe.startswith(("moe_gating", "router_")) or "moegating" in native.lower())):
+        if native == cann_symbols.MoeGatingTopKHash:
+            return "moe_gating_topk_hash"
         return "moe_gating_topk"
     if native == "InplacePartialRotaryMul":
         return "inplace_partial_rotary_mul"
@@ -888,7 +1037,7 @@ def _semantic_kind(op: OpSpec) -> str:
         or (attention.present and attention.value.mla.present)
     ):
         return "mla"
-    return family
+    return "mul" if family == "multiply" else family
 
 
 def logical_nodes(
@@ -923,7 +1072,7 @@ def logical_nodes(
         if op.recipe == "draft_context_query_ready" and published_port == "draft_ready":
             # Context-only draft prefill publishes completion of the cache
             # stores. The barrier has no physical output buffer.
-            outputs = (TensorSpec("draft_ready", (0,), DTypeCode.BOOL.value, 0),)
+            outputs = (TensorSpec("draft_ready", (0,), DTypeCode.BOOL, 0),)
         join_rows: Slot[int] = EMPTY_SLOT
         if bind_iteration_joins:
             if op.family == "attention":
@@ -934,8 +1083,11 @@ def logical_nodes(
                     join_rows = Slot.of(rows)
         attributes = _logical_attributes(op, cache)
         yield LogicalOpNode(
-            op.op_id, kind, op.layer, role, _tensors(inputs), outputs,
-            data, controls, op.execution.lowering.structure_role.text_or(op.family),
+            op.op_id, parse_kernel_family(kind), op.layer, role, _tensors(inputs), outputs,
+            data, controls,
+            op.execution.lowering.structure_role.value
+            if op.execution.lowering.structure_role.present
+            else parse_kernel_family(op.family),
             semantics=_algebraic_semantics(
                 op, cache, layer if not op.phase.startswith("draft") else None,
                 model.vocab_size if model else 0, speculative_tokens,
@@ -994,7 +1146,10 @@ def logical_rank_nodes(
 def _layouts(values: _Values) -> tuple[PhysicalTensorLayout, ...]:
     return tuple(PhysicalTensorLayout(
         value["value_id"], tuple(value["logical_shape"]), tuple(value["storage_shape"]),
-        value.get("layout_name") or value["layout_kind"], value["dtype"],
+        parse_physical_storage_format(
+            value["layout_name"] if "layout_name" in value and value["layout_name"] else value["layout_kind"]
+        ),
+        parse_dtype_code(value["dtype"]),
         ceil(value["bytes"]), ceil(value["storage_bytes"]),
         ceil(value["storage_bytes"]) if value["role"] == "scale" else 0,
     ) for value in values)
@@ -1005,17 +1160,24 @@ _COMPUTE_PRECISIONS = frozenset(literal_names(ComputePrecision))
 _COLLECTIVES = frozenset({
     "allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv", "broadcast", "send", "recv",
 })
-_VECTOR_VARIANTS = MappingProxyType({
-    "rmsnorm": "rmsnorm", "rmsnorm_quant": "add_rmsnorm_quant",
-    "add_rmsnorm": "add_rmsnorm", "add_rmsnorm_quant": "add_rmsnorm_quant",
-    "layernorm": "layernorm", "swiglu": "swiglu", "swiglu_quant": "swiglu_quant",
-    "silu": "silu_mul", "quantize": "quantize", "dequantize": "dequantize", "cast": "cast",
-    "gather_d": "gather_d", "index_select": "indexed_gather", "pad": "constant_pad_nd",
-    "topk": "topk_sort", "sampling": "rejection_sampler", "gdn_gating": "gdn_gating",
-    "sparse_index_remap": "indexed_gather",
-    "attention_merge": "ring_attention_update", "dcp_logsumexp_attention_update": "ring_attention_update",
+_COLLECTIVE_FAMILY_ALIASES = MappingProxyType({"engram_broadcast": "broadcast", "tp_allreduce": "allreduce"})
+_VECTOR_FAMILY_ALIASES = MappingProxyType({
+    "engram_ids": "elementwise", "engram_gather": "index_select",
+    "engram_rh2d": "tensor_copy",
+    "engram_apply": "activation",
+    "transpose": "tensor_materialization",
 })
-_CONVOLUTIONS = frozenset({"causal_conv", "causal_conv1d", "causal_conv1d_fn", "causal_conv1d_update", "short_convolution"})
+_MOE_ROUTING_FAMILIES = frozenset({
+    "routing", "moe_routing", "moe_gating_topk", "moe_gating_topk_hash",
+    "moe_init_routing", "moe_group_list", "moe_unpermute_finalize",
+})
+_STANDALONE_ABI_DISPATCH_FAMILIES = _MOE_ROUTING_FAMILIES | {
+    "attention_metadata", "reduce", "triangular_solve", "indexer_quant_cache", "gated_rmsnorm", "norm_gate", "rotary",
+    "index_pool", *_COLLECTIVE_FAMILY_ALIASES,
+}
+_CONVOLUTIONS = frozenset({
+    "causal_conv", "causal_conv1d", "causal_conv1d_fn", "causal_conv1d_update", "short_convolution", "conv1d",
+})
 _RECURRENT_FAMILIES = _CONVOLUTIONS | {
     "gdn", "linear_attention", "gdn_state", "gdn_output", "gdn_prepare", "kda", "recover_ssm",
     "recurrent", "recurrent_scan", "recurrent_local", "recurrent_output", "recurrent_vector",
@@ -1030,10 +1192,20 @@ _CACHE_VARIANTS = MappingProxyType({
     "token_commit": ("scatter_pa_kv_cache", "gqa_kv"),
     "conv_state_copy": ("conv_state_commit", "conv_state"),
     "indexer_slot_manage": ("index_cache_writer", "index_k"),
+    "indexer_quant_cache": ("index_cache_writer", "index_k"),
     "kv_offload_d2h": ("sparse_kv_offload", "gqa_kv"),
     "kv_offload_h2d": ("sparse_kv_offload", "gqa_kv"),
     "kv_offload_exchange": ("sparse_kv_offload", "gqa_kv"),
     "cache_transfer": ("pd_kv_handoff_cast", "gqa_kv"),
+})
+_TRIANGULAR_SOLVE_ABIS = frozenset({
+    "merge_16x16_to_64x64_inverse_kernel_kda", "merge_16x16_to_64x64_inverse_kernel", cann_symbols.TriangularSolve,
+})
+_INDEX_CACHE_DEFAULT_PAGE_SIZE = 128
+_OFFLOAD_DIRECTIONS: Mapping[str, Literal["d2h", "h2d"]] = MappingProxyType({
+    "kv_offload_d2h": "d2h",
+    "kv_offload_h2d": "h2d",
+    "kv_offload_exchange": "d2h",
 })
 
 
@@ -1063,7 +1235,9 @@ def _storage_format(name: str) -> StorageFormat:
     return normalized if _is_storage_format(normalized) else "ND"
 
 
-_SCALE_OUTPUTS = frozenset({"activation_scales", "scale", "index_scales"})
+_SCALE_OUTPUTS = frozenset({"activation_scales", "scale", "index_scales", "pertoken_scale", "per_token_scale", "mx_scale"})
+_MX_SCALE_DEFAULT_GROUP = 32
+_MX_SCALE_PACK = 2
 _MATRIX_KINDS = frozenset({
     "gemm", "matrix", "matmul", "grouped_gemm", "grouped_moe", "mx_quant_matrix",
 })
@@ -1106,20 +1280,34 @@ def _ports(values: _Values, *, inputs: bool=False) -> Iterator[TensorPortContrac
         producer = value["producer"]
         name = str(value["output"])
         quant = value.get("quant", "")
+        live = bool(layout.logical_shape) and min(layout.logical_shape) > 0
         scale = scales.get(producer) if (
-            producer and name not in _SCALE_OUTPUTS
+            live and producer and name not in _SCALE_OUTPUTS
             and (quant or _abi_dtype(layout.dtype) in {"int8", "fp8_e4m3fn", "fp8_e5m2", "fp4_e2m1"})
         ) else None
         plane = _scale_kind(layout.dtype, quant, Slot.of(scale) if scale is not None else EMPTY_SLOT)
+        group = 0
+        scale_port = ""
+        if scale is not None:
+            scale_port = str((scale.get("consumer_field") if inputs else None) or scale["output"])
+        if plane == "e8m0_block1x32" and scale is not None:
+            scale_elements = prod(scale["logical_shape"])
+            extent, remainder = divmod(prod(layout.logical_shape), scale_elements) if scale_elements else (0, 0)
+            group = extent if extent >= _MX_SCALE_DEFAULT_GROUP and not remainder else _MX_SCALE_DEFAULT_GROUP
+        elif scale is not None and len(scale["logical_shape"]) == 2 and layout.logical_shape:
+            groups = scale["logical_shape"][-1]
+            if groups > 0 and layout.logical_shape[-1] % groups == 0:
+                group = layout.logical_shape[-1] // groups
         yield TensorPortContract(
             str(value.get("consumer_field", name)) if inputs else name,
             _storage_format(layout.storage_format), layout.dtype, layout.logical_shape,
             layout.physical_shape, layout.payload_bytes, layout.physical_bytes,
             scales=ScalePlane(
-                plane, scale["dtype"] if scale else "", "",
+                plane, parse_optional_dtype_code(scale["dtype"]) if scale else "", "",
                 tuple(scale["storage_shape"]) if scale else (),
-                ceil(scale["storage_bytes"]) if scale else layout.scale_bytes,
-                32 if plane == "e8m0_block1x32" else 0,
+                ceil(scale["storage_bytes"]) if scale else layout.scale_bytes if live else 0,
+                group,
+                scale_port,
             ),
             producer_op_id=producer if inputs else "",
             producer_port_name=name if inputs else "",
@@ -1134,8 +1322,14 @@ def _matrix_transposes(op: OpSpec) -> tuple[bool, bool]:
     return _operands(op).is_a_trans.value_or(False), _matrix_execution(op).b_transposed.value_or(True)
 
 
+def _optional_scale_dtype(raw: str) -> DTypeCode | Literal[""]:
+    return "" if raw == "none" else parse_optional_dtype_code(raw)
+
+
 def _matrix_spec(op: OpSpec, dtype: str, routing: Slot[RoutingRealizationContract], family: str) -> MatrixKernelSpec:
     m, n, k = (*op.local_shape, 0, 0, 0)[:3]
+    if swiglu_boundary(op).text_or() == "shared_dequant":
+        n *= 2
     matrix = _matrix_execution(op)
     precision = op.precision_abi.value if op.precision_abi.present else None
     quant = op.quant
@@ -1146,13 +1340,17 @@ def _matrix_spec(op: OpSpec, dtype: str, routing: Slot[RoutingRealizationContrac
     weight_scale = precision.weight_scale_dtype if precision else quant.weight_scale_format.text_or("")
     epilogue = matrix.mx_quant
     if not epilogue.present:
-        act_mx = act.startswith("mxfp") or act_scale in {"e8m0", "ue8m0"}
-        weight_mx = weight.startswith("mxfp") or weight_scale in {"e8m0", "ue8m0"}
+        act_mx = act.startswith("mxfp") or act_scale in {"e8m0", "ue8m0", "fp8_e8m0"}
+        weight_mx = weight.startswith("mxfp") or weight_scale in {"e8m0", "ue8m0", "fp8_e8m0"}
         if act_mx or weight_mx:
+            weight_scale_code = _optional_scale_dtype(weight_scale)
             epilogue = Slot.of(MxQuantEpilogueParams(
                 act_mx_scaled=act_mx, weight_mx_scaled=weight_mx,
-                weight_scale_dtype=weight_scale or ("e8m0" if weight_mx else ""),
-                weight_scale_group_size=32 if weight_mx else 0,
+                weight_scale_dtype=weight_scale_code if weight_scale_code else (
+                    DTypeCode.FP8_E8M0 if weight_mx else ""
+                ),
+                weight_scale_group_size=(precision.weight_block[-1] if precision and precision.weight_block else 32)
+                if weight_mx else 0,
                 activation_scale_group_size=quant.activation_group_size.value_or(32 if act_mx else 0),
             ))
     padded_m = op.padded_shape[0] if op.padded_shape else m
@@ -1208,8 +1406,10 @@ def _matrix_spec(op: OpSpec, dtype: str, routing: Slot[RoutingRealizationContrac
     tile_m, tile_n, tile_k = tiling.tile_shape.value_or((0, 0, 0))
     transpose_a, transpose_b = _matrix_transposes(op)
     return MatrixKernelSpec(
-        variant=variant.value, m=m, n=n, k=k, padded_m=padded_m, dtype_a=act, dtype_b=weight,
-        compute_dtype=compute, output_dtype=(precision.output_dtype if precision else quant.output_format.text_or("")) or dtype,
+        variant=variant.value, m=m, n=n, k=k, padded_m=padded_m,
+        dtype_a=parse_dtype_code(act), dtype_b=parse_dtype_code(weight),
+        compute_dtype=parse_dtype_code(compute),
+        output_dtype=parse_dtype_code((precision.output_dtype if precision else quant.output_format.text_or("")) or dtype),
         layout_a=_storage_format(_operands(op).semantic_layout.value_or("ND")),
         layout_b=_storage_format((precision.weight_layout if precision else op.ports.layout_b.text_or(""))
                                  or quant.weight_layout.value_or("NZ")),
@@ -1219,9 +1419,9 @@ def _matrix_spec(op: OpSpec, dtype: str, routing: Slot[RoutingRealizationContrac
         split_k=tiling.split_k.value_or(1), tile_m=tiling.tile_m.value_or(tile_m),
         tile_n=tiling.tile_n.value_or(tile_n), tile_k=tiling.tile_k.value_or(tile_k),
         grouped=Slot.of(group) if group is not None else EMPTY_SLOT, mx_quant=epilogue,
-        activation_scale_format=act_scale,
+        activation_scale_format=_optional_scale_dtype(act_scale),
         activation_scale_pack=matrix.activation_scale_pack.text_or(precision.act_scale_pack if precision else ""),
-        weight_scale_format=quant.weight_scale_format.text_or(weight_scale),
+        weight_scale_format=_optional_scale_dtype(quant.weight_scale_format.text_or(weight_scale)),
         weight_scale_pack=matrix.weight_scale_pack.text_or(""),
     )
 
@@ -1244,15 +1444,20 @@ def _attention_sequences(op: OpSpec, parallel: ParallelTopology) -> tuple[tuple[
         if parallel.pcp > 1:
             return ()
         indexed = attention.indexed_attention_geometry.value
+        if attention.context_rows.present and len(attention.sequences) == 1:
+            return ((attention.sequences[0].query, attention.context_rows.value),)
         shapes = _request_shapes(op)
+        if not shapes and attention.sequences and op.recipe == "latent_attention0":
+            shapes = tuple((item.query, item.context - item.query) for item in attention.sequences)
         if not shapes and attention.sequences and op.recipe == "latent_attention_batch":
             shapes = tuple((item.query, item.context) for item in attention.sequences)
         if not shapes and indexed.context_rows.present:
             shapes = ((indexed.query_rows.value_or(0), indexed.context_rows.value),)
-        if parallel.dcp == 1:
+        dcp = indexed.context_partitions.value_or(parallel.dcp)
+        if dcp == 1:
             return tuple((query, query + history) for query, history in shapes)
         return tuple(
-            (query, query + (history + parallel.dcp - 1) // parallel.dcp if query > 0 else 0)
+            (query, query + (history + dcp - 1) // dcp if query > 0 else 0)
             for query, history in shapes
         )
     sequences = attention.sequences
@@ -1287,8 +1492,11 @@ def _attention_spec(
     indexed = attention.indexed_attention_geometry.value_or(_EMPTY_INDEX)
     semantics = op.semantics.value if op.semantics.present else None
     algebra = semantics if isinstance(semantics, AttentionSemantics) else None
+    current_chunk = op.recipe == "dcp_mtp_current_attention"
     latent = attention.kv_lora_rank.value_or(declared_layer.kv_lora_rank if declared_layer is not None else 0)
-    is_mla = family in {"mla", "mla_prolog", "paged_mla", "flash_mla", "mqsmla", "dsa_sparse_mla", "sharedkv"} or bool(latent)
+    is_mla = not current_chunk and (
+        family in {"mla", "mla_prolog", "paged_mla", "flash_mla", "mqsmla", "dsa_sparse_mla", "sharedkv"} or bool(latent)
+    )
     variant = {"mla_prolog": "mla_prolog", "paged_mla": "paged_mla", "flash_mla": "flash_mla",
                "mqsmla": "mqsmla_v41", "dsa_sparse_mla": "dsa_sparse_mla", "sharedkv": "sharedkv"}.get(family)
     if implementation in {"mla_prefill", "mla_decode"}:
@@ -1303,11 +1511,15 @@ def _attention_spec(
     kv_heads = attention.kv_heads.value_or(
         op.ports.kv_ports[0].heads if op.ports.kv_ports else (1 if is_mla else heads))
     value_width = attention.v_head_dim.value_or(attention.value_head_dim.value_or(
-        op.local_shape[4] if is_mla and len(op.local_shape) > 4 else width))
+        op.local_shape[4] if (is_mla or current_chunk) and len(op.local_shape) > 4 else width))
     window = algebra.sliding_window.value_or(0) if algebra is not None else (declared_layer.window if declared_layer else 0)
-    return_lse = bool(_kernels(op).lse_write_bytes.value_or(0.0))
+    if (is_mla and phase == "decode" and window and attention.compress_ratio.value_or(1) > 1
+            and len(sequences) == 1 and sequences[0][0] == 1 and attention.context_rows.present):
+        sequences = ((1, attention.context_rows.value),)
+        window = 0
+    return_lse = current_chunk or bool(_kernels(op).lse_write_bytes.value_or(0.0))
     cp: Slot[ContextParallelParams] = EMPTY_SLOT
-    if parallel.pcp > 1 or parallel.dcp > 1:
+    if not current_chunk and (parallel.pcp > 1 or parallel.dcp > 1):
         cp = Slot.of(ContextParallelParams(
             parallel.pcp, parallel.dcp, cp_mode="hybrid_pcp_dcp" if parallel.pcp > 1 and parallel.dcp > 1 else
             "pcp_ring" if parallel.pcp > 1 else "dcp_gather",
@@ -1316,7 +1528,7 @@ def _attention_spec(
             dcp_local_kv_heads=kv_heads if parallel.dcp > 1 else 0,
         ))
     view = attention.attention_tensor_view.value_or(_EMPTY_VIEW)
-    cache_layout = attention.kv_layout.value_or(view.kv_layout.value_or(cache.kv_layout))
+    cache_layout = "TND" if current_chunk else attention.kv_layout.value_or(view.kv_layout.value_or(cache.kv_layout))
     fia_paged = (
         view.kind.text_or("") == "paged_gqa"
         and cache.fa_quant_mode != "mxfp8_qfa"
@@ -1353,9 +1565,10 @@ def _attention_spec(
         num_q_heads=heads, num_kv_heads=kv_heads, head_dim=width, v_head_dim=value_width, sequences=sequences,
         causal=algebra.mask_kind != "none" if algebra is not None else not attention.noncausal.value_or(False),
         window_size=window, return_lse=return_lse, kv_layout=_storage_format(cache_layout),
-        kv_dtype=_text(op.quant.kv_cache_dtype, cache.main_kv_dtype), query_dtype=_text(op.quant.query_dtype, op.dtype),
-        output_dtype=op.quant.output_format.text_or(_text(op.quant.output_dtype, op.dtype)),
-        fa_quant_mode=cache.fa_quant_mode, speculative=speculative, cp=cp, mla=mla, paged=paged,
+        kv_dtype=parse_dtype_code(op.dtype if current_chunk else _text(op.quant.kv_cache_dtype, cache.main_kv_dtype.value)),
+        query_dtype=parse_dtype_code(_text(op.quant.query_dtype, op.dtype)),
+        output_dtype=parse_dtype_code(op.quant.output_format.text_or(_text(op.quant.output_dtype, op.dtype))),
+        fa_quant_mode="none" if current_chunk else cache.fa_quant_mode, speculative=speculative, cp=cp, mla=mla, paged=paged,
     )
 
 
@@ -1453,11 +1666,28 @@ def _cache_transfer(
     if not src_stage.present or not dst_stage.present or not comm_group.present:
         return spec
     size = round(op.link_bytes)
+    cache_dtype = parse_dtype_code(spec.cache_dtype)
     return replace(spec, transfer=Slot.of(CacheTransferContract(
-        op.op_id, spec.state_plane, "peer_rdma", spec.cache_dtype, spec.cache_dtype,
+        op.op_id, spec.state_plane, "peer_rdma", cache_dtype, cache_dtype,
         spec.cache_layout, spec.cache_layout,
         tuple(topology.ranks(replica, src_stage.value)), tuple(topology.ranks(replica, dst_stage.value)),
         ((0, size),), size, 0, size, comm_group.value.transport, is_blocking_ttft=False,
+    )))
+
+
+def _host_cache_transfer(
+    op: OpSpec, spec: CacheCommitKernelSpec, group: HcclCommGroup, direction: Literal["d2h", "h2d"],
+) -> CacheCommitKernelSpec:
+    declaration = op.execution.memory.memfabric_call
+    if declaration.present and declaration.value.direction.value_or(direction) != direction:
+        raise ModelingError(f"cache_offload_direction_mismatch:{op.op_id}")
+    size = round(declaration.value.payload_bytes.value_or(op.mte3_bytes) if declaration.present else op.mte3_bytes)
+    cache_dtype = parse_dtype_code(spec.cache_dtype)
+    return replace(spec, transfer=Slot.of(CacheTransferContract(
+        op.op_id, spec.state_plane, "hbm_to_host" if direction == "d2h" else "host_to_hbm",
+        cache_dtype, cache_dtype, spec.cache_layout, spec.cache_layout,
+        group.ranks if direction == "d2h" else (), group.ranks if direction == "h2d" else (),
+        ((0, size),), size, 0, size, group.transport,
     )))
 
 
@@ -1482,9 +1712,14 @@ def _recurrent_spec(
         cache_indices = tuple(view.state_slot for view in views)
     initial = ((recurrent.has_initial_state.value,) * len(lengths) if recurrent.has_initial_state.present else
                tuple(bool(view.context or view.state_version) for view in views) if len(views) == len(lengths) else ())
-    dtype_state = cache.mamba_conv_state_dtype if convolution else cache.mamba_ssm_state_dtype
+    dtype_state_raw = cache.mamba_conv_state_dtype if convolution else cache.mamba_ssm_state_dtype
+    dtype_state = (
+        op.quant.state_dtype.value if op.quant.state_dtype.present
+        else dtype_state_raw if isinstance(dtype_state_raw, DTypeCode)
+        else parse_dtype_code(dtype) if convolution else DTypeCode.FP32
+    )
     base = RecurrentKernelSpec(
-        lengths=lengths, dtype=dtype, state_dtype=_text(op.quant.state_dtype, dtype_state),
+        lengths=lengths, dtype=parse_dtype_code(dtype), state_dtype=dtype_state,
         speculative=speculative, cache_indices=cache_indices, has_initial_state=initial,
     )
     if convolution:
@@ -1516,7 +1751,8 @@ def _recurrent_spec(
             gdn=EMPTY_SLOT if kda else Slot.of(gdn), kda=Slot.of(kda_params) if kda else EMPTY_SLOT,
             recover_ssm=Slot.of(RecoverSsmParams(
                 runtime.value.max_num_seqs if runtime.present else len(lengths), 0,
-                round(recurrent.state_write_bytes.value_or(0.0) / max(sum(lengths), 1)), dtype, "fp32",
+                round(recurrent.state_write_bytes.value_or(0.0) / max(sum(lengths), 1)),
+                parse_dtype_code(dtype), DTypeCode.FP32,
                 False, recurrent.async_recover_ssm_commit.value_or(False),
                 "mrv2_aligned" if graph.speculative.mrv2_aligned_ssm_copy else "none",
             )),
@@ -1537,6 +1773,13 @@ def _sparse_indexer_spec(op: OpSpec, dtype: str, width: int, rows: int, cache: C
     attention = op.execution.attention
     indexed = attention.scorer_geometry.value_or(_EMPTY_INDEX)
     spans = tuple((query, query + history) for query, history in _request_shapes(op))
+    if not spans:
+        spans = tuple((sequence.query, sequence.query + sequence.context) for sequence in attention.sequences)
+    if op.recipe == "cann_pool_key_indexer":
+        physical_rows = attention.physical_query_rows.value
+        padding = physical_rows - sum(query for query, _ in spans)
+        if padding:
+            spans = (*spans, (padding, 0))
     query = indexed.query_rows.value_or(sum(q for q, _ in spans) if spans else rows)
     heads = indexed.logical_heads.value_or(attention.heads.value_or(op.local_shape[-2] if len(op.local_shape) == 3 else 1))
     dim = indexed.index_width.value_or(indexed.head_dim.value_or(width))
@@ -1550,7 +1793,8 @@ def _sparse_indexer_spec(op: OpSpec, dtype: str, width: int, rows: int, cache: C
         elif op.phase == "decode" and compression == 1:
             chunks, tail = divmod(scanned, partitions * page)
             scanned = chunks * page + min(page, tail)
-    fused = (attention.lightning_indexer_work.present or attention.quant_indexer_work.present
+    fused = (op.recipe == "cann_pool_key_indexer"
+             or attention.lightning_indexer_work.present or attention.quant_indexer_work.present
              or "index_topk" in op.execution.fusion.fused_members)
     return SparseIndexerKernelSpec(
         variant="lightning_indexer_fused_topk" if fused else "lightning_indexer_score",
@@ -1558,8 +1802,10 @@ def _sparse_indexer_spec(op: OpSpec, dtype: str, width: int, rows: int, cache: C
         index_heads=heads, index_dim=dim, page_size=page, manager_block_size=attention.manager_block_size.value_or(page),
         topk_items=attention.sel_topk.value_or(indexed.top_k.value_or(2048)), fused_topk=fused,
         causal=not attention.noncausal.value_or(False), compress_ratio=compression, request_spans=spans,
-        query_dtype=_text(op.quant.query_dtype, dtype), cache_dtype=_text(op.quant.kv_cache_dtype, "int8"),
-        head_weight_dtype=_text(op.quant.weight_dtype, dtype), output_dtype=_text(op.quant.selection_output_dtype, "int32"),
+        query_dtype=parse_dtype_code(_text(op.quant.query_dtype, dtype)),
+        cache_dtype=parse_dtype_code(_text(op.quant.kv_cache_dtype, "int8")),
+        head_weight_dtype=parse_dtype_code(_text(op.quant.weight_dtype, dtype)),
+        output_dtype=parse_dtype_code(_text(op.quant.selection_output_dtype, "int32")),
         layout_query=_storage_format(op.ports.layout_query.value_or("TND")),
         layout_key=_storage_format(op.ports.layout_key.value_or("PA_BSND")),
         sparse_mode=attention.sparse_mode, invalid_sentinel=attention.invalid_sentinel.value_or(-1),
@@ -1605,7 +1851,8 @@ def _moe_routing_spec(
         group_count=groups, group_topk=max(1, min(groups, moe.group_topk.value_or(1))),
         norm_type=operator_choice(norm, ('softmax', 'sigmoid', 'noaux_tc', 'sqrtsoftplus')),
         has_correction_bias=moe.correction_bias_elements.value_or(0) > 0,
-        dtype=dtype, output_dtype=output_dtype, renormalize=moe.renorm.value_or(False),
+        dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+        renormalize=moe.renorm.value_or(False),
         routed_scaling_factor=moe.routed_scaling_factor.value_or(1.0),
         selection_mode="hash" if moe.selection_mode.text_or("") in {"hash", "hash_table", "tid2eid"} else "score",
     )
@@ -1707,7 +1954,8 @@ def _moe_dispatch_spec(
     if "ep_alltoall" in kind or "ep_alltoall" in native:
         variant = "moe_ep_alltoall_normal" if "normal" in kind or transport.high_throughput.value_or(False) else "moe_ep_alltoall_low_latency"
     if family == "megamoe":
-        variant, stage = "megamoe_fused", "fused_dispatch_ffn_combine"
+        variant = "dispatch_ffn_combine" if binding.fused_mc2_mode == 1 else "megamoe_fused"
+        stage = "fused_dispatch_ffn_combine"
     if variant is None:
         variant = "mc2_combine" if stage == "combine" else "mc2_dispatch"
     peer_bytes: tuple[tuple[float, ...], ...] = ()
@@ -1737,24 +1985,29 @@ def _moe_dispatch_spec(
         if combine_traffic.present:
             combine_peer_bytes = _peer_payload_matrix(combine_traffic.value)
     config = transport.mc2_contract.value_or(Mc2MatrixDeclaration())
-    compute = _text(op.quant.compute_dtype) if family == "megamoe" else ""
+    compute = _text(op.quant.compute_dtype, op.quant.compute_format.text_or("")) if family == "megamoe" else ""
     compute = {"fp8_e4m3": "mxfp8", "fp4_e2m1": "mxfp4"}.get(compute, compute)
     scale_shape = op.quant.activation_scale_shape.value_or(())
     scale_format = op.quant.activation_scale_format
     return MoeDispatchKernelSpec(
-        variant=operator_choice(variant, ('mc2_dispatch', 'mc2_combine', 'megamoe_fused', 'moe_alltoallv', 'moe_alltoall',
+        variant=operator_choice(variant, ('mc2_dispatch', 'mc2_combine', 'megamoe_fused', 'dispatch_ffn_combine', 'moe_alltoallv', 'moe_alltoall',
             'moe_ep_alltoall_low_latency', 'moe_ep_alltoall_normal', 'moe_allgather_dispatch', 'moe_reducescatter_combine')),
         stage=operator_choice(stage, ('dispatch', 'combine', 'fused_dispatch_ffn_combine')),
-        routing=routing, tokens=phase.source_tokens.value_or(geometry.logical_rows.value_or(
+        routing=routing, tokens=phase.source_tokens.value_or(geometry.base.logical_rows.value_or(
             op.execution.token_work.tokens.value_or(rows))),
-        hidden_size=phase.width.value_or(geometry.width.value_or(op.execution.pointwise.hidden_size.value_or(width))),
+        hidden_size=phase.width.value_or(geometry.base.width.value_or(op.execution.pointwise.hidden_size.value_or(width))),
         intermediate_size=fused.value.intermediate if fused.present else layer.value.moe_intermediate_size if layer.present else 0,
-        dtype=dtype,
-        dispatch_dtype=_text(op.quant.dispatch_dtype) or phase.payload_dtype.text_or("") or compute
-        or (dtype if stage == "combine" else output_dtype),
-        combine_dtype=_text(op.quant.combine_dtype) or _text(op.quant.comm_dtype) or (output_dtype if stage == "combine" else dtype),
+        dtype=parse_dtype_code(dtype),
+        dispatch_dtype=parse_dtype_code(
+            _text(op.quant.dispatch_dtype) or phase.payload_dtype.text_or("")
+            or (op.quant.input_format.text_or("") if family == "megamoe" and binding.fused_mc2_mode == 1 else compute)
+            or (dtype if stage == "combine" else output_dtype)
+        ),
+        combine_dtype=parse_dtype_code(
+            _text(op.quant.combine_dtype) or _text(op.quant.comm_dtype) or (output_dtype if stage == "combine" else dtype)
+        ),
         comm_quant_mode=binding.comm_quant_mode.value_or(0),
-        fused_mc2_mode=moe.fused_mc2_level.value_or(geometry.effective_enable_fused_mc2.value_or(binding.fused_mc2_mode)),
+        fused_mc2_mode=moe.fused_mc2_level.value_or(geometry.base.effective_enable_fused_mc2.value_or(binding.fused_mc2_mode)),
         mc2_comm_alg=operator_choice(binding.mc2_comm_alg, ("default", "fullmesh_v2", "hierarchy")), internal_chunks=config.internal_chunks.value_or(1),
         independent_buffers=config.independent_buffers.value_or(False), enable_group_send=phase.enable_group_send.value_or(False),
         activation_scale_bytes=round(op.quant.activation_scale_bytes.value_or(0.0)),
@@ -1763,7 +2016,7 @@ def _moe_dispatch_spec(
         weight_scale_bytes=round(op.quant.weight_scale_bytes.value_or(0.0)),
         has_shared_expert_overlap=moe.multistream_overlap_shared_expert.value_or(False),
         is_sp_enabled=op.sharding.sp.value_or(False), is_draft_model=op.phase.startswith("draft"),
-        top_k=phase.top_k.value_or(geometry.top_k.value_or(moe.top_k.value_or(layer.value.top_k if layer.present else 1))),
+        top_k=phase.top_k.value_or(geometry.base.top_k.value_or(moe.top_k.value_or(layer.value.top_k if layer.present else 1))),
         native_peer_bytes=peer_bytes,
         native_combine_peer_bytes=combine_peer_bytes,
         dispatch_link_bytes=fused.value.dispatch_link_bytes if fused.present else 0.0,
@@ -1781,8 +2034,6 @@ def _collective_spec(op: OpSpec, family: str, axis: str, dtype: str,
     collective = (sharding.collective.value if sharding.collective.present else
                   declaration.collective_op.value if declaration.collective_op.present else
                   protocol.value.collective if protocol.present else family if family in _COLLECTIVES else "direct_peer")
-    if family == "alltoall" and op.execution.moe.megamoe_geometry.present:
-        collective = "alltoall"
     algorithm: str = protocol.value.algorithm if protocol.present else "auto"
     if runtime_env.present:
         algorithm = next((name for key, name in reversed(runtime_env.value.hccl_algo_overrides)
@@ -1834,7 +2085,8 @@ def _collective_spec(op: OpSpec, family: str, axis: str, dtype: str,
                                   ('tp', 'etp', 'local_tp', 'sp', 'dp', 'ep', 'cp', 'pcp', 'dcp', 'dcp_tp',
                                    'dcp_dp', 'dcp_a2a', 'dcp_pcp', 'pp', 'ulysses', 'cfg', 'pd')),
         algorithm=operator_choice(algorithm, ('auto', 'ring', 'hd', 'fullmesh', 'hierarchy', 'nbtree', 'direct')),
-        payload_bytes=round(payload), dtype=_text(op.quant.comm_dtype, base.dtype if protocol.present else dtype),
+        payload_bytes=round(payload),
+        dtype=parse_dtype_code(_text(op.quant.comm_dtype, base.dtype if protocol.present else dtype)),
         remote_signal_enabled=base.remote_signal_enabled or family == 'hccl_signal', payload_matrix_bytes=matrix,
         send_counts=declaration.send_split_sizes.value_or(base.send_counts),
         recv_counts=declaration.recv_split_sizes.value_or(base.recv_counts),
@@ -1850,20 +2102,8 @@ _HYPER_VARIANTS = MappingProxyType({
     "attn_res_fwd": "attn_res_prefix", "attn_res_prefix": "attn_res_prefix",
     "engram_gate": "engram_gate", "text_gated_residual": "text_gated_residual",
     "mhc_pre_mix": "mhc_pre_mix", "mhc_post_mix": "mhc_post_mix", "mhc_sinkhorn": "mhc_sinkhorn",
-    HC_POST_FUSED: "mhc_post_mix",
+    "hc_post_fused": "mhc_post_mix", "hc_combine": "mhc_post_mix", "hc_final_collapse_mix": "mhc_post_mix",
 })
-
-_HC_NATIVE_SYMBOLS = MappingProxyType({
-    HC_PRE_FUSED: "_C_ascend.hc_pre",
-    HC_POST_FUSED: "_C_ascend.hc_post",
-})
-_GROUPED_SWIGLU_RECIPE = "grouped_gate_up_swiglu_quant"
-_GROUPED_SWIGLU_SYMBOLS = MappingProxyType({
-    "A3": cann_symbols.GroupedMatmulSwigluQuant,
-    "A5": cann_symbols.GroupedMatmulSwigluQuantWeightNzV2,
-})
-
-
 def _hyper_conn_spec(op: OpSpec, family: str, dtype: str, rows: int, width: int) -> HyperConnKernelSpec:
     kernels = _kernels(op)
     if kernels.hyper_connection.present:
@@ -1876,7 +2116,7 @@ def _hyper_conn_spec(op: OpSpec, family: str, dtype: str, rows: int, width: int)
     base = HyperConnKernelSpec(
         variant=operator_choice(variant, ("mhc_pre_mix", "mhc_post_mix", "mhc_sinkhorn", "mhc_fused_native",
                                           "text_gated_residual", "attn_res_prefix", "engram_gate")),
-        tokens=tokens, hidden_size=width, dtype=dtype,
+        tokens=tokens, hidden_size=width, dtype=parse_dtype_code(dtype),
     )
     if variant == "attn_res_prefix":
         return replace(base, attn_res=Slot.of(AttnResParams(0, 0, tokens)))
@@ -1909,7 +2149,7 @@ def _diffusion_spec(op: OpSpec, family: str, dtype: str, output_dtype: str, rows
     base = DiffusionKernelSpec(
         variant=operator_choice(variant, ("block_sparse", "rainfusion_attention", "ada_bsa", "eagle_bsa", "eagle_qbsa",
                                           "norm_rope_concat", "adalayernorm", "laurel", "eagle_ffn", "quant_four_over_six_a5")),
-        dtype=dtype, output_dtype=output_dtype, features=features,
+        dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype), features=features,
         cfg_branches=feature.cfg_branches if feature else 1, ulysses_degree=feature.ulysses_degree if feature else 1,
         ring_degree=feature.ring_degree if feature else 1,
     )
@@ -1932,7 +2172,8 @@ def _diffusion_spec(op: OpSpec, family: str, dtype: str, output_dtype: str, rows
             1 - keep * block_k / kv_seq if sparse_step and kv_seq else 0.0,
             (seq // block_q) * keep if sparse_step else 0,
             (seq // block_q) * (kv_seq // block_k) if sparse_step and block_k else 0,
-            layout, _text(op.quant.query_dtype, dtype), _text(op.quant.kv_cache_dtype, dtype),
+            layout, parse_dtype_code(_text(op.quant.query_dtype, dtype)),
+            parse_dtype_code(_text(op.quant.kv_cache_dtype, dtype)),
             any('lse' in name for name in op.returns), False,
         )))
     if variant == "norm_rope_concat":
@@ -1950,16 +2191,20 @@ def _diffusion_spec(op: OpSpec, family: str, dtype: str, output_dtype: str, rows
 
 
 def _rotary_params(
-    op: OpSpec, family: str, heads: int, width: int, *, coefficient_dtype: str = "fp32",
+    op: OpSpec, family: str, heads: int, width: int, *, coefficient_dtype: str | DTypeCode = DTypeCode.FP32,
 ) -> RotaryParams:
     attention = op.execution.attention
     if attention.rope_parameters.present:
         return attention.rope_parameters.value
     rotary_dim = attention.rotary_dim.value_or(width)
+    semantics = op.semantics.value if op.semantics.present else None
+    positional = semantics if isinstance(semantics, RotaryPositionalSemantics) else None
     return RotaryParams(
         rotary_dim, rotary_dim, attention.heads.value_or(heads), attention.head_dim.value_or(width),
-        coefficient_dtype,
+        parse_dtype_code(coefficient_dtype),
         family == 'inplace_partial_rotary_mul' or 'inplace_partial' in op.recipe,
+        interleaved=positional is not None and positional.rope_variant == "interleaved_1d",
+        coefficient_sections=positional.section_dims if positional and positional.rope_variant == "mrope_3d" else (),
     )
 
 
@@ -1979,7 +2224,7 @@ _ROUTING_FAMILIES = frozenset({
     "moe_group_list", "moe_unpermute_finalize", "mc2", "mc2_protocol", "moe_transport",
 })
 _OTHER_COLLECTIVES = frozenset({
-    "collective", "collectives", "pp_p2p", "hccl_boundary", "hccl_local", "hccl_signal", "engram_broadcast",
+    "collective", "collectives", "pp_p2p", "hccl_boundary", "hccl_local", "hccl_signal", *_COLLECTIVE_FAMILY_ALIASES,
 })
 _MESH_AXES = frozenset(literal_names(MeshAxisName))
 
@@ -2082,6 +2327,8 @@ def _packed_subregions(op: OpSpec) -> tuple[PackedSubregionSpec, ...]:
         "q", "k", "v", "gate", "up", "q_nope", "q_pe", "kv_latent", "k_pe", "z", "b", "a",
     )
     stride = max((part.columns.stop for part in op.ports.packed_projection_slices), default=0)
+    if op.recipe == "linear_qkvbfg_a" and len(op.local_shape) == 3:
+        stride = op.local_shape[1]
     return tuple(
         PackedSubregionSpec(
             operator_choice(role, roles), -1, 1, stride, part.columns.start, part.columns.stop - part.columns.start,
@@ -2223,7 +2470,9 @@ def _moe_algebra(op: OpSpec, family: str, layer: LayerPlan | None) -> MoeRouting
     groups = moe.groups.value_or(route.group_count if route else 1)
     correction = moe.correction_bias_elements.value_or(0) > 0 or (route is not None and route.has_correction_bias)
     selector: MoeSelector
-    if family == "moe_gating_topk_hash" or moe.selection_mode.text_or("") in {"hash", "hash_table", "tid2eid"}:
+    if moe.selection_mode.text_or("") in {"hash", "hash_table", "tid2eid"} or (
+        family == "moe_gating_topk_hash" and moe.score_function.text_or("") != "sqrtsoftplus"
+    ):
         selector = HashTableIdSelector(hash_modulus=experts, top_k=top_k)
     elif groups > 1 and score_fn != "identity":
         selector = GroupedTopkScoreSelector(
@@ -2260,7 +2509,7 @@ def _collective_algebra(op: OpSpec, family: str, group: Slot[HcclCommGroup]) -> 
     declaration = _collective(op)
     protocol = declaration.protocol.value if declaration.protocol.present else None
     kind = op.sharding.collective.text_or(declaration.collective_op.text_or(
-        protocol.collective if protocol else "broadcast" if family == "engram_broadcast" else family,
+        protocol.collective if protocol else _COLLECTIVE_FAMILY_ALIASES.get(family) or family,
     ))
     peer = op.sharding.peer_traffic
     matrix = protocol.payload_matrix_bytes if protocol else ()
@@ -2314,6 +2563,199 @@ def _pointwise_algebra(op: OpSpec, family: str) -> NormPointwiseSemantics:
             op.quant.output_dtype.value_or(_semantic_dtype(op.quant.output_format.text_or(""), dtype)),
             RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW,
         )) if kind == "cast" else EMPTY_SLOT,
+    )
+
+
+def _bound_vector(
+    op: OpSpec, abi: ResolvedAbiCapability, inputs: tuple[TensorPortContract, ...],
+    outputs: tuple[TensorPortContract, ...], values: _Values, norm_eps: float,
+) -> Slot[VectorSemantics]:
+    declaration = op.semantics.value if op.semantics.present else None
+    if isinstance(declaration, VectorSemantics):
+        if abi.abi_id == "GroupedMatmulSituQuant":
+            return Slot.of(declaration)
+        named_inputs = {port.port_name: port for port in inputs}
+        named_outputs = {port.port_name: port for _, port in declaration.outputs}
+        named_outputs.update((port.port_name, port) for port in outputs)
+        return Slot.of(replace(
+            declaration,
+            inputs=tuple((name, named_inputs[port.port_name] if port.port_name in named_inputs
+                          else inputs[index] if len(inputs) == len(declaration.inputs) else port)
+                         for index, (name, port) in enumerate(declaration.inputs)),
+            outputs=tuple((name, named_outputs[port.port_name]) for name, port in declaration.outputs),
+        ))
+    symbol = abi.aclnn_symbol.removeprefix(cann_symbols.CANN_ENTRY_PREFIX)
+    if "AttnResFwd" in abi.device_kernel_expansion or abi.aclnn_symbol == "_C_ascend.attn_res_fwd":
+        geometry = _kernels(op).hyper_connection
+        if geometry.present and geometry.value.attn_res.present:
+            return Slot.of(_attn_res_vector(op, geometry.value.attn_res.value, inputs, outputs, norm_eps))
+    if "PadV3" in abi.device_kernel_expansion:
+        device = "PadV3"
+    else:
+        device = abi.device_kernel_expansion[-1] if abi.device_kernel_expansion else symbol
+    device = device.removeprefix(cann_symbols.CANN_ENTRY_PREFIX)
+    if not outputs or len(outputs) != 1:
+        return EMPTY_SLOT
+    output, = outputs
+    shape = output.logical_shape
+    dtype = _semantic_dtype(output.dtype)
+    refs = tuple((f"input_{index}", port) for index, port in enumerate(inputs))
+    operands = tuple(name for name, _ in refs)
+    terms: tuple[VectorTermBinding, ...]
+    if device in {"Cast", "CastV2"} and len(refs) == 1:
+        arithmetic_dtype = op.quant.input_dtype.value_or(_semantic_dtype(op.quant.input_format.text_or(op.dtype)))
+        terms = (vector_cast("result", operands[0], shape, _semantic_dtype(inputs[0].dtype), dtype,
+                             arithmetic_dtype=Slot.of(arithmetic_dtype)),)
+    elif device == "LogicalNot" and len(refs) == 1:
+        terms = (VectorTermBinding("result", "unary", "not", operands, shape, DTypeCode.BOOL),)
+    elif device == "LogicalAnd" and len(refs) == 2:
+        terms = (VectorTermBinding("result", "binary", "and", operands, shape, DTypeCode.BOOL),)
+    elif device in {"Fill", "InplaceFillScalar", "InplaceZero", "MemSet"}:
+        scalar = _matrix_execution(op).group_list_values
+        fill_value = scalar.value[0] if scalar.present else 0
+        refs = ()
+        terms = (VectorTermBinding("result", "fill", "constant", (fill_value,), shape, dtype),)
+    elif device == "BroadcastTo" and len(refs) == 1:
+        if not values[0]["materialized"]:
+            return Slot.of(VectorSemantics((), (), ()))
+        terms = (VectorTermBinding("result", "broadcast", "expand", operands, shape, dtype),)
+    elif (device in {"MaskedFill", "InplaceMaskedFillScalar"} and len(refs) in {2, 3}
+          and sum(port.dtype == "bool" for _, port in refs) == 1):
+        refs = tuple((name, port) for name, port in refs if port.port_name != "fill_value")
+        mask = next(name for name, port in refs if port.dtype == "bool")
+        payload = next(name for name, port in refs if port.dtype != "bool")
+        terms = (
+            VectorTermBinding("predicate", "broadcast", "expand", (mask,), shape, DTypeCode.BOOL),
+            VectorTermBinding("result", "select", "where", ("predicate", 0, payload), shape, dtype),
+        )
+    elif device == "PadV3" and len(refs) == 1 and len(inputs[0].logical_shape) == len(shape):
+        source = op.ports.input_shape.value_or(inputs[0].logical_shape)
+        layout = op.ports.target_layout
+        destination = layout.value.storage_shape.value_or(output.physical_shape) if layout.present else output.physical_shape
+        extra = prod(destination) - prod(source)
+        if extra < 0 or any(left > right for left, right in zip(source, destination, strict=True)):
+            raise ModelingError(f"vector_pad_source_outside_output:{op.op_id}")
+        output = replace(output, physical_shape=destination, physical_bytes=ceil(prod(destination) * dtype_bytes(dtype)))
+        size = ceil(prod(source) * dtype_bytes(dtype))
+        refs = ((operands[0], replace(inputs[0], logical_shape=source, payload_bytes=size, physical_bytes=size)),)
+        item_bits = round(8 * dtype_bytes(dtype))
+        placement = Slot.of(BitAffineIndexMap(
+            source, 0, BitAffineIndexMap.dense_strides(destination, item_bits), item_bits,
+        )) if 0 not in source else EMPTY_SLOT
+        terms = (
+            VectorTermBinding("padding", "fill", "constant", (0,), (extra,), dtype),
+            VectorTermBinding("result", "indexed_move", "pad", (operands[0], "padding"), source, dtype,
+                              result_shape=Slot.of(destination), destination_index=placement),
+        )
+    elif (device in {"TensorMove", "ViewCopy", "InplaceCopy", "Slice"} and len(refs) == 1
+          and inputs[0].logical_shape == shape and not op.vector_ops):
+        terms = (VectorTermBinding("result", "indexed_move", "copy", operands, shape, dtype),)
+    else:
+        return EMPTY_SLOT
+    return Slot.of(VectorSemantics(tuple((PortName(name), port) for name, port in refs),
+                                   terms, ((PortName("result"), output),)))
+
+
+def _affine_vector_semantics(
+    transfer: AffineTransfer, inputs: tuple[TensorPortContract, ...], outputs: tuple[TensorPortContract, ...],
+) -> VectorSemantics:
+    source, destination = transfer.source, transfer.destination
+    source_dtype, output_dtype = _semantic_dtype(source.dtype), _semantic_dtype(destination.dtype)
+    if transfer.kind == "Cast":
+        term = vector_cast("result", "src", destination.shape, source_dtype, output_dtype)
+    else:
+        term = VectorTermBinding("result", "indexed_move", "copy", ("src",), source.shape, source_dtype,
+                                 result_dtype=Slot.of(output_dtype), result_shape=Slot.of(destination.shape))
+    term = replace(
+        term,
+        source_index=Slot.of(BitAffineIndexMap(source.shape, source.offset_bits, source.strides_bits, source.elem_bits))
+        if 0 not in source.shape else EMPTY_SLOT,
+        destination_index=Slot.of(BitAffineIndexMap(
+            destination.shape, destination.offset_bits, destination.strides_bits, destination.elem_bits,
+        )) if 0 not in destination.shape else EMPTY_SLOT,
+    )
+    return VectorSemantics(((PortName("src"), inputs[0]),), (term,), ((PortName("result"), outputs[0]),))
+
+
+def _attn_res_vector(
+    op: OpSpec, geometry: AttnResParams, inputs: tuple[TensorPortContract, ...],
+    outputs: tuple[TensorPortContract, ...], norm_eps: float,
+) -> VectorSemantics:
+    rows, width = op.local_shape[0], op.local_shape[1]
+    row = (rows, width)
+    fp32 = DTypeCode.FP32
+    dtype = _semantic_dtype(op.dtype)
+    source = {port.port_name: port for port in inputs}
+    for operand in op.ports.tensor_inputs:
+        name = operand.port.value
+        if name not in source and operand.shape.present and operand.dtype.present:
+            shape = operand.shape.value
+            size = ceil(prod(shape) * dtype_bytes(operand.dtype.value))
+            source[name] = TensorPortContract(
+                name, "ND", operand.dtype.value, shape, shape, size, size,
+                producer_op_id=operand.producer.value.value if operand.producer.present else "",
+                producer_port_name=operand.producer_port.value.value if operand.producer_port.present else "output",
+            )
+    prefix = "prefix_sum"
+    terms: list[VectorTermBinding] = []
+    if geometry.fuse_add:
+        terms.extend((
+            vector_cast("prefix32", prefix, row, dtype, fp32),
+            vector_cast("addend32", "addend", row, dtype, fp32),
+            VectorTermBinding("updated_prefix", "binary", "add", ("prefix32", "addend32"), row, fp32),
+            vector_cast("raw_prefix", "updated_prefix", row, fp32, dtype),
+        ))
+        prefix = "raw_prefix"
+    result = prefix
+    if geometry.valid_history:
+        bank_shape = (rows, geometry.valid_history, width)
+        history = (rows, geometry.valid_history + 1, width)
+        scores = (rows, geometry.valid_history + 1)
+        bytes_used = ceil(prod(bank_shape) * dtype_bytes(dtype))
+        bank = source["block_residual"]
+        source["block_residual"] = replace(bank, logical_shape=bank_shape, physical_shape=bank_shape,
+                                            payload_bytes=bytes_used, physical_bytes=bytes_used)
+        terms.extend((
+            VectorTermBinding("history", "indexed_move", "scatter", ("block_residual", prefix), history, dtype),
+            vector_cast("history32", "history", history, dtype, fp32),
+            vector_cast("norm_weight32", "norm_weight", (width,), dtype, fp32),
+            vector_cast("proj_weight32", "proj_weight", (1, width), dtype, fp32),
+            *rms_terms("score_norm", "history32", "norm_weight32", history, norm_eps),
+            VectorTermBinding("project", "binary", "mul", ("score_norm", "proj_weight32"), history, fp32),
+            VectorTermBinding("scores", "reduce", "sum", ("project",), history, fp32, reduction=Slot.of(_reduction())),
+            VectorTermBinding("max_score", "reduce", "max", ("scores",), scores, fp32, reduction=Slot.of(_reduction())),
+            VectorTermBinding("shift", "binary", "sub", ("scores", "max_score"), scores, fp32),
+            VectorTermBinding("exp_scores", "unary", "exp", ("shift",), scores, fp32),
+            VectorTermBinding("sum_scores", "reduce", "sum", ("exp_scores",), scores, fp32, reduction=Slot.of(_reduction())),
+            VectorTermBinding("weights", "binary", "div", ("exp_scores", "sum_scores"), scores, fp32),
+            VectorTermBinding("weighted", "binary", "mul", ("history32", "weights"), history, fp32),
+            VectorTermBinding("mixed", "reduce", "sum", ("weighted",), history, fp32,
+                              reduction=Slot.of(replace(_reduction(), axes=(-2,)))),
+            vector_cast("mixed_narrow", "mixed", row, fp32, dtype),
+        ))
+        result = "mixed_narrow"
+    hidden = result
+    if geometry.output_norm:
+        terms.extend((
+            vector_cast("norm_x", result, row, dtype, fp32),
+            vector_cast("output_gamma", "output_norm_weight", (width,), dtype, fp32),
+            *rms_terms("output_norm", "norm_x", "output_gamma", row, norm_eps),
+            vector_cast("hidden", "output_norm", row, fp32, dtype),
+        ))
+        hidden = "hidden"
+    sources = {operand for term in terms for operand in term.operands if isinstance(operand, str)}
+    sources.add("prefix_sum")
+    results = {"prefix_out": prefix, "hidden_states": hidden, "materialized": result, "block_residual": prefix}
+    updates = {item.port.value: item for item in op.ports.tensor_outputs}
+    if not geometry.fuse_add:
+        results.pop("prefix_out")
+    if not geometry.output_norm and result == prefix:
+        results["hidden_states"] = prefix
+    return VectorSemantics(
+        tuple((PortName(name), port) for name, port in source.items() if name in sources), tuple(terms),
+        tuple((PortName(results[port.port_name]), port) for port in outputs if port.port_name in results
+              and not (port.port_name in updates and updates[port.port_name].producer_port.present)),
+        independent_rows=rows,
     )
 
 
@@ -2389,7 +2831,7 @@ def _algebraic_semantics(
         return Slot.of(AuxiliaryModelSemantics("vit_merger"))
     if family in {"gemm", "router", "batch_matmul", "dequant_swiglu_quant"} or _is_matrix(family, op):
         return Slot.of(_linear_algebra(op, family))
-    if family in _VECTOR_VARIANTS or family in {
+    if family in VECTOR_NORM_VARIANTS or family in GENERIC_ELEMENTWISE_FAMILIES or family in {
         "activation", "elementwise", "vector", "gated_rmsnorm", "norm_gate", "sigmoid", "softmax",
     }:
         return Slot.of(_pointwise_algebra(op, family))
@@ -2405,9 +2847,16 @@ def _kernel_spec(
     layer: Slot[LayerPlan] = EMPTY_SLOT, inputs: _Values = (),
     rotary_coefficient_dtype: str = "fp32",
     values: _ValuesById = MappingProxyType({}),
+    vector: Slot[VectorSemantics] = EMPTY_SLOT,
 ) -> LeafKernelSpec:
     """[Cohesive-Pipeline] Select and bind the kernel-specific physical geometry."""
     family = "sparse_index_remap" if op.recipe == "sparse_index_remap" else _semantic_kind(op)
+    if (family == "megamoe"
+            and binding.implementation_id.removeprefix(cann_symbols.CANN_ENTRY_PREFIX) not in FUSED_MOE_IMPLEMENTATIONS):
+        raise ModelingError(f"megamoe_compute_abi_required:{op.op_id}:{binding.implementation_id}")
+    if (swiglu_boundary(op).text_or() == "grouped_epilogue"
+            and binding.implementation_id not in GROUPED_SWIGLU_IMPLEMENTATIONS | {GROUPED_SITU_IMPLEMENTATION}):
+        raise ModelingError(f"grouped_swiglu_epilogue_abi_required:{op.op_id}:{binding.implementation_id}")
     if op.recipe == "router_weight_gather":
         family = "gather_d"
     elif op.recipe in {"router_group_score_top2", "router_group_topk", "router_expert_topk"}:
@@ -2418,11 +2867,27 @@ def _kernel_spec(
         op, graph.parallel, spec,
         grouped_matrix=family in {"grouped_gemm", "grouped_moe", "dequant_swiglu_quant"},
     )
-    if binding.aclnn_symbol == DISPATCH_FFN_COMBINE_BF16 and not routing.present:
+    if family == "megamoe" and not routing.present:
+        routing = next(
+            (realized for member in op.contraction_members
+             if (realized := _routing_link(member, graph.parallel, spec, grouped_matrix=True)).present),
+            EMPTY_SLOT,
+        )
+    if family == "megamoe" and not routing.present:
         geometry = op.execution.moe.megamoe_geometry.value
         counts = op.sharding.group_rows
-        peers = geometry.world_size.value
-        tokens, top_k = geometry.logical_rows.value, geometry.top_k.value
+        peers = geometry.base.world_size.value
+        tokens, top_k = geometry.base.logical_rows.value, geometry.base.top_k.value
+        if not counts:
+            counts = next(
+                (expert_rows for member in op.contraction_members if member.recipe == "grouped_gate_up"
+                 and (expert_rows := member.execution.lowering.matrix_group_rows or member.sharding.group_rows)),
+                (),
+            )
+        if not counts and layer.present:
+            banks = layer.value.num_experts // peers
+            per_bank, extra_banks = divmod(round(geometry.routed_rows), banks)
+            counts = tuple(per_bank + (index < extra_banks) for index in range(banks))
         received = sum(counts)
         mean = tokens * top_k
         maximum = max(mean, received)
@@ -2447,15 +2912,58 @@ def _kernel_spec(
     width = op.local_shape[-1] if op.local_shape else 0
     rows = prod(op.local_shape[:-1]) if op.local_shape else 0
     output_dtype = outputs[0]["dtype"] if outputs else op.quant.output_format.text_or(dtype)
+    if vector.present and not _kernels(op).hyper_connection.present and not _is_matrix(family, op):
+        return VectorNormKernelSpec(
+            variant="ssa", rows=rows, width=width,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype), vector_terms=vector,
+        )
     diffusion = feature_plan.value.diffusion if feature_plan.present else EMPTY_SLOT
     implementation = binding.implementation_id
-    if (implementation in TRITON_AIV_LEAF_DESCRIPTOR.owned_implementation_ids
-            or op.recipe in {"moe_receive_reorder", "moe_combine_unorder"}):
-        return VectorNormKernelSpec(variant="elementwise_generic", rows=rows, width=width,
-                                    input_dtype=dtype, output_dtype=output_dtype)
+    if family in {"attention_metadata", "reduce"}:
+        return _metadata_or_reduction_spec(op, family, binding, inputs, outputs)
+    declarations = _kernels(op)
+    if declarations.compression_pool.present:
+        pool = declarations.compression_pool.value
+        if family == "index_pool" and outputs and len(outputs[0]["logical_shape"]) == 2:
+            output_rows, columns = outputs[0]["logical_shape"]
+            pool = replace(pool, completed_rows=output_rows, width=columns)
+        return VectorNormKernelSpec(
+            variant="index_pool" if family == "index_pool" else "elementwise_generic",
+            rows=pool.completed_rows, width=pool.width,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+            compression_pool=Slot.of(pool),
+        )
+    if declarations.candidate_merge.present:
+        merge = declarations.candidate_merge.value
+        candidate_input = next((value["logical_shape"] for value in inputs
+                                if len(value["logical_shape"]) == 4), ())
+        if candidate_input:
+            peers, tile_rows, top_k, _ = candidate_input
+            merge = replace(merge, peers=peers, tile_rows=tile_rows, top_k=top_k)
+        if binding.aclnn_symbol == "_merge_candidates":
+            merge = replace(merge, route="presorted_merge")
+        elif binding.aclnn_symbol == "_unpack_candidates":
+            merge = replace(merge, route="full_sort",
+                            sort_casts=any(kind.value == "Cast" for kind in op.execution.lowering.native_kinds))
+        return VectorNormKernelSpec(
+            variant="topk_sort", rows=merge.tile_rows, width=merge.top_k,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+            candidate_merge=Slot.of(merge),
+        )
+    if implementation in _VECTOR_TRITON_IDS:
+        return VectorNormKernelSpec(
+            variant="triton", rows=rows, width=width,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+            speculative=spec,
+        )
+    if op.recipe in {"moe_receive_reorder", "moe_combine_unorder"}:
+        return VectorNormKernelSpec(
+            variant="elementwise_generic", rows=rows, width=width,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+        )
     if implementation in DEQUANT_SWIGLU_IMPLEMENTATIONS:
         return _matrix_spec(op, dtype, routing, "dequant_swiglu_quant")
-    if implementation in GROUPED_SWIGLU_IMPLEMENTATIONS:
+    if implementation in GROUPED_SWIGLU_IMPLEMENTATIONS or implementation == GROUPED_SITU_IMPLEMENTATION:
         return _matrix_spec(op, dtype, routing, "grouped_moe")
     if implementation in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS:
         family = "dsa_sparse_mla"
@@ -2468,13 +2976,10 @@ def _kernel_spec(
             variant="gqa_prefill", phase="prefill", batch_size=len(sequences),
             query_tokens=tokens, num_q_heads=heads, num_kv_heads=heads,
             head_dim=head_dim, v_head_dim=head_dim, sequences=sequences,
-            causal=False, kv_layout="ND", kv_dtype=dtype, query_dtype=dtype,
-            output_dtype=output_dtype,
+            causal=False, kv_layout="ND", kv_dtype=parse_dtype_code(dtype),
+            query_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
         )
     if family == "megamoe":
-        if binding.implementation_id == "alltoall":
-            # The contracted frame retains aggregate link bytes for dispatch and combine.
-            return _collective_spec(op, "alltoall", _axis(op), dtype, comm_group, runtime_env, inputs=inputs, outputs=outputs, values=values)
         return _moe_dispatch_spec(op, binding, family, routing, dtype, output_dtype, rows, width, layer)
     if family in _MC2_MATRIX_KINDS:
         m, n, k = op.local_shape
@@ -2483,8 +2988,9 @@ def _kernel_spec(
         return MoeDispatchKernelSpec(
             variant="mc2_all_gather_matmul" if gather else "mc2_matmul_reduce_scatter",
             stage="mc2_gemm", tokens=contract.tokens_local.value_or(m) if gather else m,
-            hidden_size=k if gather else n, dtype=dtype,
-            dispatch_dtype=op.quant.input_format.text_or(dtype), combine_dtype=output_dtype,
+            hidden_size=k if gather else n, dtype=parse_dtype_code(dtype),
+            dispatch_dtype=parse_dtype_code(op.quant.input_format.text_or(dtype)),
+            combine_dtype=parse_dtype_code(output_dtype),
             internal_chunks=contract.internal_chunks.value_or(1),
             independent_buffers=contract.independent_buffers.value_or(False),
         )
@@ -2495,6 +3001,9 @@ def _kernel_spec(
         "mla_prolog" in binding.implementation_id or "mlaprolog" in binding.aclnn_symbol.lower()
     ):
         family = "mla_prolog"
+    if (binding.aclnn_symbol in {"RmsNormRopeConcatFused", cann_symbols.NormRopeConcat}
+            or binding.abi_id == "RmsNormRopeConcatFused" or implementation == "mindie_sd_norm_rope_concat"):
+        return _diffusion_spec(op, "norm_rope_concat", dtype, output_dtype, rows, width, diffusion)
     if family in _DIFFUSION_FAMILIES or (op.phase == "denoise_step" and _kernels(op).sparse_keep_blocks.present):
         return _diffusion_spec(op, family, dtype, output_dtype, rows, width, diffusion)
     if family in {"attention", "qf", "mla", "mla_prolog", "paged_mla", "sharedkv", "flash_mla", "mqsmla", "dsa_sparse_mla"}:
@@ -2504,9 +3013,11 @@ def _kernel_spec(
     if family in _CACHE_VARIANTS:
         variant, plane = _CACHE_VARIANTS[family]
         cache_dtype = (cache.prefill_kv_handoff_dtype.value if cache.prefill_kv_handoff_dtype.present else None) if graph.role == "pd_prefill" else None
+        if (family == "indexer_quant_cache" or op.execution.attention.packed_cache.present
+                and op.execution.attention.kv_plane_count == Slot.of(1)
+                or binding.aclnn_symbol == "_write_mxfp4_indexer_cache_kernel"):
+            return _index_quant_cache_spec(op, binding, inputs, outputs, spec)
         if implementation == "ScatterPaCache":
-            # The destination layout describes the resident page pool. Only
-            # the active source rows and their slot IDs are transferred.
             dtype = op.quant.input_format.text_or(dtype)
             output_dtype = _text(op.quant.kv_cache_dtype, output_dtype)
             shape = next((tuple(value["logical_shape"]) for value in inputs
@@ -2519,22 +3030,48 @@ def _kernel_spec(
                          ceil(prod(row_shape) * dtype_bytes(cache_size_dtype)) if shape else 0)
         else:
             row_bytes = round(op.mte3_bytes / rows) if rows else 0
+        representation = op.execution.attention.cache_format
+        group_size, conversion_width = 0, 0
+        native_quantization = op.execution.attention.direct_cache_write.value_or(False)
+        if representation.present and representation.value.dtype.value != dtype:
+            group_size = representation.value.group_size.value_or(0)
+            conversion_width = width if native_quantization else width - representation.value.suffix_elements.value_or(0)
         return CacheCommitKernelSpec(
             variant=operator_choice(variant, ('scatter_pa_kv_cache', 'mla_latent_cache_store', 'index_cache_writer', 'sparse_kv_offload', 'ssm_state_commit', 'conv_state_commit', 'pd_kv_handoff_cast')), state_plane=operator_choice(plane, ('gqa_kv', 'mla_latent', 'index_k', 'ssm_state', 'conv_state', 'engram')), tokens=rows,
-            row_bytes=row_bytes, source_dtype=dtype,
-            cache_dtype=cache_dtype or output_dtype, cache_layout=cache.kv_layout, speculative=spec,
+            row_bytes=row_bytes, source_dtype=parse_dtype_code(dtype),
+            cache_dtype=parse_dtype_code(cache_dtype or output_dtype), cache_layout=cache.kv_layout, speculative=spec,
+            cache_quant_group_size=group_size, cache_quant_width=conversion_width,
+            native_cache_quantization=native_quantization and bool(group_size),
         )
-    if (family in _RECURRENT_FAMILIES
-            or (op.recipe == "recover_ssm_commit" and op.execution.recurrent.recurrent_attention_kind.text_or("") == "gdn")
-            or (family == "triangular_solve" and "kda" in binding.aclnn_symbol.lower())):
+    if (family in _RECURRENT_FAMILIES or op.recipe == "short_convolution"
+            or (family == "triangular_solve" and binding.aclnn_symbol in _TRIANGULAR_SOLVE_ABIS)):
         return _recurrent_spec(op, graph, Slot.of(case.value.runtime) if case.present else EMPTY_SLOT,
-                               requests, family, rows, width, dtype, spec, binding)
+                               requests, "short_convolution" if op.recipe == "short_convolution" else family,
+                               rows, width, dtype, spec, binding)
     if family in {"sparse_indexer", "indexer", "lightning_indexer", "pooled_indexer"}:
-        return _sparse_indexer_spec(op, dtype, width, rows, cache)
-    if family in {
-        "routing", "moe_routing", "moe_gating_topk", "moe_gating_topk_hash",
-        "moe_init_routing", "moe_group_list", "moe_unpermute_finalize",
-    }:
+        indexer = _sparse_indexer_spec(op, dtype, width, rows, cache)
+        if indexer.pool_indexer.present:
+            if not {cann_symbols.PoolKeyIndexer, "PoolKeyIndexer"} & {binding.abi_id, binding.aclnn_symbol, implementation}:
+                raise ModelingError(f"pool_key_indexer_requires_selected_abi:{op.op_id}")
+            index_output = next((value for value in outputs if value["dtype"] == "int32"), None)
+            if index_output is None:
+                raise ModelingError(f"pool_key_indexer_requires_index_output:{op.op_id}")
+            physical_rows, index_columns = index_output["logical_shape"]
+            returns_values = any(value["output"] == "sparse_values" for value in outputs)
+            indexer = replace(
+                indexer, query_tokens=physical_rows, return_values=returns_values, pool_indexer=Slot.of(replace(
+                    indexer.pool_indexer.value, physical_rows=physical_rows, index_columns=index_columns,
+                    return_values=returns_values,
+                )),
+            )
+        return indexer
+    if family == "key_pool" and binding.abi_id == "KeyPool":
+        queries, index_width, hidden = op.local_shape
+        return SparseIndexerKernelSpec(
+            variant="dsa_indexer_prolog", query_tokens=queries, index_dim=index_width, scanned_rows=hidden,
+            compress_ratio=op.execution.attention.compress_ratio.value_or(1), query_dtype=parse_dtype_code(dtype),
+        )
+    if family in _MOE_ROUTING_FAMILIES:
         return _moe_routing_spec(op, family, routing, dtype, output_dtype, rows, width)
     axis = _axis(op)
     if family in {"mc2", "mc2_protocol", "moe_transport"} or (
@@ -2544,45 +3081,199 @@ def _kernel_spec(
         if not routing.present and family == "alltoall":
             routing = _uniform_moe_routing(op, dtype, rows, width, layer, graph.parallel, spec)
         return _moe_dispatch_spec(op, binding, family, routing, dtype, output_dtype, rows, width, layer)
-    if family == "engram_broadcast":
-        return _collective_spec(op, "broadcast", axis, dtype, comm_group, runtime_env, inputs=inputs, outputs=outputs, values=values)
-    if family in _COLLECTIVES or family in {"collective", "collectives", "pp_p2p", "hccl_boundary", "hccl_local", "hccl_signal"}:
-        return _collective_spec(op, family, axis, dtype, comm_group, runtime_env, inputs=inputs, outputs=outputs, values=values)
+    if family in _COLLECTIVES | _OTHER_COLLECTIVES:
+        collective_family = _COLLECTIVE_FAMILY_ALIASES.get(family) or family
+        return _collective_spec(op, collective_family, axis, dtype, comm_group, runtime_env,
+                                inputs=inputs, outputs=outputs, values=values)
+    if binding.implementation_id == "hc_inv_rms":
+        return VectorNormKernelSpec(
+            variant="elementwise_generic", rows=1, width=round(op.mte2_bytes / dtype_bytes(dtype)),
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+        )
+    if binding.implementation_id == "hc_affine":
+        return VectorNormKernelSpec(
+            variant="elementwise_generic", rows=rows, width=width,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+        )
     if family in {"mhc", "hyper_connections"} or family in _HYPER_VARIANTS:
         return _hyper_conn_spec(op, family, dtype, rows, width)
+    if family in {"gated_rmsnorm", "norm_gate"} and (
+        implementation == "_layer_norm_fwd_1pass_kernel_npu" or op.recipe == "linear_output_norm_gate"
+    ):
+        return VectorNormKernelSpec(
+            variant="elementwise_generic", rows=rows, width=width,
+            input_dtype=parse_dtype_code(dtype), output_dtype=parse_dtype_code(output_dtype),
+        )
     prefill_rotary_shape = op.execution.attention.prefill_rotary_shape.value_or(())
-    is_rotary = (implementation == ROTARY_MUL_ABI or prefill_rotary_shape
-                 or family in {"rotary", "rotary_embedding", "inplace_partial_rotary_mul"}) and (
-        op.recipe != "split_qkv_rmsnorm_mrope_fused"
-    )
+    split_qkv = op.recipe in _SPLIT_QKV_ROPE_RECIPES
+    partial_rope = implementation in {ROTARY_PARTIAL_ABI, "v41_partial_rotary"} or binding.abi_id == "InplacePartialRotaryMul"
+    is_rotary = (implementation in {ROTARY_MUL_ABI, ROTARY_PRECOMPUTE_ABI} | _TRITON_ROTARY_ABIS or prefill_rotary_shape
+                 or family in {"rotary", "rotary_embedding", "inplace_partial_rotary_mul"})
     heads = op.local_shape[-2] if is_rotary and len(op.local_shape) >= 3 else 1
     if prefill_rotary_shape:
         tokens, heads, width = prefill_rotary_shape
         rows = tokens * heads
     rotary = _rotary_params(op, family, heads, width, coefficient_dtype=rotary_coefficient_dtype) if is_rotary else None
+    if partial_rope and rotary is not None:
+        rotary = replace(rotary, partial_inplace=True, interleaved=True)
     if prefill_rotary_shape and rotary is not None:
-        rotary = replace(rotary, coefficient_dtype=dtype)
+        rotary = replace(rotary, coefficient_dtype=parse_dtype_code(dtype))
     if rotary and op.recipe in _DRAFT_CONTEXT_ROPE_RECIPES and len(op.local_shape) == 1:
         width = rotary.rotary_dim
         rows = op.local_shape[0] // width
-        rotary = replace(rotary, head_dim=width, coefficient_dtype=dtype)
-    variant = ("inplace_partial_rotary_mul" if rotary.partial_inplace else "rotary_embedding") if rotary else (
-        _VECTOR_VARIANTS.get(family, "elementwise_generic"))
-    if family == "rmsnorm" and binding.aclnn_symbol == cann_symbols.AddRmsNorm:
-        variant = SpecializedVectorAbi.UNIT_OFFSET_RMS
-        reduction_width = op.execution.pointwise.reduction_width.value_or(0) or op.execution.pointwise.hidden_size.value_or(0) or width
+        rotary = replace(rotary, head_dim=width, coefficient_dtype=parse_dtype_code(dtype))
+    vector_variant: VectorNormVariant
+    if split_qkv:
+        vector_variant = "triton" if implementation in _TRITON_ROTARY_ABIS else "elementwise_generic"
+    elif rotary:
+        vector_variant = "inplace_partial_rotary_mul" if rotary.partial_inplace else "rotary_embedding"
+    elif implementation in ALL_TRITON_IMPLEMENTATION_IDS:
+        vector_variant = "triton"
+    else:
+        vector_family = family
+        if family in _VECTOR_FAMILY_ALIASES:
+            vector_family = _VECTOR_FAMILY_ALIASES[family]
+        vector_variant = resolve_vector_norm_variant(
+            op.op_id, vector_family, recipe=op.recipe,
+            implementation_id=binding.implementation_id, aclnn_symbol=binding.aclnn_symbol,
+        )
+    pointwise = op.execution.pointwise
+    if vector_variant in {"rmsnorm", "layernorm", "add_rmsnorm", "add_rmsnorm_quant", SpecializedVectorAbi.UNIT_OFFSET_RMS}:
+        reduction_width = pointwise.reduction_width.value_or(pointwise.hidden_size.value_or(width))
         if reduction_width and (rows * width) % reduction_width == 0:
             rows, width = rows * width // reduction_width, reduction_width
+    input_dtype = op.quant.input_dtype.text_or(op.quant.input_format.text_or(inputs[0]["dtype"] if inputs else dtype))
+    activation = pointwise.activation.value_or("none")
+    gelu: Slot[Literal["gelu", "gelu_tanh"]] = EMPTY_SLOT
+    if family in {"gelu", "activation"} and (activation == "gelu" or activation == "gelu_tanh"):
+        gelu = Slot.of(activation)
+    group_size = op.quant.activation_group_size.value_or(op.quant.group_size.value_or(0))
+    scales = next((value for value in outputs if str(value["output"]) in _SCALE_OUTPUTS), None)
+    scale_plane = _scale_kind(
+        output_dtype, "group" if scales is not None and scales["dtype"] == "fp16" and group_size else "",
+        Slot.of(scales) if scales is not None else EMPTY_SLOT,
+    )
+    active_rows: Slot[float] = EMPTY_SLOT
+    if op.recipe in {"dynamic_quantize", "rmsnorm_quantize", "add_rmsnorm_quantize"}:
+        active_rows = Slot.of(op.execution.token_work.expected_rows.value_or(float(rows)))
+    pad_geometry: Slot[tuple[int, int]] = EMPTY_SLOT
+    if op.recipe == "sequence_parallel_right_pad":
+        pad_geometry = Slot.of((op.ports.input_shape.value[0], op.padded_shape[0]))
+    kda_gate_width = 0
+    if op.recipe == "delta_gates" and op.execution.recurrent.dk.present:
+        rows, width, kda_gate_width = op.local_shape
+    def port_dtype(values: _Values, names: frozenset[str]) -> str:
+        return next((value["dtype"] for value in values
+                     if str(value.get("consumer_field") or value["output"]) in names), dtype)
     return VectorNormKernelSpec(
-        variant=operator_choice(variant, ('rmsnorm', 'add_rmsnorm', 'add_rmsnorm_quant', 'gemma_rmsnorm', 'layernorm', 'swiglu', 'swiglu_quant', 'silu_mul', 'quantize', 'dequantize', 'cast', 'gather_d', 'indexed_gather', 'scatter_update', 'constant_pad_nd', 'topk_sort', 'ring_attention_update', 'engram_query', 'gdn_gating', 'rotary_embedding', 'inplace_partial_rotary_mul', 'rejection_sampler', 'elementwise_generic')), rows=rows, width=width, input_dtype=op.quant.input_format.text_or("") or dtype,
-        output_dtype=output_dtype, num_heads=rotary.num_heads if rotary else 1, head_dim=rotary.head_dim if rotary else 0,
-        has_residual_add=family.startswith("add_rmsnorm"), has_bias=bool(op.execution.pointwise.norm_has_bias.value_or(False)),
+        variant=vector_variant, rows=rows, width=width,
+        input_dtype=parse_dtype_code(
+            input_dtype if vector_variant in {"cast", "quantize"} else op.quant.input_format.text_or(dtype)
+        ),
+        output_dtype=parse_dtype_code(op.quant.output_dtype.text_or(output_dtype)),
+        num_heads=rotary.num_heads if rotary else 1, head_dim=rotary.head_dim if rotary else 0,
+        has_residual_add=family.startswith("add_rmsnorm"), has_bias=pointwise.norm_has_bias.value_or(False),
+        has_norm_weight=pointwise.norm_has_weight.value_or(True),
+        has_norm_weight_offset=bool(pointwise.norm_weight_offset.value_or(0.0)), gelu=gelu,
+        quant_group_size=group_size, quant_scale_plane=scale_plane, active_rows=active_rows,
+        dcp_lse_merge=_kernels(op).dcp_lse_merge, pad_geometry=pad_geometry, kda_gate_width=kda_gate_width,
+        reduction_extent=pointwise.reduction_width.value_or(0) if vector_variant == "topk_sort" else 0,
+        decay_input_dtype=parse_optional_dtype_code(port_dtype(inputs, frozenset({"alpha", "a"})))
+        if vector_variant == "gdn_gating" else "",
+        beta_input_dtype=parse_optional_dtype_code(port_dtype(inputs, frozenset({"beta", "b"})))
+        if vector_variant == "gdn_gating" else "",
+        beta_output_dtype=parse_optional_dtype_code(
+            port_dtype(outputs, frozenset({"bf16_beta", "activation_beta", "beta_output"}))
+        ) if vector_variant == "gdn_gating" else "",
         speculative=spec, rotary=Slot.of(rotary) if rotary is not None else Slot(), kv_pointwise_kind=op.kv_pointwise_kind,
     )
 
 
+def validate_standalone_leaf_family(op: OpSpec) -> None:
+    if op.family not in _STANDALONE_ABI_DISPATCH_FAMILIES | _DIFFUSION_FAMILIES:
+        resolve_vector_norm_variant(op.op_id, op.family, recipe=op.recipe)
+
+
+def _metadata_or_reduction_spec(
+    op: OpSpec, family: str, binding: ResolvedAbiCapability, inputs: _Values, outputs: _Values,
+) -> VectorNormKernelSpec:
+    shape = tuple(outputs[0]["logical_shape"]) if outputs else op.local_shape
+    output_dtype = outputs[0]["dtype"] if outputs else op.quant.output_format.text_or(op.dtype)
+    input_dtype = inputs[0]["dtype"] if inputs else op.quant.input_format.text_or(op.dtype)
+    if family == "attention_metadata" and (
+        binding.implementation_id == "gbsa_metadata" or binding.aclnn_symbol == cann_symbols.SparseFlashMlaMetadata
+    ):
+        return VectorNormKernelSpec(
+            variant="attention_metadata",
+            input_dtype=parse_dtype_code(input_dtype), output_dtype=parse_dtype_code(output_dtype),
+        )
+    if family == "reduce" and binding.aclnn_symbol in {"ReduceSum", cann_symbols.ReduceSum}:
+        elements = prod(shape)
+        axis_extent = op.execution.pointwise.reduction_width.value_or(0)
+        if inputs and elements:
+            axis_extent, remainder = divmod(prod(inputs[0]["logical_shape"]), elements)
+            if remainder:
+                raise ModelingError(f"reduce_sum_input_shape_mismatch:{op.op_id}")
+        if axis_extent > 0:
+            return VectorNormKernelSpec(
+                variant="reduce_sum", rows=elements, width=1, reduction_extent=axis_extent,
+                input_dtype=parse_dtype_code(input_dtype), output_dtype=parse_dtype_code(output_dtype),
+            )
+    raise ModelingError(f"unmatched_lowering_op_family:{op.op_id}:{family}")
+
+
+def _index_quant_cache_spec(
+    op: OpSpec, binding: ResolvedAbiCapability, inputs: _Values, outputs: _Values,
+    speculative: Slot[SpeculativeStepContract],
+) -> CacheCommitKernelSpec:
+    payload = next((value for value in inputs
+                    if (value["consumer_field"] if "consumer_field" in value else value["output"])
+                    in {"key", "updates", "x", "index_key", "input"}), None)
+    if payload is None and inputs:
+        payload = inputs[0]
+    slots = next((value for value in inputs if (value["consumer_field"] if "consumer_field" in value else value["output"])
+                  in {"slot_mapping", "slot_indices", "indices"}), None)
+    attention = op.execution.attention
+    shape = tuple(payload["logical_shape"]) if payload is not None else op.local_shape
+    rows = attention.valid_store_rows.value_or(_kernels(op).write_rows.value_or(shape[0] if shape else 0))
+    cache_dtype = op.quant.payload_dtype.text_or(op.quant.output_format.text_or(op.dtype))
+    source_dtype = payload["dtype"] if payload is not None else op.quant.input_format.text_or(op.dtype)
+    scale = next((value for value in outputs if value["output"] in _SCALE_OUTPUTS), None)
+    width = prod(shape[1:])
+    group = op.quant.group_size.value_or(op.quant.activation_group_size.value_or(0))
+    scale_dtype = op.quant.scale_dtype.text_or(op.quant.scale_format.text_or(""))
+    scale_plane = _scale_kind(cache_dtype, "", Slot.of(scale)) if scale else "none"
+    scale_bytes = ceil(prod(scale["logical_shape"]) * dtype_bytes(scale["dtype"]) / rows) if scale and rows else 0
+    if not scale and scale_dtype not in {"", "none"}:
+        count = op.quant.scale_count.value_or(ceil(width / group) if group > 0 else 1)
+        scale_bytes = ceil(count * dtype_bytes(scale_dtype))
+        if scale_dtype in {"e8m0", "fp8_e8m0"}:
+            scale_plane = "e8m0_block1x32"
+        else:
+            scale_plane = "per_group_fp16" if scale_dtype == "fp16" else "per_token_fp32"
+    index_kind: Literal["scatter", "quantize", "mxfp4_quantize", "region_summary"] = "scatter"
+    if binding.aclnn_symbol == cann_symbols.IndexerQuantCache:
+        index_kind = "quantize"
+    elif binding.aclnn_symbol in {"_update_decode", "_update_prefill", "_update_verify"}:
+        index_kind = "region_summary"
+    elif binding.aclnn_symbol == "_write_mxfp4_indexer_cache_kernel":
+        index_kind = "mxfp4_quantize"
+    return CacheCommitKernelSpec(
+        variant="index_cache_writer", state_plane="index_k", tokens=rows,
+        slot_count=slots["logical_shape"][0] if slots is not None and slots["logical_shape"] else rows,
+        row_bytes=ceil(width * dtype_bytes(cache_dtype)) if rows else 0,
+        page_size=attention.kv_block_size.value_or(_INDEX_CACHE_DEFAULT_PAGE_SIZE),
+        source_dtype=parse_dtype_code(source_dtype), cache_dtype=parse_dtype_code(cache_dtype),
+        scale_plane=scale_plane,
+        scale_bytes_per_token=scale_bytes, speculative=speculative,
+        index_write_kind=index_kind, index_tail_rows=attention.tail_rows.value_or(0),
+        index_input_rows=op.execution.token_work.token_aligned_rows.value_or(shape[0] if shape else 0),
+        index_payload_width=width,
+    )
+
+
 def _stream_domain(op: OpSpec) -> StreamDomain:
-    if op.stream in {"shared_expert", "compute_shared_expert", "aux"}:
+    if op.stream in {"shared_expert", "compute_shared_expert", "aux", "shared_stream"}:
         return "compute_shared_expert"
     if op.link_bytes:
         group_axis = op.sharding.group_axis if op.sharding.group_axis.present else op.sharding.comm_axis
@@ -2622,28 +3313,40 @@ def _stream_links(ops: tuple[OpSpec, ...], graph_edges: Mapping[str, _Edges], st
 
 
 def _communication_group(
-    topology: Topology, replica: int, op: OpSpec, hw: ResolvedHardwareEnv, *, axis: str = "",
+    topology: Topology, replica: int, op: OpSpec, hw: ResolvedHardwareEnv, *, owner_rank: int, axis: str = "",
 ) -> Slot[HcclCommGroup]:
+    if (direction := _OFFLOAD_DIRECTIONS.get(op.family)) is not None:
+        tier_name: Literal["host_d2h", "host_h2d"] = "host_d2h" if direction == "d2h" else "host_h2d"
+        if not hw.fabric.present or not (host_tier := hw.fabric.value.tier(tier_name)).found:
+            raise ModelingError(f"cache_offload_host_tier_missing:{op.op_id}:{tier_name}")
+        host = host_tier.value
+        if owner_rank not in topology.ranks(replica, op.stage):
+            raise ModelingError(f"communication_group_owner_missing:{op.op_id}:{tier_name}:rank={owner_rank}")
+        return Slot.of(HcclCommGroup(
+            f"{tier_name}:{owner_rank}", (owner_rank,), "PCIe_D2H" if direction == "d2h" else "PCIe_H2D",
+            fabric_tier=tier_name, link_semantics=host.semantics,
+            effective_rank_peak_gbps=host.aggregate_physical_peak_gbps(1),
+        ))
     if not op.link_bytes and not axis:
         return EMPTY_SLOT
     sharding = op.sharding
     axis = axis or _axis(op)
     axis = axis or ("pp" if op.family == "cache_transfer" else "tp")
     stage = sharding.source_stage.value_or(op.stage)
-    owner = topology.ranks(replica, stage)[0]
-    ranks = tuple(sharding.group_ranks or next(
-        (group for group in topology.groups(axis, replica, stage, sharding=sharding) if owner in group),
-        topology.ranks(replica, stage),
-    ))
+    ranks = next(
+        (group for group in topology.groups(axis, replica, stage, sharding=sharding) if owner_rank in group),
+        None,
+    )
+    if ranks is None:
+        raise ModelingError(f"communication_group_owner_missing:{op.op_id}:{axis}:rank={owner_rank}")
     fabric = hw.fabric.value if hw.fabric.present else None
     transport: Literal["HCCS", "RoCE", "URMA", "PCIe_H2D", "PCIe_D2H"] = "RoCE" if op.link_scope in {"inter_node", "roce"} else "HCCS"
     group_id = f"{axis}:{','.join(map(str, ranks))}"
     if fabric is None:
         return Slot.of(HcclCommGroup(group_id, ranks, transport))
-    if op.family in {"kv_offload_h2d", "kv_offload_d2h", "engram_rh2d"}:
-        d2h = op.family == "kv_offload_d2h"
-        tier = tier_result.value if (tier_result := fabric.tier("host_d2h" if d2h else "host_h2d")).found else None
-        transport = "PCIe_D2H" if d2h else "PCIe_H2D"
+    if op.family == "engram_rh2d":
+        tier = tier_result.value if (tier_result := fabric.tier("host_h2d")).found else None
+        transport = "PCIe_H2D"
     else:
         pod_width = (fabric.superpod_size.value if fabric.superpod_size.present else None) or fabric.ranks_per_node
         tier = fabric.resolve_tier_for_group(
@@ -2662,16 +3365,17 @@ def _communication_group(
                                  effective_rank_peak_gbps=tier.aggregate_physical_peak_gbps(len(ranks))))
 
 
-def _abi_ports(values: _Values, ports: tuple[TensorPortContract, ...], *, matrix_inputs: bool=False) -> Iterator[OperandPortSig]:
+def _abi_ports(
+    values: _Values, ports: tuple[TensorPortContract, ...], *,
+    matrix_inputs: bool = False, launch_rows: int = 0,
+) -> Iterator[OperandPortSig]:
     for value, port in zip(values, ports, strict=True):
         if matrix_inputs and value["output"] in _SCALE_OUTPUTS:
             continue
         layout = str(value.get("layout_name") or value["layout_kind"]).upper()
         layout = "FRACTAL_NZ" if layout == "NZ" else "PA_BBND" if layout == "PA_BSND" else layout
-        if _is_operand_layout(layout):
-            abi_layout = layout
-        else:
-            abi_layout = port.storage_format if _is_operand_layout(port.storage_format) else "ND"
+        abi_layout = layout if _is_operand_layout(layout) else (
+            port.storage_format if _is_operand_layout(port.storage_format) else "ND")
         shape = port.logical_shape
         access = value.get("access_shape")
         if (matrix_inputs and value["role"] == "activation" and access
@@ -2679,12 +3383,26 @@ def _abi_ports(values: _Values, ports: tuple[TensorPortContract, ...], *, matrix
                 and prod(access) == prod(port.physical_shape)):
             # The projection reads the full token-row allocation, including padding.
             shape = port.physical_shape
+        if (launch_rows and len(shape) == len(port.physical_shape) >= 2
+                and shape[0] < launch_rows == port.physical_shape[0]
+                and shape[1:] == port.physical_shape[1:]):
+            shape = port.physical_shape
         group_shape = (port.scale_group_size,) if port.scale_group_size else ()
         yield OperandPortSig.create(
             port.port_name, _abi_dtype(port.dtype), abi_layout,
             bool(value.get("transposed")), shape,
             str(value.get("quant") or "none"), group_shape, _abi_dtype(port.scale_dtype) if port.scale_dtype else "none", port.scale_shape,
         )
+
+
+def _ideal_input_ports(inputs: _Values, ports: tuple[TensorPortContract, ...]) -> _AbiPorts:
+    # Several producer edges may expose the same output name to one consumer.
+    # The ideal signature identifies those inputs by occurrence position.
+    counts = Counter(port.port_name for port in ports)
+    return tuple(
+        replace(port, role=f"{index}:{port.role}") if counts[port.role] > 1 else port
+        for index, port in enumerate(_abi_ports(inputs, ports))
+    )
 
 
 def _materialization_inputs(node: LogicalOpNode, op: OpSpec, inputs: _AbiPorts, output: OperandPortSig) -> _AbiPorts:
@@ -2844,6 +3562,9 @@ def _matrix_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts, by_id
                     and output.shape[0] != m and output.shape[1] == op.local_shape[1]):
                 output = replace(output, shape=(m, output.shape[1]),
                                  layout="ND" if output.layout == "TND" else output.layout)
+    if grouped and (capacity := _matrix_execution(op).matrix_input_capacity_shape).present:
+        activation = replace(activation, shape=capacity.value)
+        output = replace(output, shape=_matrix_execution(op).matrix_output_capacity_shape.value_or(output.shape))
     if (not grouped and precision and precision.linear_method == "w4a16"
             and weight.dtype == "int4" and len(weight.shape) == 2):
         group = precision.weight_block[-1]
@@ -2865,8 +3586,7 @@ def _declared_abi_layout(layout: str) -> OperandLayout:
 
 
 def _declared_abi_port(role: str, dtype: str, shape: tuple[int, ...], layout: str="ND") -> OperandPortSig:
-    abi_layout = _declared_abi_layout(layout)
-    return OperandPortSig.create(role, _abi_dtype(dtype), abi_layout, False, tuple(shape), "dense", (), "none", ())
+    return OperandPortSig.create(role, _abi_dtype(dtype), _declared_abi_layout(layout), False, shape, "dense", (), "none", ())
 
 
 _QFA_PAGE_TOKENS = 512
@@ -2931,6 +3651,13 @@ def _tensor_port(tensor: TensorGeometry, role: str, dtype: str) -> OperandPortSi
     return _declared_abi_port(role, _text(tensor.dtype, dtype), tensor.shape.value_or(()), layout or "ND")
 
 
+def _native_tensor_port(tensor: TensorGeometry, dtype: str) -> OperandPortSig:
+    port = _tensor_port(tensor, tensor.port.value, dtype)
+    if port.dtype in {"int32", "int64"} and port.role in {"slots", "slot_mapping", "query_ends"}:
+        return replace(port, quant_mode="none")
+    return port
+
+
 def _attention_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> tuple[_AbiPorts, _AbiPorts]:
     attention = op.execution.attention
     view = attention.attention_tensor_view.value_or(_EMPTY_VIEW)
@@ -2954,9 +3681,8 @@ def _attention_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) ->
         q = _tensor_port(view.query.value, "q", op.dtype)
         key = _tensor_port(view.key.value, "k", _text(op.quant.kv_cache_dtype, op.dtype))
         output = _tensor_port(view.output.value, "out", outputs[0].dtype) if view.output.present else replace(outputs[0], role="out")
-        cache_rows = sum(length for _, length in geometry.value.sequences) if geometry.present else 0
-        if not cache_rows and len(op.local_shape) >= 4:
-            cache_rows = op.local_shape[1]
+        cache_rows = (sum(length for _, length in geometry.value.sequences) if geometry.present else 0) or (
+            op.local_shape[1] if len(op.local_shape) >= 4 else 0)
         if len(key.shape) == 2 and cache_rows:
             key = replace(key, shape=(cache_rows, *key.shape))
         value = replace(key, role="v", shape=(*key.shape[:-1], output.shape[-1]))
@@ -3017,8 +3743,6 @@ def _rotary_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> tu
     coefficients = tuple(_declared_abi_port(role, output.dtype, coefficient_shape) for role in ("r1", "r2"))
     return (x, *coefficients), (replace(x, role="y", quant_mode="none"),)
 
-
-
 def _norm_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> tuple[_AbiPorts, _AbiPorts]:
     added = op.family == "add_rmsnorm"
     roles = ("x1", "x2") if added else ("self",)
@@ -3065,16 +3789,24 @@ def _norm_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> tupl
 
 
 def _cache_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> tuple[_AbiPorts, _AbiPorts]:
-    # The representation store declares the source residency and accounts
-    # for conversion before issuing the scatter with the packed payload.
     quantizes_source = op.execution.memory.cache_source_residency.present
+    if (op.execution.attention.cache_kind.text_or("") in {"index_store", "index_scale_store"}
+            and len(inputs) == 3 and (inputs[1].role, inputs[2].role) == ("key_cache", "slot_mapping")):
+        payload, cache, slots = inputs
+        width = cache.shape[-1]
+        cache = replace(cache, layout="ND", shape=(prod(cache.shape[:-1]), width))
+        slots = replace(slots, layout="ND", shape=(prod(slots.shape), 1))
+        return (cache, slots, replace(payload, role="updates", layout="ND")), (cache,)
+    if op.execution.attention.packed_cache.present and op.execution.attention.kv_plane_count == Slot.of(1):
+        payload, cache, slots = inputs
+        cache = replace(cache, shape=(prod(cache.shape[:-1]), cache.shape[-1]))
+        return (cache, replace(slots, shape=(*slots.shape, 1)), payload), (cache,)
     if tuple(port.role for port in inputs) == ("key", "value", "key_cache", "value_cache", "slot_mapping"):
         key, value, key_cache, value_cache, slots = inputs
         if quantizes_source:
             key, value = replace(key, dtype=key_cache.dtype), replace(value, dtype=value_cache.dtype)
         return (key, value, key_cache, value_cache, slots), (key_cache, value_cache)
     if len(inputs) >= 3 and inputs[-1].role == "slot_mapping" and inputs[-2].role in {"key_cache", "value_cache"}:
-        # Single-plane callers are admitted by their existing payload signature.
         inputs = inputs[:-2]
     if op.recipe == "compress_ring_cache_update":
         roles = ("projection", "gates", "pooled")
@@ -3085,13 +3817,11 @@ def _cache_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> tup
     if op.recipe in {"index_cache_fold", "scatter_pa_kv_cache"} and len(inputs) == 1:
         return (replace(inputs[0], role="key", quant_mode="dense"),), (
             replace(outputs[0], role="key_cache"), *outputs[1:])
-    if (op.recipe in {"kv_store", "cache_store", "cann_keypool_cache_write"}
+    if (op.recipe in {"kv_store", "cache_store"}
             and len(inputs) == len(outputs) == 1
-            and (inputs[0].role == "key" or op.recipe == "cann_keypool_cache_write")
+            and inputs[0].role == "key"
             and outputs[0].dtype in {"int8", "fp8_e4m3fn"}
             and inputs[0].dtype in {"bf16", "fp16"}):
-        # The graph folds quantization into the cache write. The cache call
-        # gets the converted payload (attention_c8_mxfp.py:907-919).
         return (replace(inputs[0], role="key", dtype=outputs[0].dtype),), outputs
     planes = op.ports.kv_ports
     if len(inputs) != 2 or (op.recipe != "kv_store" and not (op.family == "kv_compress" and planes)):
@@ -3171,6 +3901,98 @@ def _routing_query_ports(op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts) -> t
     return cann_symbols.MoeInitRoutingV3, "moe_init_routing_v3", inputs, outputs
 
 
+_SCATTER_ND_COORD_WIDTH = 2
+_MIN_ROW_TENSOR_RANK = 2
+_MAX_ROW_TENSOR_RANK = 3
+_MAX_TOPK_SCORE_OPERANDS = 2
+_SCATTER_ND_SK_KINDS = frozenset({"ScatterNdUpdateSk", "_C_ascend.npu_scatter_nd_update_sk"})
+_SCATTER_ND_STD_KINDS = frozenset({"ScatterNdUpdate", cann_symbols.ScatterNdUpdate})
+_SCATTER_ND_ALL_KINDS = _SCATTER_ND_SK_KINDS | _SCATTER_ND_STD_KINDS
+_MQSMLA_DSL_ABI = "tilelang_dsl.mixed_quant_sparse_flash_mla"
+_MQSMLA_ABIS = frozenset({_MQSMLA_DSL_ABI, cann_symbols.MixedQuantSparseFlashMla})
+_MQSMLA_ROPE_WIDTH = 64
+_MQSMLA_DEFAULT_PAGE_SIZE = 128
+_MQSMLA_METADATA_ELEMS = 64
+_MQSMLA_KV_HEADS = 1
+_MQSMLA_DSL_FP8_BYTES = 544
+_MQSMLA_DSL_FP4_BYTES = 320
+_MQSMLA_DSL_FP8_GROUP = 32
+_MQSMLA_DSL_FP4_GROUP = 16
+_MQSMLA_PACKED_608_BYTES = 608
+_MQSMLA_PACKED_584_BYTES = 584
+_MQSMLA_PACKED_GROUP = 64
+_MQSMLA_QUANT_FP8 = 1
+_MQSMLA_QUANT_MXFP8 = 2
+
+
+def _mqsmla_query_ports(op: OpSpec) -> tuple[str, str, _AbiPorts, _AbiPorts]:
+    """Build full positional ABI ports for A5 MQSMLA (TileLang DSL 544/320 or CANN packed)."""
+    contract = op.execution.attention.attention_contract.value
+    geom = contract.geometry
+    paged = geom.paged.value if geom.paged.present else None
+    active_q = max(1, geom.query_tokens)
+    heads = max(1, geom.num_q_heads)
+    head_dim = geom.head_dim
+    batch = max(1, geom.batch_size)
+    page_size = max(1, paged.page_size if paged is not None else op.execution.attention.page_size.value_or(_MQSMLA_DEFAULT_PAGE_SIZE))
+    topk = paged.selected_tokens.value_or(0) if paged is not None else op.execution.attention.sel_topk.value_or(0)
+    compressed = (paged.cmp_ratio if paged is not None else op.execution.attention.compress_ratio.value_or(0)) > 0
+    max_seq = max((q_len + ctx for q_len, ctx in geom.sequences), default=page_size)
+    pages = max(1, (max_seq + page_size - 1) // page_size)
+    is_dsl = contract.abi.value == _MQSMLA_DSL_ABI
+    if is_dsl:
+        abi_id, motif = _MQSMLA_DSL_ABI, "mixed_quant_sparse_flash_mla_dsl"
+        ori_kv = OperandPortSig.create(
+            "ori_kv", "fp8_e4m3fn", "PA_BBND", False,
+            (pages, page_size, _MQSMLA_KV_HEADS, _MQSMLA_DSL_FP8_BYTES),
+            "per_group_fp8", (_MQSMLA_DSL_FP8_GROUP,), "bf16", (),
+        )
+        cmp_kv = OperandPortSig.create(
+            "cmp_kv", "fp4_e2m1", "PA_BBND", False,
+            (pages, page_size, _MQSMLA_KV_HEADS, _MQSMLA_DSL_FP4_BYTES),
+            "per_group_fp4", (_MQSMLA_DSL_FP4_GROUP,), "bf16", (),
+        )
+    else:
+        abi_id, motif = cann_symbols.MixedQuantSparseFlashMla, "mixed_quant_sparse_flash_mla"
+        is_mxfp8 = contract.quant_mode.value_or(_MQSMLA_QUANT_FP8) == _MQSMLA_QUANT_MXFP8
+        row_bytes = _MQSMLA_PACKED_584_BYTES if is_mxfp8 else _MQSMLA_PACKED_608_BYTES
+        qmode = "packed_kv_584" if is_mxfp8 else "packed_kv_608"
+        scale_dt = "fp8_e8m0" if is_mxfp8 else "bf16"
+        ori_kv = OperandPortSig.create(
+            "ori_kv", "fp8_e4m3fn", "PA_BBND", False,
+            (pages, page_size, _MQSMLA_KV_HEADS, row_bytes),
+            qmode, (_MQSMLA_PACKED_GROUP,), scale_dt, (),
+        )
+        cmp_kv = replace(ori_kv, role="cmp_kv")
+    q_port = _declared_abi_port("q", "bf16", (active_q, heads, head_dim))
+    ori_bt = replace(_declared_abi_port("ori_block_table", "int32", (batch, pages)), quant_mode="none")
+    cu_q = replace(_declared_abi_port("cu_seqlens_q", "int32", (batch + 1,)), quant_mode="none")
+    seq_ori = replace(_declared_abi_port("seqused_ori_kv", "int32", (batch,)), quant_mode="none")
+    sinks = _declared_abi_port("sinks", "fp32", (heads,))
+    meta = replace(_declared_abi_port("metadata", "int32", (_MQSMLA_METADATA_ELEMS,)), quant_mode="none")
+    operands: list[OperandPortSig] = [q_port, ori_kv]
+    if compressed:
+        operands.append(cmp_kv)
+        if topk > 0:
+            operands.append(replace(
+                _declared_abi_port("cmp_sparse_indices", "int32", (active_q, _MQSMLA_KV_HEADS, topk)),
+                quant_mode="none",
+            ))
+        operands.extend((
+            ori_bt,
+            replace(_declared_abi_port("cmp_block_table", "int32", (batch, pages)), quant_mode="none"),
+            cu_q,
+            seq_ori,
+            replace(_declared_abi_port("seqused_cmp_kv", "int32", (batch,)), quant_mode="none"),
+            sinks,
+            meta,
+        ))
+    else:
+        operands.extend((ori_bt, cu_q, seq_ori, sinks, meta))
+    outputs: _AbiPorts = (_declared_abi_port("attn_out", "bf16", (active_q, heads, head_dim)),)
+    return abi_id, motif, tuple(operands), outputs
+
+
 def _kv_compress_query_ports(op: OpSpec, hw: ResolvedHardwareEnv, graph: LogicalModelGraph, source: OperandPortSig) -> tuple[_AbiPorts, _AbiPorts]:
     rows = op.local_shape[0]
     cache = graph.checkpoint_quant.cache_state_abi
@@ -3179,6 +4001,18 @@ def _kv_compress_query_ports(op: OpSpec, hw: ResolvedHardwareEnv, graph: Logical
         1, (max(rows, graph.context_tokens) + block_size - 1) // block_size,
     )
     kv_heads = op.ports.kv_ports[0].heads if op.ports.kv_ports else 1
+    native_kind = _text(op.execution.lowering.native_kind)
+    if native_kind in _SCATTER_ND_ALL_KINDS:
+        width = (
+            source.shape[-1]
+            if len(source.shape) == _MIN_ROW_TENSOR_RANK
+            or (len(source.shape) == _MAX_ROW_TENSOR_RANK and source.shape[1] == 1)
+            else int(op.execution.memory.cache_row_bytes.value_or(0) // dtype_bytes(op.dtype))
+        )
+        index_dtype = "int64" if native_kind in _SCATTER_ND_STD_KINDS else "int32"
+        destination = _declared_abi_port("var", op.dtype, (blocks, block_size, kv_heads, width))
+        slots = _declared_abi_port("indices", index_dtype, (rows, _SCATTER_ND_COORD_WIDTH))
+        return (destination, slots, _declared_abi_port("updates", op.dtype, (rows, width))), (destination,)
     if (op.recipe == "kv_store" and not op.execution.attention.direct_cache_write.value_or(False)
             and source.dtype == op.dtype == "bf16"):
         # The flattened rotary result includes query rows. The cache caller
@@ -3186,7 +4020,13 @@ def _kv_compress_query_ports(op: OpSpec, hw: ResolvedHardwareEnv, graph: Logical
         width = int(op.execution.memory.cache_row_bytes.value_or(0) // dtype_bytes(op.dtype))
         destination = _declared_abi_port("key_cache", "bf16", (blocks, block_size, kv_heads, width))
         return (_declared_abi_port("key", "bf16", (rows, width)),), (destination,)
-    width = source.shape[-1] if len(source.shape) == 2 else ceil(op.mte2_bytes / (rows * dtype_bytes(source.dtype)))
+    width = (
+        source.shape[-1]
+        if len(source.shape) == _MIN_ROW_TENSOR_RANK
+        or (len(source.shape) == _MAX_ROW_TENSOR_RANK and source.shape[1] == 1)
+        else prod(source.shape[1:]) if len(source.shape) > _MIN_ROW_TENSOR_RANK
+        else ceil(op.mte2_bytes / (rows * dtype_bytes(source.dtype)))
+    )
     row_bytes = max(584 if hw.soc_arch == "A5" else 608, int(op.execution.memory.cache_row_bytes.value_or(0)))
     destination = replace(_declared_abi_port("cache", "uint8", (blocks, block_size, kv_heads, row_bytes)),
                           quant_mode="none")
@@ -3233,10 +4073,19 @@ def _mla_prolog_query_ports(op: OpSpec, geometry: AttentionKernelSpec) -> tuple[
     )
     if prolog.do_rope:
         inputs += tuple(_declared_abi_port(role, norm, (tokens, rope)) for role in ("rope_sin", "rope_cos"))
-    inputs += (
-        _declared_abi_port("kv_cache_ref", cache, (tokens, 1, latent_rank)),
-        _declared_abi_port("kr_cache_ref", cache, (tokens, 1, rope)),
-    )
+    if prolog.cache_mode == "packed_latent" and _abi_dtype(cache) == "fp8_e4m3fn":
+        row_width = latent_rank + int(rope * dtype_bytes("bf16") + ceil(
+            latent_rank / C8_MLA_SCALE_GROUP,
+        ) * dtype_bytes(C8_MLA_SCALE_DTYPE))
+        inputs += (
+            _declared_abi_port("kv_cache_ref", cache, (tokens, 1, row_width)),
+            _declared_abi_port("kr_cache_ref", "bf16", (0,)),
+        )
+    else:
+        inputs += (
+            _declared_abi_port("kv_cache_ref", cache, (tokens, 1, latent_rank)),
+            _declared_abi_port("kr_cache_ref", cache, (tokens, 1, rope)),
+        )
     query_norm = _abi_dtype(_text(op.quant.query_dtype, "bf16"))
     mx = query_norm == "fp8_e4m3fn"
     outputs = (
@@ -3247,43 +4096,6 @@ def _mla_prolog_query_ports(op: OpSpec, geometry: AttentionKernelSpec) -> tuple[
                            (tokens, (query_rank + 31) // 32) if mx else (tokens, 1)),
     )
     return inputs, outputs
-
-
-def _mc2_dispatch_combine_query(query: AbiQueryKey, op: OpSpec, by_id: _RankOpsById, model: ModelSpec, parallel: ParallelSpec) -> AbiQueryKey:
-    """Project the native dispatch frame and combine's dispatch-owned side buffers."""
-    native_kind = _text(op.execution.lowering.native_kind)
-    dispatch_kind = ("MoeDistributeDispatchV3" if query.soc_arch == "A5" or (
-        query.soc_arch not in {"A2", "A3"} and native_kind.endswith("V3")
-    ) else "MoeDistributeDispatchV2")
-    geometry = resolve_layer_geometry(model, parallel, op.layer)
-    dispatch = op if native_kind == dispatch_kind else next((
-        by_id[dep] for dep in op.deps
-        if dep in by_id and _text(by_id[dep].execution.lowering.native_kind) == dispatch_kind
-    ), None)
-    if dispatch is None:
-        raise ModelingError(f"mc2_combine_requires_dispatch_frame:{op.op_id}")
-    inputs, outputs, mode = project_native_dispatch_ports(
-        dispatch, geom=geometry, world_size=query.world_size, soc_arch=query.soc_arch,
-    )
-    if dispatch is op:
-        return replace(
-            query, operands=inputs, outputs=outputs, dispatch_quant_mode=mode,
-            top_k=inputs[1].shape[-1], moe_expert_num=geometry.num_routed_experts,
-        )
-    expert_ids = inputs[1]
-    _, _, assist, _, ep_counts, *_ = outputs
-    return replace(
-        query,
-        operands=(
-            replace(query.operands[0], role="expand_x", quant_mode="dense"),
-            expert_ids,
-            assist,
-            replace(ep_counts, role="ep_send_counts"),
-            _declared_abi_port("expert_scales", "fp32", expert_ids.shape),
-        ),
-        outputs=(replace(query.outputs[0], role="x_out"),),
-        top_k=expert_ids.shape[-1], moe_expert_num=geometry.num_routed_experts,
-    )
 
 
 def _megamoe_query(query: AbiQueryKey, geometry: MoeTransportGeometry, quant: LayerQuantBinding, layer: LayerPlan) -> AbiQueryKey:
@@ -3301,6 +4113,25 @@ def _megamoe_query(query: AbiQueryKey, geometry: MoeTransportGeometry, quant: La
     activation = {"silu": "swiglu", "situ": "situglu", "none": "swiglu"}.get(activation, activation)
     gate_width = intermediate if activation == "gelu" else 2 * intermediate
     weight_dtype = _abi_dtype(quant.ffn_routed_weight)
+    if geometry.effective_enable_fused_mc2.value_or(0) == 1:
+        int4 = weight_dtype == "int4"
+        weights_and_scales = tuple(
+            replace(_declared_abi_port(role, weight_dtype, (local_experts, cols, reduction), "FRACTAL_NZ"),
+                    quant_mode="w4a8_int" if int4 else "per_channel_int8", scale_dtype="fp32")
+            for role, cols, reduction in (("weight1", gate_width, hidden), ("weight2", hidden, intermediate))
+        )
+        scales = tuple(_declared_abi_port(role, "fp32", (local_experts, cols))
+                       for role, cols in (("scale1", gate_width), ("scale2", hidden)))
+        biases = tuple(replace(port, role=role) for role, port in zip(("bias1", "bias2"), scales, strict=True)) if int4 else ()
+        return replace(
+            query, graph_motif="moe_mc2_frame", top_k=top_k, moe_expert_num=num_experts,
+            activation_kind=activation,
+            operands=(x, *weights_and_scales,
+                      replace(_declared_abi_port("expert_idx", "int32", (x.shape[0], top_k)), quant_mode="none"),
+                      *scales, *biases, replace(weights, role="probs", dtype="fp32", quant_mode="dense")),
+            outputs=(replace(query.outputs[0], role="out"),
+                     _declared_abi_port("expert_token_nums", "int64", (local_experts,))),
+        )
     mx_mode = {"fp4_e2m1": "mx_fp4", "fp8_e4m3fn": "mx_fp8", "fp8_e5m2": "mx_fp8"}.get(weight_dtype)
     layout = {"fp4_e2m1": "FRACTAL_NZ_C0_32", "fp8_e4m3fn": "FRACTAL_NZ"}.get(weight_dtype, "ND")
     expert_weights = tuple(
@@ -3313,13 +4144,20 @@ def _megamoe_query(query: AbiQueryKey, geometry: MoeTransportGeometry, quant: La
                     scale_shape=(*port.shape[:-1], (port.shape[-1] + 63) // 64, 2))
             for port in expert_weights
         )
+    elif weight_dtype in {"int8", "int4"}:
+        expert_weights = tuple(
+            replace(port, shape=(port.shape[-1], port.shape[-2]), layout="FRACTAL_NZ",
+                    scale_dtype="fp32", scale_shape=(port.shape[-2],),
+                    quant_mode="w4a8_int" if weight_dtype == "int4" else "per_channel_int8")
+            for port in expert_weights
+        )
     return replace(
         query, graph_motif="moe_mc2_frame", top_k=top_k, moe_expert_num=num_experts,
-        activation_kind=activation, dispatch_quant_mode=4 if mx_mode else 0,
+        activation_kind=activation, dispatch_quant_mode=4 if mx_mode else 2 if weight_dtype in {"int8", "int4"} else 0,
         operands=(
             replace(_declared_abi_port("context", "int32", (1,)), quant_mode="none"), x,
             replace(_declared_abi_port("topk_ids", "int32", (x.shape[0], top_k)), quant_mode="none"),
-            replace(weights, role="topk_weights", quant_mode="dense"), *expert_weights,
+            replace(weights, role="topk_weights", dtype="fp32", quant_mode="dense"), *expert_weights,
         ),
         outputs=(replace(query.outputs[0], role="y"),
                  _declared_abi_port("expert_token_nums", "int32", (local_experts,))),
@@ -3332,19 +4170,20 @@ def _bind_dispatch_ffn_bf16(
     call = op.execution.lowering.native_call.value
     geometry = op.execution.moe.megamoe_geometry.value
     level = op.execution.moe.fused_mc2_level.value_or(0)
-    out_shape = (geometry.logical_rows.value, geometry.width.value)
+    out_shape = (geometry.base.logical_rows.value, geometry.base.width.value)
     in_rows = query.operands[0].shape[0] if query is not None and query.operands and query.operands[0].shape else 0
     if (query is None or query.soc_arch != "A3" or query.rank_placement != "hccs_single_node"
-            or query.world_size <= 1 or query.world_size != geometry.world_size.value_or(0)
+            or not 1 < query.world_size <= 32 or query.world_size != geometry.base.world_size.value_or(0)
+            or level != 1
             or quant.ffn_routed_weight != "bf16" or quant.activation_dtype != "bf16"
             or len(query.operands) != 2 or len(query.outputs) != 1
             or not (0 < in_rows <= out_shape[0])
             or (query.operands[0].dtype, query.operands[0].layout, query.operands[0].shape)
             != ("bf16", "ND", (in_rows, out_shape[1]))
             or (query.outputs[0].dtype, query.outputs[0].layout, query.outputs[0].shape) != ("bf16", "ND", out_shape)
-            or query.operands[1].shape != (in_rows, geometry.top_k.value)
+            or query.operands[1].shape != (in_rows, geometry.base.top_k.value)
             or query.operands[1].dtype not in {"bf16", "fp32"}
-            or geometry.shared_intermediate or geometry.use_active_mask.value_or(False)
+            or geometry.shared_intermediate or geometry.base.use_active_mask.value_or(False)
             or not call.source.present):
         raise ModelingError(f"dispatch_ffn_combine_bf16_ineligible_abi:{op.op_id}")
     # The upstream caller has a separate BF16 entry point. The sealed A3
@@ -3356,35 +4195,195 @@ def _bind_dispatch_ffn_bf16(
         abi_id=DISPATCH_FFN_COMBINE_BF16, abi_verification_basis="caller_unverified",
         upstream_source_ref=f"{source.repository}@{source.revision}:{source.path}",
         device_kernel_expansion=(DISPATCH_FFN_COMBINE_BF16_KERNEL,),
+        l1_backend=resolve_l1_backend_kind("ascend_custom_ops"),
     )
+
+
+_VECTOR_NATIVE_PORTS: Mapping[str, tuple[tuple[str, ...], tuple[str, ...], str]] = MappingProxyType({
+    cann_symbols.Clamp: (("self",), ("out",), "clamp"),
+    NEG_ABI_ID: (("self",), ("out",), "neg"),
+    cann_symbols.Muls: (("self",), ("out",), "situ_gate_scale"),
+    cann_symbols.Sigmoid: (("x",), ("y",), "sigmoid"),
+    cann_symbols.Mul: (("x1", "x2"), ("y",), "mul"),
+    cann_symbols.Adds: (("x",), ("y",), "scalar_add"),
+    cann_symbols.NeTensor: (("x1", "x2"), ("out",), "markov_nan_check"),
+    cann_symbols.InplaceMaskedFillScalar: (("self", "mask"), ("self",), "router_group_mask"),
+    cann_symbols.ArgMax: (("self",), ("out",), "markov_argmax"),
+    cann_symbols.InplaceIndexCopy: (("var", "indices", "updates"), ("var",), "state_scatter"),
+    "_fused_eh_norm_kernel": (
+        ("pos_ptr", "embeds_ptr", "prev_ptr", "enorm_w_ptr", "hnorm_w_ptr"),
+        ("out_ptr",),
+        "fused_eh_norm",
+    ),
+    "_indexer_quant_cache_int8_kernel": (
+        ("x", "slots", "key_cache", "scale_cache"),
+        ("key_cache", "scale_cache"),
+        "indexer_quant_cache",
+    ),
+    "TensorMove": (("x",), ("out",), "tensor_move"),
+    "sk_scope_kernel_begin_dav_2201": (("x",), ("out",), "sk_scope_begin"),
+    "sk_placeholder_kernel_dav_2201": (("x",), ("out",), "sk_placeholder"),
+    "sk_scope_kernel_end_dav_2201": (("x",), ("out",), "sk_scope_end"),
+    "sk_scope_kernel_begin_dav_3510": (("x",), ("out",), "sk_scope_begin"),
+    "sk_placeholder_kernel_dav_3510": (("x",), ("out",), "sk_placeholder"),
+    "sk_scope_kernel_end_dav_3510": (("x",), ("out",), "sk_scope_end"),
+})
+def _vector_native_launch(backend_kind: str) -> cann_symbols.AbiLaunchPath:
+    if backend_kind == cann_symbols.CANN_API_BACKEND:
+        return cann_symbols.CANN_CALL_NAMESPACE
+    if backend_kind == "triton":
+        return "triton"
+    if backend_kind == "torch_npu":
+        return "torch_npu"
+    return "ascend_custom_ops"
+
+
+def _bind_vector_native_abi(query: AbiQueryKey, snapshot: CannAbiSnapshot, hw: ResolvedHardwareEnv) -> ResolvedAbiCapability:
+    registry = resolve_abi_registry()
+    admitted = frozenset(row.entry_id for row in snapshot.entries if query.abi_id in {row.abi_id, row.symbol_or_kernel})
+    providers = frozenset(hw.runtime_env.value.installed_providers) if hw.runtime_env.present else frozenset()
+    verdict = registry.verify(query, entry_ids=admitted, installed_providers=providers)
+    row = next((candidate for candidate in registry.lookup(query.abi_id, hw.soc_arch)
+                if candidate.entry_id == verdict.matched_entry_id and candidate.entry_id in admitted), None)
+    if row is None or verdict.status != "admitted_shipping":
+        raise ModelingError(f"vector_native_abi_unavailable:{query.abi_id}:{verdict.rejection_reason}")
+    launch = _vector_native_launch(row.backend_kind)
+    source = row.source_ref
+    implementation = GROUPED_SITU_IMPLEMENTATION if row.symbol_or_kernel == _GROUPED_SITU_MX else "ssa_vector"
+    return ResolvedAbiCapability(
+        implementation, row.symbol_or_kernel, True, EMPTY_SLOT, launch, "caller", EMPTY_SLOT,
+        upstream_source_ref=f"{source.repository}@{source.revision}:{source.relative_path}", abi_id=row.abi_id,
+        abi_verification_basis=row.verification_basis(_release(snapshot)).value,
+        device_kernel_expansion=row.device_kernel_expansion,
+        l1_backend=resolve_l1_backend_kind(row.backend_kind, role=row.role, abi_id=row.abi_id, symbol=row.symbol_or_kernel),
+    )
+
+
+def _offload_query_ports(op: OpSpec) -> tuple[str, str, _AbiPorts, _AbiPorts]:
+    declaration = op.execution.memory.memfabric_call
+    rows = op.local_shape[0] if op.local_shape else 1
+    entries = declaration.value.entries.value_or(rows) if declaration.present else rows
+    payload = round(declaration.value.payload_bytes.value_or(op.mte3_bytes) if declaration.present else op.mte3_bytes)
+    if entries <= 0 or payload <= 0:
+        raise ModelingError(f"cache_offload_descriptor_geometry_invalid:{op.op_id}")
+    dst = _declared_abi_port("dst", "uint8", (payload,))
+    operands: tuple[tuple[str, str, tuple[int, ...]], ...]
+    if op.recipe == "memfabric_entry_gather":
+        motif, abi = "memfabric_entry_gather", _OFFLOAD_GATHER
+        operands = (("ids", "int64", (entries,)), ("dst", "uint8", (payload,)), ("count", "uint32", (1,)))
+    elif op.family == "kv_offload_exchange":
+        motif, abi = "memfabric_kv_exchange", _OFFLOAD_EXCHANGE
+        operands = (("metadata", "int64", (entries,)),)
+    elif op.recipe in {"memfabric_sparse_copy_d2h", "memfabric_sparse_copy_h2d"}:
+        motif = "memfabric_sparse_copy"
+        abi = _OFFLOAD_SPARSE_KV if entries >= KV_COPY_MIN_ENTRIES else _OFFLOAD_SPARSE_MOE
+        operands = (
+            ("src_ptrs", "uint64", (entries,)), ("dst_ptrs", "uint64", (entries,)),
+            ("lengths", "uint32", (entries,)), ("count", "uint32", (1,)),
+        )
+    else:
+        motif, abi = "batch_block_transfer", _SWAP_BLOCKS
+        operands = tuple((role, "int64", (entries,)) for role in ("src_ptrs", "dst_ptrs", "sizes"))
+    return abi.symbol, motif, tuple(_declared_abi_port(*operand) for operand in operands), (dst,)
 
 
 def _abi_query(
     node: LogicalOpNode, hw: ResolvedHardwareEnv, snapshot: CannAbiSnapshot, graph: LogicalModelGraph,
     group: Slot[HcclCommGroup], inputs: _AbiPorts, outputs: _AbiPorts,
-    op: OpSpec, by_id: _RankOpsById,
+    op: OpSpec, by_id: _RankOpsById, *, ideal: bool = False,
 ) -> Slot[AbiQueryKey]:
-    """[Cohesive-Pipeline] Construct the typed AbiQueryKey for a logical operator before lowering.
-
-    Extracts operand/output shapes, dtypes, layouts, and operator attributes from the
-    lowered logical node into one canonical query passed to the ABI resolver.
-    """
+    """[Cohesive-Pipeline] Build the ABI query from the lowered node's operand signatures."""
+    native = op.execution.lowering.native_implementation
+    boundary = swiglu_boundary(op).text_or()
+    declared_ports = (
+        not ideal and not boundary and native.present and native.value.abi_id.present
+        and bool(native.value.inputs and native.value.outputs)
+    )
     if outputs:
-        inputs = _materialization_inputs(node, op, inputs, outputs[0])
-    if node.semantic_kind == "fill" and len(outputs) == 1:
-        # The scalar fill takes a destination buffer and a scalar argument.
-        inputs = (outputs[0],)
-    if not inputs or not outputs:
+        inputs = outputs if node.semantic_kind == "fill" and len(outputs) == 1 else _materialization_inputs(node, op, inputs, outputs[0])
+    if (not inputs or not outputs) and not declared_ports and op.family not in _OFFLOAD_DIRECTIONS:
         return EMPTY_SLOT
-    attributes = node.logical_attrs
+    attributes, recurrent_call = node.logical_attrs, _kernels(op).recurrent
     if (len(inputs) == len(outputs) == 1
             and attributes.source_recipe.value_or("") in {"decode_q_l2norm", "decode_k_l2norm"}):
         caller_shape = _layout_shape(op.ports.source_layout)
         if caller_shape == outputs[0].shape and prod(caller_shape) <= prod(inputs[0].shape):
             inputs = (replace(inputs[0], shape=caller_shape),)
-    abi_id = motif = node.semantic_kind
+    abi_id: str = node.semantic_kind
+    motif: str = node.semantic_kind
     params: tuple[tuple[str, float], ...] = ()
-    if op.recipe == "catalog_vision_attention":
+    algebra = op.semantics.value if op.semantics.present else None
+    vector = algebra if isinstance(algebra, VectorSemantics) else None
+    if vector is not None and native.present and native.value.abi_id.value_or("") == _GROUPED_SITU_MX:
+        rows, columns, width = op.local_shape
+        rows = _matrix_execution(op).matrix_capacity_rows.value_or(rows)
+        experts = op.execution.lowering.matrix_weight_bank_groups.value_or(0)
+        if not experts:
+            experts = next(port.shape[0] for port in inputs if port.role == "weight" and len(port.shape) == 3)
+        return Slot.of(grouped_situ_abi_query(
+            sku=hw.canonical_sku, release=_release(snapshot).raw_version, rows=rows,
+            input_width=width, expert_width=columns // 2, experts=experts,
+            payload_dtype=vector.outputs[0][1].dtype,
+        ))
+    if vector is not None and native.present and native.value.abi_id.value_or("") == _SITU_MX:
+        abi_id, motif = _SITU_MX, "situ_mx_quant"
+        (_, situ_payload), (_, situ_scales) = vector.outputs
+        inputs = (replace(inputs[0], role="x", layout="ND", quant_mode="dense"),)
+        outputs = (_declared_abi_port("y", situ_payload.dtype, situ_payload.logical_shape),
+                   _declared_abi_port("mxscale", situ_scales.dtype, situ_scales.logical_shape))
+    elif vector is not None and native.present and native.value.abi_id.value_or("") in _VECTOR_NATIVE_PORTS:
+        abi_id = native.value.abi_id.value
+        roles, out_roles, motif = _VECTOR_NATIVE_PORTS[abi_id]
+        inputs = tuple(
+            replace(
+                _declared_abi_port(role, port.dtype, port.shape),
+                quant_mode="none" if port.dtype in {"int32", "int64", "uint32", "uint64", "bool"} and abi_id in {
+                    "_fused_eh_norm_kernel", "_indexer_quant_cache_int8_kernel",
+                } or role in {"key_cache", "scale_cache"} else "dense",
+            )
+            for role, port in zip(roles, inputs, strict=True)
+        )
+        outputs = tuple(
+            _declared_abi_port(out_role, port.dtype, port.shape)
+            for out_role, port in zip(out_roles, outputs, strict=True)
+        )
+    elif vector is not None and native.present and native.value.abi_id == Slot.of(cann_symbols.Slice):
+        abi_id, motif = cann_symbols.Slice, "slice"
+        inputs = tuple(_declared_abi_port("src", port.dtype, port.shape) for port in inputs)
+        outputs = tuple(_declared_abi_port("out", port.dtype, port.shape) for port in outputs)
+    elif vector is not None and vector.situ.present and len(vector.terms) == 1:
+        abi_id = native.value.abi_id.value
+        term = vector.terms[0]
+        if term.operation in {"div", "mul"} and len(vector.inputs) == 1:
+            motif = "situ_gate_div" if term.operation == "div" else "situ_gate_scale"
+        elif term.operation in {"tanh", "sigmoid", "mul", "convert"}:
+            motif = "cast" if term.operation == "convert" else term.operation
+        inputs = tuple(replace(port, layout="ND", quant_mode="dense") for port in inputs)
+    elif vector is not None and (
+        op.execution.lowering.native_kind == Slot.of(SymbolName("RmsNormDynamicMxQuant"))
+    ):
+        abi_id, motif = cann_symbols.RmsNormDynamicMxQuant, "rmsnorm_dynamic_mx_quant"
+        operands = {port.role: port for port in inputs}
+        gamma = operands.get("gamma") or operands.get("weight")
+        norm_payload = next(port for port in outputs if port.dtype != "fp8_e8m0")
+        norm_scales = next(port for port in outputs if port.dtype == "fp8_e8m0")
+        if gamma is None:
+            gamma = _declared_abi_port("gamma", vector.inputs[1][1].dtype, (norm_payload.shape[-1],))
+        activation = next(port for port in inputs if port.role not in {"gamma", "weight"})
+        inputs = (replace(activation, role="x"), replace(gamma, role="gamma"))
+        outputs = (replace(norm_payload, role="y"), replace(norm_scales, role="mxscale"),
+                   _declared_abi_port("rstd", "fp32", (*norm_payload.shape[:-1], 1)))
+    elif declared_ports:
+        abi_id = native.value.abi_id.value_or(abi_id)
+        motif = next((row.graph_motif for row in snapshot.entries if abi_id in {row.symbol_or_kernel, row.abi_id}), motif)
+        inputs, outputs = (tuple(_native_tensor_port(port, op.dtype) for port in ports)
+                           for ports in (native.value.inputs, native.value.outputs))
+    elif op.family in _OFFLOAD_DIRECTIONS:
+        abi_id, motif, inputs, outputs = _offload_query_ports(op)
+    elif (node.semantic_kind == "mul" and len(inputs) == 2 and len(outputs) == 1
+          and all(port.layout in {"ND", "TND"} and prod(port.shape) == prod(outputs[0].shape) for port in inputs)):
+        inputs = tuple(replace(port, layout="ND", shape=outputs[0].shape) for port in inputs)
+    elif op.recipe == "catalog_vision_attention":
         # The result's BSND allocation is published as contiguous token rows.
         return_shape = inputs[0].shape
         outputs = (replace(outputs[0], shape=return_shape),)
@@ -3393,7 +4392,7 @@ def _abi_query(
         inputs = (replace(inputs[0], role="q", quant_mode="dense"),
                   replace(inputs[1], role="k", quant_mode="dense"))
         outputs = (replace(outputs[0], role="scores"),)
-    elif (op.recipe == "quant_lightning_indexer" and len(inputs) == len(op.deps)
+    elif (attributes.native_kind == Slot.of(SymbolName(cann_symbols.QuantLightningIndexerV2)) and len(inputs) == len(op.deps)
           and len(inputs) in {3, 4}
           and (source := by_id.get(op.deps[0])) is not None):
         query, weights, key = inputs[:3]
@@ -3409,7 +4408,8 @@ def _abi_query(
             and inputs[-1].shape[0] == outputs[0].shape[0]
         )
         if (block_table_valid and (query.dtype, weights.dtype, key.dtype) == ("int8", "fp16", "int8")
-                and source.quant.scale_format.text_or("") == cache.index_scale_dtype.value_or("") == "fp16"
+                and cache.index_scale_dtype == Slot.of(DTypeCode.FP16)
+                and source.quant.scale_format.text_or("") == "fp16"
                 and query.shape and key.shape and scales == (*query.shape[:-1], 1)):
             # CANN receives distinct descale views of the per-token INT8 query and cache.
             inputs = (
@@ -3419,38 +4419,37 @@ def _abi_query(
                 _declared_abi_port("q_descale", "fp16", query.shape[:-1]),
                 _declared_abi_port("k_descale", "fp16", key.shape[:-1]),
             )
-    elif op.recipe in _HC_NATIVE_SYMBOLS:
-        abi_id = _HC_NATIVE_SYMBOLS[op.recipe]
-        inputs = tuple(replace(port, layout="ND", quant_mode="dense") for port in inputs)
-        if op.recipe == HC_PRE_FUSED:
-            motif = "mhc_pre"
-            spec = _kernels(op).hyper_connection.value
-            inputs = (replace(inputs[0], shape=(spec.tokens, spec.mhc.value.hc_mult, spec.hidden_size)),
-                      *inputs[1:])
-            outputs = tuple(replace(port, role=role) for port, role in
-                            zip(outputs, ("y", "post", "comb_frag"), strict=True))
-        else:
-            motif = "mhc_post"
-            x, residual, post, comb = inputs
-            hc_rows, branches = post.shape
-            hc_hidden = op.execution.pointwise.hidden_size.value
-            inputs = (replace(x, shape=(hc_rows, hc_hidden)),
-                      replace(residual, shape=(hc_rows, branches, hc_hidden)), post, comb)
-            outputs = (replace(outputs[0], role="y", shape=inputs[1].shape),)
+    elif not ideal and op.recipe in HC_RECIPES:
+        abi_id, motif, inputs, outputs, params = hc_query_ports(op, inputs, outputs)
     elif node.semantic_kind == "embedding":
-        token_ids, weight = inputs
+        weight, token_ids = inputs
         inputs = (replace(weight, role="x", quant_mode="dense"), replace(token_ids, role="idx", quant_mode="none"))
         outputs = (replace(outputs[0], role="y"),)
+    elif _text(op.execution.lowering.native_kind) == cann_symbols.KvRmsNormRopeCacheV2:
+        abi_id, motif = cann_symbols.KvRmsNormRopeCacheV2, "kv_rmsnorm_rope_cache"
+        kv, gamma, cos, sin, index, rope, latent = inputs
+        inputs = tuple(
+            _declared_abi_port(port.role, port.dtype, port.shape) for port in (kv, gamma, cos, sin)
+        ) + (
+            replace(index, quant_mode="none"),
+            _declared_abi_port(rope.role, rope.dtype, rope.shape),
+            _declared_abi_port(latent.role, latent.dtype, latent.shape),
+        )
+        outputs = (
+            inputs[-2], inputs[-1],
+            _declared_abi_port("k_rope", rope.dtype, cos.shape),
+            _declared_abi_port("c_kv", latent.dtype, (*cos.shape[:-1], latent.shape[-1])),
+        )
     elif _sparse_mla_prefill(op) or _kernels(op).paired_float_sfa.value_or(False):
         # The caller aliases the latent cache as both K and V. Rotary and
         # lengths are optional arguments in the matrix's required-port ABI.
         if _kernels(op).paired_float_sfa.value_or(False):
             rows, heads, latent_width = op.launch_shape
             cache_rows = sum(q + history for q, history in _request_shapes(op))
-            cache_dtype = graph.checkpoint_quant.cache_state_abi.main_kv_dtype
+            cache_dtype = graph.checkpoint_quant.cache_state_abi.main_kv_dtype.value
         else:
             rows, cache_rows, heads, _, latent_width = op.local_shape
-            cache_dtype = _text(op.quant.kv_cache_dtype, graph.checkpoint_quant.cache_state_abi.main_kv_dtype)
+            cache_dtype = _text(op.quant.kv_cache_dtype, graph.checkpoint_quant.cache_state_abi.main_kv_dtype.value)
         indices = next((port for port in inputs if port.role == "sparse_indices"), None)
         if indices is None:
             int32 = tuple(port for port in inputs if port.dtype == "int32")
@@ -3458,11 +4457,12 @@ def _abi_query(
                 indices = int32[0]
         if indices is None:
             raise ModelingError(f"sparse_attention_indices_required:{op.op_id}")
+        cache_ports = {port.role: port for port in inputs}
         kv_shape = (cache_rows, 1, latent_width)
         inputs = (
             _declared_abi_port("query", op.dtype, (rows, heads, latent_width)),
-            _declared_abi_port("key", cache_dtype, kv_shape),
-            _declared_abi_port("value", cache_dtype, kv_shape),
+            _declared_abi_port("key", cache_dtype, cache_ports["key"].shape if "key" in cache_ports else kv_shape),
+            _declared_abi_port("value", cache_dtype, cache_ports["value"].shape if "value" in cache_ports else kv_shape),
             replace(indices, role="sparse_indices", quant_mode="none"),
         )
         output = replace(outputs[0], role="attention_out")
@@ -3479,14 +4479,20 @@ def _abi_query(
     elif node.semantic_kind == "pad" and len(inputs) == len(outputs) == 1:
         # The pad writes the full allocation before the graph takes a TP-local view.
         source_shape = tuple(op.ports.input_shape.value_or(inputs[0].shape))
-        target_shape = tuple(_kernels(op).full_allocation_shape.value_or(outputs[0].shape))
+        target_shape = _kernels(op).full_allocation_shape.value_or(
+            op.padded_shape if op.recipe == "sequence_parallel_right_pad" else outputs[0].shape,
+        )
         inputs = (replace(inputs[0], shape=source_shape),)
         outputs = (replace(outputs[0], shape=target_shape),)
-    elif op.recipe == _GROUPED_SWIGLU_RECIPE:
-        abi_id, motif = _GROUPED_SWIGLU_SYMBOLS[hw.soc_arch], "gmm_swiglu_quant"
+    elif boundary == "grouped_epilogue":
         fused_payload, fused_scale = outputs
         inputs, (fused_payload,), _ = _matrix_query_ports(op, inputs, (fused_payload,), by_id)
-        if hw.soc_arch == "A3" and len(inputs) == 2:
+        weight_dtype = inputs[1].dtype if len(inputs) >= 2 else _text(op.quant.weight_dtype)
+        fused_abi = grouped_swiglu_abi(hw.soc_arch, weight_dtype=weight_dtype)
+        if fused_abi is None:
+            raise ModelingError(f"grouped_swiglu_unsupported_arch:{hw.soc_arch}")
+        abi_id, motif = fused_abi.symbol, "gmm_swiglu_quant"
+        if abi_id == cann_symbols.GroupedMatmulSwigluQuant and len(inputs) == 2:
             x, weight = inputs
             if x.scale_shape and len(weight.shape) == 3:
                 rows, columns, _ = op.local_shape
@@ -3500,6 +4506,8 @@ def _abi_query(
         outputs = (fused_payload, replace(fused_scale, role="y_scale"))
     elif _is_matrix(node.semantic_kind, op):
         inputs, outputs, batched = _matrix_query_ports(op, inputs, outputs, by_id)
+        if boundary == "shared_accumulator":
+            abi_id, motif = cann_symbols.QuantMatmulV5, "quant_matmul"
         if node.semantic_kind in _MC2_MATRIX_KINDS:
             motif = "allgather_matmul" if node.semantic_kind in _AGMM_KINDS else "matmul_reducescatter"
             if (motif == "allgather_matmul" and _transport(op).mc2_contract.value_or(Mc2MatrixDeclaration()).padding.value_or("none") == "right_to_tp"
@@ -3521,18 +4529,38 @@ def _abi_query(
         elif batched:
             abi_id, motif = cann_symbols.TransposeBatchMatMul, "transpose_batchmatmul"
             params = (("perm_x1", 102.0),)
-    elif (node.semantic_kind in {"kv_compress", "kv_compress_epilog"}
-          and (len(inputs[0].shape) == 2 or (
-              op.recipe == "kv_store" and not op.execution.attention.direct_cache_write.value_or(False)
-              and inputs[0].dtype == op.dtype == "bf16"
-          )) and not op.ports.kv_ports):
+    elif (
+        (
+            node.semantic_kind in {"kv_compress", "kv_compress_epilog"}
+            and (
+                len(inputs[0].shape) in {_MIN_ROW_TENSOR_RANK, _MAX_ROW_TENSOR_RANK}
+                or op.execution.attention.direct_cache_write.value_or(False)
+                or (op.recipe == "kv_store" and inputs[0].dtype == op.dtype == "bf16")
+            )
+            and (
+                not op.ports.kv_ports
+                or op.execution.attention.direct_cache_write.value_or(False)
+                or _text(op.execution.lowering.native_kind) in {"KvCompressEpilog", "KvCompressEpilogV2"}
+            )
+        )
+        or (
+            node.semantic_kind in {"cache_store", "kv_cache_write", "kv_compress", "kv_compress_epilog"}
+            and _text(op.execution.lowering.native_kind) in _SCATTER_ND_ALL_KINDS
+            and len(inputs) == 1
+        )
+    ):
         inputs, outputs = _kv_compress_query_ports(op, hw, graph, inputs[0])
+    elif (
+        not ideal
+        and op.execution.attention.attention_contract.present
+        and op.execution.attention.attention_contract.value.abi.value in _MQSMLA_ABIS
+    ):
+        abi_id, motif, inputs, outputs = _mqsmla_query_ports(op)
     elif node.semantic_kind == "mla_prolog" and (geometry := _attention_geometry(op)).present and geometry.value.prolog.present:
         inputs, outputs = _mla_prolog_query_ports(op, geometry.value)
     elif op.recipe == "attn_res_fwd":
-        roles = ("prefix_sum", "addend", "block_residual", "proj_weight", "norm_weight", "output_norm_weight")
         residual_ports = {view.port.value: view for view in op.ports.tensor_inputs}
-        inputs = tuple(_tensor_port(residual_ports[role], role, op.dtype) for role in roles if role in residual_ports)
+        inputs = tuple(_tensor_port(residual_ports[role], role, op.dtype) for role in _ATTN_RES_INPUTS if role in residual_ports)
         # The residual bank is caller-owned state. Only the returned tensors are ABI outputs.
         outputs = tuple(port for role in op.returns for port in outputs if port.role == role)
     elif node.semantic_kind in {"attention", "qf", "mla", "paged_mla_attention"}:
@@ -3601,12 +4629,16 @@ def _abi_query(
         motif = "recurrent_kda"
     elif node.semantic_kind == "gdn" and _kernels(op).packed_gdn_prefill_inputs.value_or(False):
         tokens, heads, dk, dv = op.local_shape
-        keys = _kernels(op).key_heads.value_or(0)
-        sequences = len(_kernels(op).lengths.value_or(()))
+        kernels = _kernels(op)
+        recurrent = kernels.recurrent.value if kernels.recurrent.present else None
+        gdn = recurrent.gdn.value if recurrent is not None and recurrent.gdn.present else None
+        keys = kernels.key_heads.value_or(gdn.hk if gdn is not None else heads)
+        sequences = len(kernels.lengths.value_or(recurrent.lengths if recurrent is not None else ()))
         gdn_state_shape = (sequences, heads, dv, dk)
-        state_dtype = _text(op.quant.state_dtype)
-        # Q/K/V share the packed convolution edge; the state and partition
-        # are caller arguments carried by the recurrent declaration.
+        state_dtype = _text(
+            op.quant.state_dtype,
+            recurrent.state_dtype if recurrent is not None else graph.checkpoint_quant.cache_state_abi.mamba_ssm_state_dtype,
+        )
         inputs = (
             _declared_abi_port("query", op.dtype, (tokens, keys, dk)),
             _declared_abi_port("key", op.dtype, (tokens, keys, dk)),
@@ -3620,6 +4652,8 @@ def _abi_query(
             _declared_abi_port("final_state", state_dtype, gdn_state_shape),
         )
         motif = "chunk_gdn"
+    elif recurrent_call.present and recurrent_call.value.variant == "recover_ssm_verify" and recurrent_call.value.gdn.present:
+        inputs, abi_id, motif = gdn_call_builders.gdn_verify_query_ports(recurrent_call.value), _text(op.execution.lowering.native_kind), "gdn_recoverssm_verify"
     elif _kernels(op).packed_gdn_decode_inputs.value_or(False):
         tokens, heads, dk, dv = op.local_shape
         key_heads = _kernels(op).key_heads.value_or(0)
@@ -3678,7 +4712,7 @@ def _abi_query(
         key = replace(port_sig, role="key", quant_mode="dense")
         weights = _declared_abi_port("weights", prepared.dtype, (rows, heads))
         inputs = (query, key, weights)
-        outputs = (replace(outputs[0], role="sparse_indices", dtype="int32"),)
+        outputs = (replace(outputs[0], role="sparse_indices", dtype="int32"), *outputs[1:])
     elif (op.recipe == "generic_block_sparse_attention_metadata" and not op.execution.attention.region_csa.value_or(False)
           and len(inputs) == len(outputs) == 1 and inputs[0].dtype == "int32"):
         # The declaration call receives the block IDs and valid counts from
@@ -3715,17 +4749,18 @@ def _abi_query(
         inputs = (replace(inputs[0], role="x", layout="ND", quant_mode="dense"),)
         outputs = (replace(outputs[0], role="y", layout="ND"),)
     elif node.semantic_kind == "quantize" and len(inputs) == 1:
-        scale_roles = {"activation_scales", "index_scales", "scale"}
         inputs = (replace(inputs[0], role="x", layout="ND", quant_mode="dense"),)
-        outputs = tuple(replace(port, role="scale" if port.role in scale_roles else "y")
+        outputs = tuple(replace(port, role="scale" if port.role in _SCALE_OUTPUTS else "y")
                         for port in outputs)
         if (hw.soc_arch == "A5" and len(outputs) == 2 and outputs[1].dtype == "fp8_e8m0"
                 and (outputs[0].dtype == "fp4_e2m1" or outputs[1].shape[-1:] == (2,)
                      and len(outputs[1].shape) > len(outputs[0].shape))):
             abi_id = cann_symbols.DynamicMxQuant
-    elif node.semantic_kind == "moe_gating_topk" and op.recipe == "moe_gating_topk":
+        if op.recipe == "swiglu_quantize":
+            abi_id, motif = cann_symbols.SwiGluQuant, "swiglu_quant"
+    elif node.semantic_kind in {"moe_gating_topk", "moe_gating_topk_hash"} and op.recipe == "moe_gating_topk":
         inputs = tuple(replace(port, role=role, quant_mode="dense")
-                       for port, role in zip(inputs, ("x", "bias")[:len(inputs)], strict=True)) if len(inputs) <= 2 else inputs
+                       for port, role in zip(inputs, ("x", "bias")[:len(inputs)], strict=True)) if len(inputs) <= _MAX_TOPK_SCORE_OPERANDS else inputs
         weights_port = next((port for port in outputs if port.role == "weights"), None)
         ids = next((port for port in outputs if port.role == "ids"), None)
         if weights_port is not None and ids is not None:
@@ -3733,6 +4768,16 @@ def _abi_query(
                        _declared_abi_port("out", "fp32", inputs[0].shape))
     elif node.semantic_kind in {"cache_store", "kv_cache_write", "kv_compress", "kv_compress_epilog"}:
         inputs, outputs = _cache_query_ports(op, inputs, outputs)
+    elif _kernels(op).diffusion.present and _kernels(op).diffusion.value.norm_rope.present:
+        diffusion = _kernels(op).diffusion.value
+        norm = diffusion.norm_rope.value
+        head_shape = (norm.num_heads, norm.head_dim)
+        image_shape = (norm.batch_size, norm.image_seq_len, *head_shape)
+        result_shape = (norm.batch_size, norm.image_seq_len + norm.encoder_seq_len, *head_shape)
+        qkv_roles = ("query", "key", "value")
+        inputs = tuple(_declared_abi_port(role, diffusion.dtype, image_shape) for role in qkv_roles)
+        outputs = tuple(_declared_abi_port(f"{role}_output", diffusion.output_dtype, result_shape) for role in qkv_roles)
+        abi_id, motif = "RmsNormRopeConcatFused", "norm_rope_concat"
     elif (op.recipe == "rotary" or node.semantic_kind in {"rotary", "inplace_partial_rotary_mul"}) and (
         op.recipe != "split_qkv_rmsnorm_mrope_fused"
     ):
@@ -3746,9 +4791,7 @@ def _abi_query(
         outputs = tuple(_declared_abi_port(role, "int32", (batch,))
                         for role in ("commit_lens", "final_state_indices"))
         motif = "prepare_commit_plan"
-    elif op.recipe == "recover_ssm_commit" and op.execution.recurrent.recurrent_attention_kind.text_or("") == "gdn":
-        # State/replay addresses and the prepared commit plan are supplied by the GDN wrapper.
-        # The incoming graph edges track acceptance and per-layer replay dependencies.
+    elif recurrent_call.present and recurrent_call.value.variant == "recover_ssm_commit" and recurrent_call.value.gdn.present:
         state_shape = (*outputs[0].shape, op.execution.recurrent.dk.value_or(0))
         state_port = _declared_abi_port("state", _text(op.quant.state_dtype), state_shape)
         replay = _declared_abi_port("replay", "fp32", state_shape)
@@ -3760,8 +4803,6 @@ def _abi_query(
     elif op.recipe == "draft_d2t_scatter" and len(inputs) == len(outputs) == 1:
         rows, vocab = outputs[0].shape
         draft_vocab = op.execution.speculation.draft_vocab_size.value_or(0)
-        # ScatterNdUpdate over (row, mapped token) coordinates is the
-        # row-major projection of spec_utils.py:324-325's last-axis index_copy_.
         coordinates = (rows * draft_vocab, len(outputs[0].shape))
         var = _declared_abi_port("var", outputs[0].dtype, (rows, vocab))
         indices = _declared_abi_port("indices", "int64", coordinates)
@@ -3781,7 +4822,7 @@ def _abi_query(
                         and (alltoall_payload or len(port.shape) == len(target))), None)
         if payload is not None:
             inputs = (payload,)
-    if (node.semantic_kind in _COLLECTIVES or node.semantic_kind == "engram_broadcast") and (
+    if (node.semantic_kind in _COLLECTIVES or node.semantic_kind in _COLLECTIVE_FAMILY_ALIASES) and (
         len(inputs) == len(outputs) == 1
     ):
         inputs = (replace(inputs[0], role="x", quant_mode="dense"),)
@@ -3819,14 +4860,17 @@ def _abi_query(
         if heads % ranks == 0:
             inputs = (_declared_abi_port("x", op.dtype, (rows * (heads // ranks) * head_width,)),)
             outputs = (_declared_abi_port("y", op.dtype, (rows * heads * head_width,)),)
-    activation_kind = "none"
-    if op.recipe == _GROUPED_SWIGLU_RECIPE:
+    activation_kind = "swiglu" if boundary == "shared_dequant" else "none"
+    if op.recipe == "swiglu_quantize":
+        activation_kind = "swiglu"
+    elif boundary == "grouped_epilogue":
         activation_kind = "swiglu"
         if (op.semantics.present and isinstance(algebra := op.semantics.value, NormPointwiseSemantics)
                 and algebra.activation.clamp_limit.present):
             params = (("swiglu_limit", algebra.activation.clamp_limit.value),)
-    elif node.semantic_kind in {"swiglu", "geglu", "gelu", "silu", "situ", "situglu",
-                               "dequant_swiglu_quant", "grouped_matmul_swiglu_quant"}:
+    elif boundary != "shared_dequant" and node.semantic_kind in {
+        "swiglu", "geglu", "gelu", "silu", "situ", "situglu", "dequant_swiglu_quant", "grouped_matmul_swiglu_quant",
+    }:
         activation_kind = attributes.activation_kind.value_or("none")
     if node.semantic_kind == "swiglu" and activation_kind == "swiglustep":
         abi_id, motif = "_swiglustep_kernel", "swiglustep"
@@ -3853,13 +4897,17 @@ def _abi_query(
         dispatch_quant_mode=attributes.dispatch_quant_mode.value_or(-1),
         shared_experts_per_rank=attributes.shared_experts_per_rank.value_or(0),
         top_k=attributes.top_k.value_or(0), moe_expert_num=attributes.num_experts.value_or(0),
-        qk_rope_head_dim=attributes.qk_rope_head_dim.value_or(0),
+        qk_rope_head_dim=(
+            attributes.qk_rope_head_dim.value_or(_MQSMLA_ROPE_WIDTH)
+            if abi_id in _MQSMLA_ABIS
+            else attributes.qk_rope_head_dim.value_or(0)
+        ),
         mla_variant="latent_mla" if attributes.program_kind.text_or("") in {"indexed_attention", "latent_attention"} else "none",
         sfa_dcp_active=attributes.sfa_dcp_active.value_or(False), pcp_size=graph.parallel.pcp,
-        kv_cache_dtype=graph.checkpoint_quant.cache_state_abi.main_kv_dtype,
+        kv_cache_dtype=graph.checkpoint_quant.cache_state_abi.main_kv_dtype.value,
         has_kpool_indexer=attributes.has_kpool_indexer.value_or(False), dcp_size=graph.parallel.dcp,
         is_act_and_mul=attributes.is_act_and_mul.value_or(False), enabled_stack_passes=frozenset(),
-        stack_or_cann_version=_release(snapshot).raw_version,
+        stack_or_cann_version=StackReleasePin.IDEAL_TARGET.value if ideal else _release(snapshot).raw_version,
     ))
 
 
@@ -3879,31 +4927,258 @@ def _declared_work(op: OpSpec) -> ResourceWorkTerms:
     )
 
 
+def _bind_matrix_scale_ports(
+    op: OpSpec, spec: LeafKernelSpec, ports: tuple[TensorPortContract, ...], inputs: _Values,
+) -> tuple[TensorPortContract, ...]:
+    if not isinstance(spec, MatrixKernelSpec):
+        return ports
+    dtype = spec.weight_scale_format
+    if not spec.m or not spec.n or not spec.k:
+        return ports
+    if any(port.port_name in {"weight_scale", "weight_scales", "scale_b", "x2_scale", "antiquant_scale"} for port in ports):
+        return ports
+    block = op.precision_abi.value.weight_block if op.precision_abi.present else ()
+    if spec.grouped.present and any(
+        port.port_name.startswith("weight_slice")
+        or (port.port_name == "weight" and len(port.logical_shape) == len(value["storage_shape"]) == 3
+            and port.logical_shape[0] < value["storage_shape"][0])
+        for port, value in zip(ports, inputs, strict=True)
+    ):
+        return _bind_sliced_weight_scales(ports, inputs, spec, dtype, block)
+    if len(block) == 2 and block[0] > 1 and dtype in {"bf16", "fp16", "fp32", "e8m0", "fp8_e8m0", "ue8m0"}:
+        return _bind_block_weight_scales(ports, spec, dtype, (block[0], block[1]))
+    if dtype not in {"bf16", "fp16", "fp32"}:
+        return ports
+    epilogue = spec.mx_quant
+    group = epilogue.value.weight_scale_group_size if epilogue.present else 0
+    if spec.dtype_b == "int4" and op.precision_abi.present and op.precision_abi.value.weight_block:
+        group = op.precision_abi.value.weight_block[-1]
+    banks = op.execution.lowering.matrix_groups.value_or(1)
+    result = []
+    for port in ports:
+        if port.port_name == "weight" and not port.scale_dtype:
+            experts = port.logical_shape[:-2] or ((banks,) if banks > 1 else ())
+            slots = 2 if op.quant.int8_weight_metadata.text_or("") == "scale_offset" else 1
+            shape = (*experts, spec.n, ceil(spec.k / group) if group else slots)
+            scales = ScalePlane(
+                "per_channel_fp32", parse_dtype_code(dtype), "scale_offset" if slots > 1 and not group else "",
+                shape, ceil(prod(shape) * dtype_bytes(dtype)), group,
+            )
+            port = replace(port, scales=scales)
+        result.append(port)
+    return tuple(result)
+
+
+def _bind_sliced_weight_scales(
+    ports: tuple[TensorPortContract, ...], inputs: _Values, spec: MatrixKernelSpec, dtype: str,
+    block: tuple[int, ...],
+) -> tuple[TensorPortContract, ...]:
+    packed = dtype in {"e8m0", "fp8_e8m0", "ue8m0"}
+    if not packed and dtype not in {"bf16", "fp16", "fp32"}:
+        return ports
+    block_rows, group = block if len(block) == 2 and (block != (1, 1) or spec.dtype_b == "int4") else (
+        1, _MX_SCALE_DEFAULT_GROUP if packed else spec.k,
+    )
+    groups = ceil(spec.k / group)
+    if packed:
+        groups = ceil(groups / _MX_SCALE_PACK) * _MX_SCALE_PACK
+    kind: ScalePlaneKind = "e8m0_block1x32" if packed else "per_channel_fp32"
+    result = []
+    for port, value in zip(ports, inputs, strict=True):
+        if (port.port_name == "weight" or port.port_name.startswith("weight_slice")) and not port.scale_dtype:
+            count, columns, reduction = port.logical_shape
+            layout = value["layout"]
+            _, full_columns, _ = value["storage_shape"]
+            bank_size = full_columns * reduction
+            start = layout["offset"] // bank_size
+            stride = layout["strides"][0] // bank_size
+            shape = count, ceil(columns / block_rows), groups
+            port = replace(port, scales=ScalePlane(
+                kind, parse_dtype_code(dtype), "block2d", shape, ceil(prod(shape) * dtype_bytes(dtype)), group,
+                expert_banks=tuple(range(start, start + count * stride, stride)),
+            ))
+        result.append(port)
+    return tuple(result)
+
+
+def _bind_block_weight_scales(
+    ports: tuple[TensorPortContract, ...], spec: MatrixKernelSpec, dtype: str, block: tuple[int, int],
+) -> tuple[TensorPortContract, ...]:
+    block_rows, block_cols = block
+    kind: ScalePlaneKind = "e8m0_block1x32" if dtype in {"e8m0", "fp8_e8m0", "ue8m0"} else "per_channel_fp32"
+    groups = ceil(spec.k / block_cols)
+    if kind == "e8m0_block1x32":
+        groups = ceil(groups / _MX_SCALE_PACK) * _MX_SCALE_PACK
+    dtype_code = parse_dtype_code(dtype)
+    return tuple(
+        replace(port, scales=ScalePlane(
+            kind, dtype_code, "block2d",
+            (blocks := (*port.logical_shape[:-2], ceil(spec.n / block_rows), groups)),
+            ceil(prod(blocks) * dtype_bytes(dtype)), block_cols,
+        )) if port.port_name == "weight" and not port.scale_dtype else port
+        for port in ports
+    )
+
+
+_FUSED_MOE_MX_SCALE_GROUP = 32
+_FUSED_MOE_MSD_SCALE_GROUP = 128
+_MLA_PROLOG_FP8_BLOCK = 128
+_MLA_PROLOG_FP8_WEIGHT_MODE = 4
+
+
+def _fused_expert_scale_ports(
+    op: OpSpec, spec: LeafKernelSpec, quant: LayerQuantBinding, layer: LayerPlan | None,
+) -> tuple[TensorPortContract, ...]:
+    if (not op.contraction_members or not isinstance(spec, MoeDispatchKernelSpec)
+            or spec.stage != "fused_dispatch_ffn_combine" or layer is None):
+        return ()
+    geometry = op.execution.moe.megamoe_geometry.value
+    tokens, width, intermediate = round(spec.tokens), spec.hidden_size, spec.intermediate_size
+    routing = spec.routing.value
+    rows, active_banks = routing.local_received_tokens, routing.active_experts_per_rank
+    mx = spec.fused_mc2_mode != 1 and spec.dispatch_dtype != "int8"
+    if not mx and spec.dispatch_dtype in {"bf16", "fp16"}:
+        return ()
+    result = []
+
+    def plane(name: str, payload_dtype: str, records: int, columns: int, group: int, *, weight: bool) -> None:
+        if not records or not columns:
+            return
+        payload_shape = (records, columns)
+        shape: tuple[int, ...]
+        if mx:
+            groups = ceil(columns / _FUSED_MOE_MX_SCALE_GROUP)
+            shape = records, ceil(groups / 2), 2
+            scale = ScalePlane("e8m0_block1x32", DTypeCode.FP8_E8M0, "", shape, prod(shape), _FUSED_MOE_MX_SCALE_GROUP)
+        else:
+            shape = (records, ceil(columns / group)) if group else (records,)
+            kind: ScalePlaneKind = "per_channel_fp32" if weight else "per_token_fp32"
+            scale = ScalePlane(kind, DTypeCode.FP32, "", shape, ceil(prod(shape) * dtype_bytes("fp32")), group)
+        payload_bytes = ceil(prod(payload_shape) * dtype_bytes(payload_dtype))
+        result.append(TensorPortContract(
+            name, "ND", parse_dtype_code(payload_dtype), payload_shape, payload_shape, payload_bytes, payload_bytes,
+            scales=scale, onchip_ub_resident=True,
+        ))
+
+    dtype = canonical_format(quant.ffn_routed_weight)
+    input_dtype = "fp8_e4m3" if mx else spec.dispatch_dtype
+    up_cols = intermediate if op.execution.pointwise.activation.text_or("") in {"gelu", "gelu_tanh"} and not mx else 2 * intermediate
+    down_cols = _gmm2_width_for_fused_moe(op, intermediate)
+    up_group = _FUSED_MOE_MSD_SCALE_GROUP if geometry.gmm1_msd_w4a8 else 0
+    down_group = _FUSED_MOE_MSD_SCALE_GROUP if geometry.gmm2_msd_w4a8 else 0
+    plane("weight1", dtype, active_banks * up_cols, width, up_group, weight=True)
+    plane("weight2", dtype, active_banks * width, down_cols, down_group, weight=True)
+    plane("dispatch_source", input_dtype, tokens * spec.top_k, width, 0, weight=False)
+    plane("dispatch_received", input_dtype, rows, width, 0, weight=False)
+    plane("down_activation", input_dtype, rows, down_cols, 0, weight=False)
+    if shared := geometry.shared_intermediate:
+        shared_dtype = canonical_format(quant.ffn_shared_weight)
+        plane("shared_weight1", shared_dtype, 2 * shared, width, 0, weight=True)
+        plane("shared_weight2", shared_dtype, width, shared, 0, weight=True)
+        plane("shared_activation", input_dtype, tokens, width, 0, weight=False)
+        plane("shared_down_activation", input_dtype, tokens, shared, 0, weight=False)
+    return tuple(result)
+
+
+def _gmm2_width_for_fused_moe(op: OpSpec, intermediate: int) -> int:
+    level = op.execution.moe.megamoe_geometry.value.base.effective_enable_fused_mc2.value
+    ungated = op.execution.pointwise.activation.text_or("") in {"gelu", "gelu_tanh"}
+    return 2 * intermediate if ungated and level != 1 else intermediate
+
+
+def _prolog_scale_ports(
+    spec: LeafKernelSpec, query: AbiQueryKey | None,
+) -> tuple[TensorPortContract, ...]:
+    if not isinstance(spec, AttentionKernelSpec) or not spec.prolog.present or query is None:
+        return ()
+    prolog = spec.prolog.value
+    result = []
+    for operand in query.operands:
+        if operand.role not in {"weight_dq", "weight_dkv_kr", "weight_uq_qr"} or len(operand.shape) != 2:
+            continue
+        reduced, columns = operand.shape
+        dtype = "fp8_e4m3" if operand.dtype == "fp8_e4m3fn" else canonical_format(operand.dtype)
+        payload = ceil(reduced * columns * dtype_bytes(dtype))
+        pack = ""
+        group = 0
+        shape = operand.scale_shape
+        scale_dtype_code: DTypeCode | Literal[""] = (
+            "" if operand.scale_dtype in {"", "none"} else parse_dtype_code(operand.scale_dtype)
+        )
+        if prolog.weight_quant_mode == _MLA_PROLOG_FP8_WEIGHT_MODE:
+            group = _MLA_PROLOG_FP8_BLOCK
+            pack = "block2d"
+            shape = ceil(columns / group), ceil(reduced / group)
+            scale_dtype_code = DTypeCode.FP32
+        elif operand.group_shape:
+            group = operand.group_shape[-1]
+        scale_bytes = ceil(prod(shape) * dtype_bytes(scale_dtype_code)) if shape and scale_dtype_code else 0
+        kind: ScalePlaneKind = "none"
+        if scale_bytes:
+            kind = "e8m0_block1x32" if scale_dtype_code is DTypeCode.FP8_E8M0 else "per_channel_fp32"
+        result.append(TensorPortContract(
+            operand.role, "NZ", parse_dtype_code(dtype), (columns, reduced), (columns, reduced), payload, payload,
+            scales=ScalePlane(kind, scale_dtype_code, pack, shape, scale_bytes, group),
+        ))
+    if not prolog.emit_query_norm_out and (spec.query_dtype == "int8"
+                                          or prolog.weight_quant_mode == _MLA_PROLOG_FP8_WEIGHT_MODE):
+        rows, width = spec.query_tokens, prolog.q_lora_rank
+        group = width if spec.query_dtype == "int8" else _MLA_PROLOG_FP8_BLOCK
+        scale_shape = (rows, ceil(width / group))
+        payload = ceil(rows * width * dtype_bytes(spec.query_dtype))
+        result.append(TensorPortContract(
+            "query_norm_out", "ND", parse_dtype_code(spec.query_dtype), (rows, width), (rows, width), payload, payload,
+            scales=ScalePlane("per_token_fp32", DTypeCode.FP32, "", scale_shape,
+                              ceil(prod(scale_shape) * dtype_bytes("fp32")), group),
+            onchip_ub_resident=True,
+        ))
+    return tuple(result)
+
+
 def _is_vision_op(op: OpSpec) -> bool:
     return op.op_id.rsplit(":", 1)[-1].startswith("vision.")
 
 
-def _occurrence_quant(op: OpSpec, layer_bindings: Mapping[int, LayerQuantBinding], case: Case) -> LayerQuantBinding:
+def _occurrence_quant(
+    op: OpSpec,
+    layer_bindings: Mapping[int, LayerQuantBinding],
+    case: Case,
+    *,
+    draft: DraftSpec | None = None,
+    layer: LayerPlan | None = None,
+) -> LayerQuantBinding:
     if op.layer != -1 and not op.phase.startswith("draft") and not _is_vision_op(op):
         if op.layer not in layer_bindings:
             raise ModelingError(f"layer_quant_binding_required:{op.op_id}:{op.layer}")
         return layer_bindings[op.layer]
     precision = op.precision_abi.value if op.precision_abi.present else None
-    activation = precision.input_dtype if precision else op.dtype or case.model.activation_dtype
-    weight = (precision.weight_dtype if precision else "") or activation
+    if (
+        precision is None
+        and op.phase.startswith("draft")
+        and draft is not None
+        and case.model.quant.present
+    ):
+        dq = draft_quant(case.model, draft)
+        if layer is not None:
+            dq = apply_layer_quant_override(dq, layer)
+        qkv_cat, out_cat = ("mla", "mla.o") if (layer is not None and layer.attention == "mla") else ("attn.qkv", "attn.o")
+        qkv_act = parse_dtype_code(dq.for_category(qkv_cat).activation_format)
+        routed_act = parse_dtype_code(dq.for_category("routed_expert").activation_format)
+        qkv_weight = dq.format_for(qkv_cat)
+        out_weight = dq.format_for(out_cat)
+        routed_weight = dq.format_for("routed_expert")
+        shared_weight = dq.format_for("shared_expert")
+        routed_slot = Slot.of(routed_act) if layer is not None and layer.num_experts and routed_act != qkv_act else EMPTY_SLOT
+        return LayerQuantBinding(
+            op.layer, qkv_weight, out_weight, routed_weight, shared_weight,
+            qkv_act, "stack_default", EMPTY_SLOT, routed_activation_dtype=routed_slot,
+        )
+    activation = parse_dtype_code(precision.input_dtype if precision else op.dtype or case.model.activation_dtype)
+    weight = (precision.weight_dtype if precision else "") or activation.value
     return LayerQuantBinding(op.layer, weight, weight, weight, weight, activation, "stack_default")
 
 
 _AFFINE_VIEW_FAMILIES = frozenset({"slice_view", "tensor_view"})
-_QKV_AFFINE_ABIS = frozenset({
-    "split_qkv_rmsnorm_rope_kernel", "split_qkv_rmsnorm_rope_simt_kernel", "split_qkv_rmsnorm_mrope_kernel",
-})
-_CAST_ABSORBING_ABIS = frozenset({
-    cann_symbols.QuantBatchMatmulV3, cann_symbols.AddRmsNormDynamicQuant,
-    cann_symbols.AddRmsNormDynamicQuantV2,
-})
-
-
 @dataclass(frozen=True, slots=True)
 class _AffineAbsorber:
     op_id: str
@@ -3925,7 +5200,8 @@ def _affine_glue(
         return None
     if not source.present and view:
         if op.layout.strip().lower() == "strided":
-            src, dst = _abi_dtype(inputs[0]["dtype"]), _abi_dtype(outputs[0]["dtype"])
+            src = parse_dtype_code(_abi_dtype(inputs[0]["dtype"]))
+            dst = parse_dtype_code(_abi_dtype(outputs[0]["dtype"]))
             return MaterializeGlueOpWitness(
                 "Slice" if src == dst else "Cast", src, dst, "declared_strided_view",
             )
@@ -3933,7 +5209,8 @@ def _affine_glue(
 
     parent, = inputs
     producer = parent.get("layout")
-    src_dtype, dst_dtype = _abi_dtype(parent["dtype"]), _abi_dtype(outputs[0]["dtype"])
+    src_dtype = parse_dtype_code(_abi_dtype(parent["dtype"]))
+    dst_dtype = parse_dtype_code(_abi_dtype(outputs[0]["dtype"]))
     if producer is None or (not source.present and src_dtype == dst_dtype):
         return None
     bits = int(8 * dtype_bytes(src_dtype))
@@ -3973,7 +5250,7 @@ def _affine_glue(
         tuple(stride * bits for stride in strides), bits, src_dtype,
     )
     conversion = "Slice" if src_dtype == dst_dtype else "Cast"
-    accepted = _QKV_AFFINE_ABIS if conversion == "Slice" else _CAST_ABSORBING_ABIS
+    accepted = QKV_AFFINE_ABIS if conversion == "Slice" else CAST_ABSORBING_ABIS
     fused_owner = absorber.op_id if absorber is not None and absorber.abi_symbol in accepted else ""
     return legalize_affine_edge(layout, auth, ConsumerPortContract(
         op.op_id, "src", dst_dtype, alignment, absorbed_by_fused_op_id=fused_owner,
@@ -3991,7 +5268,7 @@ def _affine_fusion_owners(
         fusion = op.execution.fusion
         for boundary in (*fusion.fusion_boundary.entries, *fusion.transform_boundary.entries):
             native = domain_id_text(boundary.native)
-            if native not in _QKV_AFFINE_ABIS | _CAST_ABSORBING_ABIS:
+            if native not in QKV_AFFINE_ABIS | CAST_ABSORBING_ABIS:
                 continue
             operands = frozenset(edges[op.op_id][0])
             for source in boundary.replaced_occurrences:
@@ -4039,33 +5316,6 @@ def _rank_affine_edges(
     return frozenset(aliases), glue, {owner: tuple(witnesses) for owner, witnesses in absorbed.items()}
 
 
-def _executable_edges(
-    ops: tuple[OpSpec, ...], edges: Mapping[str, _Edges], aliases: frozenset[str],
-    affine_glue: Mapping[str, MaterializeGlueOpWitness],
-) -> dict[str, _Edges]:
-    """Contract structural boundaries before executable ABI admission."""
-    structural = {
-        op.op_id for op in ops
-        if op.family == "barrier" or op.op_id in aliases
-        or (op.op_id not in affine_glue and is_zero_kernel_view(op))
-        or (op.family == "engram_broadcast" and op.sharding.group_axis == Slot.of(AxisName("local")))
-    }
-    contracted: dict[str, tuple[str, ...]] = {}
-    for op in ops:
-        if op.op_id in structural:
-            parents = (*edges[op.op_id][0], *edges[op.op_id][1])
-            contracted[op.op_id] = tuple(dict.fromkeys(
-                (producer for dep in parents for producer in contracted.get(dep, (dep,))), True,
-            ))
-    def expand(plane: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(dict.fromkeys((producer for dep in plane for producer in contracted.get(dep, (dep,))), True))
-
-    return {
-        op.op_id: (expand(edges[op.op_id][0]), expand(edges[op.op_id][1]))
-        for op in ops if op.op_id not in structural
-    }
-
-
 @dataclass(frozen=True, slots=True)
 class _RankInputs:
     values: _ValuesById
@@ -4076,44 +5326,74 @@ class _RankInputs:
     replay_scope: str
     affine_glue: Mapping[str, MaterializeGlueOpWitness]
     absorbed_conversions: Mapping[str, tuple[AbsorbedByFusedKernelWitness, ...]]
+    affine: AffineRankRewrite
 
 
 def _rank_inputs(entry: RankOps) -> _RankInputs:
     ops = entry.ops
     by_id = {op.op_id: op for op in ops}
     values = {op.op_id: _produced(op, by_id) for op in ops}
+    for op in ops:
+        if op.recipe == "paired_mla_pool_input":
+            values[op.op_id][0]["alias_of"] = op.ports.alias_of.value.value
     streams = dict.fromkeys(("main", *(op.stream or "main" for op in ops)), True)
     stream_ids = {stream: index for index, stream in enumerate(streams)}
     edges = {op.op_id: _ordered_edges(op, by_id) for op in ops}
     aliases, affine_glue, absorbed = _rank_affine_edges(ops, by_id, values, edges)
-    executable_edges = _executable_edges(ops, edges, aliases, affine_glue)
+    affine = prepare_affine_ports(entry, by_id, values, edges, _inputs, aliases, affine_glue)
+    ops = affine.ops
+    executable = executable_edges(ops, edges, aliases, affine_glue)
     overlaps = _stream_links(
-        tuple(op for op in ops if op.op_id in executable_edges), executable_edges, stream_ids, entry.replica,
+        tuple(op for op in ops if op.op_id in executable), executable, stream_ids, entry.replica,
     )
     replay_scope = next(
         (scope for op in ops if (scope := op.capture_replay.graph_replay_scope.text_or(""))),
         "none",
     )
-    return _RankInputs(values, edges, executable_edges, stream_ids, overlaps, replay_scope, affine_glue, absorbed)
+    return _RankInputs(values, edges, executable, stream_ids, overlaps, replay_scope, affine_glue, absorbed, affine)
+
+
+def _structural_aliases(
+    entry: RankOps, prepared: _RankInputs, topology: Topology,
+) -> Iterator[StructuralAliasWitness]:
+    by_id = {op.op_id: op for op in prepared.affine.ops}
+    for op in entry.ops:
+        if op.op_id in prepared.executable_edges or op.ports.materialized.value_or(False):
+            continue
+        deps = prepared.edges[op.op_id][0]
+        inputs = prepared.affine.inputs.get(op.op_id)
+        if inputs is None:
+            inputs = _inputs(op, deps, prepared.values, by_id)
+        if len(inputs) != 1:
+            continue
+        operand, = inputs
+        parent = by_id.get(operand["producer"])
+        if parent is None:
+            continue
+        owner = topology.ranks(entry.replica, op.stage)[0]
+        producer_die = topology.ranks(entry.replica, parent.stage)[0]
+        for port in _ports(prepared.values[op.op_id]):
+            yield StructuralAliasWitness(
+                (entry.replica, op.stage, owner, op.op_id),
+                (entry.replica, parent.stage, producer_die, parent.op_id),
+                str(operand["output"]), port.port_name, port.payload_bytes,
+                source_output_address_runs(op, port.port_name, port.logical_shape, port.dtype, port.payload_bytes),
+                parse_dtype_code(port.dtype), port.logical_shape,
+            )
 
 
 _WEIGHTED_NORMS = frozenset({"rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant"})
 _PERSISTENT_PORT_ROLES = MappingProxyType({
-    "weight": "embedding_weight", "gamma": "norm_gamma",
-    "key_cache": "kv_cache", "value_cache": "kv_cache", "cos_sin_table": "rope_coefficients",
+    "weight": "embedding_weight", "gamma": "norm_gamma", "k": "kv_cache", "k_descale": "kv_cache",
+    "key_cache": "kv_cache", "value_cache": "kv_cache", "scale_cache": "kv_cache", "cos_sin_table": "rope_coefficients",
 })
+_PAIRED_MLA_BUFFER_PREFIX = "paired_mla_pool:"
 
 
-def _bound_operand(
-    name: str, dtype: str, shape: tuple[int, ...], *,
-    producer: str = "", output: str = "", layout: str = "ND",
-    storage_shape: tuple[int, ...] | None = None,
-) -> LoweringValue:
-    return {
-        **typed_value(producer=producer, dtype=dtype, shape=shape, storage_shape=storage_shape,
-                      output=output or name, role="input", source="physical_operand", layout_name=layout),
-        "consumer_field": name,
-    }
+def _persistent_port_role(port_name: str, producer: str, rank: int) -> str | None:
+    if producer.startswith(f"r{rank}:{_PAIRED_MLA_BUFFER_PREFIX}") and port_name in {"src", "k_cache", "ckv_cache"}:
+        return "kv_cache"
+    return _PERSISTENT_PORT_ROLES.get(port_name)
 
 
 def _value_cache_source(
@@ -4138,7 +5418,14 @@ def _value_cache_source(
         named = next((value for value in available if value["output"] in {"value", "v"}), None)
         if named is not None:
             return named
-        if by_id[producer].family == "qkv_projection" and available:
+        source = by_id[producer]
+        packed_qkv = source.family == "qkv_projection" or (
+            source.family in _AGMM_KINDS and any(
+                origin.family.present and origin.family.value.value == "qkv_projection"
+                for origin in source.execution.fusion.fused_origin_scopes
+            )
+        )
+        if packed_qkv and available:
             return available[0]
         pending.extend(reversed(edges[producer][0]))
     raise ModelingError(f"cache_write_value_producer_required:{op.op_id}")
@@ -4153,23 +5440,27 @@ def _cache_write_operands(
     rows = op.local_shape[0]
     kind = op.execution.attention.cache_kind.text_or("")
     if not planes:
-        if (kind not in {"mla", "latent", "swa", "index_store"} and op.recipe != "draft_context_kv_scatter"
-                or not rows or not op.mte3_bytes):
+        if (kind not in {"mla", "latent", "swa", "index_store", "index_scale_store"} and op.recipe != "draft_context_kv_scatter"
+                or not rows or (not op.mte3_bytes and kind not in {"index_store", "index_scale_store"})):
             return inputs
-        # MLA latent and index stores allocate a single packed row.
-        width = ceil(op.mte3_bytes / (rows * dtype_bytes(op.dtype)))
+        width = (
+            ceil(op.mte3_bytes / (rows * dtype_bytes(op.dtype)))
+            if op.mte3_bytes else max(1, prod(op.local_shape[1:]))
+        )
         planes = (("key", 1, width, op.dtype),)
     cache = graph.checkpoint_quant.cache_state_abi
     block = cache.kv_block_size_tokens
     blocks = sum(ceil((view.context + view.logical_q_len) / block) for view in requests if not view.padding)
     blocks = max(1, blocks, ceil(rows / block))
+    if kind in {"index_store", "index_scale_store"} and cache.kv_pool_num_blocks.value_or(0) > 0:
+        blocks = cache.kv_pool_num_blocks.value
     view = op.ports.kv_ports
     sources: _Values = (inputs[0],)
     if len(planes) == 2:
         sources += (_value_cache_source(op, inputs, by_id, prepared.values, prepared.edges),)
     prefix = "draft." if op.phase.startswith("draft") else ""
-    if kind == "index_store" or (op.family == "kv_cache_write" and not view):
-        prefix += "index."
+    if kind in {"index_store", "index_scale_store"} or (op.family == "kv_cache_write" and not view):
+        prefix += "index.scale." if kind == "index_scale_store" else "index."
     payloads: list[LoweringValue] = list(inputs) if len(planes) == 1 else []
     destinations: list[LoweringValue] = []
     for (role, heads, width, dtype), source in zip(planes, sources, strict=True):
@@ -4192,8 +5483,6 @@ def _cache_write_operands(
             name, dtype, state_shape, producer=f"r{rank}:{prefix}l{op.layer}.{name}",
             layout=layout, storage_shape=storage,
         ))
-    # Explicit index writers declare their ABI integer width. The packed
-    # latent adapter uses 64-bit slots; GQA uses the 32-bit step map.
     slot = op.quant.slot_dtype
     slot_dtype = _text(slot, "int64" if len(planes) == 1 else "int32")
     slots = _bound_operand("slot_mapping", slot_dtype, (rows,))
@@ -4205,25 +5494,120 @@ def _is_norm_gamma_shift(op: OpSpec) -> bool:
             and op.quant.weight_offset.value_or(0.0) != 0.0)
 
 
+_ATTN_RES_INPUTS = ("prefix_sum", "addend", "block_residual", "proj_weight", "norm_weight", "output_norm_weight")
+
+
+def _declared_native_inputs(
+    op: OpSpec, declaration: NativeCallDeclaration, inputs: _Values, by_id: _RankOpsById, values: _ValuesById,
+    *, rank: int,
+) -> _Values:
+    positional = len(inputs) == len(declaration.inputs) and not any(port.producer.present for port in declaration.inputs)
+    native_operands: list[LoweringValue] = []
+    for index, geometry in enumerate(declaration.inputs):
+        port = _native_tensor_port(geometry, op.dtype)
+        producer = _text(geometry.producer)
+        output = _text(geometry.producer_port)
+        if producer and producer in values:
+            source = next((value for value in values[producer]
+                           if not output or value["output"] == output), None)
+            if source is None:
+                raise ModelingError(f"native_operand_producer_port_missing:{op.op_id}:{producer}:{output}")
+        elif producer:
+            source = next((value for value in inputs if value["producer"] in by_id
+                           and producer in by_id[value["producer"]].contraction_source_ids), None)
+            if source is None:
+                raise ModelingError(f"native_operand_producer_missing:{op.op_id}:{producer}")
+        else:
+            source = next((value for value in inputs if (
+                ("consumer_field" in value and value["consumer_field"] == port.role)
+                or value["output"] == port.role
+            )), inputs[index] if positional else None)
+        dtype, shape = port.dtype, port.shape
+        if source is not None:
+            producer, output = source["producer"], str(source["output"])
+            if _abi_dtype(source["dtype"]) != dtype and geometry.producer_port.present:
+                # Native byte views retain the producer's storage type on the physical edge.
+                storage_shape = tuple(source["storage_shape"])
+                if prod(storage_shape) * dtype_bytes(source["dtype"]) != prod(shape) * dtype_bytes(dtype):
+                    raise ModelingError(f"native_operand_view_size_mismatch:{op.op_id}:{port.role}")
+                dtype, shape = source["dtype"], storage_shape
+        elif not producer and op.family == "indexer_quant_cache" and port.role in {"key_cache", "scale_cache"}:
+            prefix = "draft." if op.phase.startswith("draft") else ""
+            prefix += "index.scale." if port.role == "scale_cache" else "index."
+            producer = f"r{rank}:{prefix}l{op.layer}.{port.role}"
+            output = port.role
+        native_operands.append(_bound_operand(port.role, dtype, shape, layout=port.layout,
+                                              producer=producer, output=output))
+    return tuple(native_operands)
+
+
 def _physical_inputs(
     op: OpSpec, inputs: _Values, graph: LogicalModelGraph,
     rank: int, vocab_size: int, hidden_size: int, requests: tuple[RequestView, ...],
-    by_id: _RankOpsById, prepared: _RankInputs,
+    by_id: _RankOpsById, prepared: _RankInputs, *, embedding_tp: int, ideal: bool,
 ) -> _Values:
-    if op.recipe == HC_PRE_FUSED:
-        spec = _kernels(op).hyper_connection.value
-        params = spec.mhc.value
-        residual, = inputs
+    if op.recipe == "attn_res_fwd":
+        geometry = {port.port.value: port for port in op.ports.tensor_inputs}
+        operands: list[LoweringValue] = []
+        for role in _ATTN_RES_INPUTS:
+            port = geometry.get(role)
+            if port is None or not port.shape.present:
+                continue
+            source_id = port.producer.value.value if port.producer.present else ""
+            source_port = port.producer_port.value.value if port.producer_port.present else ""
+            if source_id and source_id not in by_id:
+                resolved = next((
+                    value for value in inputs
+                    if (parent := by_id.get(value["producer"])) is not None
+                    and source_id in parent.contraction_source_ids
+                ), None)
+                if resolved is None:
+                    raise ModelingError(f"attn_res_operand_producer_missing:{op.op_id}:{role}:{source_id}")
+                source_id, source_port = resolved["producer"], str(resolved["output"])
+            if source_id and not source_port:
+                source_op = by_id[source_id]
+                source_port = ("prefix_out" if role == "prefix_sum" and source_op.recipe == "attn_res_fwd"
+                               else str(prepared.values[source_id][0]["output"]))
+            operands.append(_bound_operand(
+                role, port.dtype.value_or(DTypeCode(op.dtype)).value, port.shape.value,
+                producer=source_id, output=source_port,
+            ))
+        return tuple(operands)
+    if _text(op.execution.lowering.native_kind) == cann_symbols.KvRmsNormRopeCacheV2:
+        inputs_by_role = {field: value for value in inputs if (field := value.get("consumer_field")) is not None}
+        rope, latent = (inputs_by_role[name] for name in ("k_cache", "ckv_cache"))
+        projection = next(value for value in inputs if value["producer"].endswith(".kv_a"))
+        rows = op.local_shape[0]
+        latent_width, rope_width = latent["logical_shape"][-1], rope["logical_shape"][-1]
+        model_input = _bound_operand("kv", op.dtype, (rows, 1, 1, latent_width + rope_width),
+                                     producer=projection["producer"], output=str(projection["output"]))
+        plane_inputs = []
+        for plane in (rope, latent):
+            anchor = by_id[plane["producer"]]
+            plane_inputs.append(
+                {**plane, "producer": f"r{rank}:{_PAIRED_MLA_BUFFER_PREFIX}{anchor.ports.alias_of.value.value}"}
+                if anchor.recipe == "paired_mla_pool_input" else plane
+            )
+        coeff_shape = (rows, 1, 1, rope_width)
         return (
-            {**residual, "consumer_field": "x"},
-            _bound_operand("hc_fn", "fp32", (params.n_mix, params.hc_mult * spec.hidden_size)),
-            _bound_operand("hc_scale", "fp32", (HC_SCALE_PARAMETERS,)),
-            _bound_operand("hc_base", "fp32", (params.n_mix,)),
+            model_input,
+            _bound_operand("gamma", op.dtype, (latent_width,),
+                           producer=f"r{rank}:{projection['producer'].removesuffix('.kv_a')}.kv_norm.gamma"),
+            _bound_operand("cos", op.dtype, coeff_shape),
+            _bound_operand("sin", op.dtype, coeff_shape),
+            _bound_operand("index", "int64", (rows,)),
+            *plane_inputs,
         )
-    if op.recipe == HC_POST_FUSED:
-        return tuple({**value, "consumer_field": role} for value, role in
-                     zip(inputs, ("x", "residual", "post", "comb"), strict=True))
-    if op.recipe == _GROUPED_SWIGLU_RECIPE:
+    if (indexer := _kernels(op).sparse_indexer).present and indexer.value.quant_v2_reduction.present:
+        return bind_indexer_v2_operands(op, inputs, prepared.values, rank)
+    if op.recipe in HC_RECIPES or op.recipe == "hc_silu":
+        return hc_physical_inputs(op, inputs, by_id, rank=rank)
+    boundary = swiglu_boundary(op).text_or()
+    if boundary == "shared_dequant":
+        return shared_swiglu_inputs(op, inputs)
+    if boundary == "shared_accumulator":
+        return shared_gate_inputs(op, inputs)
+    if boundary == "grouped_epilogue":
         return tuple({**value, "layout_name": "FRACTAL_NZ"} if value["role"] == "weight" else value
                      for value in inputs)
     if op.phase == "decode" and _semantic_kind(op) == "attention":
@@ -4233,16 +5617,31 @@ def _physical_inputs(
             and producer.family == "cache_store" else value
             for value in inputs
         )
+    if op.recipe == "quant_lightning_indexer":
+        prefix = "draft." if op.phase.startswith("draft") else ""
+        inputs = tuple(
+            {
+                **value,
+                "producer": f"r{rank}:{prefix}{'index.scale.' if value['output'] == 'scale_cache' else 'index.'}l{op.layer}.{value['output']}",
+            }
+            if value["output"] in {"key_cache", "scale_cache"}
+            and (producer := by_id.get(value["producer"])) is not None
+            and producer.family == "indexer_quant_cache"
+            else value
+            for value in inputs
+        )
     if op.family == "embedding":
         width = op.local_shape[-1] if len(op.local_shape) > 1 else hidden_size
         rows = prod(op.local_shape) // width
-        vocab = vocab_parallel_rows(vocab_size, 1 if op.sharding.replicated.value_or(False) else graph.parallel.tp)
+        vocab = vocab_parallel_rows(vocab_size, 1 if op.sharding.replicated.value_or(False) else embedding_tp)
         buffer_id = (f"r{rank}:embedding_weight" if op.recipe == "embedding"
                      else f"r{rank}:{op.op_id}.embedding_weight")
         ids = next((value for value in inputs if value["dtype"] in {"int32", "int64"}), None)
-        token_ids = (_bound_operand("token_ids", "int32", (rows,)) if ids is None
+        token_ids = (_bound_operand("token_ids", "int64", (rows,)) if ids is None
                      else {**ids, "consumer_field": "token_ids"})
-        return token_ids, _bound_operand("weight", op.dtype, (vocab, width), producer=buffer_id)
+        return _bound_operand("weight", op.dtype, (vocab, width), producer=buffer_id), token_ids
+    if op.recipe == "vocab_embedding_mask":
+        return (*inputs, _bound_operand("mask", "bool", (op.local_shape[0], 1)))
     if _is_norm_gamma_shift(op):
         return (*inputs, _bound_operand(
             "gamma", op.dtype, op.local_shape, producer=f"r{rank}:{op.op_id.removesuffix('.gamma_shift')}.gamma",
@@ -4264,9 +5663,12 @@ def _physical_inputs(
             and not any(value.get("consumer_field", value["output"]) in {"gamma", "weight"} for value in inputs)):
         width = op.execution.pointwise.reduction_width.value_or(op.execution.pointwise.hidden_size.value_or(op.local_shape[-1]))
         dtype = _text(op.quant.norm_parameter_dtype) or _text(op.quant.norm_weight_dtype) or op.dtype
-        return (*inputs, _bound_operand(
+        inputs = (*inputs, _bound_operand(
             "gamma", dtype, (width,), producer=f"r{rank}:{op.op_id}.gamma", output="weight",
         ))
+    native = op.execution.lowering.native_implementation
+    if not ideal and native.present and native.value.abi_id.present and native.value.inputs and native.value.outputs:
+        return _declared_native_inputs(op, native.value, inputs, by_id, prepared.values, rank=rank)
     return _cache_write_operands(op, inputs, graph, rank, requests, by_id, prepared)
 
 
@@ -4274,7 +5676,7 @@ def _local_producer(
     port: TensorPortContract, op: OpSpec, rank: int, by_id: _RankOpsById, prepared: _RankInputs,
 ) -> TensorPortContract:
     producer = port.producer_op_id
-    if not producer or (port.port_name in _PERSISTENT_PORT_ROLES and producer.startswith(f"r{rank}:")):
+    if not producer or (_persistent_port_role(port.port_name, producer, rank) and producer.startswith(f"r{rank}:")):
         return port
     if producer == "analysis_input":
         # Body replay schedules this input externally, without a rank-local launch.
@@ -4314,6 +5716,8 @@ _SPLIT_QKV_SHARED_ABI = "split_qkv_rmsnorm_mrope_kernel"
 _SPLIT_QKV_ROPE_RECIPES = frozenset({
     "split_qkv_rmsnorm_mrope_fused", "split_qkv_rmsnorm_rope_fused",
 })
+_TRITON_ROTARY_ABIS = frozenset({"_triton_rope", "split_qkv_rmsnorm_rope_kernel", _SPLIT_QKV_ROPE_SIMT})
+_VECTOR_TRITON_IDS = frozenset(kernel.value for kernel in VECTOR_TRITON_KERNELS)
 ROPE_PRECOMPUTE_SYMBOL = "precompute_rope_cos_sin_kernel"
 
 
@@ -4323,7 +5727,7 @@ def companion_parent_id(op: PhysicalKernelOp) -> str:
         return op.occurrence_key[-1].removesuffix(".aicpu_comm")
     if op.abi_binding.aclnn_symbol == ROPE_PRECOMPUTE_SYMBOL:
         return op.occurrence_key[-1].removesuffix(".rope_precompute")
-    return op.occurrence_key[-1]
+    return affine_parent_id(op)
 
 
 def _uses_1d_text_rope(model: ModelSpec) -> bool:
@@ -4354,55 +5758,97 @@ def _kernel_companions(
         and kernel.logical_attrs.source_recipe.value_or("") in _SPLIT_QKV_ROPE_RECIPES
     )
     if hw.soc_arch == "A5" and uses_1d_text_rope and is_simt and not is_mrope and isinstance(spec, VectorNormKernelSpec):
-        existing = next((port for port in kernel.input_ports if port.port_name == "cos_sin"), None)
+        existing = next((port for port in kernel.input_ports if port.port_name in ROTARY_COEFFICIENT_PORTS), None)
         rotary = spec.rotary.value if spec.rotary.present else None
         query = next((port for port in kernel.output_ports if port.port_name in {"query", "out_q"}), None)
         width = rotary.rotary_dim if rotary is not None else spec.head_dim or (
             query.logical_shape[-1] if query is not None else spec.width
         )
-        shape = existing.physical_shape if existing is not None else (spec.rows, width)
+        query_rows = prod(query.physical_shape) // rotary.head_dim if query is not None and rotary is not None else spec.rows
+        shape = existing.physical_shape if existing is not None else (query_rows, width)
         dtype = existing.dtype if existing is not None else spec.input_dtype
+        dtype_code = parse_dtype_code(dtype)
         size = ceil(prod(shape) * dtype_bytes(dtype))
         buffer = f"r{rank}:rope_coefficients"
+        companion_id = f"{op_id}.rope_precompute"
+        output_layout = PhysicalTensorLayout(f"{companion_id}.cos_sin_table", shape, shape, "ND", dtype_code, size, size)
+        output_port = TensorPortContract("cos_sin_table", "ND", dtype_code, shape, shape, size, size)
         yield PhysicalKernelOp(
-            (replica, stage, rank, f"{op_id}.rope_precompute"), (), "vector",
+            (replica, stage, rank, companion_id), (), "vector",
             ResolvedAbiCapability(
                 cann_symbols.Cast, ROPE_PRECOMPUTE_SYMBOL, True, EMPTY_SLOT, "triton", abi.binding_origin,
                 EMPTY_SLOT, upstream_source_ref=abi.upstream_source_ref,
+                abi_verification_basis=(
+                    "theoretical_hardware_envelope" if abi.binding_origin == "ideal_hardware_primitive"
+                    else "caller_unverified"
+                ),
+                l1_backend=resolve_l1_backend_kind("triton"),
             ),
-            (PhysicalTensorLayout(buffer, shape, shape, "ND", dtype, size, size),), (),
+            (PhysicalTensorLayout(buffer, shape, shape, "ND", dtype_code, size, size),), (output_layout,),
             VectorNormKernelSpec(variant="elementwise_generic", input_dtype=dtype, output_dtype=dtype),
             0, EMPTY_SLOT, kernel.stream_id, kernel.capture_mode, (), kernel.control_deps,
-            (TensorPortContract("cos_sin_table", "ND", dtype, shape, shape, size, size,
+            (TensorPortContract("cos_sin_table", "ND", dtype_code, shape, shape, size, size,
                                 producer_op_id=buffer, producer_port_name="cos_sin_table"),),
+            (output_port,),
             capture_eligibility=kernel.capture_eligibility,
             semantics=kernel.semantics, logical_attrs=kernel.logical_attrs,
         )
         # The fused leaf already charges coefficient traffic. Precompute carries
         # the resident operand and shares the capture group's replay launch.
-        kernel = replace(kernel, control_deps=(*kernel.control_deps, f"{op_id}.rope_precompute"))
+        kernel = replace(kernel, control_deps=(*kernel.control_deps, companion_id))
+    expansion = resolve_aicpu_kernel_expansion(kernel, hw)
+    if (expansion.companion_kernel and isinstance(spec, CollectiveKernelSpec)
+            and kernel.hccl_group.present and expansion.mode and expansion.collective):
+        group = kernel.hccl_group.value
+        companion_id = f"{op_id}.aicpu_comm"
+        if kernel.stream_overlap.present:
+            overlap = kernel.stream_overlap.value
+            kernel_waits = tuple(w for w in overlap.wait_events if not w.wait_stage)
+            stage_waits = tuple(w for w in overlap.wait_events if w.wait_stage)
+            companion_overlap: Slot[StreamOverlapContract] = Slot.of(
+                replace(overlap, wait_events=kernel_waits, signal_events=()),
+            )
+            primary_overlap: Slot[StreamOverlapContract] = Slot.of(replace(overlap, wait_events=stage_waits))
+        else:
+            companion_overlap = EMPTY_SLOT
+            primary_overlap = EMPTY_SLOT
+        companion_deps = tuple(dict.fromkeys((*kernel.data_deps, *kernel.control_deps)))
+        yield PhysicalKernelOp(
+            (replica, stage, rank, companion_id), (), "aicpu_comm",
+            ResolvedAbiCapability(
+                "aicpu_comm_companion", expansion.companion_kernel, True, EMPTY_SLOT, "hccl",
+                abi.binding_origin, EMPTY_SLOT, upstream_source_ref=abi.upstream_source_ref,
+                abi_verification_basis=(
+                    "theoretical_hardware_envelope" if abi.binding_origin == "ideal_hardware_primitive"
+                    else "caller_unverified"
+                ),
+                hccl_expansion_mode=Slot.of(expansion.mode),
+                device_kernel_expansion=(expansion.companion_kernel,),
+            ),
+            (), (),
+            AicpuCommKernelSpec(
+                collective=expansion.collective, comm_axis=spec.comm_axis,
+                comm_domain=group.group_id, group_ranks=group.ranks,
+                stream_kind="aicpu_comm", payload_bytes=spec.payload_bytes,
+                dtype=spec.dtype, transfers=(),
+                eager_unfold_event_count=expansion.eager_unfold_event_count,
+            ),
+            0, kernel.hccl_group, kernel.stream_id, kernel.capture_mode, (), companion_deps,
+            stream_overlap=companion_overlap, capture_eligibility=kernel.capture_eligibility,
+            semantics=kernel.semantics, logical_attrs=kernel.logical_attrs,
+        )
+        updated_abi = (
+            replace(abi, device_kernel_expansion=(expansion.substitute_primary_kernel,))
+            if expansion.substitute_primary_kernel else abi
+        )
+        kernel = replace(
+            kernel,
+            abi_binding=updated_abi,
+            spec=replace(spec, aicpu_launch_externalized=True),
+            control_deps=(*kernel.control_deps, companion_id),
+            stream_overlap=primary_overlap,
+        )
     yield kernel
-
-
-_AFFINE_GLUE_FAMILIES: Mapping[str, str] = MappingProxyType({
-    "Slice": "slice", "Cast": "cast", "ContiguousTensorMove": "contiguous_tensor_move",
-    "Transpose": "transpose",
-})
-
-
-def _materialize_affine_op(op: OpSpec, glue: MaterializeGlueOpWitness, outputs: _Values) -> OpSpec:
-    """Measure memory work on the selected payload, with a dense destination."""
-    size = prod(outputs[0]["logical_shape"])
-    read, write = size * dtype_bytes(glue.src_dtype), size * dtype_bytes(glue.dst_dtype)
-    family = _AFFINE_GLUE_FAMILIES[glue.kind]
-    quant = op.quant
-    if family == "cast":
-        quant = replace(quant, input_format=Slot.of(op_enums.parse_numeric_format(glue.src_dtype)),
-                        output_format=Slot.of(op_enums.parse_numeric_format(glue.dst_dtype)))
-    return replace(
-        op, family=family, dtype=glue.dst_dtype, quant=quant, vector_ops=size if family == "cast" else 0,
-        mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write,
-    )
 
 
 def _compile_rank(
@@ -4415,8 +5861,9 @@ def _compile_rank(
 ) -> Iterator[PhysicalKernelOp]:
     """[Cohesive-Pipeline] Resolve ABIs and assemble the executable rank plan."""
     quant = graph.checkpoint_quant
+    ideal = policy.stack_id == StackReleasePin.IDEAL_TARGET.value
     nodes = {node.op_id: node for node in logical}
-    ops = entry.ops
+    ops = prepared.affine.ops
     by_id = {op.op_id: op for op in ops}
     draft = None
     if any(op.phase.startswith("draft") for op in ops):
@@ -4434,7 +5881,8 @@ def _compile_rank(
             continue
         glue = prepared.affine_glue.get(op.op_id)
         if glue is not None:
-            op = _materialize_affine_op(op, glue, values[op.op_id])
+            op = materialize_affine_op(op, glue, values[op.op_id])
+        transfer = prepared.affine.transfers.get(op.op_id)
         layers = draft.layer_plans if draft is not None and op.phase.startswith("draft") else case.model.layer_plans
         layer = layers[op.layer] if not _is_vision_op(op) and 0 <= op.layer < len(layers) else None
         attention = op.execution.attention
@@ -4474,7 +5922,9 @@ def _compile_rank(
                            _logical_attributes(op, quant.cache_state_abi),
                            iteration_attention_join_rows=node.logical_attrs.iteration_attention_join_rows,
                        ))
-        inputs, outputs = _inputs(op, edges[op.op_id][0], values, by_id), values[op.op_id]
+        inputs, outputs = prepared.affine.inputs.get(op.op_id), values[op.op_id]
+        if inputs is None:
+            inputs = _inputs(op, edges[op.op_id][0], values, by_id)
         rank = topology.ranks(entry.replica, op.stage)[0]
         draft_op = draft if draft is not None and op.phase.startswith("draft") else None
         vocab_size = (draft_op.vocab_size if draft_op is not None else 0) or case.model.vocab_size
@@ -4483,59 +5933,128 @@ def _compile_rank(
             hidden_size = draft_op.markov_rank
         inputs = _physical_inputs(
             op, inputs, graph, rank, vocab_size, hidden_size, requests, by_id, prepared,
+            embedding_tp=op.sharding.local_tp_width.value_or(graph.parallel.tp), ideal=ideal,
+        )
+        if transfer is not None and len(inputs) == 1:
+            pool_source = by_id.get(inputs[0]["producer"])
+            if pool_source is not None and pool_source.recipe == "paired_mla_pool_input":
+                inputs = ({**inputs[0], "producer": f"r{rank}:{_PAIRED_MLA_BUFFER_PREFIX}{transfer.source.alloc_id}"},)
+        inputs = tuple(
+            {**value, "dtype": canonical_format(value["dtype"])}
+            if value["producer"].startswith(f"r{rank}:")
+            and _persistent_port_role(str(value.get("consumer_field") or value["output"]), value["producer"], rank)
+            == "kv_cache"
+            else value for value in inputs
         )
         input_ports, output_ports = tuple(_ports(inputs, inputs=True)), tuple(_ports(outputs))
-        comm_group = _communication_group(topology, entry.replica, op, hw)
+        comm_group = _communication_group(topology, entry.replica, op, hw, owner_rank=rank)
         matrix = _is_matrix(node.semantic_kind, op)
+        launch_rows = op.local_shape[0] if op.recipe == "route_unpack" else 0
+        input_launch_rows = launch_rows or (
+            output_ports[0].logical_shape[0]
+            if node.semantic_kind == "mul" and len(output_ports) == 1 and len(output_ports[0].logical_shape) == 2
+            else 0
+        )
+        abi_inputs = tuple(_abi_ports(inputs, input_ports, matrix_inputs=matrix, launch_rows=input_launch_rows))
+        if matrix and op.capture.present and len(op.local_shape) == 3 and op.family not in {"grouped_gemm", "grouped_moe"}:
+            rows, _, width = op.local_shape
+            transposed, _ = _matrix_transposes(op)
+            activation_shape = (width, rows) if transposed else (rows, width)
+            if any(port.role not in _MATRIX_AUXILIARY_ROLES | {"weight"} and port.shape == activation_shape
+                   for port in abi_inputs):
+                launch_rows = rows
+        abi_outputs = tuple(_abi_ports(outputs, output_ports, launch_rows=launch_rows))
         query = query_slot.value if (query_slot := _abi_query(
             node, hw, snapshot, graph, comm_group,
-            tuple(_abi_ports(inputs, input_ports, matrix_inputs=matrix)),
-            tuple(_abi_ports(outputs, output_ports)), op, by_id,
+            abi_inputs, abi_outputs, op, by_id, ideal=ideal,
         )).present else None
         layout = quant.cache_state_abi.kv_layout if op.family == "attention" else op.layout
         declared_work = _declared_work(op)
         abi_node = node
         sparse_mla_prefill = _sparse_mla_prefill(op)
-        if query is not None and sparse_mla_prefill:
-            abi_node = replace(node, semantic_kind=query.abi_id)
-        if query is not None and (query.abi_id in {cann_symbols.MoeTokenUnpermute, "_swiglustep_kernel"}
-                                  or op.recipe in _HC_NATIVE_SYMBOLS):
-            # Select the catalog symbol while retaining the graph's semantic kind.
+        recurrent_call = _kernels(op).recurrent
+        if query is not None and (sparse_mla_prefill or query.abi_id in {cann_symbols.MoeTokenUnpermute, "_swiglustep_kernel"}
+                                  or (not ideal and op.recipe in HC_RECIPES)
+                                  or recurrent_call.present and recurrent_call.value.variant == "recover_ssm_verify"
+                                  and recurrent_call.value.gdn.present):
             abi_node = replace(node, semantic_kind=query.abi_id)
             if query.abi_id == "_swiglustep_kernel":
-                # The specialized symbol encodes the activation in its signature.
                 query = replace(query, activation_kind="none")
-        if query is not None and op.recipe == _GROUPED_SWIGLU_RECIPE:
-            abi_node = replace(node, semantic_kind=query.abi_id,
+        if swiglu_boundary(op).text_or() == "grouped_epilogue" and op.precision_abi.present:
+            layout = op.precision_abi.value.weight_layout
+            abi_node = replace(node, semantic_kind=query.abi_id if query is not None else node.semantic_kind,
                                logical_attrs=replace(node.logical_attrs, program_kind=EMPTY_SLOT))
-        quant_binding = _occurrence_quant(op, layer_bindings, case)
-        if (query is not None and node.semantic_kind == "mc2_protocol"
-                and _text(op.execution.lowering.native_kind) in {
-                    "MoeDistributeDispatchV2", "MoeDistributeCombineV2",
-                    "MoeDistributeDispatchV3", "MoeDistributeCombineV3",
-                }):
-            query = _mc2_dispatch_combine_query(query, op, by_id, case.model, case.runtime.parallel)
-            abi_node = replace(abi_node, logical_attrs=replace(
-                abi_node.logical_attrs, comm_quant_mode=Slot.of(max(0, query.dispatch_quant_mode)),
-            ))
+        quant_binding = _occurrence_quant(op, layer_bindings, case, draft=draft_op, layer=layer)
+        if node.semantic_kind == "mc2_protocol":
+            native_query, side_inputs, side_outputs = bind_mc2_call(query, op, by_id, case.model, case.runtime.parallel)
+            if native_query is not None and native_query is not query:
+                query = native_query
+                inputs, outputs = (*inputs, *side_inputs), (*outputs, *side_outputs)
+                input_ports, output_ports = (*input_ports, *_ports(side_inputs, inputs=True)), (*output_ports, *_ports(side_outputs))
+                abi_node = replace(abi_node, logical_attrs=replace(
+                    abi_node.logical_attrs, comm_quant_mode=Slot.of(max(0, query.dispatch_quant_mode)),
+                ))
         native_call = op.execution.lowering.native_call
-        if (native_call.present and native_call.value.abi_id.value_or("") == DISPATCH_FFN_COMBINE_BF16
+        native_vector = op.execution.lowering.native_implementation
+        local_policy = policy
+        algebra = op.semantics.value if op.semantics.present else None
+        vector_declaration = algebra if isinstance(algebra, VectorSemantics) else None
+        if (not ideal and vector_declaration is not None and native_vector.present
+                and _binding_for(policy.caller_pins, abi_node).value_or("") == ""):
+            pin = query.abi_id if query is not None else native_vector.value.abi_id.value_or("")
+            if pin:
+                local_policy = replace(policy, caller_pins=(*policy.caller_pins, AbiPinBinding(op.op_id, KernelId(pin))))
+        if transfer is not None:
+            abi = bind_affine_transfer(transfer, snapshot, hw.soc_arch, ideal=ideal)
+        elif (not ideal and vector_declaration is not None and query is not None
+              and (query.abi_id in {_SITU_MX, GROUPED_SITU_IMPLEMENTATION, cann_symbols.RmsNormDynamicMxQuant}
+                   or native_vector.present and query.abi_id in _VECTOR_NATIVE_PORTS)):
+            abi = _bind_vector_native_abi(query, snapshot, hw)
+        elif (not ideal and native_call.present and native_call.value.abi_id.value_or("") == DISPATCH_FFN_COMBINE_BF16
                 and _binding_for(policy.caller_pins, abi_node).value_or(DISPATCH_FFN_COMBINE_BF16)
                 == DISPATCH_FFN_COMBINE_BF16):
             abi = _bind_dispatch_ffn_bf16(op, query, quant_binding)
         else:
             if query is not None and (geometry := op.execution.moe.megamoe_geometry).present and layer is not None:
-                query = _megamoe_query(query, geometry.value, quant_binding, layer)
+                query = _megamoe_query(query, geometry.value.base, quant_binding, layer)
+            if ideal:
+                abi_inputs = _ideal_input_ports(inputs, input_ports)
+                abi_node = replace(
+                    abi_node,
+                    logical_inputs=tuple(TensorSpec(p.role, p.shape, parse_dtype_code(p.dtype), port.payload_bytes)
+                                         for p, port in zip(abi_inputs, input_ports, strict=True)),
+                    logical_outputs=tuple(TensorSpec(p.role, p.shape, parse_dtype_code(p.dtype), port.payload_bytes)
+                                          for p, port in zip(abi_outputs, output_ports, strict=True)),
+                )
+                if query is not None:
+                    query = replace(query, operands=abi_inputs, outputs=abi_outputs)
+            evidence_query = gdn_call_builders.gdn_state_abi_evidence(query, recurrent_call) if query is not None and not ideal else query
             abi = resolver.resolve_abi(
                 logical_op=abi_node, hw=hw, cann_abi_snapshot=snapshot,
-                stack_policy=policy, quant_binding=quant_binding,
-                requested_layout=layout, abi_query=Slot.of(query) if query is not None else Slot(),
+                stack_policy=local_policy, quant_binding=quant_binding,
+                requested_layout=layout, abi_query=Slot.of(evidence_query) if evidence_query is not None else Slot(),
                 feature_plan=feature_plan,
             )
-        for witness in prepared.absorbed_conversions.get(op.op_id, ()):
-            accepted = _QKV_AFFINE_ABIS if witness.absorbed_conversion == "Slice" else _CAST_ABSORBING_ABIS
-            if abi.aclnn_symbol not in accepted:
-                raise ModelingError(f"affine_fusion_abi_mismatch:{op.op_id}:{witness.absorbed_conversion}:{abi.aclnn_symbol}")
+            if evidence_query is not query:
+                abi = replace(abi, abi_verification_basis="range_inferred_shipping")
+        caller_kernels = op.execution.lowering.native_kinds
+        if not ideal and vector_declaration is not None and vector_declaration.situ.present and native_vector.present:
+            abi = replace(abi, device_kernel_expansion=native_vector.value.native_kinds)
+            if abi.aclnn_symbol == _GROUPED_SITU_MX:
+                abi = replace(abi, implementation_id=GROUPED_SITU_IMPLEMENTATION)
+        if (caller_kernels and _text(op.execution.lowering.aclnn_symbol) == abi.aclnn_symbol
+                and abi.device_kernel_expansion == (abi.aclnn_symbol,) and abi.aclnn_symbol in {cann_symbols.Sigmoid, cann_symbols.Mul}):
+            abi = replace(abi, device_kernel_expansion=tuple(name.value for name in caller_kernels))
+        if op.family == "embedding" and abi.device_kernel_expansion == ("GatherV2",):
+            axis = _bound_operand("axis", "int64", (1,))
+            inputs = (*inputs, axis)
+            input_ports = (*input_ports, *_ports((axis,), inputs=True))
+        if op.recipe == "vocab_embedding_mask" and abi.device_kernel_expansion == ("MaskedFill",):
+            fill_value = _bound_operand("fill_value", op.dtype, ())
+            inputs = (*inputs, fill_value)
+            input_ports = (*input_ports, *_ports((fill_value,), inputs=True))
+        validate_affine_contraction(op, abi, (*(prepared.absorbed_conversions.get(op.op_id) or ()),
+                                             *(prepared.affine.absorbed.get(op.op_id) or ())), inputs)
         if sparse_mla_prefill and abi.implementation_id != PCP_SPARSE_PREFILL:
             abi = replace(abi, implementation_id=PCP_SPARSE_PREFILL)
         if comm_group.present:
@@ -4564,66 +6083,118 @@ def _compile_rank(
                         op.execution,
                         attention=replace(op.execution.attention, prefill_rotary_shape=Slot.of((tokens, 1, width))),
                     ))
-        spec = _kernel_spec(
+        vector = (Slot.of(_affine_vector_semantics(transfer, input_ports, output_ports)) if transfer is not None
+                  else _bound_vector(op, abi, input_ports, output_ports, outputs, case.model.norm_eps))
+        spec: LeafKernelSpec = replace(affine_leaf_spec(transfer), vector_terms=vector) if transfer is not None else _kernel_spec(
             op, graph, abi, outputs, Slot.of(case), requests,
             feature_plan=feature_plan, comm_group=comm_group,
             runtime_env=hw.runtime_env, layer=Slot.of(layer) if layer is not None else EMPTY_SLOT, inputs=inputs,
-            rotary_coefficient_dtype=rotary_coefficient_dtype, values=values,
+            rotary_coefficient_dtype=rotary_coefficient_dtype, values=values, vector=vector,
         )
-        if (not comm_group.present and isinstance(spec, AttentionKernelSpec) and spec.variant == "mla_decode"
+        if spec.kind == "vector_norm" and spec.vector_terms.present and transfer is None:
+            abi = replace(abi, implementation_id="ssa_vector")
+            declared_work = replace(
+                declared_work, aiv_ops=sum(vector_semantic_work(spec.vector_terms.value.terms).values()),
+            )
+        input_ports = _bind_matrix_scale_ports(op, spec, input_ports, inputs)
+        native_scales = (*_fused_expert_scale_ports(op, spec, quant_binding, layer), *_prolog_scale_ports(spec, query))
+        if (not comm_group.present and spec.kind == "attention" and spec.variant == "mla_decode"
                 and spec.cp.present and spec.cp.value.dcp_degree > 1
                 and "universal_dcp_query_gather" in abi.active_feature_flags):
-            comm_group = _communication_group(topology, entry.replica, op, hw, axis="dcp")
+            comm_group = _communication_group(topology, entry.replica, op, hw, owner_rank=rank, axis="dcp")
         if spec.kind == "moe_dispatch":
             transport = bind_moe_transport(op, case.runtime, abi)
             spec = replace(spec, comm_quant_mode=transport.comm_quant_mode if transport.comm_quant_mode != "default" else 0)
-        if spec.kind == "cache_commit" and op.family == "cache_transfer":
-            spec = _cache_transfer(op, spec, topology, entry.replica, comm_group)
+        if spec.kind == "cache_commit":
+            if op.family == "cache_transfer":
+                spec = _cache_transfer(op, spec, topology, entry.replica, comm_group)
+            elif (direction := _OFFLOAD_DIRECTIONS.get(op.family)) is not None:
+                spec = _host_cache_transfer(op, spec, comm_group.value, direction)
         lineage = contraction_features(op.family, sources)
         overlap = prepared.overlaps[op.op_id]
         if prepared_replica != entry.replica:
             overlap = _rebase_stream(overlap, prepared_replica, entry.replica)
         if overlap.stream_domain == "compute_shared_expert":
             lineage = (*lineage, "shared_expert_multistream_overlap")
-        physical_family = node.semantic_kind if op.recipe == "catalog_vision_attention" else op.family
+        physical_family = node.semantic_kind if op.recipe == "catalog_vision_attention" else parse_kernel_family(op.family)
+        attrs = node.logical_attrs
+        if spec.kind == "attention":
+            attention = op.execution.attention
+            traffic = attention.attention_traffic_plan
+            pairs = attention.local_pairs if attention.local_pairs.present else (
+                traffic.value.local_pairs if traffic.present and traffic.value.local_pairs.present
+                else attention.attention_score_pairs
+            )
+            attrs = replace(attrs, attention_local_pairs=pairs)
+        if spec.kind == "moe_dispatch" and spec.stage == "mc2_gemm":
+            m, n, k = op.local_shape
+            attrs = replace(attrs, matrix_geometry=Slot.of(LogicalMatrixGeometry(m, n, k)))
         kernel = PhysicalKernelOp(
             (entry.replica, op.stage, rank, op.op_id), sources, physical_family, abi,
-            _layouts(inputs), _layouts(outputs), spec, ceil(_kernels(op).workspace_bytes.value_or(0.0) or 0),
+            (*tuple(replace(layout, scale_bytes=port.scale_bytes) for layout, port in zip(
+                _layouts(inputs), input_ports, strict=True,
+            )), *(PhysicalTensorLayout(
+                port.port_name, port.logical_shape, port.physical_shape, port.storage_format,
+                parse_dtype_code(port.dtype),
+                port.payload_bytes, port.physical_bytes, port.scale_bytes,
+            ) for port in native_scales)), _layouts(outputs), spec, ceil(_kernels(op).workspace_bytes.value_or(0.0) or 0),
             comm_group, stream_ids[op.stream or "main"],
             capture, data, controls,
-            tuple(_local_producer(port, op, rank, by_id, prepared) for port in input_ports), output_ports,
+            (*(_local_producer(port, op, rank, by_id, prepared) for port in input_ports), *native_scales), output_ports,
             Slot.of(overlap), declared_work, feature_lineage_ids=lineage,
             capture_eligibility=Slot.of(capture_eligibility(
                 op, "full" if capture == "aclgraph_full" else "piecewise",
-            )) if isinstance(spec, RecurrentKernelSpec) and spec.kda.present and capture != "eager" else EMPTY_SLOT,
-            semantics=_algebraic_semantics(
+            )) if spec.kind == "recurrent" and spec.kda.present and capture != "eager" else EMPTY_SLOT,
+            semantics=Slot.of(vector.value) if vector.present else _algebraic_semantics(
                 op, quant.cache_state_abi, layer, case.model.vocab_size, graph.speculative.num_speculative_tokens,
                 comm_group=comm_group,
-            ), logical_attrs=node.logical_attrs,
+            ), logical_attrs=attrs,
+            fused_expert_geometry=op.execution.moe.megamoe_geometry,
+            fused_expert_compute_dtypes=(
+                parse_optional_dtype_code(op.quant.compute_dtype.text_or(op.quant.compute_format.text_or(op.dtype))),
+                parse_optional_dtype_code(quant_binding.ffn_shared_weight),
+            ) if op.execution.moe.megamoe_geometry.present else ("", ""),
+            matrix_epilogue_ops_per_element=(
+                op.quant.matrix_epilogue.value.operations_per_output if op.quant.matrix_epilogue.present else 0
+            ),
+            output_address_runs=tuple(
+                OutputAddressRunBinding(PortName(port.port_name), source_output_address_runs(
+                    op, port.port_name, port.logical_shape, port.dtype, port.payload_bytes,
+                )) for port in output_ports
+            ),
         )
-        kernel.validate_executable_abi()
-        if abi.implementation_id in TRITON_AIV_LEAF_DESCRIPTOR.owned_implementation_ids:
+        rotary_work = abi_rotary_work(kernel)
+        if rotary_work > kernel.declared_work.total_aiv_ops:
+            kernel = replace(kernel, declared_work=replace(kernel.declared_work, aiv_ops=float(rotary_work)))
+        kernel.validate_executable_abi(allow_ideal=ideal)
+        if abi.implementation_id in ALL_TRITON_IMPLEMENTATION_IDS:
             kernel = _bind_triton_profile(kernel, op)
-        yield kernel
-
+        yield seal_affine_inputs(kernel, prepared.affine)
 
 
 def _bind_triton_profile(op: PhysicalKernelOp, source: OpSpec) -> PhysicalKernelOp:
     spec = op.spec
-    if spec.kind != "vector_norm":
+    if not isinstance(spec, (VectorNormKernelSpec, MoeRoutingKernelSpec, AttentionKernelSpec, RecurrentKernelSpec)):
         raise ModelingError(f"triton_invalid_profile_spec:{op.occurrence_key}:{spec.kind}")
     launch = _kernels(source).triton.value_or(TritonLaunchDeclaration())
-    return replace(op, spec=TritonKernelSpec(
-        variant=spec.variant, rows=spec.rows, width=spec.width,
-        input_dtype=spec.input_dtype, output_dtype=spec.output_dtype,
-        program=triton_program_for_op(op, TritonLaunchGeometry(
-            atomic_contention=launch.atomic_contention.value_or(1),
-            ngram_scan_tile=launch.ngram_scan_tile.value_or(TritonLaunchGeometry().ngram_scan_tile),
-            rows_per_program=launch.rows_per_program.value_or(1),
-            rotary_dim=source.execution.attention.rotary_dim,
-            q_width=launch.q_width, k_width=launch.k_width, v_width=launch.v_width,
-        )),
+    program = triton_program_for_op(op, TritonLaunchGeometry(
+        atomic_contention=launch.atomic_contention.value_or(1),
+        ngram_scan_tile=launch.ngram_scan_tile.value_or(TritonLaunchGeometry().ngram_scan_tile),
+        rows_per_program=launch.rows_per_program.value_or(1),
+        rotary_dim=source.execution.attention.rotary_dim,
+        q_width=launch.q_width, k_width=launch.k_width, v_width=launch.v_width,
     ))
+    bound_spec: LeafKernelSpec
+    match spec:
+        case VectorNormKernelSpec():
+            bound_spec = replace(spec, triton_program=Slot.of(program))
+        case MoeRoutingKernelSpec():
+            bound_spec = replace(spec, triton_program=Slot.of(program))
+        case AttentionKernelSpec():
+            bound_spec = replace(spec, triton_program=Slot.of(program))
+        case RecurrentKernelSpec():
+            bound_spec = replace(spec, triton_program=Slot.of(program))
+    return replace(op, spec=bound_spec)
 
 
 def _symmetric_receive_buffers(kernels: Mapping[int, Sequence[PhysicalKernelOp]]) -> tuple[PersistentBufferSpec, ...]:
@@ -4643,7 +6214,7 @@ def _symmetric_receive_buffers(kernels: Mapping[int, Sequence[PhysicalKernelOp]]
     return tuple(
         PersistentBufferSpec(
             f"megamoe_symbuf:{group_id}:r{rank}", "megamoe_symbuf", rank,
-            PhysicalTensorLayout("megamoe_symbuf", (size,), (size,), "ND", "uint8", size, size),
+            PhysicalTensorLayout("megamoe_symbuf", (size,), (size,), "ND", DTypeCode.UINT8, size, size),
         )
         for (rank, group_id), size in sorted(capacities.items())
     )
@@ -4727,7 +6298,9 @@ def _reuse_rank(
             continue
         if kernel.hccl_group.present:
             op = ops[op_id]
-            group = _communication_group(topology, destination, op, hw, axis="" if op.link_bytes else "dcp")
+            group = _communication_group(
+                topology, destination, op, hw, owner_rank=dest_rank, axis="" if op.link_bytes else "dcp",
+            )
             if not group.present or replace(group.value, comm_quant_mode=kernel.hccl_group.value.comm_quant_mode) != kernel.hccl_group.value:
                 # ABI admission and transfer geometry can depend on the full
                 # communication group, including its placement and identity.
@@ -4743,33 +6316,22 @@ def _reuse_rank(
             if source_rank != dest_rank and layout.name.startswith(rank_prefix) else layout
             for layout in kernel.inputs
         )
-        rebound[op_id] = PhysicalKernelOp(
+        rebound[op_id] = replace(
+            kernel,
             occurrence_key=(destination, stage, dest_rank, op_id),
-            source_logical_ids=kernel.source_logical_ids,
-            family=kernel.family,
-            abi_binding=kernel.abi_binding,
             inputs=inputs,
-            outputs=kernel.outputs,
-            spec=kernel.spec,
-            workspace_bytes=kernel.workspace_bytes,
             hccl_group=kernel.hccl_group,
-            stream_id=kernel.stream_id,
-            capture_mode=kernel.capture_mode,
-            data_deps=kernel.data_deps,
-            control_deps=kernel.control_deps,
             input_ports=input_ports,
-            output_ports=kernel.output_ports,
             stream_overlap=Slot(tuple(_rebase_stream(overlap, source, destination)
                                       for overlap in kernel.stream_overlap.entries)),
-            declared_work=kernel.declared_work,
-            feature_lineage_ids=kernel.feature_lineage_ids,
-            capture_eligibility=kernel.capture_eligibility,
-            semantics=kernel.semantics, logical_attrs=kernel.logical_attrs,
         )
     return Slot.of(rebound)
 
 
-def _bind_floating_mla_transpose_bmm(entry: RankOps, hw: ResolvedHardwareEnv) -> RankOps:
+def _bind_floating_mla_transpose_bmm(
+    entry: RankOps, hw: ResolvedHardwareEnv,
+    witnesses: dict[tuple[int, str], FloatingTransposePrecision] | None = None,
+) -> RankOps:
     """Bind floating operands for MLA transpose BMM callers."""
     by_id = {op.op_id: op for op in entry.ops}
     bypassed = set()
@@ -4787,12 +6349,13 @@ def _bind_floating_mla_transpose_bmm(entry: RankOps, hw: ResolvedHardwareEnv) ->
         )
         floating_grouped_output = op.recipe == "grouped_output_a" and (
             abi.linear_method == "w4a16"
-            or (hw.soc_arch == "A5" and abi.input_dtype == abi.weight_dtype == "fp8_e4m3"
-                and abi.linear_method != "mx_fp8")
+            or (hw.soc_arch in {"A3", "A5"} and abi.input_dtype == "int8" and abi.weight_dtype in {"int8", "int4"})
+            or (hw.soc_arch == "A5" and abi.input_dtype == abi.weight_dtype == "fp8_e4m3" and abi.linear_method != "mx_fp8")
         )
         if not (floating_absorption or floating_grouped_output):
             continue
         deps = op.deps
+        conversion = ""
         if deps and (
             _text(op.ports.activation_producer) == "explicit_quantization"
             or ((producer := by_id.get(deps[0])) is not None and producer.family == "quantize")
@@ -4804,6 +6367,13 @@ def _bind_floating_mla_transpose_bmm(entry: RankOps, hw: ResolvedHardwareEnv) ->
         # SFA's weight loader supplies dense KV-B slices. The floating grouped
         # output caller binds dense w_uv weights as well.
         dtype = abi.output_dtype
+        if witnesses is not None:
+            dst_code = parse_dtype_code(dtype)
+            witnesses[entry.replica, op.op_id] = FloatingTransposePrecision(
+                PrecisionTransition(parse_dtype_code(abi.input_dtype), dst_code),
+                PrecisionTransition(parse_dtype_code(abi.weight_dtype), dst_code),
+                conversion,
+            )
         quant = QuantSpec(name=dtype, weight_format=dtype, activation_format=dtype, native_format=dtype)
         m, n, k = op.local_shape
         grouped_weight = next((view for view in op.ports.native_tensor_views if view.port.value == "weight"), None)
@@ -4839,7 +6409,7 @@ def _receipt_owned_buffers(kernels: Mapping[int, Sequence[PhysicalKernelOp]]) ->
             for port, layout in zip(op.input_ports, op.inputs, strict=True):
                 if not port.producer_op_id.startswith(f"r{rank}:"):
                     continue
-                role = _PERSISTENT_PORT_ROLES.get(port.port_name)
+                role = _persistent_port_role(port.port_name, port.producer_op_id, rank)
                 if role is None:
                     continue
                 spec = PersistentBufferSpec(port.producer_op_id, role, rank, layout)
@@ -4850,86 +6420,40 @@ def _receipt_owned_buffers(kernels: Mapping[int, Sequence[PhysicalKernelOp]]) ->
     return tuple(buffers[key] for key in sorted(buffers))
 
 
-def _grouped_swiglu_candidate(
-    gate: OpSpec, tail: OpSpec, members: Sequence[OpSpec], outputs: _Values, *,
-    clipped_activation: Slot[OpAlgebraicSemantics],
-) -> OpSpec:
-    payload, scales = outputs
-    execution = fold_fusion_execution(gate, members, implementation=_GROUPED_SWIGLU_RECIPE)
-    matrix = _matrix_execution(gate)
-    epilogue = _matrix_spec(gate, gate.dtype, EMPTY_SLOT, gate.family).mx_quant.value_or(MxQuantEpilogueParams())
-    precision = replace(gate.precision_abi.value, output_dtype=payload["dtype"])
-    quant = gate.quant
-    read = gate.mte2_bytes
-    # The pinned vLLM-Ascend w8a8_dynamic.py and w8a8_mxfp8.py loaders
-    # install NZ, while the generic precision descriptor names the packing.
-    # Preserve explicit layouts and price the FP32 scale view used by W8A8.
-    if (precision.linear_method == "mx_fp8" and precision.weight_layout == "fp8_block1x32_fp8_e8m0"):
-        precision = replace(precision, weight_layout="FRACTAL_NZ")
-    elif (precision.linear_method == "w8a8" and precision.weight_layout == "int8_per_channel"
-          and precision.weight_quant.storage_scale_format.text_or("") == "fp32"
-          and quant.matrix_epilogue.present and precision.weight_scale_bytes):
-        scale_bytes = int(dtype_bytes("fp32"))
-        column_bytes = quant.matrix_epilogue.value.column_scale_bytes
-        scale_delta = column_bytes * (scale_bytes / precision.weight_scale_bytes - 1)
-        precision = replace(precision, weight_layout="FRACTAL_NZ", weight_scale_dtype="fp32",
-                            weight_scale_bytes=scale_bytes)
-        packed = quant.packed_weight_bytes
-        quant = replace(
-            quant, weight_scale_format=Slot.of("fp32"), weight_scale_bytes=Slot.of(float(scale_bytes)),
-            matrix_epilogue=Slot.of(replace(quant.matrix_epilogue.value, column_scale_bytes=column_bytes + scale_delta)),
-            packed_weight_bytes=Slot.of(ceil(packed.value + scale_delta)) if packed.present else packed,
-        )
-        read += scale_delta
-    return replace(
-        gate, op_id=tail.op_id, recipe=_GROUPED_SWIGLU_RECIPE, returns=tail.returns,
-        semantics=clipped_activation if clipped_activation.present else gate.semantics,
-        ports=replace(
-            gate.ports, primary_output=tail.ports.primary_output, output_shape=tail.ports.output_shape,
-            output_layout=tail.ports.output_layout, published_call_output=tail.ports.published_call_output,
-            tensor_outputs=tuple(TensorGeometry(
-                PortName(str(value["output"])), Slot.of(DTypeCode(value["dtype"])),
-                Slot.of(tuple(value["logical_shape"])),
-            ) for value in outputs),
-        ),
-        precision_abi=Slot.of(precision),
-        quant=replace(quant, output_format=tail.quant.output_format,
-                      output_dtype=tail.quant.output_dtype, precision_abi_signature=Slot.of(precision.abi_signature)),
-        execution=replace(execution, matrix=Slot.of(replace(
-            matrix, variant=Slot.of("grouped_swiglu_quant"), mx_quant=Slot.of(replace(
-                epilogue, epilogue_activation="swiglu", epilogue_quant_dtype=payload["dtype"],
-                epilogue_scale_plane=_scale_kind(payload["dtype"], "", Slot.of(scales)),
-            )),
-        ))),
-        vector_ops=sum(op.vector_ops for op in members),
-        hbm_bytes=read + tail.mte3_bytes, mte2_bytes=read, mte3_bytes=tail.mte3_bytes,
-    )
-
-
 def _bind_grouped_swiglu(
     entry: RankOps, nodes: tuple[LogicalOpNode, ...], hw: ResolvedHardwareEnv,
-    snapshot: CannAbiSnapshot, graph: LogicalModelGraph, symbol: str,
+    snapshot: CannAbiSnapshot, graph: LogicalModelGraph, symbols: frozenset[str],
 ) -> RankOps:
     """Contract only a closed gate-up/activation/quantizer with a verified caller ABI."""
     registry = resolve_abi_registry()
-    admitted_entries = {row.entry_id for row in snapshot.entries if row.symbol_or_kernel == symbol}
+    entries_by_symbol = {
+        sym: frozenset(row.entry_id for row in snapshot.entries if row.symbol_or_kernel == sym)
+        for sym in symbols
+    }
     by_id, consumers = consumer_index(entry.ops)
     node_by_id = {node.op_id: node for node in nodes}
     control_sources = {dep for op in entry.ops for dep in declared_control_order(op.ports)}
     removed: set[str] = set()
+    control_aliases: dict[str, str] = {}
     replacements: dict[str, OpSpec] = {}
     for gate in entry.ops:
         gate_users = consumers.get(gate.op_id, ())
-        if (gate.family != "grouped_gemm" or gate.recipe != "grouped_gate_up"
+        if (gate.family != "grouped_gemm" or gate.recipe not in {"grouped_gate_up", "balanced_grouped_gate_up"}
                 or not gate.precision_abi.present or len(gate.local_shape) != 3
                 or len(gate_users) != 1):
             continue
         _, activation = gate_users[0]
-        activation_users = consumers.get(activation.op_id, ())
+        activation_users = [
+            item for item in consumers.get(activation.op_id, ())
+            if activation.op_id in item[1].deps
+            and activation.op_id not in declared_control_order(item[1].ports)
+        ]
         scalar = activation.semantics.value if activation.semantics.present else None
+        in_abi = _abi_dtype(gate.precision_abi.value.input_dtype)
         clipped_swiglu = (
-            hw.soc_arch == "A5" and isinstance(scalar, NormPointwiseSemantics)
-            and _abi_dtype(gate.precision_abi.value.input_dtype) == "fp8_e4m3fn"
+            isinstance(scalar, NormPointwiseSemantics)
+            and ((hw.soc_arch == "A5" and in_abi == "fp8_e4m3fn")
+                 or (hw.soc_arch == "A3" and in_abi == "int8"))
             and scalar.activation.kind == "clipped_swiglu"
             and scalar.activation.alpha == 1.0 and scalar.activation.beta == 0.0
         )
@@ -4946,7 +6470,7 @@ def _bind_grouped_swiglu(
                 or any(not any(group.role.text_or("") == "grouped_gate_up_activation_quant"
                                for group in op.execution.lowering.structure_subgraph_memberships)
                        for op in members[:-1])
-                or any(op.op_id in control_sources or op.ports.component_exit.value_or(False)
+                or any(op.ports.component_exit.value_or(False)
                        or op.ports.published_call_output.present for op in members[:-1])
                 or any(op.plan_required or op.source_boundary or op.link_bytes
                        or (op.stage, op.layer, op.phase, op.stream, op.capture_replay.segment) !=
@@ -4959,12 +6483,16 @@ def _bind_grouped_swiglu(
         if (len(outputs) != 2 or outputs[0]["logical_shape"] != [rows, columns // 2]
                 or columns % 2 or outputs[1]["output"] not in _SCALE_OUTPUTS):
             continue
-        fused = _grouped_swiglu_candidate(
-            gate, tail, members, outputs, clipped_activation=activation.semantics if clipped_swiglu else EMPTY_SLOT,
+        fused = grouped_swiglu_candidate(
+            gate, tail, members, outputs, _matrix_execution(gate),
+            _matrix_spec(gate, gate.dtype, EMPTY_SLOT, gate.family).mx_quant.value_or(MxQuantEpilogueParams()),
+            _scale_kind(outputs[0]["dtype"], "", Slot.of(outputs[1])),
+            clipped_activation=activation.semantics if clipped_swiglu else EMPTY_SLOT,
         )
         data, _ = _ordered_edges(fused, by_id)
         values = {dep: _produced(by_id[dep], by_id) for dep in data if dep in by_id}
-        inputs = _inputs(fused, data, values, by_id)
+        inputs: _Values = tuple({**value, "layout_name": "FRACTAL_NZ"} if value["role"] == "weight" else value
+                                for value in _inputs(fused, data, values, by_id))
         node = replace(node_by_id[tail.op_id], semantic_kind=fused.family,
                        logical_attrs=_logical_attributes(fused, graph.checkpoint_quant.cache_state_abi))
         query = _abi_query(
@@ -4974,18 +6502,275 @@ def _bind_grouped_swiglu(
         )
         if not query.present:
             continue
-        verdict = registry.verify(query.value)
-        if verdict.status == "admitted_shipping" and verdict.matched_entry_id in admitted_entries:
+        gate_abi = grouped_swiglu_abi(hw.soc_arch, weight_dtype=_abi_dtype(gate.precision_abi.value.weight_dtype))
+        gate_entries = entries_by_symbol.get(gate_abi.symbol) if gate_abi is not None else None
+        if not gate_entries:
+            continue
+        verdict = registry.verify(query.value, entry_ids=gate_entries)
+        if verdict.status == "admitted_shipping" and verdict.matched_entry_id in gate_entries:
             replacements[tail.op_id] = fused
-            removed.update(op.op_id for op in members[:-1])
-    return replace(entry, ops=tuple(replacements.get(op.op_id, op) for op in entry.ops
-                                    if op.op_id not in removed)) if removed else entry
+            for member in members[:-1]:
+                removed.add(member.op_id)
+                if member.op_id in control_sources:
+                    control_aliases[member.op_id] = tail.op_id
+    if not removed:
+        return entry
+    rewritten_ops: list[OpSpec] = []
+    for op in entry.ops:
+        if op.op_id in removed:
+            continue
+        current = replacements.get(op.op_id, op)
+        if control_aliases:
+            if any(dep in control_aliases for dep in current.deps):
+                remapped_list: list[str] = []
+                for dep in current.deps:
+                    target = dep
+                    if dep in control_aliases:
+                        target = control_aliases[dep]
+                    if target != current.op_id and target not in remapped_list:
+                        remapped_list.append(target)
+                current = replace(current, deps=tuple(remapped_list))
+            if current.ports.control_edges.present:
+                edges = current.ports.control_edges.value
+                if any(edge.predecessor.value in control_aliases for edge in edges):
+                    remapped_edges = tuple(
+                        new_edge
+                        for new_edge in (
+                            replace(
+                                edge,
+                                predecessor=NodeId(control_aliases[edge.predecessor.value]),
+                                rewritten_from=Slot.of(edge.predecessor),
+                            )
+                            if edge.predecessor.value in control_aliases else edge
+                            for edge in edges
+                        )
+                        if new_edge.predecessor.value != current.op_id
+                    )
+                    current = replace(
+                        current,
+                        ports=replace(
+                            current.ports,
+                            control_edges=Slot.of(remapped_edges) if remapped_edges else EMPTY_SLOT,
+                        ),
+                    )
+        rewritten_ops.append(current)
+    return replace(entry, ops=tuple(rewritten_ops))
+
+
+_SITU_MX = "_C_ascend.situ_mx_quant"
+_GROUPED_SITU_MX = "_C_ascend.grouped_matmul_situ_quant_weight_nz"
+
+
+def _bind_situ_tensor_capacity(op: OpSpec, inputs: tuple[int, ...], outputs: tuple[int, ...]) -> OpSpec:
+    matrix = replace(
+        _matrix_execution(op), matrix_capacity_rows=Slot.of(outputs[0]),
+        matrix_input_capacity_shape=Slot.of(inputs), matrix_output_capacity_shape=Slot.of(outputs),
+    )
+    geometry = tuple(
+        replace(port, layout=Slot.of(TensorLayoutDeclaration(
+            shape=port.shape, storage_shape=Slot.of((outputs[0], *port.shape.value[1:])), format="ND",
+        )))
+        for port in op.ports.tensor_outputs
+    )
+    return replace(op, ports=replace(op.ports, tensor_outputs=geometry),
+                   execution=replace(op.execution, matrix=Slot.of(matrix)))
+
+
+def _bind_situ_mx(entry: RankOps, snapshot: CannAbiSnapshot, model: ModelSpec) -> RankOps:
+    """Contract the admitted A5 SiTU caller and its E8M0 quantizer."""
+    by_id, consumers = consumer_index(entry.ops)
+    control_sources = {dep for op in entry.ops for dep in declared_control_order(op.ports)}
+    removed: set[str] = set()
+    replacements: dict[str, OpSpec] = {}
+    for activation in entry.ops:
+        users = consumers.get(activation.op_id)
+        algebra = activation.semantics.value if activation.semantics.present else None
+        if (activation.family != "situ" or len(activation.deps) != 1 or users is None or len(users) != 1
+                or not isinstance(algebra, VectorSemantics) or not algebra.situ.present
+                or activation.dtype != "bf16" or len(activation.local_shape) != 2):
+            continue
+        situ = algebra.situ.value
+        _, tail = users[0]
+        if tail.family != "quantize" or tail.deps != (activation.op_id,):
+            continue
+        gate = by_id.get(activation.deps[0])
+        if gate is None:
+            continue
+        outputs = _produced(tail, by_id)
+        ports = tuple(_ports(outputs))
+        rows, width = activation.local_shape
+        if (len(ports) != 2 or ports[0].dtype not in {"fp8_e4m3", "fp8_e5m2"}
+                or ports[1].dtype != "fp8_e8m0" or ports[0].logical_shape != (rows, width)
+                or width % (2 * MX32_SCALE_GROUP) or ports[1].logical_shape != (rows, width // (2 * MX32_SCALE_GROUP), 2)):
+            continue
+        grouped = False
+        matrix = _matrix_execution(gate)
+        matrix_spec: MatrixKernelSpec | None = None
+        if (gate.family == "grouped_gemm" and gate.precision_abi.present and len(consumers[gate.op_id]) == 1
+                and situ.linear_beta.value_or(0.0) > 0):
+            matrix_spec = _matrix_spec(gate, gate.dtype, EMPTY_SLOT, gate.family)
+            grouped = (
+                matrix_spec.grouped.present and matrix_spec.grouped.value.group_list_type != "key_value"
+                and _abi_dtype(matrix_spec.dtype_a) == "fp8_e4m3fn" and _abi_dtype(matrix_spec.dtype_b) == "fp4_e2m1"
+                and matrix_spec.n == 2 * width
+                and matrix_spec.mx_quant.present and matrix_spec.mx_quant.value.weight_scale_group_size == MX32_SCALE_GROUP
+                and _GROUPED_SITU_MX in snapshot.available_symbols
+            )
+        members: tuple[OpSpec, ...] = (gate, activation, tail) if grouped else (activation, tail)
+        if any(member.op_id in control_sources or member.ports.component_exit.value_or(False)
+               or member.ports.published_call_output.present or member.source_boundary or member.plan_required
+               or member.link_bytes or (member.stage, member.layer, member.phase, member.stream, member.capture_replay.segment)
+               != (tail.stage, tail.layer, tail.phase, tail.stream, tail.capture_replay.segment)
+               for member in members[:-1]):
+            continue
+        symbol, device = (_GROUPED_SITU_MX, "GroupedMatmulSituQuant") if grouped else (_SITU_MX, "SituMxQuant")
+        if symbol not in snapshot.available_symbols:
+            continue
+        packed_shape = (rows, 2 * width)
+        packed_bytes = prod(packed_shape) * 2
+        packed = TensorPortContract("packed", "ND", DTypeCode.BF16, packed_shape, packed_shape, packed_bytes, packed_bytes,
+                                    onchip_ub_resident=grouped)
+        vector = situ_vector_semantics(packed, ports[0], situ,
+                                       scales=Slot.of(ports[1]), group_size=MX32_SCALE_GROUP)
+        if grouped and matrix_spec is not None:
+            fused = grouped_swiglu_candidate(
+                gate, tail, members, outputs, matrix, matrix_spec.mx_quant.value, "e8m0_block1x32",
+                clipped_activation=Slot.of(vector),
+            )
+            precision = replace(fused.precision_abi.value, weight_layout="FRACTAL_NZ")
+            fused = replace(fused, precision_abi=Slot.of(precision), quant=replace(
+                fused.quant, precision_abi_signature=Slot.of(precision.abi_signature),
+            ))
+            fused = fused.with_execution(replace(fused.execution, matrix=Slot.of(replace(
+                _matrix_execution(fused),
+                mx_quant=Slot.of(replace(
+                    _matrix_execution(fused).mx_quant.value, epilogue_activation="situ",
+                    act_mx_scaled=True, weight_mx_scaled=True, act_mx_padded=True, weight_mx_padded=True,
+                )),
+            ))))
+            tail_users = consumers.get(tail.op_id)
+            if tail_users is not None and len(tail_users) == 1:
+                _, down = tail_users[0]
+                allocation = down.execution.moe.assignment_ledger
+                if (down.family == "grouped_gemm" and down.deps == (tail.op_id,)
+                        and allocation.present and allocation.value.allocated_global_tokens.present
+                        and 0 <= down.layer < len(model.layer_plans)):
+                    capacity = allocation.value.allocated_global_tokens.value * model.layer_plans[down.layer].top_k
+                    if capacity > rows:
+                        fused = _bind_situ_tensor_capacity(fused, (capacity, matrix_spec.k), (capacity, width))
+                        _, output_width, input_width = down.local_shape
+                        output_dtype = down.quant.output_format.text_or(down.dtype)
+                        output = TensorGeometry(
+                            down.ports.primary_output.value_or(PortName("output")), Slot.of(DTypeCode(output_dtype)),
+                            Slot.of((down.local_shape[0], output_width)),
+                        )
+                        down = down.with_ports(replace(down.ports, tensor_outputs=(output,)))
+                        replacements[down.op_id] = _bind_situ_tensor_capacity(
+                            down, (capacity, input_width), (capacity, output_width),
+                        )
+        else:
+            fused = replace(tail, deps=activation.deps, semantics=Slot.of(vector),
+                            mte2_bytes=packed_bytes, hbm_bytes=packed_bytes + tail.mte3_bytes,
+                            execution=fold_fusion_execution(tail, members, implementation=device))
+        replacements[tail.op_id] = fused.with_execution(replace(
+            fused.execution, lowering=replace(
+                fused.execution.lowering, native_kind=Slot.of(SymbolName(device)),
+                native_implementation=Slot.of(NativeCallDeclaration(abi_id=Slot.of(symbol), native_kinds=(device,))),
+            ),
+        ))
+        removed.update(member.op_id for member in members[:-1])
+    bound = {**by_id, **replacements}
+    return replace(entry, ops=tuple(bound[op.op_id] for op in entry.ops
+                                   if op.op_id not in removed)) if removed else entry
+
+
+def _freeze_sources(
+    graph: LogicalModelGraph, snapshot: tuple[RankOps, ...], topology: Topology, executable: tuple[RankOps, ...],
+) -> SubgraphDemandLedger:
+    expanded: list[RankOps] = []
+    recovered: dict[tuple[int, str], LogicalOpNode] = {}
+    for entry in snapshot:
+        members = tuple(member for op in entry.ops for member in op.contraction_members)
+        if not members:
+            expanded.append(entry)
+            continue
+        ops = tuple(
+            member for op in entry.ops for member in (
+                _fused_expert_source_members(op) if op.contraction_members else (op,)
+            )
+        )
+        member_ids = {member.op_id for member in members}
+        recovered.update({
+            (entry.replica, node.op_id): node
+            for node in logical_nodes(ops, graph.phase, graph.checkpoint_quant.cache_state_abi)
+            if node.op_id in member_ids
+        })
+        expanded.append(replace(entry, ops=ops))
+    owners = {(entry.replica, op.stage) for entry in expanded for op in entry.ops}
+    prolog_members = frozenset(
+        (entry.replica, source) for entry in executable for op in entry.ops
+        if op.execution.fusion.fusion_role.text_or("") == "mla_prolog"
+        for source in op.contraction_source_ids
+    )
+    frozen = freeze_pre_contraction_demand(
+        graph, expanded, die_by_replica_stage={owner: topology.ranks(*owner)[0] for owner in owners},
+        contracted_nodes=recovered, fused_members=frozenset(recovered), prolog_members=prolog_members,
+    )
+    programs: dict[tuple[int, str], tuple[VectorTermBinding, ...]] = {}
+    for entry in expanded:
+        by_id = {op.op_id: op for op in entry.ops}
+        for op in entry.ops:
+            declaration = op.semantics.value if op.semantics.present else None
+            if isinstance(declaration, VectorSemantics):
+                programs[entry.replica, op.op_id] = declaration.terms
+            elif op.family == "quantize" and len(op.deps) == 1 and op.deps[0] in by_id:
+                source = by_id[op.deps[0]]
+                upstream = source.semantics.value if source.semantics.present else None
+                shape, scale = op.local_shape, op.quant.activation_scale_shape
+                group = op.quant.activation_group_size.value_or(0)
+                if (isinstance(upstream, VectorSemantics) and upstream.situ.present and scale.present
+                        and group == MX32_SCALE_GROUP and shape and shape[-1] % (2 * group) == 0
+                        and op.quant.activation_scale_format.text_or("") == "fp8_e8m0"):
+                    programs[entry.replica, op.op_id] = mx_quant_terms(
+                        "input", shape, scale.value, _semantic_dtype(op.quant.output_format.text_or(op.dtype)),
+                        group, input_dtype=_semantic_dtype(source.dtype),
+                    )
+    if not programs:
+        return frozen
+    demands = []
+    for item in frozen.entries:
+        terms = programs.get((item.replica, item.source_id))
+        if terms is not None and item.semantic_role == f"{item.source_id}:compute":
+            vector = tuple(
+                SemanticWorkItem(f"{item.source_id}:{kind}:{dtype}", kind, dtype, amount, ("aiv_simd", "aiv_simt"),
+                                 replica=item.replica, pp_stage=item.pp_stage, die=item.die)
+                for (kind, dtype), amount in vector_semantic_work(terms).items()
+            )
+            item = replace(item, required_aiv_ops=sum(work.logical_ops for work in vector),
+                           semantic_work=(*tuple(work for work in item.semantic_work if work.kind in CUBE_WORK_KINDS), *vector))
+        demands.append(item)
+    return SubgraphDemandLedger.from_entries(tuple(demands), lineage=frozen.lineage)
+
+
+def _fused_expert_source_members(fused: OpSpec) -> tuple[OpSpec, ...]:
+    geometry = fused.execution.moe.megamoe_geometry.value
+    revised = []
+    for member in fused.contraction_members:
+        if member.recipe in {"grouped_gate_up", "grouped_down"}:
+            msd = geometry.gmm1_msd_w4a8 if member.recipe == "grouped_gate_up" else geometry.gmm2_msd_w4a8
+            if msd:
+                flops = member.flops * 2
+                member = replace(member, flops=flops, matrix_flops_typed=(DTypeFlops(DTypeCode.INT4, flops),))
+        revised.append(member)
+    return tuple(revised)
 
 
 def compile_plan(
     program: VerifiedLogicalProgram, rewritten: RewrittenStep, case: Case, hw: ResolvedHardwareEnv,
     policy: StackBindingPolicy, snapshot: CannAbiSnapshot, resolver: PlanAbiResolver, *,
     resource_fusion: bool, rewrite_names: tuple[str, ...],
+    source_snapshot: tuple[RankOps, ...] = (),
+    demand_snapshot: Slot[SubgraphDemandLedger] = EMPTY_SLOT,
     feature_plan: Slot[ResolvedFeaturePlan] = EMPTY_SLOT,
     reuse_ranks: bool = True, rank_invariant_ep_owner: bool = False,
     primitive_table: Slot[PrimitiveTable] = EMPTY_SLOT,
@@ -4994,41 +6779,51 @@ def compile_plan(
     """Bind one ABI and one layout per admitted executable occurrence."""
     graph = program.graph
     topology = Topology(case.machine, case.runtime.parallel)
+    witnesses: dict[tuple[int, str], FloatingTransposePrecision] = {}
+    sources = tuple(_bind_floating_mla_transpose_bmm(source, hw, witnesses) for source in rewritten.executable)
+    if not demand_snapshot.present:
+        original = tuple(_bind_floating_mla_transpose_bmm(entry, hw) for entry in source_snapshot) if source_snapshot else sources
+        demand_snapshot = Slot.of(_freeze_sources(graph, original, topology, sources))
     logical = dict(graph.nodes_by_rank)
     kernels: dict[int, list[PhysicalKernelOp]] = defaultdict(list)
+    demand_sources: list[RankOps] = []
+    affine_demands: list[SubgraphDemandEntry] = []
+    structural_aliases: list[StructuralAliasWitness] = []
     templates: dict[tuple[int, tuple[tuple[int, int], ...]], _CompiledRank] = {}
     uses_1d_text_rope = hw.soc_arch == "A5" and _uses_1d_text_rope(case.model)
     native_fusion = (
         resource_fusion and hw.soc_arch == snapshot.soc_arch
-        and policy.stack_id != "raw-eager" and not policy.caller_pins
+        and policy.stack_id not in {"raw-eager", StackReleasePin.IDEAL_TARGET.value} and not policy.caller_pins
         and (not feature_plan.present or feature_plan.value.feature_track != "eager")
     )
-    native_mhc = (native_fusion and hw.soc_arch == "A5"
-                  and all(symbol in snapshot.available_symbols for symbol in _HC_NATIVE_SYMBOLS.values()))
-    if native_mhc:
-        admitted = {entry.entry_id for entry in snapshot.entries}
-        pre_rows = resolve_abi_registry().lookup(_HC_NATIVE_SYMBOLS[HC_PRE_FUSED], hw.soc_arch, available_only=True)
-        native_mhc = any(row.entry_id in admitted
-                         and case.model.hidden_size % (row.shape_constraints.hidden_divisibility or 1) == 0
-                         for row in pre_rows)
-    sinkhorn_iters = {layer.index: layer.hc_sinkhorn_iters for layer in case.model.layer_plans
-                      if layer.hyper_connections} if native_mhc else {}
-    grouped_swiglu = _GROUPED_SWIGLU_SYMBOLS.get(hw.soc_arch, "")
+    sinkhorn_iters = native_hc_iterations(case.model, snapshot, resolve_abi_registry()) if native_fusion else {}
+    text_gated = native_fusion and text_gated_admitted(snapshot)
+    grouped_swiglu_symbols = frozenset(
+        abi.symbol for abi in (
+            grouped_swiglu_abi(hw.soc_arch),
+            grouped_swiglu_abi(hw.soc_arch, weight_dtype="int4"),
+        )
+        if abi is not None and abi.symbol in snapshot.available_symbols
+    )
     bind_grouped_swiglu = (
         native_fusion and feature_plan.present and feature_plan.value.fusions.gmm_swiglu_quant
-        and case.runtime.enable_torch_compile
-        and grouped_swiglu in snapshot.available_symbols
+        and case.runtime.environment_declaration.package_state("cann_ops_transformer") is not False
+        and bool(grouped_swiglu_symbols)
     )
-    for source in rewritten.executable:
-        entry = _bind_floating_mla_transpose_bmm(source, hw)
+    for entry in sources:
         nodes = logical[entry.replica]
+        if native_fusion and hw.soc_arch == "A5":
+            entry = _bind_situ_mx(entry, snapshot, case.model)
         if bind_grouped_swiglu:
-            entry = _bind_grouped_swiglu(entry, nodes, hw, snapshot, graph, grouped_swiglu)
-        if sinkhorn_iters:
-            entry = replace(entry, ops=fuse_native_hyper_connections(entry.ops, sinkhorn_iters))
+            entry = _bind_grouped_swiglu(entry, nodes, hw, snapshot, graph, grouped_swiglu_symbols)
+        entry = replace(entry, ops=rewrite_hyper_connections(
+            entry.ops, sinkhorn_iters, text_gated=text_gated,
+            combine_norm=native_fusion and "_hc_combine_norm_kernel" in snapshot.available_symbols,
+        ))
         requests = rewritten.request_views.get(entry.replica, ())
         key = len(entry.ops), tuple((view.q_len, view.context) for view in requests)
-        template = templates.get(key)
+        typed_affine = has_affine_ports(entry)
+        template = templates.get(key) if not typed_affine else None
         reused = _reuse_rank(
             template, entry, nodes, requests, topology, hw,
             rank_invariant_ep_owner=rank_invariant_ep_owner,
@@ -5037,14 +6832,26 @@ def compile_plan(
             prepared, prepared_replica = template.prepared, template.entry.replica
         else:
             prepared, prepared_replica = _rank_inputs(entry), entry.replica
+        structural_aliases.extend(_structural_aliases(entry, prepared, topology))
         if reused.present and len(reused.value) == len(prepared.executable_edges):
             compiled = tuple(reused.value.values())
         else:
             compiled = tuple(_compile_rank(entry, nodes, hw, policy, snapshot, resolver, graph, topology, feature_plan,
                                            case, requests, prepared=prepared, prepared_replica=prepared_replica, reused=reused.value_or({})))
-        if reuse_ranks and template is None:
+        if reuse_ranks and template is None and not typed_affine:
             templates[key] = _CompiledRank(entry, nodes, requests, prepared, compiled)
+        demand_sources.append(replace(entry, ops=tuple(op for op in prepared.affine.ops if op.op_id in prepared.executable_edges)))
+        affine_demands.extend(affine_transfer_demands(entry, prepared.affine, lambda replica, stage: topology.ranks(replica, stage)[0]))
+        source_ops = {op.op_id: op for op in prepared.affine.ops}
         for kernel in compiled:
+            op_id = kernel.occurrence_key[-1]
+            kernel = bind_implicit_weight_scale_declaration(kernel, source_ops[op_id])
+            if not kernel.declared_work.aic_flops and (work := abi_cube_work(kernel)):
+                kernel = replace(kernel, declared_work=replace(
+                    kernel.declared_work, aic_flops=tuple((_matrix_precision(dtype), float(amount)) for dtype, amount in work),
+                ))
+            if (witness := witnesses.get((entry.replica, op_id))) is not None:
+                kernel = replace(kernel, floating_transpose_precision=Slot.of(witness))
             kernels[kernel.occurrence_key[2]].extend(
                 _kernel_companions(kernel, hw, uses_1d_text_rope=uses_1d_text_rope),
             )
@@ -5052,19 +6859,31 @@ def compile_plan(
         rewritten, effective_case=case, runtime_quant_plan=rewritten.base.runtime_quant_plan.value if rewritten.base.runtime_quant_plan.present else None,
         stack_id=policy.stack_id,
     )
+    kernels_by_rank = tuple((rank, tuple(ops)) for rank, ops in sorted(kernels.items()))
+    subgraph_demand = derive_subgraph_demand_ledger(
+        graph, demand_sources, (kernel for _, group in kernels_by_rank for kernel in group),
+    )
     logical_roots = graph.boundary_roots
     payload_sha256 = program.graph_payload_sha256
+    if affine_demands:
+        frozen = demand_snapshot.value
+        demand_snapshot = Slot.of(SubgraphDemandLedger.from_entries((*frozen.entries, *affine_demands), lineage=frozen.lineage))
     plan = PhysicalKernelPlan(
         logical_boundary_sha256(payload_sha256, logical_roots),
         hw, policy.stack_id,
         canonical_sha256((rewritten.base.stack_lowering_plan.value.plan_digest, resource_fusion, rewrite_names)),
-        tuple((rank, tuple(ops)) for rank, ops in sorted(kernels.items())),
+        kernels_by_rank,
         tuple(SemanticRegion(region.region_id, region.kind, region.scope, region.stage,
-                             region.layer, region.op_ids, region.entry_op_ids, region.exit_op_ids)
+                             region.layer, region.op_ids, region.entry_op_ids, region.exit_op_ids,
+                             replica=region.replica, die=region.die)
               for region in regions),
         (*_symmetric_receive_buffers(kernels), *_receipt_owned_buffers(kernels), *persistent_buffers),
         feature_plan=feature_plan,
+        subgraph_demand=Slot.of(subgraph_demand),
+        pre_contraction_demand=project_frozen_subgraph_demand(demand_snapshot, (), kernels_by_rank),
+        structural_aliases=tuple(structural_aliases),
     )
+    plan.verify_work_conservation()
     envelope = seal_execution(
         plan, graph, case, rewritten.request_views, scope=rewritten.base.request.step.value.scope
         if rewritten.base.request.step.present else "model", primitive_table=primitive_table,
@@ -5304,11 +7123,11 @@ def seal_request_view(view: RequestView) -> ReplayRequestView:
         q_len=view.q_len,
         context=view.context,
         samples=view.samples,
-        phase=view.phase,
+        phase=parse_execution_phase(view.phase),
         prefix_tokens=view.prefix_tokens,
         priority=view.priority,
         padding=view.padding,
-        semantic_phase=view.semantic_phase,
+        semantic_phase=parse_execution_phase(view.semantic_phase) if view.semantic_phase else "",
         execution_mode=view.execution_mode,
         media_encoded=view.media_encoded,
         draft_verify=view.draft_verify,
@@ -5405,7 +7224,7 @@ def seal_execution(
             hardware.env_sha256, len(machine.dies), sum(die.hbm_bytes for die in machine.dies),
             canonical_sha256(hardware.fabric), seal_die_physics(machine.dies),
             tuple(((replica, stage), topology.ranks(replica, stage))
-                  for replica in range(parallel.dp) for stage in range(parallel.pp)),
+                  for replica in range(parallel.external_dp * parallel.dp) for stage in range(parallel.pp)),
             len({die.rank // hardware.die_count_per_node for die in machine.dies}), host_rates, host_paths,
         ),
         SealedRunnerSchedule(
@@ -5428,4 +7247,8 @@ def seal_execution(
                                        for _, kernels in plan.kernels_by_rank for op in kernels}))),
         logical_roots=logical_roots,
         logical_graph_payload_sha256=payload_sha256,
+        subgraph_demand_sha256=plan.subgraph_demand.value.ledger_sha256 if plan.subgraph_demand.present else "",
+        pre_contraction_demand_sha256=(
+            plan.pre_contraction_demand.value.ledger_sha256 if plan.pre_contraction_demand.present else ""
+        ),
     ).with_port_bindings(plan.logical_graph_sha256, executable_port_bindings(plan.kernels_by_rank))

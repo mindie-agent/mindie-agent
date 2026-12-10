@@ -14,20 +14,23 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import ceil
-from typing import TYPE_CHECKING, Final, TypedDict
+from typing import TYPE_CHECKING, Final
 
 from mindie_agent.sim.catalog.ops import (
     barrier_op,
     cache_store_op,
-    compute_dtype_for,
     gemm_op,
     vector_op,
 )
-from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName
-from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaPrologParams
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, OpShardingContract
+from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaPrologParams, prolog_vector_work
+from mindie_agent.sim.ir.op_contracts import (
+    ControlEdgeRecord,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+)
 from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
@@ -38,6 +41,34 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpMemoryContract,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
+from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
+    DRAFT_PHASES as _DRAFT_PHASES,
+)
+from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
+    MARKOV_ARGMAX_ABI,
+    MARKOV_MASKED_FILL_ABI,
+    MARKOV_NE_ABI,
+    apply_prolog_subgraph_rewrite,
+    build_markov_sampling_ops,
+    build_prolog_head_adjustment_ops,
+    collect_layer_preprocess_chain,
+    entry_output_port,
+    expand_markov_sampling_op_groups,
+    is_prolog_eligible_mla_draft_layer,
+    layer_draft_spec,
+    map_preprocess_redirects,
+    markov_sampling_abis_sealed,
+    preserve_preprocess_contracts,
+)
+from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
+    OpContext as _OpContext,
+)
+from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
+    build_prolog_quant_op as _build_prolog_quant_op,
+)
+from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
+    resolve_prolog_dtypes as _resolve_prolog_dtypes,
+)
 from mindie_agent.sim.prediction.operators.mla_prolog.leaf import (
     ABI_V3_NZ,
     ABI_V4_NZ,
@@ -46,6 +77,9 @@ from mindie_agent.sim.prediction.operators.mla_prolog.leaf import (
 )
 from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import (
     SCATTER_CACHE_ABI,
+    WEIGHT_QUANT_BF16,
+    WEIGHT_QUANT_INT8,
+    WEIGHT_QUANT_MXFP8,
 )
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import dtype_bytes
@@ -58,12 +92,6 @@ from mindie_agent.sim.schema.parallel import ParallelSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.workload import RequestView
-
-    class _OpContext(TypedDict):
-        stage: int
-        layer: int
-        requests: tuple[str, ...]
-        phase: str
 
 
 SOURCE_REF = SourceRef(
@@ -81,17 +109,9 @@ SCATTER_RECIPE = "draft_context_kv_scatter"
 PROLOG_NATIVE_KIND = ABI_V3_NZ
 PROLOG_V4_NATIVE_KIND = ABI_V4_NZ
 SCATTER_NATIVE_KIND = SCATTER_CACHE_ABI
-DYNAMIC_QUANT_RECIPE = "dynamic_quantize"
-DYNAMIC_MX_QUANT_OP = "torch_npu.npu_dynamic_mx_quant"
-DYNAMIC_INT8_QUANT_OP = "torch_npu.npu_dynamic_quant"
 KV_ROW_BYTES_PER_ELEMENT = int(dtype_bytes("bf16"))
 SLOT_INDEX_BYTES = 8
 ROPE_TRIG_TABLES = 2
-MXFP8_QUANT_GROUP_SIZE = 32
-MXFP8_SCALE_BYTES = 1
-INT8_SCALE_BYTES = int(dtype_bytes("fp32"))
-QUANT_VEC_OPS_PER_ELEM = 4
-QUANT_VEC_OPS_PER_GROUP = 3
 UNIT_CONTEXT_PARALLEL = 1
 TWO_CACHE_COMPONENTS = 2
 
@@ -101,6 +121,15 @@ _CONTEXT_SOURCE = SourceRef(
     relative_path="vllm_ascend/models/kimi_k3/kimi_k3_dspark.py",
     source_sha256="",
 )
+
+__all__ = [
+    "MARKOV_ARGMAX_ABI",
+    "MARKOV_MASKED_FILL_ABI",
+    "MARKOV_NE_ABI",
+    "build_markov_sampling_ops",
+    "expand_markov_sampling_op_groups",
+    "markov_sampling_abis_sealed",
+]
 
 
 _ASCEND_PROLOG_ARCHS: Final = frozenset({"", "A2", "A3", "A5"})
@@ -135,7 +164,7 @@ def declare_keypool_mtp_cache(model: ModelSpec) -> ModelSpec:
     draft = auxiliary.mtp.value
     if (draft.kind != "mtp" or draft.attention_kind != "mla"
             or draft.independent_context or draft.activation_dtype != "bf16"
-            or not draft.weight_category or "kv_dtype" in dict(draft.source)
+            or not draft.weight_category or draft.kv_dtype
             or model.quant.value.format_for(draft.weight_category) != "bf16"
             or not draft.layer_plans
             or not all(
@@ -144,62 +173,76 @@ def declare_keypool_mtp_cache(model: ModelSpec) -> ModelSpec:
                 for plan in draft.layer_plans
             )):
         return model
-    draft = replace(draft, source=(*draft.source, ("kv_dtype", "bf16")))
+    draft = replace(draft, kv_dtype="bf16")
     return replace(model, auxiliary=Slot.of(replace(auxiliary, mtp=Slot.of(draft))))
 
 
 def _has_contiguous_components(fields: JsonObject, *, draft_specific: bool) -> bool:
-    legacy_pair = draft_specific and len(fields) == 2 and "mla_kv" not in fields
+    legacy_pair = draft_specific and len(fields) == TWO_CACHE_COMPONENTS and "mla_kv" not in fields
     paired = legacy_pair or {"mla_nope", "mla_rope"} <= fields.keys() or {"nope", "rope"} <= fields.keys()
     if paired and all(
         not isinstance(item, dict)
-        or (value := item.get("contiguous", True)) is JsonNull.NULL
-        or bool(value)
+        or "contiguous" not in item
+        or item["contiguous"] is JsonNull.NULL
+        or bool(item["contiguous"])
         for item in fields.values()
     ):
         return True
-    if draft_specific and isinstance(packed := fields.get("mla_kv"), dict):
-        contiguous = packed.get("contiguous_components")
+    if (
+        draft_specific
+        and "mla_kv" in fields
+        and isinstance(packed := fields["mla_kv"], dict)
+        and "contiguous_components" in packed
+    ):
+        contiguous = packed["contiguous_components"]
         return contiguous is not JsonNull.NULL and bool(contiguous)
     return False
 
 
 def _resolve_draft_cache_layout(
-    model: ModelSpec, runtime: Software | None, machine: Hardware | None,
+    model: ModelSpec, machine: Hardware | None,
 ) -> _DraftCacheLayout:
     model_fields = {key: value for key, value in model.metadata}
-    runtime_fields = {key: value for key, value in runtime.metadata} if runtime is not None else {}
     arch = machine.arch_family.strip().upper() if machine is not None else ""
     if not arch and machine is not None and machine.dies:
         arch = machine.dies[0].arch_family.strip().upper()
-    if not arch:
-        arch_value = runtime_fields.get("arch_family")
-        if arch_value is not JsonNull.NULL and arch_value:
-            arch = str(arch_value).strip().upper()
-    name = next((str(fields["draft_cache_layout"]).strip().lower()
-                 for fields in (runtime_fields, model_fields)
-                 if (value := fields.get("draft_cache_layout")) is not JsonNull.NULL and value), "")
-    allocator = next((str(model_fields[key]).strip().lower()
-                      for key in ("declared_cache_allocator", "cache_allocator")
-                      if (value := model_fields.get(key)) is not JsonNull.NULL and value), "")
+    name = (
+        str(model_fields["draft_cache_layout"]).strip().lower()
+        if "draft_cache_layout" in model_fields
+        and model_fields["draft_cache_layout"] is not JsonNull.NULL
+        and model_fields["draft_cache_layout"]
+        else ""
+    )
+    allocator = next((
+        str(model_fields[key]).strip().lower()
+        for key in ("declared_cache_allocator", "cache_allocator")
+        if key in model_fields and model_fields[key] is not JsonNull.NULL and model_fields[key]
+    ), "")
     contiguous_components = False
     interleaved_components: Slot[bool] = EMPTY_SLOT
     for key in ("draft_cache_representations", "cache_representations"):
-        value = runtime_fields.get(key, model_fields.get(key, JsonNull.NULL))
+        if key not in model_fields:
+            continue
+        value = model_fields[key]
         if not isinstance(value, dict):
             continue
         contiguous_components |= _has_contiguous_components(
             value, draft_specific=key == "draft_cache_representations",
         )
-        if not interleaved_components.present and isinstance(packed := value.get("mla_kv"), dict):
+        if (
+            not interleaved_components.present
+            and "mla_kv" in value
+            and isinstance(packed := value["mla_kv"], dict)
+        ):
             interleaved_components = next(
                 (Slot.of(bool(packed[flag])) for flag in ("token_interleaved", "token_fused", "interleaved")
                  if flag in packed),
                 EMPTY_SLOT,
             )
-    contiguous = any(
-        value is not JsonNull.NULL and bool(value)
-        for value in (runtime_fields.get("draft_cache_contiguous"), model_fields.get("draft_cache_contiguous"))
+    contiguous = (
+        "draft_cache_contiguous" in model_fields
+        and model_fields["draft_cache_contiguous"] is not JsonNull.NULL
+        and bool(model_fields["draft_cache_contiguous"])
     )
     return _DraftCacheLayout(
         arch, name, contiguous, allocator, contiguous_components, interleaved_components,
@@ -218,7 +261,8 @@ def draft_cache_requires_prolog_v3(
     model: ModelSpec, runtime: Software | None = None, machine: Hardware | None = None,
 ) -> bool:
     """Whether the draft cache requires an MLA prolog writer."""
-    return _requires_draft_prolog(_resolve_draft_cache_layout(model, runtime, machine))
+    del runtime
+    return _requires_draft_prolog(_resolve_draft_cache_layout(model, machine))
 
 
 def draft_cache_requires_prolog_v3_scatter(
@@ -226,7 +270,7 @@ def draft_cache_requires_prolog_v3_scatter(
     *, draft: DraftSpec | None = None, parallel: ParallelSpec | None = None,
 ) -> bool:
     """Whether a prolog writer stages through a workspace before scattering cache rows."""
-    layout = _resolve_draft_cache_layout(model, runtime, machine)
+    layout = _resolve_draft_cache_layout(model, machine)
     if not _requires_draft_prolog(layout):
         return False
     if layout.name in _INTERLEAVED_DRAFT_LAYOUTS:
@@ -407,67 +451,6 @@ def _prepared_prolog_heads(local_heads: int, prolog_dtype: str) -> int:
     return local_heads
 
 
-def _resolve_prolog_dtypes(model: ModelSpec, draft: DraftSpec) -> tuple[str, bool]:
-    quant = model.quant.value
-    qa_fmt = quant.format_for("mla.q_a")
-    kva_fmt = quant.format_for("mla.kv_a")
-    qb_fmt = quant.format_for("mla.q_b")
-    mla_format = qa_fmt if qa_fmt == kva_fmt == qb_fmt else quant.format_for("mla")
-    is_mxfp8 = mla_format == "fp8_e4m3"
-    qa_dtype = compute_dtype_for(quant, "mla.q_a")[0]
-    kva_dtype = compute_dtype_for(quant, "mla.kv_a")[0]
-    qb_dtype = compute_dtype_for(quant, "mla.q_b")[0]
-    prolog_dtype = (
-        qa_dtype if qa_dtype == kva_dtype == qb_dtype
-        else compute_dtype_for(quant, "mla")[0]
-    ) or draft.activation_dtype
-    return prolog_dtype, is_mxfp8
-
-
-def _build_prolog_quant_op(
-    *, name: str, norm_id: str, draft: DraftSpec, rows: int, prolog_dtype: str,
-    activation_bytes: float, layer_common: _OpContext,
-) -> tuple[OpSpec | None, float]:
-    """Emit dynamic activation quantizer before quantized PrologV3 (``mla_v1.py:2335-2351``)."""
-    hidden = int(draft.hidden_size)
-    if rows <= 0 or prolog_dtype not in {"fp8_e4m3", "int8"}:
-        return None, rows * hidden * activation_bytes
-    if prolog_dtype == "fp8_e4m3":
-        group_size = MXFP8_QUANT_GROUP_SIZE
-        scale_fmt = "fp8_e8m0"
-        scale_per_group = MXFP8_SCALE_BYTES
-    else:
-        group_size = max(1, hidden)
-        scale_fmt = "fp32"
-        scale_per_group = INT8_SCALE_BYTES
-    groups_per_row = int(ceil(hidden / group_size))
-    groups = rows * groups_per_row
-    scale_bytes = groups * scale_per_group
-    quant_out_bytes = rows * hidden * int(dtype_bytes(prolog_dtype)) + scale_bytes
-    read_bytes = rows * hidden * activation_bytes
-    vec_ops = QUANT_VEC_OPS_PER_ELEM * rows * hidden - groups + QUANT_VEC_OPS_PER_GROUP * groups
-    quant_op = vector_op(
-        op_id=name + ".mla_prolog_v3.quantize", deps=(norm_id,),
-        elements=rows * hidden, ops_per_element=0, vector_ops_override=Slot.of(vec_ops),
-        dtype=draft.activation_dtype, family="quantize", recipe=DYNAMIC_QUANT_RECIPE,
-        shape=Slot.of((rows, hidden)), read_bytes_override=Slot.of(read_bytes),
-        write_bytes_override=Slot.of(quant_out_bytes), returns=("activation_scales",),
-        **layer_common,
-    )
-    quant_op = quant_op.with_ports(replace(
-        quant_op.ports, primary_output=Slot.of(PortName("payload")),
-    )).with_quant(replace(
-        quant_op.quant,
-        input_format=Slot.of(op_enums.parse_numeric_format(draft.activation_dtype)),
-        output_format=Slot.of(op_enums.parse_numeric_format(prolog_dtype)),
-        activation_group_size=Slot.of(group_size),
-        activation_scale_shape=Slot.of((rows, groups_per_row)),
-        activation_scale_format=Slot.of(op_enums.parse_scale_format(scale_fmt)),
-        activation_scale_bytes=Slot.of(scale_bytes),
-    ))
-    return quant_op, quant_out_bytes
-
-
 def _build_prolog_v3_op(
     *, name: str, input_id: str, token_input_bytes: float, prolog_dtype: str,
     is_mxfp8: bool, model: ModelSpec, draft: DraftSpec, rows: int, query_rows: int,
@@ -478,6 +461,9 @@ def _build_prolog_v3_op(
     # CANN op-plugin npu_mla_prolog_v3 dispatches aclnnMlaPrologV3WeightNz
     # for BF16/INT8/MXFP8 doRope=True; V4WeightNz is the 9-input doRope=False ABI.
     native_kind = PROLOG_V4_NATIVE_KIND if (is_mxfp8 and not do_rope) else PROLOG_NATIVE_KIND
+    weight_quant_mode = (
+        WEIGHT_QUANT_MXFP8 if is_mxfp8 else WEIGHT_QUANT_INT8 if prolog_dtype == "int8" else WEIGHT_QUANT_BF16
+    )
     qkv_width = draft.q_lora_rank + kv_width
     local_heads, qk_nope_head_dim = _resolve_prolog_heads_and_dims(draft, parallel)
     prepared_heads = _prepared_prolog_heads(local_heads, prolog_dtype)
@@ -523,12 +509,16 @@ def _build_prolog_v3_op(
     mte2_bytes = token_input_bytes + weight_bytes + gamma_bytes + rope_table_bytes + slot_index_bytes
     mte3_bytes = kv_write_bytes + q_rope_out_bytes
     hbm_bytes = mte2_bytes + q_nope_out_bytes + mte3_bytes
-    pre_qb_vec_ops = rows * (
-        NORM_OPS * (draft.q_lora_rank + draft.kv_lora_rank)
-        + (ROPE_OPS * draft.qk_rope_head_dim if do_rope else 0)
+    geometry = AttentionKernelSpec(
+        variant="mla_prolog", phase="prefill", query_tokens=rows, num_q_heads=prepared_heads,
+        head_dim=qk_head_dim, v_head_dim=draft.kv_lora_rank, query_dtype=parse_dtype_code(prolog_dtype),
+        output_dtype=parse_dtype_code(draft.activation_dtype),
+        prolog=Slot.of(MlaPrologParams(
+            draft.hidden_size, draft.q_lora_rank, draft.kv_lora_rank,
+            qk_nope_head_dim, draft.qk_rope_head_dim,
+            weight_quant_mode=weight_quant_mode, do_rope=do_rope,
+        )),
     )
-    q_rope_vec_ops = rows * (ROPE_OPS * prepared_heads * draft.qk_rope_head_dim if do_rope else 0)
-    vector_ops = pre_qb_vec_ops + q_rope_vec_ops
     fused_members: tuple[str, ...]
     if prepared_heads > 0:
         fused_members = (
@@ -543,7 +533,7 @@ def _build_prolog_v3_op(
         recipe=PROLOG_RECIPE, family="mla",
         semantic_shape=(rows, qkv_width), local_shape=(rows, qkv_width),
         padded_shape=(rows, qkv_width), launch_shape=(rows, qkv_width),
-        flops=total_flops, vector_ops=vector_ops,
+        flops=total_flops, vector_ops=sum(prolog_vector_work(geometry)),
         matrix_flops_typed=tuple(DTypeFlops(DTypeCode(code), amount) for code, amount in matrix_flops),
         hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
         dtype=prolog_dtype, precision_abi=EMPTY_SLOT,
@@ -552,16 +542,7 @@ def _build_prolog_v3_op(
                 do_rope=Slot.of(do_rope), prepared_heads=Slot.of(prepared_heads),
                 direct_cache_write=Slot.of(not staging_scatter), context_rows=Slot.of(rows),
                 query_rows=Slot.of(query_rows),
-                attention_contract=Slot.of(NativeAttentionContract(
-                    SymbolName(native_kind), AttentionKernelSpec(
-                        variant="mla_prolog", phase="prefill", query_tokens=rows, num_q_heads=local_heads,
-                        head_dim=qk_head_dim, v_head_dim=draft.kv_lora_rank, query_dtype=prolog_dtype,
-                        prolog=Slot.of(MlaPrologParams(
-                            draft.hidden_size, draft.q_lora_rank, draft.kv_lora_rank,
-                            qk_nope_head_dim, draft.qk_rope_head_dim, do_rope=do_rope,
-                        )),
-                    ),
-                )),
+                attention_contract=Slot.of(NativeAttentionContract(SymbolName(native_kind), geometry)),
             ),
             fusion=OpFusionContract(fused_members=fused_members),
             lowering=OpLoweringContract(
@@ -575,7 +556,10 @@ def _build_prolog_v3_op(
             ),
             memory=OpMemoryContract(kv_row_bytes=Slot.of(float(row_bytes))),
         ),
-        quant=OpQuantContract(fixpipe_bytes=Slot.of(float(q_nope_out_bytes))),
+        quant=OpQuantContract(
+            input_dtype=Slot.of(DTypeCode(draft.activation_dtype)),
+            fixpipe_bytes=Slot.of(float(q_nope_out_bytes)),
+        ),
         sharding=OpShardingContract(
             local_heads=Slot.of(local_heads), data_parallel_context=Slot.of(cp),
             dcp_degree=Slot.of(cp), dcp_row_shard=Slot.of(layer_rank_rows),
@@ -585,21 +569,46 @@ def _build_prolog_v3_op(
     )
 
 
-def _emit_context_query_ready(
+def _build_kv_scatter_op(
+    *, prefix: str, source_id: str, rows: int, layer_rank_rows: int, kv_width: int,
+    row_bytes: int, dtype: str, cp: int, layer_common: _OpContext,
+) -> OpSpec:
+    return cache_store_op(
+        op_id=prefix + ".kv_scatter", deps=(source_id,),
+        rows=layer_rank_rows, row_bytes=row_bytes, dtype=dtype, kind="mla",
+        recipe=SCATTER_RECIPE,
+        execution=OpExecutionContract(
+            attention=OpAttentionContract(
+                cache_epilog=Slot.of(SymbolName(SCATTER_NATIVE_KIND)), context_rows=Slot.of(rows),
+            ),
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(SCATTER_NATIVE_KIND))),
+            memory=OpMemoryContract(kv_row_bytes=Slot.of(float(row_bytes))),
+        ),
+        ports=OpPortContract(tensor_inputs=(TensorGeometry(
+            PortName("kv"), shape=Slot.of((layer_rank_rows, kv_width)), producer=Slot.of(NodeId(source_id)),
+        ),)),
+        sharding=OpShardingContract(
+            dcp_row_shard=Slot.of(layer_rank_rows), dcp_degree=Slot.of(cp),
+            rank_owned_rows=Slot.of(layer_rank_rows),
+        ),
+        **layer_common,
+    )
+
+
+def emit_context_query_ready(
     ops: list[OpSpec], *, deps: tuple[str, ...], rows: int, query_rows: int,
     prefix: str, draft: DraftSpec, common: _OpContext,
 ) -> str:
-    """Emit query embedding only when query_rows > 0, then return the ready barrier op_id."""
+    """Return the query tensor after its context writes, or a context-only barrier."""
     if int(query_rows) > 0:
         embedding = vector_op(
-            op_id=prefix + "query_embedding", deps=(), elements=query_rows * draft.hidden_size,
-            ops_per_element=0, dtype="bf16", family="embedding",
-            recipe="draft_query_embedding", **common)
-        ready = barrier_op(
-            op_id=prefix + "context_query_ready", deps=(*deps, embedding.op_id),
-            recipe="draft_context_query_ready", shape=(rows, query_rows), **common)
-        ops.extend((embedding, ready))
-        return ready.op_id
+            op_id=prefix + "query_embedding", deps=deps, elements=query_rows * draft.hidden_size,
+            ops_per_element=0, dtype=draft.activation_dtype, family="embedding",
+            recipe="draft_query_embedding", shape=Slot.of((query_rows, draft.hidden_size)),
+            ports=OpPortContract(control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in deps))),
+            **common)
+        ops.append(embedding)
+        return embedding.op_id
     ready = barrier_op(
         op_id=prefix + "context_query_ready", deps=tuple(deps),
         recipe="draft_context_query_ready", shape=(rows, 0), **common)
@@ -621,7 +630,7 @@ def prepare(
     common: _OpContext
     if proj_mode == "shared_compressed_kv":
         common = dict(stage=stage, layer=-1, requests=requests, phase="draft")
-        return _emit_context_query_ready(
+        return emit_context_query_ready(
             ops, deps=(projection.op_id,), rows=rows, query_rows=query_rows,
             prefix=prefix, draft=draft, common=common)
     if draft.attention_kind == "gqa" or proj_mode in {"fused_kv_bank", "per_layer_qkv"}:
@@ -648,11 +657,8 @@ def prepare(
         )
         return ready
     common = dict(stage=stage, layer=-1, requests=requests, phase="draft")
-    norm = vector_op(
-        op_id=prefix + "context_norm", deps=(projection.op_id,),
-        elements=rows * draft.hidden_size, ops_per_element=NORM_OPS,
-        dtype="bf16", family="rmsnorm", recipe="draft_context_norm", **common)
-    ops.append(norm)
+    # Speculation context projection already emits the single post-projection RmsNorm (`main_norm`).
+    norm_id = projection.op_id
     kv_width = draft.kv_lora_rank + draft.qk_rope_head_dim
     row_bytes = kv_width * KV_ROW_BYTES_PER_ELEMENT
     rank_rows = owned_scatter_rows(
@@ -689,15 +695,15 @@ def prepare(
                      + draft.qk_rope_head_dim)
         if use_prolog_v3:
             quant_op, token_input_bytes = _build_prolog_quant_op(
-                name=name, norm_id=norm.op_id, draft=draft, rows=rows,
+                name=name, norm_id=norm_id, draft=draft, rows=rows,
                 prolog_dtype=prolog_dtype, activation_bytes=activation_bytes,
-                layer_common=layer_common,
+                layer_common=layer_common, source_port=entry_output_port(projection),
             )
             if quant_op is not None:
                 ops.append(quant_op)
             prolog = _build_prolog_v3_op(
                 name=name,
-                input_id=quant_op.op_id if quant_op is not None else norm.op_id,
+                input_id=quant_op.op_id if quant_op is not None else norm_id,
                 token_input_bytes=token_input_bytes,
                 prolog_dtype=prolog_dtype, is_mxfp8=is_mxfp8,
                 model=model, draft=draft,
@@ -714,7 +720,7 @@ def prepare(
             kv_ready = prolog.op_id
         else:
             qkv_proj = gemm_op(
-                op_id=name + ".qkv_a", deps=(norm.op_id,),
+                op_id=name + ".qkv_a", deps=(norm_id,),
                 m=rows, n=qkv_width, k=draft.hidden_size, quant=model.quant.value,
                 category="mla", family="gemm", recipe="draft_context_qkv_a",
                 **layer_common)
@@ -734,28 +740,142 @@ def prepare(
                     **layer_common)
                 ops.append(kv_rope)
                 kv_ready = kv_rope.op_id
-        stored = cache_store_op(
-            op_id=name + ".kv_scatter", deps=(kv_ready,), rows=layer_rank_rows,
-            row_bytes=row_bytes, dtype="bf16", kind="mla",
-            recipe=SCATTER_RECIPE,
-            execution=OpExecutionContract(
-                attention=OpAttentionContract(
-                    cache_epilog=Slot.of(SymbolName(SCATTER_NATIVE_KIND)), context_rows=Slot.of(rows),
-                ),
-                lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(SCATTER_NATIVE_KIND))),
-                memory=OpMemoryContract(kv_row_bytes=Slot.of(float(row_bytes))),
-            ),
-            ports=OpPortContract(tensor_inputs=(TensorGeometry(
-                PortName("kv"), shape=Slot.of((layer_rank_rows, kv_width)), producer=Slot.of(NodeId(kv_ready)),
-            ),)),
-            sharding=OpShardingContract(
-                dcp_row_shard=Slot.of(layer_rank_rows), dcp_degree=Slot.of(cp),
-                rank_owned_rows=Slot.of(layer_rank_rows),
-            ),
-            **layer_common,
+        stored = _build_kv_scatter_op(
+            prefix=name, source_id=kv_ready, rows=rows, layer_rank_rows=layer_rank_rows,
+            kv_width=kv_width, row_bytes=row_bytes, dtype="bf16", cp=cp, layer_common=layer_common,
         )
         ops.append(stored)
         stores.append(stored.op_id)
-    return _emit_context_query_ready(
-        ops, deps=tuple(stores) or (norm.op_id,), rows=rows, query_rows=query_rows,
+    return emit_context_query_ready(
+        ops, deps=tuple(stores) or (norm_id,), rows=rows, query_rows=query_rows,
         prefix=prefix, draft=draft, common=common)
+
+
+def rewrite_mla_draft_body_prolog(
+    ops: Sequence[OpSpec], *, model: ModelSpec, runtime: Software, mode: str,
+    machine: Hardware | None = None, target_model: ModelSpec | None = None,
+) -> list[OpSpec]:
+    """Fuse dense RoPE MLA draft body preprocess into MlaPrologV3 plus power-of-2 head padding."""
+    if mode not in _DRAFT_PHASES or not model.layer_plans:
+        return list(ops)
+    layout_model = target_model if target_model is not None else model
+    if not draft_cache_requires_prolog_v3(layout_model, runtime, machine):
+        return list(ops)
+    eligible_plans = {
+        plan.index: plan for plan in model.layer_plans if is_prolog_eligible_mla_draft_layer(plan)
+    }
+    if not eligible_plans:
+        return list(ops)
+    ops_list = list(ops)
+    ops_by_id = {op.op_id: op for op in ops_list}
+    parallel = runtime.parallel
+    cp = max(UNIT_CONTEXT_PARALLEL, parallel.cp)
+    replacements: dict[str, tuple[OpSpec, ...]] = {}
+    removed_ids: set[str] = set()
+    redirects: dict[NodeId, NodeId] = {}
+    attn_ready_deps: dict[str, tuple[str, ...]] = {}
+    for op in ops_list:
+        if op.family != "attention" or op.layer not in eligible_plans:
+            continue
+        plan = eligible_plans[op.layer]
+        entry_op, preprocess_ids = collect_layer_preprocess_chain(ops_by_id, plan.index, op)
+        if entry_op is None or not preprocess_ids:
+            continue
+        rows = entry_op.local_shape[0] if entry_op.local_shape else (op.local_shape[0] if op.local_shape else 0)
+        if rows <= 0:
+            continue
+        layer_draft = layer_draft_spec(model, plan)
+        prolog_dtype, is_mxfp8 = _resolve_prolog_dtypes(model, layer_draft)
+        kv_width = plan.kv_lora_rank + plan.qk_rope_head_dim
+        qkv_width = plan.q_lora_rank + kv_width
+        row_bytes = kv_width * KV_ROW_BYTES_PER_ELEMENT
+        layer_rank_rows = owned_rows(rows, parallel)
+        staging_scatter = draft_cache_requires_prolog_v3_scatter(
+            layout_model, runtime=runtime, machine=machine, draft=layer_draft, parallel=parallel,
+        )
+        activation_bytes = dtype_bytes(model.activation_dtype)
+        layer_prefix = op.op_id.rsplit(".", 1)[0]
+        layer_common: _OpContext = {
+            "stage": op.stage, "layer": plan.index, "requests": op.requests, "phase": mode,
+        }
+        emitted: list[OpSpec] = []
+        quant_op, token_input_bytes = _build_prolog_quant_op(
+            name=layer_prefix, norm_id=entry_op.op_id, draft=layer_draft, rows=rows,
+            prolog_dtype=prolog_dtype, activation_bytes=activation_bytes,
+            layer_common=layer_common, source_port=entry_output_port(entry_op),
+        )
+        if quant_op is not None:
+            emitted.append(quant_op)
+        prolog = _build_prolog_v3_op(
+            name=layer_prefix,
+            input_id=quant_op.op_id if quant_op is not None else entry_op.op_id,
+            token_input_bytes=token_input_bytes,
+            prolog_dtype=prolog_dtype, is_mxfp8=is_mxfp8,
+            model=model, draft=layer_draft,
+            rows=rows, query_rows=rows, parallel=parallel,
+            kv_width=kv_width, row_bytes=row_bytes,
+            layer_rank_rows=layer_rank_rows,
+            staging_scatter=staging_scatter,
+            layer_common=layer_common,
+        )
+        local_heads, _ = _resolve_prolog_heads_and_dims(layer_draft, parallel)
+        prepared_heads = _prepared_prolog_heads(local_heads, prolog_dtype)
+        act_code = DTypeCode(model.activation_dtype)
+        prolog = replace(
+            prolog,
+            returns=("query_out", "query_rope_out"),
+            ports=replace(
+                prolog.ports,
+                primary_output=Slot.of(PortName("output")),
+                tensor_outputs=(
+                    TensorGeometry(
+                        PortName("output"), Slot.of(act_code), Slot.of((rows, qkv_width)),
+                    ),
+                    TensorGeometry(
+                        PortName("query_out"), Slot.of(act_code), Slot.of((rows, prepared_heads, plan.kv_lora_rank)),
+                    ),
+                    TensorGeometry(
+                        PortName("query_rope_out"), Slot.of(act_code), Slot.of((rows, prepared_heads, plan.qk_rope_head_dim)),
+                    ),
+                ),
+            ),
+        )
+        emitted.append(prolog)
+        kv_ready = prolog.op_id
+        if staging_scatter:
+            scatter = _build_kv_scatter_op(
+                prefix=layer_prefix, source_id=prolog.op_id, rows=rows, layer_rank_rows=layer_rank_rows,
+                kv_width=kv_width, row_bytes=row_bytes, dtype=model.activation_dtype,
+                cp=cp, layer_common=layer_common,
+            )
+            emitted.append(scatter)
+            kv_ready = scatter.op_id
+        q_nope_ready = prolog.op_id
+        q_rope_ready = prolog.op_id
+        if prepared_heads > local_heads:
+            head_ops, q_nope_ready, q_rope_ready = build_prolog_head_adjustment_ops(
+                layer_prefix=layer_prefix, prolog_id=prolog.op_id, rows=rows,
+                prepared_heads=prepared_heads, local_heads=local_heads,
+                kv_lora_rank=plan.kv_lora_rank, qk_rope_head_dim=plan.qk_rope_head_dim,
+                dtype=model.activation_dtype, staging_scatter=staging_scatter,
+                layer_common=layer_common,
+            )
+            emitted.extend(head_ops)
+        layer_redirects = map_preprocess_redirects(
+            ops_by_id=ops_by_id, preprocess_ids=preprocess_ids, attn_op=op,
+            prolog_id=prolog.op_id, q_nope_ready=q_nope_ready,
+            q_rope_ready=q_rope_ready, kv_ready=kv_ready,
+        )
+        replacements[op.op_id] = preserve_preprocess_contracts(
+            ops_by_id=ops_by_id, preprocess_ids=preprocess_ids, entry_id=entry_op.op_id,
+            emitted=emitted, redirects=layer_redirects,
+        )
+        redirects.update(layer_redirects)
+        attn_ready_deps[op.op_id] = (q_nope_ready, q_rope_ready, kv_ready)
+        removed_ids.update(preprocess_ids)
+    if not replacements:
+        return ops_list
+    return apply_prolog_subgraph_rewrite(
+        ops_list, removed_ids=removed_ids, replacements=replacements,
+        redirects=redirects, attn_ready_deps=attn_ready_deps,
+    )

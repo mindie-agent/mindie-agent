@@ -16,13 +16,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
+from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.catalog.config import replace_declarations, sorted_declarations
 from mindie_agent.sim.catalog.index_pool import pool_selection
-from mindie_agent.sim.catalog.ops import comm_op, compute_dtype_for, vector_op
+from mindie_agent.sim.catalog.ops import compute_dtype_for
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
-from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_specs import PoolIndexerParams, SparseIndexerKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpShardingContract,
@@ -32,6 +35,7 @@ from mindie_agent.sim.ir.op_contracts import (
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
+    NativeCallDeclaration,
     RequestTokenCount,
     TensorGeometry,
 )
@@ -46,6 +50,13 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     KernelExecutionDeclarations,
     OperandExecutionDeclaration,
 )
+from mindie_agent.sim.ir.op_semantics import (
+    CastConversionSpec,
+    RoundingMode,
+    SaturationMode,
+    VectorSemantics,
+    VectorTermBinding,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.prediction.frontend.index_pool_builders import _selection_for, row_slice
 from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import index_layer_norm
@@ -59,11 +70,31 @@ from mindie_agent.sim.prediction.frontend.native_index_pool_geometry import (
     _row_shard,
     resolve_row_shard_rank,
 )
+from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
+    KEY_POOL_SYMBOL as _KEY_POOL_SYMBOL,
+)
+from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
+    POOL_KEY_INDEXER_SYMBOL as _POOL_KEY_INDEXER_SYMBOL,
+)
+from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
+    PREPARE_NONEMPTY_SYMBOL as _PREPARE_NONEMPTY_SYMBOL,
+)
+from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
+    build_nonempty_inputs_contract,
+    build_pack_indices_contract,
+)
+from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
+    indexer_semantics as _indexer_semantics,
+)
+from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
+    vector_port as _vector_port,
+)
 from mindie_agent.sim.prediction.frontend.native_indexer_work import (
     FP32_ELEMENT_BYTES,
     key_pool_work,
     pool_key_indexer_work,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -104,16 +135,22 @@ IMPLEMENTATION = "ascend_cann_keypool_caller"
 FP8_BYTES = int(dtype_bytes("fp8_e4m3"))
 
 
+INT8_BYTES = int(dtype_bytes("int8"))
+
+
+FP16_BYTES = int(dtype_bytes("fp16"))
+
+
 INT64_BYTES = int(dtype_bytes("int64"))
 
 
 INDEX_POOL_SCALES = 1
 
 
-SUPPORTED_INDEX_DTYPES = frozenset({"bf16", *FP8_INDEX_DTYPES})
+SUPPORTED_INDEX_DTYPES = frozenset({"bf16", "int8", *FP8_INDEX_DTYPES})
 
 
-SUPPORTED_INDEX_SCALES = frozenset({"fp32"})
+SUPPORTED_INDEX_SCALES = frozenset({"fp32", "fp16"})
 
 
 POOL_PROJECTION_CATEGORIES = ("indexer.pool_projection", "indexer.pool_gate")
@@ -144,6 +181,15 @@ POOL_PROJECTION_FLOPS = 4
 
 
 COPY_TILE_ELEMENTS = 8192
+_POOL_STATE_COPIES = 2
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    if phase == "draft":
+        return "draft"
+    if phase == "verify":
+        return "verify"
+    return op_enums.parse_step_phase(phase)
 
 
 def _source_record() -> dict[str, JsonValue]:
@@ -263,7 +309,7 @@ def _supported(views: Sequence[RequestView], plan: LayerPlan, model: ModelSpec, 
         and not plan.qk_rope_head_dim
         and model.activation_dtype == "bf16"
         and resolved.index_dtype in SUPPORTED_INDEX_DTYPES
-        and (resolved.index_dtype not in FP8_INDEX_DTYPES
+        and (resolved.index_dtype not in FP8_INDEX_DTYPES | {"int8"}
              or resolved.index_scale_dtype in SUPPORTED_INDEX_SCALES)
         and all(v.phase in SUPPORTED_PHASES and v.q_len >= 1 for v in views)
         and weights in SUPPORTED_HEAD_WEIGHTS)
@@ -289,24 +335,28 @@ def _contract(
 
 
 def _pooled_scale_bytes(quant: QuantSpec) -> int:
-    """Declared scale bytes of one FP8 pool row (FP32 or none)."""
-    if quant.index_dtype not in FP8_INDEX_DTYPES:
+    """Declared scale bytes of one quantized pool row (FP32 for FP8, FP16 for INT8, or none)."""
+    if quant.index_dtype not in FP8_INDEX_DTYPES | {"int8"}:
         return 0
     if str(quant.index_scale_dtype) in {"", "none"}:
         return 0
-    return INDEX_POOL_SCALES * FP32_BYTES
+    scale_bytes = FP16_BYTES if str(quant.index_scale_dtype) == "fp16" else FP32_BYTES
+    return INDEX_POOL_SCALES * scale_bytes
 
 
 def _pooled_row_bytes(quant: QuantSpec, width: int) -> int:
     """One quantized pool row: payload plus its declared group scale."""
     if quant.index_dtype in FP8_INDEX_DTYPES:
         return width * FP8_BYTES + _pooled_scale_bytes(quant)
+    if quant.index_dtype == "int8":
+        return width * INT8_BYTES + _pooled_scale_bytes(quant)
     return width * int(dtype_bytes(quant.index_dtype))
 
 
 def _planned(
     b: _KeyPoolBuilder, name: str, deps: Sequence[str], shape: tuple[int, ...], work: Work,
     *, kernel: str, family: str, dtype: str, execution: OpExecutionContract, output: TensorGeometry,
+    extra_outputs: tuple[TensorGeometry, ...] = (),
     input_bindings: Slot[tuple[PortBindingRecord, ...]] = EMPTY_SLOT,
 ) -> str:
     """Bind one native occurrence to exactly the work its program consumes."""
@@ -321,7 +371,7 @@ def _planned(
         name, deps, shape, family=family, dtype=dtype,
         ports=OpPortContract(
             input_bindings=input_bindings,
-            tensor_outputs=(output,), output_shape=output.shape,
+            tensor_outputs=(output, *extra_outputs),
         ),
         execution=replace(execution, lowering=replace(
             execution.lowering, kernel=Slot.of(symbol), native_kind=Slot.of(symbol), resource_work=Slot.of(work_terms),
@@ -393,22 +443,65 @@ def producer(
         token_work=OpTokenWorkContract(payload_rows=Slot.of(completed)),
     )
     start = len(b.ops)
+    gather_shape = (batch, pool, _POOL_STATE_COPIES * width)
+    state_shape = (1 + _POOL_STATE_COPIES * batch, pool, _POOL_STATE_COPIES * width)
+    gather_ports = OpPortContract(
+        tensor_inputs=(
+            TensorGeometry(PortName("self"), Slot.of(DTypeCode.FP32), Slot.of(state_shape)),
+            TensorGeometry(PortName("index"), Slot.of(DTypeCode.INT64), Slot.of(gather_shape)),
+        ),
+        tensor_outputs=(
+            TensorGeometry(PortName("out"), Slot.of(DTypeCode.FP32), Slot.of(gather_shape)),
+        ),
+    )
+    gather_semantics = VectorSemantics(
+        inputs=(
+            (PortName("self"), _vector_port("self", "fp32", state_shape)),
+            (PortName("index"), _vector_port("index", "int64", gather_shape)),
+        ),
+        terms=(VectorTermBinding(
+            "out", "indexed_move", "gather", ("self", "index"),
+            gather_shape, DTypeCode.FP32,
+        ),),
+        outputs=((PortName("out"), _vector_port("out", "fp32", gather_shape)),),
+        independent_rows=0,
+    )
     gather = b.work(
-        "cann_keypool_state_gather", (source,), (batch, pool, 2 * width),
+        "cann_keypool_state_gather", (source,), gather_shape,
         read=state_bytes + batch * pool * POSITION_AND_GATE_BYTES, write=state_bytes, family="copy", dtype="fp32",
+        ports=gather_ports,
         execution=replace(common, kernels=Slot.of(KernelExecutionDeclarations(
-            state_shape=Slot.of((1 + 2 * batch, pool, 2 * width)),
-            workspace_bytes=Slot.of(float((1 + 2 * batch) * pool * 2 * width * FP32_ELEMENT_BYTES)),
+            state_shape=Slot.of(state_shape),
+            workspace_bytes=Slot.of(float((1 + _POOL_STATE_COPIES * batch) * pool * _POOL_STATE_COPIES * width * FP32_ELEMENT_BYTES)),
         ))),
     )
+    b.ops[-1] = b.ops[-1].with_semantics(gather_semantics)
     work: Work = key_pool_work(ledger)
+    keypool_out = TensorGeometry(PortName("output"), dtype=Slot.of(DTypeCode.BF16), shape=Slot.of((capacity, width)))
+    keypool_call = NativeCallDeclaration(
+        abi_id=Slot.of(_KEY_POOL_SYMBOL),
+        caller=Slot.of(_KEY_POOL_SYMBOL),
+        source=Slot.of(_NATIVE_SOURCE),
+        inputs=(
+            TensorGeometry(PortName("hidden"), Slot.of(DTypeCode.BF16), Slot.of((count, model.hidden_size)),
+                           producer=Slot.of(NodeId(source))),
+            TensorGeometry(PortName("state"), Slot.of(DTypeCode.FP32), Slot.of(gather_shape),
+                           producer=Slot.of(NodeId(gather))),
+        ),
+        outputs=(keypool_out,),
+        native_kinds=(_KEY_POOL_SYMBOL,),
+    )
     pooled = _planned(
         b, KEY_POOL_RECIPE, (source, gather), (count, width, model.hidden_size),
-        work, kernel="KeyPool", family="key_pool", dtype="bf16", execution=common,
+        work, kernel=_KEY_POOL_SYMBOL, family="key_pool", dtype="bf16",
+        execution=replace(common, lowering=replace(common.lowering, native_call=Slot.of(keypool_call))),
         # The sequence-parallel trim is a zero-copy barrier with a BF16 output.
         input_bindings=Slot.of((PortBindingRecord(NodeId(source), PortName("output")),)),
-        output=TensorGeometry(PortName("output"), dtype=Slot.of(DTypeCode.BF16), shape=Slot.of((capacity, width))),
+        output=keypool_out,
     )
+    b.ops[-1] = b.ops[-1].with_semantics(_indexer_semantics(
+        plan=plan, quant=quant, heads=plan.index_heads, width=width, topk=plan.index_topk,
+    ))
     deps: tuple[str, ...] = (pooled,)
     if tail_capacity > pool:
         retained_width = min(tail_capacity, max(v.q_len for v in views))
@@ -421,21 +514,37 @@ def producer(
             projected = b.work("cann_keypool_rollback_" + name, (gathered,), (rows, width, model.hidden_size),
                 flops=2 * rows * width * model.hidden_size,
                 read=(rows * model.hidden_size + width * model.hidden_size) * 2,
-                write=rows * width * 2, family="gemm", dtype="bf16", execution=common)
+                write=rows * width * 2, family="gemm", dtype="bf16", execution=common,
+                ports=OpPortContract(tensor_outputs=(
+                    TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((rows, width))),
+                )))
             if name == "key":
-                # ``aclnnLayerNorm`` consumes the BF16 projected key directly
-                # and keeps FP32 accumulation in UB; no external Cast pair.
+                # ``aclnnLayerNorm`` legalizes BF16->FP32 input via affine contract
+                # and outputs FP32 directly into ``_write_keypool_caches_kernel``.
                 normalized: str = index_layer_norm(
-                    b, source=projected, rows=rows, width=width, native=True)
+                    b, source=projected, rows=rows, width=width, native=False, explicit_fp32_wrapper=True)
                 outputs.append(normalized)
             else:
-                outputs.append(b.add(vector_op(
-                    op_id=b.prefix + ".cann_keypool_rollback_" + name + "_fp32", deps=(projected,),
-                    elements=rows * width, ops_per_element=1, family="cast", dtype="fp32",
-                    recipe="cann_keypool_rollback_" + name + "_fp32",
-                    shape=Slot.of((rows, width)), read_bytes_override=Slot.of(rows * width * 2),
-                    write_bytes_override=Slot.of(rows * width * FP32_ELEMENT_BYTES), execution=common, **b.common,
-                )))
+                cast_name = "cann_keypool_rollback_" + name + "_fp32"
+                ssa = LogicalGraphBuilder(
+                    prefix=b.prefix, layer_idx=b.common["layer"],
+                    role=_logical_role(b.common["phase"]),
+                    stage=b.common["stage"], requests=b.common["requests"],
+                )
+                gate_in = ssa.input("x", (rows, width), DTypeCode.BF16, producer=NodeId(projected))
+                cast_term = VectorTermBinding(
+                    "out", "cast", "convert", ("x",), (rows, width), DTypeCode.BF16,
+                    conversion=Slot.of(CastConversionSpec(
+                        DTypeCode.BF16, DTypeCode.FP32,
+                        RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW,
+                    )),
+                )
+                ssa.vector_ssa(
+                    (cast_term,), ((PortName("x"), gate_in),),
+                    name=cast_name, recipe=cast_name, family=OpFamilyId("cast"),
+                )
+                cast_op, = ssa.emit_op_spec_bridge()
+                outputs.append(b.add(replace(cast_op, execution=common)))
         tail_key = outputs[0]
         tail_gate = outputs[1]
         deps = (pooled, tail_key, tail_gate) if tail_key else (pooled,)
@@ -445,13 +554,30 @@ def producer(
         valid_tail_rows = sum((v.context + v.q_len) % pool for v in views)
     pooled_row = _pooled_row_bytes(quant, width)
     tail_row_bytes = 2 * width * FP32_BYTES
+    # The caller publishes the quantized pooled rows and the BF16 key-cache plane.
+    pooled_cache = TensorGeometry(PortName("pooled_cache"), Slot.of(DTypeCode(quant.index_dtype)),
+                                  Slot.of((capacity, width)))
+    key_cache = TensorGeometry(PortName("key_cache"), Slot.of(DTypeCode.BF16), Slot.of((rows, width)))
+    ports = OpPortContract(
+        tensor_inputs=(
+            TensorGeometry(PortName("keys"), Slot.of(DTypeCode.BF16), Slot.of((capacity, width)),
+                           producer=Slot.of(NodeId(pooled)), producer_port=Slot.of(PortName("output"))),
+            TensorGeometry(PortName("slots"), Slot.of(DTypeCode.INT32), Slot.of((capacity,))),
+        ),
+        tensor_outputs=(pooled_cache, key_cache),
+    )
+    symbol = "_write_keypool_caches_kernel"
     stored = b.work("cann_keypool_cache_write", deps, (rows + capacity, width),
         read=valid_tail_rows * tail_row_bytes + completed * width * 2
              + (rows + capacity) * INT64_BYTES,
         write=valid_tail_rows * tail_row_bytes + completed * pooled_row,
-        family="cache_store", dtype=quant.index_dtype,
+        family="cache_store", dtype=quant.index_dtype, ports=ports,
         execution=replace(
-            common,
+            common, lowering=replace(common.lowering, native_kind=Slot.of(SymbolName(symbol)),
+                                     native_implementation=Slot.of(NativeCallDeclaration(
+                                         abi_id=Slot.of(symbol), native_kinds=(symbol,),
+                                         inputs=ports.tensor_inputs, outputs=(key_cache,),
+                                     ))),
             attention=replace(common.attention, tail_rows=Slot.of(valid_tail_rows), cache_visible=Slot.of(True)),
             memory=OpMemoryContract(physical_row_bytes=Slot.of(float(pooled_row))),
         ),
@@ -482,20 +608,34 @@ def _emit_row_shard_gather(
     assembled = sum(sizes) * row_bytes
     scratch = b.work("index_exchange_stage", (packed,), (max(sizes), output_width),
                      read=valid_rows * row_bytes, write=packet, family="copy")
+    axis: MeshAxisName = "local_tp" if forced else "tp"
     sharding = OpShardingContract(
-        group_axis=Slot.of(AxisName("local_tp" if forced else "tp")), steps=Slot.of(divisor - 1),
+        group_axis=Slot.of(AxisName(axis)), steps=Slot.of(divisor - 1),
         local_tp_width=Slot.of(divisor), row_shard_tp=Slot.of(divisor), rank_owned_rows=Slot.of(valid_rows),
         shard_sizes=tuple(RankShardSize(rank, rows) for rank, rows in enumerate(sizes)),
         peer_shard_bytes=tuple(packet for _ in range(divisor - 1)), assembled_bytes=Slot.of(float(assembled)),
         assembled_shape=Slot.of((sum(sizes), output_width)), padded_exchange_bytes=Slot.of(float(packet * divisor)),
         gather_position=Slot.of("before_sfa_consumes_index_topk"),
     )
-    wire = b.add(comm_op(
-        op_id=b.prefix + ".index_kpool_row_shard_gather", deps=(scratch,),
-        family="allgather", phase=b.common["phase"], recipe=ROW_SHARD_GATHER,
-        stage=b.common["stage"], layer=b.common["layer"], requests=b.common["requests"],
-        link_bytes=packet * (divisor - 1), shape=(divisor * max(sizes), output_width),
-        dtype="int32", sharding=sharding,
+    ssa = LogicalGraphBuilder(
+        prefix=b.prefix, layer_idx=b.common["layer"],
+        role=_logical_role(b.common["phase"]),
+        stage=b.common["stage"], requests=b.common["requests"],
+    )
+    staged_val = ssa.input("x", (max(sizes), output_width), DTypeCode.INT32, producer=NodeId(scratch))
+    ssa.collective(
+        staged_val, kind="allgather", axis=axis, group_size=divisor, dim=0,
+        name="index_kpool_row_shard_gather", recipe=ROW_SHARD_GATHER,
+    )
+    wire_op, = ssa.emit_op_spec_bridge()
+    wire = b.add(replace(
+        wire_op,
+        sharding=replace(
+            sharding,
+            comm_axis=wire_op.sharding.comm_axis,
+            collective=wire_op.sharding.collective,
+            comm_group_size=wire_op.sharding.comm_group_size,
+        ),
     ))
     gathered = b.work(
         "index_exchange_restore", (wire,), (sum(sizes), output_width),
@@ -599,6 +739,11 @@ def selection(
     selection_ids = tuple(v.request_id for v in valid_views)
     selection_rows = tuple(g.selected_tokens for g in global_geometry)
     selected = sum(g.selected_pools for g in geometry)
+    pool_work = PoolIndexerParams(
+        native_rows, work_ledger["wave_rows"], work_ledger["scanned_pools_by_wave"],
+        work_ledger["sparse_count"], work_ledger["sort_selected"], work_ledger["index_output_width"],
+        return_value,
+    )
     common = OpExecutionContract(
         attention=OpAttentionContract(
             compress_ratio=Slot.of(pool), query_rows=Slot.of(valid_rows), physical_query_rows=Slot.of(native_rows),
@@ -620,19 +765,67 @@ def selection(
             score_dtype=Slot.of(op_enums.parse_numeric_format(score_dtype)), indexer_kind=Slot.of(op_enums.parse_index_kind(score_mode)),
         )),
     )
-    input_bytes = (local_tokens * heads * (width + 1) * 2
+    input_bytes = (local_tokens * heads * (width + 1) * _POOL_STATE_COPIES
                    + len(owned_views) * (REQUEST_METADATA_BYTES + columns * INT32_BYTES))
+    req_shape = (len(owned_views) + 1,)
+    prep_shape = (native_rows, heads, width)
+    prep_inputs, prep_outputs, prep_semantics, prep_call = build_nonempty_inputs_contract(
+        query=query, prep_shape=prep_shape, req_shape=req_shape, source=_NATIVE_SOURCE,
+    )
     prepared = b.work(
-        "cann_keypool_nonempty_inputs", (query, weights, cache), (native_rows, heads, width),
+        "cann_keypool_nonempty_inputs", (query, weights, cache), prep_shape,
         read=input_bytes, write=input_bytes, vector=len(owned_views) + 1, family="copy", dtype="bf16",
-        execution=common,
+        ports=OpPortContract(
+            tensor_inputs=prep_inputs, tensor_outputs=prep_outputs,
+        ),
+        execution=replace(common, lowering=replace(
+            common.lowering,
+            native_kind=Slot.of(SymbolName(_PREPARE_NONEMPTY_SYMBOL)),
+            native_call=Slot.of(prep_call),
+        )),
     )
+    b.ops[-1] = b.ops[-1].with_semantics(prep_semantics)
     work: Work = pool_key_indexer_work(work_ledger)
-    indices = _planned(
-        b, POOL_KEY_RECIPE, (prepared, cache), (native_rows, heads, width), work, kernel="PoolKeyIndexer",
-        family="indexer", dtype=score_dtype, execution=common,
-        output=TensorGeometry(PortName("output"), shape=Slot.of((native_rows, output_width))),
+    scorer = SparseIndexerKernelSpec(
+        variant="lightning_indexer_fused_topk", batch_size=len(owned_views) + 1, query_tokens=native_rows,
+        scanned_rows=max((item.scanned_pools for item in geometry), default=0),
+        index_heads=heads, index_dim=width, topk_items=plan.index_topk, fused_topk=True,
+        compress_ratio=pool, query_dtype=parse_dtype_code(score_dtype), cache_dtype=parse_dtype_code(quant.index_dtype),
+        return_values=return_value, pool_indexer=Slot.of(pool_work),
     )
+    indexer_out = TensorGeometry(
+        PortName("output"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((native_rows, pool_work.index_columns)),
+    )
+    indexer_extra = (TensorGeometry(
+        PortName("sparse_values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of((native_rows, pool_topk)),
+    ),) if return_value else ()
+    indexer_call = NativeCallDeclaration(
+        abi_id=Slot.of(_POOL_KEY_INDEXER_SYMBOL),
+        caller=Slot.of(_POOL_KEY_INDEXER_SYMBOL),
+        source=Slot.of(_NATIVE_SOURCE),
+        inputs=(
+            TensorGeometry(PortName("query"), Slot.of(DTypeCode(score_dtype)), Slot.of((native_rows, heads, width)),
+                           producer=Slot.of(NodeId(prepared))),
+            TensorGeometry(PortName("key"), Slot.of(DTypeCode(quant.index_dtype)), Slot.of((native_rows, width)),
+                           producer=Slot.of(NodeId(cache))),
+            TensorGeometry(PortName("weights"), Slot.of(DTypeCode.BF16), Slot.of((native_rows, heads))),
+        ),
+        outputs=(indexer_out, *indexer_extra),
+        native_kinds=(_POOL_KEY_INDEXER_SYMBOL,),
+    )
+    indices = _planned(
+        b, POOL_KEY_RECIPE, (prepared, cache), (native_rows, heads, width), work, kernel=_POOL_KEY_INDEXER_SYMBOL,
+        family="indexer", dtype=score_dtype, execution=replace(
+            common,
+            lowering=replace(common.lowering, native_call=Slot.of(indexer_call)),
+            kernels=Slot.of(replace(common.kernels.value, sparse_indexer=Slot.of(scorer))),
+        ),
+        output=indexer_out,
+        extra_outputs=indexer_extra,
+    )
+    b.ops[-1] = b.ops[-1].with_semantics(_indexer_semantics(
+        plan=plan, quant=quant, heads=heads, width=width, topk=plan.index_topk,
+    ))
     if hierarchy is not None and runtime is not None:
         by_id = {op.op_id: op for op in b.ops}
         scored = by_id[indices]
@@ -646,24 +839,33 @@ def selection(
             hierarchy=hierarchy, kv_hbm_bytes=kv_hbm,
             kv_mte2_bytes=kv_mte2)
         b.ops[b.ops.index(scored)] = updated
-        b.ops[b.ops.index(scored)] = updated
     # The generic MLA composer creates cache producers first. This caller
     # computes Q/head weights before entering the producer, then gathers state
     # and calls KeyPool. Restore that real enqueue/dependency order while
     # keeping producer ops (and any PCP index gather consuming them) strictly
     # before ``cann_keypool_nonempty_inputs`` so the DAG stays topological.
     _restore_producer_order(b, prepared, query, weights)
-    packed = b.work("index_topk", (indices,), (local_tokens, output_width),
+    pack_out_shape = (local_tokens, output_width)
+    pack_inputs, pack_outputs, pack_semantics, pack_call = build_pack_indices_contract(
+        indices=indices, native_rows=native_rows, index_columns=pool_work.index_columns,
+        local_tokens=local_tokens, output_width=output_width, source=_NATIVE_SOURCE,
+    )
+    packed = b.work("index_topk", (indices,), pack_out_shape,
         read=selected * pool * INT32_BYTES + (valid_rows + local_tokens) * INT64_BYTES,
         write=local_tokens * output_columns * INT32_BYTES, vector=local_tokens * output_columns,
         family="elementwise", dtype="int32",
+        ports=OpPortContract(
+            tensor_inputs=pack_inputs, tensor_outputs=pack_outputs,
+        ),
         execution=replace(
             common, lowering=replace(common.lowering, native_kind=Slot.of(SymbolName("cann_keypool_pack")),
-                                     kernel=Slot.of(SymbolName("cann_keypool_pack"))),
+                                     kernel=Slot.of(SymbolName("cann_keypool_pack")),
+                                     native_call=Slot.of(pack_call)),
             attention=replace(common.attention, tail_rows=Slot.of(sum(g.causal_tail_tokens for g in geometry))),
             operands=Slot.of(OperandExecutionDeclaration(selection_capacity=Slot.of(output_width))),
         ),
     )
+    b.ops[-1] = b.ops[-1].with_semantics(pack_semantics)
     gathered = packed
     group_ops: tuple[str, ...] = (prepared, indices, packed)
     if divisor > 1:

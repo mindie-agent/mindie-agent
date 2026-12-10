@@ -22,16 +22,19 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.catalog.ops import gemm_op, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.leaf_specs import MoeRoutingKernelSpec, router_topk_work
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpLoweringContract,
     OpMoeContract,
+    OpPointwiseContract,
 )
-from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.prediction.values.rewrite import add_input_ports
 from mindie_agent.sim.schema.abi import (
@@ -240,7 +243,7 @@ def sandwich_router_selection(
 
     def emit(
         name: str, family: str, kernel: str, shape: tuple[int, ...], deps: tuple[str, ...],
-        *, dtype: str = "fp32", read: float, work: float = 1,
+        *, dtype: str = "fp32", read: float, work: float = 1, reduction_extent: int = 0,
         ports: OpPortContract = EMPTY_OP_PORT_CONTRACT, write: float | None = None,
     ) -> OpSpec:
         symbol = Slot.of(SymbolName(kernel))
@@ -251,7 +254,12 @@ def sandwich_router_selection(
             read_bytes_override=Slot.of(read), write_bytes_override=(
                 Slot.of(write) if write is not None else Slot.of(math.prod(shape) * dtype_bytes(dtype))
             ),
-            execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=symbol, kernel=symbol)),
+            execution=OpExecutionContract(
+                lowering=OpLoweringContract(native_kind=symbol, kernel=symbol),
+                pointwise=OpPointwiseContract(
+                    reduction_width=Slot.of(reduction_extent) if reduction_extent else EMPTY_SLOT,
+                ),
+            ),
         )
         ops.append(op)
         return op
@@ -265,7 +273,7 @@ def sandwich_router_selection(
     ids = emit(
         "select_expert_logits", "topk", "TopKV2", ids_shape, (logits_input,),
         read=logits_bytes, write=weights_bytes + ids_bytes,
-        work=experts * math.log2(max(1, selected)) / selected,
+        work=router_topk_work(tokens, experts, selected, "expert_topk") / math.prod(ids_shape) if tokens else 0,
         ports=OpPortContract(tensor_outputs=(
             TensorGeometry(PortName("values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(ids_shape)),
             TensorGeometry(PortName("ids"), dtype=Slot.of(DTypeCode("int64")), shape=Slot.of(ids_shape)),
@@ -288,7 +296,7 @@ def sandwich_router_selection(
     ))
     mask = emit(
         "router_mask_sum", "reduce", "ReduceSum", logits_shape, (onehot.op_id,),
-        dtype="int64", read=onehot.mte3_bytes, work=selected - 1,
+        dtype="int64", read=onehot.mte3_bytes, work=selected - 1, reduction_extent=selected,
     )
     mask_float = emit("router_mask_cast", "cast", "Cast", logits_shape, (mask.op_id,), read=mask.mte3_bytes)
     masked = emit(
@@ -296,7 +304,7 @@ def sandwich_router_selection(
     )
     total = emit(
         "router_prob_sum", "reduce", "ReduceSum", row_shape, (masked.op_id,),
-        read=logits_bytes, work=experts - 1,
+        read=logits_bytes, work=experts - 1, reduction_extent=experts,
     )
     positive = emit("router_prob_positive", "elementwise", "Greater", row_shape, (total.op_id,),
                     dtype="bool", read=row_bytes)
@@ -438,8 +446,9 @@ def _noaux_tc_chain(
         ops_per_element=NOAUX_GROUP_TOP2_SCAN_OPS, dtype="fp32",
         family="topk", phase=mode, recipe="router_group_score_top2",
         shape=Slot.of((tokens, groups)),
-        vector_ops_override=Slot.of(NOAUX_GROUP_TOP2_SCAN_OPS * tokens * max(0, experts - groups)),
+        vector_ops_override=Slot.of(router_topk_work(tokens, experts, groups, "group_score")),
         write_bytes_override=Slot.of(tokens * groups * NOAUX_BIAS_BYTES),
+        ports=OpPortContract(input_shape=Slot.of((tokens, groups, experts // groups))),
     )
     group_select = replace(vector_op(
         op_id=prefix + ".router_group_topk", deps=(group_scores.op_id,),
@@ -447,6 +456,7 @@ def _noaux_tc_chain(
         ops_per_element=NOAUX_GROUP_TOPK_OPS_PER_GROUP, dtype="fp32",
         family="topk", phase=mode, recipe="router_group_topk",
         shape=Slot.of((tokens, group_topk)),
+        ports=OpPortContract(input_shape=Slot.of((tokens, groups))),
     ),
                        execution=OpExecutionContract(moe=OpMoeContract(group_topk=Slot.of(group_topk), groups=Slot.of(groups))),
                    )
@@ -463,6 +473,7 @@ def _noaux_tc_chain(
         ops_per_element=max(1.0, math.log2(max(1, selected))), dtype="fp32",
         family="topk", phase=mode, recipe="router_expert_topk",
         shape=Slot.of((tokens, selected)),
+        ports=OpPortContract(input_shape=Slot.of((tokens, experts))),
         write_bytes_override=Slot.of(tokens * selected * NOAUX_BIAS_BYTES),
     ),
                       quant=OpQuantContract(topk_ids_dtype=Slot.of(DTypeCode('int32'))),
@@ -515,6 +526,11 @@ def raw_selection(
         weight_bytes = dtype_bytes(weight_dtype)
         ids_producer = ops[-2].op_id
     else:
+        score = op_enums.parse_score_function(plan.router_mode)
+        routing = MoeRoutingKernelSpec(
+            tokens=tokens, hidden_size=plan.num_experts, num_experts=plan.num_experts,
+            top_k=plan.top_k, norm_type=score, dtype=DTypeCode.FP32, output_dtype=parse_dtype_code(weight_dtype),
+        ) if score == "softmax" or score == "sigmoid" or score == "sqrtsoftplus" else None
         select = replace(
             vector_op(
                 op_id=prefix + ".topk",
@@ -525,6 +541,8 @@ def raw_selection(
                 elements=tokens * plan.num_experts,
                 ops_per_element=ROUTER_SCORE_AND_TOPK_OPS
                 + (plan.top_k / plan.num_experts if hash_table else math.log2(max(1, plan.top_k))),
+                vector_ops_override=Slot.of(float(sum(routing.gating_arithmetic())))
+                if routing is not None else EMPTY_SLOT,
                 dtype="fp32",
                 family="topk",
                 phase=mode,
@@ -550,8 +568,10 @@ def raw_selection(
                 router_weight_dtype=Slot.of(DTypeCode(weight_dtype)),
             ),
             execution=OpExecutionContract(
+                kernels=Slot.of(KernelExecutionDeclarations(routing=Slot.of(routing)))
+                if routing is not None else EMPTY_SLOT,
                 moe=OpMoeContract(
-                    score_function=Slot.of(op_enums.parse_score_function(plan.router_mode)),
+                    score_function=Slot.of(score),
                     num_experts=Slot.of(int(plan.num_experts)),
                     top_k=Slot.of(int(plan.top_k)),
                 )

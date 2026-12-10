@@ -37,6 +37,7 @@ from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
     LeafExecutionProgram,
     LeafStageSpec,
+    LowerBoundFloor,
     MemoryFootprintDelta,
     ParallelBranchSpec,
     PipeCapTerm,
@@ -47,12 +48,29 @@ from mindie_agent.sim.ir.leaf_program import (
     TileWaveSpec,
     WavePhaseSpec,
 )
-from mindie_agent.sim.ir.leaf_specs import HyperConnKernelSpec
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.leaf_specs import (
+    HyperConnKernelSpec,
+    MhcParams,
+    hyper_connection_gate_mix_work,
+    rms_work,
+)
+from mindie_agent.sim.ir.physical_plan import (
+    HC_COMBINE,
+    HC_COMBINE_FINAL,
+    HC_COMBINE_NORM,
+    HC_INJECTION_LOGIT_OPS,
+    HC_PRE_SYMBOLS,
+    PhysicalKernelOp,
+    hc_combine_arithmetic,
+    hc_post_arithmetic,
+    hc_pre_arithmetic,
+    text_gated_arithmetic,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.operators import Work
+from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
 
 FP32_BYTES = 4
 _POST_D_TILE = 2048
@@ -133,24 +151,36 @@ _CALLER_CSRC_MOE_HC_PRE = SourceRef('', '', 'vllm-ascend/csrc/moe/hc_pre', '')
 _NO_WORK = ResourceWorkTerms()
 _ATTN_RES_FUSION = "attn_res_prefix_fusion"
 _TILEKERNELS_PRE = "tilekernels.mhc_pre_big_fuse_fwd"
-_NATIVE_PRE = frozenset({"HcPre", "hc_pre", "hc_pre_sinkhorn", "_C_ascend.hc_pre", "_C_ascend.npu_hc_pre_v2"})
+_NATIVE_PRE = HC_PRE_SYMBOLS
 _NATIVE_POST = frozenset({"HcPost", "hc_post", "_C_ascend.hc_post", "_C_ascend.npu_hc_post"})
-_TRITON_COMBINE = frozenset({"_hc_combine_kernel", "_hc_combine_final_kernel", "_hc_combine_norm_kernel"})
+_TRITON_COMBINE = frozenset({HC_COMBINE, HC_COMBINE_FINAL, HC_COMBINE_NORM})
 _GATE_MIX_TILE = 512
 _COMBINE_TILE = 512
 _COMBINE_FINAL_TILE = 1024
 _FP32_BITS = 32
-# Triton sigmoid uses Neg, Exp, Add and Div. Each stream then contributes
-# a multiply and accumulate. The injection path instead scales its sigmoid.
-_SIGMOID_OPS = 4
-_GATE_STREAM_OPS = _SIGMOID_OPS + 2
-_INJECTION_LOGIT_OPS = _SIGMOID_OPS + 2
-_RMSNORM_GEMMA_OPS_PER_ELEMENT = 5
 _GATE_MIX_LIVE_VECTORS = 3
 _COMBINE_NORM_LIVE_VECTORS = 3
-_SINKHORN_DECLARED_OPS_PER_COEFF = 4
 _HC_SCALE_COEFFICIENTS = 3
-_SOFTMAX_ELEMENTWISE_OPS = 4
+_HC_AFFINE_SPLIT_OPS = 5  # Scale, inverse-RMS multiply, learned scale, bias, gate.
+_ENGRAM_GATE_REDUCTIONS = 3
+_ENGRAM_GATE_ELEMENT_OPS = 7
+_ENGRAM_GATE_SCALAR_OPS = 19
+_ENGRAM_CHANNEL_WEIGHT_TENSORS = 2
+_PLE_GATE_OPS_PER_ELEM = 6
+_PLE_GATE_READ_HC_FACTOR = 2
+_PLE_GATE_WRITE_HC_FACTOR = 2
+# HardwareConfig::getVectorStartupLatency (triton-ascend) and upstream HcPre
+# Part-1 SyncAll + Part-2 Sinkhorn serial vector dependency chain:
+# Arch35 keeps the normalization in registers. Arch22 explicitly drains
+# the vector pipe between UB reduction, epsilon addition and broadcast.
+_HC_VECTOR_DEPENDENCY_CYCLES = 35
+_HC_RMS_OPS = 3  # Add epsilon, square root, reciprocal.
+_HC_AFFINE_OPS = 3  # RMS scale, learned scale and bias.
+_HC_GATE_OPS_PER_STREAM = 16  # Pre and post sigmoid gates.
+_HC_SINKHORN_SOFTMAX_DEPS = 16
+_HC_PRE_POST_GATE_DEPS = 14
+_HC_CV_LOOP_K_SIZE = 1024
+_HC_PAIRED_SYNC_DIRECTIONS = 2
 
 
 def _ceil_div(n: int, d: int) -> int:
@@ -331,8 +361,8 @@ def _triton_mix(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareE
     streams = expanded // width
     if not rows:
         return True
-    norm = implementation == "_hc_combine_norm_kernel"
-    final = implementation == "_hc_combine_final_kernel"
+    norm = implementation == HC_COMBINE_NORM
+    final = implementation == HC_COMBINE_FINAL
     tile = 1 << (width - 1).bit_length() if norm else _COMBINE_FINAL_TILE if final else _COMBINE_TILE
     if gate_mix:
         tile = _GATE_MIX_TILE
@@ -345,7 +375,7 @@ def _triton_mix(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareE
         # reduces the sigmoid-weighted streams in FP32 before the store.
         schedule.move("gate_mix_inputs", residual.payload_bytes, block.payload_bytes, owners=owners,
                       operand_ports=(_port_at(schedule.inputs, 0), _port_at(schedule.inputs, 1)))
-        schedule.vector("gate_mix", rows * width * (_GATE_STREAM_OPS * streams + 1), owners=owners)
+        schedule.vector("gate_mix", hyper_connection_gate_mix_work(rows, width, streams), owners=owners)
         schedule.move("gate_mix_output", op.outputs[0].payload_bytes,
                       pipe="mte3", direction="write", owners=owners,
                       operand_ports=(_port_at(schedule.outputs, 0),))
@@ -370,25 +400,25 @@ def _triton_mix(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareE
     if injection and tiles > 1:
         schedule.move("broadcast_injection", injection.payload_bytes * (tiles - 1),
                       resident=injection.payload_bytes <= l2_eff, owners=owners, operand_ports=(injection_port,))
-    elements = rows * expanded
-    schedule.vector("combine", elements * (1 + bool(injection))
-                    + (_INJECTION_LOGIT_OPS * programs if injection and not final else 0), owners=owners)
+    schedule.vector("combine", hc_combine_arithmetic(rows, width, streams, injection is not None)
+                    + (HC_INJECTION_LOGIT_OPS * programs if injection and not final else 0), owners=owners)
     if weight is not None:
         # hc.py:595-612 stores the rounded residual and normalizes its
         # register value. The normalization has no residual HBM reload.
         schedule.move("store_combined", op.outputs[0].payload_bytes, pipe="mte3", direction="write", owners=owners,
-                      operand_ports=(_port_at(schedule.outputs, 0),))
+                      operand_ports=(schedule.output_port("combined"),))
         weight_port = _port_at(schedule.inputs, len(op.inputs) - 1)
         schedule.move("norm_weights", weight.payload_bytes, owners=owners, operand_ports=(weight_port,))
         weight_uses = rows * (streams if weight.logical_shape == (width,) else 1)
         weights_resident = weight.payload_bytes <= l2_eff
         schedule.move("reuse_norm_weights", weight.payload_bytes * (weight_uses - 1),
                       resident=weights_resident, owners=owners, operand_ports=(weight_port,))
-        schedule.vector("grouped_rmsnorm", _RMSNORM_GEMMA_OPS_PER_ELEMENT * elements + 2 * rows * streams,
+        schedule.vector("grouped_rmsnorm", sum(rms_work(rows * streams, width, weight_offset=True)),
                         owners=owners)
     result = op.outputs[-1].payload_bytes if op.outputs else residual.payload_bytes
     schedule.move("store_hc_output", result, pipe="mte3", direction="write", owners=owners,
-                  operand_ports=(_port_at(schedule.outputs, len(op.outputs) - 1),) if op.outputs else ())
+                  operand_ports=(schedule.output_port("norm", "normalized"),) if norm else
+                  (_port_at(schedule.outputs, len(op.outputs) - 1),) if op.outputs else ())
     schedule.ub = _Storage(_FP32_BITS).tensor(_COMBINE_NORM_LIVE_VECTORS if norm else 2, tile)
     return True
 
@@ -453,29 +483,21 @@ def _split_sinkhorn(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardw
     if not rows or streams < 1 or streams * (streams + 2) != mixed:
         return False
     spec = op.spec
-    iterations = spec.mhc.value.sinkhorn_iters if isinstance(spec, HyperConnKernelSpec) and spec.mhc.present else 0
-    if not iterations:
-        # Older split HcPre plans encode the iteration count in declared
-        # work and flatten the result. The coefficient input still has T rows.
-        per_iteration = rows * mixed * _SINKHORN_DECLARED_OPS_PER_COEFF
-        count, tail = divmod(op.declared_work.total_aiv_ops, per_iteration)
-        if tail or count <= 0:
-            return False
-        iterations = int(count)
+    iterations = spec.mhc.value.sinkhorn_iters if spec.kind == "hyper_conn" and spec.mhc.present else 0
+    if iterations <= 0:
+        return False
     owners = _aiv_owners(op, schedule, rows)
     _captured_issue(schedule, op, hw)
     schedule.move("sinkhorn_inputs", mixes.payload_bytes, owners=owners, operand_ports=(_port_at(schedule.inputs, 0),))
-    coefficients = streams * streams
-    reductions = streams * (streams - 1)
     # Stable row softmax, then a column pass and alternating row/column
     # passes. The coefficient block stays in UB throughout.
     barrier = (hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns").value_or(0.0)) / 1e6
     waves = _ceil_div(rows, len(owners))
-    schedule.vector("sinkhorn_gates", rows * 2 * streams * _SIGMOID_OPS, owners=owners)
-    softmax = 2 * reductions + _SOFTMAX_ELEMENTWISE_OPS * coefficients
-    schedule.vector("sinkhorn_softmax", rows * softmax, owners=owners, latency_ms=2 * waves * barrier)
+    gates, softmax, normalization = MhcParams(streams, mixed, iterations).split_sinkhorn_work(rows)
+    schedule.vector("sinkhorn_gates", gates, owners=owners)
+    schedule.vector("sinkhorn_softmax", softmax, owners=owners, latency_ms=2 * waves * barrier)
     passes = 2 * iterations - 1
-    schedule.vector("sinkhorn_normalize", rows * passes * (reductions + streams + coefficients),
+    schedule.vector("sinkhorn_normalize", normalization,
                     owners=owners, latency_ms=2 * passes * waves * barrier)
     schedule.move("sinkhorn_outputs", mixes.payload_bytes, pipe="mte3", direction="write", owners=owners,
                   operand_ports=(_port_at(schedule.outputs, 0),) if len(schedule.outputs) == 1 else ())
@@ -483,8 +505,48 @@ def _split_sinkhorn(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardw
     return True
 
 
-def _mhc(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
-         precision: ComputePrecision, implementation: str) -> None:
+def _hc_pre_serial_ms(
+    hw: ResolvedHardwareEnv,
+    arch: DieMicroarchSpec,
+    rows: int,
+    width: int,
+    streams: int,
+    sinkhorn_iters: int,
+    owners: tuple[int, ...],
+    *,
+    arch22_membase: bool,
+) -> tuple[float, float]:
+    """Return Part-1 cross-core sync latency and Part-2 Sinkhorn serial latency in ms."""
+    sync_all_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / NS_PER_MS
+    part1_sync_ms = sync_all_ms
+    if arch22_membase and width > 0 and streams > 0:
+        total_k = width * streams
+        k_blocks = min(max(1, arch.aic_count), max(1, _ceil_div(total_k, _HC_CV_LOOP_K_SIZE)))
+        k_chunks_per_core = _ceil_div(total_k, k_blocks * _HC_CV_LOOP_K_SIZE)
+        paired_ms = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0) / NS_PER_MS
+        part1_sync_ms += _HC_PAIRED_SYNC_DIRECTIONS * k_chunks_per_core * paired_ms
+    clock = arch.clock_hz
+    cycle_ms = MS_PER_SECOND / clock if clock else 0.0
+    waves = _ceil_div(rows, max(1, len(owners)))
+    half_steps = max(0, 2 * sinkhorn_iters - 1) if sinkhorn_iters > 0 else 0
+    serial_deps = _HC_PRE_POST_GATE_DEPS + (
+        _HC_SINKHORN_SOFTMAX_DEPS + half_steps * (2 * streams + 1)
+        if sinkhorn_iters > 0
+        else 0
+    )
+    startup = serial_deps * _HC_VECTOR_DEPENDENCY_CYCLES * cycle_ms
+    barriers = half_steps * (streams + 1) if arch22_membase else 0
+    fence = hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns").value_or(0.0) / NS_PER_MS
+    # Each coefficient issues an FP32 divide in each normalization pass;
+    # the initial softmax also exponentiates each coefficient.
+    sfu = hw.primitive_band("P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv")
+    special_ms = (half_steps + 2) * streams * streams * MS_PER_SECOND / sfu.value if sfu.found and sinkhorn_iters else 0.0
+    sinkhorn_ms = waves * (startup + barriers * fence + special_ms)
+    return part1_sync_ms, sinkhorn_ms
+
+
+def _mhc(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperConnKernelSpec, storage: _Storage,
+         precision: ComputePrecision, implementation: str, hw: ResolvedHardwareEnv) -> None:
     params = spec.mhc.value if spec.mhc.present else None
     if params is None or params.hc_mult < 1 or params.split_k < 1 or params.sinkhorn_iters < 0:
         raise ValueError("hyper_connections_invalid_mhc_params")
@@ -498,7 +560,7 @@ def _mhc(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
         schedule.move("post_inputs", x, y, *planes, operand_ports=(
             schedule.input_port("residual"), schedule.input_port("x", "input"), post_port, comb_port,
         ))
-        schedule.vector("post_mix", t * c * h * (2 * c + 1))
+        schedule.vector("post_mix", hc_post_arithmetic(t, h, c))
         if params.has_collapse:
             schedule.vector("collapse_and_norm", t * (h * (2 * c + 3) + 2))
         schedule.move("post_output", y if params.has_collapse else x, pipe="mte3", direction="write",
@@ -511,12 +573,14 @@ def _mhc(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
         raise ValueError("hyper_connections_invalid_mhc_projection")
     partials = 4 * t * s * (mix + 1)
     precomputed = spec.variant in {"mhc_sinkhorn", "mhc_pre_mix"} or implementation in {_TILEKERNELS_PRE, "_hc_gate_mix_kernel"}
+    native_pre = implementation in _NATIVE_PRE and not precomputed
     residual_port = schedule.input_port("residual", "x", "input", "hidden_states")
+    if native_pre:
+        _captured_issue(schedule, op, hw)
     if precomputed:
         schedule.move("precomputed_projection", partials,
                       operand_ports=(schedule.input_port("partials", "projection", "mixes"),))
     else:
-        native_pre = implementation in _NATIVE_PRE
         schedule.matrix("projection", t, k, mix, storage, "hf32" if native_pre else precision,
                         weight_storage=_Storage(_FP32_BITS) if native_pre else None, splits=s, extra_column=True,
                         operand_port=residual_port, weight_port=schedule.input_port("hc_fn", "phi", "weight", "fn"))
@@ -526,20 +590,58 @@ def _mhc(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
             schedule.stage("projection_to_ub", work=ResourceWorkTerms(fixpipe_bytes=partials))
         else:
             schedule.materialize("projection_partials", partials, from_cube=True)
+    part2_owners = _aiv_owners(op, schedule, t) if native_pre else ()
+    part1_sync_ms, sinkhorn_ms = (
+        _hc_pre_serial_ms(hw, schedule.arch, t, h, c, params.sinkhorn_iters, part2_owners, arch22_membase=False)
+        if native_pre
+        else (0.0, 0.0)
+    )
     base_port = schedule.input_port("hc_base", "base", "bias")
     scale_port = schedule.input_port("hc_scale", "scale", "alpha")
     planes = _coefficient_planes(mix * FP32_BYTES, _HC_SCALE_COEFFICIENTS * FP32_BYTES, base_port, scale_port)
-    schedule.move("coefficient_inputs", *planes, operand_ports=(base_port, scale_port))
+    schedule.move("coefficient_inputs", *planes, latency_ms=part1_sync_ms, operand_ports=(base_port, scale_port))
     half_steps = 2 * params.sinkhorn_iters
     entries, adds = c * c, c * (c - 1)
     sinkhorn = adds + 3 * entries + half_steps * (adds + entries) + max(0, half_steps - 1) * c
-    schedule.vector("merge_and_normalize", t * ((mix + 1) * (s - 1) + 3 + 3 * mix + 16 * c + sinkhorn))
+    schedule.vector("merge_and_normalize", t * ((mix + 1) * (s - 1) + _HC_RMS_OPS + _HC_AFFINE_OPS * mix + _HC_GATE_OPS_PER_STREAM * c + sinkhorn),
+                    owners=part2_owners, latency_ms=sinkhorn_ms)
     schedule.move("residual_inputs", x, operand_ports=(residual_port,))
-    schedule.vector("pre_mix", t * h * (2 * c - 1))
+    schedule.vector("pre_mix", t * h * (2 * c - 1), owners=part2_owners)
     post_port, comb_port = schedule.output_port("post"), schedule.output_port("comb", "comb_frag")
     planes = _coefficient_planes(post_bytes, comb_bytes, post_port, comb_port)
     schedule.move("pre_outputs", y, *planes, pipe="mte3", direction="write",
                   operand_ports=(result_port, post_port, comb_port))
+
+
+def _native_pre_membase(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperConnKernelSpec,
+                        storage: _Storage, hw: ResolvedHardwareEnv) -> None:
+    params = spec.mhc.value
+    rows, width, streams, mixed = spec.tokens, spec.hidden_size, params.hc_mult, params.n_mix
+    _, coefficient_ops, mix_ops = hc_pre_arithmetic(spec)
+    _captured_issue(schedule, op, hw)
+    # The membase cube consumes an FP32 GM workspace produced by paired
+    # vector cores. The register-based kernel feeds its cube directly.
+    elements = rows * width * streams
+    schedule.move("read_projection_x", storage.tensor(rows, width * streams), operand_ports=(schedule.input_port("x"),))
+    schedule.vector("cast_projection_x", elements)
+    schedule.materialize("projection_x_fp32", elements * FP32_BYTES, consumer_pipe="mte2_aic")
+    schedule.matrix("projection", rows, width * streams, mixed, _Storage(_FP32_BITS), "hf32",
+                    operand_loaded=True, weight_port=schedule.input_port("hc_fn"))
+    schedule.materialize("projection_and_rms_partials", rows * params.split_k * (mixed + 1) * FP32_BYTES,
+                         from_cube=True)
+    part2_owners = _aiv_owners(op, schedule, rows)
+    part1_sync_ms, sinkhorn_ms = _hc_pre_serial_ms(
+        hw, schedule.arch, rows, width, streams, params.sinkhorn_iters, part2_owners, arch22_membase=True,
+    )
+    schedule.move("coefficient_inputs", _HC_SCALE_COEFFICIENTS * FP32_BYTES, mixed * FP32_BYTES,
+                  latency_ms=part1_sync_ms,
+                  operand_ports=(schedule.input_port("hc_scale"), schedule.input_port("hc_base")))
+    schedule.vector("rms_gates_sinkhorn", coefficient_ops, owners=part2_owners, latency_ms=sinkhorn_ms)
+    schedule.vector("pre_mix", mix_ops, owners=part2_owners)
+    schedule.move("pre_outputs", storage.tensor(rows, width), rows * streams * FP32_BYTES,
+                  rows * streams * streams * FP32_BYTES, pipe="mte3", direction="write",
+                  operand_ports=(schedule.output_port("output", "y"), schedule.output_port("post"),
+                                 schedule.output_port("comb", "comb_frag")))
 
 
 def _attn_res(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage, fused: bool) -> None:
@@ -547,13 +649,14 @@ def _attn_res(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
     if params is None or not 0 <= params.valid_history <= params.capacity or params.need_backward:
         raise ValueError("hyper_connections_invalid_attn_res_forward")
     t, h, history = spec.tokens, spec.hidden_size, params.valid_history
+    add, bypass, score, mix, norm = params.arithmetic(t, h)
     payload = storage.tensor(t, h)
     row = storage.tensor(1, h)
     schedule.move("prefix_inputs", payload, payload if params.fuse_add else 0, operand_ports=(
         schedule.input_port("prefix_sum", "activation"), schedule.input_port("addend"),
     ))
     if params.fuse_add:
-        schedule.vector("prefix_add", 4 * t * h)
+        schedule.vector("prefix_add", add)
         if not fused:
             schedule.materialize("prefix_sum", payload)
     if history:
@@ -573,8 +676,6 @@ def _attn_res(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
             schedule.input_port("proj_weight"), schedule.input_port("norm_weight"),
         ))
         rows = history + 1
-        score = t * rows * (8 * h + 1) + 3 * h
-        mix = t * (5 * rows - 1 + 2 * rows * h)
         schedule.vector("history_scores", score)
         if not fused:
             schedule.materialize("history_scores", 4 * t * rows)
@@ -589,14 +690,14 @@ def _attn_res(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
                 schedule.move("history_reloads", reload_rows * payload, resident=(
                     history * payload + 2 * row <= schedule.arch.l2_bytes * schedule.arch.l2_effective_fraction
                 ), operand_ports=(history_port,))
-        schedule.vector("history_mix", mix + t * h)
+        schedule.vector("history_mix", mix)
     else:
-        schedule.vector("prefix_bypass", 2 * t * h)
+        schedule.vector("prefix_bypass", bypass)
     if params.output_norm:
         if not fused:
             schedule.materialize("mixed_prefix", payload)
         schedule.move("output_norm_weights", row, operand_ports=(schedule.input_port("output_norm_weight"),))
-        schedule.vector("output_norm", t * (7 * h + 3))
+        schedule.vector("output_norm", norm)
     schedule.move("prefix_output", payload, pipe="mte3", direction="write",
                   operand_ports=(schedule.output_port("hidden_states", "output", "y"),))
 
@@ -606,28 +707,30 @@ def _text_gate(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage
     params = spec.text_gated.value if spec.text_gated.present else None
     if params is None or min(params.hc_mult, params.d_dim, params.rank) < 1:
         raise ValueError("hyper_connections_invalid_text_gate_params")
-    t, h, c, d, r = spec.tokens, spec.hidden_size, params.hc_mult, params.d_dim, params.rank
-    raw = r + c * int(params.has_gate)
+    t, h, d, r = spec.tokens, spec.hidden_size, params.d_dim, params.rank
+    _, norm_work, activation, mixing, gates = text_gated_arithmetic(spec)
     x = storage.tensor(t, d)
     x_port = schedule.input_port("x", "input", "hidden_states")
     schedule.move("text_input", x, FP32_BYTES * d * int(params.has_gamma),
                   operand_ports=(x_port, schedule.input_port("gamma", "norm_weight")))
-    groups = c if d == c * h else 1
-    schedule.vector("input_rms", t * (3 * d + 2 * groups + d * int(params.has_gamma)))
+    schedule.vector("input_rms", sum(norm_work))
     schedule.materialize("normalized_input", x, consumer_pipe="mte2_aic")
-    schedule.matrix("down_projection", t, d, raw, storage, precision, operand_loaded=True,
+    schedule.matrix("down_projection", t, d, r, storage, precision, operand_loaded=True,
                     weight_port=schedule.input_port("w_down", "down_weight"))
-    schedule.materialize("down_output", storage.tensor(t, raw), from_cube=True)
-    schedule.vector("down_activation", t * (5 * r + 6 * c * int(params.has_gate)))
+    if gates:
+        schedule.matrix("gate_projection", t, d, gates, storage, precision, operand_loaded=True,
+                        weight_port=schedule.input_port("w_gate"))
+    schedule.materialize("down_output", storage.tensor(t, r + gates), from_cube=True)
+    schedule.vector("down_activation", activation)
     schedule.materialize("activated_lowrank", storage.tensor(t, r), consumer_pipe="mte2_aic")
     schedule.matrix("up_projection", t, r, d, storage, precision, operand_loaded=True,
                     weight_port=schedule.input_port("w_up", "up_weight"))
     schedule.materialize("up_output", x, from_cube=True)
-    schedule.move("gated_residual_input", x, operand_ports=(x_port,))
-    schedule.vector("gated_reduction", 6 * t * c * h)
-    schedule.move("text_output", storage.tensor(t, h), storage.tensor(t, c) * int(params.has_gate),
+    schedule.move("normalized_input_for_mix", x, resident=x <= schedule.arch.l2_bytes * schedule.arch.l2_effective_fraction)
+    schedule.vector("gated_reduction", mixing)
+    schedule.move("text_output", storage.tensor(t, h), storage.tensor(t, gates),
                   pipe="mte3", direction="write", operand_ports=(
-                      schedule.output_port("mixed", "y", "output"), schedule.output_port("gate", "gates"),
+                      schedule.output_port("mixed", "y", "output"), schedule.output_port("inject", "gate", "gates"),
                   ))
 
 
@@ -655,24 +758,126 @@ def _engram(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage) -
                   operand_ports=(schedule.output_port("output", "y", "out"),))
 
 
+def _auxiliary_hc_work(op: PhysicalKernelOp, implementation: str) -> tuple[int, int, int]:
+    """Derive ``(read_bytes, vector_ops, write_bytes)`` for split HC, Mean, and Engram/PLE gates."""
+    spec = op.spec
+    if implementation == cann_symbols.Mean:
+        if spec.kind != "hyper_conn":
+            raise ValueError("hyper_connections_mean_requires_hyper_conn_spec")
+        rows, hidden = spec.tokens, spec.hidden_size
+        elem = int(dtype_bytes(spec.dtype))
+        streams = (
+            spec.mhc.value.hc_mult if spec.mhc.present
+            else (op.inputs[0].logical_shape[-1] // hidden if op.inputs and op.inputs[0].logical_shape and hidden else 1)
+        )
+        read = op.inputs[0].payload_bytes if op.inputs else rows * streams * hidden * elem
+        write = op.outputs[0].payload_bytes if op.outputs else rows * hidden * elem
+        return read, rows * hidden * streams, write
+    if implementation in {HC_COMBINE, HC_COMBINE_FINAL}:
+        if spec.kind == "hyper_conn":
+            rows, hidden = spec.tokens, spec.hidden_size
+            streams = spec.mhc.value.hc_mult if spec.mhc.present else 1
+            elem = int(dtype_bytes(spec.dtype))
+            if spec.variant == "mhc_pre_mix":
+                return (
+                    rows * streams * (hidden * elem + FP32_BYTES),
+                    rows * hidden * (2 * streams - 1),
+                    rows * hidden * elem,
+                )
+            has_injection = any(port.port_name == "injection" for port in op.input_ports)
+            injected = has_injection or len(op.inputs) > 2
+            if implementation == HC_COMBINE_FINAL and not injected:
+                return (
+                    rows * streams * (hidden * elem + FP32_BYTES),
+                    2 * rows * hidden * streams,
+                    rows * hidden * elem,
+                )
+            return (
+                rows * (streams * hidden + hidden + (streams if injected else 0)) * elem,
+                hc_combine_arithmetic(rows, hidden, streams, injected),
+                rows * streams * hidden * elem,
+            )
+        if spec.kind != "vector_norm":
+            raise ValueError("hyper_connections_combine_requires_typed_spec")
+        elem_in = int(dtype_bytes(spec.input_dtype))
+        elem_out = int(dtype_bytes(spec.output_dtype))
+        read = sum(tensor.payload_bytes for tensor in op.inputs) if op.inputs else spec.rows * spec.width * elem_in
+        write = sum(tensor.payload_bytes for tensor in op.outputs) if op.outputs else spec.rows * spec.width * elem_out
+        return read, spec.rows * spec.width, write
+    if spec.kind != "vector_norm":
+        raise ValueError("hyper_connections_auxiliary_requires_vector_norm_spec")
+    elem_in = int(dtype_bytes(spec.input_dtype))
+    elem_out = int(dtype_bytes(spec.output_dtype))
+    if implementation == "hc_inv_rms":
+        if op.inputs and len(op.inputs[0].logical_shape) >= 2:
+            rows = op.inputs[0].logical_shape[0]
+            cols = prod(op.inputs[0].logical_shape[1:])
+        else:
+            rows, cols = spec.rows, spec.width
+        read = op.inputs[0].payload_bytes if op.inputs else rows * cols * elem_in
+        write = op.outputs[0].payload_bytes if op.outputs else rows * elem_out
+        return read, rows * (2 * cols + _HC_RMS_OPS), write
+    if implementation == "hc_affine":
+        rows, mixed = spec.rows, spec.width
+        read = (rows * (mixed + 1) + mixed + _HC_SCALE_COEFFICIENTS) * elem_in
+        return read, rows * mixed * _HC_AFFINE_SPLIT_OPS, rows * mixed * elem_out
+    if implementation == "_engram_gate_kernel":
+        if len(op.outputs) == 1 and len(op.outputs[0].logical_shape) == 3:
+            tokens, hc_mult, hidden = op.outputs[0].logical_shape
+            branch_rows = tokens * hc_mult
+            read = (
+                (tokens * (_ENGRAM_CHANNEL_WEIGHT_TENSORS * hc_mult + 1)
+                 + _ENGRAM_CHANNEL_WEIGHT_TENSORS * hc_mult) * hidden * elem_in
+                if tokens > 0 else 0
+            )
+            ops = (
+                branch_rows * (
+                    _ENGRAM_GATE_REDUCTIONS * max(0, hidden - 1)
+                    + _ENGRAM_GATE_ELEMENT_OPS * hidden
+                    + _ENGRAM_GATE_SCALAR_OPS
+                )
+                if branch_rows > 0 else 0
+            )
+            return read, ops, branch_rows * hidden * elem_out
+        if op.inputs and len(op.inputs[0].logical_shape) == 2 and op.outputs:
+            tokens, kv_width = op.inputs[0].logical_shape
+            if len(op.outputs) == 2:
+                hc_hidden = op.outputs[1].logical_shape[-1]
+            else:
+                hc_hidden = op.outputs[0].logical_shape[-1] // _PLE_GATE_WRITE_HC_FACTOR
+            hidden = kv_width - hc_hidden
+            if hidden > 0 and hc_hidden % hidden == 0:
+                hc_mult = hc_hidden // hidden
+                read = (_PLE_GATE_READ_HC_FACTOR * hc_mult + 1) * hidden * tokens * elem_in
+                ops = max(1, tokens * hc_mult * hidden) * _PLE_GATE_OPS_PER_ELEM
+                write = _PLE_GATE_WRITE_HC_FACTOR * hc_mult * hidden * tokens * elem_out
+                return read, ops, write
+        read = sum(tensor.payload_bytes for tensor in op.inputs) if op.inputs else spec.rows * spec.width * elem_in
+        write = sum(tensor.payload_bytes for tensor in op.outputs) if op.outputs else spec.rows * spec.width * elem_out
+        return read, spec.rows * spec.width, write
+    raise ValueError(f"hyper_connections_auxiliary_unsupported:{implementation}")
+
+
 @dataclass(frozen=True, slots=True)
 class HyperConnectionsLeaf:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
+        if (reg_base := _reg_base_a5_program(op, hw)).present:
+            return reg_base.value
         if not hw.microarch.present:
             raise ValueError("hyper_connections_requires_spec_and_microarchitecture")
         abi = op.validate_executable_abi()
         schedule = _Schedule(hw.microarch.value, op.occurrence_key[2], op.stream_id, op.input_ports, op.output_ports)
         if _triton_mix(schedule, op, hw) or _split_sinkhorn(schedule, op, hw):
             return _program(op, hw, schedule)
-        if abi.implementation_id in {cann_symbols.Mean, cann_symbols.Sigmoid, "_hc_combine_kernel", "_hc_combine_final_kernel"} or (
+        if abi.implementation_id in {cann_symbols.Mean, HC_COMBINE, HC_COMBINE_FINAL} or (
             op.spec.kind == "vector_norm"
-            and abi.implementation_id in {"_engram_gate_kernel", "hc_inv_rms", "hc_affine", "hc_sinkhorn"}
+            and abi.implementation_id in {"_engram_gate_kernel", "hc_inv_rms", "hc_affine"}
         ):
-            work = op.declared_work
-            schedule.move("load_inputs", ceil(work.hbm_read_bytes),
+            read_bytes, vector_ops, write_bytes = _auxiliary_hc_work(op, abi.implementation_id)
+            schedule.move("load_inputs", read_bytes,
                           operand_ports=(_port_at(schedule.inputs, 0),) if len(schedule.inputs) == 1 else ())
-            schedule.vector("compute", ceil(work.total_aiv_ops))
-            schedule.move("store_outputs", ceil(work.mte3_bytes), pipe="mte3", direction="write",
+            schedule.vector("compute", vector_ops)
+            schedule.move("store_outputs", write_bytes, pipe="mte3", direction="write",
                           operand_ports=(_port_at(schedule.outputs, 0),) if len(schedule.outputs) == 1 else ())
             return _program(op, hw, schedule)
         if op.spec.kind != "hyper_conn":
@@ -690,14 +895,17 @@ class HyperConnectionsLeaf:
                 case "engram_gate":
                     _engram(schedule, spec, storage)
                 case _:
-                    if (hw.soc_arch in {"A2", "A3"} and abi.implementation_id in _NATIVE_POST
+                    if (hw.soc_arch == "A3" and abi.implementation_id in _NATIVE_PRE
+                            and spec.variant == "mhc_fused_native" and spec.mhc.present and spec.mhc.value.n_mix):
+                        _native_pre_membase(schedule, op, spec, storage, hw)
+                    elif (hw.soc_arch in {"A2", "A3"} and abi.implementation_id in _NATIVE_POST
                             and spec.mhc.present and spec.mhc.value.hc_mult > 0 and not spec.mhc.value.has_collapse
                             and precision in {"bf16", "fp32"} and not storage.scale_group
                             and int(post_buffer_bytes({"hc": spec.mhc.value.hc_mult, "dtype": spec.dtype}))
                             <= hw.microarch.value.ub_bytes):
                         _native_post_membase(schedule, op, spec, hw)
                     else:
-                        _mhc(schedule, spec, storage, precision, abi.implementation_id)
+                        _mhc(schedule, op, spec, storage, precision, abi.implementation_id, hw)
         return _program(op, hw, schedule)
 
 
@@ -755,11 +963,15 @@ def _program(
         "MIX" if matrix else "AIV", capture, TheoreticalLowerBound(compute, hbm, 0, l_star_us=max(compute, hbm)),
         hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
     )
+    minimum_ms = next((ms for role, ms in arch.invocation_floors_ms if role == "cube"), 0.0) if (
+        stage_runs and abi.implementation_id in _NATIVE_PRE and matrix
+    ) else 0.0
     kind: Literal["parallel_branches", "periodic_waves", "dag"] = "parallel_branches" if branches else "periodic_waves" if waves else "dag"
     return LeafExecutionProgram(
         op.occurrence_key, op.family, abi.implementation_id, kind, work, lineage,
         op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main")), emitted_ports=op.output_ports,
         stages=tuple(schedule.stages), sync_edges=tuple(schedule.edges), branches=branches, tile_waves=waves,
+        floor=LowerBoundFloor(minimum_ms=minimum_ms, provenance="hardware_invocation" if minimum_ms else "none"),
         memory_delta=MemoryFootprintDelta(
             workspace_peak_bytes=schedule.workspace, ub_peak_bytes=schedule.ub,
             l2_hit_bytes=hits, l2_miss_bytes=misses, hbm_read_bytes=read, hbm_write_bytes=write,
@@ -827,6 +1039,7 @@ class Phase:
     domain: int = 1
     hbm_spans: tuple[HbmSpan, ...] = ()
     operand_port: Slot[PortName] = EMPTY_SLOT
+    serial_latency: Slot[float] = EMPTY_SLOT
 
 def check_capacity(geometry: _HcSourceGeometry, sizes: Mapping[str, int]) -> None:
     for pool, amount in sizes.items():
@@ -1076,6 +1289,7 @@ def pre_owner(
 def pre_second_owner(
     g: PreGeometry, owner: int, iterations: int, *,
     dependencies: tuple[str, ...] = (), msplit: bool = False, schedule: _Schedule,
+    sinkhorn_ms: float = 0.0,
 ) -> tuple[Phase, ...]:
     owned = min(g.row_former, g.rows - owner * g.row_former)
     phases = []
@@ -1086,9 +1300,13 @@ def pre_second_owner(
     post_port, comb_port = schedule.output_port("post"), schedule.output_port("comb", "comb_frag")
 
     def emit(
-        name: str, work: Work, dependencies: tuple[str, ...] = (), *, operand_port: Slot[PortName] = EMPTY_SLOT,
+        name: str, work: Work, dependencies: tuple[str, ...] = (), *,
+        operand_port: Slot[PortName] = EMPTY_SLOT, serial_latency: Slot[float] = EMPTY_SLOT,
     ) -> str:
-        phases.append(Phase(name, work, dependencies, owner, g.aivs, operand_port=operand_port))
+        phases.append(Phase(
+            name, work, dependencies, owner, g.aivs,
+            operand_port=operand_port, serial_latency=serial_latency,
+        ))
         return name
 
     base = emit('base', memory(read=MIXED_COEFFS * FP32_BYTES), dependencies, operand_port=base_port)
@@ -1129,7 +1347,8 @@ def pre_second_owner(
         # lanes, not an ideal three-add reduction. Register permutations and
         # issue latency remain unpriced in this elementary-operation envelope.
         sink = emit(tag + '.sinkhorn', Work(resources={'vector': rows * (
-            _SINKHORN_INITIAL_OPS + max(0, iterations - 1) * _SINKHORN_ITERATION_OPS)}), (comb_scale,))
+            _SINKHORN_INITIAL_OPS + max(0, iterations - 1) * _SINKHORN_ITERATION_OPS)}), (comb_scale,),
+            serial_latency=Slot.of(sinkhorn_ms) if sinkhorn_ms else EMPTY_SLOT)
         store_tail = emit(tag + '.comb_out', memory(write=rows * _COMB_COEFFS * FP32_BYTES),
                           (sink, post_store), operand_port=comb_port)
         previous = store_tail
@@ -1272,7 +1491,7 @@ def _source_stage(
             fixpipe_bytes=fixpipe * count if not hbm else 0,
             mte3_bytes=mte3 * count if not hbm else 0,
         ),
-        latency_ms=flag_ms if fixpipe else 0.0,
+        latency_ms=phase.serial_latency.value if phase.serial_latency.present else (flag_ms if fixpipe else 0.0),
         stream_id=schedule.stream_id,
         keep_empty=True,
         caps=caps,
@@ -1290,6 +1509,7 @@ class _SourceLowering:
     aic: tuple[int, ...]
     aiv: tuple[int, ...]
     flag_ms: float
+    sinkhorn_ms: float
 
     def phase(
         self, name: str, source: Sequence[Phase], owners: Callable[[Phase], tuple[int, ...]],
@@ -1383,7 +1603,8 @@ def _vector_rows(
 ) -> tuple[WavePhaseSpec, ...]:
     full, tail = divmod(rows, g.row_factor)
     sample = replace(g, rows=min(g.row_factor, rows), row_former=min(g.row_factor, rows))
-    phases = pre_second_owner(sample, 0, iterations, msplit=local, schedule=lower.schedule)
+    phases = pre_second_owner(sample, 0, iterations, msplit=local, schedule=lower.schedule,
+                              sinkhorn_ms=lower.sinkhorn_ms)
 
     def owners(_phase: Phase) -> tuple[int, ...]:
         return units
@@ -1393,7 +1614,8 @@ def _vector_rows(
         runs.append(lower.phase(f"{name}.rows", phases[1:], owners, full))
     if tail:
         tail_g = replace(sample, rows=tail, row_former=tail)
-        phases = pre_second_owner(tail_g, 0, iterations, msplit=local, schedule=lower.schedule)
+        phases = pre_second_owner(tail_g, 0, iterations, msplit=local, schedule=lower.schedule,
+                                  sinkhorn_ms=lower.sinkhorn_ms)
         runs.append(lower.phase(f"{name}.tail", phases[1:], owners))
     return tuple(runs)
 
@@ -1478,81 +1700,85 @@ def _pre_local(lower: _SourceLowering, g: PreGeometry, iterations: int) -> Itera
         yield ParallelBranchSpec(name, lower.schedule.stream_id, tile_waves=tuple(waves))
 
 
-class RegBaseHcLeaf(HyperConnectionsLeaf):
-    """Run BF16 native hyper-connections through compact source-owner schedules."""
+def _reg_base_a5_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> Slot[LeafExecutionProgram]:
+    """Run BF16 native hyper-connections through compact source-owner schedules on A5."""
+    spec = op.spec
+    implementation = op.abi_binding.implementation_id
+    if (hw.soc_arch != "A5" or not hw.microarch.present or spec.kind != "hyper_conn"
+            or spec.tokens <= 0 or spec.dtype not in {"bf16", "bfloat16"}
+            or spec.variant not in {"mhc_fused_native", "mhc_post_mix"}
+            or implementation not in _NATIVE_PRE | _NATIVE_POST):
+        return EMPTY_SLOT
+    op.validate_executable_abi()
+    arch = hw.microarch.value
+    if not spec.mhc.present:
+        raise ValueError("hyper_connections_invalid_mhc_params")
+    params = spec.mhc.value
+    if params.has_collapse:
+        return EMPTY_SLOT
+    stream = op.stream_overlap
+    aic = (stream.value.aic_core_partition if stream.present else ()) or tuple(range(arch.aic_count))
+    aiv_partition = stream.value.aiv_core_partition if stream.present else ()
+    aiv = aiv_partition or tuple(unit for owner in aic for unit in (2 * owner, 2 * owner + 1))
+    pair_count = min(len(aic), max(1, len(aiv) // 2))
+    geometry = _HcSourceGeometry(
+        pair_count, {"vector": 2 * pair_count},
+        {"l1": arch.l1_bytes, "l0a": arch.l0a_bytes, "l0b": arch.l0b_bytes,
+         "l0c": arch.l0c_bytes, "ub": arch.ub_bytes},
+    )
+    schedule = _Schedule(arch, op.occurrence_key[2], op.stream_id, op.input_ports, op.output_ports)
+    flag_ns = hw.primitive_band("P12_intracore_flag", "flag_m_fix_ns").value_or(0.0)
+    # One register-resident batch per owner. _vector_rows repeats the batch
+    # for full tiles and tails, and _pre_split already emits the SyncAll.
+    native_pre = implementation in _NATIVE_PRE and spec.variant == "mhc_fused_native"
+    chain_ms = _hc_pre_serial_ms(hw, arch, 1, spec.hidden_size, params.hc_mult, params.sinkhorn_iters,
+                                 aiv, arch22_membase=False)[1] if native_pre else 0.0
+    lower = _SourceLowering(schedule, aic, aiv if len(aiv) > 1 else aiv * 2, flag_ns / NS_PER_MS, chain_ms)
+    token_count = spec.tokens
+    view: _HcView = {"tokens": token_count, "hidden": spec.hidden_size, "hc": params.hc_mult,
+                     "dtype": "bf16"}
+    if spec.variant == "mhc_post_mix" or implementation in _NATIVE_POST:
+        coeff_dtypes = {port.dtype for port in op.input_ports if port.port_name in {"post", "comb"}}
+        if coeff_dtypes - {"fp32", "float32"}:
+            return EMPTY_SLOT
+        if implementation in _NATIVE_POST and len(op.inputs) >= _HC_POST_DATA_PORTS and op.outputs:
+            # Eager HcPost publishes a flat residual allocation. X carries
+            # the token and hidden axes needed to view its residual streams.
+            x, residual = op.inputs[:_HC_POST_DATA_PORTS]
+            if len(x.logical_shape) == _HC_POST_X_RANK:
+                tokens, hidden = x.logical_shape
+                if tokens > 0 and hidden > 0:
+                    streams, tail = divmod(prod(residual.logical_shape), tokens * hidden)
+                    if tail == 0 and streams > 0 and prod(op.outputs[0].logical_shape) == tokens * streams * hidden:
+                        token_count = tokens
+                        view.update({"tokens": tokens, "hidden": hidden, "hc": streams})
+        schedule.ub = post_geometry(view, geometry)
+        aiv = aiv_partition or tuple(range(arch.aiv_count))
+        owners = min(token_count, len(aiv))
+        rows, tail = divmod(token_count, owners)
+        branches = []
+        for units, count in ((aiv[:tail], rows + 1), (aiv[tail:owners], rows)):
+            if units:
+                name = f"post.{units[0]}"
+                sample = post_owner(view, 0, 2, 1, schedule)
+                row = tuple(p for p in sample if p.name.startswith("r1."))
+                def owners_for_post(_phase: Phase, cohort: tuple[int, ...] = units) -> tuple[int, ...]:
+                    return cohort
 
-    def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-        spec = op.spec
-        implementation = op.abi_binding.implementation_id
-        if (hw.soc_arch != "A5" or not hw.microarch.present or not isinstance(spec, HyperConnKernelSpec)
-                or spec.tokens <= 0 or spec.dtype not in {"bf16", "bfloat16"}
-                or spec.variant not in {"mhc_fused_native", "mhc_post_mix"}
-                or implementation not in _NATIVE_PRE | _NATIVE_POST):
-            return super().build_program(op, hw)
-        op.validate_executable_abi()
-        arch = hw.microarch.value
-        if not spec.mhc.present:
-            raise ValueError("hyper_connections_invalid_mhc_params")
-        params = spec.mhc.value
-        if params.has_collapse:
-            return super().build_program(op, hw)
-        stream = op.stream_overlap
-        aic = (stream.value.aic_core_partition if stream.present else ()) or tuple(range(arch.aic_count))
-        aiv_partition = stream.value.aiv_core_partition if stream.present else ()
-        aiv = aiv_partition or tuple(unit for owner in aic for unit in (2 * owner, 2 * owner + 1))
-        pair_count = min(len(aic), max(1, len(aiv) // 2))
-        geometry = _HcSourceGeometry(
-            pair_count, {"vector": 2 * pair_count},
-            {"l1": arch.l1_bytes, "l0a": arch.l0a_bytes, "l0b": arch.l0b_bytes,
-             "l0c": arch.l0c_bytes, "ub": arch.ub_bytes},
-        )
-        schedule = _Schedule(arch, op.occurrence_key[2], op.stream_id, op.input_ports, op.output_ports)
-        flag_ns = hw.primitive_band("P12_intracore_flag", "flag_m_fix_ns").value_or(0.0)
-        lower = _SourceLowering(schedule, aic, aiv if len(aiv) > 1 else aiv * 2, flag_ns / 1e6)
-        token_count = spec.tokens
-        view: _HcView = {"tokens": token_count, "hidden": spec.hidden_size, "hc": params.hc_mult,
-                "dtype": "bf16"}
-        if spec.variant == "mhc_post_mix" or implementation in _NATIVE_POST:
-            coeff_dtypes = {port.dtype for port in op.input_ports if port.port_name in {"post", "comb"}}
-            if coeff_dtypes - {"fp32", "float32"}:
-                return super().build_program(op, hw)
-            if implementation in _NATIVE_POST and len(op.inputs) >= _HC_POST_DATA_PORTS and op.outputs:
-                # Eager HcPost publishes a flat residual allocation. X carries
-                # the token and hidden axes needed to view its residual streams.
-                x, residual = op.inputs[:_HC_POST_DATA_PORTS]
-                if len(x.logical_shape) == _HC_POST_X_RANK:
-                    tokens, hidden = x.logical_shape
-                    if tokens > 0 and hidden > 0:
-                        streams, tail = divmod(prod(residual.logical_shape), tokens * hidden)
-                        if tail == 0 and streams > 0 and prod(op.outputs[0].logical_shape) == tokens * streams * hidden:
-                            token_count = tokens
-                            view.update({"tokens": tokens, "hidden": hidden, "hc": streams})
-            schedule.ub = post_geometry(view, geometry)
-            aiv = aiv_partition or tuple(range(arch.aiv_count))
-            owners = min(token_count, len(aiv))
-            rows, tail = divmod(token_count, owners)
-            branches = []
-            for units, count in ((aiv[:tail], rows + 1), (aiv[tail:owners], rows)):
-                if units:
-                    name = f"post.{units[0]}"
-                    sample = post_owner(view, 0, 2, 1, schedule)
-                    row = tuple(p for p in sample if p.name.startswith("r1."))
-                    def owners_for_post(_phase: Phase, cohort: tuple[int, ...] = units) -> tuple[int, ...]:
-                        return cohort
+                phase = lower.phase(name, row, owners_for_post, count, source_loop="r")
+                branches.append(ParallelBranchSpec(name, op.stream_id, tile_waves=(
+                    _wave((phase,), units[0], slots=_PANEL_REUSE_DEPTH),
+                )))
+        return Slot.of(_program(op, hw, schedule, branches=tuple(branches)))
 
-                    phase = lower.phase(name, row, owners_for_post, count, source_loop="r")
-                    branches.append(ParallelBranchSpec(name, op.stream_id, tile_waves=(
-                        _wave((phase,), units[0], slots=2),
-                    )))
-            return _program(op, hw, schedule, branches=tuple(branches))
-
-        view["mixed"] = params.n_mix or MIXED_COEFFS
-        tiling = pre_geometry(view, geometry)
-        schedule.ub = max(tiling.first_ub, tiling.second_ub)
-        if tiling.tiling_key == M_SPLIT_TILING_KEY:
-            return _program(op, hw, schedule, branches=tuple(_pre_local(lower, tiling, params.sinkhorn_iters)))
-        schedule.workspace = pre_workspace_breakdown(tiling)[2]
-        return _program(op, hw, schedule, waves=_pre_split(lower, tiling, params.sinkhorn_iters, hw))
+    _captured_issue(schedule, op, hw)
+    view["mixed"] = params.n_mix or MIXED_COEFFS
+    tiling = pre_geometry(view, geometry)
+    schedule.ub = max(tiling.first_ub, tiling.second_ub)
+    if tiling.tiling_key == M_SPLIT_TILING_KEY:
+        return Slot.of(_program(op, hw, schedule, branches=tuple(_pre_local(lower, tiling, params.sinkhorn_iters))))
+    _, _, schedule.workspace = pre_workspace_breakdown(tiling)
+    return Slot.of(_program(op, hw, schedule, waves=_pre_split(lower, tiling, params.sinkhorn_iters, hw)))
 
 
 HYPER_CONNECTIONS_DESCRIPTOR = LeafKernelDescriptor(
@@ -1563,9 +1789,9 @@ HYPER_CONNECTIONS_DESCRIPTOR = LeafKernelDescriptor(
         "text_gated_residual", "engram_gate", *_NATIVE_PRE, *_NATIVE_POST, "_C_ascend.attn_res_fwd",
         "AttnResFwd", "attn_res_fwd", cann_symbols.TextGatedResidual, "ascend_attn_res_prefix", _TILEKERNELS_PRE, "_hc_gate_mix_kernel",
         "_engram_gate_kernel",
-        *_TRITON_COMBINE, cann_symbols.Mean, cann_symbols.Sigmoid,
+        *_TRITON_COMBINE, cann_symbols.Mean,
     }),
-    RegBaseHcLeaf(), frozenset({_ATTN_RES_FUSION}),
+    HyperConnectionsLeaf(), frozenset({_ATTN_RES_FUSION}),
     upstream_sources=(_CALLER_CSRC_MOE_HC_PRE.relative_path, _CALLER_CSRC_ATTENTION_ATTN_RES_FWD_CALLER.relative_path,
                       "ops-transformer/mhc/text_gated_residual"),
 )

@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""MiniMax-M3 / M3.1-Flash dense GQA MTP and DSpark auxiliary specs.
+"""MiniMax checkpoint MTP declarations and M3 / M3.1-Flash auxiliary specs.
 
 [Role]
   Construct serial NextN modules or the DSpark block drafter from MiniMax-M3
@@ -35,13 +35,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from mindie_agent.sim.schema.json_wire import JsonValue, JsonNull, wire_integer
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.catalog.config import _int, _required_int, _float, config_sequence
+from mindie_agent.sim.catalog.config import _bool, _float, _int, _required_int, config_sequence
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
 from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.json_wire import JsonObject, JsonValue, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -59,6 +59,16 @@ MINIMAX_DSPARK_SOURCE: dict[str, str] = SourceRef(
     relative_path="vllm_ascend/models/minimax_m3/minimax_m3_dspark.py",
     source_sha256="124448ab8840d1c07636b65d89b344e0a280fff1ef3d3782e58c407313d18b32",
 ).to_dict()
+
+
+def minimax_checkpoint_mtp(c: Mapping[str, JsonValue]) -> JsonObject:
+    """Retain the appended modules skipped by the pinned vLLM target loader."""
+    modules = _int(c, "num_mtp_modules")
+    depth = _int(c, "mtp_transformer_layers", SINGLE_PROPOSAL_BLOCK)
+    enabled = _bool(c, "use_mtp", modules > 0)
+    if modules < 0 or depth < 0 or (enabled and (modules == 0 or depth == 0)):
+        raise ModelingError("model_config_minimax_mtp_geometry_invalid")
+    return {"enabled": enabled, "modules": modules, "transformer_layers_per_module": depth}
 
 
 def build_minimax_auxiliary(

@@ -15,6 +15,7 @@ from typing import get_args
 
 import pytest
 from mindie_agent.contracts.reconciliation import RaggedRowGeometryWitness, RawSignedInterval
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import (
     SOC_ARCHS,
     abi_registry_version,
@@ -60,6 +61,8 @@ from mindie_agent.sim.schema.abi import AbiCatalogSnapshot, SocArch
 from mindie_agent.sim.schema.bench_matrix import BenchEnvFingerprint
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.subgraphs import SuperKernelRegionSpec as SchemaSuperKernelRegionSpec
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -154,8 +157,8 @@ def test_fourth_arch_lifecycle_and_sealed_catalog_replay():
 
 
 def test_sealed_physical_plan_replays_across_registry_revisions():
-    case = compose_case("qwen3-32b", "Ascend950DT_9582", options={"layers": 1, "quant": "bf16"})
-    request = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
+    case = compose_case("qwen3-32b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "layers": 1, "quant": "bf16"})
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, sequences=1, scope="model")
     catalog = _catalog("extension_add", "extension-sku")
     updated = _catalog("extension_add_v2", "extension-sku-v2")
     try:

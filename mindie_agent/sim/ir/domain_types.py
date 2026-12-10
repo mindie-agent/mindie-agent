@@ -18,18 +18,18 @@ from enum import Enum
 from itertools import pairwise
 from math import isfinite
 from re import fullmatch
-from typing import Generic, Literal, Self, TypeVar
+from types import MappingProxyType
+from typing import Generic, Self, TypeAlias, TypeVar
 
-from .bindings import (
-    AllocatorConfSemantics,
-    CannVersionSpec,
-    CanonicalValueEncoder,
-    DTypeCode,
-    HcclOpExpansionMode,
-    ModelingError,
-)
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
+
 from .bindings import AxisName as AxisName
 from .bindings import BufferName as BufferName
+from .bindings import (
+    CanonicalValueEncoder,
+    DTypeCode,
+    ModelingError,
+)
 from .bindings import (
     CommunicatorId as CommunicatorId,
 )
@@ -65,14 +65,13 @@ from .bindings import (
 )
 from .bindings import VerifiedMemberHash as VerifiedMemberHash
 from .feature_plan import AbiPinBinding as AbiPinBinding
-from .feature_plan import CaptureBoundaryPolicy, QuantizedCommPolicy, SpeculativeExecutionPolicy
+from .feature_plan import CaptureBoundaryPolicy, SequenceParallelPolicy, SpeculativeExecutionPolicy
 from .feature_plan import LayerGroupCacheDigest as LayerGroupCacheDigest
 from .feature_plan import RegionConcurrencyPair as RegionConcurrencyPair
 from .feature_plan import ShapeDimExtent as ShapeDimExtent
 from .feature_plan import ShapeSignatureBucket as ShapeSignatureBucket
 from .feature_plan import StreamForkJoinEdge as StreamForkJoinEdge
 from .linear_sharding import ChildPartitionOverride as ChildPartitionOverride
-from .linear_sharding import QuantFormatSpec
 from .total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
 
 K = TypeVar("K", bound=Enum | int | ValidatedDomainId)
@@ -246,131 +245,34 @@ class SubmissionScheduleSpec:
         }
 
 
-@dataclass(frozen=True, slots=True)
-class AscendRuntimeOptions:
-    """Resolved Ascend runtime settings."""
+StackRevisionValue: TypeAlias = StackReleasePin | ResourceKey
+_STACK_RELEASE_PIN_MAP: Mapping[str, StackReleasePin] = MappingProxyType({pin.value: pin for pin in StackReleasePin})
 
-    cann_version: Slot[CannVersionSpec] = EMPTY_SLOT
-    installed_providers: tuple[ResourceKey, ...] = ()
-    allocator_conf: Slot[AllocatorConfSemantics] = EMPTY_SLOT
-    task_queue_level: Slot[Literal[0, 1, 2]] = EMPTY_SLOT
-    pp_layer_partition: Slot[tuple[int, ...]] = EMPTY_SLOT
-    max_model_len: Slot[int] = EMPTY_SLOT
-    max_num_seqs: Slot[int] = EMPTY_SLOT
-    max_num_batched_tokens: Slot[int] = EMPTY_SLOT
-    enable_prefix_caching: Slot[bool] = EMPTY_SLOT
-    enable_torch_compile: Slot[bool] = EMPTY_SLOT
-    use_ubatching: Slot[bool] = EMPTY_SLOT
-    gdn_internal_prefill_checkpoints: Slot[bool] = EMPTY_SLOT
-    enable_mlapo: Slot[bool] = EMPTY_SLOT
-    enable_weight_nz_layout: Slot[bool] = EMPTY_SLOT
-    sparse_kv_offload: Slot[bool] = EMPTY_SLOT
-    enable_npugraph_ex: Slot[bool] = EMPTY_SLOT
-    mamba_cache_dtype: Slot[DTypeCode] = EMPTY_SLOT
-    mamba_ssm_cache_dtype: Slot[DTypeCode] = EMPTY_SLOT
-    mamba_cache_mode: Slot[Literal["none", "align"]] = EMPTY_SLOT
 
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "cann_version": encode(self.cann_version), "installed_providers": encode(self.installed_providers),
-            "allocator_conf": encode(self.allocator_conf), "task_queue_level": encode(self.task_queue_level),
-            "pp_layer_partition": encode(self.pp_layer_partition), "max_model_len": encode(self.max_model_len),
-            "max_num_seqs": encode(self.max_num_seqs),
-            "max_num_batched_tokens": encode(self.max_num_batched_tokens),
-            "enable_prefix_caching": encode(self.enable_prefix_caching),
-            "enable_torch_compile": encode(self.enable_torch_compile),
-            "use_ubatching": encode(self.use_ubatching),
-            "gdn_internal_prefill_checkpoints": encode(self.gdn_internal_prefill_checkpoints),
-            "enable_mlapo": encode(self.enable_mlapo),
-            "enable_weight_nz_layout": encode(self.enable_weight_nz_layout),
-            "sparse_kv_offload": encode(self.sparse_kv_offload),
-            "enable_npugraph_ex": encode(self.enable_npugraph_ex),
-            "mamba_cache_dtype": encode(self.mamba_cache_dtype),
-            "mamba_ssm_cache_dtype": encode(self.mamba_ssm_cache_dtype),
-            "mamba_cache_mode": encode(self.mamba_cache_mode),
-        }
+def parse_stack_revision(raw: str) -> StackRevisionValue:
+    if raw in _STACK_RELEASE_PIN_MAP:
+        return _STACK_RELEASE_PIN_MAP[raw]
+    return ResourceKey(raw)
+
+
+def stack_revision_text(slot: Slot[StackRevisionValue], default: str = "") -> str:
+    return slot.value.value if slot.present else default
 
 
 @dataclass(frozen=True, slots=True)
-class AscendCommunicationOptions:
-    """Resolved HCCL and context-parallel choices."""
-
-    op_expansion_mode: Slot[HcclOpExpansionMode] = EMPTY_SLOT
-    buffer_mib: Slot[int] = EMPTY_SLOT
-    expert_buffer_mib: Slot[int] = EMPTY_SLOT
-    enable_fused_mc2: Slot[int] = EMPTY_SLOT
-    cp_kv_cache_interleave_size: Slot[int] = EMPTY_SLOT
-    intra_roce: Slot[bool] = EMPTY_SLOT
-    intra_pcie: Slot[bool] = EMPTY_SLOT
-    enable_mega_moe: Slot[bool] = EMPTY_SLOT
-    enable_prefill_mc2: Slot[bool] = EMPTY_SLOT
-    enable_shared_expert_dp: Slot[bool] = EMPTY_SLOT
-    multistream_overlap_shared_expert: Slot[bool] = EMPTY_SLOT
-    universal_dcp_query_gather: Slot[bool] = EMPTY_SLOT
-    dcp_q_replicate: Slot[bool] = EMPTY_SLOT
-    enable_pcp_o_proj_weight_sharding: Slot[bool] = EMPTY_SLOT
-    enable_sfa_dcp_sharded_indexer: Slot[bool] = EMPTY_SLOT
-    algorithm_overrides: tuple[HcclAlgoOverride, ...] = ()
-    quantized_collectives: Slot[QuantizedCommPolicy] = EMPTY_SLOT
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "op_expansion_mode": encode(self.op_expansion_mode), "buffer_mib": encode(self.buffer_mib),
-            "expert_buffer_mib": encode(self.expert_buffer_mib),
-            "enable_fused_mc2": encode(self.enable_fused_mc2),
-            "cp_kv_cache_interleave_size": encode(self.cp_kv_cache_interleave_size),
-            "intra_roce": encode(self.intra_roce), "intra_pcie": encode(self.intra_pcie),
-            "enable_mega_moe": encode(self.enable_mega_moe),
-            "enable_prefill_mc2": encode(self.enable_prefill_mc2),
-            "enable_shared_expert_dp": encode(self.enable_shared_expert_dp),
-            "multistream_overlap_shared_expert": encode(self.multistream_overlap_shared_expert),
-            "universal_dcp_query_gather": encode(self.universal_dcp_query_gather),
-            "dcp_q_replicate": encode(self.dcp_q_replicate),
-            "enable_pcp_o_proj_weight_sharding": encode(self.enable_pcp_o_proj_weight_sharding),
-            "enable_sfa_dcp_sharded_indexer": encode(self.enable_sfa_dcp_sharded_indexer),
-            "algorithm_overrides": encode(self.algorithm_overrides),
-            "quantized_collectives": encode(self.quantized_collectives),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class AscendQuantOptions:
-    """Resolved checkpoint and activation choices."""
-
-    weights: Slot[QuantFormatSpec] = EMPTY_SLOT
-    activations: Slot[QuantFormatSpec] = EMPTY_SLOT
-    kv_cache: Slot[QuantFormatSpec] = EMPTY_SLOT
-    checkpoint_quantization: Slot[str] = EMPTY_SLOT
-    safetensors_load_strategy: Slot[str] = EMPTY_SLOT
-    model_dtype: Slot[DTypeCode] = EMPTY_SLOT
-    draft_dtype: Slot[DTypeCode] = EMPTY_SLOT
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "weights": encode(self.weights), "activations": encode(self.activations),
-            "kv_cache": encode(self.kv_cache), "checkpoint_quantization": encode(self.checkpoint_quantization),
-            "safetensors_load_strategy": encode(self.safetensors_load_strategy),
-            "model_dtype": encode(self.model_dtype), "draft_dtype": encode(self.draft_dtype),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class SealedAscendStackState:
+class SealedStackState:
     """Sealed stack identity and resolved launch-time decisions."""
 
     model: Slot[ModelKey] = EMPTY_SLOT
     stack: Slot[ResourceKey] = EMPTY_SLOT
-    stack_revision: Slot[str] = EMPTY_SLOT
-    runtime: Slot[AscendRuntimeOptions] = EMPTY_SLOT
-    quant: Slot[AscendQuantOptions] = EMPTY_SLOT
+    stack_revision: Slot[StackReleasePin | ResourceKey] = EMPTY_SLOT
     capture: Slot[CaptureBoundaryPolicy] = EMPTY_SLOT
-    comm: Slot[AscendCommunicationOptions] = EMPTY_SLOT
     speculation: Slot[SpeculativeExecutionPolicy] = EMPTY_SLOT
+    sequence_parallel: Slot[SequenceParallelPolicy] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "model": encode(self.model), "stack": encode(self.stack),
-            "stack_revision": encode(self.stack_revision), "runtime": encode(self.runtime),
-            "quant": encode(self.quant), "capture": encode(self.capture), "comm": encode(self.comm),
-            "speculation": encode(self.speculation),
+            "stack_revision": encode(self.stack_revision), "capture": encode(self.capture),
+            "speculation": encode(self.speculation), "sequence_parallel": encode(self.sequence_parallel),
         }

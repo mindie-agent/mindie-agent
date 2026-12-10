@@ -13,6 +13,7 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub import abi_resolver
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
@@ -25,7 +26,7 @@ from mindie_agent.sim.hub.lowering import (
     _kernel_spec,
 )
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
+from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.domain_types import AxisName
 from mindie_agent.sim.ir.hub_contracts import LayerQuantBinding, StackBindingPolicy
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
@@ -47,13 +48,22 @@ from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL_LEAF
 from mindie_agent.sim.prediction.operators.rotary.common import ROTARY_MUL_ABI, RotaryPhysics
-from mindie_agent.sim.prediction.operators.triton import TritonKernel, TritonKernelSpec
+from mindie_agent.sim.prediction.operators.triton import (
+    ATTENTION_TRITON_KERNELS,
+    MOE_ROUTING_TRITON_KERNELS,
+    RECURRENT_TRITON_KERNELS,
+    ROTARY_TRITON_KERNELS,
+    VECTOR_TRITON_KERNELS,
+    TritonKernel,
+)
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
 from scripts.ci import check_sim_abi_leaf_closure as gate
 from scripts.ci.check_sim_abi_leaf_closure import _tensor, triton_witness
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -70,22 +80,34 @@ def _program(op, hw):
     return registry.lookup(bound).kernel.build_program(bound, hw)
 
 
+_TRITON_DOMAIN_OWNER: dict[TritonKernel, str] = {
+    **{kernel: "vector" for kernel in VECTOR_TRITON_KERNELS},
+    **{kernel: "rotary" for kernel in ROTARY_TRITON_KERNELS},
+    **{kernel: "moe_routing" for kernel in MOE_ROUTING_TRITON_KERNELS},
+    **{kernel: "attention" for kernel in ATTENTION_TRITON_KERNELS},
+    **{kernel: "recurrent" for kernel in RECURRENT_TRITON_KERNELS},
+}
+
+
 @pytest.mark.parametrize("kernel", tuple(TritonKernel))
 def test_triton_candidate_lowers_and_replays(kernel):
+    assert not DefaultLeafFamilyRegistry().descriptor_for_family("triton").found
     op, attrs = triton_witness(kernel)
     bound = _bind_triton_profile(op, attrs)
-    assert isinstance(bound.spec, TritonKernelSpec)
-    assert bound.spec.program.grid_programs > 0
+    assert isinstance(bound.spec, VectorNormKernelSpec)
+    assert bound.spec.triton_program.present
+    assert bound.spec.triton_program.value.grid_programs > 0
     assert bound.kernel_sha256 != op.kernel_sha256
     program = _program(bound, resolve_hardware_env("a5"))
-    assert (program.family, program.implementation_id) == ("triton", kernel)
+    assert (program.family, program.implementation_id) == (_TRITON_DOMAIN_OWNER[kernel], kernel)
     assert program.tile_waves
     assert program.total_work.hbm_read_bytes > 0
     assert program.total_work.hbm_write_bytes > 0
     assert program.memory_delta.ub_peak_bytes > 0
     if kernel == TritonKernel.MAP_EXPERTS:
-        assert bound.spec.program.grid_programs == 3
-        assert bound.spec.program.tail_work.vector_ops == 1
+        assert bound.spec.triton_program.value.grid_programs == 3
+        assert bound.spec.triton_program.value.tail_work.present
+        assert bound.spec.triton_program.value.tail_work.value.vector_ops == 1
         assert program.total_work.total_aiv_ops == 17
 
 
@@ -113,8 +135,8 @@ def test_triton_indexing_rejects_an_undeclared_or_invalid_block():
 
 
 def test_scatter_pa_cache_writes_one_plane_without_reading_the_resident_pool():
-    values = replace(_tensor("x", (3, 128), "fp8_e4m3"), dtype="fp8_e4m3fn")
-    cache = replace(_tensor("cache", (256, 16, 128), "fp8_e4m3"), dtype="fp8_e4m3fn")
+    values = _tensor("x", (3, 128), "fp8_e4m3fn")
+    cache = _tensor("cache", (256, 16, 128), "fp8_e4m3fn")
     slots = _tensor("slot_mapping", (3,), "int32")
     ports = tuple(TensorPortContract(t.name, "ND", t.dtype, t.logical_shape, t.physical_shape,
                                      t.payload_bytes, t.physical_bytes) for t in (values, cache, slots))
@@ -173,7 +195,7 @@ def test_search_sorted_work_scales_with_binary_search_depth():
 
 def test_softplus_and_fused_gdn_have_distinct_vector_routes():
     hw = resolve_hardware_env("a5")
-    quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", "bf16", "stack_default")
+    quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default")
     policy = StackBindingPolicy("raw-eager", "decode", "colocated")
     resolver = abi_resolver.DefaultAbiCapabilityResolver()
     snapshot = abi_resolver.load_cann_abi_snapshot("A5")
@@ -198,15 +220,15 @@ def test_softplus_and_fused_gdn_have_distinct_vector_routes():
 
 def test_engram_resolves_and_replays_the_broadcast_abi():
     hw = resolve_hardware_env("a5")
-    quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", "bf16", "stack_default")
+    quant = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default")
     node = LogicalOpNode("engram", "engram_broadcast", 0, "decode", (), (), (), (), "",
                          logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("catalog_engram_tp_broadcast")))
     tier = hw.fabric.value.resolve_tier_for_group(2, spans_packages=False, spans_nodes=False, spans_pods=False)
     group = HcclCommGroup("tp:0,1", (0, 1), "HCCS", fabric_tier=tier.tier, link_semantics=tier.semantics)
     shape = (8, 128)
     payload = _tensor("payload", shape)
-    case = compose_case("qwen3-8b", "a5", layers=1, tp=2, prompt_tokens=32, output_tokens=4)
-    request = StepRequest("decode", context=32, sequences=2, scope="model")
+    case = compose_case("qwen3-8b", "a5", admission_mode=_PROBE, layers=1, tp=2, prompt_tokens=32, output_tokens=4)
+    request = StepRequest("decode", admission_mode=_PROBE, context=32, sequences=2, scope="model")
     spine = CanonicalOriginSpine(parse_case(case))
     graph = spine.build_logical_graph(request, spine.resolve_environment(request))
     snapshot = abi_resolver.load_cann_abi_snapshot("A5")
@@ -235,8 +257,8 @@ def test_engram_resolves_and_replays_the_broadcast_abi():
 
 @pytest.mark.parametrize("phase", ("prefill", "decode"))
 def test_default_rotary_compiles_to_calibrated_rotary_leaf(phase):
-    case = compose_case("deepseek-v3", "a3", layers=1, tp=1, prompt_tokens=32, output_tokens=4)
-    request = StepRequest(phase, tokens=16 if phase == "prefill" else 1,
+    case = compose_case("deepseek-v3", "a3", admission_mode=_PROBE, layers=1, tp=1, prompt_tokens=32, output_tokens=4)
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=16 if phase == "prefill" else 1,
                           context=0 if phase == "prefill" else 32, sequences=2, scope="model")
     spine = CanonicalOriginSpine(parse_case(case))
     env = spine.resolve_environment(request)
@@ -259,7 +281,9 @@ def test_default_rotary_compiles_to_calibrated_rotary_leaf(phase):
 
 def test_clipped_swiglu_shares_the_multitile_ub_pipeline():
     hw = resolve_hardware_env("a5")
-    spec = VectorNormKernelSpec(variant="swiglu", rows=512, width=8192, input_dtype="bf16", output_dtype="bf16")
+    spec = VectorNormKernelSpec(
+        variant="swiglu", rows=512, width=8192, input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.BF16,
+    )
     clipped = _program(_op(symbols.ClippedSwiglu, spec), hw)
     swiglu = _program(_op(symbols.SwiGlu, spec), hw)
     assert clipped.family == swiglu.family == "vector"
@@ -271,7 +295,7 @@ def test_clipped_swiglu_shares_the_multitile_ub_pipeline():
 
 @pytest.mark.parametrize("implementation", ("DequantSwigluQuant", symbols.DequantSwigluQuant))
 def test_dequant_swiglu_aliases_share_the_grouped_aiv_epilogue(implementation):
-    spec = MatrixKernelSpec(variant="dequant_swiglu_quant", m=4, n=128, dtype_a="int32", output_dtype="int8",
+    spec = MatrixKernelSpec(variant="dequant_swiglu_quant", m=4, n=128, dtype_a=DTypeCode.INT32, output_dtype=DTypeCode.INT8,
                             grouped=Slot.of(GroupedMatrixParams(group_list_type="none")))
     program = _program(_op(implementation, spec, symbol=symbols.DequantSwigluQuant), resolve_hardware_env("a2"))
     assert program.family == "grouped_moe"
@@ -282,8 +306,8 @@ def test_dequant_swiglu_aliases_share_the_grouped_aiv_epilogue(implementation):
 
 @pytest.mark.parametrize("symbol", (symbols.GroupedMatmulSwigluQuant, symbols.GroupedMatmulSwigluQuantV2))
 def test_grouped_swiglu_abis_use_both_cube_and_aiv(symbol):
-    spec = MatrixKernelSpec(variant="grouped_swiglu_quant", m=8, n=128, k=128, dtype_a="int8",
-                            dtype_b="int8", compute_dtype="int8", output_dtype="int8",
+    spec = MatrixKernelSpec(variant="grouped_swiglu_quant", m=8, n=128, k=128, dtype_a=DTypeCode.INT8,
+                            dtype_b=DTypeCode.INT8, compute_dtype=DTypeCode.INT8, output_dtype=DTypeCode.INT8,
                             grouped=Slot.of(GroupedMatrixParams(group_list_type="none")))
     program = _program(_op(symbol, spec), resolve_hardware_env("a2"))
     assert program.family == "grouped_moe"

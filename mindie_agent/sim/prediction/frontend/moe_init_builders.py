@@ -151,7 +151,7 @@ def apply(ops: Sequence[OpSpec], runtime: Software) -> tuple[OpSpec, ...]:
             MoeRoutingKernelSpec(
                 variant="moe_init_routing_v3", tokens=tokens, hidden_size=width,
                 num_experts=experts, top_k=topk, quant_mode="dynamic_mxfp8", expert_tokens_num_type="count",
-                dtype="bf16", output_dtype="fp8_e4m3", expert_range_end=experts,
+                dtype=DTypeCode.BF16, output_dtype=DTypeCode.FP8_E4M3, expert_range_end=experts,
                 routing=pack.execution.moe.routing_realization,
             ),
         ))

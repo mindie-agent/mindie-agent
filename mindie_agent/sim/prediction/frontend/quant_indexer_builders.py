@@ -12,8 +12,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from math import prod
 from typing import TYPE_CHECKING, NotRequired, Protocol, TypeAlias, TypedDict
 
 from mindie_agent.contracts.abi_registry.symbols import CANN_QUANT_LIGHTNING_INDEXER_V2_ARCH35
@@ -22,7 +23,11 @@ from mindie_agent.sim.catalog.config import config_mapping
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
-from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    QuantIndexerV2Reduction,
+    SparseIndexerKernelSpec,
+    visible_index_pairs,
+)
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, SequenceLengthPair
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -44,6 +49,7 @@ from mindie_agent.sim.prediction.frontend.native_indexer_work import (
     key_blocks,
     wave_key_ranges_from_spans,
 )
+from mindie_agent.sim.prediction.values.typed import LoweringValue, typed_value
 from mindie_agent.sim.schema.common import ModelingError
 
 if TYPE_CHECKING:
@@ -151,29 +157,48 @@ def _indexer_contracts(
     op: OpSpec, *, source: DeclarationSource, native_kind: str, tokens: int, heads: int,
     width: int, plan: LayerPlan, views: Sequence[RequestView], scanned_rows: int,
     dtype: DTypeCode, scale_dtype: DTypeCode, weight_dtype: DTypeCode, work: ResourceWorkTerms,
-    block_size: int | None, shared_prefix: bool,
+    block_size: int | None, shared_prefix: bool, reduction: Slot[QuantIndexerV2Reduction] = EMPTY_SLOT,
 ) -> OpSpec:
     query = TensorGeometry(PortName("query"), Slot.of(dtype), Slot.of((tokens, heads, width)))
     cache = TensorGeometry(PortName("cache"), Slot.of(dtype), Slot.of((1, width)))
     output = TensorGeometry(PortName("indices"), Slot.of(DTypeCode.INT32), Slot.of((tokens, 1, plan.index_topk)))
+    int8 = dtype == DTypeCode.INT8
+    native_inputs: tuple[TensorGeometry, ...] = (query, cache)
+    native_outputs: tuple[TensorGeometry, ...] = (output,)
+    if int8:
+        cache_rows = sum((view.context + view.q_len) // max(1, plan.compress_ratio) for view in views)
+        native_inputs = (
+            replace(query, port=PortName("q")),
+            replace(cache, port=PortName("k"), shape=Slot.of((cache_rows, width))),
+            TensorGeometry(PortName("w"), Slot.of(weight_dtype), Slot.of((tokens, heads))),
+            TensorGeometry(PortName("q_descale"), Slot.of(scale_dtype), Slot.of((tokens, heads))),
+            TensorGeometry(PortName("k_descale"), Slot.of(scale_dtype), Slot.of((cache_rows,))),
+        )
+        native_outputs = (
+            replace(output, port=PortName("sparse_indices")),
+            replace(output, port=PortName("sparse_values"), dtype=Slot.of(DTypeCode.FP32)),
+        )
     geometry = SparseIndexerKernelSpec(
         variant="lightning_indexer_fused_topk", batch_size=len(views), query_tokens=tokens,
         scanned_rows=scanned_rows, index_heads=heads, index_dim=width,
         block_size=block_size if block_size is not None else SparseIndexerKernelSpec().block_size,
         topk_items=plan.index_topk, fused_topk=True, causal=not plan.noncausal_attention,
-        compress_ratio=plan.compress_ratio, query_dtype=dtype.value, cache_dtype=dtype.value,
-        head_weight_dtype=weight_dtype.value,
-        shared_prefix=shared_prefix, request_spans=tuple(
+        compress_ratio=plan.compress_ratio, query_dtype=dtype, cache_dtype=dtype,
+        head_weight_dtype=weight_dtype, return_values=int8,
+        shared_prefix=shared_prefix, quant_v2_reduction=reduction, request_spans=tuple(
             (end - start, view.context + start) for view in views for start, end in _owned_spans(view)
         ),
     )
     native_call = NativeCallDeclaration(
-        implementation=Slot.of(source.name), source=Slot.of(source), inputs=(query, cache), outputs=(output,),
+        implementation=Slot.of(source.name), source=Slot.of(source), inputs=native_inputs, outputs=native_outputs,
         native_kinds=(native_kind,), query_rows=Slot.of(tokens),
     )
     return replace(
         op, source_boundary="kernel",
-        ports=OpPortContract(tensor_inputs=(query, cache), tensor_outputs=(output,), native_tensor_view=Slot.of(output)),
+        ports=OpPortContract(tensor_inputs=(query, cache),
+                             tensor_outputs=(output, native_outputs[1]) if int8 else (output,),
+                             native_tensor_view=Slot.of(output),
+                             source_views=native_inputs if int8 else ()),
         quant=OpQuantContract(query_dtype=Slot.of(dtype), kv_cache_dtype=Slot.of(dtype),
                               scale_dtype=Slot.of(scale_dtype), weight_dtype=Slot.of(weight_dtype),
                               selection_output_dtype=Slot.of(DTypeCode.INT32)),
@@ -195,6 +220,33 @@ def _indexer_contracts(
     )
 
 
+def bind_indexer_v2_operands(
+    op: OpSpec, inputs: tuple[LoweringValue, ...],
+    produced: Mapping[str, tuple[LoweringValue, ...]], rank: int,
+) -> tuple[LoweringValue, ...]:
+    query, weights, *_ = inputs
+    source = produced[query["producer"]]
+    q_scale = next((value for value in source if value["output"] == "index_scales"), None)
+    if q_scale is None:
+        raise ModelingError(f"quant_indexer_v2_query_descale_required:{op.op_id}")
+    cache = f"r{rank}:index.l{op.layer}"
+    bound: list[LoweringValue] = []
+    for view, value, buffer in zip(
+        op.ports.source_views, (query, None, weights, q_scale, None),
+        ("", f"{cache}.key_cache", "", "", f"{cache}.scale_cache"), strict=True,
+    ):
+        role, dtype, shape = view.port.value, view.dtype.value.value, view.shape.value
+        if value is not None and (value["dtype"] != dtype or prod(shape) != prod(value["logical_shape"])):
+            raise ModelingError(f"quant_indexer_v2_operand_mismatch:{op.op_id}:{role}")
+        port = typed_value(
+            producer=value["producer"] if value is not None else buffer,
+            output=value["output"] if value is not None else role,
+            dtype=dtype, shape=shape, role="input", source="quant_indexer_v2_operand", layout_name="ND",
+        )
+        bound.append({**port, "consumer_field": role})
+    return tuple(bound)
+
+
 def _span_metrics(
     spans: Sequence[tuple[int, int, int]], ratio: int, topk: int, *, noncausal: bool = False,
 ) -> tuple[int, int, int, float]:
@@ -210,7 +262,7 @@ def _span_metrics(
                 visible_rows += q_i
             sentinel_fills += q_i * max(0, topk - k_vis)
         else:
-            pairs += _floor_sum(q_i, ratio, 1, ctx_i + 1)
+            pairs += visible_index_pairs(q_i, ctx_i + q_i, ratio, (ctx_i + q_i) // ratio, causal=True)
             visible_rows += max(0, q_i - max(0, ratio - ctx_i - 1))
             short = max(0, min(q_i, topk * ratio - (ctx_i + 1)))
             if short:
@@ -508,7 +560,7 @@ def declare(
     # in GM per pair, not the 64-head INT32 QK result.
     weight_workspace_bytes = active_query_rows * heads * HEAD_REDUCTION_CUBE_TILE_ROWS * 2
     score_workspace_bytes = pairs * FP32_SCORE_BYTES
-    output_bytes = tokens * plan.index_topk * INDEX_ELEMENT_BYTES
+    output_bytes = tokens * plan.index_topk * (INDEX_ELEMENT_BYTES + FP32_SCORE_BYTES)
     aic_read_bytes = query_bytes + key_bytes + weight_workspace_bytes
     aiv_read_bytes = scale_weight_bytes + score_workspace_bytes
     read_bytes = aic_read_bytes + aiv_read_bytes
@@ -516,9 +568,12 @@ def declare(
     # ProcessQk loads query/key from L1 to L0A/L0B; ProcessWs loads the FP16
     # score tensor (written to L1 by FixpSToL1) and broadcasted FP16 weights.
     mte1_bytes = (aic_read_bytes + 2 * pairs * heads) if pairs else 0
-    vector = active_query_rows * heads * QUANT_WEIGHT_OPS_PER_HEAD + pairs * 2 + topk_comparisons + sentinel_fills
+    reduction = QuantIndexerV2Reduction(
+        HEAD_REDUCTION_CUBE_TILE_ROWS, active_query_rows, QUANT_WEIGHT_OPS_PER_HEAD, topk_comparisons, sentinel_fills,
+    )
+    reduce_flops, vector = reduction.arithmetic(pairs, heads)
     matrix = (DTypeFlops(DTypeCode.INT8, 2 * pairs * heads * width),
-              DTypeFlops(DTypeCode.FP16, 2 * pairs * heads * HEAD_REDUCTION_CUBE_TILE_ROWS))
+              DTypeFlops(DTypeCode.FP16, reduce_flops))
     fixpipe = 2 * pairs * heads + FP32_SCORE_BYTES * pairs
     result = builder.work(
         RECIPE, deps, (tokens, 1, plan.index_topk), flops=sum(item.flops for item in matrix),
@@ -539,7 +594,7 @@ def declare(
         op, source=SOURCE, native_kind="VllmAscendQuantLightningIndexerV2", tokens=tokens,
         heads=heads, width=width, plan=plan, views=views, scanned_rows=pairs, dtype=DTypeCode.INT8,
         scale_dtype=DTypeCode.FP16, weight_dtype=DTypeCode.FP16, work=resources, block_size=block_size,
-        shared_prefix=prefix_cache_mode == "shared",
+        shared_prefix=prefix_cache_mode == "shared", reduction=Slot.of(reduction),
     )
     op = builder.ops[-1]
     builder.ops[-1] = op.with_quant(replace(op.quant, fixpipe_bytes=Slot.of(fixpipe)))

@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-from dataclasses import FrozenInstanceError, fields, replace
+from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
 from inspect import signature
 from typing import get_args, get_type_hints
@@ -24,7 +24,7 @@ from mindie_agent.contracts.ir.capability import (
 from mindie_agent.contracts.ir.types import MeshAxis, MeshAxisName, Phase
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.algebraic_traits import OpRef, PortRef
-from mindie_agent.sim.ir.bindings import FabricPortKey, PhysicalRouteKey
+from mindie_agent.sim.ir.bindings import DTypeCode, FabricPortKey, PhysicalRouteKey
 from mindie_agent.sim.ir.bindings import MeshAxis as BindingMeshAxis
 from mindie_agent.sim.ir.cache_abi import (
     CacheDtypeBinding,
@@ -123,9 +123,10 @@ def test_binding_distinguishes_flow_identity_and_shared_port():
 
 
 def test_cache_state_effect_and_snapshot_are_frozen_records():
-    assert len(fields(CacheStateABI)) == 28
-    plane = CachePlaneABI("k", "payload", ("token", "head"), (4, 8), (4, 8), "bf16")
+    plane = CachePlaneABI("k", "payload", ("token", "head"), (4, 8), (4, 8), DTypeCode.BF16)
     abi = CacheStateABI("target", 0, "kv_k", "layer.k", (plane,), kv_block_size=128, kernel_block_size=32)
+    assert not abi.pool_region.present
+    assert not abi.kv_pool_num_blocks.present
     assert abi.total_plane_bytes() == 64
     assert abi.expand_manager_blocks((2,)) == (8, 9, 10, 11)
     assert StateEffect("layer.k", "commit", Slot.of(2), "accepted", "request").version.value == 2

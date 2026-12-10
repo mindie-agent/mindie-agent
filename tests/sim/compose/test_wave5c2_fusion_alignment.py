@@ -16,15 +16,40 @@ from mindie_agent.contracts.abi_registry.hccl_mc2 import (
     DISPATCH_FFN_COMBINE_BF16,
     DISPATCH_FFN_COMBINE_BF16_KERNEL,
 )
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.compose.runtime import rebind_sequence_parallel
 from mindie_agent.sim.compose.structure_subgraphs import subgraph_contract
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec, MoeDispatchKernelSpec
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
+from mindie_agent.sim.prediction.frontend.mla_preprocess_policy import resolve_mla_preprocess_mode
 from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier1
+
+
+@pytest.mark.parametrize("ep", [4, 8])
+def test_flashcomm1_tp1_preserves_raw_flag(ep):
+    case = compose_case("qwen3-30b-a3b", "Ascend910_9382", options={
+        "admission_mode": _PROBE, "layers": 1, "dp": ep, "tp": 1, "ep": ep,
+        "num_devices": ep, "quant": "bf16", "enable_flashcomm1": True,
+    })
+    policy = dict(case.runtime.metadata)["execution_policy"]
+    assert policy["tutorial_flags_applied"]["enable_flashcomm1"] is True
+    assert policy["sp"] is False
+    assert "sequence_parallel" not in rebind_sequence_parallel(case, case.runtime.parallel).runtime.kernels
+
+
+def test_a3_bf16_mla_prolog_v3_joint_signature():
+    assert resolve_mla_preprocess_mode(
+        arch="A3", phase="decode", num_tokens=8, input_size=7168, q_lora_rank=1536,
+        kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128, num_q_heads=128,
+        is_strided_kv_cache=True, registry=resolve_abi_registry(),
+    ) == "prolog_v3"
 
 
 @pytest.mark.parametrize(("arch", "dtype", "weight", "scale", "group", "kind"), [
@@ -69,10 +94,11 @@ def test_grouped_subgraph_active_precision(arch, dtype, weight, scale, group, ki
 ])
 def test_grouped_swiglu_binds_only_sealed_tuples(model, sku, tp, dp, layer, quant, scale, symbol, device_kernel):
     case = compose_case(model, sku, options={
+        "admission_mode": _PROBE,
         "layers": layer + 1, "tp": tp, "dp": dp, "ep": tp * dp, "num_devices": tp * dp,
         "quant": quant, "moe_comm_mode": "mc2",
     })
-    result = evaluate_step(case, StepRequest("decode", 1, 256, (4,) * dp, scope="model"))
+    result = evaluate_step(case, StepRequest("decode", 1, 256, (4,) * dp, scope="model", admission_mode=_PROBE))
     assert isinstance(result, OriginStepEvaluation)
     assert result.evaluated_origin.summary.step_conservation_err_ns == 0
     plan = result.physical_plan
@@ -115,11 +141,12 @@ def test_grouped_swiglu_binds_only_sealed_tuples(model, sku, tp, dp, layer, quan
 ])
 def test_a3_bf16_dispatch_ffn_combine(sku, tp, dp, enabled):
     case = compose_case("qwen3-30b-a3b", sku, options={
+        "admission_mode": _PROBE,
         "layers": 1, "tp": tp, "dp": dp, "ep": 2, "quant": "bf16", "enable_fused_mc2": enabled,
         "graph_capture_mode": "decode_only_graph_capture", "concurrency": 8,
         "prompt_tokens": 256, "output_tokens": 32,
     })
-    result = evaluate_step(case, StepRequest("decode", 1, 256, 8, scope="model"))
+    result = evaluate_step(case, StepRequest("decode", 1, 256, 8, scope="model", admission_mode=_PROBE))
     assert isinstance(result, OriginStepEvaluation)
     assert result.evaluated_origin.summary.step_conservation_err_ns == 0
     result.physical_plan.validate_executable_abis()
@@ -143,13 +170,15 @@ def test_a3_bf16_dispatch_ffn_combine(sku, tp, dp, enabled):
             assert fused.abi_binding.aclnn_symbol == symbols.MoeDistributeCombineV2
 
 
+@pytest.mark.parametrize(("arch", "quant"), [("A3", "bf16"), ("A5", "fp8")])
 @pytest.mark.parametrize("phase", ("decode", "prefill"))
-def test_glm_flash_a5_hc_pre_and_post_have_closed_coefficient_ports(phase):
-    spine = CanonicalOriginSpine(compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
-        "layers": 1, "tp": 1, "quant": "fp8",
+def test_glm_flash_hc_pre_and_post_have_closed_coefficient_ports(arch, quant, phase):
+    spine = CanonicalOriginSpine(compose_case("glm-5.3-flash", arch, options={
+        "admission_mode": _PROBE,
+        "layers": 1, "tp": 1, "quant": quant,
     }))
     step = StepRequest(phase, tokens=1 if phase == "decode" else 16,
-                       context=128 if phase == "decode" else 0, scope="model")
+                       context=128 if phase == "decode" else 0, scope="model", admission_mode=_PROBE)
     invocation = spine.resolve_invocation(step)
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
@@ -169,12 +198,13 @@ def test_glm_flash_a5_hc_pre_and_post_have_closed_coefficient_ports(phase):
     assert spine.evaluate(plan).summary.step_span_ns > 0
 
 
-@pytest.mark.parametrize(("arch", "resource_fusion"), [("A3", True), ("A5", False)])
+@pytest.mark.parametrize(("arch", "resource_fusion"), [("A3", False), ("A5", False)])
 def test_glm_flash_keeps_decomposed_hc_when_fusion_is_unselected(arch, resource_fusion):
     spine = CanonicalOriginSpine(compose_case("glm-5.3-flash", arch, options={
+        "admission_mode": _PROBE,
         "layers": 1, "tp": 1, "quant": "bf16",
     }), resource_fusion=resource_fusion)
-    invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=128, scope="model"))
+    invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=128, scope="model", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     symbols_used = {op.abi_binding.aclnn_symbol for _, kernels in plan.kernels_by_rank for op in kernels}
@@ -185,8 +215,8 @@ def test_glm_flash_keeps_decomposed_hc_when_fusion_is_unselected(arch, resource_
 def test_text_rope_retains_verified_abi_while_plain_symbol_is_unprobed(model):
     registry = resolve_abi_registry()
     assert not registry.lookup("split_qkv_rmsnorm_rope_kernel", "A5", available_only=True)
-    spine = CanonicalOriginSpine(compose_case(model, "Ascend950DT_9582", options={"layers": 1, "tp": 1}))
-    invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=128, scope="model"))
+    spine = CanonicalOriginSpine(compose_case(model, "Ascend950DT_9582", options={"admission_mode": _PROBE, "layers": 1, "tp": 1}))
+    invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=128, scope="model", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     fused = [op for _, kernels in plan.kernels_by_rank for op in kernels

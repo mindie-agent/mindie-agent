@@ -45,9 +45,17 @@ from mindie_agent.sim.prediction.frontend.indexer_call_geometry import (
 from mindie_agent.sim.prediction.frontend.sparse_builders import is_block_msa_indexer
 from mindie_agent.sim.prediction.values.rewrite import add_input_ports
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.operators import OpSpec
 
 from .fia_host_policy import supports_gbsa_metadata_reuse
+
+_MSA_METADATA_SOURCE = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="f76408ca5744871adfe43a15a31a458d973b45fd",
+    relative_path="vllm_ascend/models/minimax_m3/ops/msa_m3_npu.py",
+    source_sha256="7c9f5a12ef951ef05a0df99997b7949296e0838467abd9cc5c00019e83884383",
+).to_declaration("_build_generic_block_sparse_attention_metadata")
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -118,9 +126,10 @@ def _emit_gbsa_metadata_if_needed(
     upstream ``vllm_ascend/models/minimax_m3/msa_m3.py:838-927`` stage+hardware-gated
     decode reuse, and ``qwen4_exp/attention_dispatch.py`` request-level QSA dispatch.
     """
-    if selected or eff_topk <= 0 or not topk_id:
+    if selected or eff_topk <= 0 or not topk_id or (quant is not None and quant.kv_dtype == "mxfp8"):
         return None
     qsa = is_qsa_pooled_indexer(plan)
+    block_msa = is_block_msa_indexer(plan)
     region_csa = is_region_csa_indexer(plan)
     if qsa:
         non_pad_all = tuple(v for v in views if not v.padding)
@@ -129,7 +138,7 @@ def _emit_gbsa_metadata_if_needed(
             return None
         meta_views = views if len(gbsa_non_pad) == len(non_pad_all) else gbsa_non_pad
         eff_padded = padded_tokens if len(meta_views) == len(views) else sum(int(v.physical_q_len) for v in meta_views)
-    elif is_block_msa_indexer(plan) or region_csa:
+    elif block_msa or region_csa:
         meta_views = views
         eff_padded = padded_tokens
     else:
@@ -152,7 +161,7 @@ def _emit_gbsa_metadata_if_needed(
     can_reuse = (
         gbsa_metadata_cache is not None
         and uniform_decode
-        and is_block_msa_indexer(plan)
+        and block_msa
         and supports_gbsa_metadata_reuse(runtime, machine)
     )
     reuse_key = (
@@ -164,19 +173,18 @@ def _emit_gbsa_metadata_if_needed(
         return gbsa_metadata_cache[reuse_key]
     meta_reqs = tuple(v.request_id for v in meta_views) if meta_views else requests
     index_width = sel_topk
-    if qsa:
-        # The QSA packer reserves room for the unpooled tail of the current group.
-        index_width += max(1, plan.compress_ratio, plan.index_kpool) - 1
-    elif region_csa:
+    if region_csa:
         # The region caller appends the current region to the selected regions.
         index_width += 1
     count_shape = (kv_heads, phys_q)
-    # The sealed ABI binds the required sparse tensors. Account for the optional
-    # cu_seqlens_q and seqused_kv reads separately from that operand tuple.
+    sequence_entries = phys_q if qsa else batch
+    # MiniMax's metadata caller supplies the sparse IDs for their shape.
+    # The schedule reads counts and sequence lengths, and attention reads IDs.
+    sparse_words = kv_heads * phys_q * (1 if block_msa else index_width + 1)
     input_read_bytes = (
-        kv_heads * phys_q * (index_width + 1) * GBSA_METADATA_WORD_BYTES
-        + (batch + 1) * INT64_BYTES
-        + batch * GBSA_METADATA_WORD_BYTES
+        sparse_words * GBSA_METADATA_WORD_BYTES
+        + (sequence_entries + 1) * INT64_BYTES
+        + sequence_entries * GBSA_METADATA_WORD_BYTES
     )
     output_write_bytes = GBSA_METADATA_OUTPUT_BYTES
     symbol = SymbolName(GBSA_META_NATIVE_KIND)
@@ -185,6 +193,8 @@ def _emit_gbsa_metadata_if_needed(
         shape=Slot.of((GBSA_METADATA_TOTAL_WORDS,)), storage_bytes=Slot.of(output_write_bytes),
     )
     call = NativeCallDeclaration(
+        abi_id=Slot.of(symbol.value),
+        source=Slot.of(_MSA_METADATA_SOURCE) if block_msa else EMPTY_SLOT,
         caller=Slot.of(symbol.value), batch=Slot.of(batch), query_rows=Slot.of(phys_q),
         kv_rows=Slot.of(max((int(v.kv_len) for v in non_pad), default=0)),
         native_kinds=(symbol.value,), outputs=(output,),

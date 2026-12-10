@@ -13,16 +13,15 @@
 from __future__ import annotations
 
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from math import ceil
 from types import MappingProxyType
-from typing import Final, Generic, Literal, TypeVar
+from typing import Final, Generic, TypeVar
 
-from mindie_agent.sim.ir import FabricPortKey, HcclOpExpansionMode, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PrimitiveId
+from mindie_agent.sim.ir import FabricPortKey, ResolvedHardwareEnv
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -35,19 +34,31 @@ from mindie_agent.sim.ir.leaf_linkage import (
 )
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
-    FabricPipeWork,
     LeafExecutionProgram,
     LeafStageSpec,
     MemoryFootprintDelta,
     NativePeerProtocolSpec,
     PipeCapTerm,
+    PipeWorkTerm,
     ResourceWorkTerms,
     SyncEdge,
+    fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
 from mindie_agent.sim.ir.op_domain_contracts import MoeTransportGeometry, TensorGeometry
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
+    CollectiveKind,
+    DirectedPeerFlow,
+    FabricRouteBinding,
+    WireExchangeOptions,
+    WireRoundTraffic,
+    emit_wire_exchange_stages,
+    resolve_fabric_route,
+    resolve_hccl_executor,
+    resolve_port_key,
+)
 from mindie_agent.sim.schema.abi import OperandPortSig, SocArch, validate_soc_arch
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -282,19 +293,20 @@ _WEIGHT_BYTES = 4
 _P11: Final = "P11_simt"
 _P12: Final = "P12_intracore_flag"
 _P13: Final = "P13_crosscore_sync"
-
-
-# AICPU AllToAllV mesh cost model: twelve device control tasks at 2 us each.
-_AICPU_MESH_CONTROL_TASKS = 12
-_AICPU_CONTROL_TASK_US = 2.0
-_AICPU_LOCAL_COPY_GBPS = 1_400.0
+_VARIANT_COLLECTIVES: Mapping[str, CollectiveKind] = MappingProxyType({
+    "moe_alltoallv": "alltoallv",
+    "moe_alltoall": "alltoall",
+    "moe_allgather_dispatch": "allgather",
+    "moe_reducescatter_combine": "reduce_scatter",
+})
+_LAUNCH_STAGE_IDS: Final[frozenset[str]] = frozenset({"ccu_presync", "ccu_presync.s0", "aiv_rendezvous", "wire_startup"})
 
 
 def _payload_row(spec: MoeDispatchKernelSpec, dtype: str, local_tokens: float) -> tuple[int, int]:
     if dtype in _MX4 | _MX8:
         blocks = ceil(spec.hidden_size / _MX_GROUP_SIZE)
         return blocks * (_MX4_BLOCK_BYTES if dtype in _MX4 else _MX8_BLOCK_BYTES), (align_up(blocks, 2) if spec.stage == "dispatch" else 0)
-    if spec.stage == "dispatch" and spec.activation_scale_bytes and spec.activation_scale_bytes_per_row.present:
+    if spec.stage == "dispatch" and spec.activation_scale_bytes_per_row.present:
         return ceil(spec.hidden_size * dtype_bytes(dtype)), spec.activation_scale_bytes_per_row.value
     scales = spec.activation_scale_bytes if spec.stage == "dispatch" else 0
     if scales and (not local_tokens or scales % local_tokens):
@@ -312,119 +324,108 @@ class _RankTraffic(Generic[_RowCount]):
     local: float
     reductions: int = 0
 
-    def exchange(
-        self, stage: str, row_bytes: int, link: _Link, *,
-        reductions: tuple[tuple[ComputePrecision, float], ...] = (), native: bool = False,
-    ) -> LeafStageSpec:
-        sent, received = sum(self.sent), sum(self.received)
-        read = (sent + self.local) * row_bytes
-        write = (received + self.local) * row_bytes
-        demands = link.demands(sent * row_bytes, received * row_bytes)
-        wire = max((term.amount for term in demands), default=0)
-        caps, startup = link.service(wire, max((*self.sent, *self.received), default=0) * row_bytes)
-        # Charge the critical direction once on the shared full-duplex row.
-        if demands and not native:
-            link_cap = caps[0]
-            caps += tuple(replace(link_cap, pipe=term.port.engine_resource_name) for term in demands)
-        return LeafStageSpec(stage, ResourceWorkTerms(
-            aiv_ops_by_dtype=reductions, hbm_read_bytes=read, hbm_write_bytes=write, extended=demands,
-        ), latency_ms=startup, caps=caps)
 
-
-@dataclass(frozen=True, slots=True)
-class _Link:
-    peak: float = 0.0
-    rate: float = 0.0
-    pair_rate: float = 0.0
-    port_rate: float = 0.0
-    startup: float = 0.0
-    ports: tuple[FabricPortKey, FabricPortKey] | None = None
-    hop: float = 0.0
-    blocked_startup: float = 0.0
-
-    def demands(self, sent: float, received: float) -> tuple[FabricPipeWork, ...]:
-        if not (sent or received):
-            return ()
-        if self.ports is None:
-            raise ValueError("moe_transport_missing_fabric_binding")
-        tx, rx = self.ports
-        return tuple(term for term in (
-            FabricPipeWork("hccl_tx", sent, "bytes", tx, self.port_rate),
-            FabricPipeWork("hccl_rx", received, "bytes", rx, self.port_rate),
-        ) if term.amount)
-
-    def service(self, wire: float, max_peer: float) -> tuple[tuple[PipeCapTerm, ...], float]:
-        if not wire:
-            return (), 0.0
-        if not self.rate:
-            raise ValueError("moe_transport_missing_fabric_binding")
-        rate = min(self.rate, wire * self.pair_rate / max_peer) if self.pair_rate else self.rate
-        return (PipeCapTerm("hccl", rate, rate_scope="chip_total"),), self.startup
-
-
-def _link(
-    hw: ResolvedHardwareEnv, group: HcclCommGroup | None, rank: int, deep: bool, *, eager: bool,
-) -> _Link:
+def _resolve_route(
+    hw: ResolvedHardwareEnv, group: HcclCommGroup | None, local_die: int,
+) -> FabricRouteBinding | None:
     if group is None or group.fabric_tier == "infer":
-        return _Link()
-    tier = None
-    if hw.fabric.present:
-        tier_slot = hw.fabric.value.tier(group.fabric_tier)
-        if tier_slot.found:
-            tier = tier_slot.value
-    overlay = next((row for row in hw.links if row.fabric_tier == group.fabric_tier), None)
-    if overlay is not None:
-        nominal_peak = overlay.physical_peak_gbps or overlay.bw_gbps
-    elif tier is not None:
-        nominal_peak = tier.aggregate_physical_peak_gbps(len(group.ranks))
-    else:
+        return None
+    if not hw.fabric.present:
         raise ValueError(f"moe_transport_unknown_fabric_tier:{group.fabric_tier}")
-    peak = group.effective_rank_peak_gbps or nominal_peak
-    if tier is not None:
-        single_rate = tier.service_bw_gbps
-        rate = peak * single_rate / tier.physical_peak_gbps
-        propagation = tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us
-    elif overlay is not None:
-        single_rate = rate = overlay.bw_gbps
-        propagation = overlay.latency_us
-    else:
-        raise ValueError(f"moe_transport_unknown_fabric_tier:{group.fabric_tier}")
-    primitive: PrimitiveId = "P19_direct_peer_window" if deep else "P18_hccl_collective_band"
-    metric = "peer_bytes_per_s" if deep else "link_bytes_per_s"
-    band = hw.primitive_band(primitive, metric, mode=group.fabric_tier)
-    if band.found:
-        measured = band.value / 1e9
-        rate *= min(1.0, measured / single_rate)
-        single_rate = min(single_rate, measured)
-    startup_metric = "status_sync_ns" if deep else "startup_ns" if eager else "startup_blocked_ns"
-    startup = hw.primitive_band(primitive, startup_metric, mode=group.fabric_tier)
-    blocked = hw.primitive_band(primitive, "startup_blocked_ns", mode=group.fabric_tier) if not deep else None
-    if not startup.found and blocked is not None and eager:
-        startup = blocked
-    pair_rate = single_rate * (tier.rails if tier else 1) if group.link_semantics == "per_pair" else 0.0
-    # Per-pair dispatch aggregates independent links on one rank row. A port
-    # shared with other collectives carries the tier's effective service rate.
-    port_rate = peak if tier is None or tier.semantics == "per_pair" else tier.service_bw_gbps * tier.rails
-    protocol = (tier.protocol.upper() if tier is not None else "")
-    resource_kind: Literal["nic_port", "sio_link", "hccs_port", "switch_rail", "pcie_rc"]
-    if protocol.startswith("SIO") or group.fabric_tier == "d2d_intra_package":
-        resource_kind = "sio_link"
-    elif protocol.startswith(("ROCE", "URMA")) or group.fabric_tier in {"d2d_inter_node", "d2d_inter_pod"}:
-        resource_kind = "nic_port"
-    elif protocol.startswith("PCIE"):
-        resource_kind = "pcie_rc"
-    elif protocol.startswith("HCCS"):
-        resource_kind = "hccs_port"
-    else:
-        resource_kind = "switch_rail"
-    ranks_per_node = hw.fabric.value.ranks_per_node if hw.fabric.present else hw.die_count_per_node
-    node = rank // ranks_per_node
-    endpoint = f"{group.fabric_tier}:{rank}"
-    ports = (FabricPortKey(resource_kind, node, endpoint, "tx"), FabricPortKey(resource_kind, node, endpoint, "rx"))
-    hop = propagation / 1e3
-    return _Link(peak, min(peak, rate) * 1e6, pair_rate * 1e6, port_rate * 1e6,
-                 startup=max(hop, startup.value_or(0.0) / 1e6), ports=ports, hop=hop,
-                 blocked_startup=(blocked.value_or(0.0) if blocked is not None else 0.0) / 1e6)
+    return resolve_fabric_route(hw, group, local_die=local_die)
+
+
+def _prefix_exchange_stage_id(stage_id: str, name: str) -> str:
+    if stage_id in _LAUNCH_STAGE_IDS:
+        return f"{name}_ready"
+    if stage_id == f"{name}.exchange":
+        return name
+    if stage_id.startswith(f"{name}."):
+        return stage_id
+    return f"{name}_{stage_id}"
+
+
+def _hccl_exchange_stages(
+    op: PhysicalKernelOp,
+    hw: ResolvedHardwareEnv,
+    route: FabricRouteBinding | None,
+    traffic: _RankTraffic[int] | _RankTraffic[float],
+    name: str,
+    row_bytes: int,
+    collective: CollectiveKind,
+    dtype: str,
+    *,
+    reduce_precision: ComputePrecision = "bf16",
+    reduced_bytes: int = 0,
+    reductions: tuple[tuple[ComputePrecision, float], ...] = (),
+    read_override: float | None = None,
+    write_override: float | None = None,
+) -> tuple[tuple[LeafStageSpec, ...], float]:
+    sent_rows, recv_rows = sum(traffic.sent), sum(traffic.received)
+    local_bytes = traffic.local * row_bytes
+    if not (sent_rows or recv_rows):
+        read = read_override if read_override is not None else local_bytes
+        write = write_override if write_override is not None else local_bytes
+        return (LeafStageSpec(name, ResourceWorkTerms(
+            aiv_ops_by_dtype=reductions, hbm_read_bytes=read, hbm_write_bytes=write,
+        )),), 0.0
+    if route is None:
+        raise ValueError("moe_transport_missing_fabric_binding")
+    outgoing = tuple(DirectedPeerFlow(peer, round(cnt * row_bytes)) for peer, cnt in enumerate(traffic.sent) if cnt)
+    incoming = tuple(DirectedPeerFlow(peer, round(cnt * row_bytes)) for peer, cnt in enumerate(traffic.received) if cnt)
+    tx_total, rx_total = sum(f.byte_count for f in outgoing), sum(f.byte_count for f in incoming)
+    max_peer = round(max((*traffic.sent, *traffic.received), default=0) * row_bytes)
+    exec_payload = round(local_bytes) if (collective == "allgather" and local_bytes > 0) else (max_peer if collective == "allgather" else max(tx_total, rx_total))
+    executor = resolve_hccl_executor(op, hw, route, collective=collective, payload_bytes=exec_payload, dtype=dtype)
+    is_aiv, is_ccu, captured = executor == "aiv", executor in ("ccu_ms", "ccu_sched"), op.capture_mode == "aclgraph_full"
+    has_blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=route.tier.tier).found
+    has_eager = hw.primitive_band("P18_hccl_collective_band", "startup_ns", mode=route.tier.tier).found
+    aiv_local_tier = is_aiv and route.tier.scope in {"node", "package"}
+    charge_startup = True if is_ccu else (False if aiv_local_tier else (has_blocked if captured else has_eager))
+    rd = WireRoundTraffic(
+        stage_prefix=name, outgoing=outgoing, incoming=incoming, reduced_bytes=reduced_bytes,
+        busiest_pair_bytes=max_peer, busiest_endpoint_bytes=max(tx_total, rx_total), wire_bytes=tx_total + rx_total,
+    )
+    emission = emit_wire_exchange_stages(
+        route, executor, (rd,),
+        WireExchangeOptions(
+            collective=collective, captured=captured, charge_startup=charge_startup, charge_memory_copy=True,
+            reduce_precision=reduce_precision, aicpu_launch_floor_ms=route.aicpu_launch_floor_ms,
+        ),
+    )
+    remapped: list[LeafStageSpec] = []
+    if aiv_local_tier:
+        ready_us = (
+            route.startup_blocked_us if (captured and has_blocked)
+            else route.aiv_barrier_us if captured
+            else route.startup_eager_us if has_eager
+            else route.aiv_barrier_us + route.event_us
+        )
+        remapped.append(LeafStageSpec(f"{name}_ready", latency_ms=ready_us / 1_000.0, keep_empty=True, stage_role="launch"))
+    for stage in emission.stages:
+        new_id = _prefix_exchange_stage_id(stage.stage_id, name)
+        if stage.stage_id in {"aicpu_launch", "aicpu_p2p_launch"}:
+            # Charge AICPU launch latency on the launch stage while keeping HCCL core_type.
+            remapped.append(replace(
+                stage, stage_id=new_id, work=ResourceWorkTerms(),
+                latency_ms=stage.latency_ms + stage.work.aicpu_ms, stage_role="launch",
+            ))
+            continue
+        role = "launch" if stage.stage_id in _LAUNCH_STAGE_IDS else stage.stage_role
+        work = stage.work
+        if stage.stage_id == f"{name}.exchange":
+            read_b = read_override if read_override is not None else float(tx_total) + local_bytes
+            write_b = write_override if write_override is not None else float(max(0, rx_total - reduced_bytes)) + local_bytes
+            aiv_ops = reductions if (reductions and not reduced_bytes) else work.aiv_ops_by_dtype
+            work = replace(
+                work, aiv_ops_by_dtype=aiv_ops,
+                mte2_aiv_bytes=read_b if is_aiv else 0.0, mte3_bytes=write_b if is_aiv else 0.0,
+                hbm_read_bytes=read_b, hbm_write_bytes=write_b,
+            )
+        elif stage.stage_id == f"{name}.reduce" and reductions:
+            work = replace(work, aiv_ops_by_dtype=reductions if is_aiv else ())
+        remapped.append(replace(stage, stage_id=new_id, work=work, stage_role=role))
+    return tuple(remapped), emission.link_floor_us
 
 
 def _routed_traffic(spec: MoeDispatchKernelSpec, rank: int, peers: int) -> _RankTraffic[int]:
@@ -522,9 +523,10 @@ class _EpSync:
             (hw.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value_or(0.0)) / 1e6,
         )
 
-    def peer_barrier_ms(self, link: _Link) -> float:
+    def peer_barrier_ms(self, route: FabricRouteBinding | None) -> float:
         # Core 0 launches the remote signal VF while other AIVs wait at SyncAll.
-        return self.simt_ms + link.hop
+        hop_ms = route.physical_hop_us / 1_000.0 if route is not None else 0.0
+        return self.simt_ms + hop_ms
 
 
 def _local_ep_stages(
@@ -627,51 +629,9 @@ def _local_ep_stages(
     return prologue, metadata, copy, drain, join, epilogue
 
 
-def _hccl_payload(
-    traffic: _RankTraffic[int], name: str, row: int, link: _Link, mode: HcclOpExpansionMode,
-    *, staged_mesh: bool,
-) -> tuple[LeafStageSpec, ...]:
-    exchange = traffic.exchange(name, row, link)
-    aiv = mode == "AIV"
-    scratch = staged_mesh and mode in {"AI_CPU", "AIV"}
-    if aiv:
-        # In the AIV mesh the receiver issues the CCL-to-output copy.
-        read = exchange.work.hbm_write_bytes if scratch else exchange.work.hbm_read_bytes
-        exchange = replace(exchange, work=replace(
-            exchange.work, mte2_aiv_bytes=read, mte3_bytes=exchange.work.hbm_write_bytes,
-        ))
-    if not exchange.work.extended:
-        return (exchange,)
-    # The scratch protocols exchange an ACK and a data-ready notification.
-    # Each consumes a hop on the critical path within the P18 startup budget.
-    setup = max(link.hop, exchange.latency_ms - link.hop) if scratch else exchange.latency_ms
-    if scratch and not aiv and link.blocked_startup:
-        # Preserve the eager/blocked launch delta and substitute the mesh's
-        # device control path for the blocked collective's control budget.
-        mesh_control = _AICPU_MESH_CONTROL_TASKS * _AICPU_CONTROL_TASK_US / 1_000
-        setup += max(0.0, mesh_control - link.blocked_startup)
-    ready = LeafStageSpec(f"{name}_ready", latency_ms=setup)
-    exchange = replace(exchange, latency_ms=0.0)
-    if not scratch:
-        return ready, exchange
-    arrived = LeafStageSpec(f"{name}_data_signal", latency_ms=link.hop)
-    if aiv:
-        # Producer copies to its local CCL buffer before the remote consumer
-        # can read that buffer into its output.
-        packed = (sum(traffic.sent) + traffic.local) * row
-        return ready, _aiv_stage(f"{name}_input_to_ccl", packed, packed), arrived, exchange
-    # AICPU mesh write sends user input directly into peer CCL scratch.
-    # Local rows copy directly inside the exchange and bypass the post-copy.
-    received = sum(traffic.received) * row
-    postcopy = LeafStageSpec(f"{name}_ccl_to_output", ResourceWorkTerms(
-        hbm_read_bytes=received, hbm_write_bytes=received,
-    ), latency_ms=received / (_AICPU_LOCAL_COPY_GBPS * 1e6), latency_from_first_service=True)
-    return ready, exchange, arrived, postcopy
-
-
 def _deep_queue(
     op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, group: HcclCommGroup,
-    traffic: _RankTraffic[int], row: int, link: _Link,
+    traffic: _RankTraffic[int], row: int, startup_ms: float,
 ) -> NativePeerProtocolSpec:
     # URMA WQEs reserve four 64 B blocks and encode up to six 32 B data descriptors.
     # UBMEM peer copies bypass SQ/CQ submission.
@@ -697,17 +657,49 @@ def _deep_queue(
     mode = op.abi_binding.comm_quant_mode.value if op.abi_binding.comm_quant_mode.present else None
     return NativePeerProtocolSpec(
         "urma_peer" if urma else "ubmem_peer", group.ranks, op.occurrence_key[2], row,
-        max(1, len(submissions)), link.startup, spec.status_bytes,
+        max(1, len(submissions)), startup_ms, spec.status_bytes,
         mode if mode is not None else spec.comm_quant_mode,
         spec.independent_buffers, Slot.of(UrmaQueueTrace(tuple(submissions), tuple(drains))),
         incoming_peer_ranks=tuple(peer for peer, count in zip(group.ranks, traffic.received, strict=True) if count),
     )
 
 
+def _deep_exchange_demands(
+    route: FabricRouteBinding | None, hw: ResolvedHardwareEnv, traffic: _RankTraffic[int], row: int,
+) -> tuple[tuple[PipeWorkTerm, ...], tuple[PipeCapTerm, ...], float, float]:
+    sent_rows, recv_rows = sum(traffic.sent), sum(traffic.received)
+    if not (sent_rows or recv_rows):
+        return (), (), 0.0, 0.0
+    if route is None:
+        raise ValueError("moe_transport_missing_fabric_binding")
+    tx_ports: defaultdict[FabricPortKey, float] = defaultdict(float)
+    rx_ports: defaultdict[FabricPortKey, float] = defaultdict(float)
+    for peer_idx, count in enumerate(traffic.sent):
+        if count:
+            tx_ports[resolve_port_key(route, route.ranks[peer_idx], "tx")] += count * row
+    for peer_idx, count in enumerate(traffic.received):
+        if count:
+            rx_ports[resolve_port_key(route, route.ranks[peer_idx], "rx")] += count * row
+    demands = (
+        *(fabric_pipe_work("hccl_tx", amount, port, 0.0) for port, amount in tx_ports.items()),
+        *(fabric_pipe_work("hccl_rx", amount, port, 0.0) for port, amount in rx_ports.items()),
+    )
+    wire = max(sum(tx_ports.values()), sum(rx_ports.values()))
+    max_peer = max((*traffic.sent, *traffic.received), default=0) * row
+    p19_bw = hw.primitive_band("P19_direct_peer_window", "peer_bytes_per_s", mode=route.tier.tier)
+    single_bw = min(route.service_bw_gbps, p19_bw.value / 1_000_000_000.0) if p19_bw.found else route.service_bw_gbps
+    endpoint_bw = min(route.endpoint_peak_gbps, route.endpoint_peak_gbps * (single_bw / route.tier.physical_peak_gbps))
+    pair_bw = single_bw * route.tier.rails if route.tier.semantics == "per_pair" else 0.0
+    eff_bw = min(endpoint_bw, wire * pair_bw / max_peer) if (pair_bw > 0.0 and max_peer > 0) else endpoint_bw
+    startup_ms = max(route.physical_hop_us, route.status_sync_us) / 1_000.0
+    link_floor_us = wire / (route.endpoint_peak_gbps * 1_000.0)
+    return demands, (PipeCapTerm("hccl", eff_bw * 1_000_000.0, rate_scope="chip_total"),), startup_ms, link_floor_us
+
+
 def _deep_stages(
     op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, group: HcclCommGroup | None,
-    traffic: _RankTraffic[int], payload: int, scales: int, link: _Link, hw: ResolvedHardwareEnv,
-) -> tuple[tuple[LeafStageSpec, ...], NativePeerProtocolSpec | None]:
+    traffic: _RankTraffic[int], payload: int, scales: int, route: FabricRouteBinding | None, hw: ResolvedHardwareEnv,
+) -> tuple[tuple[LeafStageSpec, ...], NativePeerProtocolSpec | None, float]:
     if not spec.routing.present:
         raise ValueError("ep_alltoall_requires_routing_realization")
     top_k = spec.routing.value.top_k
@@ -723,41 +715,45 @@ def _deep_stages(
         metadata_bytes = (_ROUTE_ID_BYTES * top_k if cached
                           else align_up(8 * top_k, 32) + _ROUTE_ID_BYTES * top_k + _EXPERT_COUNT_BYTES)
         row = payload + align_up(scales, 32) + align_up(metadata_bytes, 32)
-    exchange = traffic.exchange("peer_arrival", row, link, native=True)
-    work = exchange.work
-    native = _deep_queue(op, spec, group, traffic, row, link) if group and work.extended else None
+    demands, caps, startup_ms, link_floor_us = _deep_exchange_demands(route, hw, traffic, row)
+    read_bytes = (sum(traffic.sent) + traffic.local) * row
+    write_bytes = (sum(traffic.received) + traffic.local) * row
+    native = _deep_queue(op, spec, group, traffic, row, startup_ms) if group and demands else None
     submissions = native.queue_trace.value.submissions if native and native.protocol_kind == "urma_peer" else ()
     sync = _EpSync.from_hardware(hw)
-    prologue = sync.barrier_ms + sync.barrier_ms + (sync.peer_barrier_ms(link) if group else 0.0)
+    prologue = sync.barrier_ms + sync.barrier_ms + (sync.peer_barrier_ms(route) if group else 0.0)
     # Dispatch runs the persistent routing VF. Combine loads its peer table
     # in a VF before issuing the metadata/WQE tasks.
     prologue += sync.simt_ms + sync.flag_ms
-    ready = LeafStageSpec("peer_routes_ready", latency_ms=prologue, keep_empty=True)
+    ready = LeafStageSpec("peer_routes_ready", latency_ms=prologue, keep_empty=True, stage_role="launch")
     issue = LeafStageSpec("issue_done", ResourceWorkTerms(
-        hbm_read_bytes=work.hbm_read_bytes, mte2_aiv_bytes=work.hbm_read_bytes,
+        hbm_read_bytes=read_bytes, mte2_aiv_bytes=read_bytes,
         hbm_write_bytes=_URMA_WQEBB_BYTES * sum(entry.wqebb_count for entry in submissions),
     ))
-    arrival = replace(exchange, work=ResourceWorkTerms(extended=work.extended))
+    arrival = LeafStageSpec("peer_arrival", ResourceWorkTerms(extended=demands), latency_ms=startup_ms, caps=caps)
     # The separate epilogues join the peer barrier after the incoming writes.
     # Dispatch sets kSyncAtStart, while combine starts at the store fence.
     finish = sync.flag_ms
     if op.abi_binding.implementation_id.startswith("EPBuffer."):
-        finish += sync.aiv_issue_ms + sync.barrier_ms + (sync.peer_barrier_ms(link) if group else 0.0)
+        finish += sync.aiv_issue_ms + sync.barrier_ms + (sync.peer_barrier_ms(route) if group else 0.0)
         if spec.stage == "dispatch":
             finish += sync.barrier_ms
         if submissions:
             finish += sync.barrier_ms
-    drain = LeafStageSpec("drain_done", ResourceWorkTerms(hbm_read_bytes=64 * len(submissions)), latency_ms=finish)
+    drain = LeafStageSpec("drain_done", ResourceWorkTerms(hbm_read_bytes=_URMA_WQEBB_BYTES * len(submissions)), latency_ms=finish)
     reductions: tuple[tuple[ComputePrecision, float], ...] = (("bf16", traffic.reductions * spec.hidden_size),) if traffic.reductions else ()
     consumer = LeafStageSpec("consumer_ready", ResourceWorkTerms(
-        hbm_write_bytes=work.hbm_write_bytes, mte3_bytes=work.hbm_write_bytes, aiv_ops_by_dtype=reductions,
+        hbm_write_bytes=write_bytes, mte3_bytes=write_bytes, aiv_ops_by_dtype=reductions,
     ), keep_empty=True)
-    return (ready, issue, arrival, drain, consumer), native
+    return (ready, issue, arrival, drain, consumer), native, link_floor_us
 
 
 def _reduction_precision(dtype: str) -> ComputePrecision:
-    dtype = {"bfloat16": "bf16", "float16": "fp16"}.get(dtype, dtype)
     match dtype:
+        case "bfloat16":
+            return "bf16"
+        case "float16":
+            return "fp16"
         case ("bf16" | "fp16" | "fp32" | "hf32" | "int8" | "int4" | "fp8_e4m3"
               | "fp8_e5m2" | "hifloat8" | "mxfp8" | "mxfp4" | "fp4_e2m1") as precision:
             return precision
@@ -766,7 +762,7 @@ def _reduction_precision(dtype: str) -> ComputePrecision:
 
 def _stages(
     op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, hw: ResolvedHardwareEnv,
-) -> tuple[tuple[LeafStageSpec, ...], NativePeerProtocolSpec | None, _Link]:
+) -> tuple[tuple[LeafStageSpec, ...], NativePeerProtocolSpec | None, float]:
     group = op.hccl_group.value if op.hccl_group.present else None
     routing = spec.routing.value if spec.routing.present else None
     peers = len(group.ranks) if group else routing.ep_world_size if routing else 1
@@ -776,57 +772,56 @@ def _stages(
     if routing and (spec.is_draft_model or routing.is_draft_layer) and routing.routing_policy == "source_force_eplb":
         raise ValueError("moe_transport_draft_force_eplb_realization")
     deep = spec.variant in _EP_TRANSPORT_VARIANTS
-    link = _link(hw, group, op.occurrence_key[2], deep, eager=op.capture_mode == "eager")
+    route = _resolve_route(hw, group, op.occurrence_key[2])
     combining = spec.stage == "combine"
     dtype = spec.combine_dtype if combining else spec.dispatch_dtype
     payload, scales = _payload_row(spec, dtype, routing.local_input_tokens if routing else spec.tokens)
     if combining:
         scales = scales if dtype in _MX4 | _MX8 else 0
     if deep and peers == 1 and routing:
-        return _local_ep_stages(op, spec, routing, hw, payload, scales), None, link
+        return _local_ep_stages(op, spec, routing, hw, payload, scales), None, 0.0
     if spec.variant in {"moe_allgather_dispatch", "moe_reducescatter_combine"}:
         rows = tuple(0 if index == rank else spec.tokens for index in range(peers))
         gather_traffic = _RankTraffic(rows, rows, spec.tokens)
         nreduce = sum(rows) * spec.hidden_size if combining else 0
         precision = _reduction_precision(dtype) if nreduce else "bf16"
-        reductions = ((precision, nreduce),) if nreduce else ()
-        stage = gather_traffic.exchange(spec.variant, payload + scales, link, reductions=reductions)
-        # AllGather reads its local shard once. ReduceScatter reads the full input
-        # and writes only its local reduced shard.
-        local_bytes = spec.tokens * (payload + scales)
-        stage = replace(stage, work=replace(stage.work,
-            hbm_read_bytes=stage.work.hbm_read_bytes if combining else local_bytes,
-            hbm_write_bytes=local_bytes if combining else stage.work.hbm_write_bytes,
-        ))
-        return (stage,), None, link
+        reductions: tuple[tuple[ComputePrecision, float], ...] = ((precision, nreduce),) if nreduce else ()
+        row_bytes = payload + scales
+        local_bytes = spec.tokens * row_bytes
+        stages, floor_us = _hccl_exchange_stages(
+            op, hw, route, gather_traffic, spec.variant, row_bytes,
+            _VARIANT_COLLECTIVES[spec.variant], dtype,
+            reduce_precision=precision,
+            reduced_bytes=round(sum(rows) * row_bytes) if combining else 0,
+            reductions=reductions,
+            read_override=None if combining else local_bytes,
+            write_override=local_bytes if combining else None,
+        )
+        return stages, None, floor_us
 
     traffic = _routed_traffic(spec, rank, peers)
     if deep:
-        stages, native = _deep_stages(op, spec, group, traffic, payload, scales, link, hw)
-        return stages, native, link
+        return _deep_stages(op, spec, group, traffic, payload, scales, route, hw)
     abi = op.abi_binding
-    # A leaf-only binding names the primary HCCL call. The framework
-    # dispatch expansion also owns its separate histogram/scale calls.
     leaf_only = abi.aclnn_symbol == abi.implementation_id
-    mode = abi.hccl_expansion_mode.value if abi.hccl_expansion_mode.present else None
-    if leaf_only and mode is None:
-        mode = "AI_CPU"
-    staged_mesh = bool(group and group.transport == "HCCS" and group.link_semantics == "per_pair"
-                       and op.capture_mode == "eager")
+    collective: CollectiveKind = "alltoall" if spec.variant == "moe_alltoall" else "alltoallv"
     if spec.variant == "moe_alltoallv" and not combining and routing and peers > 1:
-        values = (_hccl_payload(traffic, "values_alltoallv", payload, link, mode, staged_mesh=staged_mesh)
-                  if mode else (traffic.exchange("values_alltoallv", payload, link),))
+        values, val_floor = _hccl_exchange_stages(op, hw, route, traffic, "values_alltoallv", payload, "alltoallv", dtype)
         if leaf_only:
-            return values, None, link
+            return values, None, val_floor
         counts = tuple(int(peer != rank) for peer in range(peers))
-        hist = _RankTraffic(counts, counts, 1).exchange("expert_counts_allgather", _EXPERT_COUNT_BYTES * routing.num_physical_experts, link)
-        # AllGather reads the local count vector once even though all EP peers receive it.
-        hist = replace(hist, work=replace(hist.work, hbm_read_bytes=_EXPERT_COUNT_BYTES * routing.num_physical_experts))
-        scale_stage = (traffic.exchange("scales_alltoallv", scales, link),) if scales else ()
-        return (hist, *scale_stage, *values), None, link
-    if mode:
-        return _hccl_payload(traffic, spec.stage, payload + scales, link, mode, staged_mesh=staged_mesh), None, link
-    return (traffic.exchange(spec.stage, payload + scales, link),), None, link
+        count_row = _EXPERT_COUNT_BYTES * routing.num_physical_experts
+        hist, hist_floor = _hccl_exchange_stages(
+            op, hw, route, _RankTraffic(counts, counts, 1), "expert_counts_allgather", count_row,
+            "allgather", "int32", read_override=float(count_row),
+        )
+        scale_stages, scale_floor = (
+            _hccl_exchange_stages(op, hw, route, traffic, "scales_alltoallv", scales, "alltoallv", "fp32")
+            if scales else ((), 0.0)
+        )
+        return (*hist, *scale_stages, *values), None, hist_floor + scale_floor + val_floor
+    stages, floor_us = _hccl_exchange_stages(op, hw, route, traffic, spec.stage, payload + scales, collective, dtype)
+    return stages, None, floor_us
 
 
 class MoeTransportLeaf:
@@ -837,21 +832,29 @@ class MoeTransportLeaf:
         spec = op.spec
         impl = abi.implementation_id
         if spec.variant in _EP_TRANSPORT_VARIANTS and op.family == "moe_transport":
-            matches = _EP_EXCHANGE_STAGES.get(impl) == spec.stage
+            matches = impl in _EP_EXCHANGE_STAGES and _EP_EXCHANGE_STAGES[impl] == spec.stage
         else:
             collectives = _COLLECTIVES if op.family == "collectives" else _TRANSPORT_COLLECTIVES
-            matches = collectives.get(impl) == spec.variant and spec.stage in {"dispatch", "combine"}
+            matches = impl in collectives and collectives[impl] == spec.variant and spec.stage in {"dispatch", "combine"}
         if not matches:
             raise ValueError(f"moe_transport_unsupported_binding:{impl}:{spec.variant}:{spec.stage}")
-        stages, native, link = _stages(op, spec, hw)
+        stages, native, wire_floor_us = _stages(op, spec, hw)
         edges = tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(stages))
+        hccl_bytes = sum(
+            max(
+                sum(term.amount for term in stage.work.extended if term.pipe == "hccl_tx"),
+                sum(term.amount for term in stage.work.extended if term.pipe == "hccl_rx"),
+            )
+            for stage in stages
+        )
         work = ResourceWorkTerms(
+            aicpu_ms=sum(stage.work.aicpu_ms for stage in stages),
             aiv_ops_by_dtype=tuple(term for stage in stages for term in stage.work.aiv_ops_by_dtype),
             mte2_aiv_bytes=sum(stage.work.mte2_aiv_bytes for stage in stages),
             mte3_bytes=sum(stage.work.mte3_bytes for stage in stages),
             hbm_read_bytes=sum(stage.work.hbm_read_bytes for stage in stages),
             hbm_write_bytes=sum(stage.work.hbm_write_bytes for stage in stages),
-            hccl_bytes=sum(max((term.amount for term in stage.work.extended), default=0) for stage in stages),
+            hccl_bytes=hccl_bytes,
             extended=tuple(term for stage in stages for term in stage.work.extended),
         )
         arch = hw.microarch.value if hw.microarch.present else None
@@ -861,7 +864,6 @@ class MoeTransportLeaf:
         read, write = work.hbm_read_bytes / (read_rate * 1000), work.hbm_write_bytes / (write_rate * 1000)
         hbm = max(read + alpha * write, write + alpha * read)
         vector = work.vector_time_us(dict(hw.vector_peaks_tflops))
-        wire = work.hccl_bytes / (link.peak * 1000) if work.hccl_bytes else 0.0
         capture = op.capture_eligibility.value_or(CaptureEligibility(
             op.capture_mode != "eager", op.capture_mode,
             "aclgraph_replay" if op.capture_mode != "eager" else "eager_host_dispatch",
@@ -869,7 +871,7 @@ class MoeTransportLeaf:
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
             "HCCL" if work.hccl_bytes else "AIV", capture,
-            TheoreticalLowerBound(vector, hbm, wire, l_star_us=max(vector, hbm, wire)),
+            TheoreticalLowerBound(vector, hbm, wire_floor_us, l_star_us=max(vector, hbm, wire_floor_us)),
             hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
         )
         return LeafExecutionProgram(

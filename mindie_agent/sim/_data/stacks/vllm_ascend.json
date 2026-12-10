@@ -163,7 +163,7 @@
       "mechanism_id": "sequence_parallel",
       "state": "merged",
       "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
-      "notes": "TP sequence parallelism including merged #20756 FlashComm dense SP for Qwen3.5/3.6/3.8-27B",
+      "notes": "FlashComm1 controls AllToAll configuration independently of sequence parallelism. SP requires TP > 1; merged #20756 adds dense SP for Qwen3.5/3.6/3.8-27B.",
       "provenance": {
         "repository": "vllm-project/vllm-ascend",
         "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
@@ -210,7 +210,7 @@
       "mechanism_id": "mla_prolog_fusion",
       "state": "merged",
       "ref": "vllm-project/vllm-ascend@0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
-      "notes": "MlaPrologV3/V4WeightNz native MXFP8/INT8/BF16 prolog fusion",
+      "notes": "Registry-qualified MlaPrologV3/V4WeightNz fusion, including the A3 BF16 V3 NZ caller for 7168/1536/512/64 geometry.",
       "provenance": {
         "repository": "vllm-project/vllm-ascend",
         "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
@@ -220,9 +220,7 @@
       "provenance_scope": "verified_mounted_baseline",
       "capability_predicates": [
         "has_mla",
-        "qk_rope_head_dim > 0",
-        "not mla_use_nope",
-        "not mla_qkv_a_gate_fused"
+        "qk_rope_head_dim > 0"
       ],
       "phase_scope": [
         "prefill",
@@ -676,7 +674,7 @@
     },
     {
       "mechanism_id": "mqsmla_dsl_544_320",
-      "state": "unmerged_pr",
+      "state": "merged",
       "ref": "cann/ops-transformer@2d3f4f6db0231ac2e9e487cf62e94f6e173eb946",
       "archs": [
         "a5"

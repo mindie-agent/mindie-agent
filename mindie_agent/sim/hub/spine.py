@@ -34,6 +34,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Never, ParamSpec, TypeAlias, TypeGuard, TypeVar, Unpack
 
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
+from mindie_agent.contracts.stage_e_admission import (
+    CertificationScope,
+    FiveTupleKey,
+    ProvenanceTier,
+    SimulationAdmissionMode,
+    StackReleasePin,
+)
 from mindie_agent.core.memo_scope import memoized_operation
 from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.catalog.draft import optional_draft_spec
@@ -42,12 +49,14 @@ from mindie_agent.sim.catalog.obligation_deriver import (
     bind_logical_boundary,
     derive_source_ledger,
 )
+from mindie_agent.sim.catalog.paired_sfa import paired_sfa_pool_regions
 from mindie_agent.sim.catalog.speculative_state import (
     Qwen4ExpLengthSyncPlan,
     resolve_qwen4_exp_sync_plan,
     resolve_speculative_proposals,
 )
 from mindie_agent.sim.compose.bindings import binding_origin
+from mindie_agent.sim.compose.inputs import validate_plane1_executable_model
 from mindie_agent.sim.compose.runtime import bind_prefill_cache_store, resolve_step_contracts
 from mindie_agent.sim.feature_mechanisms import (
     DEFAULT_WATERFALL_CONTEXT,
@@ -67,9 +76,10 @@ from mindie_agent.sim.ir.bindings import (
     OccurrenceKey,
     PortName,
     ResolvedAbiCapability,
-    SortedLabels,
     canonical_sha256,
+    state_input_node_id,
 )
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.conservation import (
     FullComponentStepBoundary,
     LayerSliceBoundary,
@@ -82,22 +92,28 @@ from mindie_agent.sim.ir.domain_types import (
     AbiPinBinding,
     KernelId,
     ModelKey,
-    ResourceKey,
-    SealedAscendStackState,
+    SealedStackState,
     StackBindingEntry,
+    stack_revision_text,
 )
 from mindie_agent.sim.ir.feature_plan import (
     CaptureSegmentKey,
     DiffusionFeatureConfig,
     EngineFeatureEssenceIR,
+    KvPoolStorageLayout,
     MicrobatchSchedulePolicy,
     ResolvedFeaturePlan,
+    ResolvedMoeComm,
     ServingAndOffloadFeatureConfig,
+    SpeculativeDraftMode,
+    SpeculativeExecutionPolicy,
     SpeculativeRecurrentFeatureConfig,
     StepPhase,
+    parse_mamba_cache_dtype,
 )
 from mindie_agent.sim.ir.hub_contracts import (
     NO_FEATURE_PLAN,
+    CacheDtypeBinding,
     CannAbiSnapshot,
     LeafFamilyRegistry,
     ResolvedCheckpointQuant,
@@ -106,9 +122,6 @@ from mindie_agent.sim.ir.hub_contracts import (
     StepEvaluator,
 )
 from mindie_agent.sim.ir.leaf_linkage import StreamWaitHandle
-from mindie_agent.sim.ir.leaf_program import (
-    FabricPipeWork,
-)
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
     LogicalOpNode,
@@ -127,7 +140,10 @@ from mindie_agent.sim.ir.physical_plan import (
     PhysicalKernelPlan,
     PhysicalReplayContext,
     PhysicalTensorLayout,
+    ReplayRequestView,
+    SealedExecutionEnvelope,
 )
+from mindie_agent.sim.ir.stack_protocol import project_stack_state
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
@@ -147,6 +163,7 @@ from mindie_agent.sim.prediction.body_defaults import (
 from mindie_agent.sim.prediction.capacity import (
     Memory as engine_Memory,
 )
+from mindie_agent.sim.prediction.capacity.ledger import StartupMemoryProfile
 from mindie_agent.sim.prediction.capacity.ledger import (
     recover_ssm_snapshot_ring_breakdown as engine_recover_ssm_snapshot_ring_breakdown,
 )
@@ -216,6 +233,7 @@ from mindie_agent.sim.prediction.execution.weight_prefetch import (
     residency_peak as engine_residency_peak,
 )
 from mindie_agent.sim.prediction.frontend.driver import SourceAttentionGraphBuilder
+from mindie_agent.sim.prediction.frontend.iteration import bind_iteration_cache_pool
 from mindie_agent.sim.prediction.frontend.ports import (
     bind_contraction_operands as engine_bind_contraction_operands,
 )
@@ -298,6 +316,9 @@ from mindie_agent.sim.prediction.network.unmodeled_gate import (
     assert_timing_supported as engine_assert_timing_supported,
 )
 from mindie_agent.sim.prediction.operator_analysis import (
+    implicit_analysis_views,
+)
+from mindie_agent.sim.prediction.operator_analysis import (
     physical_id as engine_physical_id,
 )
 from mindie_agent.sim.prediction.operator_analysis import (
@@ -378,8 +399,8 @@ from mindie_agent.sim.prediction.transforms import apply_resource_fusion
 from mindie_agent.sim.primitives.loader import bind_stars_primitive_table
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.abi import AbiQueryKey
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.case import Case, reject_diagnostic_case
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_codec import (
     FrozenJsonMapping,
     FrozenJsonValue,
@@ -405,10 +426,15 @@ from mindie_agent.sim.schema.parallel import ReshardAction
 from mindie_agent.sim.schema.physical_mechanisms import MAIN_STREAM
 from mindie_agent.sim.schema.scenario import ExecutionStage, ScenarioContract
 from mindie_agent.sim.schema.stack import (
+    STACK_HOOKS,
+    AdmissionDecision,
     ManifestBinding,
     RuntimeQuantPlan,
     StackLoweringPlan,
     StackValue,
+    compute_model_checkpoint_fingerprint,
+    evaluate_five_tuple_admission,
+    load_five_tuple_ledger,
 )
 from mindie_agent.sim.schema.step import (
     NS_PER_MS,
@@ -454,9 +480,11 @@ from .evaluator import (
     _dispatch_terms,
     _event_producers,
     _graph_task_updates,
+    _l1_backend_overheads,
     _ns,
     _op_capture_declarations,
     _port_backing,
+    _reject_diagnostic_input,
     _replica_replay_sources,
     _resource,
     _SerialL2WaveLimit,
@@ -465,6 +493,8 @@ from .evaluator import (
     _typed_dependencies,
     _typed_engine_spec,
     _uses_serial_prefill_residency,
+    _validate_plan_admission,
+    _validate_receipt_plan,
     _with_launch_floor,
     event_time,
     lower_physical_kernel,
@@ -476,7 +506,12 @@ from .evaluator import (
     evaluate_physical_plan as evaluate_physical_plan,
 )
 from .feature_resolver import FeatureMechanismResolver, FeatureRequestOptions
-from .graph_rewrite import bind_capture_regions, expand_source_calls, rewritten_control_edges
+from .graph_rewrite import (
+    apply_release_track_isolation,
+    bind_capture_regions,
+    expand_source_calls,
+    rewritten_control_edges,
+)
 from .graph_rewrite import rewritten_control_metadata as engine_rewritten_control_metadata
 from .hardware_env import resolve_hardware_env, resolve_runtime_env_semantics
 from .leaf_registry import DefaultLeafFamilyRegistry
@@ -498,7 +533,7 @@ class ResolvedStepEnvironment:
     checkpoint_quant: ResolvedCheckpointQuant
     stack_policy: StackBindingPolicy
     abi_snapshot: CannAbiSnapshot
-    stack_state: SealedAscendStackState
+    stack_state: SealedStackState
     execution_stage: Slot[ExecutionStage]
     scenario_digest: str
     quant_plan_digest: str
@@ -506,6 +541,7 @@ class ResolvedStepEnvironment:
     feature_plan: ResolvedFeaturePlan
     requested_essence: Override[EngineFeatureEssenceIR] = Override()
     qwen4_exp_length_sync: Slot[Qwen4ExpLengthSyncPlan] = EMPTY_SLOT
+    cache_state_abis: tuple[CacheStateABI, ...] = ()
 
 
 class _CompileAbiResolver:
@@ -627,6 +663,7 @@ class ResolvedInvocation:
     graphs: TargetGraphSet | ModelGraphSet
     environment: ResolvedStepEnvironment
     resolved_deployment_sha256: str
+    request: StepRequest
 
     @property
     def logical_graph(self) -> LogicalModelGraph:
@@ -913,10 +950,13 @@ def _serial_cohort_spans(
                         or any(":" in alloc.pool for alloc in stage.allocations)):
                     return EMPTY_SLOT
                 for term in stage.work.extended:
-                    if (isinstance(term, FabricPipeWork)
-                            and resource_owners.setdefault(term.port.engine_resource_name, die) != die):
+                    if (term.fabric.present
+                            and resource_owners.setdefault(term.fabric.value.port.engine_resource_name, die) != die):
                         return EMPTY_SLOT
-                if any(":" in cap.pipe and resource_owners.get(cap.pipe) != die for cap in stage.caps):
+                if any(
+                    ":" in cap.pipe_name and (cap.pipe_name not in resource_owners or resource_owners[cap.pipe_name] != die)
+                    for cap in stage.caps
+                ):
                     return EMPTY_SLOT
         by_key[key], lowered[key] = bound, leaf
     producers = _event_producers(lowered, {})
@@ -993,6 +1033,8 @@ def _serial_cohort_spans(
                     update_times.update(dict.fromkeys(members, submitted))
                 host_times[replica] = submitted
         ready = max(ready, update_times.get(key, 0.0))
+        if op.capture_mode != "eager" and envelope is not None:
+            ready += envelope.graph_task_issue_ms
         sample, cut_us, wait_ms = occurrences[key]
         complete[replica] = ready + max(wait_ms + durations[sample], cut_us / US_PER_MS)
     if replay_dies:
@@ -1010,20 +1052,244 @@ def _normalize_step_request(request: StepRequest) -> StepRequest:
     return request
 
 
+def _stage_e_mode(case: Case, requested: SimulationAdmissionMode, stack_id: str) -> SimulationAdmissionMode:
+    reject_diagnostic_case(case)
+    if str(requested) == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+    if not isinstance(requested, SimulationAdmissionMode):
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{requested!r}")
+    if stack_id == StackReleasePin.IDEAL_TARGET.value:
+        return SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+    declared = declared_field(case.runtime.metadata, "stage_e_admission_mode")
+    if declared.present:
+        if declared.value == SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value:
+            if requested == SimulationAdmissionMode.CERTIFIED_SHIPPING:
+                raise ModelingError("stage_e_certified_request_conflicts_with_probe_case")
+        elif declared.value != SimulationAdmissionMode.CERTIFIED_SHIPPING.value:
+            raise ModelingError(f"five_tuple_invalid_case_admission_mode:{declared.value!r}")
+    return requested
+
+
+def _validate_stage_e_model(case: Case, request: StepRequest, stack_id: str, *, vision_boundary: bool) -> None:
+    _stage_e_mode(case, request.admission_mode, stack_id)
+    if stack_id == StackReleasePin.IDEAL_TARGET.value:
+        return
+    language_only = declared_field(case.runtime.metadata, "language_model_only").value_or(False) is True
+    has_visual_media = (
+        vision_boundary or request.phase == "vision_encode"
+        or request.media_tokens_per_sequence.value_or(0) != 0
+        or any(view.media_encoded for view in request.requests)
+        or any(view.media_encoded for _, views in request.requests_by_replica for view in views)
+        or any(item.media_tokens or item.media_encoded for item in case.workload.requests)
+    )
+    validate_plane1_executable_model(
+        case.model, language_model_only=language_only, has_visual_media=has_visual_media, infer_text_scope=True,
+        effective_quant_class=_stage_e_model_identity(case)[1],
+    )
+
+
+def _stage_e_model_identity(case: Case) -> tuple[str, str]:
+    from mindie_agent.sim.compose import _stage_e_quant_class
+
+    fingerprint = compute_model_checkpoint_fingerprint(case.model)
+    quant_class = _stage_e_quant_class(case.model)
+    for field, expected in (("model_checkpoint_fingerprint", fingerprint), ("effective_quant_class", quant_class)):
+        if declared_field(case.runtime.metadata, field).value_or(expected) != expected:
+            raise ModelingError(f"stage_e_case_identity_mismatch:{field}")
+    return fingerprint, quant_class
+
+
+def _stage_e_dtype_alias(token: str) -> str:
+    match token:
+        case "int8":
+            return "c8"
+        case "bfloat16":
+            return "bf16"
+        case "float16":
+            return "fp16"
+        case "float32":
+            return "fp32"
+        case "fp8":
+            return "fp8_e4m3"
+        case _:
+            return token
+
+
+def _stage_e_precision_class(weight: str, cache: CacheDtypeBinding) -> str:
+    kv = (
+        "turboquant_4bit_nc"
+        if cache.fa_quant_mode in {"turboquant_v4", "turboquant_sfa"}
+        else _stage_e_dtype_alias(cache.main_kv_dtype.value)
+    )
+    index = cache.index_cache_dtype.value.value if cache.index_cache_dtype.present else ""
+    parts = [weight]
+    if kv and kv != "bf16":
+        parts.append(f"kv_{kv}")
+    raw_handoff = cache.prefill_kv_handoff_dtype.value.value if cache.prefill_kv_handoff_dtype.present else ""
+    handoff = _stage_e_dtype_alias(raw_handoff)
+    if handoff and handoff != kv:
+        parts.append(f"handoff_{handoff}")
+    if index:
+        parts.append(f"index_{_stage_e_dtype_alias(index)}")
+    return "+".join(parts)
+
+
+def _stage_e_stack_pin(case: Case, stack_id: str) -> str:
+    if stack_id == StackReleasePin.IDEAL_TARGET.value:
+        return stack_id
+    revision = case.runtime.stack_version
+    if stack_id == STACK_HOOKS.get().default_stack_id and revision in {"", "shipping"}:
+        revision = StackReleasePin.ASCEND_V0340RC1.value
+    cann = resolve_runtime_env_semantics(case.runtime, case.machine.arch_family).cann_version.raw_version
+    return f"{revision or stack_id}+{cann}"
+
+
+def _validate_case_plan(case: Case, request: StepRequest, plan: PhysicalKernelPlan) -> None:
+    _reject_diagnostic_input(plan)
+    if not plan.execution_envelope.present or not plan.execution_envelope.value.five_tuple_key.present:
+        raise ModelingError("stage_e_admission_key_required")
+    envelope = plan.execution_envelope.value
+    key = envelope.five_tuple_key.value
+    if envelope.admission_mode != _stage_e_mode(case, request.admission_mode, plan.stack_id):
+        raise ModelingError("stage_e_admission_mode_mismatch")
+    fingerprint, weights = _stage_e_model_identity(case)
+    hw = Slot.of(plan.hardware_env)
+    resolved_weights = resolve_checkpoint_weight_quant(case.model, hw=hw, runtime_quant=case.model.quant)
+    cache = resolve_cache_state_abi(
+        case.model, weight_quant=resolved_weights, feature_plan=plan.feature_plan, hw=hw,
+        cache_quant=case.model.quant, parallel=case.runtime.parallel,
+        kv_block_size_tokens=case.runtime.kv_block_size_override,
+    )
+    quant_class = _stage_e_precision_class(weights, cache)
+    if (key.family, key.model_checkpoint_fingerprint, key.effective_quant_class, key.hw_sku, key.stack_pin_and_cann) != (
+        case.model.name, fingerprint, quant_class,
+        case.machine.sku or case.machine.name, _stage_e_stack_pin(case, plan.stack_id),
+    ):
+        raise ModelingError("stage_e_admission_case_mismatch")
+    if plan.workload_binding_sha256 != canonical_sha256((
+        Slot.of(_normalize_step_request(request)), plan.requests_by_replica,
+    )):
+        raise ModelingError("stage_e_admission_workload_mismatch")
+    if not request.requests and request.phase in {"prefill", "decode"}:
+        effective = _effective_step_request(case, request)
+        if plan.replay_context.value.requested_feature_essence:
+            case = _bind_case_execution_policy(case, plan.feature_plan.value.essence)
+        expected = implicit_analysis_views(
+            case, request.phase, effective.tokens, request.context,
+            request.sequences, request.scope, draft_prepare=request.draft_prepare,
+        )
+        bound = {replica: tuple(view for view in views if not view.padding) for replica, views in plan.requests_by_replica}
+        if bound != {replica: tuple(map(seal_request_view, views)) for replica, views in expected.items()}:
+            raise ModelingError("stage_e_admission_workload_mismatch")
+
+
+def _effective_step_request(case: Case, request: StepRequest) -> StepRequest:
+    if request.phase == "decode" and request.scope == "model" and not request.requests and request.tokens == 1:
+        count = resolve_speculative_proposals(case.runtime, phase=request.phase)
+        return replace(request, tokens=1 + count)
+    return request
+
+
+def _iteration_step_request(
+    cohort: CohortIterationPlan[IterationPlan], admission_mode: SimulationAdmissionMode,
+) -> Slot[StepRequest]:
+    _reject_diagnostic_input(cohort)
+    plans = cohort.plans_by_replica
+    views = tuple(view for _, plan in plans for view in plan.requests)
+    if not views:
+        return EMPTY_SLOT
+    phase: Literal["prefill", "decode"] = "prefill" if any(view.phase == "prefill" for view in views) else "decode"
+    return Slot.of(StepRequest(
+        phase, tokens=max(view.q_len for view in views), context=max(view.context for view in views),
+        sequences=max(len(plan.requests) for _, plan in plans), scope="model", requests=views,
+        chunk_id=cohort.chunk_id, pp_microbatch_id=cohort.pp_microbatch_id,
+        overlap_cohort_id=cohort.overlap_cohort_id, state_version=cohort.state_version,
+        workload_profile_sha256=cohort.workload_binding_sha256, admission_mode=admission_mode,
+    ))
+
+
+def _evaluate_stage_e_step(
+    case: Case, request: StepRequest, hardware: ResolvedHardwareEnv, stack_id: str,
+    parallel: ParallelTopology, cache: CacheDtypeBinding, features: Slot[ResolvedFeaturePlan],
+    views: tuple[RequestView | ReplayRequestView, ...], captures: frozenset[str],
+) -> AdmissionDecision:
+    mode = _stage_e_mode(case, request.admission_mode, stack_id)
+    pin = _stage_e_stack_pin(case, stack_id)
+    if (mode == SimulationAdmissionMode.CERTIFIED_SHIPPING
+            and hardware.runtime_env.value.cann_version.raw_version != pin.rpartition("+")[2]):
+        raise ModelingError("stage_e_declared_cann_version_mismatch")
+    phases = {view.phase for view in views}
+    phase: Literal["prefill", "decode", "mixed"] = "mixed"
+    if phases == {"prefill"} or (not phases and request.phase == "prefill"):
+        phase = "prefill"
+    elif phases == {"decode"} or (not phases and request.phase == "decode"):
+        phase = "decode"
+    flags = set(features.value.enabled_feature_ids) if features.present else set()
+    if request.phase not in {"prefill", "decode"}:
+        flags.add(request.phase)
+    capture = "_and_".join(sorted(captures - {"eager"})) or "eager"
+    batch = max(1, len(views))
+    contexts = tuple(view.context for view in views) or (request.context,)
+    decode = tuple(view.logical_q_len if view.phase == "decode" else 0 for view in views) or (
+        request.tokens if request.phase == "decode" else 0,
+    )
+    prefill = tuple(view.logical_q_len for view in views if view.phase == "prefill") or (
+        request.tokens if request.phase == "prefill" and not views else 0,
+    )
+    scope = CertificationScope(
+        encode_json(project_json(parallel)), phase, capture, tuple(sorted(flags)), case.model.layers,
+        (batch, batch), (min(contexts), max(contexts)), (min(decode), max(decode)), (min(prefill), max(prefill)),
+    )
+    fingerprint, weights = _stage_e_model_identity(case)
+    key = FiveTupleKey(
+        case.model.name, fingerprint, _stage_e_precision_class(weights, cache), hardware.canonical_sku, pin, scope,
+    )
+    return evaluate_five_tuple_admission(key, admission_mode=mode, runtime_stack=stack_id,
+                                         ledger=load_five_tuple_ledger())
+
+
+def _seal_stage_e_plan(plan: PhysicalKernelPlan, case: Case, request: StepRequest) -> PhysicalKernelPlan:
+    context = plan.replay_context.value
+    decision = _evaluate_stage_e_step(
+        case, request, plan.hardware_env, plan.stack_id, context.parallel,
+        context.checkpoint_quant.cache_state_abi, plan.feature_plan,
+        tuple(view for _, group in plan.requests_by_replica for view in group if not view.padding),
+        frozenset(op.capture_mode for _, ops in plan.kernels_by_rank for op in ops),
+    )
+    envelope = replace(
+        plan.execution_envelope.value, admission_mode=decision.admission_mode, provenance_tier=decision.provenance_tier,
+        five_tuple_key=Slot.of(decision.five_tuple_key), scope_sha256=decision.scope_sha256,
+        ledger_sha256=decision.ledger_sha256,
+    )
+    return replace(plan, execution_envelope=Slot.of(envelope))
+
+
+def _bind_body_residual_exit(graph: LogicalModelGraph) -> LogicalModelGraph:
+    ranks = []
+    for replica, nodes in graph.nodes_by_rank:
+        if nodes and nodes[-1].logical_attrs.source_recipe.value_or("") == "hc_post_mix":
+            nodes = (*nodes[:-1], replace(nodes[-1], is_component_exit=True))
+        ranks.append((replica, nodes))
+    return replace(graph, nodes_by_rank=tuple(ranks)) if tuple(ranks) != graph.nodes_by_rank else graph
+
+
 def _speculative(case: Case, request: StepRequest, graph_requests: Mapping[int, tuple[RequestView, ...]], feature_plan: ResolvedFeaturePlan) -> SpeculativeContract:
     runtime = case.runtime
     views = [view for group in graph_requests.values() for view in group
              if view.phase == "decode" and not view.padding]
     proposal = max((view.draft_proposal_tokens for view in views), default=0)
-    method = feature_plan.speculative.method
-    if method == "none":
-        method = "mtp"
     if not proposal:
         return SpeculativeContract("none", 0, 1.0)
+    spec_policy = feature_plan.essence.speculative
+    method = spec_policy.method if spec_policy.method != "none" else feature_plan.speculative.method
     if method not in {"mtp", "eagle3", "dflash", "dspark", "ngram", "dflash2", "draft_model"}:
         raise ModelingError(f"unsupported_speculative_method:{method}")
-    draft_kind = "dspark" if method == "dflash" else method
-    draft = optional_draft_spec(case.model, draft_kind) if method != "ngram" else None
+    spec_method: Literal["none", "mtp", "eagle3", "dflash", "dflash2", "dspark", "ngram", "draft_model"] = operator_choice(
+        method, ("mtp", "eagle3", "dflash", "dspark", "ngram", "dflash2", "draft_model"),
+    )
+    draft_mode = spec_policy.draft_mode or feature_plan.speculative.draft_mode
+    draft_kind = "dspark" if draft_mode in ("dspark", "verify", "draft_verify") or spec_method == "dflash" else spec_method
+    draft = optional_draft_spec(case.model, draft_kind) if spec_method != "ngram" else None
     mean = runtime.mtp_acceptance_length
     # The kernel linkage has a numeric commit field. A structural probe
     # without an acceptance policy commits no tokens.
@@ -1036,7 +1302,7 @@ def _speculative(case: Case, request: StepRequest, graph_requests: Mapping[int, 
     source = dict(draft.source) if draft is not None else {}
     recurrent = feature_plan.speculative
     return SpeculativeContract(
-        method, proposal, accepted, source.get("checkpoint_repo") or "",
+        spec_method, proposal, accepted, source.get("checkpoint_repo") or "",
         mrv2_aligned_ssm_copy=recurrent.mrv2_enabled and recurrent.mamba_cache_mode == "align",
     )
 
@@ -1091,6 +1357,11 @@ def _config_names(raw: StackValue, field: str) -> frozenset[str]:
     if isinstance(raw, (tuple, list)) and all(isinstance(item, str) for item in raw):
         return frozenset(item for item in raw if isinstance(item, str))
     raise ModelingError(f"stack_config_names_expected:{field}")
+
+
+def _config_field(options: Mapping[str, StackValue], field: str) -> StackValue:
+    raw = options.get(field)
+    return JsonNull.NULL if raw is None else raw
 
 
 def _caller_pin(value: StackValue) -> str:
@@ -1163,11 +1434,30 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
     essence = options.get("engine_feature_essence", declared_field(entries, "engine_feature_essence").value_or(JsonNull.NULL))
     if essence is not JsonNull.NULL and essence is not None and not isinstance(essence, EngineFeatureEssenceIR):
         raise ModelingError("engine_feature_essence_requires_typed_policy")
-    mode = _config_text(declared_field(entries, "draft_mode").value_or(JsonNull.NULL), "draft_mode")
-    method = _config_text(declared_field(entries, "spec_method").value_or(JsonNull.NULL), "spec_method") or (
-        mode if mode != "none" else ""
-    ) or ("mtp" if count else "none")
-    method = {"eagle": "eagle3", "ngram_gpu": "ngram"}.get(method, method)
+    raw_mode = _config_text(declared_field(entries, "draft_mode").value_or(JsonNull.NULL), "draft_mode").strip().lower()
+    draft_mode: SpeculativeDraftMode = operator_choice(
+        raw_mode,
+        ("", "none", "mtp", "eagle", "eagle3", "dflash", "dflash2", "dspark", "ngram", "draft_model", "verify", "draft_verify", "custom"),
+    )
+    raw_method = _config_text(declared_field(entries, "spec_method").value_or(JsonNull.NULL), "spec_method").strip().lower()
+    if raw_method:
+        method = raw_method
+    elif draft_mode in ("verify", "draft_verify"):
+        method = "dspark"
+    elif draft_mode and draft_mode != "none":
+        method = draft_mode
+    elif case.runtime.dspark.present:
+        method = "dspark"
+    else:
+        method = "none"
+    if method == "eagle":
+        method = "eagle3"
+    elif method == "ngram_gpu":
+        method = "ngram"
+    raw_kv_storage = _config_text(
+        declared_field(entries, "kv_pool_storage").value_or(JsonNull.NULL), "kv_pool_storage", "paged",
+    ).strip().lower() or "paged"
+    kv_pool_storage: KvPoolStorageLayout = operator_choice(raw_kv_storage, ("paged", "flat_slab"))
     diffusion: Override[DiffusionFeatureConfig] = Override()
     if request.phase == "denoise_step":
         model = _config_record(declared_field(case.model.metadata, "dit_config").value_or(JsonNull.NULL), "dit_config")
@@ -1193,7 +1483,8 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
             sparse_attention_block_size=diffusion_integer("sparse_attention_block_size"),
             sparse_attention_keep_blocks=diffusion_integer("sparse_attention_keep_blocks"),
         ))
-    mc2 = option_integer("enable_fused_mc2")
+    mc2_request = _config_field(options, "enable_fused_mc2")
+    mc2 = _config_integer(mc2_request, "enable_fused_mc2")
     eplb = _config_text(effective.get("force_eplb_mode", JsonNull.NULL), "force_eplb_mode", "off")
     if eplb != "off":
         effective_transport = effective.get("force_eplb_transport", JsonNull.NULL)
@@ -1201,45 +1492,128 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
         if composed_transport.present and effective_transport != composed_transport.value:
             raise ModelingError("force_eplb_stack_transport_mismatch")
     cache_mode = option_text("mamba_cache_mode") or ("align" if prefix else "none")
+    mso_field = "multistream_overlap_shared_expert"
+    excluded = _config_names(_config_field(options, "exclude_optimizations"), "exclude_optimizations")
+    mso: Override[bool] = Override()
+    if declared(mso_field):
+        mso = Override.of(flag(mso_field))
+    elif "shared_expert_multistream_overlap" not in excluded:
+        effective_mso = effective.get(mso_field)
+        route = _config_record(declared_field(entries, "moe_route").value_or(JsonNull.NULL), "moe_route")
+        route_mso = route.get("effective_multistream_overlap_shared_expert")
+        route_mc2 = _config_integer(
+            _config_field(route, "effective_enable_fused_mc2"),
+            "effective_enable_fused_mc2",
+        )
+        if isinstance(effective_mso, bool):
+            overlap = effective_mso
+        elif isinstance(route_mso, bool):
+            overlap = route_mso and case.runtime.multistream_overlap_shared_expert
+        else:
+            overlap = case.runtime.multistream_overlap_shared_expert
+        effective_mc2 = _config_integer(
+            _config_field(effective, "enable_fused_mc2"),
+            "enable_fused_mc2",
+        )
+        if overlap and not (mc2 or route_mc2 or effective_mc2):
+            mso = Override.of(True)
+    capture_mode = case.runtime.captured_execution_mode or case.runtime.graph_capture_mode
     return FeatureRequestOptions(
         feature_track=Override.of(scenario.stack_options.track),
         optimizations=_config_names(options.get("optimizations", JsonNull.NULL), "optimizations"),
-        exclude_optimizations=_config_names(options.get("exclude_optimizations", JsonNull.NULL), "exclude_optimizations"),
+        exclude_optimizations=excluded,
         sp=Override.of(flag("sp")) if declared("sp") else Override(),
         enable_mlapo=Override.of(flag("enable_mlapo")) if declared("enable_mlapo") else Override(),
-        enable_fused_mc2=Override.of(operator_choice(mc2, (0, 1, 2, 3))) if declared("enable_fused_mc2") else Override(),
+        enable_fused_mc2=Override.of(operator_choice(mc2, (0, 1, 2, 3))) if mc2_request not in (None, JsonNull.NULL) else Override(),
+        multistream_overlap_shared_expert=mso,
+        graph_capture_mode=Override.of(capture_mode),
         force_eplb_mode=operator_choice(eplb, ("off", "sp_mc2", "mc2_tp", "dp_ep")),
         speculative=SpeculativeRecurrentFeatureConfig(
-            method=operator_choice(method, ("none", "mtp", "eagle3", "dflash", "dflash2", "ngram", "dspark", "custom", "draft_model")), num_speculative_tokens=count,
+            method=operator_choice(method, ("none", "mtp", "eagle3", "dflash", "dflash2", "ngram", "dspark", "custom", "draft_model")),
+            draft_mode=draft_mode,
+            num_speculative_tokens=count,
             recover_ssm_enabled=bool(count and case.runtime.recover_ssm),
-            mamba_cache_dtype=option_text("mamba_cache_dtype") or "auto",
-            mamba_ssm_cache_dtype=option_text("mamba_ssm_cache_dtype") or "auto",
+            mamba_cache_dtype=parse_mamba_cache_dtype(option_text("mamba_cache_dtype") or "auto"),
+            mamba_ssm_cache_dtype=parse_mamba_cache_dtype(option_text("mamba_ssm_cache_dtype") or "auto"),
             mamba_cache_mode=operator_choice(cache_mode, ("none", "align")),
             gdn_internal_prefill_checkpoints=flag("gdn_internal_prefill_checkpoints"),
             use_eagle_block_drop=flag("use_eagle_block_drop"),
             num_hash_lookahead_tokens=option_integer("num_hash_lookahead_tokens"),
         ),
-        serving=ServingAndOffloadFeatureConfig(enable_prefix_caching=prefix, use_ubatching=flag("use_ubatching")),
+        serving=ServingAndOffloadFeatureConfig(
+            enable_prefix_caching=prefix, use_ubatching=flag("use_ubatching"),
+            kv_pool_storage=kv_pool_storage,
+        ),
         diffusion=diffusion,
         essence=Override.of(essence) if isinstance(essence, EngineFeatureEssenceIR) else Override(),
     )
+
+
+_FeaturePlanT = TypeVar("_FeaturePlanT", bound=ResolvedFeaturePlan)
+
+
+def _seal_essence_policies(
+    feature_plan: _FeaturePlanT, *, requested_essence: bool,
+) -> _FeaturePlanT:
+    """Synchronize resolved speculative and KV-storage policies onto feature_plan.essence."""
+    essence = feature_plan.essence
+    kv_cache = essence.kv_cache
+    if not requested_essence and feature_plan.serving.kv_pool_storage != kv_cache.kv_pool_storage:
+        kv_cache = replace(kv_cache, kv_pool_storage=feature_plan.serving.kv_pool_storage)
+    spec_cfg = feature_plan.speculative
+    spec_policy = essence.speculative
+    if (
+        not requested_essence
+        and spec_policy.method == "none"
+        and (spec_cfg.method != "none" or spec_cfg.draft_mode or spec_cfg.num_speculative_tokens > 0)
+    ):
+        spec_policy = SpeculativeExecutionPolicy(
+            method=spec_cfg.method,
+            draft_mode=spec_cfg.draft_mode,
+            num_speculative_tokens=spec_cfg.num_speculative_tokens,
+            acceptance_mode="uniform_geometric",
+            use_eagle_block_drop=spec_cfg.use_eagle_block_drop,
+            num_hash_lookahead_tokens=spec_cfg.num_hash_lookahead_tokens,
+            prompt_lookup_min_max=(spec_cfg.prompt_lookup_min, spec_cfg.prompt_lookup_max),
+            recover_recurrent_state_enabled=spec_cfg.recover_ssm_enabled,
+            cube_speculative_verify=spec_cfg.wy_cube_speculative_verify,
+        )
+    if kv_cache is essence.kv_cache and spec_policy is essence.speculative:
+        return feature_plan
+    return replace(feature_plan, essence=replace(essence, kv_cache=kv_cache, speculative=spec_policy))
 
 
 def _bind_microbatch_schedule(case: Case, schedule: MicrobatchSchedulePolicy) -> Case:
     return replace(case, runtime=replace(case.runtime, pp_microbatches=schedule.pp_microbatches))
 
 
-def _bind_compressor_state(case: Case) -> Case:
-    plans = case.model.layer_plans
-    # vllm-ascend dsa_v41.py binds the gated ring only for pooled rows.
-    # Ratio-one projection writes long KV without a compressor state cache.
-    stateless = {plan.index for plan in plans if plan.compressor_kind == "gated_ring"
-                 and plan.compress_ratio == 1 and plan.compressor_state_rows}
-    if not stateless:
-        return case
-    return replace(case, model=replace(case.model, layer_plans=LayerSequence.from_layers(
-        replace(plan, compressor_state_rows=0) if plan.index in stateless else plan for plan in plans
-    )))
+_KDA_PACKED_BF16_COLUMN_ALIGNMENT = 16
+
+
+def _bind_packed_kda_allocation(op: OpSpec) -> OpSpec:
+    precision = op.precision_abi
+    if (op.recipe != "linear_qkvbfg_a" or not precision.present
+            or precision.value.weight_dtype != "bf16"
+            or not op.ports.packed_projection_slices or len(op.local_shape) != 3):
+        return op
+    rows, columns, reduction = op.local_shape
+    padding = -columns % _KDA_PACKED_BF16_COLUMN_ALIGNMENT
+    if not padding:
+        return op
+    shape = (rows, columns + padding, reduction)
+    weights = padding * reduction * int(dtype_bytes(precision.value.weight_dtype)) if rows else 0
+    outputs = rows * padding * dtype_bytes(precision.value.output_dtype)
+    flops = 2.0 * rows * shape[1] * reduction
+    quant = op.quant
+    return replace(
+        op, local_shape=shape, launch_shape=shape, flops=flops,
+        matrix_flops_typed=tuple(replace(term, flops=flops) for term in op.matrix_flops_typed),
+        hbm_bytes=op.hbm_bytes + weights + outputs, mte2_bytes=op.mte2_bytes + weights,
+        mte3_bytes=op.mte3_bytes + outputs,
+        quant=replace(quant,
+                      packed_weight_bytes=Slot.of(quant.packed_weight_bytes.value + weights),
+                      weight_payload_bytes=Slot.of(quant.weight_payload_bytes.value + weights)),
+    )
 
 
 def _bind_candidate_ports(ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]:
@@ -1268,9 +1642,53 @@ def _bind_candidate_ports(ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]:
     return tuple(bound.get(op.op_id, op) for op in ops)
 
 
+def _bind_gate_linear_output(case: Case) -> Case:
+    if (case.machine.arch_family.upper() != "A3" or case.model.activation_dtype != "bf16"
+            or declared_field(case.model.metadata, "cache_allocator").value_or("") != "paired_sfa"
+            or not any(layer.residual_block_size and layer.attention == "kda" for layer in case.model.layer_plans)):
+        return case
+    layers = LayerSequence.from_layers(
+        replace(layer, router_dtype="bf16", router_output_dtype="fp32")
+        if layer.ffn == "moe" and not layer.router_output_dtype
+        else layer for layer in case.model.layer_plans
+    )
+    return replace(case, model=replace(case.model, layer_plans=layers))
+
+
+def _bind_default_speculative_companion(case: Case) -> Case:
+    """Upgrade an unpinned DSpark catalog placeholder to the stack's registered default companion."""
+    if not case.model.auxiliary.present or not case.model.auxiliary.value.dspark.present:
+        return case
+    draft = case.model.auxiliary.value.dspark.value
+    if draft.checkpoint_repo:
+        return case
+    entries = case.runtime.metadata
+    raw_method = _config_text(declared_field(entries, "spec_method").value_or(JsonNull.NULL), "spec_method").strip().lower()
+    raw_mode = _config_text(declared_field(entries, "draft_mode").value_or(JsonNull.NULL), "draft_mode").strip().lower()
+    if raw_method != "dspark" and raw_mode not in {"dspark", "verify", "draft_verify"} and not case.runtime.dspark.present:
+        return case
+    default_stack = STACK_HOOKS.get().default_stack_id
+    stack_id = _config_text(declared_field(entries, "stack_id").value_or(JsonNull.NULL), "stack_id", default_stack) or default_stack
+    attach = STACK_HOOKS.get().runtime_policy(stack_id).speculation.attach_companion
+    if not attach.present:
+        return case
+    proposals = max(1, resolve_speculative_proposals(case.runtime, phase="decode"))
+    upgraded = attach.value(
+        case.model, "dspark", hw_family=case.machine.arch_family, tp=case.runtime.parallel.tp, proposals=proposals,
+    )
+    return replace(case, model=upgraded) if upgraded is not case.model else case
+
+
 def _bind_case_execution_policy(case: Case, policy: EngineFeatureEssenceIR) -> Case:
     case = _bind_microbatch_schedule(case, policy.microbatch)
     return replace(case, runtime=replace(case.runtime, engine_feature_essence=Slot.of(policy)))
+
+
+def _bind_cache_runtime(case: Case, cache: CacheDtypeBinding) -> Case:
+    case = bind_prefill_cache_store(case, cache)
+    if cache.kv_pool_num_blocks.present and cache.kv_block_size_tokens != case.runtime.kv_block_size:
+        return replace(case, runtime=replace(case.runtime, kv_block_size=cache.kv_block_size_tokens))
+    return case
 
 
 def _bind_diffusion_features(case: Case, features: DiffusionFeatureConfig) -> Case:
@@ -1389,9 +1807,8 @@ def project_origin_step(
     pipelines: tuple[FusedPipelineDescriptor, ...] = (),
 ) -> OriginStepEvaluation:
     """[Cohesive-Pipeline] Project evaluated occurrences onto the sealed plan structure."""
+    _validate_receipt_plan(receipt, plan, request.scope)
     plan_sha = plan.physical_plan_sha256
-    if receipt.physical_plan_sha256 != plan_sha or receipt.scope != request.scope:
-        raise ModelingError("origin_evaluation_plan_mismatch")
     from mindie_agent.sim.prediction.collectives.protocol import (
         EVALUATED_TRANSPORT_RECEIPT_SCHEMA,
         _build_receipt_invocation_id,
@@ -1605,6 +2022,8 @@ def project_origin_step(
         deployment_role=environment.stack_policy.role if environment else plan.replay_context.value.role,
         primitive_table_digest=primitive_table.canonical_envelope_sha256() if primitive_table is not None else "",
         evaluated_origin=receipt, physical_plan=plan, applied_rewrite_digest=rewrite_digest,
+        admission_mode=receipt.admission_mode, provenance_tier=receipt.provenance_tier,
+        five_tuple_key=receipt.five_tuple_key, scope_sha256=receipt.scope_sha256, ledger_sha256=receipt.ledger_sha256,
     )
 
 
@@ -1767,7 +2186,8 @@ class CanonicalOriginSpine(StepEvaluator):
         feature_options: Slot[FeatureRequestOptions] = EMPTY_SLOT,
         bind_native_peer: Slot[NativePeerBinder] = EMPTY_SLOT,
     ) -> None:
-        self.case = _bind_compressor_state(normalize_case(case))
+        _reject_diagnostic_input(case)
+        self.case = _bind_default_speculative_companion(normalize_case(case))
         self.abi_snapshot = abi_snapshot
         self.resource_fusion = resource_fusion
         self.calibration_bundle = calibration_bundle
@@ -1780,8 +2200,7 @@ class CanonicalOriginSpine(StepEvaluator):
     @staticmethod
     def _evaluate_sla_step(case: Case, request: StepRequest) -> EvaluatedOriginReceipt:
         spine = CanonicalOriginSpine(case)
-        environment = spine.resolve_environment(request)
-        invocation = spine.resolve_invocation(request, environment=environment)
+        invocation = spine.resolve_invocation(request)
         physical = spine.compile_physical_plan(invocation.program, invocation)
         return spine.evaluate(physical, request.scope)
 
@@ -1801,6 +2220,7 @@ class CanonicalOriginSpine(StepEvaluator):
         runtime_stack: _StackInput | None = None,
         phase: str = "decode", tokens: int = 1, context: int = DEFAULT_WATERFALL_CONTEXT,
         sequences: int = DEFAULT_WATERFALL_SEQUENCES, scope: str = "model", ablate_prs: bool = True,
+        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
         **compose_options: Unpack[FeatureTrackComposeOptions],
     ) -> dict[str, _WireValue]:
         """Compare the four feature tracks using their canonical step receipts."""
@@ -1812,12 +2232,13 @@ class CanonicalOriginSpine(StepEvaluator):
         request = StepRequest(
             "prefill" if phase == "prefill" else "decode", tokens=tokens, context=context,
             sequences=sequences, scope="body" if scope == "body" else "model",
+            admission_mode=admission_mode,
         )
 
         def compose(track: str, options: FeatureTrackComposeOptions) -> _CaseRecord:
             return compose_case(
                 model, hardware=hardware, runtime_stack=runtime_stack,
-                feature_track=track, _stack_phase=phase, **options,
+                feature_track=track, _stack_phase=phase, admission_mode=admission_mode, **options,
             )
 
         def evaluate(case: _CaseRecord) -> EvaluatedOriginReceipt:
@@ -1837,7 +2258,7 @@ class CanonicalOriginSpine(StepEvaluator):
             reports[track] = _wire_record(runtime_fields.get("feature_track_report", {}))
             receipt = evaluate(case)
             summary = receipt.summary
-            step_ns[track] = _ms_to_ns(summary.step_span_us / US_PER_MS)
+            step_ns[track] = summary.step_span_ns
             analyses[track] = {
                 "operator_sum_ms": sum(kernel.duration_us / US_PER_MS for kernel in receipt.kernels),
                 "total_hbm_bytes": float(sum(kernel.hbm_total_bytes for kernel in receipt.kernels)),
@@ -1860,7 +2281,7 @@ class CanonicalOriginSpine(StepEvaluator):
                 options["optimizations"] = optimizations
             if exclude_optimizations:
                 options["exclude_optimizations"] = exclude_optimizations
-            return _ms_to_ns(evaluate(compose(feature_track, options)).summary.step_span_us / US_PER_MS)
+            return evaluate(compose(feature_track, options)).summary.step_span_ns
 
         ship_ns, prop_ns = step_ns["shipping"], step_ns["proposed"]
         pr_ablations, loo_ablations = (
@@ -1916,46 +2337,70 @@ class CanonicalOriginSpine(StepEvaluator):
 
         return predict_pd(case, **options)
 
-    def _compile_iteration(self, cohort: CohortIterationPlan[IterationPlan]) -> Slot[PhysicalKernelPlan]:
-        plans = cohort.plans_by_replica
-        views = tuple(view for _, plan in plans for view in plan.requests)
-        if not views:
+    def _compile_iteration(
+        self, cohort: CohortIterationPlan[IterationPlan],
+        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    ) -> Slot[PhysicalKernelPlan]:
+        step = _iteration_step_request(cohort, admission_mode)
+        if not step.present:
             return EMPTY_SLOT
-        phase: Literal["prefill", "decode"] = "prefill" if any(view.phase == "prefill" for view in views) else "decode"
-        step = StepRequest(
-            phase, tokens=max(view.q_len for view in views), context=max(view.context for view in views),
-            sequences=max(len(plan.requests) for _, plan in plans), scope="model", requests=views,
-            chunk_id=cohort.chunk_id, pp_microbatch_id=cohort.pp_microbatch_id,
-            overlap_cohort_id=cohort.overlap_cohort_id, state_version=cohort.state_version,
-            workload_profile_sha256=cohort.workload_binding_sha256,
-        )
-        environment = self.resolve_environment(step)
-        invocation = self.resolve_invocation(step, environment=environment, iterations=plans)
-        return Slot.of(self.compile_physical_plan(
-            invocation.program, invocation, Slot.of(_CompileAbiResolver(_IterationAbiResolver())),
-        ))
+        invocation = self.resolve_invocation(step.value, iterations=cohort.plans_by_replica)
+        resolver = (EMPTY_SLOT if invocation.environment.stack_policy.stack_id == StackReleasePin.IDEAL_TARGET.value
+                    else Slot.of(_CompileAbiResolver(_IterationAbiResolver())))
+        return Slot.of(self.compile_physical_plan(invocation.program, invocation, resolver))
 
-    def measure_iteration_ms(self, cohort: CohortIterationPlan[IterationPlan]) -> float:
+    def admit_serving_iteration(
+        self, plans: Mapping[int, IterationPlan], admission_mode: SimulationAdmissionMode,
+    ) -> Slot[AdmissionDecision | SealedExecutionEnvelope]:
+        cohort = CohortIterationPlan("serving", 0, tuple(sorted(plans.items())), ())
+        if admission_mode is SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE:
+            step = _iteration_step_request(cohort, admission_mode)
+            if not step.present:
+                return EMPTY_SLOT
+            from mindie_agent.sim.prediction.graph import GraphPolicy
+
+            request = step.value
+            environment = self._resolve_environment(
+                request, *self._ingest_step_contracts(request, serving_iteration=True),
+            )
+            runtime = self.case.runtime
+            if environment.requested_essence.specified:
+                runtime = replace(runtime, engine_feature_essence=Slot.of(environment.feature_plan.essence))
+            policy = GraphPolicy()
+            captures = frozenset(f"aclgraph_{scope}" for plan in plans.values()
+                                 if (scope := policy.select(plan.requests, runtime)[1]) != "none")
+            return Slot.of(self._admit_step_environment(request, environment, request.requests, captures))
+        binding = self._compile_iteration(cohort, admission_mode)
+        return Slot.of(_validate_plan_admission(binding.value)) if binding.present else EMPTY_SLOT
+
+    def measure_iteration_ms(
+        self, cohort: CohortIterationPlan[IterationPlan], *,
+        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    ) -> float:
         """Measure an independent workload probe on the canonical serving graph."""
-        return max(self._measure_iteration_spans(cohort).value.values(), default=0.0)
+        return max(self._measure_iteration_spans(cohort, admission_mode).value.values(), default=0.0)
 
-    def _measure_iteration_spans(self, cohort: CohortIterationPlan[IterationPlan]) -> Slot[dict[int, float]]:
-        binding = self._compile_iteration(cohort)
+    def _measure_iteration_spans(
+        self, cohort: CohortIterationPlan[IterationPlan], admission_mode: SimulationAdmissionMode,
+    ) -> Slot[dict[int, float]]:
+        binding = self._compile_iteration(cohort, admission_mode)
         return self._measure_independent(binding.value) if binding.present else Slot.of({})
 
     def submit_iteration_plan(
         self, clock: Slot[Engine], cohort: CohortIterationPlan[IterationPlan], memory: MemoryBindings,
         participant_events: Mapping[int, Event], predecessor_events: tuple[Event, ...] = (),
+        *, admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     ) -> IterationEvents[Event]:
         """Submit assigned replica views on the serving clock.
 
         A participant in this placement gates its own stage. A participant
         outside the placement is an upstream handoff for the entire cohort.
         """
-        binding = self._compile_iteration(cohort)
+        binding = self._compile_iteration(cohort, admission_mode)
         if not binding.present:
             return IterationEvents((), (), (), ())
         physical = binding.value
+        _validate_plan_admission(physical)
         plans = cohort.plans_by_replica
         physical = replace(
             physical, memory_bindings_sha256=canonical_sha256((physical.memory_bindings_sha256, memory)),
@@ -1969,7 +2414,6 @@ class CanonicalOriginSpine(StepEvaluator):
                 if replica not in latest or event_time(event) > event_time(latest[replica]):
                     latest[replica] = event
             return IterationEvents(tuple(sorted(latest.items())), (), (), ())
-        physical.validate_executable_abis()
         engine = clock.value
         die_map = dict(cohort.die_map)
         if len(die_map) != len(cohort.die_map):
@@ -2029,11 +2473,11 @@ class CanonicalOriginSpine(StepEvaluator):
         self, physical: PhysicalKernelPlan, kernels: tuple[PhysicalKernelOp, ...], *,
         primitive_table: Slot[PrimitiveTable],
     ) -> _SubmittedIteration:
-        physical.validate_executable_abis()
+        lower = self._physical_leaf_lowerer(physical)
         reuse = type(self) is CanonicalOriginSpine and type(self.leaf_registry) is DefaultLeafFamilyRegistry
-        lower = PeriodicLeafLowering(self.lower_kernel, self.leaf_registry) if reuse else self.lower_kernel
+        replay_lower = PeriodicLeafLowering(lower, self.leaf_registry) if reuse else lower
         submitted = submit_iteration_plan(
-            physical, kernels, lower,
+            physical, kernels, replay_lower,
             primitive_table=primitive_table, reuse_replay=reuse,
         )
         submitted.engine.advance()
@@ -2058,16 +2502,17 @@ class CanonicalOriginSpine(StepEvaluator):
         self, step: StepRequest, service_times: Slot[Never] = EMPTY_SLOT,
         repeat: Slot[Never] = EMPTY_SLOT, structure: Slot[Never] = EMPTY_SLOT,
     ) -> Slot[dict[int, float]]:
-        environment = self.resolve_environment(step)
-        invocation = self.resolve_invocation(step, environment=environment)
+        invocation = self.resolve_invocation(step)
         return self._measure_independent(self.compile_physical_plan(invocation.program, invocation))
 
     def _measure_independent(self, physical: PhysicalKernelPlan) -> Slot[dict[int, float]]:
+        _validate_plan_admission(physical)
         kernels = tuple(kernel for _, group in physical.kernels_by_rank for kernel in group)
         table = self._replay_primitive_table(physical)
         if (type(self) is CanonicalOriginSpine and type(self.leaf_registry) is DefaultLeafFamilyRegistry
-                and not physical.replay_context.value.runner_io):
-            lower = PeriodicLeafLowering(self.lower_kernel, self.leaf_registry)
+                and not physical.replay_context.value.runner_io
+                and not any(any(_l1_backend_overheads(op, physical.hardware_env.dispatch_envelope)) for op in kernels)):
+            lower = PeriodicLeafLowering(self._physical_leaf_lowerer(physical), self.leaf_registry)
             measured = _serial_cohort_spans(physical, self.case, kernels, lower, table)
             if measured.present:
                 return measured
@@ -2095,6 +2540,7 @@ class CanonicalOriginSpine(StepEvaluator):
         rates, pools, units = _typed_engine_spec(hw, ())
         resources: dict[str, Resource] = {}
         lowered: dict[OccurrenceKey, LoweredLeafProgram] = {}
+        lower = self._physical_leaf_lowerer(plan)
         buses: dict[int, HbmBusSpec] = {}
         dies = tuple(sorted(map(mapped, local_ranks)))
         for op in kernels:
@@ -2103,7 +2549,7 @@ class CanonicalOriginSpine(StepEvaluator):
             group = op.hccl_group.value if op.hccl_group.present else None
             op = replace(op, occurrence_key=(replica, stage, die, op_id),
                          hccl_group=Slot.of(replace(group, ranks=tuple(map(mapped, group.ranks)))) if group else Slot.empty())
-            leaf = self.lower_kernel(op, hw)
+            leaf = lower(op, hw)
             lowered[op.occurrence_key] = leaf
             _, bound = _bind_fabric(hw, op, leaf, resources)
             buses.update((bus.die, bus) for bus in bound.buses)
@@ -2138,9 +2584,60 @@ class CanonicalOriginSpine(StepEvaluator):
         request = _normalize_step_request(request)
         return self._resolve_environment(request, *self._ingest_step_contracts(request))
 
-    def _ingest_step_contracts(self, request: StepRequest) -> tuple[ScenarioContract, RuntimeQuantPlan, StackLoweringPlan]:
+    def admit_step_request(self, request: StepRequest, captures: frozenset[str]) -> None:
+        """Admit a standalone device graph from its request views and resolved contracts."""
+        views = tuple(view for _, group in request.requests_by_replica for view in group)
+        self._admit_step_environment(request, self.resolve_environment(request), views, captures)
+
+    def _admit_step_environment(
+        self, request: StepRequest, environment: ResolvedStepEnvironment,
+        views: tuple[RequestView, ...], captures: frozenset[str],
+    ) -> AdmissionDecision:
+        hardware = environment.hardware
+        parallel = _parallel_topology(
+            self.case, environment.feature_plan.parallel.sp_enabled,
+            hardware.runtime_env.value.pp_layer_partition.value_or(()),
+        )
+        return _evaluate_stage_e_step(
+            self.case, request, hardware, environment.stack_policy.stack_id, parallel,
+            environment.checkpoint_quant.cache_state_abi, Slot.of(environment.feature_plan),
+            tuple(view for view in views if not view.padding), captures,
+        )
+
+    def _ingest_step_contracts(
+        self, request: StepRequest, *, serving_iteration: bool = False, boundary: _SourceBoundary | None = None,
+    ) -> tuple[ScenarioContract, RuntimeQuantPlan, StackLoweringPlan]:
+        # A split replay can measure prefill without a standalone TTFT target.
+        unconstrained_prefill = (
+            serving_iteration and not self.case.slo.ttft_ms.present
+            and declared_field(self.case.runtime.metadata, "deployment_role").value_or("") == "pd_prefill"
+        )
+        case = self.case
+        if case.runtime.stack_version:
+            fields = case.runtime.metadata
+            spine = _config_record(declared_field(fields, "single_spine").value_or(JsonNull.NULL), "single_spine")
+            if "contract_inputs" in spine:
+                inputs = _config_record(spine["contract_inputs"], "contract_inputs")
+                options = (
+                    _config_record(inputs["requested_options"], "requested_options")
+                    if "requested_options" in inputs else {}
+                )
+                options["stack_revision"] = case.runtime.stack_version
+                inputs["requested_options"] = project_json(options)
+                spine["contract_inputs"] = project_json(inputs)
+                case = replace(case, runtime=replace(case.runtime, metadata=replace_declarations(
+                    fields, {"single_spine": project_json(spine)},
+                )))
         with bind_stars_primitive_table(self.primitive_table):
-            return resolve_step_contracts(self.case, request)
+            contracts = resolve_step_contracts(
+                case, request, deployment_mode_origin="serving_pool" if unconstrained_prefill else "api_argument",
+            )
+        _validate_stage_e_model(
+            self.case, request, contracts[0].stack_id,
+            vision_boundary=isinstance(boundary, (FullComponentStepBoundary, LayerSliceBoundary))
+            and boundary.component == "vision_encoder",
+        )
+        return contracts
 
     def _resolve_environment(
         self, request: StepRequest, scenario: ScenarioContract,
@@ -2150,8 +2647,7 @@ class CanonicalOriginSpine(StepEvaluator):
         runtime = case.runtime
         runtime_env = resolve_runtime_env_semantics(runtime, case.machine.arch_family)
         if self.abi_snapshot.present:
-            runtime_env = replace(runtime_env, cann_version=_release(self.abi_snapshot.value), installed_providers=SortedLabels(
-                entry.optional_provider_pkg for entry in self.abi_snapshot.value.entries if entry.optional_provider_pkg))
+            runtime_env = replace(runtime_env, cann_version=_release(self.abi_snapshot.value))
         hardware = resolve_hardware_env(
             case.machine, usable_hbm_ratio=runtime.gpu_memory_utilization, runtime_env=Slot.of(runtime_env),
             primitive_table=self.primitive_table, calibration_bundle=self.calibration_bundle,
@@ -2173,18 +2669,65 @@ class CanonicalOriginSpine(StepEvaluator):
             hw=hardware, weight_quant=weights, abi_snapshot=snapshot, stack_policy=policy,
             request=feature_options, model=Slot.of(case.model), topology=parallel,
         )
+        feature_plan = _seal_essence_policies(
+            feature_plan, requested_essence=feature_options.essence.specified,
+        )
+        cache_abis = quant_plan.all_cache_abis()
+        pool_regions = (
+            paired_sfa_pool_regions(cache_abis)
+            if declared_field(case.model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+            and any(abi.scope == "target" and abi.component_role == "mla_latent" for abi in cache_abis)
+            else ()
+        )
+        pool_blocks: Slot[int] = EMPTY_SLOT
+        kv_block_size = runtime.kv_block_size_override
+        if pool_regions:
+            kv_block_size = Slot.of(next(
+                abi.kv_block_size for abi in cache_abis
+                if abi.scope == "target" and abi.component_role == "mla_latent"
+            ))
+            spec = feature_plan.speculative
+            pool_case = replace(case, runtime=replace(
+                runtime, kv_block_size=kv_block_size.value, recover_ssm=spec.recover_ssm_enabled,
+            ))
+            if feature_options.essence.specified:
+                pool_case = _bind_case_execution_policy(pool_case, feature_plan.essence)
+            pool_memory = engine_Memory(pool_case, workspace_tokens=runtime.max_num_batched_tokens)
+            receipt = declared_field(runtime.metadata, "startup_memory_profile")
+            startup_profile: Slot[StartupMemoryProfile] = EMPTY_SLOT
+            if receipt.present:
+                profile = _config_record(receipt.value, "startup_memory_profile")
+                fields = ("total_hbm_bytes", "peak_activation_bytes", "non_torch_bytes")
+                if any(field not in profile for field in fields):
+                    raise ModelingError("startup_memory_profile_missing_byte_counts")
+                startup_profile = Slot.of(StartupMemoryProfile(*(
+                    _config_integer(profile[field], field) for field in fields
+                )))
+            blocks = pool_memory.kv_pool_blocks(
+                cache_abis, pool_regions, quant_plan.prepared_weights, startup_profile=startup_profile,
+                profile_worker_startup=STACK_HOOKS.get().runtime_policy(scenario.stack_id).profile_kv_pool_startup,
+            )
+            pool_blocks = Slot.of(blocks)
+            owners = {region.producer_key: region for region in pool_regions}
+            cache_abis = tuple(
+                abi.with_pool_region(owners[abi.producer_key], blocks) if abi.producer_key in owners else abi
+                for abi in cache_abis
+            )
         cache = resolve_cache_state_abi(case.model, weight_quant=weights, feature_plan=Slot.of(feature_plan),
                                         hw=Slot.of(hardware), cache_quant=case.model.quant, parallel=runtime.parallel,
-                                        kv_block_size_tokens=runtime.kv_block_size_override)
+                                        kv_block_size_tokens=kv_block_size,
+                                        kv_pool_num_blocks=pool_blocks, kv_pool_regions=pool_regions)
         post_load = weights.post_load_weight_abi.value if weights.post_load_weight_abi.present else None
         if post_load is not None and post_load.role == "engram_table":
             post_load = replace(post_load, host_offloaded=cache.engram_residency in {"host_uva", "host_pinned"})
         quant = ResolvedCheckpointQuant(weights.model_id, weights.curated_checkpoint_id, weights.layer_bindings,
                                         cache, Slot.of(post_load) if post_load is not None else Slot())
-        stack_state = SealedAscendStackState(
-            model=Slot.of(ModelKey(case.model.name)), stack=Slot.of(ResourceKey(scenario.stack_id)),
-            stack_revision=Slot.of(runtime.stack_version) if runtime.stack_version else EMPTY_SLOT,
-            capture=Slot.of(feature_plan.essence.capture), speculation=Slot.of(feature_plan.essence.speculative),
+        stack_state = project_stack_state(
+            ModelKey(case.model.name), feature_plan,
+            stack_revision=_config_text(
+                declared_field(scenario.stack_options.effective_mechanisms, "stack_revision").value_or(JsonNull.NULL),
+                "stack_revision", runtime.stack_version,
+            ),
         )
         sync_plan: Slot[Qwen4ExpLengthSyncPlan] = EMPTY_SLOT
         sync = declared_field(scenario.stack_options.effective_mechanisms, "qwen4_exp_length_sync")
@@ -2193,7 +2736,7 @@ class CanonicalOriginSpine(StepEvaluator):
         return ResolvedStepEnvironment(
             hardware, quant, policy, snapshot, stack_state, Slot.of(scenario.execution_stage),
             scenario.digest(), quant_plan.plan_digest, lowering.plan_digest, feature_plan, feature_options.essence,
-            sync_plan,
+            sync_plan, cache_abis,
         )
 
     def build_logical_graph(self, request: StepRequest, environment: ResolvedStepEnvironment) -> LogicalModelGraph:
@@ -2205,19 +2748,25 @@ class CanonicalOriginSpine(StepEvaluator):
         environment: ResolvedStepEnvironment | None = None, boundary: _SourceBoundary | None = None,
         iterations: tuple[tuple[int, IterationPlan], ...] = (),
     ) -> ResolvedInvocation:
-        request = _normalize_step_request(request)
-        scenario, quant_plan, lowering = self._ingest_step_contracts(request)
+        expected_request = request = _normalize_step_request(request)
+        scenario, quant_plan, lowering = self._ingest_step_contracts(
+            request, serving_iteration=bool(iterations), boundary=boundary,
+        )
         if environment is None:
             environment = self._resolve_environment(request, scenario, quant_plan, lowering)
         elif (environment.scenario_digest, environment.quant_plan_digest, environment.lowering_plan_digest) != (
             scenario.digest(), quant_plan.plan_digest, lowering.plan_digest,
         ):
             raise ModelingError("step_environment_contract_mismatch")
-        if request.phase == "decode" and request.scope == "model" and not request.requests and request.tokens == 1:
-            count = resolve_speculative_proposals(self.case.runtime, phase=request.phase)
-            request = replace(request, tokens=1 + count)
+        request = _effective_step_request(self.case, request)
         cache = environment.checkpoint_quant.cache_state_abi
-        case = bind_prefill_cache_store(self.case, cache)
+        case = _bind_gate_linear_output(_bind_cache_runtime(self.case, cache))
+        mode = environment.feature_plan.moe.enable_fused_mc2
+        runtime_env = environment.hardware.runtime_env
+        mega = mode in {2, 3} and runtime_env.present and "cann_ops_transformer" in runtime_env.value.installed_providers
+        case = replace(case, runtime=replace(
+            case.runtime, resolved_moe_comm=Slot.of(ResolvedMoeComm(mode, mega)),
+        ))
         if environment.requested_essence.specified:
             case = _bind_case_execution_policy(case, environment.feature_plan.essence)
         if request.phase == "denoise_step" and environment.feature_plan.diffusion.present:
@@ -2251,22 +2800,23 @@ class CanonicalOriginSpine(StepEvaluator):
 
                 graph_policy = GraphPolicy()
                 for replica, rank_ops in graphs.items():
-                    _, mode = graph_policy.select(graphs.request_views[replica], base.case.runtime)
-                    if mode != "none":
+                    _, replay_scope = graph_policy.select(graphs.request_views[replica], base.case.runtime)
+                    if replay_scope != "none":
                         first, *remaining = rank_ops
                         declaration = first.capture_replay
-                        graphs[replica] = (first.with_capture(replace(declaration, graph_replay_scope=Slot.of(op_enums.parse_graph_replay_scope(mode)))), *remaining)
+                        scope = op_enums.parse_graph_replay_scope(replay_scope)
+                        graphs[replica] = (first.with_capture(replace(declaration, graph_replay_scope=Slot.of(scope))), *remaining)
         else:
             graphs = self._prediction.rewrite.build_step_graphs(base)
         for replica, rank_ops in graphs.items():
-            rank_ops = graphs[replica] = _bind_candidate_ports(rank_ops)
+            rank_ops = graphs[replica] = _bind_candidate_ports(tuple(map(_bind_packed_kda_allocation, rank_ops)))
             state_inputs = tuple(
                 op for op in rank_ops if op.family == "barrier" and op.recipe == "state_input_ready"
                 and op.layer == -1 and op.deps == ("iteration_input",)
             )
             if state_inputs:
                 carries = {
-                    f"state_input.{view.previous_state_publication}" for view in graphs.request_views[replica]
+                    state_input_node_id(view.previous_state_publication).value for view in graphs.request_views[replica]
                     if not view.padding and view.previous_state_publication
                 }
                 consumed = {dep for op in rank_ops for dep in op.deps}
@@ -2324,22 +2874,35 @@ class CanonicalOriginSpine(StepEvaluator):
             )),
             lowering_binding_sha256=lowering_binding_sha256,
         ))
-        logical_graph = bind_logical_boundary(logical_graph, base.case.model, source_context, ledger_request, source_boundary)
+        logical_graph = bind_logical_boundary(
+            logical_graph, base.case.model, source_context, ledger_request, source_boundary,
+            packed_projection_ports={
+                (replica, op.op_id): tuple(part.port for part in op.ports.packed_projection_slices)
+                for replica, ops in ranks for op in ops if op.ports.packed_projection_slices
+            },
+        )
+        if request.scope == "body":
+            # The body publishes the ordinary hidden state and the expanded
+            # residual stream state consumed by the next component.
+            logical_graph = _bind_body_residual_exit(logical_graph)
         program = admit_logical_graph(logical_graph, ledger, materialized_boundary=True)
-        return ResolvedInvocation(program, base, graphs, environment, resolved_deployment_sha256)
+        return ResolvedInvocation(program, base, graphs, environment, resolved_deployment_sha256, expected_request)
 
     def compile_physical_plan(
         self, program: VerifiedLogicalProgram, invocation: ResolvedInvocation,
         abi_resolver: Slot[PlanAbiResolver] = EMPTY_SLOT,
         *,
         rewrite_plan: tuple[RewriteRule, ...] = (),
+        reuse_ranks: bool = True,
     ) -> PhysicalKernelPlan:
-        return self.compile_invocation(program, invocation, abi_resolver, rewrite_plan=rewrite_plan).physical_plan
+        return self.compile_invocation(program, invocation, abi_resolver, rewrite_plan=rewrite_plan,
+                                       reuse_ranks=reuse_ranks).physical_plan
 
     @memoized_operation
     def compile_invocation(
         self, program: VerifiedLogicalProgram, invocation: ResolvedInvocation,
         abi_resolver: Slot[PlanAbiResolver] = EMPTY_SLOT, *, rewrite_plan: tuple[RewriteRule, ...] = (),
+        reuse_ranks: bool = True,
     ) -> CompiledInvocation:
         if program is not invocation.program:
             raise ModelingError("logical_program_invocation_mismatch")
@@ -2350,6 +2913,10 @@ class CanonicalOriginSpine(StepEvaluator):
         case = consume_target_declaration(execution.base.case, execution.graphs)
         fusion = self.resource_fusion and environment.feature_plan.fusions.resource_fusion
         rules = (*self._prediction.rewrite.rules, *rewrite_plan)
+        source_snapshot = tuple(
+            RankOps(replica, expand_source_calls(tuple(ops), case.runtime.kernels))
+            for replica, ops in sorted(execution.graphs.items())
+        )
         if fusion:
             rules = (_ResourceFusion(case, environment.feature_plan), *rules)
         pipeline = RewritePipeline(rules)
@@ -2358,25 +2925,40 @@ class CanonicalOriginSpine(StepEvaluator):
         )
         def lower_calls(entry: RankOps) -> RankOps:
             ops = expand_source_calls(entry.ops, case.runtime.kernels)
+            ops = bind_iteration_cache_pool(
+                ops, case.model, environment.cache_state_abis,
+                arch=hw.soc_arch,
+                flat_slab=hw.soc_arch == "A5"
+                and environment.feature_plan.essence.kv_cache.kv_pool_storage == "flat_slab",
+            )
+            ops = apply_release_track_isolation(
+                ops,
+                soc_arch=hw.soc_arch,
+                feature_plan=environment.feature_plan,
+                stack_revision=stack_revision_text(environment.stack_state.stack_revision, case.runtime.stack_version),
+            )
             if environment.requested_essence.specified:
                 ops = self.bind_capture_regions(ops, rewritten.request_views.get(entry.replica, ()), case.runtime)
             return replace(entry, ops=ops)
 
         rewritten = replace(rewritten, executable=tuple(lower_calls(entry) for entry in rewritten.executable))
         graph = logical_graph
-        base_resolver = abi_resolver.value_or(DefaultAbiCapabilityResolver())
+        base_resolver = abi_resolver.value_or(DefaultAbiCapabilityResolver(leaf_registry=self.leaf_registry))
         resolver: PlanAbiResolver = base_resolver
         rank_invariant_ep_owner = type(base_resolver) is DefaultAbiCapabilityResolver
         if type(base_resolver) is DefaultAbiCapabilityResolver:
-            if environment.feature_plan.moe.force_eplb_mode != "off":
+            if (environment.feature_plan.moe.force_eplb_mode != "off"
+                    and environment.stack_policy.stack_id != StackReleasePin.IDEAL_TARGET.value):
                 base_resolver = _IterationAbiResolver()
             resolver = _CompileAbiResolver(base_resolver)
         plan = compile_plan(
             program, rewritten, case, hw, environment.stack_policy,
             environment.abi_snapshot, resolver,
             resource_fusion=fusion,
+            source_snapshot=source_snapshot,
             rewrite_names=tuple(rule.name for rule in pipeline.rules), feature_plan=Slot.of(environment.feature_plan),
             rank_invariant_ep_owner=rank_invariant_ep_owner,
+            reuse_ranks=reuse_ranks,
             primitive_table=self.primitive_table,
             persistent_buffers=(_checkpoint_buffers(case, invocation.base.runtime_quant_plan.value)
                                 if graph.checkpoint_quant.cache_state_abi.gdn_prefill_checkpoint_enabled else ()),
@@ -2420,13 +3002,14 @@ class CanonicalOriginSpine(StepEvaluator):
             plan, kernels_by_rank=kernels_by_rank, resolved_deployment_sha256=invocation.resolved_deployment_sha256,
             resolved_scheduling=Slot.of((hw.dispatch_envelope, environment.feature_plan.essence.capture)),
             abi_snapshot_digest=canonical_sha256(environment.abi_snapshot),
-            workload_binding_sha256=canonical_sha256((execution.base.request.step, views)),
+            workload_binding_sha256=canonical_sha256((Slot.of(invocation.request), views)),
             memory_bindings_sha256=canonical_sha256((graph.checkpoint_quant, plan.persistent_buffers, views)),
             sparse_span_digest=canonical_sha256(sparse_spans),
             capture_segments=capture_segments, requests_by_replica=views,
             capture_declarations=declarations, directed_wire_cuts_us=cuts,
             replay_context=Slot.of(context),
         )
+        physical = _seal_stage_e_plan(physical, self.case, execution.base.request.step.value)
         return CompiledInvocation(physical, case, rewritten.executable)
 
     @staticmethod
@@ -2437,14 +3020,23 @@ class CanonicalOriginSpine(StepEvaluator):
         if not isinstance(rewritten, RewrittenStep):
             raise ModelingError("rewrite_applied_origin_prepared_step_required")
         environment = invocation.environment
-        return compile_plan(
+        variant = compile_plan(
             invocation.program, rewritten, case, original.hardware_env, environment.stack_policy,
-            environment.abi_snapshot, DefaultAbiCapabilityResolver(), resource_fusion=False,
+            environment.abi_snapshot, DefaultAbiCapabilityResolver(leaf_registry=DefaultLeafFamilyRegistry()),
+            resource_fusion=False,
+            demand_snapshot=original.pre_contraction_demand,
             rewrite_names=("verified_applied_plan",), feature_plan=original.feature_plan,
             primitive_table=primitive_table,
             persistent_buffers=tuple(buffer for buffer in original.persistent_buffers
                                      if buffer.role == "gdn_prefill_checkpoint_workspace"),
         )
+        admitted = original.execution_envelope.value
+        envelope = replace(
+            variant.execution_envelope.value, admission_mode=admitted.admission_mode,
+            provenance_tier=admitted.provenance_tier, five_tuple_key=admitted.five_tuple_key,
+            scope_sha256=admitted.scope_sha256, ledger_sha256=admitted.ledger_sha256,
+        )
+        return replace(variant, execution_envelope=Slot.of(envelope))
 
     @staticmethod
     def bind_rewrite_residual_norm(
@@ -2506,14 +3098,32 @@ class CanonicalOriginSpine(StepEvaluator):
 
     def lower_kernel(
         self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv, registry: Slot[LeafFamilyRegistry] = EMPTY_SLOT, *,
-        bind_native_peer: Slot[NativePeerBinder] = EMPTY_SLOT,
+        bind_native_peer: Slot[NativePeerBinder] = EMPTY_SLOT, allow_ideal: bool = False,
     ) -> LoweredLeafProgram:
         return lower_physical_kernel(
             op, hw, registry.value_or(self.leaf_registry),
             bind_native_peer=bind_native_peer if bind_native_peer.present else self.bind_native_peer,
+            allow_ideal=allow_ideal,
         )
 
+    def _physical_leaf_lowerer(
+        self, plan: PhysicalKernelPlan,
+    ) -> Callable[[PhysicalKernelOp, ResolvedHardwareEnv], LoweredLeafProgram]:
+        if plan.stack_id == StackReleasePin.IDEAL_TARGET.value:
+            return lambda op, hw: self.lower_kernel(op, hw, allow_ideal=True)
+        return self.lower_kernel
+
     _replay_primitive_table = staticmethod(replay_primitive_table)
+    reject_diagnostic_input = staticmethod(_reject_diagnostic_input)
+
+    def evaluate_admitted_step_plan(
+        self, request: StepRequest, physical_plan: PhysicalKernelPlan,
+    ) -> EvaluatedOriginReceipt:
+        """Replay a plan whose admission identity matches this step's case."""
+        _validate_case_plan(self.case, request, physical_plan)
+        receipt = self.evaluate_on_machine(physical_plan, request.scope)
+        _validate_receipt_plan(receipt, physical_plan, request.scope)
+        return receipt
 
     def evaluate_on_machine(
         self, physical_plan: PhysicalKernelPlan, scope: ReceiptScope | None = None,
@@ -2532,9 +3142,9 @@ class CanonicalOriginSpine(StepEvaluator):
     def bind_machine(self, physical_plan: PhysicalKernelPlan) -> PhysicalKernelPlan:
         """Compile the same selected work and ABI against a new placement."""
         case = self.case
-        original = physical_plan.execution_envelope.value
+        original = _validate_plan_admission(physical_plan)
         context = physical_plan.replay_context.value
-        case = bind_prefill_cache_store(case, context.checkpoint_quant.cache_state_abi)
+        case = _bind_cache_runtime(case, context.checkpoint_quant.cache_state_abi)
         if context.requested_feature_essence and physical_plan.feature_plan.present:
             case = _bind_case_execution_policy(case, physical_plan.feature_plan.value.essence)
         if context.logical_phase == "denoise" and physical_plan.feature_plan.present and physical_plan.feature_plan.value.diffusion.present:
@@ -2568,8 +3178,22 @@ class CanonicalOriginSpine(StepEvaluator):
             plan, graph, case, physical_request_views(plan), scope=original.replay_scope.step_scope,
             primitive_table=self.primitive_table,
         )
+        key = original.five_tuple_key.value
+        if key.model_checkpoint_fingerprint != compute_model_checkpoint_fingerprint(case.model):
+            raise ModelingError("stage_e_rebind_requires_same_checkpoint")
+        rebound_key = replace(key, hw_sku=hardware.canonical_sku, stack_pin_and_cann=_stage_e_stack_pin(case, plan.stack_id))
+        if (plan.stack_id != StackReleasePin.IDEAL_TARGET.value
+                and rebound_key.stack_pin_and_cann.rpartition("+")[2] != hardware.runtime_env.value.cann_version.raw_version):
+            raise ModelingError("stage_e_declared_cann_version_mismatch")
+        decision = evaluate_five_tuple_admission(
+            rebound_key, admission_mode=_stage_e_mode(case, original.admission_mode, plan.stack_id),
+            runtime_stack=plan.stack_id, ledger=load_five_tuple_ledger(),
+        )
         return replace(plan, execution_envelope=Slot.of(replace(
             envelope, replay_scope=original.replay_scope, logical_admission_sha256=original.logical_admission_sha256,
             admitted_occurrences=original.admitted_occurrences, logical_roots=original.logical_roots,
             logical_graph_payload_sha256=original.logical_graph_payload_sha256,
+            admission_mode=decision.admission_mode, provenance_tier=decision.provenance_tier,
+            five_tuple_key=Slot.of(decision.five_tuple_key), scope_sha256=decision.scope_sha256,
+            ledger_sha256=decision.ledger_sha256,
         )))

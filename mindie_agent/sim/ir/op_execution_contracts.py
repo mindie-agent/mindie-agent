@@ -27,7 +27,6 @@ from .domain_types import (
     ModelKey,
     NodeId,
     ParameterSelectorId,
-    SealedAscendStackState,
     SymbolName,
 )
 from .feature_plan import DeploymentRole, FeatureTrack, ForceEplbMode
@@ -760,10 +759,6 @@ class OpRuntimeContract:
     max_model_len: Slot[int] = EMPTY_SLOT
     va_recommended_mtp_proposal_tokens: Slot[int] = EMPTY_SLOT
     execution_policy: Slot[OpExecutionPolicy] = EMPTY_SLOT
-    runtime_env: Slot[SealedAscendStackState] = EMPTY_SLOT
-    va_env: Slot[SealedAscendStackState] = EMPTY_SLOT
-    stack_extra_config: Slot[SealedAscendStackState] = EMPTY_SLOT
-    va_profile: Slot[SealedAscendStackState] = EMPTY_SLOT
     single_spine: Slot[NativeFeatureReport] = EMPTY_SLOT
     unmodeled_features: tuple[str, ...] = ()
 
@@ -777,9 +772,7 @@ class OpRuntimeContract:
             "va_recommended": encode(self.va_recommended), "layers": encode(self.layers),
             "max_model_len": encode(self.max_model_len),
             "va_recommended_mtp_proposal_tokens": encode(self.va_recommended_mtp_proposal_tokens),
-            "execution_policy": encode(self.execution_policy), "runtime_env": encode(self.runtime_env),
-            "va_env": encode(self.va_env), "stack_extra_config": encode(self.stack_extra_config),
-            "va_profile": encode(self.va_profile), "single_spine": encode(self.single_spine),
+            "execution_policy": encode(self.execution_policy), "single_spine": encode(self.single_spine),
             "unmodeled_features": encode(self.unmodeled_features),
         }
 

@@ -24,7 +24,6 @@ from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_linkage import CoreType, TheoreticalLowerBound
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
-    FabricPipeWork,
     LeafExecutionProgram,
     LeafStageSpec,
     ResourceWorkTerms,
@@ -311,7 +310,7 @@ def _scheduled_pipe_times_us(
         row = "vector" if pipe == "aiv" else "cube" if pipe == "aic" else pipe
         rate = rates.get(row, default_rate) * (active / installed) if installed else inf
         for cap in stage.caps:
-            if cap.pipe == pipe or (fabric_pipe and cap.pipe in _LINK_PIPES):
+            if cap.pipe_name == pipe or (fabric_pipe and cap.pipe_name in _LINK_PIPES):
                 rate = min(rate, cap.resolved_chip_rate(arch, active_units=active))
         return amount * US_PER_MS / rate if rate > 0 else 0.0
 
@@ -365,18 +364,25 @@ def _scheduled_pipe_times_us(
             copy_us = max(pipe_time(stage, min(read, work.mte2_aic_bytes), "mte2_aic"),
                           pipe_time(stage, min(read, work.mte2_aiv_bytes), "mte2_aiv"),
                           pipe_time(stage, min(write, work.mte3_bytes), "mte3"))
-        hbm = max(copy_us, _bus_times(hw, DramService(round(read), round(write)), scalar=scalar)[2],
-                  pipe_time(stage, read, "hbm_r"), pipe_time(stage, write, "hbm_w"),
+        read_us, write_us, bus_us = _bus_times(hw, DramService(round(read), round(write)), scalar=scalar)
+        if not scalar and read and write:
+            overlay = hw.rate_overlay.value if hw.rate_overlay.present else None
+            alpha = (overlay.hbm_interleave_alpha.value if overlay is not None
+                     and overlay.hbm_interleave_alpha.status == "present" else arch.hbm_rw_alpha)
+            read *= 1 + alpha * write_us / read_us
+            write *= 1 + alpha * read_us / write_us
+        hbm = max(copy_us, bus_us, pipe_time(stage, read, "hbm_r"), pipe_time(stage, write, "hbm_w"),
                   *(mode_times[role] for role in ("mte2", "mte2_aic", "mte2_aiv", "mte3", "hbm")))
         latency = stage.latency_ms * US_PER_MS
         port_work: defaultdict[str, float] = defaultdict(float)
         port_rates: dict[str, float] = {}
         for term in work.extended:
-            if isinstance(term, FabricPipeWork):
-                port = term.port
+            if term.fabric.present:
+                binding = term.fabric.value
+                port = binding.port
                 row = port.engine_resource_name
                 port_work[row] += term.amount
-                port_rates[row] = term.port_rate or port_rate(port)
+                port_rates[row] = binding.port_rate or port_rate(port)
             elif term.pipe in {"hccl_tx", "hccl_rx", "switch_plane"}:
                 port_work[term.pipe] += term.amount
         for port_term in work.fabric_work:
@@ -387,22 +393,25 @@ def _scheduled_pipe_times_us(
             port_work["hccl"] += work.hccl_bytes
         local_memory = (stage.hbm_accesses or read or write or hits
                         or work.mte2_aic_bytes or work.mte2_aiv_bytes or work.mte3_bytes)
+        is_fixpipe_setup = stage.stage_role == "fixpipe_setup" or any(
+            place.pipe == "fixpipe" for place in stage.placement
+        )
         link_wait = collective_sync and latency and not (
-            aic or aiv or work.aicpu_ms or local_memory or stage.stage_id == "fixpipe_setup"
+            aic or aiv or work.aicpu_ms or local_memory or is_fixpipe_setup
         )
         if port_work or link_wait:
             transfer = max((pipe_time(stage, amount, pipe, default_rate=port_rates.get(pipe, link_rate), fabric_pipe=True)
                             for pipe, amount in port_work.items()), default=0.0)
             # The replay stage completes after both its latency and wire service.
             link_us += count * max(transfer, latency)
-        elif fixpipe or stage.stage_id == "fixpipe_setup":
+        elif fixpipe or is_fixpipe_setup:
             aic += latency
         elif local_memory:
             hbm += latency
         elif aic:
             aic += latency
-        elif aiv or (leaf.lineage.core_type == "AIV" and kernel.family != "barrier" and not work.aicpu_ms
-                     and not any(part in stage.stage_id for part in ("launch", "dispatch", "pad_initialize", "first_issue"))):
+        elif aiv or (leaf.core_type == "AIV" and kernel.family != "barrier" and not work.aicpu_ms
+                     and stage.stage_role != "launch"):
             aiv += latency
         aiv_us += aiv * count
         aic_us += aic * count
@@ -487,9 +496,10 @@ def _physical_fabric_rows(
 
     def collect(terms: ResourceWorkTerms, count: int) -> None:
         for term in terms.extended:
-            if isinstance(term, FabricPipeWork) and term.amount:
-                ports[term.port] += count * term.amount
-                rates[term.port] = max(rates[term.port], term.port_rate)
+            if term.fabric.present and term.amount:
+                binding = term.fabric.value
+                ports[binding.port] += count * term.amount
+                rates[binding.port] = max(rates[binding.port], binding.port_rate)
         for item in terms.fabric_work:
             if item.byte_count:
                 ports[item.port] += count * item.byte_count
@@ -553,7 +563,7 @@ def kernel_roofline(kernel: PhysicalKernelOp, hw: ResolvedHardwareEnv, start_us:
         cube *= clock.ratio_vs_nominal
     vector_work = work
     if (leaf is not None and (leaf.family == "collectives" or isinstance(kernel.spec, CollectiveKernelSpec))
-            and leaf.lineage.core_type != "AIV"
+            and leaf.core_type != "AIV"
             and not any(stage.work.total_aiv_ops for stage, _ in leaf.stage_runs())):
         # Transport reductions stay in the algebra ledger and issue no AIV arithmetic.
         vector_work = replace(work, aiv_ops=0, aiv_ops_by_dtype=())
@@ -682,7 +692,7 @@ def kernel_roofline(kernel: PhysicalKernelOp, hw: ResolvedHardwareEnv, start_us:
     timing = replay_timing.value if replay_timing.present else None
     receipt = EvaluatedKernelReceipt(
         kernel.occurrence_key, kernel.abi_binding.aclnn_symbol, kernel.family, kernel.stream_id,
-        leaf.lineage.core_type if leaf else "LAUNCH" if bound == "launch" and not floor else core,
+        leaf.core_type if leaf else "LAUNCH" if bound == "launch" and not floor else core,
         start_us, duration_us, floor, max(0.0, duration_us - floor), work.total_aic_flops,
         service.read_bytes, service.write_bytes, service.read_bytes + service.write_bytes,
         0 if is_host else link_bytes, ratio(cube, duration_us), ratio(hbm, duration_us),

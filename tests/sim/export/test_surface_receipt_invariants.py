@@ -12,13 +12,16 @@
 from zipfile import ZipFile
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.public.reporting import build_operator_matrix, solve_deployment
 from mindie_agent.sim.schema.bench_matrix import MatrixSpec, ParallelArmSpec
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def test_ttft_failure_retains_passing_decode_dimension():
     result = solve_deployment(
-        "qwen3-32b", "a3", num_devices=1, deployment_mode="colocated", quant="w8a8",
+        "qwen3-32b", "a3", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
         prompt_tokens=256, output_tokens=64, ttft_slo_ms=10, tpot_slo_ms=50,
         max_sequences_per_dp=1, jobs=1, budget_s=45,
     )
@@ -32,7 +35,7 @@ def test_ttft_failure_retains_passing_decode_dimension():
 def test_single_token_output_goodput_matches_workbook(tmp_path):
     workbook = tmp_path / "solve.xlsx"
     result = solve_deployment(
-        "qwen3-32b", "a5", num_devices=1, deployment_mode="colocated", quant="w8a8",
+        "qwen3-32b", "a5", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
         prompt_tokens=256, output_tokens=1, ttft_slo_ms=2000, tpot_slo_ms=50,
         max_sequences_per_dp=1, jobs=1, budget_s=45, xlsx_path=workbook,
     )
@@ -43,7 +46,7 @@ def test_single_token_output_goodput_matches_workbook(tmp_path):
     assert result["input_tps"] == pytest.approx(result["serving_output_tps_per_die"] * 256)
     ttft_ms = result["sla_dimensions"][0]["observed"]
     assert result["serving_output_tps_per_die"] == pytest.approx(1000.0 / ttft_ms, rel=1e-3)
-    assert result["serving_output_tps_per_die"] == pytest.approx(30.834, rel=0.002)
+    assert result["serving_output_tps_per_die"] == pytest.approx(30.794, rel=0.002)
     assert result["iso_sla_comparison"]["status"] == "unavailable"
     with ZipFile(workbook) as archive:
         values = "".join(archive.read(name).decode() for name in archive.namelist()
@@ -57,7 +60,7 @@ def test_matrix_auto_max_retains_identity_and_sealed_traffic():
         concurrencies=("auto_max",), parallel_arms=(ParallelArmSpec.create("single"),),
         auto_physical_cliffs=False,
     )
-    manifest = build_operator_matrix(spec, layers=1)
+    manifest = build_operator_matrix(spec, layers=1, admission_mode=_PROBE)
     cell, = manifest.cell_dispositions
     step, = manifest.step_summaries
     assert cell.requested_concurrency == "auto_max"

@@ -14,6 +14,7 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import register_abi_snapshot, unregister_abi_snapshot
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.ir.domain_types import SymbolName
@@ -26,6 +27,8 @@ from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -70,10 +73,10 @@ def test_fourth_arch_preserves_ordinary_ffn(fourth_arch, model_key: str, ffn: st
 ))
 @pytest.mark.parametrize("phase", ("decode", "prefill"))
 def test_model_ffn_lowers_and_replays(model, options, phase) -> None:
-    case = compose_case(model, "Ascend950DT_9582", options={"layers": 1, "prompt_tokens": 16, "output_tokens": 2, **options})
+    case = compose_case(model, "Ascend950DT_9582", options={"admission_mode": _PROBE, "layers": 1, "prompt_tokens": 16, "output_tokens": 2, **options})
     request = (
-        StepRequest("decode", context=16, scope="model")
-        if phase == "decode" else StepRequest("prefill", tokens=16, scope="model")
+        StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
+        if phase == "decode" else StepRequest("prefill", admission_mode=_PROBE, tokens=16, scope="model")
     )
     spine, _, _, plan = compile_origin_step(case, request)
     kernels = evaluate_origin_step(spine, plan, request, ReplayOptions()).kernels

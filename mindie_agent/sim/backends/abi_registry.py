@@ -195,6 +195,8 @@ _MQSMLA_QUANT_RECORD_DIMS: dict[str, int] = {
     "tq4_ori": 512,
     "tq4_cmp": 258,
 }
+_MQSMLA_MIN_LOCAL_HEADS = 64
+_MQSMLA_HEAD_ALIGNMENT = 16
 _REJECTION_PREFIX_PRIORITY: tuple[tuple[str, int], ...] = (
     ("rejected_build_revision_mismatch:", 8),
     ("rejected_sku_mismatch:", 7),
@@ -1279,9 +1281,18 @@ def _check_mla_prolog_shapes(_entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot
     return EMPTY_SLOT
 
 
-def _check_mqsmla_shapes(_entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot[str]:
+def mqsmla_heads_supported(heads: int) -> bool:
+    """Check the A5 shipping kernel's local query-head domain."""
+    return heads >= _MQSMLA_MIN_LOCAL_HEADS and heads % _MQSMLA_HEAD_ALIGNMENT == 0
+
+
+def _check_mqsmla_shapes(entry: ProbedAbiEntry, query: AbiQueryKey) -> Slot[str]:
     """Enforce ``aclnnMixedQuantSparseFlashMla`` output and compressed KV record widths."""
     q_p = _resolve_port_by_roles(query.operands, ("q",), 0)
+    if entry.device_arch == "A5" and entry.abi_id == cann_symbols.MixedQuantSparseFlashMla:
+        heads = q_p.value.shape[-2] if q_p.present and len(q_p.value.shape) >= _RANK_3D else 0
+        if not mqsmla_heads_supported(heads):
+            return Slot.of(f"rejected_shape_or_align:mqsmla_local_q_heads={heads}:requires_n1_ge_64_aligned_16")
     if q_p.present and query.outputs and query.outputs[0].shape != q_p.value.shape:
         return Slot.of(f"rejected_shape_or_align:mqsmla_out_shape_mismatch:{query.outputs[0].shape}!={q_p.value.shape}")
     for role_name in ("ori_kv", "cmp_kv"):
@@ -1482,7 +1493,7 @@ def _check_shape_constraints(
 
 def _check_m10_legality(query: AbiQueryKey) -> Slot[str]:
     """Enforce hardware-verified M10 structural legality constraints."""
-    if query.has_kpool_indexer and query.dcp_size != 1:
+    if query.abi_id == cann_symbols.PoolKeyIndexer and query.dcp_size != 1:
         return Slot.of(f"rejected_shape_or_align:m10_kpool_requires_dcp_eq_1:dcp={query.dcp_size}")
     if (query.abi_id in _SPARSE_FLASH_MLA_IDS
             and query.soc_arch in {"A2", "A3"}
@@ -1557,7 +1568,7 @@ def _register_builtin_abi_validators() -> None:
             name="m10_legality",
             family_key="m10_legality",
             predicate=lambda _e, q: bool(
-                q.has_kpool_indexer
+                q.abi_id == cann_symbols.PoolKeyIndexer
                 or q.abi_id in _SPARSE_FLASH_MLA_IDS
                 or q.abi_id in _MOE_ACT_AND_MUL_ABIS
             ),
@@ -1989,6 +2000,10 @@ class ProbedAbiRegistry:
         ok_io, io_err = _matches_joint_io_signature(entry, query.operands, query.outputs)
         if not ok_io:
             return Slot.of(io_err), ""
+        if entry.symbol_or_kernel in {cann_symbols.SparseFlashAttentionVllm, cann_symbols.KvQuantSparseFlashAttentionVllm}:
+            aliases = tuple(port for port in query.operands if port.role in {"key", "value"})
+            if len(aliases) == 2 and aliases[0] != replace(aliases[1], role="key"):
+                return Slot.of(f"rejected_shape_or_align:sparse_mla_cache_alias_mismatch:{entry.entry_id}"), ""
         if query.activation_kind != "none" and query.activation_kind not in entry.allowed_activations:
             return Slot.of(f"rejected_dtype:activation={query.activation_kind}"), ""
         if query.has_bias and (entry.require_no_bias or not entry.allow_bias):
@@ -2027,6 +2042,7 @@ class ProbedAbiRegistry:
         manifest_bindings: tuple[ManifestBinding, ...] = (),
         engine_speedup_verified: bool = False,
         installed_providers: frozenset[str] = frozenset(),
+        entry_ids: frozenset[str] | None = None,
     ) -> AbiSupportVerdict:
         """Deterministically admit or reject ``query`` against the sealed per-SoC catalog."""
         snapshot = self.get_snapshot(query.soc_arch)
@@ -2035,9 +2051,11 @@ class ProbedAbiRegistry:
             release = _release_for_catalog(version, snapshot)
         except ValueError:
             return self._reject(query, snapshot, f"rejected_build_revision_mismatch:query={version}:catalog={snapshot.stack_or_cann_version}")
-        selected = self.snapshot_for(query.soc_arch, release, installed_providers=installed_providers)
         candidates = tuple(
-            entry for entry in selected.entries if query.abi_id in (entry.abi_id, entry.symbol_or_kernel)
+            entry for entry in self.lookup(query.abi_id, snapshot.device_arch)
+            if (entry_ids is None or entry.entry_id in entry_ids)
+            and entry.supports_cann_version(release)
+            and (not entry.optional_provider_pkg.present or entry.optional_provider_pkg.value in installed_providers)
         )
         allowed_skus = {snapshot.sku_id.lower()} | equivalent_skus_for_arch(snapshot.device_arch)
         if query.sku_id.lower() not in allowed_skus:

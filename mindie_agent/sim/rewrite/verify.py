@@ -47,7 +47,16 @@ from mindie_agent.sim.ir.bindings import domain_id_text
 from mindie_agent.sim.ir.ceiling_ir import DualBoundCertificate, EventDagSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_extended_contracts import RewriteExecutionDeclaration
-from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.op_semantics import (
+    AttentionSemantics,
+    CollectiveSemantics,
+    LinearSemantics,
+    NormPointwiseSemantics,
+    RecurrentSemantics,
+    RotaryPositionalSemantics,
+    SparseIndexerSemantics,
+    VectorSemantics,
+)
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
@@ -496,70 +505,51 @@ class OpTraitInfo:
     is_precision_sensitive: bool = False
 
 
-_CONTROL_BARRIER_FAMILIES = frozenset({
-    "barrier", "embedding", "acceptance", "eager_split_barrier", "d2h_sync", "host_d2h_sync", "constant",
+_COLLECTIVE_ALGEBRA: Mapping[str, Literal["SUM", "CONCAT", "PERMUTE"]] = MappingProxyType({
+    "allreduce": "SUM", "reduce_scatter": "SUM", "allgather": "CONCAT",
+    "alltoall": "PERMUTE", "alltoallv": "PERMUTE", "broadcast": "PERMUTE",
+    "send": "PERMUTE", "recv": "PERMUTE", "direct_peer": "PERMUTE",
 })
-_COLLECTIVE_FAMILY_OPS: Mapping[str, Literal["SUM", "CONCAT", "PERMUTE"]] = MappingProxyType({
-    **dict.fromkeys(("allreduce", "all_reduce", "tp_allreduce", "reduce_scatter", "reducescatter", "combine", "matmul_reduce_scatter"), "SUM"),
-    **dict.fromkeys(("allgather", "all_gather", "all_gather_matmul"), "CONCAT"),
-    **dict.fromkeys(("alltoall", "alltoallv", "dispatch", "mc2", "mc2_protocol", "mc2_transport", "collective", "hccl", "p2p"), "PERMUTE"),
-})
-_VIEW_METADATA_FAMILIES = frozenset({
-    "tensor_copy", "copy", "view", "reshape", "slice", "permute", "transpose",
-    "cat", "concat", "contiguous", "tensor_fill", "pad", "split",
-})
-_STATEFUL_FAMILIES = frozenset({
-    "short_convolution", "causal_conv1d_fn", "conv1d", "recurrent_scan", "recurrent_vector",
-    "gdn_state", "cache_store", "kv_compress_epilog", "kv_cache_write", "indexer_quant_cache",
-})
-_ATTENTION_CORE_FAMILIES = frozenset({"attention", "attention_merge", "indexer", "key_pool", "mla"})
-_ROW_REDUCTION_FAMILIES = frozenset({
-    "rmsnorm", "layernorm", "add_rmsnorm", "add_rmsnorm_quant", "rmsnorm_quant",
-    "l2norm", "softmax", "quantize", "reducemean", "topk", "moe_init_routing",
-    "attn_res_prefix", "mhc", "engram_apply", "engram_query", "engram_rh2d", "engram_gather", "h2d",
-})
-_BILINEAR_MATMUL_FAMILIES = frozenset({
-    "gemm", "projection", "qkv_projection", "gate_up_projection", "down_projection",
-    "output_projection", "grouped_gemm", "grouped_matmul", "grouped_moe", "router", "logits", "index_projection",
-})
-_NONLINEAR_POINTWISE_FAMILIES = frozenset({
-    "activation", "swiglu", "situ", "silu", "gelu", "sigmoid", "pow", "pows", "rsqrt", "gdn_gating",
-})
-_POINTWISE_FAMILIES = _NONLINEAR_POINTWISE_FAMILIES | frozenset({
-    "elementwise", "mul", "add", "adds", "cast", "rotary", "residual", "bias_add",
-})
+
+
 def classify_op_traits(op: OpSpec) -> OpTraitInfo:
-    """Classify an ``OpSpec`` strictly from typed family, work, and ``precision_abi`` fields."""
-    fam = str(op.family or "").strip().lower()
+    """Classify the declared algebra and keep opaque operators behind a barrier."""
     declaration = op.execution.rewrite.value_or(_EMPTY_REWRITE)
     precision = op.precision_abi
-    is_prec_sens = fam == "attention_merge" or (
-        precision.present and bool(precision.value.explicit_cast_on_entry or precision.value.explicit_cast_on_exit)
-    )
-    if fam in _CONTROL_BARRIER_FAMILIES:
-        return OpTraitInfo(AlgebraicTrait.CONTROL_BARRIER, is_precision_sensitive=is_prec_sens)
+    is_prec_sens = precision.present and bool(
+        precision.value.explicit_cast_on_entry or precision.value.explicit_cast_on_exit)
     semantics = op.semantics.value if op.semantics.present else None
-    collective = op.sharding.collective
-    collective_kind = semantics.collective_kind if isinstance(semantics, CollectiveSemantics) else (
-        collective.value if collective.present else fam
-    )
-    col_fam = _COLLECTIVE_FAMILY_OPS.get(collective_kind)
-    if col_fam is not None:
-        return OpTraitInfo(AlgebraicTrait.ASSOCIATIVE_COLLECTIVE, collective_op=col_fam, is_precision_sensitive=is_prec_sens)
-    if fam in _VIEW_METADATA_FAMILIES:
-        return OpTraitInfo(AlgebraicTrait.VIEW_METADATA, is_precision_sensitive=is_prec_sens)
-    if declaration.state_effect.value_or(False) or fam in _STATEFUL_FAMILIES:
+    if declaration.state_effect.value_or(False) or op.execution.attention.cache_visible.value_or(False):
         return OpTraitInfo(AlgebraicTrait.STATEFUL_RECURRENT, is_precision_sensitive=is_prec_sens)
-    if fam in _ATTENTION_CORE_FAMILIES:
-        return OpTraitInfo(AlgebraicTrait.ATTENTION_CORE, is_nonlinear=True, is_precision_sensitive=is_prec_sens)
-    if fam in _ROW_REDUCTION_FAMILIES:
-        return OpTraitInfo(AlgebraicTrait.ROW_REDUCTION, is_nonlinear=True, is_precision_sensitive=is_prec_sens)
-    if fam in _BILINEAR_MATMUL_FAMILIES or float(op.flops or 0.0) > 0.0:
-        return OpTraitInfo(AlgebraicTrait.BILINEAR_MATMUL, is_precision_sensitive=is_prec_sens)
-    if fam in _POINTWISE_FAMILIES or float(op.vector_ops or 0.0) > 0.0:
-        is_nl = fam in _NONLINEAR_POINTWISE_FAMILIES or bool(op.execution.pointwise.activation.text_or(""))
-        return OpTraitInfo(AlgebraicTrait.POINTWISE, is_nonlinear=is_nl, is_precision_sensitive=is_prec_sens)
-    return OpTraitInfo(AlgebraicTrait.CONTROL_BARRIER, is_precision_sensitive=is_prec_sens)
+    match semantics:
+        case RecurrentSemantics():
+            return OpTraitInfo(AlgebraicTrait.STATEFUL_RECURRENT, is_precision_sensitive=is_prec_sens)
+        case CollectiveSemantics():
+            return OpTraitInfo(AlgebraicTrait.ASSOCIATIVE_COLLECTIVE,
+                               collective_op=_COLLECTIVE_ALGEBRA[semantics.collective_kind],
+                               is_precision_sensitive=is_prec_sens or semantics.reduction.present)
+        case AttentionSemantics() | SparseIndexerSemantics():
+            return OpTraitInfo(AlgebraicTrait.ATTENTION_CORE, is_nonlinear=True, is_precision_sensitive=is_prec_sens)
+        case LinearSemantics():
+            return OpTraitInfo(AlgebraicTrait.BILINEAR_MATMUL, is_precision_sensitive=is_prec_sens)
+        case VectorSemantics():
+            if any(term.kind == "indexed_move" for term in semantics.terms):
+                return OpTraitInfo(AlgebraicTrait.CONTROL_BARRIER, is_precision_sensitive=True)
+            if any(term.reduction.present for term in semantics.terms):
+                return OpTraitInfo(AlgebraicTrait.ROW_REDUCTION, is_nonlinear=True, is_precision_sensitive=True)
+            nonlinear = any(
+                term.kind in {"compare", "select"} or term.operation not in {"add", "sub", "neg", "expand", "constant"}
+                for term in semantics.terms
+            )
+            return OpTraitInfo(AlgebraicTrait.POINTWISE, is_nonlinear=nonlinear,
+                               is_precision_sensitive=is_prec_sens or any(term.conversion.present for term in semantics.terms))
+        case NormPointwiseSemantics():
+            trait = AlgebraicTrait.ROW_REDUCTION if semantics.variance_reduction.present else AlgebraicTrait.POINTWISE
+            return OpTraitInfo(trait, is_nonlinear=True, is_precision_sensitive=is_prec_sens or semantics.cast_spec.present)
+        case RotaryPositionalSemantics():
+            return OpTraitInfo(AlgebraicTrait.POINTWISE, is_precision_sensitive=True)
+        case _:
+            return OpTraitInfo(AlgebraicTrait.CONTROL_BARRIER, is_precision_sensitive=is_prec_sens)
 
 
 def _is_non_commuting_pair(tr_a: OpTraitInfo, tr_b: OpTraitInfo) -> bool:
@@ -625,13 +615,14 @@ def _check_algebraic_commutativity(
     regions: Mapping[str, tuple[str, ...]], applied: AppliedPlan, *,
     orig_stream: StreamPlan | None = None, curr_stream: StreamPlan | None = None,
 ) -> None:
-    """Reject illegal nonlinear-norm / collective-sum and cross-reduction rewrites."""
+    """[Cohesive-Pipeline] Preserve typed operand and ordering contracts through rewrite."""
     if not originals:
         return
     if not regions and orig_stream == curr_stream and len(originals) == len(current_ops) and all(
         a.op_id == b.op_id and a.deps == b.deps and a.family == b.family
         and a.ports == b.ports and a.execution.operands == b.execution.operands
-        and a.execution.matrix == b.execution.matrix
+        and a.execution.matrix == b.execution.matrix and a.semantics == b.semantics
+        and a.precision_abi == b.precision_abi
         for a, b in zip(originals, current_ops, strict=True)
     ):
         return
@@ -643,6 +634,33 @@ def _check_algebraic_commutativity(
     traits = {op.op_id: classify_op_traits(op) for op in originals}
     orig_ordered, orig_deps, orig_bit, orig_anc = _ancestor_graph(originals, orig_stream)
     _, _, curr_bit, curr_anc = _ancestor_graph(current_ops, curr_stream)
+    for original in originals:
+        surviving = by_id.get(original.op_id)
+        if surviving is not None and original.op_id not in regions:
+            if original.semantics != surviving.semantics or original.precision_abi != surviving.precision_abi:
+                raise ModelingError(f"NON_COMMUTATIVE_REWRITE:semantic_contract_changed:{original.op_id}")
+            if (original.ports.input_port_versions != surviving.ports.input_port_versions
+                    or original.ports.output_port_aliases != surviving.ports.output_port_aliases):
+                raise ModelingError(f"NON_COMMUTATIVE_REWRITE:port_version_changed:{original.op_id}")
+        if (original.op_id not in replacements
+                or traits[original.op_id].trait not in {AlgebraicTrait.CONTROL_BARRIER, AlgebraicTrait.STATEFUL_RECURRENT}):
+            continue
+        if not original.semantics.present:
+            raise ModelingError(f"NON_COMMUTATIVE_REWRITE:opaque_region_member:{original.op_id}")
+    ordered_sites = {AlgebraicTrait.CONTROL_BARRIER, AlgebraicTrait.STATEFUL_RECURRENT}
+    realized_ids = {op.op_id: op.op_id for op in originals} | replacements
+    for original in originals:
+        destination = realized_ids[original.op_id]
+        if destination not in curr_anc:
+            continue
+        for dep in original.deps:
+            if dep not in realized_ids:
+                continue
+            source = realized_ids[dep]
+            if (source in curr_bit and source != destination
+                    and (traits[dep].trait in ordered_sites or traits[original.op_id].trait in ordered_sites)
+                    and not (curr_anc[destination] & curr_bit[source])):
+                raise ModelingError(f"NON_COMMUTATIVE_REWRITE:opaque_or_stateful_dependency:{dep}:{original.op_id}")
     boundary_pos = _boundary_order_by_region(applied)
     anc_r, anc_s, anc_c, anc_sum = _propagate_curr_trait_masks(
         orig_ordered, orig_deps, traits, replacements, curr_bit,
@@ -1923,6 +1941,8 @@ class _TimedOrigin(Protocol):
 def verify_applied_origin_timing(step_eval: _TimedOrigin) -> None:
     """Validate the timed leaves and lineage of the recompiled applied graph."""
     origin, plan = step_eval.evaluated_origin, step_eval.physical_plan
+    if origin.physical_plan_sha256 != plan.physical_plan_sha256:
+        raise ModelingError("target_origin_plan_digest_mismatch")
     expected = {
         kernel.occurrence_key for _, kernels in plan.kernels_by_rank for kernel in kernels
     }
@@ -1931,7 +1951,9 @@ def verify_applied_origin_timing(step_eval: _TimedOrigin) -> None:
         raise ModelingError("target_origin_occurrence_mismatch")
     end_ns = round(step_eval.span_ms * NS_PER_MS)
     for kernel in origin.kernels:
-        if not 0 <= kernel.start_ns <= kernel.end_ns <= end_ns:
+        if (any(type(value) is not int for value in (kernel.start_ns, kernel.end_ns, kernel.duration_ns))
+                or not 0 <= kernel.start_ns <= kernel.end_ns <= end_ns
+                or kernel.duration_ns != kernel.end_ns - kernel.start_ns):
             raise ModelingError(f"target_origin_timing_invalid:{kernel.occurrence_key}")
         if kernel.host_submit_ns < 0 or kernel.descriptor_issue_ns < 0:
             raise ModelingError(f"target_origin_dispatch_timing_invalid:{kernel.occurrence_key}")

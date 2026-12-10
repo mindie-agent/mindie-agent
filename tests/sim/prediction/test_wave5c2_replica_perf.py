@@ -13,11 +13,14 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.hub import lowering, spine
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 @pytest.mark.parametrize("counts", [(2, 2, 2, 2), (1, 1, 2, 2), (1, 2, 1, 2)])
@@ -32,8 +35,8 @@ def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
     }
     if spec_k:
         options.update(spec_method="mtp", mtp_proposal_tokens=spec_k, mtp_acceptance_length=4.0)
-    case = api.compose_case("glm-5.3-flash", "Ascend910_9362", options=options)
-    step = StepRequest("decode", spec_k + 1, 512, counts, scope="model")
+    case = api.compose_case("glm-5.3-flash", "Ascend910_9362", options={"admission_mode": _PROBE, **options})
+    step = StepRequest("decode", spec_k + 1, 512, counts, admission_mode=_PROBE, scope="model")
     shared_spine = spine.CanonicalOriginSpine(case)
     env = shared_spine.resolve_environment(step)
     shared = shared_spine.resolve_invocation(step, environment=env)
@@ -75,7 +78,15 @@ def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
     independent_plan = replace(independent_plan, kernels_by_rank=kernels_by_rank)
 
     assert shared_plan.kernels_by_rank == independent_plan.kernels_by_rank
-    sealed_independent = replace(shared_plan, kernels_by_rank=independent_plan.kernels_by_rank)
+    assert shared_plan.subgraph_demand == independent_plan.subgraph_demand
+    assert shared_plan.pre_contraction_demand == independent_plan.pre_contraction_demand
+    assert {entry.replica for entry in shared_plan.pre_contraction_demand.value.entries
+            if entry.has_positive_work_demand} == set(range(len(counts)))
+    sealed_independent = replace(
+        shared_plan, kernels_by_rank=independent_plan.kernels_by_rank,
+        pre_contraction_demand=independent_plan.pre_contraction_demand, subgraph_demand=independent_plan.subgraph_demand,
+    )
+    assert shared_plan.verify_work_conservation() == sealed_independent.verify_work_conservation()
     shared_receipt = shared_spine.evaluate(shared_plan, step.scope)
     independent_receipt = shared_spine.evaluate(sealed_independent, step.scope)
     for replica, views in shared.graphs.request_views.items():

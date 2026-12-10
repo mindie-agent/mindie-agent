@@ -899,7 +899,7 @@ def project_advisor_model(model: str | Path | Mapping[str, Any], *, quant: str |
 
     assert_dev_zero_ctx()
     return compose_case(
-        model, "a5", runtime_stack="raw-eager", va_recommended=False, quant=quant,
+        model, "a5", runtime_stack="ideal-target", va_recommended=False, quant=quant,
         prompt_tokens=8, output_tokens=2, mtp_proposal_tokens=0, **parallel,
     )
 

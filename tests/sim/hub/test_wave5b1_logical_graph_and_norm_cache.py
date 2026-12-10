@@ -13,6 +13,7 @@
 from dataclasses import fields, replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub import spine as spine_module
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import canonical_sha256
@@ -26,15 +27,17 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
-_STEP = StepRequest("decode", context=128, scope="model")
+_STEP = StepRequest("decode", admission_mode=_PROBE, context=128, scope="model")
 
 
 def _compile(
     model: str, chip: str, request: StepRequest = _STEP,
 ) -> tuple[CanonicalOriginSpine, LogicalModelGraph, PhysicalKernelPlan]:
-    case = compose_case(model, chip, options={"layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend"})
+    case = compose_case(model, chip, options={"admission_mode": _PROBE, "layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend"})
     spine = CanonicalOriginSpine(case)
     env = spine.resolve_environment(request)
     invocation = spine.resolve_invocation(request, environment=env)
@@ -179,7 +182,7 @@ def test_plan_rejects_an_unbound_embedding_weight(qwen_step) -> None:
 def test_body_structure_exports_default_mechanisms(qwen_step) -> None:
     spine, _, _ = qwen_step
     _, selection = effective_body_declaration(spine.case, "decode", tokens=1, scope="body")
-    report = export_structure(spine.case, phase="decode", tokens=1, context=_STEP.context, scope="body")
+    report = export_structure(spine.case, admission_mode=_PROBE, phase="decode", tokens=1, context=_STEP.context, scope="body")
     assert selection
     assert report["execution"]["default_mechanisms"] == selection
 

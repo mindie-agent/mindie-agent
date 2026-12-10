@@ -18,7 +18,7 @@ from _support.collective_cases import case, exchange, per_pair_topology, ready_e
 from mindie_agent.sim.ir import Slot
 from mindie_agent.sim.ir.bindings import FabricPortKey
 from mindie_agent.sim.ir.leaf_linkage import UrmaQueueEntry, UrmaQueueTrace
-from mindie_agent.sim.ir.leaf_program import FabricPipeWork, NativePeerProtocolSpec
+from mindie_agent.sim.ir.leaf_program import NativePeerProtocolSpec, fabric_pipe_work
 from mindie_agent.sim.prediction.collectives.band_plan import BandCollectivePlan
 from mindie_agent.sim.prediction.collectives.direct_peer import resolve_transport_options
 from mindie_agent.sim.prediction.collectives.launch import (
@@ -120,7 +120,7 @@ def test_native_cohort_resolves_directed_queue_arrivals(defer: bool) -> None:
             Stage("drain"), Stage("consume"),
         )
         body = _NativePeerExecution(
-            protocol, stages, (), (FabricPipeWork("qdedma_send", 8, "bytes", port, 8),),
+            protocol, stages, (), (fabric_pipe_work("hccl_tx", 8, port, 8),),
         )
         program = NativeProgram(body, ((port.engine_resource_name, Fraction(8)),))
         launches.append({

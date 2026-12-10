@@ -210,6 +210,7 @@ def _block_breakdown(observations: Sequence[Observation]) -> list[dict]:
         for obs in usable
     ]
     denominator_ms_p50 = p50(_ms(value) for value in denominators)
+    comm_count_unavailable = any(accounting_for(obs).comm_event_count is None for obs in usable)
     rows: list[dict] = []
     for block in ALL_BLOCKS:
         values = [
@@ -228,7 +229,7 @@ def _block_breakdown(observations: Sequence[Observation]) -> list[dict]:
                 "busy_union_ms_p50": p50(values),
                 "share_of_busy_pct": p50(shares),
                 "mapping_rule": MAPPING_RULES[block],
-                "event_count": sum(
+                "event_count": None if block == "Comm" and comm_count_unavailable else sum(
                     accounting_for(obs).block_event_count.get(block, 0) for obs in usable
                 ),
                 "share_denominator": "sum_of_attributed_block_unions",
@@ -257,6 +258,7 @@ def _model_structure(
         if obs.structure is not None:
             scans.setdefault(id(obs.structure), (obs.rank_id, obs.structure))
     total_ns = sum(block_ns.values())
+    comm_duration_unavailable = any(obs.accounting.comm_event_count is None for obs in observations)
     scope_samples: dict[tuple[Component, int], ComponentScope] = {}
     forwards: set[tuple[str, DetectedForward]] = set()
     reasons = set()
@@ -304,8 +306,14 @@ def _model_structure(
         (),
     )
     return trace, {
-        "blocks": {block: _ms(duration) for block, duration in block_ns.items()},
-        "classified_pct": round(100 * (total_ns - block_ns["Unclassified"]) / total_ns, 6) if total_ns else None,
+        "blocks": {
+            block: None if block == "Comm" and comm_duration_unavailable else _ms(duration)
+            for block, duration in block_ns.items()
+        },
+        "classified_pct": (
+            round(100 * (total_ns - block_ns["Unclassified"]) / total_ns, 6)
+            if total_ns and not comm_duration_unavailable else None
+        ),
         "classified_pct_basis": "sum of classified clipped device activity durations",
         "layer_count": trace.layer_count,
         "layer_period_ms": _ms(median(span for span, _ in timings)) if timings else None,

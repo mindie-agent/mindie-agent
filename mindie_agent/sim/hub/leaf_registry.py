@@ -13,14 +13,15 @@
 from dataclasses import replace
 from types import MappingProxyType
 
+from mindie_agent.contracts.abi_invocation import L1_BACKEND_KINDS
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import LookupResult
 from mindie_agent.sim.prediction.operators.attention import ATTENTION_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.causal_conv import CAUSAL_CONV_DESCRIPTOR
-from mindie_agent.sim.prediction.operators.collectives import COLLECTIVES_DESCRIPTOR
-from mindie_agent.sim.prediction.operators.collectives.aicpu_comm_leaf import (
+from mindie_agent.sim.prediction.operators.collectives import (
     AICPU_COMM_LEAF_DESCRIPTOR,
+    COLLECTIVES_DESCRIPTOR,
 )
 from mindie_agent.sim.prediction.operators.diffusion.leaf import DIFFUSION_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.grouped_moe import GROUPED_MOE_DESCRIPTOR
@@ -46,7 +47,7 @@ from mindie_agent.sim.prediction.operators.recurrent.leaf import RECURRENT_DESCR
 from mindie_agent.sim.prediction.operators.rotary import ROTARY_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.sharedkv import SHAREDKV_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import SPARSE_INDEXER_LEAF
-from mindie_agent.sim.prediction.operators.triton import TRITON_AIV_LEAF_DESCRIPTOR
+from mindie_agent.sim.prediction.operators.triton import TRITON_BUFFER_FEATURE_FLAGS
 from mindie_agent.sim.prediction.operators.vector import VECTOR_DESCRIPTOR
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 
@@ -65,7 +66,7 @@ _SHARED_CAPABILITIES = frozenset({
     "local_projection_tp",
     "weight_nz_mode",
     "tp_mc2_overlap",
-})
+}) | TRITON_BUFFER_FEATURE_FLAGS
 
 
 _DEFAULT_DESCRIPTORS = (
@@ -92,7 +93,6 @@ _DEFAULT_DESCRIPTORS = (
     ROTARY_DESCRIPTOR,
     SHAREDKV_DESCRIPTOR,
     SPARSE_INDEXER_LEAF,
-    TRITON_AIV_LEAF_DESCRIPTOR,
     VECTOR_DESCRIPTOR,
 )
 
@@ -144,6 +144,8 @@ class DefaultLeafFamilyRegistry:
 
     def lookup(self, op: PhysicalKernelOp, /) -> LeafKernelDescriptor:
         abi = op.abi_binding
+        if abi.l1_backend not in L1_BACKEND_KINDS:
+            raise ModelingError(f"leaf_l1_backend_invalid:{op.occurrence_key}:{abi.l1_backend}")
         labels = (op.family, abi.implementation_id, abi.aclnn_symbol, abi.abi_id,
                   *abi.device_kernel_expansion, *abi.active_feature_flags)
         if not isinstance(abi, SuperKernelAbiBinding):

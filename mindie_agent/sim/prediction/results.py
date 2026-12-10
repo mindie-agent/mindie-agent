@@ -26,9 +26,8 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Mapping, Sequence
 from types import MappingProxyType
-from typing import NotRequired, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict, runtime_checkable
 
-from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import (
     CANN_API_BACKEND,
     CANN_CALL_NAMESPACE,
@@ -72,6 +71,18 @@ from mindie_agent.sim.schema.step import (
 )
 
 from .program.binding import _MetadataValue
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+
+
+def _device_kernel_launches(plan: PhysicalKernelPlan, rank: int) -> tuple[str, ...]:
+    """Export the ordered Layer-3 launches sealed on a physical rank's ABI bindings."""
+    for plan_rank, kernels in plan.kernels_by_rank:
+        if plan_rank == rank:
+            return tuple(name for kernel in kernels for name in kernel.abi_binding.device_kernel_expansion)
+    raise ModelingError(f"device_kernel_launch_rank_missing:{rank}")
+
 
 _TransportValue = (
     None | bool | int | float | str
@@ -132,17 +143,12 @@ _COLLECTIVE_KERNEL_FAMILIES = frozenset({
 _LOGICAL_KERNEL_FAMILIES = frozenset({
     "barrier", "control", "noop", "idle", "wait", "sync", "event", "release", "tensor_view", "attention_metadata",
 })
-_DENSE_GEMM_KERNEL_FAMILIES = frozenset({
-    "gemm", "qkv_projection", "o_projection", "output_projection", "gate_projection",
-    "gate_up_projection", "down_projection", "projection", "index_projection", "router", "logits", "vision_projector",
-})
 _BACKEND_STACK_PREFERENCE: Mapping[str, tuple[str, ...]] = MappingProxyType({
     CANN_CALL_NAMESPACE: (CANN_API_BACKEND, "ascend_custom_ops", "catlass", "third_party_wheel", "torch_npu"),
     "hccl": ("hccl_mc2", CANN_API_BACKEND), "mc2": ("hccl_mc2", CANN_API_BACKEND),
     "triton": ("triton", "third_party_wheel", "ascend_custom_ops"),
     "tilelang": ("third_party_wheel", "triton"), "torch_npu": ("torch_npu", CANN_API_BACKEND),
 })
-_FLOAT_DENSE_DTYPES = frozenset({"", "bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
 _NAMESPACE_TO_KERNEL_BACKEND: Mapping[str, KernelBackend] = MappingProxyType({
     CANN_CALL_NAMESPACE: "CANN", CANN_API_BACKEND: "CANN", "cann_kernel": "CANN",
     "hccl": "HCCL/MC2", "hccl_mc2": "HCCL/MC2", "mc2": "HCCL/MC2",
@@ -152,108 +158,6 @@ _NAMESPACE_TO_KERNEL_BACKEND: Mapping[str, KernelBackend] = MappingProxyType({
     "host": "Host", "logical": "Logical", "view_reshape": "Logical",
 })
 _BANNED_LEGACY_DSL = "cann" + "bot"
-
-
-_RECIPE_NATIVE_KIND: Mapping[str, str] = MappingProxyType({
-    "dcp_lse_merge": "_fused_dcp_lse_combine_kernel", "dcp_query_pack": "_q_gather_prep_head_major_kernel",
-    "dcp_output_pack": "_pack_dcp_output_lse_kernel", "attention_gate": "_flash_attention_gate_kernel",
-    "gated_output": "_flash_attention_gate_kernel", "compress_pool": "_pool_kernel", "index_compress_pool": "_pool_kernel",
-    "qk_l2norm": "l2norm_fwd_kernel2", "decode_q_l2norm": "l2norm_fwd_kernel2", "decode_k_l2norm": "l2norm_fwd_kernel2",
-    "delta_gates": "fused_gdn_gating_kernel", "ascend_gdn_decode_gating": "fused_gdn_gating_kernel",
-    "short_convolution": "CausalConv1d", "ascend_causal_conv1d_update": "CausalConv1dUpdate",
-    "ascend_recurrent_gdn_fp32_state": "RecurrentGatedDeltaRule", "linear_output_norm_gate": "layer_norm_gated_fwd_kernel",
-    "candidate_pack": "_pack_candidates", "candidate_blocks": "_pack_candidates",
-    "candidate_merge": "_merge_owner_prefix", "sparse_index_remap": "_remap_sort",
-    "residual_add": "Add", "expert_add": "Add", "shared_gate_apply": "Sigmoid",
-    "route_pack": "MoeInitRoutingV3", "route_unpack": "MoeFinalizeRoutingV2", "router_weight_gather": "GatherD",
-    "swiglu_quantize": "SwiGluQuant", "situ_quantize": "DequantSituQuant", "dequant_situ_quant": "DequantSituQuant",
-    "clipped_swiglu": "ClippedSwiglu", "sparse_flash_attention": "SparseFlashAttention",
-    "indexed_mla": "SparseFlashAttention", "indexed_attention": "SparseFlashAttention",
-    "indexed_quant_attention": "KvQuantSparseFlashAttentionVllm", "generic_block_sparse_attention": "GenericBlockSparseAttention",
-    "v41_partial_rotary": "InplacePartialRotaryMul", "select_hidden": "IndexSelect", "moe_gating_topk": "MoeGatingTopKSoftmaxV2",
-    "dcp_query_allgather": "hcom_allGather", "dcp_output_alltoall": "hcom_alltoall",
-    "expert_dispatch": "hcom_alltoall", "expert_combine": "hcom_alltoall",
-    "expert_quantized_dispatch": "hcom_alltoallv", "expert_scale_dispatch": "hcom_alltoallv",
-})
-_FAMILY_NATIVE_KIND: Mapping[str, str] = MappingProxyType({
-    **{f: "MatMulV3" for f in _DENSE_GEMM_KERNEL_FAMILIES},
-    **{f: "hcom_allGather" for f in ("allgather", "dcp_allgather", "engram_broadcast", "engram_ids")},
-    **{f: "hcom_allReduce" for f in ("allreduce", "tp_allreduce")},
-    **{f: "CausalConv1d" for f in ("causal_conv1d", "causal_conv1d_fn", "conv1d", "short_convolution")},
-    **{f: "GatherV2" for f in ("cache_load", "embedding", "engram_gather", "state_gather")},
-    **{f: "TensorMove" for f in ("conv_state_copy", "copy", "hbm_load")},
-    **{f: "aclrtMemcpyAsync" for f in ("engram_rh2d", "kv_offload_d2h", "kv_offload_exchange", "kv_offload_h2d")},
-    **{f: "SparseFlashAttention" for f in ("compressed_attention", "dsa")},
-    "acceptance": "RejectionSampler", "activation": "Silu", "add": "Add", "add_rmsnorm": "AddRmsNorm",
-    "add_rmsnorm_quant": "AddRmsNormDynamicQuant", "all_gather_matmul": cann_symbols.AllGatherMatmulV2,
-    "alltoall": "hcom_alltoall", "alltoallv": "hcom_alltoallv", "attention": "FusedInferAttentionScore",
-    "attention_merge": "_fused_dcp_lse_combine_kernel", "attention_pv": "BatchMatMulV2", "attention_qk": "BatchMatMulV2",
-    "attention_residual": "AttnResFwd", "attention_softmax": "SoftmaxV2", "attn_res_prefix": "AttnResFwd",
-    "cache_store": "ScatterPaKvCache", "cache_transfer": "hcom_send", "cast": "Cast", "dequant_swiglu_quant": "DequantSwigluQuant",
-    "elementwise": "Add", "fill": "Fill", "gdn": "ChunkGatedDeltaRuleFwd", "gdn_gating": "fused_gdn_gating_kernel",
-    "gdn_output": "ChunkFwdO", "gdn_prepare": "ChunkGatedDeltaRuleFwdPrepare", "gdn_state": "ChunkFwdH",
-    "geglu": "Gelu", "gelu": "Gelu", "grouped_gemm": "GroupedMatmul", "histogram": "Histogram",
-    "index_pool": "PoolKeyCompress", "indexer": "QuantLightningIndexerV2", "indexer_quant_cache": cann_symbols.IndexerQuantCache,
-    "kda": "ChunkKdaFwd", "key_pool": "PoolKeyCompress", "kv_cache_write": "ScatterPaKvCache", "kv_cast": "Cast",
-    "kv_compress_epilog": cann_symbols.KvCompressEpilog, "kv_transfer": "hcom_send", "layernorm": "LayerNormV3",
-    "lightning_indexer": "LightningIndexer", "mc2_protocol": "MoeDistributeDispatchV3", "mhc": "HcPre",
-    "mla_prolog": "MlaPrologV3", "pad": "PadV3", "quantize": "DynamicQuantV2",
-    "recurrent_local": "ChunkGatedDeltaRuleFwdPrepare", "recurrent_output": "ChunkFwdO",
-    "recurrent_scan": "ChunkFwdH", "recurrent_vector": "RecurrentGatedDeltaRule",
-    "reduce_scatter": "hcom_reduceScatter", "rmsnorm": "RmsNorm", "rmsnorm_quant": "RmsNormDynamicQuant",
-    "rotary": "RotaryPositionEmbedding", "routing": "MoeInitRoutingV3", "sampling": "TopKV2",
-    "sigmoid": "Sigmoid", "silu": "Silu", "softmax": "SoftmaxV2", "state_scatter": "ScatterUpdate",
-    "swiglu": "SwiGlu", "tensor_fill": "Fill", "tensor_select": "IndexSelect", "topk": "TopKV2",
-    "triangular_solve": "SolveTril", "vector": "Add",
-})
-
-
-def _infer_native_stack(symbol: str) -> str:
-    if not symbol:
-        return ""
-    if symbol.startswith("hcom_"):
-        return "hccl"
-    if symbol.startswith("aclrt"):
-        return "torch_npu"
-    if symbol.startswith(("MoeDistribute", cann_symbols.AllGatherMatmul)):
-        return "mc2"
-    if symbol.startswith(("_", "Chunk", "l2norm", "fused_", "layer_norm")) or symbol in {"SolveTril", "PoolKeyCompress"}:
-        return "triton"
-    return CANN_CALL_NAMESPACE
-
-
-def _resolve_native_kind_and_stack(
-    op: OpSpec | None, *, fam: str, recipe: str, soc_arch: str,
-) -> tuple[str, str]:
-    is_a5 = soc_arch == "A5"
-    phase = str((op.phase if op is not None else "") or "decode").strip().lower()
-    if fam == "rmsnorm":
-        declared_offset = op.execution.pointwise.norm_weight_offset if op is not None else Slot()
-        offset = declared_offset.value_or(0.0)
-        if offset:
-            if not isinstance(offset, (str, int, float)):
-                raise TypeError(f"invalid_norm_weight_offset:{offset!r}")
-            if float(offset) != 0.0:
-                return "GemmaRmsNorm", CANN_CALL_NAMESPACE
-    declared_bias = op.execution.pointwise.norm_has_bias if op is not None else Slot()
-    if fam == "add_rmsnorm" and declared_bias.value_or(False):
-        return "AddRmsNormBias", CANN_CALL_NAMESPACE
-    if fam in _DENSE_GEMM_KERNEL_FAMILIES and op is not None and op.precision_abi.present:
-        pabi = op.precision_abi.value
-        if (str(pabi.linear_method).strip().lower() not in {"", "dense"}
-                or str(pabi.weight_dtype or "").strip().lower() not in _FLOAT_DENSE_DTYPES
-                or str(pabi.input_dtype or "").strip().lower() not in _FLOAT_DENSE_DTYPES):
-            return "QuantBatchMatmulV3", CANN_CALL_NAMESPACE
-    kind = _RECIPE_NATIVE_KIND.get(recipe) or _FAMILY_NATIVE_KIND.get(fam, "")
-    if kind == "MatMulV3" and not is_a5:
-        kind = "MatMulV2"
-    elif kind == "ScatterPaKvCache" and not is_a5:
-        kind = "ReshapeAndCache"
-    elif kind == "CausalConv1d" and phase == "decode":
-        kind = "CausalConv1dUpdate"
-    elif kind == "DynamicQuantV2" and is_a5 and "mx" in recipe:
-        kind = "DynamicMxQuant"
-    return kind, _infer_native_stack(kind)
 
 
 _MULTI_KERNEL_AUXILIARY_SYMBOLS: frozenset[str] = frozenset({
@@ -290,7 +194,12 @@ def _ground_symbol_in_abi_registry(
                 pref.index(entry.backend_kind) if entry.backend_kind in pref else len(pref))
 
     best = min(cands, key=preference)
-    return str(best.symbol_or_kernel or best.abi_id).strip(), str(best.backend_kind), str(best.upstream_track), best.source_ref
+    best_preference = preference(best)
+    if any(preference(entry) == best_preference and entry.device_kernel_expansion != best.device_kernel_expansion
+           for entry in cands):
+        return None
+    launches = best.device_kernel_expansion
+    return (launches[0], best.backend_kind, best.upstream_track, best.source_ref) if launches else None
 
 
 @runtime_checkable
@@ -322,8 +231,12 @@ def resolve_operator_kernel_binding(
             if require_executable:
                 raise ModelingError(f"unverified_executable_kernel_binding:{binding.implementation_id}")
             return None
+        if not binding.device_kernel_expansion:
+            if require_executable:
+                raise ModelingError(f"missing_device_kernel_expansion:{binding.implementation_id}")
+            return None
         return KernelBinding(
-            kernel_id=binding.aclnn_symbol,
+            kernel_id=binding.device_kernel_expansion[0],
             backend=_NAMESPACE_TO_KERNEL_BACKEND.get(binding.launch_path, "Custom-Ops"),
             arch_family=arch_family,
             readiness="proposed_pr" if binding.abi_verification_basis == "proposed_pr" else "shipping",
@@ -357,15 +270,16 @@ def resolve_operator_kernel_binding(
         or (lowering.native_kind.value.value if lowering.native_kind.present else "")
         or first_kind or call_kind
     )
-    cert_stack = ""
     if not symbol:
-        symbol, cert_stack = _resolve_native_kind_and_stack(op, fam=fam, recipe=recipe, soc_arch=soc_arch)
+        return None
     readiness: KernelReadiness = (
         "synthesized_target" if impl.startswith("rewrite_formula:") else "shipping"
     )
     abi_bk = ""
     if symbol and readiness not in {"synthesized_target", "tiler_extension"}:
-        grounded = _ground_symbol_in_abi_registry(symbol, soc_arch, backend_stack=cert_stack, prefer_proposed=(readiness == "proposed_pr"))
+        grounded = _ground_symbol_in_abi_registry(
+            symbol, soc_arch, backend_stack=CANN_CALL_NAMESPACE, prefer_proposed=(readiness == "proposed_pr"),
+        )
         if grounded is None:
             return None
         symbol, abi_bk, g_track, g_src = grounded
@@ -376,7 +290,7 @@ def resolve_operator_kernel_binding(
         return None
     sym_low = symbol.lower()
     backend: KernelBackend = (
-        _NAMESPACE_TO_KERNEL_BACKEND.get(abi_bk) or _NAMESPACE_TO_KERNEL_BACKEND.get(cert_stack)
+        _NAMESPACE_TO_KERNEL_BACKEND.get(abi_bk)
         or ("HCCL/MC2" if (fam in _COLLECTIVE_KERNEL_FAMILIES or sym_low.startswith(("hccl", "hcom_", "mc2")))
             else "Catlass" if sym_low.startswith("catlass.") else "TileLang" if sym_low.startswith(("dsl.", "tilelang."))
             else "Triton" if sym_low.startswith(("triton.", "_triton")) else "PyTorch-NPU" if sym_low.startswith(("torch_npu.", "torch."))

@@ -25,6 +25,8 @@ from mindie_agent.sim.ir.bindings import (
     PrimitiveTableBinding,
     ResolvedAbiCapability,
     ResourceKey,
+    parse_dtype_code,
+    parse_optional_dtype_code,
 )
 from mindie_agent.sim.ir.leaf_linkage import ScalePlane, StreamOverlapContract, TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import (
@@ -32,6 +34,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
     MxQuantEpilogueParams,
 )
+from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
     MatrixTilingDeclaration,
@@ -133,8 +136,11 @@ def _weight_port(op: OpSpec, spec: MatrixKernelSpec, banks: int) -> TensorPortCo
     if scale_dtype and not scale_shape:
         scale_shape = weight_scale_shape(op, spec.n)
     scale_bytes = int(prod(scale_shape) * dtype_bytes(scale_dtype)) if scale_shape and scale_dtype else 0
-    scale = ScalePlane("per_channel_fp32" if scale_bytes else "none", scale_dtype, "", scale_shape, scale_bytes, 0)
-    return TensorPortContract("weight", spec.layout_b, spec.dtype_b, shape, shape, payload, payload, scale)
+    scale_code = "" if scale_dtype == "none" else parse_optional_dtype_code(scale_dtype)
+    scale = ScalePlane("per_channel_fp32" if scale_bytes else "none", scale_code, "", scale_shape, scale_bytes, 0)
+    return TensorPortContract(
+        "weight", spec.layout_b, parse_dtype_code(spec.dtype_b), shape, shape, payload, payload, scale,
+    )
 
 
 def _spec(op: OpSpec, matrix: MatrixExecutionDeclaration) -> MatrixKernelSpec:
@@ -157,22 +163,25 @@ def _spec(op: OpSpec, matrix: MatrixExecutionDeclaration) -> MatrixKernelSpec:
     activation_scale = quant.activation_scale_format.text_or("")
     weight_scale = quant.weight_scale_format.text_or(
         quant.scale_dtype.value.value if quant.scale_dtype.present else "")
+    activation_scale_code = "" if activation_scale == "none" else parse_optional_dtype_code(activation_scale)
+    weight_scale_code = "" if weight_scale == "none" else parse_optional_dtype_code(weight_scale)
     epilogue = matrix.mx_quant
-    if not epilogue.present and (quant.matrix_epilogue.present or weight_scale or activation_scale):
+    if not epilogue.present and (quant.matrix_epilogue.present or weight_scale_code or activation_scale_code):
         epilogue = Slot.of(MxQuantEpilogueParams(
-            weight_scale_dtype=weight_scale,
+            weight_scale_dtype=weight_scale_code,
             act_mx_scaled=activation_scale in {"e8m0", "fp8_e8m0"},
             weight_mx_scaled=weight_scale in {"e8m0", "fp8_e8m0"},
         ))
     return MatrixKernelSpec(
         variant=matrix.variant.value_or("grouped_gemm" if is_grouped else "dense_gemm"), m=m, n=n, k=k,
         padded_m=op.padded_shape[0] if op.padded_shape else m,
-        dtype_a=quant.activation_format.value.value if quant.activation_format.present else op.dtype,
-        dtype_b=quant.weight_format.text_or(op.dtype), compute_dtype=quant.compute_format.text_or(op.dtype),
-        output_dtype=quant.output_format.text_or(op.dtype),
+        dtype_a=quant.activation_format.value if quant.activation_format.present else parse_dtype_code(op.dtype),
+        dtype_b=parse_dtype_code(quant.weight_format.text_or(op.dtype)),
+        compute_dtype=parse_dtype_code(quant.compute_format.text_or(op.dtype)),
+        output_dtype=parse_dtype_code(quant.output_format.text_or(op.dtype)),
         layout_b="NZ" if quant.weight_layout.text_or(op.layout) in {"NZ", "FRACTAL_NZ"} else "ND",
         transpose_b=matrix.b_transposed.value_or(True), grouped=grouped, mx_quant=epilogue,
-        activation_scale_format=activation_scale, weight_scale_format=weight_scale,
+        activation_scale_format=activation_scale_code, weight_scale_format=weight_scale_code,
         tile_m=tiling.tile_m.value_or(0), tile_n=tiling.tile_n.value_or(0), tile_k=tiling.tile_k.value_or(0),
         split_k=tiling.split_k.value_or(1),
     )
@@ -229,7 +238,7 @@ class MatrixReplayRecipe:
             aiv_core_partition=owners.units_for("aiv") if isinstance(owners, StreamOwners) else (),
         )
         physical = PhysicalKernelOp(
-            (0, op.stage, 0, op.op_id), (op.op_id,), descriptor.family_name, abi, (), (), spec,
+            (0, op.stage, 0, op.op_id), (op.op_id,), parse_kernel_family(descriptor.family_name), abi, (), (), spec,
             0, EMPTY_SLOT, 0, "eager", (), (),
             input_ports=(_weight_port(op, spec, op.execution.lowering.matrix_groups.value_or(1)),),
             stream_overlap=Slot.of(stream),

@@ -29,15 +29,22 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.schema.case import ProviderPackageDeclaration
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_wire import is_wire_null, project_json, wire_array, wire_number
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    project_json,
+    wire_array,
+    wire_mapping,
+    wire_number,
+)
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.operators import KernelReadiness, TensorPrecisionABI
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -438,6 +445,23 @@ def _is_a5_hardware(hardware: Hardware) -> bool:
     return family.present and family.value == "Ascend950"
 
 
+def _resolve_provider_packages(
+    requested: Mapping[str, JsonValue], hardware: Hardware, track: StackTrack,
+) -> ProviderPackageDeclaration:
+    def layer(key: str) -> Mapping[str, JsonValue]:
+        if key in requested and not is_wire_null(requested[key]):
+            return wire_mapping(requested[key], f"diffusion_provider_layer_invalid:{key}")
+        return {}
+
+    layers = (layer("va_env"), layer("metadata"), requested, layer("env_vars"), layer("runtime_env"))
+    defaults: tuple[str, ...] = ()
+    if track != "eager" and _soc_family_for_hardware(hardware).present and not any(
+        "installed_providers" in record and not is_wire_null(record["installed_providers"]) for record in layers
+    ):
+        defaults = ("catlass", "mindie_sd")
+    return ProviderPackageDeclaration.from_layers(*layers, default_providers=defaults)
+
+
 def _denoise_stages(options: ResolvedStackOptions) -> tuple[DiffusionStage, ...]:
     value = next((value for name, value in reversed(options.effective_mechanisms) if name == "stages"), ())
     stages: list[DiffusionStage] = []
@@ -560,6 +584,7 @@ class DiffusionNativeStackAdapter:
             "capture_mode": "eager" if is_eager else "full",
             "role": role,
         }
+        effective.update(_resolve_provider_packages(req, hardware, track).metadata_fields())
         if track != "eager" and cfg.kv_dtype.present and cfg.sparse_attention_op == "eagle_qbsa":
             effective["kv_dtype"] = cfg.kv_dtype.value
         if track != "eager" and cfg.custom_ops:

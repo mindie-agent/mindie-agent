@@ -35,13 +35,14 @@ from pathlib import Path
 import pytest
 from mindie_agent.profiler.bench import abi
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from tests.profiler.live_npu_bench_support import visible_live_phy_ids
 
 
 @pytest.fixture
 def live_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
-    assert os.environ[abi.VISIBLE_DEVICES_ENV].split(",")[0] == "5"
+    visible_live_phy_ids(min_count=1)
     torch = pytest.importorskip("torch")
     torch_npu = pytest.importorskip("torch_npu")
     return torch, torch_npu
@@ -71,13 +72,14 @@ def _observe_npu_calls(torch):
 @pytest.mark.live_npu
 def test_local_rank_is_read_before_any_device_query(live_runtime):
     torch, torch_npu = live_runtime
+    phy_id = visible_live_phy_ids()[0]
     environ = {**os.environ, abi.LOCAL_RANK_ENV: "0"}
     with _observe_npu_calls(torch) as calls:
         receipt = abi.bind_device(torch=torch, torch_npu=torch_npu, environ=environ)
     assert receipt["ordinal"] == 0
-    assert calls[0] == ("set_device", environ[abi.VISIBLE_DEVICES_ENV])
+    assert calls[0] == ("set_device", environ.get(abi.VISIBLE_DEVICES_ENV))
     assert torch.npu.current_device() == 0
-    assert receipt["physical_id"] == 5
+    assert receipt["physical_id"] == phy_id
 
 
 def test_missing_local_rank_is_a_usage_error_not_a_device_count():
@@ -95,13 +97,14 @@ def test_local_rank_rejects_non_integer_and_out_of_range():
 @pytest.mark.live_npu
 def test_physical_allowlist_accepts_only_listed_die_and_records_it(live_runtime):
     torch, torch_npu = live_runtime
+    phy_id = visible_live_phy_ids()[0]
     receipt = abi.bind_device(
         torch=torch, torch_npu=torch_npu, environ={**os.environ, abi.LOCAL_RANK_ENV: "0"},
-        allowed_phy_ids=(5,),
+        allowed_phy_ids=(phy_id,),
     )
-    assert receipt["physical_id"] == 5
+    assert receipt["physical_id"] == phy_id
     assert receipt["allowed"] is True
-    assert receipt["allowed_phy_ids"] == [5]
+    assert receipt["allowed_phy_ids"] == [phy_id]
     assert receipt["verified"] is True
 
 
@@ -122,11 +125,12 @@ def test_physical_allowlist_is_fail_closed_on_mismatch_and_unresolvable():
 @pytest.mark.live_npu
 def test_physical_allowlist_rejects_unresolved_post_bind(live_runtime):
     torch, torch_npu = live_runtime
+    phy_id = visible_live_phy_ids()[0]
     with pytest.raises(ProfilerUsageError, match="bench_physical_die_unverifiable"):
         abi.bind_device(
             torch=torch, torch_npu=torch_npu,
             environ={**os.environ, abi.LOCAL_RANK_ENV: "0"},
-            allowed_phy_ids=(5,), resolver={}.get,
+            allowed_phy_ids=(phy_id,), resolver={}.get,
         )
     assert torch.npu.current_device() == 0
 
@@ -301,6 +305,7 @@ def _missing_operator_arguments(receipt):
 @pytest.mark.live_npu
 def test_abi_cli_writes_atomic_json_for_live_runtime(tmp_path, monkeypatch, live_runtime):
     torch, _ = live_runtime
+    phy_id = visible_live_phy_ids()[0]
     monkeypatch.setenv(abi.LOCAL_RANK_ENV, "0")
     target = tmp_path / "abi.json"
     target.write_text("previous receipt", encoding="utf-8")
@@ -311,7 +316,7 @@ def test_abi_cli_writes_atomic_json_for_live_runtime(tmp_path, monkeypatch, live
         assert os.fstat(previous.fileno()).st_ino != target.stat().st_ino
     payload = json.loads(target.read_text(encoding="utf-8"))
     assert payload["operators"]["available"]
-    assert payload["device"]["physical_id"] == 5
+    assert payload["device"]["physical_id"] == phy_id
     assert payload["device"]["ordinal"] == 0
     assert not list(tmp_path.glob("*.tmp"))
     first_bind = next(i for i, (name, _) in enumerate(calls) if name == "set_device")
@@ -325,17 +330,19 @@ def test_abi_cli_reports_binding_rejection_without_traceback(
     tmp_path, monkeypatch, capsys, live_runtime,
 ):
     torch, _ = live_runtime
+    phy_id = visible_live_phy_ids()[0]
+    disallowed = phy_id + 1
     monkeypatch.setenv(abi.LOCAL_RANK_ENV, "0")
-    monkeypatch.setenv(abi.VISIBLE_DEVICES_ENV, "5")
+    monkeypatch.setenv(abi.VISIBLE_DEVICES_ENV, str(phy_id))
     target = tmp_path / "rejected.json"
     with _observe_npu_calls(torch) as calls:
-        code = abi.main(["--allowed-phy-ids", "6", "--out", str(target)])
+        code = abi.main(["--allowed-phy-ids", str(disallowed), "--out", str(target)])
     assert code == 2
     payload = json.loads(target.read_text(encoding="utf-8"))
     assert payload["status"] == "binding_rejected"
     assert "bench_physical_die_not_allowed" in payload["reason"]
     assert "Traceback" not in capsys.readouterr().err
-    assert calls == [("load_torch", "5")]
+    assert calls == [("load_torch", str(phy_id))]
 
 
 def test_visible_device_mask_reindexes_physical_ordinals():
@@ -450,17 +457,18 @@ def test_abi_cli_consumes_lease_receipt_and_rejects_conflicts(tmp_path, capsys):
 @pytest.mark.live_npu
 def test_abi_cli_records_the_live_lease(tmp_path, live_runtime):
     torch, _ = live_runtime
+    phy_id = visible_live_phy_ids()[0]
     lease_file = tmp_path / "abi_lease.json"
-    _write_lease(lease_file, allowed=[5], local_rank=0)
+    _write_lease(lease_file, allowed=[phy_id], local_rank=0)
     target = tmp_path / "abi_leased.json"
     with _observe_npu_calls(torch) as calls:
         assert abi.main(["--lease-file", str(lease_file), "--out", str(target)]) == 0
     payload = json.loads(target.read_text(encoding="utf-8"))
     assert payload["device"]["ordinal"] == 0
-    assert payload["device"]["physical_id"] == 5
-    assert payload["device"]["allowed_phy_ids"] == [5]
+    assert payload["device"]["physical_id"] == phy_id
+    assert payload["device"]["allowed_phy_ids"] == [phy_id]
     assert payload["lease"]["lease_id"] == "lease-abi-1"
-    assert calls[:2] == [("load_torch", "5"), ("set_device", "5")]
+    assert calls[:2] == [("load_torch", str(phy_id)), ("set_device", str(phy_id))]
     assert abi.portable_violations(payload) == []
     assert payload["status"] == "ok", _missing_operator_arguments(payload)
 
@@ -482,14 +490,15 @@ def test_abi_cli_scopes_standalone_devices_before_loading_runtime(
     tmp_path, monkeypatch, live_runtime,
 ):
     torch, _ = live_runtime
+    phy_id = visible_live_phy_ids()[0]
     monkeypatch.setenv(abi.LOCAL_RANK_ENV, "0")
-    monkeypatch.delenv(abi.VISIBLE_DEVICES_ENV)
+    monkeypatch.delenv(abi.VISIBLE_DEVICES_ENV, raising=False)
     output = tmp_path / "abi_scoped.json"
     with _observe_npu_calls(torch) as calls:
-        assert abi.main(["--devices", "5", "--out", str(output)]) == 0
-    assert calls[:2] == [("load_torch", "5"), ("set_device", "5")]
+        assert abi.main(["--devices", str(phy_id), "--out", str(output)]) == 0
+    assert calls[:2] == [("load_torch", str(phy_id)), ("set_device", str(phy_id))]
     assert abi.VISIBLE_DEVICES_ENV not in os.environ
     payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["device"]["physical_id"] == 5
-    assert payload["device"]["allowed_phy_ids"] == [5]
+    assert payload["device"]["physical_id"] == phy_id
+    assert payload["device"]["allowed_phy_ids"] == [phy_id]
     assert payload["status"] == "ok", _missing_operator_arguments(payload)

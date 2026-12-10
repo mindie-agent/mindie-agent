@@ -53,7 +53,11 @@ from mindie_agent.sim.prediction.collectives.ports import (
     host_transfer_demand,
 )
 from mindie_agent.sim.prediction.runtime.contracts import Event
-from mindie_agent.sim.prediction.runtime.engine_types import Allocation, Resource
+from mindie_agent.sim.prediction.runtime.engine_types import (
+    Allocation,
+    Resource,
+    TaskSubmissionFields,
+)
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Device, Hardware
@@ -92,6 +96,8 @@ _DEFAULT_SSD_LATENCY_US = 80.0
 _PREFETCH_VERSIONS = ("v1", "v2", "v3", "v4")
 BYTES_PER_MS_PER_GBPS = 1_000_000.0
 NS_PER_US = 1000.0
+_SWAP_BLOCKS_BATCH_ABI = "_C_ascend.swap_blocks_batch"
+_NO_TRANSFER_METADATA = TaskSubmissionFields({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,13 +565,14 @@ def _submit_offload_transfer(
     engine: Engine, name: str, work: Mapping[str, float], *,
     after: tuple[Event, ...], latency_us: float, owner: str,
     coupled: bool = False, acquire: tuple[Allocation, ...] = (),
+    metadata: TaskSubmissionFields = _NO_TRANSFER_METADATA,
 ) -> Event:
     """Submit coupled PCIe RC, DMA and endpoint work after any bounce grant."""
     startup_ms = float(latency_us) / NS_PER_US
     if startup_ms > 0.0:
         start = engine.submit(f"{name}:startup", after=after, latency=startup_ms, owner=owner, acquire=acquire)
-        return engine.submit(name, work, after=(start,), owner=owner, coupled=coupled)
-    return engine.submit(name, work, after=after, owner=owner, coupled=coupled, acquire=acquire)
+        return engine.submit(name, work, after=(start,), owner=owner, coupled=coupled, metadata=metadata)
+    return engine.submit(name, work, after=after, owner=owner, coupled=coupled, acquire=acquire, metadata=metadata)
 
 
 def _host_path_work(
@@ -721,8 +728,11 @@ def _bounce_slots(
 def _submit_tier_transfer(
     execution: _OffloadExecution, name: str, replica: int, stage: int, rank: int | None,
     payload: int, source_tier: StoragePoolId, direction: str, after: tuple[Event, ...], *, version: int = 0,
+    batch_blocks: tuple[int, ...] = (),
 ) -> Event:
     """Expand a representative per-die payload and publish after all copies complete."""
+    if batch_blocks and (source_tier != HOST_DRAM or sum(batch_blocks) != payload):
+        raise ModelingError("swap_blocks_batch_payload_mismatch")
     dies = execution.stage_dies.get((replica, stage), ())
     multi_die = len(dies) > 1
     expand = rank is None and multi_die
@@ -740,7 +750,7 @@ def _submit_tier_transfer(
         die_name = f"{name}:rank{die.rank}" if expand and die is not None else name
         tails.extend(_submit_die_tier_transfer(
             execution, die_name, replica, stage, die, payload, source_tier, direction, after,
-            version=version, multi_die=multi_die,
+            version=version, multi_die=multi_die, batch_blocks=batch_blocks,
         ))
     if source_tier == HOST_DRAM and not expand:
         done, = tails
@@ -751,7 +761,7 @@ def _submit_tier_transfer(
 def _submit_die_tier_transfer(
     execution: _OffloadExecution, name: str, replica: int, stage: int, die: Device | None,
     payload: int, source_tier: StoragePoolId, direction: str, after: tuple[Event, ...], *,
-    version: int, multi_die: bool,
+    version: int, multi_die: bool, batch_blocks: tuple[int, ...] = (),
 ) -> tuple[Event, ...]:
     """Submit each physical hop and return the terminal events for publication."""
     policy = execution.offload_policy
@@ -781,6 +791,8 @@ def _submit_die_tier_transfer(
         return _submit_offload_transfer(
             engine, name, device_work, after=after, latency_us=device_latency,
             owner=owner, coupled=len(device_work) > 1,
+            metadata=(TaskSubmissionFields({"abi": _SWAP_BLOCKS_BATCH_ABI, "copy_blocks": len(batch_blocks),
+                                           "direction": direction}) if batch_blocks else _NO_TRANSFER_METADATA),
         ),
 
     if source_tier != SSD_NVME:

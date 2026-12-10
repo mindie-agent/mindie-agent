@@ -47,6 +47,7 @@ from time import monotonic
 from types import ModuleType
 from typing import TYPE_CHECKING, Never, Protocol, TypedDict, TypeVar, Unpack
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.json_wire import PlainJsonValue
 
@@ -176,6 +177,13 @@ def positive_budget(raw: str) -> float:
 def add_stdout_only_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--stdout-only", action="store_true", help="emit an inline JSON result without writing artifacts")
 
+
+def add_admission_mode(parser: argparse.ArgumentParser, *, default: SimulationAdmissionMode | None = SimulationAdmissionMode.CERTIFIED_SHIPPING) -> None:
+    parser.add_argument(
+        "--admission-mode", type=SimulationAdmissionMode, choices=(SimulationAdmissionMode.CERTIFIED_SHIPPING, SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE),
+        default=default,
+        help="require sealed shipping evidence or explicitly request an uncertified structural probe",
+    )
 
 def add_execution_arguments(parser: argparse.ArgumentParser) -> None:
     add_stdout_only_argument(parser)

@@ -158,7 +158,8 @@ KNOWN_MODELSLIM_TAGS_UPPER = frozenset(
     for tag in (KNOWN_MODELSLIM_WEIGHT_TAGS | KNOWN_MODELSLIM_CACHE_TAGS)
 )
 _SUPPORTED_HF_QUANT_METHODS = frozenset({
-    "fp8", "mxfp8", "mxfp4", "compressed-tensors", "awq", "gptq", "quark", "ascend",
+    "fp8", "deepseek_v4_fp8", "mxfp8", "mxfp4", "quarot_msmodelslim_mxfp8_mxfp4",
+    "compressed-tensors", "awq", "gptq", "quark", "ascend",
 })
 
 @dataclass(frozen=True, slots=True)
@@ -825,6 +826,26 @@ def _build_cache_quant_rule(
     )
 
 
+_MODELSLIM_FUSED_WEIGHT_GROUPS: Mapping[str, str] = MappingProxyType({
+    "q_proj": "qkv_proj", "k_proj": "qkv_proj", "v_proj": "qkv_proj",
+    "gate_proj": "gate_up_proj", "up_proj": "gate_up_proj",
+    "in_proj_qkv": "in_proj_qkvz", "in_proj_z": "in_proj_qkvz",
+    "in_proj_b": "in_proj_ba", "in_proj_a": "in_proj_ba",
+})
+_MODELSLIM_INT8_SHARD_TAGS = frozenset({"W8A8", "W8A8_DYNAMIC", "W8A8_MIX"})
+
+
+def _validate_modelslim_fused_weights(groups: Mapping[str, set[str]]) -> None:
+    """Reject incompatible INT8 shards before reducing per-layer tags to defaults."""
+    for group, tags in sorted(groups.items()):
+        normalized = {normalize_quant_tag_strict(tag) for tag in tags}
+        if (("FLOAT" in normalized and normalized & _MODELSLIM_INT8_SHARD_TAGS)
+                or ("W8A8_MIX" in normalized and len(normalized) > 1)):
+            raise ModelingError(
+                f"heterogeneous_modelslim_fused_shard_quantization:{group}:{','.join(sorted(tags))}"
+            )
+
+
 def _reduce_modelslim_stream(
     items: Iterator[tuple[str, JsonValue]],
     *,
@@ -849,6 +870,7 @@ def _reduce_modelslim_stream(
     aux_param_coords: dict[tuple[ModelScope, str, str, str], _PatternCoordinates] = defaultdict(set)
     weight_bearing: set[tuple[ModelScope, str]] = set()
     non_weight_only: set[tuple[ModelScope, str]] = set()
+    fused_weight_tags: dict[str, set[str]] = defaultdict(set)
 
     for raw_k, raw_v in items:
         key = str(raw_k)
@@ -923,10 +945,21 @@ def _reduce_modelslim_stream(
             aux_param_coords[scope, norm_pat, suffix, raw_tag].add((layer_id, expert_id))
             continue
 
+        if layer_id.present and scope in {"target", "draft"}:
+            parent, _, operand = module_key.rpartition(".")
+            group = _MODELSLIM_FUSED_WEIGHT_GROUPS.get(operand)
+            if (expert_id.present or parent.endswith(".experts")) and operand in {
+                "gate_proj", "up_proj", "gate_up_proj", "down_proj",
+            }:
+                group = "expert_projections"
+            if group is not None:
+                fused_weight_tags[f"{parent}.{group}"].add(tag)
+
         pat_key = (scope, norm_pat)
         pat_coords[pat_key][tag].add((layer_id, expert_id))
         (weight_bearing if had_weight else non_weight_only).add(pat_key)
 
+    _validate_modelslim_fused_weights(fused_weight_tags)
     rules, exceptions = _compile_rules_and_exceptions(pat_coords)
     cache_rule = _build_cache_quant_rule(
         layer_kv_explicit, layer_kv_aux, layer_idx_explicit,
@@ -1167,6 +1200,57 @@ def _build_hf_mxfp4_rules(
     return "MXFP4", rules, CacheQuantRule()
 
 
+def _build_hf_mxfp8_mxfp4_rules(
+    qcfg: Mapping[str, JsonValue],
+) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
+    raw_block: JsonValue = JsonNull.NULL
+    if "weight_block_size" in qcfg:
+        raw_block = qcfg["weight_block_size"]
+    raw_scale: JsonValue = JsonNull.NULL
+    if "scale_fmt" in qcfg:
+        raw_scale = qcfg["scale_fmt"]
+    block = _hf_block_tuple(raw_block, (1, MXFP_GROUP_SIZE))
+    scale = _hf_scale_dtype(raw_scale, "fp8_e8m0")
+    rules = (
+        TensorQuantRule(
+            pattern="*.experts.*",
+            raw_tag="W4A8_MXFP",
+            weight_dtype="mxfp4",
+            activation_dtype="fp8_e4m3",
+            scale_dtype=scale,
+            group_size=block,
+            symmetric=Slot.of(True),
+        ),
+        TensorQuantRule(
+            pattern="*",
+            raw_tag="W8A8_MXFP8",
+            weight_dtype="fp8_e4m3",
+            activation_dtype="fp8_e4m3",
+            scale_dtype=scale,
+            group_size=block,
+            symmetric=Slot.of(True),
+        ),
+    )
+    raw_kv: JsonValue = JsonNull.NULL
+    if "kv_cache_dtype" in qcfg:
+        raw_kv = qcfg["kv_cache_dtype"]
+    kv_norm = "" if raw_kv is None or raw_kv is JsonNull.NULL else _normalize_hf_dtype_token(raw_kv)
+    cache_rule = CacheQuantRule()
+    if kv_norm and kv_norm not in {
+        "bf16", "bfloat16", "fp16", "float16", "fp32", "float32", "auto", "none",
+    }:
+        if kv_norm in {
+            "fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2", "float8_e4m3", "float8_e4m3fn",
+            "float8_e5m2", "e4m3", "e4m3fn", "fp8_dynamic",
+        }:
+            cache_rule = CacheQuantRule(kv_tag="FP8_DYNAMIC", kv_scale_dtype="fp8_e8m0", provenance="checkpoint")
+        elif kv_norm in {"int8", "c8", "w8a8c8"}:
+            cache_rule = CacheQuantRule(kv_tag="C8", kv_scale_dtype="fp32", provenance="checkpoint")
+        else:
+            raise ModelingError(f"unknown_checkpoint_quant_tag:kv_cache_dtype:{raw_kv}")
+    return "W8A8_MXFP8+W4A8_MXFP", rules, cache_rule
+
+
 _HF_EXPERT_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType({
     "fp4": "mxfp4",
     "mxfp4": "mxfp4",
@@ -1277,6 +1361,7 @@ def _normalize_compressed_tensors_targets(raw_targets: JsonValue) -> tuple[str, 
     if not isinstance(raw_targets, (list, tuple)) or not raw_targets:
         return ("*",)
     out: list[str] = []
+    seen: set[str] = set()
     for item in raw_targets:
         text = str(item or "").strip()
         if not text:
@@ -1287,7 +1372,8 @@ def _normalize_compressed_tensors_targets(raw_targets: JsonValue) -> tuple[str, 
             pat = text[:-len(".weight")]
         else:
             pat = text
-        if pat not in out:
+        if pat not in seen:
+            seen.add(pat)
             out.append(pat)
     return tuple(out) if out else ("*",)
 
@@ -1534,8 +1620,10 @@ def read_hf_quantization_config(
         mtype, rules, cache_rule = _build_hf_mxfp8_rules(effective_qcfg)
     elif method == "mxfp4":
         mtype, rules, cache_rule = _build_hf_mxfp4_rules(effective_qcfg, native)
-    elif method == "fp8":
+    elif method in {"fp8", "deepseek_v4_fp8"}:
         mtype, rules, cache_rule = _build_hf_fp8_rules(effective_qcfg, cfg_root)
+    elif method == "quarot_msmodelslim_mxfp8_mxfp4":
+        mtype, rules, cache_rule = _build_hf_mxfp8_mxfp4_rules(effective_qcfg)
     elif method == "compressed-tensors":
         mtype, rules, cache_rule = _build_hf_compressed_tensors_rules(effective_qcfg, native)
     elif method in {"awq", "gptq"}:
@@ -2692,7 +2780,7 @@ def _classify_hf_target_categories(
         )
     variants = _expand_simple_regex_variants(cleaned) if is_regex else (cleaned,)
     skip = _SKIP_OVERRIDE_CATS - {"lm_head"} if allow_lm_head else _SKIP_OVERRIDE_CATS
-    collected: list[str] = []
+    collected: dict[str, None] = {}
     for variant in variants:
         lower = variant.lower()
         if lower.endswith(".weight"):
@@ -2714,10 +2802,9 @@ def _classify_hf_target_categories(
                 c for c in classify_tensor_categories(variant, has_mla=has_mla, has_kda=has_kda)
                 if c not in skip
             )
-        for c in v_cats:
-            if c not in collected:
-                collected.append(c)
-    if set(_DENSE_MLP_SUB_CATS).issubset(collected):
+        for category in v_cats:
+            collected[category] = None
+    if all(category in collected for category in _DENSE_MLP_SUB_CATS):
         collapsed = [c for c in collected if c not in _DENSE_MLP_SUB_CATS]
         if "dense_mlp" not in collapsed:
             collapsed.append("dense_mlp")
@@ -3372,8 +3459,10 @@ def _project_checkpoint_quant_spec(
             expert_count_hint=expert_count_hint,
         )
         _attach_partial_expert_overrides(ign_native, ign_partial, ign_exp_cnt)
+        seen_exclusions = set(exclusions)
         for ex in ign_exclusions:
-            if ex not in exclusions:
+            if ex not in seen_exclusions:
+                seen_exclusions.add(ex)
                 exclusions.append(ex)
         if ign_native:
             layer_overrides["native_layers"] = {key: value for key, value in ign_native.items()}

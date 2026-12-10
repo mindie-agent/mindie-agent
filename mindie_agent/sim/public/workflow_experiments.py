@@ -23,10 +23,15 @@ from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard
 
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
 from mindie_agent.contracts.reconciliation import error_percent, percentile
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
+from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.compose.bindings import _CaseValue
 from mindie_agent.sim.ir.bindings import canonical_json_value, canonical_sha256
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt, ReceiptScope
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Metric, Slot
+from mindie_agent.sim.prediction.network.peaks import resolve_efficiency_scope
+from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import VerifiedCalibrationBundle
 from mindie_agent.sim.reconciliation.campaign_integrity import (
     normalize_observation_row_us,
@@ -42,7 +47,9 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_value,
     project_json,
 )
+from mindie_agent.sim.schema.step import Phase, ReplayOptions, Scope, StepRequest
 
+from .api_support import compile_origin_step, evaluate_origin_step
 from .calibration_bundle import (
     MAX_BUNDLE_FILE_BYTES,
     STANDARD_CALIBRATION_FAMILIES,
@@ -51,27 +58,30 @@ from .calibration_bundle import (
     _verify_manifest,
     load_bound_primitives,
 )
+from .sdk import _reject_diagnostic
 from .values import _safe_float
 from .workflow_catalog import normalize_hardware_probe, require_hardware
 from .workflow_efficiency import (
     _resolve_case_for_facade,
     _unwrap_model_input,
-    analyze_efficiency_4d,
+    project_origin_efficiency_4d,
 )
 from .workflow_launch import DEFAULT_SERVING_STACK, audit_stack_launch
 from .workflow_screen import (
+    _calibrate,
     _CalibrationProfile,
     _candidate_int,
     _CaseDocument,
     _extract_knob_dict,
-    screen_candidate_public,
+    _screen_report,
+    _ScreenReport,
+    check_resident_weights,
 )
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.evaluation import ExecutionProgramSelection
     from mindie_agent.sim.prediction.program.binding import Recipe
     from mindie_agent.sim.schema.operators import OpSpec
-    from mindie_agent.sim.schema.step import StepRequest
 
     from .environment import ExecutionEnvironment
 
@@ -223,9 +233,12 @@ def formulate_rsi_targets(
     candidate_knobs: Sequence[str] | None = None,
     max_ladder_trials: int = DEFAULT_MAX_LADDER_TRIALS,
     calibration_profile: _CalibrationProfile | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _CaseDocument:
     """[Cohesive-Pipeline] Emit ``mindie-sim.rsi-target-plan/1`` with headroom, ranked knob targets, and calibrated ``exp`` gate."""
     del max_ladder_trials
+    _reject_diagnostic(case_or_spec, observed_profile, advisor_report, calibration_profile, admission_mode)
+    admission_mode = SimulationAdmissionMode(admission_mode)
     resolved_case: tuple[_CaseDocument, str] = _resolve_case_for_facade(case_or_spec)
     case_dict, resolved_sku = resolved_case
     hw = require_hardware(resolved_sku, "formulate_rsi_targets")
@@ -243,15 +256,18 @@ def formulate_rsi_targets(
     output_len = _candidate_int(first_req.get("output_tokens") or 256)
     batch_size = max(1, sequences if sequences is not None else len(reqs))
 
-    eff_report: _Record = analyze_efficiency_4d(
-        case_dict,
-        sku=resolved_sku,
-        calibration_bundle=calibration_profile,
-        phase=phase,
-        tokens=int(tokens),
-        context=input_len,
-        sequences=batch_size,
+    if phase not in ("prefill", "decode"):
+        raise ModelingError(f"efficiency_invalid_phase:{phase}")
+    calibrated, table, _ = _calibrate(case_dict, calibration_profile, resolved_sku)
+    case = parse_case(calibrated)
+    scope: Scope = "body" if resolve_efficiency_scope(case, None) == "body" else "model"
+    baseline_phase: Phase = "prefill" if phase == "prefill" else "decode"
+    baseline_request = StepRequest(
+        baseline_phase, int(tokens), input_len, batch_size, scope, admission_mode=admission_mode,
     )
+    spine, _, _, plan = compile_origin_step(case, baseline_request, primitive_table=table.value if table.present else None)
+    baseline = evaluate_origin_step(spine, plan, baseline_request, ReplayOptions())
+    eff_report = project_origin_efficiency_4d(baseline, baseline_request)
     roofline = _required_record(eff_report["roofline"], "roofline")
     t_ship_ms = _required_float(roofline["realized_ms"])
     l_star_ms = _required_float(roofline["physical_lower_bound_ms"])
@@ -290,18 +306,13 @@ def formulate_rsi_targets(
     }
 
     warnings: list[str] = []
-    base_screen = screen_candidate_public(
-        base_candidate,
-        metric_name="tpot_ms",
-        direction="minimize",
-        calibration_profile=calibration_profile,
-    )
+    base_screen = _screen_rsi_candidate(base_candidate, calibration_profile, admission_mode)
     base_tpot_ms = base_screen["predicted_metric"] or t_ship_ms
     base_hbm_gib = base_screen["hbm_used_gib"]
 
     knobs_to_test = tuple(candidate_knobs) if candidate_knobs is not None else DEFAULT_RSI_CANDIDATE_KNOBS
     ranked_targets = _rank_candidates(
-        base_candidate, knobs_to_test, arch, base_tpot_ms, base_hbm_gib, calibration_profile, warnings,
+        base_candidate, knobs_to_test, arch, base_tpot_ms, base_hbm_gib, calibration_profile, admission_mode, warnings,
     )
     launch_audit = _audit_launch(launch_script, base_candidate, warnings)
 
@@ -356,9 +367,43 @@ def _rank_target(row: _CaseDocument) -> tuple[bool, float]:
     return bool(row["hbm_feasible"]), _required_float(row["predicted_speedup_ratio"])
 
 
+def _screen_rsi_candidate(
+    candidate: _Record, calibration_profile: _CalibrationProfile | None, admission_mode: SimulationAdmissionMode,
+) -> _ScreenReport:
+    sku = str(candidate["sku"])
+    hw = require_hardware(sku, "formulate_rsi_targets")
+    prompt = _candidate_int(candidate["input_len"])
+    concurrency = _candidate_int(candidate["batch_size"])
+    options = {
+        **{key: value for key, value in candidate.items()
+           if key not in {"model", "sku", "candidate_id", "input_len", "output_len", "batch_size", "extra_knobs"}
+           and value is not None},
+        **_extract_knob_dict(candidate.get("extra_knobs")),
+        "prompt_tokens": prompt, "concurrency": concurrency, "output_tokens": _candidate_int(candidate["output_len"]),
+        "topology_preset": hw["topology_preset"], "_stack_phase": "decode", "admission_mode": admission_mode.value,
+    }
+    compose: partial[_CaseDocument] = partial(compose_case)
+    raw = compose(_unwrap_model_input(candidate["model"]), sku, **options)
+    calibrated, table, provenance = _calibrate(raw, calibration_profile, sku)
+    case = parse_case(calibrated)
+    parallel = case.runtime.parallel
+    request = StepRequest(
+        "decode", 1 + resolve_speculative_proposals(case.runtime, phase="decode"), prompt,
+        math.ceil(concurrency / parallel.dp), admission_mode=admission_mode,
+    )
+    if memory := check_resident_weights(case, request.phase):
+        return _screen_report(candidate, hw, "tpot_ms", "minimize", parallel.world_size,
+                              memory, EMPTY_SLOT, "sim-builtin-baseline")
+    spine, _, _, plan = compile_origin_step(case, request, primitive_table=table.value if table.present else None)
+    receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
+    return _screen_report(candidate, hw, "tpot_ms", "minimize", parallel.world_size,
+                          receipt.memory, Slot.of(receipt.summary), provenance)
+
+
 def _rank_candidates(
     base_candidate: _Record, knobs_to_test: Sequence[str], arch: str, base_tpot_ms: float,
-    base_hbm_gib: float | None, calibration_profile: _CalibrationProfile | None, warnings: list[str],
+    base_hbm_gib: float | None, calibration_profile: _CalibrationProfile | None,
+    admission_mode: SimulationAdmissionMode, warnings: list[str],
 ) -> list[_CaseDocument]:
     ranked_targets: list[_CaseDocument] = []
     for knob_id in knobs_to_test:
@@ -369,12 +414,7 @@ def _rank_candidates(
         mut_cand = perturbation.candidate
         mut_cand["candidate_id"] = f"rsi-{knob_id}"
         try:
-            screened = screen_candidate_public(
-                mut_cand,
-                metric_name="tpot_ms",
-                direction="minimize",
-                calibration_profile=calibration_profile,
-            )
+            screened = _screen_rsi_candidate(mut_cand, calibration_profile, admission_mode)
         except TimeoutError:
             raise
         except ValueError as exc:
@@ -474,6 +514,7 @@ def reconcile_service_observation(
     tolerance_pct: float = DEFAULT_TOLERANCE_PCT,
 ) -> _CaseDocument:
     """Compare predicted vs observed serving KPIs and classify closed-loop next action."""
+    _reject_diagnostic(predicted, observed, profiler_summary)
     if not isinstance(predicted, Mapping) or not isinstance(observed, Mapping):
         raise ValueError("predicted and observed must be mappings")
     tol = float(tolerance_pct)
@@ -773,6 +814,7 @@ def _evaluate_subgraph_baseline(
     sku: str,
     topology_preset: str | None,
     bundle: CalibrationBundleInfo | None = None,
+    admission_mode: SimulationAdmissionMode,
 ) -> EvaluatedOriginReceipt | None:
     """Evaluate only the declared step geometry and scope."""
     model_ref = row.get("model") or model_spec_or_id
@@ -790,12 +832,6 @@ def _evaluate_subgraph_baseline(
     if row.get("rank_id") not in (None, 0, "0") or row.get("replica_id") not in (None, 0, "0"):
         return None
 
-    from mindie_agent.sim.compose import compose_case
-    from mindie_agent.sim.prediction.structure import parse_case
-    from mindie_agent.sim.schema.step import StepRequest
-
-    from .api_support import compile_origin_step
-
     model: _ModelReference = _unwrap_model_input(model_ref)
     quant = row.get("quant")
     if quant is not None and not isinstance(quant, (str, Mapping)):
@@ -805,14 +841,15 @@ def _evaluate_subgraph_baseline(
         tp=_opt_pos_int_field(row, "tp") or 1, dp=_opt_pos_int_field(row, "dp") or 1,
         ep=_opt_pos_int_field(row, "ep") or 1, pp=_opt_pos_int_field(row, "pp") or 1,
         prompt_tokens=input_len, output_tokens=output_len, concurrency=batch,
-        topology_preset=topology_preset, quant=quant,
+        topology_preset=topology_preset, quant=quant, admission_mode=admission_mode,
     )
     tokens = _opt_pos_int_field(row, "tokens") or (input_len if phase == "prefill" else 1)
     context = row.get("context", 0 if phase == "prefill" else input_len)
     if not _is_receipt_scope(scope):
         raise ModelingError(f"workflow_subgraph_scope_invalid:{scope!r}")
     request_for_scope: partial[StepRequest] = partial(StepRequest)
-    request = request_for_scope(phase=phase, tokens=tokens, context=context, sequences=batch, scope=scope)
+    request = request_for_scope(phase=phase, tokens=tokens, context=context, sequences=batch,
+                                scope=scope, admission_mode=admission_mode)
     if bundle is not None:
         overlaid, _, _ = _apply_calibration_overlay_to_case(normalize_json_object(case_doc), bundle)
         case_doc = {**overlaid}
@@ -974,6 +1011,7 @@ def _subgraph_pairs(
     hardware: _Record, warnings_out: list[str], *,
     calibrated_bundle: CalibrationBundleInfo | None = None, holdout_results: list[_CaseDocument] | None = None,
     holdout_receipts: dict[str, PlainJsonValue] | None = None, compared_scopes: set[str],
+    admission_mode: SimulationAdmissionMode,
 ) -> list[_ParityPair]:
     if observed is None:
         return []
@@ -993,6 +1031,7 @@ def _subgraph_pairs(
     if not isinstance(sku, str) or (preset is not None and not isinstance(preset, str)):
         raise ModelingError("workflow_subgraph_invalid_hardware")
     for index, row in enumerate(rows):
+        _reject_diagnostic(row, row.get("model"))
         locator = f"observed_subgraphs[{index}]"
         basis = row.get("measurement_basis")
         elapsed_ms = _safe_float(row.get("elapsed_span_ms"))
@@ -1003,7 +1042,7 @@ def _subgraph_pairs(
             continue
         try:
             receipt = _evaluate_subgraph_baseline(
-                row, model_spec_or_id=model_spec_or_id, sku=sku, topology_preset=preset,
+                row, model_spec_or_id=model_spec_or_id, sku=sku, topology_preset=preset, admission_mode=admission_mode,
             ) if hardware["supported"] else None
         except ModelingError as exc:
             warnings_out.append(f"calibration_baseline_receipt_unavailable:{locator}:{exc}")
@@ -1016,7 +1055,8 @@ def _subgraph_pairs(
         compared_scopes.add(receipt.scope)
         if calibrated_bundle is not None and holdout_results is not None:
             calibrated = _evaluate_subgraph_baseline(
-                row, model_spec_or_id=model_spec_or_id, sku=sku, topology_preset=preset, bundle=calibrated_bundle,
+                row, model_spec_or_id=model_spec_or_id, sku=sku, topology_preset=preset,
+                bundle=calibrated_bundle, admission_mode=admission_mode,
             )
             if calibrated is None:
                 continue
@@ -1072,8 +1112,11 @@ def reconcile_bundle_observations(
     loaded: CalibrationBundleInfo,
     model_spec_or_id: _ModelReference | None,
     observed_subgraphs: _Record | Sequence[_Record] | None,
+    *, admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _CaseDocument:
     """Project canonical baseline evidence into the calibration report schema."""
+    _reject_diagnostic(loaded, model_spec_or_id, observed_subgraphs, admission_mode)
+    admission_mode = SimulationAdmissionMode(admission_mode)
     bundle_path_str = loaded.get("bundle_path")
     bundle_file = Path(_require_path(bundle_path_str)) if bundle_path_str else None
     bundle_dir = bundle_file.parent if bundle_file is not None else None
@@ -1120,7 +1163,7 @@ def reconcile_bundle_observations(
         observed_subgraphs, model_spec_or_id, hw_info, parse_warnings,
         calibrated_bundle=loaded if qualified_fit else None, holdout_results=holdout_results,
         holdout_receipts=holdout_receipts,
-        compared_scopes=compared_scopes,
+        compared_scopes=compared_scopes, admission_mode=admission_mode,
     )
     subgraph_parity = _compute_parity_stats(sub_pairs) if observed_subgraphs is not None else None
     all_pairs.extend(sub_pairs)

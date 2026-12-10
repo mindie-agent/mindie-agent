@@ -18,6 +18,7 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol, TypeAlias, TypedDict
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.roofline import US_PER_MS, ratio
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
 from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
@@ -135,6 +136,7 @@ def analyze_efficiency_4d(
     calibration_bundle: _BundleInput | None = None,
     allow_cross_sku_overlay: bool = False,
     primitive_table: PrimitiveTable | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     **kwargs: _CaseValue,
 ) -> dict[str, PlainJsonValue]:
     """Evaluate a fixed step and project its canonical efficiency and roofline."""
@@ -176,7 +178,7 @@ def analyze_efficiency_4d(
     for name, value, minimum in (("tokens", tokens, 1), ("sequences", sequences, 1), ("context", context, 0)):
         if value < minimum:
             raise ValueError(f"efficiency_invalid_{name}:{value}")
-    request = StepRequest(phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope)
+    request = StepRequest(phase, tokens, context, sequences, scope, admission_mode=admission_mode)
 
     if primitive_table is None:
         primitive_table = load_bound_primitives(bundle_info)
@@ -307,6 +309,9 @@ def project_origin_efficiency_4d(
         "schema": EFFICIENCY_4D_SCHEMA,
         "sku": origin.hardware_env.canonical_sku,
         "phase": request.phase,
+        "admission_mode": origin.admission_mode.value,
+        "provenance_tier": origin.provenance_tier.value,
+        "ledger_sha256": origin.ledger_sha256,
         "provenance": (
             bundle_info["provenance"]
             if (bundle_info is not None and overlay_applied)

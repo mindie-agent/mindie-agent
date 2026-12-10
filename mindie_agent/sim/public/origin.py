@@ -31,6 +31,7 @@ from typing import (
     TypedDict,
     TypeVar,
     Unpack,
+    overload,
     runtime_checkable,
 )
 
@@ -66,6 +67,7 @@ from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv, canonical_sha256
 from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.leaf_linkage import CaptureAndCalibrationLineage
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, VectorNormKernelSpec
 from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
 from mindie_agent.sim.ir.op_extended_contracts import RegionTensorObligation
 from mindie_agent.sim.ir.origin_receipt import (
@@ -104,6 +106,15 @@ from mindie_agent.sim.prediction.operator_analysis import (
     cohort_sequence_counts as _cohort_sequence_counts,
 )
 from mindie_agent.sim.prediction.operators.attention.leaf import RECTANGULAR_SEQUENCE_LAYOUTS
+from mindie_agent.sim.prediction.runtime.exposed_clocks import (
+    AdditiveClocks,
+    ClockInterval,
+    CrossStepClocks,
+    CrossStepWait,
+    ExposedClocks,
+    OriginReplayClocks,
+    kernel_clock_occurrence,
+)
 from mindie_agent.sim.prediction.runtime.exposed_observer import (
     ObservedInterval,
     attribute_stream0_intervals,
@@ -301,6 +312,13 @@ class OriginOperatorExportRow(OperatorExportRow):
 class OriginExportBundle(WireExportBundle):
     evaluated_origins: tuple[EvaluatedOriginReceipt, ...] = field(default=(), repr=False, metadata=_HIDDEN_WIRE)
     resident_memory_ledger: ResidentMemoryLedger | None = None
+    replay_clocks: OriginReplayClocks | None = field(default=None, repr=False)
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        fields = WireExportBundle.wire_fields(self, encode)
+        if self.replay_clocks is not None:
+            fields["replay_clocks"] = self.replay_clocks.to_dict()
+        return fields
 
 
 def prepare_origin_reports(receipt: OriginReceipt) -> OriginReceipt:
@@ -568,9 +586,14 @@ def _describe_layer_plan(lp: LayerPlan) -> tuple[str, str]:
     elif attn == "gdn":
         attn_full, attn_short = "GDN", "GDN"
     elif attn in {"mla", "mla_dsa", "dsa"}:
-        prefix = "Gated-MLA" if gated_mla else "MLA"
-        attn_full = f"{prefix} + DSA (Lightning Indexer)" if indexer else prefix
-        attn_short = f"{prefix}+DSA" if indexer else prefix
+        if gated_mla and indexer:
+            attn_full, attn_short = "Gated-DSA (MLA + Lightning Indexer)", "Gated-DSA"
+        elif gated_mla:
+            attn_full, attn_short = "Gated-MLA", "Gated-MLA"
+        elif indexer:
+            attn_full, attn_short = "MLA + DSA (Lightning Indexer)", "MLA+DSA"
+        else:
+            attn_full, attn_short = "MLA", "MLA"
     elif window > 0 or attn == "swa":
         attn_full, attn_short = f"SWA (W={window})", "SWA"
     else:
@@ -586,6 +609,32 @@ def _describe_layer_plan(lp: LayerPlan) -> tuple[str, str]:
     suffix = " + Engram/PLE" if engram else ""
     short_suf = "+Engram" if engram else ""
     return f"{attn_full} + {ffn_full}{suffix}", f"{attn_short}+{ffn_short}{short_suf}"
+
+
+def _origin_speculative_method(case: Case) -> str:
+    method = declared_field(case.runtime.metadata, "spec_method").value_or("")
+    mode = declared_field(case.runtime.metadata, "draft_mode").value_or("")
+    aliases = {"eagle": "eagle3", "ngram_gpu": "ngram", "verify": "dspark",
+               "draft_verify": "dspark", "draft": "mtp", "mtp_dspark": "dspark"}
+    for value in (method, mode):
+        if isinstance(value, str) and (name := value.strip().lower()):
+            return aliases.get(name) or name
+    if case.model.auxiliary.present:
+        aux = case.model.auxiliary.value
+        if aux.mtp.present:
+            name = aux.mtp.value.kind
+            return aliases.get(name) or name
+        if aux.dspark.present:
+            return "dspark"
+    return "mtp"
+
+
+def _speculative_label(method: str) -> str:
+    labels = {
+        "mtp": "MTP", "dspark": "DSpark", "eagle3": "EAGLE3", "ngram": "NGram",
+        "dflash": "DFlash", "dflash2": "DFlash2", "draft_model": "Draft Model", "none": "None",
+    }
+    return labels.get(method) or method
 
 
 def _discover_model_archetypes(
@@ -634,8 +683,14 @@ def _discover_model_archetypes(
     dspark = _slot_value(aux.dspark) if aux is not None else None
     mtp_spec = _slot_value(aux.mtp) if aux is not None else None
     draft_layers = 0
-    draft_label = "DSpark" if dspark is not None else "MTP"
-    d_spec = dspark if dspark is not None else mtp_spec
+    method = _origin_speculative_method(case)
+    mode = declared_field(case.runtime.metadata, "draft_mode").value_or("")
+    block = (mode in ("dspark", "verify", "draft_verify") if isinstance(mode, str) and mode
+             else method in {"dspark", "dflash", "dflash2"})
+    draft_label = _speculative_label("dspark" if block and method == "mtp" else method)
+    d_spec = (dspark or mtp_spec) if block else mtp_spec
+    if method in {"none", "ngram", "custom"}:
+        d_spec = None
     if include_draft and d_spec is not None:
         draft_layers = max(1, int(d_spec.layers or 1))
         d_desc = "MLA + Dense FFN" if str(d_spec.attention_kind).lower() == "mla" else "Draft Decoder"
@@ -1714,6 +1769,177 @@ def _sealed_origin_timeline(step: OriginStepEvaluation) -> tuple[OriginStepRow, 
             row = replace(row, evaluated_kernel=kernel, physical_kernel=planned)
         timeline.append(row)
     return tuple(timeline)
+
+
+@overload
+def origin_exposed_clocks(step: OriginStepEvaluation) -> AdditiveClocks: ...
+
+
+@overload
+def origin_exposed_clocks(
+    step: OriginStepEvaluation, *, previous: OriginStepEvaluation, host_arrival_ns: int,
+) -> CrossStepClocks: ...
+
+
+def origin_exposed_clocks(
+    step: OriginStepEvaluation, *, previous: OriginStepEvaluation | None = None, host_arrival_ns: int | None = None,
+) -> AdditiveClocks | CrossStepClocks:
+    """Attribute one origin or replay its dependency on the preceding DSpark snapshot."""
+    if previous is not None and host_arrival_ns is not None:
+        return _replay_dspark_cross_step(previous, step, host_arrival_ns=host_arrival_ns)
+    if previous is not None or host_arrival_ns is not None:
+        raise ModelingError("dspark_cross_step_replay_inputs_incomplete")
+    origin = step.evaluated_origin
+    if origin.physical_plan_sha256 != step.physical_plan.physical_plan_sha256:
+        raise ModelingError("origin_evaluation_plan_mismatch")
+    summary = origin.summary
+    start = summary.obs_wall.value.s_ns if summary.obs_wall.present else 0
+    end = summary.step_span_ns
+    intervals: list[ClockInterval] = []
+    for kernel in origin.kernels:
+        intervals.append(ClockInterval(
+            kernel_clock_occurrence(*kernel.occurrence_key), _clock_lane(kernel.occurrence_key[2], kernel.stream_id),
+            kernel.bound_type, kernel.start_ns, kernel.end_ns,
+        ))
+    if origin.non_kernel_ledger.present:
+        intervals.extend(
+            ClockInterval(
+                f"non-kernel:{index}:{record.op_or_event_name}",
+                "" if record.record_kind == "event_wait" else f"device-record:{record.device_id}:{record.stream_id}",
+                record.record_kind, record.start_ns, record.start_ns + record.duration_ns,
+            )
+            for index, record in enumerate(origin.non_kernel_ledger.value.records)
+            if record.join_status == "matched"
+        )
+    return ExposedClocks.attribute(intervals, start_ns=start, terminal_ns=end)
+
+
+def _clock_lane(die: int, stream: int) -> str:
+    return f"device:{die}:{stream}"
+
+
+def _replay_dspark_cross_step(
+    previous: OriginStepEvaluation, following: OriginStepEvaluation, *, host_arrival_ns: int,
+) -> CrossStepClocks:
+    """Replay two DSpark invocations on one Engine with the runner's snapshot wait."""
+    from mindie_agent.sim.hub.evaluator import (
+        event_time,
+        replay_primitive_table,
+        submit_iteration_plan,
+    )
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.prediction.runtime.engine_types import Event
+    from mindie_agent.sim.prediction.runtime.host_submission import (
+        clock_ns,
+        submit_runner_state_snapshot,
+    )
+
+    if (type(host_arrival_ns) is not int or host_arrival_ns < 0
+            or not previous.effective_case.present or not following.effective_case.present):
+        raise ModelingError("dspark_cross_step_replay_required")
+    previous_case, next_case = previous.effective_case.value, following.effective_case.value
+    if (any(_origin_speculative_method(case) != "dspark" for case in (previous_case, next_case))
+            or previous.deployment_role != following.deployment_role or previous.stack_id != following.stack_id
+            or previous_case.machine != next_case.machine or previous_case.runtime != next_case.runtime):
+        raise ModelingError("dspark_cross_step_runner_mismatch")
+    if following.request.state_version != previous.request.state_version + 1:
+        raise ModelingError("dspark_cross_step_snapshot_generation_mismatch")
+    prior_plan, plan = previous.physical_plan, following.physical_plan
+    if not prior_plan.execution_envelope.present:
+        raise ModelingError("dspark_cross_step_runner_schedule_missing")
+    schedule = prior_plan.execution_envelope.value.runner_schedule
+    state_replicas = {replica: transfer.state_bytes for replica, transfer in schedule.transfers_by_replica
+                      if transfer.state_bytes}
+    if not schedule.runner_io or not state_replicas:
+        raise ModelingError("dspark_cross_step_snapshot_branch_inactive")
+    prior_table, next_table = replay_primitive_table(prior_plan), replay_primitive_table(plan)
+    prior_spine = CanonicalOriginSpine(previous_case, primitive_table=prior_table)
+    next_spine = CanonicalOriginSpine(next_case, primitive_table=next_table)
+    first = submit_iteration_plan(
+        prior_plan, tuple(kernel for _, kernels in prior_plan.kernels_by_rank for kernel in kernels),
+        prior_spine.lower_kernel, primitive_table=prior_table, namespace="prior:",
+    )
+    snapshot_producers = {
+        f"prior:r{key[0]}:{key[1]}:d2h:computed_tokens": (key, kernel.occurrence_key)
+        for key, kernel in first.occurrences.items()
+        if key[0] in state_replicas and kernel.family == "token_commit"
+    }
+    engine = first.engine
+    snapshots = [event for event in first.result_ready if event.name in snapshot_producers]
+    covered = {snapshot_producers[event.name][0][0] for event in snapshots}
+    dma_band = prior_plan.hardware_env.primitive_band("P20_host_dma_sync", "pinned_dma_startup_ns")
+    for replica in sorted(state_replicas.keys() - covered):
+        publishers = tuple((key, kernel) for key, kernel in first.occurrences.items()
+                           if key[0] == replica and key in prior_plan.execution_envelope.value.logical_roots
+                           and isinstance(kernel.spec, VectorNormKernelSpec)
+                           and kernel.spec.variant == "rejection_sampler" and kernel.family == "acceptance")
+        if len(publishers) != 1:
+            raise ModelingError(f"dspark_cross_step_snapshot_event_missing:{replica}")
+        (key, publisher), = publishers
+        rank = publisher.occurrence_key[2]
+        die = next(die for die in previous_case.machine.dies if die.rank == rank)
+        name = f"prior:r{replica}:{key[1]}:d2h:computed_tokens"
+        snapshots.append(submit_runner_state_snapshot(
+            engine, previous_case.machine, die, name, state_bytes=state_replicas[replica],
+            dma_startup_ms=dma_band.value / NS_PER_MS if dma_band.found else 0.0, after=first.completion[key],
+        ))
+        snapshot_producers[name] = key, publisher.occurrence_key
+    arrived = engine.submit("next:host_arrival", release=host_arrival_ns / NS_PER_MS)
+    released = engine.submit("next:computed_tokens_wait", after=(arrived, *snapshots))
+    next_step = submit_iteration_plan(
+        plan, tuple(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels),
+        next_spine.lower_kernel, primitive_table=next_table,
+        engine=Slot.of(engine), die_map=Slot.of({rank: rank for rank, _ in plan.kernels_by_rank}),
+        predecessor_events=(released,), namespace="next:",
+    )
+    engine.advance()
+    def snapshot_order(event: Event) -> tuple[float, str]:
+        return event_time(event), event.name
+
+    snapshot = max(snapshots, key=snapshot_order)
+    key, producer = snapshot_producers[snapshot.name]
+    host_submit = min(clock_ns(event_time(host)) for _, host, _, _ in next_step.dispatch.values())
+    device_issue = min(clock_ns(event_time(issue)) for _, _, _, issue in next_step.dispatch.values())
+    wait = CrossStepWait(
+        kernel_clock_occurrence(*producer), previous.request.state_version, clock_ns(event_time(first.completion[key])),
+        clock_ns(event_time(snapshot)), host_arrival_ns, host_submit, device_issue,
+    )
+    if clock_ns(event_time(released)) != wait.release_ns:
+        raise ModelingError("dspark_cross_step_wait_release_mismatch")
+    categories = {kernel.occurrence_key: kernel.bound_type for kernel in following.evaluated_origin.kernels}
+    intervals = [wait.interval()]
+    for key, (ready, done, _) in next_step.events.items():
+        kernel = next_step.occurrences[key]
+        intervals.append(ClockInterval(
+            kernel_clock_occurrence(*kernel.occurrence_key), _clock_lane(kernel.occurrence_key[2], kernel.stream_id),
+            categories[kernel.occurrence_key], clock_ns(event_time(ready)), clock_ns(event_time(done)),
+        ))
+    terminal = max(clock_ns(event_time(event)) for event in (*next_step.completion.values(), *next_step.result_ready))
+    for index, dispatch in enumerate(next_step.dispatch_intervals):
+        begin, end = dispatch.bounds_ns(wait.release_ns)
+        begin, end = max(begin, wait.release_ns), min(end, terminal)
+        if begin < end:
+            intervals.append(ClockInterval(f"dispatch:{index}", "", dispatch.kind, begin, end))
+    return CrossStepClocks(wait, ExposedClocks.attribute(intervals, start_ns=host_arrival_ns, terminal_ns=terminal))
+
+
+def _origin_replay_clocks(step: OriginStepEvaluation) -> OriginReplayClocks:
+    physical = step.physical_plan
+    origin = step.evaluated_origin
+    cache_dtypes = tuple(sorted({kernel.spec.kv_dtype for _, kernels in physical.kernels_by_rank
+                                 for kernel in kernels if isinstance(kernel.spec, AttentionKernelSpec)}))
+    allocation = tuple(
+        (die.rank, plane)
+        for die in origin.memory.ledger.value.dies
+        for plane in die.state_planes.planes if plane.plane in {"gqa_kv", "mla_latent", "index_k"}
+    ) if origin.memory.ledger.present else ()
+    return OriginReplayClocks(
+        origin.receipt_sha256, physical.physical_plan_sha256, step.scenario_sha256,
+        origin_exposed_clocks(step), cache_dtypes, origin.memory.kv_cache_bytes,
+        canonical_sha256((physical.memory_bindings_sha256, allocation)),
+        tuple(sorted({plane.page_block_tokens for _, plane in allocation})),
+        tuple(sorted({plane.dtype for _, plane in allocation if plane.plane == "index_k"})),
+    )
 
 
 def _timeline_to_raw_records(
@@ -3130,14 +3356,13 @@ class _Scenario(TypedDict):
 
 def _extract_scenario_meta(
     parsed: Case, step_req: StepRequest, final_rows: Sequence[OperatorExportRow],
+    *, speculative_method: str,
 ) -> _Scenario:
     topology_preset = str(declared_field(parsed.machine.topology_options, "topology_preset").value_or(""))
     reqs = parsed.workload.requests
     prompt_toks = int(reqs[0].prompt_tokens) if reqs else int(step_req.context or DEFAULT_SCENARIO_PROMPT_TOKENS)
     output_toks = int(reqs[0].output_tokens) if reqs else int(DEFAULT_SCENARIO_OUTPUT_TOKENS)
     spec_tokens = _count(declared_field(parsed.runtime.metadata, "draft_proposal_tokens").value_or(0), "draft_proposal_tokens")
-    draft_mode = str(declared_field(parsed.runtime.metadata, "draft_mode").value_or("") or "").strip().lower()
-    aux = _slot_value(parsed.model.auxiliary)
     # Only a decode query width implies draft proposals; a prefill prompt width never does.
     inferred = max(0, int(step_req.tokens) - 1) if step_req.phase == "decode" else 0
     proposals = spec_tokens if spec_tokens > 0 else inferred
@@ -3160,13 +3385,7 @@ def _extract_scenario_meta(
         proposals = min(proposals, q_width - 1)
     else:
         avg_accepted = float(max(1, step_req.tokens))
-    if proposals > 0:
-        if draft_mode == "dspark" or (aux is not None and aux.dspark.present):
-            spec_method = "DSpark"
-        else:
-            spec_method = "MTP"
-    else:
-        spec_method = "None"
+    spec_method = _speculative_label(speculative_method) if proposals > 0 else "None"
 
     exec_pol = _runtime_record(parsed, "execution_policy")
     sp_enabled = bool(exec_pol.get("sp", False)) or any(
@@ -3247,7 +3466,7 @@ def _applied_pipeline_receipts(
 ) -> tuple[JsonObject, ...]:
     """Project realized fusion evidence from a committed evaluation."""
     receipts = list(applied_edits)
-    seen_outputs = {f"rewrite:{edit['edit_id']}" for edit in applied_edits}
+    seen_outputs: set[str] = set()
     for pipe in pipelines:
         if len(pipe.absorbed_source_op_ids) < _MIN_FUSED_PIPELINE_MEMBERS:
             continue
@@ -3599,8 +3818,8 @@ def finalize_evaluation(
         )
 
     eff_edit_receipts = applied_edit_receipts
-    if not eff_edit_receipts and final_stage is not None and eff_plan_verified:
-        eff_edit_receipts = _applied_pipeline_receipts(eff_eval.pipelines)
+    if eff_plan_verified:
+        eff_edit_receipts = _applied_pipeline_receipts(eff_eval.pipelines, applied_edits=eff_edit_receipts)
 
     if origin is None:
         prelim_rows = [
@@ -4160,8 +4379,10 @@ def _resolve_bundle_identity_and_extras(
         graph = hw.primitive_band("P15_rts_stars", "npugraph_issue_ns")
         h2d = hw.primitive_band("P20_host_dma_sync", "pinned_dma_startup_ns")
         dispatch = hw.dispatch_envelope
-        host_launch_us = dispatch.value.host_submit_ms * US_PER_MS if dispatch.present else (host.value / NS_PER_US if host.found else None)
-        graph_launch_us = dispatch.value.npugraph_issue_ms * US_PER_MS if dispatch.present else (graph.value / NS_PER_US if graph.found else None)
+        host_launch_us = (dispatch.value.host_submit_ms * US_PER_MS if dispatch.present and dispatch.value.host_submit_ms
+                          else host.value / NS_PER_US if host.found else None)
+        graph_launch_us = (dispatch.value.npugraph_issue_ms * US_PER_MS if dispatch.present and dispatch.value.npugraph_issue_ms
+                           else graph.value / NS_PER_US if graph.found else None)
         h2d_startup_us = h2d.value / NS_PER_US if h2d.found else None
     case_digest = _compute_bundle_case_digest(
         parsed,
@@ -4336,6 +4557,7 @@ def _seal_step_kpis(
     )
     return StepKpiReceipt(
         step_span_ns=span_ns, idle_or_wait_ns=idle, step_l_star_ns=l_star_ns,
+        obs_wall=summary.obs_wall if summary is not None else EMPTY_SLOT,
         step_conservation_err_ns=summary.step_conservation_err_ns if summary else 0,
         waterfall_residual_ns=Metric.unobserved(), allocated_dies=allocated, used_dies=used,
         exposed_cube_ns=exposed["cube"], exposed_vector_ns=exposed["vector"], exposed_hbm_ns=exposed["hbm"],
@@ -4440,7 +4662,7 @@ def _assemble_export_bundle(
     gap_radar = _build_bundle_gap_radar(
         final_rows, rank_order, step_span_us=step_span_us, top_k_radar=top_k_radar,
     )
-    scen = _extract_scenario_meta(parsed, step_req, final_rows)
+    scen = _extract_scenario_meta(parsed, step_req, final_rows, speculative_method=_origin_speculative_method(eff_case))
     if origin is not None and not origin.memory.ledger.present:
         raise ModelingError("origin_resident_memory_ledger_required")
     mem_ledger, eff_handoff, sla_slack, sla_regime, macro_wall = _build_bundle_memory_and_sla(
@@ -4566,6 +4788,8 @@ def _assemble_export_bundle(
         schema=EXPORT_BUNDLE_V3_SCHEMA, kpi_receipt=EMPTY_SLOT if kpis is None else Slot.of(kpis), five_level_ladder=EMPTY_SLOT if five_level_ladder is None else Slot.of(five_level_ladder),
         origin_receipt_sha256=origin_sha,
         evaluated_origins=(origin,) if origin is not None else (),
+        replay_clocks=_origin_replay_clocks(step_eval) if isinstance(step_eval, OriginStepEvaluation) else None,
+        subgraph_conservation=origin.subgraph_conservation if origin is not None else EMPTY_SLOT,
         winner_origin_sha256=origin_sha,
         resolved_deployment_sha256=origin.resolved_deployment_sha256 if origin else "",
         workload_binding_sha256=origin.workload_binding_sha256 if origin else "",

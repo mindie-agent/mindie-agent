@@ -12,9 +12,12 @@
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.catalog.draft import draft_quant
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier1
 
@@ -33,13 +36,14 @@ MTP_PROPOSALS = 3
 )
 def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None:
     case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "layers": 16, "quant": quant, "dp": 1, "tp": 8, "ep": 8, "pp": 1,
         "prompt_tokens": PROMPT_TOKENS, "output_tokens": 48, "concurrency": batch,
         "spec_method": "mtp" if proposals else "none", "mtp_proposal_tokens": proposals,
         "graph_capture_mode": "decode_only_graph_capture",
     })
     query_tokens = 1 + proposals
-    result = api.evaluate_step(case, StepRequest("decode", query_tokens, PROMPT_TOKENS, batch, scope="model"))
+    result = api.evaluate_step(case, StepRequest("decode", query_tokens, PROMPT_TOKENS, batch, scope="model", admission_mode=_PROBE))
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
 
@@ -69,6 +73,7 @@ def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None
 
 def test_glm53_flash_mtp_draft_kv_is_bf16() -> None:
     case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "layers": 16, "quant": "w8a8", "dp": 1, "tp": 8, "ep": 8, "pp": 1,
         "prompt_tokens": PROMPT_TOKENS, "output_tokens": 48, "concurrency": 1,
         "spec_method": "mtp", "mtp_proposal_tokens": MTP_PROPOSALS,

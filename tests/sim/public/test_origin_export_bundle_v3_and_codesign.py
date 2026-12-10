@@ -22,6 +22,7 @@ from zipfile import ZipFile
 
 import pytest
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.contracts.wire import canonical_bytes, read_bench_plan, read_model_structure
 from mindie_agent.sim import api, export
 from mindie_agent.sim.export.html_report import export_html_workbench
@@ -62,12 +63,14 @@ from mindie_agent.sim.schema.scenario import DualTrackBoundSummary
 from mindie_agent.sim.schema.step import ReplayOptions, StepEvaluation, StepRequest
 from mindie_agent.sim.structure.native_projection import project_native_call_receipt
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
 def test_bug83_decodes_qwen3_on_9392():
-    case = api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1})
-    receipt = api.evaluate_origin(case, request=StepRequest("decode", tokens=1, context=2048))
+    case = api.compose_case("qwen3-8b", "Ascend910_9392", options={"admission_mode": _PROBE, "tp": 1})
+    receipt = api.evaluate_origin(case, request=StepRequest("decode", admission_mode=_PROBE, tokens=1, context=2048))
     bundle = receipt.bundle
     kpi = bundle.kpi_receipt.value
     assert bundle.schema == EXPORT_BUNDLE_V3_SCHEMA
@@ -83,9 +86,9 @@ def test_bug83_decodes_qwen3_on_9392():
 
 def test_rank_zero_replay_uses_all_tensor_parallel_dies():
     case = parse_case(api.compose_case(
-        "qwen3-8b", "A3", options={"tp": 4, "dp": 1, "num_devices": 4, "layers": 1, "feature_track": "eager"},
+        "qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 4, "dp": 1, "num_devices": 4, "layers": 1, "feature_track": "eager"},
     ))
-    request = StepRequest("decode", tokens=1, context=128)
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128)
     spine, environment, _, plan = compile_origin_step(case, request)
     evaluated = evaluate_origin_step(spine, plan, request, ReplayOptions())
     step = project_origin_step(case, request, environment, plan, evaluated, rewritten=plan,
@@ -104,8 +107,8 @@ def test_rank_zero_replay_uses_all_tensor_parallel_dies():
 
 
 def test_mr5_publishes_the_evaluated_abi_capture_pipeline_and_host_rows(monkeypatch, tmp_path):
-    case = parse_case(api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1}))
-    request = StepRequest("decode", tokens=1, context=2048)
+    case = parse_case(api.compose_case("qwen3-8b", "Ascend910_9392", options={"admission_mode": _PROBE, "tp": 1, "layers": 1}))
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=2048)
     spine, environment, _, plan = compile_origin_step(case, request)
     evaluated = evaluate_origin_step(spine, plan, request, ReplayOptions())
     index, kernel = next((index, kernel) for index, kernel in enumerate(evaluated.kernels)
@@ -194,8 +197,8 @@ def test_mr5_publishes_the_evaluated_abi_capture_pipeline_and_host_rows(monkeypa
 
 
 def test_solution_projects_sealed_winner_with_no_live_spine(monkeypatch, tmp_path):
-    case = parse_case(api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 3}))
-    request = StepRequest("decode", tokens=1, context=2048, scope="model")
+    case = parse_case(api.compose_case("qwen3-8b", "Ascend910_9392", options={"admission_mode": _PROBE, "tp": 1, "layers": 3}))
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=2048, scope="model")
     spine, environment, _, plan = compile_origin_step(case, request)
     evaluated = evaluate_origin_step(spine, plan, request, ReplayOptions())
     step = project_origin_step(case, request, environment, plan, evaluated, rewritten=plan,
@@ -261,8 +264,8 @@ def test_solution_projects_sealed_winner_with_no_live_spine(monkeypatch, tmp_pat
 
 
 def test_structure_wire_and_index_preserve_denoise_geometry(monkeypatch):
-    case = api.compose_case("hunyuan-video-dit", "a5", options={"layers": 1})
-    geometry = {"phase": "denoise_step", "tokens": 32}
+    case = api.compose_case("hunyuan-video-dit", "a5", options={"admission_mode": _PROBE, "layers": 1})
+    geometry = {"phase": "denoise_step", "tokens": 32, "admission_mode": _PROBE}
 
     def forbidden(*args, **kwargs):
         pytest.fail("structure export evaluated the spine")
@@ -271,6 +274,8 @@ def test_structure_wire_and_index_preserve_denoise_geometry(monkeypatch):
     payload = export_structure(case, **geometry, native_evidence=True)
     assert read_model_structure(canonical_bytes(payload)).document.project() == payload
     assert payload["execution"]["phase"] == "denoise_step"
+    norm_rope = next(node for node in payload["nodes"] if node["op_id"] == "dit.l0.dual.qk_norm_rope")
+    assert norm_rope["recipe"] == norm_rope["family"] == "norm_rope_concat"
     assert {"native_calls", "source_calls", "resource_operators", "external_inputs",
             "subgraph_math_by_family"} <= payload.keys()
     assert {"contract", "values", "layer", "deps", "physical_work", "recipe", "operator",
@@ -286,7 +291,7 @@ def test_matrix_projects_embedding_without_cube_telemetry():
         seq_min=2048, seq_max=2048, anchor_ladder=(2048,), auto_physical_cliffs=False,
         parallel_arms=(ParallelArmSpec.create("tp1", dp=1, tp=1, ep=1, pp=1),),
     )
-    matrix = build_operator_matrix(spec)
+    matrix = build_operator_matrix(spec, admission_mode=_PROBE)
     embedding, = (row for row in matrix.rows if row.family == "embedding")
     assert embedding.hbm_total_bytes > 0
     assert embedding.nominal_theo_us > 0

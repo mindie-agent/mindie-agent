@@ -33,16 +33,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TypedDict
 
-from mindie_agent.sim.schema.json_wire import is_wire_null
-from mindie_agent.sim.schema.json_wire import wire_required_integer
-from mindie_agent.sim.schema.json_wire import wire_array, wire_integer
-from mindie_agent.sim.ir.total_values import JsonValue
-from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.catalog import implementation_evidence as evidence
 from mindie_agent.sim.catalog.config import _int
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
 from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
+from mindie_agent.sim.ir.total_values import JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    wire_array,
+    wire_integer,
+    wire_required_integer,
+)
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -606,12 +608,15 @@ def _standard_qwen_window(
 
 def _standard_qwen_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     """Plans for standard dense and MoE GQA bodies using structural HF predicates."""
+    from .glm import GQA_WITH_QKV_BIAS
+
     hidden = wire_required_integer(c, "hidden_size")
     layers = wire_required_integer(c, "num_hidden_layers")
     heads = _int(c, "num_attention_heads")
     kv_heads = _int(c, "num_key_value_heads", heads)
     modern = _has_modern_standard_gqa_schema(c)
     legacy_shared_moe = _int(c, "num_experts") > 0 and not modern
+    architecture = GQA_WITH_QKV_BIAS if c.get("qkv_bias") is True else "gqa"
     head_dim = _standard_qwen_head_dim(
         c, legacy_shared_moe=legacy_shared_moe, hidden=hidden, heads=heads,
     ) if heads else 0
@@ -686,7 +691,7 @@ def _standard_qwen_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
             raise ModelingError(
                 f"model_config_qwen_gqa_group_not_integral:{heads}%{kv_heads}")
         plans.append(LayerPlan(
-            index=index, attention="gqa", architecture="gqa",
+            index=index, attention="gqa", architecture=architecture,
             num_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
             qk_rope_head_dim=rope_dim, qk_nope_head_dim=nope_dim,
             qk_norm=qk_norm, window=windows[index],
@@ -715,20 +720,20 @@ def _standard_qwen_gaps(c: Mapping[str, JsonValue]) -> tuple[str, ...]:
     legacy_shared_moe = _int(c, "num_experts") > 0 and not modern
     issues = list(_standard_qwen_window(c, layers)[2])
     issues.extend(_standard_qwen_ffn_config(c, legacy_shared_moe=legacy_shared_moe)[1])
-    if not modern:
-        if bool(c.get("qkv_bias", True)):
-            issues.append("qkv_bias_unmodeled")
-        if legacy_shared_moe and c.get("head_dim") is not None:
-            try:
-                declared = wire_integer(c["head_dim"], "invalid_head_dim")
-            except (TypeError, ValueError):
-                issues.append("head_dim_invalid")
-            else:
-                derived = hidden // heads if heads and hidden % heads == 0 else 0
-                if declared != derived:
-                    issues.append(
-                        f"head_dim_ignored_by_legacy_shared_moe_source:{declared}!={derived}")
-    elif bool(c.get("attention_bias", False)):
+    if "qkv_bias" not in c and not modern:
+        issues.append("qkv_bias_unmodeled")
+    if legacy_shared_moe and c.get("head_dim") is not None:
+        try:
+            declared = wire_integer(c["head_dim"], "invalid_head_dim")
+        except (TypeError, ValueError):
+            issues.append("head_dim_invalid")
+        else:
+            derived = hidden // heads if heads and hidden % heads == 0 else 0
+            if declared != derived:
+                issues.append(
+                    f"head_dim_ignored_by_legacy_shared_moe_source:{declared}!={derived}")
+    attention_bias = bool(c["attention_bias"]) if "attention_bias" in c else False
+    if attention_bias:
         issues.append("attention_bias_unmodeled")
     activation = str(c.get("hidden_act", "silu"))
     if activation != "silu":

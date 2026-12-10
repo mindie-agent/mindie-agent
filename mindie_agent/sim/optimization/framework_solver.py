@@ -36,8 +36,17 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 from mindie_agent.core import platform
 from mindie_agent.core.dfx_progress import _current_rss_mb
 from mindie_agent.core.observability import record_degraded
+from mindie_agent.sim.catalog.subgraph_obligations import (
+    project_frozen_subgraph_demand,
+    project_subgraph_demand,
+)
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import OccurrenceKey, ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import (
+    OccurrenceKey,
+    PortName,
+    ResolvedAbiCapability,
+    ResolvedHardwareEnv,
+)
 from mindie_agent.sim.ir.ceiling_ir import CandidateScore, PlanOptimizerCallback
 from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, TensorPortContract
 from mindie_agent.sim.ir.leaf_program import (
@@ -47,6 +56,7 @@ from mindie_agent.sim.ir.leaf_program import (
 )
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import (
+    OutputAddressRunBinding,
     PhysicalKernelOp,
     PhysicalKernelPlan,
     SealedRegionProgram,
@@ -1880,11 +1890,19 @@ def contract_physical_region(
     anchor_id = anchor.occurrence_key[-1]
     renamed = tuple((key, port.port_name if key[0] == anchor_id else layout.name)
                     for key, layout, port in outgoing)
+    original_runs = {
+        (member.occurrence_key[-1], binding.port.value): binding.runs
+        for member in members for binding in member.output_address_runs
+    }
     output_ports = tuple(replace(port, port_name=name) for (_, _, port), (_, name) in zip(
         outgoing, renamed, strict=True
     ))
     inputs = tuple(
-        (layout, replace(port, port_name=f"{kernel.occurrence_key[-1]}:{port.port_name}"))
+        (layout, replace(
+            port, port_name=f"{kernel.occurrence_key[-1]}:{port.port_name}",
+            scales=replace(port.scales, bound_port=f"{kernel.occurrence_key[-1]}:{port.scales.bound_port}")
+            if port.scales.bound_port else port.scales,
+        ))
         for kernel in members for layout, port in zip(kernel.inputs, kernel.input_ports, strict=True)
         if port.producer_op_id not in ids
     )
@@ -1893,11 +1911,22 @@ def contract_physical_region(
     source_ids = tuple(dict.fromkeys((
         atom for kernel in members for atom in kernel.source_logical_ids
     ), True))
+    declared_work = ResourceWorkTerms(
+        aic_flops=tuple(term for member in members for term in member.declared_work.aic_flops),
+        aiv_ops=sum(member.declared_work.total_aiv_ops for member in members),
+    )
     kernel = replace(
         anchor, family=_REGION_FAMILY, abi_binding=abi, source_logical_ids=source_ids,
         inputs=tuple(layout for layout, _ in inputs), input_ports=tuple(port for _, port in inputs),
         outputs=tuple(layout for _, layout, _ in outgoing), output_ports=output_ports,
-        workspace_bytes=max(kernel.workspace_bytes for kernel in members), declared_work=ResourceWorkTerms(),
+        output_address_runs=tuple(
+            OutputAddressRunBinding(PortName(name), original_runs[key])
+            for key, name in renamed if key in original_runs
+        ),
+        region_members=tuple(members),
+        floating_transpose_precision=EMPTY_SLOT,
+        workspace_bytes=max(kernel.workspace_bytes for kernel in members), declared_work=declared_work,
+        implicit_weight_scale_bytes=sum(member.implicit_weight_scale_bytes for member in members),
         data_deps=tuple(dict.fromkeys((dep for kernel in members for dep in kernel.data_deps if dep not in ids), True)),
         control_deps=tuple(dict.fromkeys((dep for kernel in members for dep in kernel.control_deps if dep not in ids), True)),
         feature_lineage_ids=tuple(dict.fromkeys((flag for kernel in members for flag in kernel.feature_lineage_ids), True)),
@@ -1979,11 +2008,31 @@ def apply_physical_contractions(
                       if key in covered and key not in by_member}
     sealed_regions.update(regions)
     by_rank = tuple(ranks)
+    lineage = {key: item.kernel.occurrence_key for key, item in by_member.items()}
+    output_remap = {(member.occurrence_key, name): target
+                    for item in contractions for (op_id, name), target in item.ports
+                    for member in item.members if member.occurrence_key[-1] == op_id}
+    demand = project_subgraph_demand(
+        plan.subgraph_demand, plan.kernels_by_rank, by_rank,
+        lineage_remap=lineage, output_remap=output_remap,
+    )
+    frozen = project_frozen_subgraph_demand(
+        plan.pre_contraction_demand, plan.kernels_by_rank, by_rank, lineage_remap=lineage, output_remap=output_remap,
+    )
     envelope = plan.execution_envelope
     if envelope.present:
-        envelope = Slot.of(envelope.value.with_port_bindings(plan.logical_graph_sha256, executable_port_bindings(by_rank)))
+        bound = envelope.value.with_port_bindings(plan.logical_graph_sha256, executable_port_bindings(by_rank))
+        envelope = Slot.of(replace(
+            bound, subgraph_demand_sha256=demand.value.ledger_sha256 if demand.present else "",
+            pre_contraction_demand_sha256=frozen.value.ledger_sha256 if frozen.present else "",
+        ))
     updated = replace(
         plan, kernels_by_rank=by_rank, execution_envelope=envelope,
+        subgraph_demand=demand, pre_contraction_demand=frozen,
+        structural_aliases=tuple(replace(
+            witness, producer=lineage.get(witness.producer) or witness.producer,
+            producer_port=output_remap.get((witness.producer, witness.producer_port)) or witness.producer_port,
+        ) for witness in plan.structural_aliases),
         sealed_leaf_programs=tuple((key, program) for key, program in plan.sealed_leaf_programs
                                    if key in covered and key not in by_member),
         sealed_region_programs=tuple(sealed_regions.items()),

@@ -13,6 +13,7 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import FabricPortKey
@@ -35,11 +36,14 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import NS_PER_MS, StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
 def _case(*, tp: int, dp: int):
     return api.compose_case("qwen3-8b", "a5", options={
+        "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": 4, "output_tokens": 2,
         "tp": tp, "dp": dp, "num_devices": tp * dp,
     })
@@ -179,7 +183,7 @@ def priced_step():
     case = _case(tp=1, dp=2)
     view = RequestView("request", 4, 0, True, "prefill")
     priced = CanonicalOriginSpine._evaluate_sla_step(
-        case, StepRequest("prefill", 4, 0, scope="model", requests=(view,)),
+        case, StepRequest("prefill", 4, 0, admission_mode=_PROBE, scope="model", requests=(view,)),
     )
     span_ns = 100 * NS_PER_MS
     extra_wait_ns = span_ns - priced.summary.step_span_ns

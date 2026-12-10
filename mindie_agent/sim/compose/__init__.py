@@ -35,9 +35,16 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard, TypeVar
 
+from mindie_agent.contracts.ir.spine import LinearShardingRole
+from mindie_agent.contracts.stage_e_admission import (
+    SimulationAdmissionMode,
+    StackReleasePin,
+    is_supported_effective_quant_class,
+)
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.ascend import (
     ASCEND_TOPOLOGY_PRESETS,
@@ -51,6 +58,8 @@ from mindie_agent.sim.catalog.draft_spec import (
     normalize_speculative_method,
     validate_fia_speculative_tokens,
 )
+from mindie_agent.sim.catalog.loading import normalize_model
+from mindie_agent.sim.catalog.quant import resolve_auto_va_quant
 from mindie_agent.sim.compose import bindings as _bindings
 from mindie_agent.sim.compose import inputs as _inputs
 from mindie_agent.sim.compose import operator_defaults as _operator_defaults
@@ -79,12 +88,16 @@ from mindie_agent.sim.compose.inputs import (
     prepare_speculation,
     resolve_checkpoint_quant_map,
     resolve_hardware_sku,
+    scope_composed_text_model,
     synthetic_checkpoint_quant_map,
+    validate_plane1_executable_model,
 )
 from mindie_agent.sim.compose.runtime import (
     PIECEWISE_CAPTURE_BASE_KEYS,
     _bind_case_contracts,
+    _effective_stack_sp,
     _resolve_stack_plans,
+    _sequence_parallel_topology,
     _supports_sequence_parallel,
     apply_arch_weight_nz_policy,
     bind_sku_host_dma_rates,
@@ -102,26 +115,33 @@ from mindie_agent.sim.compose.runtime import (
     sync_moe_route_on_runtime,
     va_recommended_config,
 )
-from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+from mindie_agent.sim.hub.abi_resolver import mqsmla_heads_supported, resolve_abi_registry
 from mindie_agent.sim.ir.linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.schema.case import (
+    PROVIDER_DECLARATION_FIELDS,
     SpeculativeAcceptanceSource,
     validate_speculative_acceptance,
 )
-from mindie_agent.sim.schema.common import ModelingError, validate_expert_partition
+from mindie_agent.sim.schema.common import (
+    ModelingError,
+    UnmodeledCapabilityError,
+    validate_expert_partition,
+)
 from mindie_agent.sim.schema.hardware import Hardware as Hardware
 from mindie_agent.sim.schema.hardware_links import _collective_protocols
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     normalize_json_object,
     project_json,
+    wire_integer,
     wire_mapping,
 )
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.parallel import (
     ParallelSpec,
     right_padded_sequence_parallel,
-    validate_right_padded_sequence_parallel,
 )
 from mindie_agent.sim.schema.scenario import validate_deployment_mode
 from mindie_agent.sim.schema.stack import (
@@ -133,6 +153,7 @@ from mindie_agent.sim.schema.stack import (
     StackRuntimePolicy,
     StackTrack,
     StackValue,
+    compute_model_checkpoint_fingerprint,
     stack_runtime_policy,
 )
 
@@ -149,6 +170,7 @@ if TYPE_CHECKING:
         StackLoweringPlan,
         WorkloadDomain,
         WorkUnitKind,
+        _AttachCompanion,
         _RecommendConfig,
     )
 
@@ -214,6 +236,7 @@ class _ModelOptions(TypedDict):
     n_routed_experts: int | None
     num_experts_per_tok: int | None
     promote_dense_to_moe: bool
+    language_model_only: bool
 
 
 class _MtpOptions(TypedDict):
@@ -221,6 +244,17 @@ class _MtpOptions(TypedDict):
     mtp_acceptance_length: float | None
     observed_acceptance_length: float | None
     spec_method: str | None
+    draft_model: str | None
+
+
+class _AttachSelectedCompanion(Protocol):
+    def __call__(
+        self, model: ModelSpec, method: str, *, hw_family: str, tp: int, proposals: int, draft_model: Slot[str],
+    ) -> ModelSpec: ...
+
+
+def _accepts_draft_model(attach: _AttachCompanion) -> TypeGuard[_AttachSelectedCompanion]:
+    return "draft_model" in signature(attach).parameters
 
 
 class _ScenarioOptions(TypedDict):
@@ -241,13 +275,15 @@ class _ScenarioOptions(TypedDict):
 class _PolicyOptions(TypedDict):
     sp: bool | None
     enable_torch_compile: bool | None
-    multistream_overlap_shared_expert: bool | None
+    multistream_overlap_shared_expert: Override[bool]
     engram_cpu_offload: bool | None
     enable_shared_expert_dp: bool | None
     enable_flashcomm1: bool | None
     enable_fused_mc2: int | None
     enable_prefill_mc2: bool | None
     enable_force_eplb: bool | None
+    enable_mlapo: bool | None
+    mix_placement: bool | None
 
 
 class _RuntimeOptions(TypedDict):
@@ -276,12 +312,16 @@ class _CpOptions(TypedDict):
 
 class _StackOptions(TypedDict):
     runtime_stack: _StackInput | None
+    stack_version: str | None
     optimizations: Sequence[str]
     exclude_optimizations: Sequence[str]
     _stack_phase: str | None
     diffusion_options: Mapping[str, _CaseValue] | None
     sparse_kv_offload: bool | Mapping[str, _CaseValue] | None
+    pd_kv_transfer: Mapping[str, _CaseValue] | None
     scoped_tp_config: Mapping[str, _CaseValue] | None
+    installed_providers: Sequence[str] | None
+    config_package_evidence: Mapping[str, bool] | None
 
 
 class _ComposeOptions(
@@ -307,6 +347,7 @@ class _ComposeOptions(
     deployment: str | None
     deployment_mode: str | None
     role: str | None
+    admission_mode: SimulationAdmissionMode
 
 
 class FeatureTrackComposeOptions(TypedDict, total=False):
@@ -339,10 +380,12 @@ class FeatureTrackComposeOptions(TypedDict, total=False):
     homogeneous_graph_reuse: str
     optimizations: Sequence[str]
     exclude_optimizations: Sequence[str]
+    installed_providers: Sequence[str] | None
+    config_package_evidence: Mapping[str, bool] | None
 
 
 class _Domain2Policy(TypedDict):
-    mso: bool
+    mso: Override[bool]
     engram_offload: bool
     enable_shared_expert_dp: bool
     enable_flashcomm1: bool | None
@@ -653,7 +696,7 @@ def _materialize_machine(
 
 
 _KPOOL_ALLOWED_INDEXER_KV_DTYPES = frozenset({
-    "auto", "bf16", "fp8", "fp8_e4m3",
+    "auto", "bf16", "fp8", "fp8_e4m3", "int8",
 })
 
 
@@ -685,11 +728,13 @@ def _apply_cache_dtype_overrides(
             return model_spec
         cur_kv = _canonicalize_cache_dtype(model_spec.quant.value.kv_dtype) or model_spec.quant.value.kv_dtype
         cur_idx = _canonicalize_cache_dtype(model_spec.quant.value.index_dtype) or model_spec.quant.value.index_dtype
-        if has_kpool and cur_idx not in {"bf16", "fp8", "fp8_e4m3"}:
+        if has_kpool and cur_idx not in {"bf16", "fp8", "fp8_e4m3", "int8"}:
             raise ModelingError(f"kpool_indexer_kv_dtype_unsupported:{cur_idx}")
         cur_scale = model_spec.quant.value.index_scale_dtype
         if has_kpool and cur_idx in {"fp8", "fp8_e4m3"} and str(cur_scale or "") in {"", "none"}:
             cur_scale = "fp32"
+        elif has_kpool and cur_idx == "int8" and str(cur_scale or "") in {"", "none"}:
+            cur_scale = "fp16"
         if (cur_kv != model_spec.quant.value.kv_dtype
                 or cur_idx != model_spec.quant.value.index_dtype
                 or cur_scale != model_spec.quant.value.index_scale_dtype
@@ -728,7 +773,7 @@ def _apply_cache_dtype_overrides(
         resolved_idx = _canonicalize_cache_dtype(quant.index_dtype) or act
     else:
         resolved_idx = idx_raw
-    if has_kpool and str(resolved_idx).strip().lower() not in {"bf16", "fp8", "fp8_e4m3"}:
+    if has_kpool and str(resolved_idx).strip().lower() not in {"bf16", "fp8", "fp8_e4m3", "int8"}:
         raise ModelingError(f"kpool_indexer_kv_dtype_unsupported:{resolved_idx}")
     if kv_raw not in {None, "", "auto", "turboquant_4bit_nc"}:
         dtype_bytes(resolved_kv)
@@ -748,6 +793,10 @@ def _apply_cache_dtype_overrides(
             # Upstream ``glm5next/kv_cache.py:117`` & ``indexer_kpool.py:1039``:
             # GLM KPool FP8 cache requires one FP32 per-pool scale.
             resolved_scale = "fp32"
+        elif idx_norm == "int8":
+            # Upstream ``indexer_kpool.py`` & silicon ``PoolKeyIndexer`` INT8 mode:
+            # per-vector FP16 descale plane alongside INT8 pooled keys.
+            resolved_scale = "fp16"
         elif idx_norm == "bf16":
             resolved_scale = "none"
 
@@ -1088,6 +1137,7 @@ def _resolve_shipping_mlapo_and_collective(
     norm_role: str | None,
     pcp: int,
     runtime_policy: StackRuntimePolicy,
+    enable_mlapo: bool | None = None,
 ) -> tuple[bool, _CaseValue]:
     """Resolve shipping MLAPO eligibility via canonical M1 predicate & structural collective policy."""
     collective = runtime_policy.collective_policy
@@ -1097,9 +1147,11 @@ def _resolve_shipping_mlapo_and_collective(
         and "mla_prolog_fusion" not in exclude_set
         and norm_role != "pd_prefill"
         and int(pcp) == 1
-        and prof.get("mla_prolog_enabled") is not False
+        and (enable_mlapo if enable_mlapo is not None else prof.get("mla_prolog_enabled") is not False)
         and _model_mla_prolog_eligible(
-            model_spec, arch=arch, pcp=int(pcp), enable_mlapo=True, role=norm_role, runtime_policy=runtime_policy,
+            model_spec, arch=arch, pcp=int(pcp),
+            enable_mlapo=True if enable_mlapo is None else bool(enable_mlapo),
+            role=norm_role, runtime_policy=runtime_policy,
         )
     )
     collective_policy = (
@@ -1112,6 +1164,49 @@ def _resolve_shipping_mlapo_and_collective(
         else None
     )
     return mlapo_active, collective_policy
+
+
+def _resolve_domain2_moe_route(
+    model_spec: ModelSpec, axes: Mapping[str, int], *, arch: str, production: bool,
+    raw_eager: bool, allow_shipping_workarounds: bool, excluded: bool, enable_fused_mc2: int | None,
+    prof_fused_mc2: _CaseValue, resolved_mso: bool, mso_src: str, resolved_se_dp: bool,
+) -> tuple[int | None, bool, str, dict[str, JsonValue]]:
+    use_prof_fused_mc2 = (
+        production and prof_fused_mc2 is not None
+        and (allow_shipping_workarounds or _integer(prof_fused_mc2) != 0)
+    )
+    resolved_fused_mc2 = (
+        None if raw_eager else
+        int(enable_fused_mc2) if enable_fused_mc2 is not None else
+        None if excluded else
+        _integer(prof_fused_mc2) if use_prof_fused_mc2 else None
+    )
+    # Hardware eligibility is shared by A3 and A5. The catalog still owns
+    # model-specific shared-expert and multi-stream constraints.
+    route_arch = "" if arch in {"a3", "a5"} else arch
+    eligible_mc2 = axes["ep"] > 1 and (
+        model_spec.num_experts > 0 or any(layer.ffn == "moe" for layer in model_spec.layer_plans)
+    )
+    moe_route = resolve_moe_route_policy(
+        arch=route_arch,
+        model=model_spec,
+        requested_fused_mc2=Slot.of(resolved_fused_mc2) if resolved_fused_mc2 is not None else EMPTY_SLOT,
+        requested_mso=resolved_mso,
+        tp=axes["tp"],
+        enable_shared_expert_dp=resolved_se_dp,
+        strict_level3=(not raw_eager and enable_fused_mc2 == 3),
+    )
+    if resolved_fused_mc2 and resolved_fused_mc2 > 0 and not eligible_mc2:
+        moe_route["effective_enable_fused_mc2"] = 0
+        moe_route["megamoe_shared_expert_fusion"] = False
+        moe_route["shared_fusion_disabled_reason"] = "fused_mc2_requires_moe_and_ep_gt_1"
+    effective_fused_mc2 = moe_route["effective_enable_fused_mc2"]
+    resolved_fused_mc2 = effective_fused_mc2 if isinstance(effective_fused_mc2, int) else None
+    if moe_route["mutex_disabled_mso"]:
+        resolved_mso, mso_src = False, "disabled_by_fused_mc2_mutex"
+    else:
+        resolved_mso = bool(moe_route["effective_multistream_overlap_shared_expert"])
+    return resolved_fused_mc2, resolved_mso, mso_src, moe_route
 
 
 def _resolve_domain2_policy(
@@ -1127,18 +1222,14 @@ def _resolve_domain2_policy(
     sp: bool | None,
     graph_capture_mode: str | None,
     enable_torch_compile: bool | None,
-    multistream_overlap_shared_expert: bool | None,
+    multistream_overlap_shared_expert: Override[bool],
     engram_cpu_offload: bool | None,
     enable_shared_expert_dp: bool | None,
     enable_flashcomm1: bool | None,
-    enable_fused_mc2: int | None,
-    enable_prefill_mc2: bool | None,
-    mtp_tokens: int,
-    mtp_source: str,
-    exclude_set: frozenset[str],
-    notes: list[_CaseRecord],
-    runtime_policy: StackRuntimePolicy | None = None,
-    canonical_track: str = "shipping",
+    enable_fused_mc2: int | None, enable_prefill_mc2: bool | None,
+    enable_mlapo: bool | None = None, mix_placement: bool | None = None,
+    mtp_tokens: int, mtp_source: str, exclude_set: frozenset[str], notes: list[_CaseRecord],
+    runtime_policy: StackRuntimePolicy | None = None, canonical_track: str = "shipping",
     norm_role: str | None = None,
 ) -> _Domain2Policy:
     """Resolve Domain-2 model-intrinsic offload & production stack features (opt-out only)."""
@@ -1146,18 +1237,20 @@ def _resolve_domain2_policy(
     prof = va_profile or {}
     prof_flags = _optional_record(prof.get("tutorial_flags"), "tutorial_flags")
     arch = _arch_key(sku) if hardware_backend == "ascend" else ""
-    allow_shipping_workarounds = canonical_track in {"shipping", "proposed"}
     explicit_sp_flag = (sp is not None) or (enable_flashcomm1 is not None)
-    eff_sp = bool(enable_flashcomm1) if sp is None and enable_flashcomm1 is not None else sp
+    eff_sp = enable_flashcomm1 if sp is None else sp
+    if axes["tp"] == 1 and enable_flashcomm1:
+        eff_sp = False
     architectural_sp = (
         raw_eager and axes["pcp"] > 1 and axes["tp"] > 1
         and any(plan.attention == "kda" for plan in model_spec.layer_plans)
     )
 
     resolved_mso, mso_src = _resolve_bool_feature(
-        raw_eager=raw_eager, explicit=multistream_overlap_shared_expert,
+        raw_eager=raw_eager,
+        explicit=multistream_overlap_shared_expert.value if multistream_overlap_shared_expert.specified else None,
         excluded="shared_expert_multistream_overlap" in exclude_set,
-        profile_on=bool(production and axes["ep"] > 1 and prof.get("multistream_overlap_shared_expert", False)),
+        profile_on=bool(production and axes["ep"] > 1 and prof.get("multistream_overlap_shared_expert", False) and not mix_placement),
     )
     resolved_engram, engram_src = _resolve_bool_feature(
         raw_eager=raw_eager, explicit=engram_cpu_offload,
@@ -1174,32 +1267,13 @@ def _resolve_domain2_policy(
         None if "sequence_parallel" in exclude_set else
         bool(prof_flags["enable_flashcomm1"]) if (production and "enable_flashcomm1" in prof_flags) else None
     )
-    prof_fused_mc2 = prof_flags.get("enable_fused_mc2")
-    use_prof_fused_mc2 = (
-        production and prof_fused_mc2 is not None
-        and (allow_shipping_workarounds or _integer(prof_fused_mc2) != 0)
+    resolved_fused_mc2, resolved_mso, mso_src, moe_route = _resolve_domain2_moe_route(
+        model_spec, axes, arch=arch, production=production, raw_eager=raw_eager,
+        allow_shipping_workarounds=canonical_track in {"shipping", "proposed"},
+        excluded="cann_megamoe_fusion" in exclude_set, enable_fused_mc2=enable_fused_mc2,
+        prof_fused_mc2=prof_flags.get("enable_fused_mc2"), resolved_mso=resolved_mso,
+        mso_src=mso_src, resolved_se_dp=resolved_se_dp,
     )
-    resolved_fused_mc2 = (
-        None if raw_eager else
-        int(enable_fused_mc2) if enable_fused_mc2 is not None else
-        None if "cann_megamoe_fusion" in exclude_set else
-        _integer(prof_fused_mc2) if use_prof_fused_mc2 else None
-    )
-    moe_route = resolve_moe_route_policy(
-        arch=arch,
-        model=model_spec,
-        requested_fused_mc2=Slot.of(resolved_fused_mc2) if resolved_fused_mc2 is not None else EMPTY_SLOT,
-        requested_mso=resolved_mso,
-        tp=int(axes.get("tp", 1)),
-        enable_shared_expert_dp=resolved_se_dp,
-        strict_level3=(not raw_eager and enable_fused_mc2 == 3),
-    )
-    effective_fused_mc2 = moe_route["effective_enable_fused_mc2"]
-    resolved_fused_mc2 = effective_fused_mc2 if isinstance(effective_fused_mc2, int) else None
-    if moe_route["mutex_disabled_mso"]:
-        resolved_mso, mso_src = False, "disabled_by_fused_mc2_mutex"
-    else:
-        resolved_mso = bool(moe_route["effective_multistream_overlap_shared_expert"])
     resolved_prefill_mc2 = (
         None if raw_eager else
         bool(enable_prefill_mc2) if enable_prefill_mc2 is not None else
@@ -1246,6 +1320,7 @@ def _resolve_domain2_policy(
         production=production, arch=arch, model_spec=model_spec, prof=prof,
         exclude_set=exclude_set, norm_role=norm_role,
         pcp=int(axes.get("pcp", 1)), runtime_policy=runtime_policy,
+        enable_mlapo=enable_mlapo,
     )
     policy: _CaseRecord = {
         "backend": hardware_backend, "production": bool(production),
@@ -1266,8 +1341,12 @@ def _resolve_domain2_policy(
         "profile": str(prof.get("model", "")) if va_profile else "",
         "priority": "raw_eager > explicit caller > exclude_optimizations > documented profile > structural defaults",
     }
+    publish_mso = (
+        resolved_mso or multistream_overlap_shared_expert == Override.of(False)
+        or "shared_expert_multistream_overlap" in exclude_set or bool(mix_placement)
+    )
     return {
-        "mso": resolved_mso, "engram_offload": resolved_engram,
+        "mso": Override.of(resolved_mso) if publish_mso else Override(), "engram_offload": resolved_engram,
         "enable_shared_expert_dp": resolved_se_dp,
         "enable_flashcomm1": resolved_flashcomm1, "enable_fused_mc2": resolved_fused_mc2,
         "enable_prefill_mc2": resolved_prefill_mc2,
@@ -1344,6 +1423,7 @@ def _finalize_stack_runtime_policy(
     norm_role: str | None,
     prior_kernels: Mapping[str, set[str]],
     stack_id: str,
+    enable_mlapo: bool | None = None,
 ) -> None:
     """Enforce MoE/weight-NZ/collective invariants, finalize compilation spine, and sync policy."""
     if ascend_backend and not raw_eager:
@@ -1387,6 +1467,7 @@ def _finalize_stack_runtime_policy(
         not raw_eager
         and norm_role != "pd_prefill"
         and int(axes.get("pcp", 1)) == 1
+        and enable_mlapo is not False
         and "mla_prolog" in lowerings_final
     )
     runtime_meta["execution_policy"] = policy
@@ -1466,13 +1547,15 @@ def _apply_language_stack_runtime_options(
         ("enable_shared_expert_dp", policy_options["enable_shared_expert_dp"]),
         ("enable_npugraph_ex", runtime_options["enable_npugraph_ex"]),
         ("enable_force_eplb", policy_options["enable_force_eplb"]),
+        ("enable_mlapo", policy_options["enable_mlapo"]),
+        ("mix_placement", policy_options["mix_placement"]),
         ("enable_pcp_o_proj_weight_sharding", runtime_options["enable_pcp_o_proj_weight_sharding"]),
         ("enable_sfa_dcp_sharded_indexer", runtime_options["enable_sfa_dcp_sharded_indexer"]),
         ("dcp_q_replicate", runtime_options["dcp_q_replicate"]),
     ):
         if value is not None:
-            if flag == "enable_force_eplb" and not isinstance(value, bool):
-                raise ModelingError(f"enable_force_eplb_requires_bool:{value!r}")
+            if flag in {"enable_force_eplb", "enable_mlapo", "mix_placement"} and not isinstance(value, bool):
+                raise ModelingError(f"{flag}_requires_bool:{value!r}")
             requested_options[flag] = bool(value)
     if runtime_options["moe_comm_mode"] is not None:
         requested_options["moe_comm_mode"] = runtime_options["moe_comm_mode"]
@@ -1480,8 +1563,11 @@ def _apply_language_stack_runtime_options(
     enable_fused_mc2 = policy_options["enable_fused_mc2"]
     if enable_fused_mc2 is not None:
         requested_options["enable_fused_mc2"] = int(enable_fused_mc2)
-    if policy_options.get("multistream_overlap_shared_expert") is not None:
-        requested_options["multistream_overlap_shared_expert"] = bool(policy_options["multistream_overlap_shared_expert"])
+    mso = policy_options["multistream_overlap_shared_expert"]
+    if mso.specified:
+        requested_options["multistream_overlap_shared_expert"] = mso.value
+    elif policy_options["mix_placement"] is True:
+        requested_options["multistream_overlap_shared_expert"] = False
     if policy_options.get("engram_cpu_offload") is not None:
         requested_options["engram_cpu_offload"] = bool(policy_options["engram_cpu_offload"])
 
@@ -1528,6 +1614,12 @@ def _prepare_stack_binding(
         else (str(stack_phase).strip().lower() if stack_phase else ("prefill" if eff_role == "pd_prefill" else "decode"))
     )
     req_opts: _CaseRecord = {}
+    if stack_options["stack_version"] is not None:
+        req_opts["stack_version"] = stack_options["stack_version"]
+    if stack_options["installed_providers"] is not None:
+        req_opts["installed_providers"] = list(stack_options["installed_providers"])
+    if stack_options["config_package_evidence"] is not None:
+        req_opts["config_package_evidence"] = dict(stack_options["config_package_evidence"])
     if workload_domain == "diffusion":
         diffusion = stack_options["diffusion_options"]
         if diffusion is not None:
@@ -1569,10 +1661,13 @@ def _prepare_stack_binding(
         if mtp_tokens > 0 and mtp_acceptance_length is not None:
             req_opts["mtp_acceptance_length"] = float(mtp_acceptance_length)
         _apply_language_stack_runtime_options(req_opts, runtime_options, policy_options, scenario_options)
-        if stack_options["sparse_kv_offload"] is not None:
-            req_opts["sparse_kv_offload"] = stack_options["sparse_kv_offload"]
-        if stack_options["scoped_tp_config"] is not None:
-            req_opts["scoped_tp_config"] = dict(stack_options["scoped_tp_config"])
+        if (sparse_opt := stack_options["sparse_kv_offload"]) is not None:
+            req_opts["sparse_kv_offload"] = sparse_opt
+        if (pd_opt := stack_options["pd_kv_transfer"]) is not None:
+            req_opts["pd_kv_transfer"] = pd_opt
+        scoped_tp = stack_options["scoped_tp_config"]
+        if scoped_tp is not None:
+            req_opts["scoped_tp_config"] = dict(scoped_tp)
         if req_opts.get("enable_force_eplb"):
             req_opts["optimizations"] = tuple(sorted({*(stack_options.get("optimizations") or ()), "force_eplb"}))
         if target_quant_projection:
@@ -1580,10 +1675,19 @@ def _prepare_stack_binding(
         if runtime_options.get("spec_method"):
             req_opts["spec_method"] = str(runtime_options["spec_method"]).strip().lower()
 
+    requested = wire_mapping(project_json(req_opts), "stack_requested_options")
     resolved_opts = adapter.resolve_options(
         model_spec, hw_obj, parallel_obj, role=eff_role, track=adapter_track,
-        requested_options=wire_mapping(project_json(req_opts), "stack_requested_options"), field_origins={},
+        requested_options=requested, field_origins={},
     )
+    resolved_opts = _effective_stack_sp(resolved_opts, parallel_obj, requested)
+    effective = dict(resolved_opts.effective_mechanisms)
+    for key in PROVIDER_DECLARATION_FIELDS:
+        if key in effective:
+            req_opts[key] = (
+                _project_stack_record(effective[key], key) if key == "config_package_evidence"
+                else project_json(effective[key])
+            )
     proposal_count = mtp_tokens
     if mtp_tokens > 0:
         resolve_plans: _StackPlanResolver = _resolve_stack_plans
@@ -1630,15 +1734,37 @@ def _apply_stack_operator_defaults(
 ) -> None:
     from mindie_agent.sim.compose.operator_defaults import (
         DECLARATION_PHASE,
+        V41_A5_CACHE_FORMATS,
         apply_compose_v41_a5_defaults,
+        is_a5_v41_packed_cache_stack,
+        normalize_regions,
     )
     runtime_meta = _optional_record(runtime_dict.get("metadata"), "metadata")
     kernels = _optional_record(runtime_dict.get("kernels"), "kernels")
     lowerings = _optional_record(kernels.get("lowerings"), "lowerings")
+    arch = _arch_key(sku)
+    if (runtime_meta.get("deployment_role") != "pd_prefill"
+            and "mqsmla_attention" not in excluded_selectors
+            and is_a5_v41_packed_cache_stack(
+                backend=hardware_backend, arch=arch, layer_plans=model_spec.layer_plans,
+                activation_dtype=model_spec.activation_dtype, structural_override=v41_structural,
+            )):
+        cache_regions = normalize_regions(declared_field(model_spec.metadata, "cache_representations").value_or(JsonNull.NULL))
+        if cache_regions is None or cache_regions == normalize_regions(V41_A5_CACHE_FORMATS):
+            tp = axes["tp"]
+            for layer in model_spec.layer_plans:
+                heads = layer.num_heads // tp
+                if not mqsmla_heads_supported(heads):
+                    reason = f"mqsmla_local_q_heads={heads}:requires_n1_ge_64_aligned_16"
+                    raise UnmodeledCapabilityError(
+                        capability="mqsmla_attention", entry="compose_case", code="mqsmla_head_geometry_unsupported",
+                        message=reason, blockers=({"reason": reason},),
+                        minimal_replay_input={"soc_arch": "A5", "num_heads": layer.num_heads, "tp": tp},
+                    )
     apply_defaults: _ApplyOperatorDefaults = apply_compose_v41_a5_defaults
     stack_notes = apply_defaults(
         model_dict=model_dict, lowerings=lowerings, backend=hardware_backend,
-        arch=_arch_key(sku), layer_plans=model_spec.layer_plans,
+        arch=arch, layer_plans=model_spec.layer_plans,
         activation_dtype=model_spec.activation_dtype, tp=axes["tp"], cp=axes["dcp"],
         runtime_metadata=runtime_meta, structural_v41=v41_structural,
     )
@@ -1681,6 +1807,7 @@ def _apply_stack_and_lowerings(
     axes: Mapping[str, int],
     notes: list[_CaseRecord],
     _stack_phase: str | None,
+    enable_mlapo: bool | None = None,
 ) -> None:
     """[Cohesive-Pipeline] Apply documented profile lowerings, stack mechanisms, and compilation."""
     if diffusion_options is not None and workload_domain != "diffusion":
@@ -1791,6 +1918,7 @@ def _apply_stack_and_lowerings(
         va_recommended=va_recommended, mechanism_track_active=mechanism_track_active,
         sku=sku, model_spec=model_spec, axes=axes, norm_role=norm_role,
         prior_kernels=prior_kernels, tutorial_flags=tutorial_flags, stack_id=stack_id,
+        enable_mlapo=enable_mlapo,
     )
 
 
@@ -1828,9 +1956,11 @@ def _finalize_composed_case(
     rt = _record(case_dict["runtime"], "runtime")
     rt_meta = _record(rt["metadata"], "metadata")
     spine = _record(rt_meta["single_spine"], "single_spine")
-    scenario, quant, lowering = _bind_case_contracts(
-        decode_case(case_dict), spine, adapter, checkpoint,
-    )
+    bound_case = decode_case(case_dict)
+    # This declaration contains all model overrides. Use the same canonical
+    # layer schedule that prediction will use to seal the checkpoint identity.
+    final_model = normalize_model(bound_case.model)
+    scenario, quant, lowering = _bind_case_contracts(bound_case, spine, adapter, checkpoint)
     if scenario is None:
         raise ModelingError("single_spine_scenario_contract_required")
     sync_case_lowerings_from_plan(case_dict, lowering)
@@ -1872,7 +2002,11 @@ def _finalize_composed_case(
         quant_plan=quant, lowering_plan=lowering, scenario_contract=scenario,
         contract_inputs=_mapping(spine["contract_inputs"], "contract_inputs"),
     )
-    _record(rt["metadata"], "metadata")["single_spine"] = summary
+    _record(rt["metadata"], "metadata").update({
+        "single_spine": summary,
+        "model_checkpoint_fingerprint": compute_model_checkpoint_fingerprint(final_model),
+        "effective_quant_class": _stage_e_quant_class(final_model),
+    })
     return case_dict
 
 
@@ -1983,8 +2117,8 @@ def _build_runtime_dict(
     ):
         if flag_val is not None:
             runtime_dict[flag_name] = bool(flag_val)
-    if policy_out["mso"]:
-        runtime_dict["multistream_overlap_shared_expert"] = True
+    if "multistream_overlap_shared_expert" in runtime_meta:
+        runtime_dict["multistream_overlap_shared_expert"] = runtime_meta["multistream_overlap_shared_expert"]
     if policy_out["engram_offload"]:
         runtime_dict["engram_cpu_offload"] = True
     if graph_capture_mode == "full":
@@ -2005,10 +2139,7 @@ def _build_runtime_dict(
                 for i in range(pp)
             ]
     if policy_out["sp"]:
-        dense_tp = ep == 1 and not any(layer.ffn == "moe" for layer in model_spec.layer_plans)
-        if pcp < 1 or pp < 1 or tp <= 1 or (not dense_tp and (ep < tp or ep % tp)):
-            raise ModelingError(f"sequence_parallel_invalid_topology:tp={tp},ep={ep},pp={pp},pcp={pcp}")
-        validate_right_padded_sequence_parallel(model_spec)
+        _sequence_parallel_topology(model_spec, tp=tp, ep=ep, pp=pp, pcp=pcp)
         runtime_dict["kernels"] = {"sequence_parallel": right_padded_sequence_parallel()}
     return runtime_dict
 
@@ -2155,6 +2286,19 @@ def _resolve_production_profile_quant(
     return va_profile, eff_quant, used_curated_ckpt
 
 
+def _stage_e_quant_class(model: ModelSpec) -> str:
+    quant = model.quant.value if model.quant.present else None
+    declared = model.quantization.strip().casefold()
+    if declared.startswith("w4a16") or declared.endswith("_proxy") or declared in {"auto", "auto_va"}:
+        return declared
+    if "+" in declared and is_supported_effective_quant_class(declared):
+        return declared
+    if preset := _inputs.canonical_quant_preset_key(quant):
+        return declared if is_supported_effective_quant_class(declared) else preset
+    weight = quant.weight_format if quant is not None else model.weight_dtype
+    return {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(weight) or weight
+
+
 def _prepare_composed_model(
     *,
     model: _ModelInput,
@@ -2171,6 +2315,8 @@ def _prepare_composed_model(
     n_routed_experts: int | None,
     num_experts_per_tok: int | None,
     promote_dense_to_moe: bool,
+    language_model_only: bool,
+    has_declared_workload: bool,
     context_tokens: int = DEFAULT_CONTEXT_TOKENS_FOR_QUANT,
     role: str | None = None,
 ) -> tuple[ModelSpec, int, _CaseRecord | None, bool, WorkloadDomain, WorkUnitKind, RuntimeStackAdapter, CheckpointQuantMap, str]:
@@ -2178,7 +2324,14 @@ def _prepare_composed_model(
     hw_family = _arch_key(sku)
     model_input = normalize_json_object(model) if isinstance(model, Mapping) else model
     quant_input = normalize_json_object(quant) if isinstance(quant, Mapping) else quant
-    model_spec = _resolve_model_spec(model_input, hw_family=hw_family)
+    requested_stack = normalize_json_object(runtime_stack) if isinstance(runtime_stack, Mapping) else runtime_stack
+    stack_identity = (requested_stack.get("stack_id") or requested_stack.get("name")
+                      if isinstance(requested_stack, dict) else requested_stack)
+    requested_stack_id = stack_identity.strip().lower().replace("_", "-") if isinstance(stack_identity, str) else None
+    model_spec = _resolve_model_spec(
+        model_input, hw_family=hw_family, language_model_only=language_model_only, runtime_stack=requested_stack_id,
+    )
+    model_spec = scope_composed_text_model(model_spec, has_declared_workload=has_declared_workload)
     model_limit = _resolve_max_position_embeddings(model_input, model_spec)
     if max_position_embeddings is not None:
         if type(max_position_embeddings) is not int or max_position_embeddings <= 0:
@@ -2194,7 +2347,6 @@ def _prepare_composed_model(
         str(machine.get("architecture") or _arch_key(sku) or sku)
         if hardware_backend == "ascend" else hardware_backend
     )
-    requested_stack = normalize_json_object(runtime_stack) if isinstance(runtime_stack, Mapping) else runtime_stack
     adapter = STACK_HOOKS.get().resolve_adapter(
         requested_stack=Slot.of(requested_stack) if requested_stack is not None else Slot(),
         workload_domain=workload_domain,
@@ -2295,17 +2447,31 @@ def _prepare_composed_model(
             resolved_kv_dtype = str(prof_flags["kv_cache_dtype"])
         if resolved_idx_dtype is None and not explicit_idx_in_quant and prof_flags.get("indexer_kv_dtype"):
             resolved_idx_dtype = str(prof_flags["indexer_kv_dtype"])
+    from mindie_agent.sim.compose.operator_defaults import structural_v41_latent_mqa
+    v41_structural = structural_v41_latent_mqa(model_spec.layer_plans)
+    if (
+        hw_family == "a5"
+        and v41_structural
+        and not explicit_kv_in_quant
+        and not unquantized_override
+        and (resolved_kv_dtype is None or str(resolved_kv_dtype).strip().lower() == "auto")
+    ):
+        inferred_auto_kv = auto_kv or resolve_auto_va_quant(model_spec, hw_family)[1]
+        if inferred_auto_kv == "fp8_e4m3":
+            resolved_kv_dtype = str(inferred_auto_kv)
     model_spec = _apply_cache_dtype_overrides(
         model_spec, kv_cache_dtype=resolved_kv_dtype, indexer_kv_dtype=resolved_idx_dtype,
     )
-    from mindie_agent.sim.compose.operator_defaults import structural_v41_latent_mqa
-    v41_structural = structural_v41_latent_mqa(model_spec.layer_plans)
     if layers is not None:
         model_spec = ensure_native_mla_draft(model_spec, 1)
     model_spec = _apply_structural_overrides(
         model_spec, layers=layers, n_routed_experts=n_routed_experts,
         num_experts_per_tok=num_experts_per_tok, promote_dense_to_moe=promote_dense_to_moe,
     )
+    if adapter.capabilities().stack_id != StackReleasePin.IDEAL_TARGET.value:
+        validate_plane1_executable_model(
+            model_spec, language_model_only=language_model_only, effective_quant_class=_stage_e_quant_class(model_spec),
+        )
     return (
         model_spec, model_limit, va_profile, v41_structural,
         workload_domain, work_unit_kind, adapter, checkpoint_map, target_proj,
@@ -2341,10 +2507,10 @@ def _compose_auto_deployment(
     eff_dep = deployment if deployment is not None else role
     validated_dep = validate_deployment_mode(eff_dep if eff_dep is not None else JsonNull.NULL)
     direct_keys = set(_COMPOSE_OPTION_GROUPS["auto"])
-    direct_opts = {k: v for k, v in options.items() if k in direct_keys}
+    direct_opts = {k: v for k, v in options.items() if k in direct_keys and k != "admission_mode"}
     extra_opts = {k: v for k, v in options.items() if k not in direct_keys and v is not None}
     solved = solver(
-        model=model, hardware=hardware, num_devices=_integer(num_devices),
+        model=model, admission_mode=options["admission_mode"], hardware=hardware, num_devices=_integer(num_devices),
         prompt_tokens=_integer(prompt_tokens), output_tokens=_integer(output_tokens),
         ttft_sla_ms=(None if ttft_slo_ms is None else float(ttft_slo_ms)),
         tpot_sla_ms=(None if tpot_slo_ms is None else float(tpot_slo_ms)),
@@ -2372,6 +2538,7 @@ def _prepare_spec_and_block_size(
     block_size: int | None, va_profile: Mapping[str, _CaseValue] | None, tp: int,
     stack_id: str = "", hw_family: str = "",
     runtime_policy: StackRuntimePolicy | None = None,
+    draft_model: str | None = None,
 ) -> tuple[ModelSpec, Slot[int]]:
     from mindie_agent.sim.schema.stack import align_manager_block_size
     runtime_policy = runtime_policy or stack_runtime_policy(stack_id)
@@ -2384,13 +2551,21 @@ def _prepare_spec_and_block_size(
             "simulation_mode_forbids_synthetic_gqa_draft:"
             "actual_deployment_requires_real_speculative_checkpoint"
         )
-    if (
-        mtp_tokens > 0 and speculation.attach_companion.present
-        and spec_method_norm in speculation.companion_methods
-    ):
-        model_spec = speculation.attach_companion.value(
+    attach = speculation.attach_companion
+    if draft_model is not None:
+        if (mtp_tokens <= 0 or not attach.present or spec_method_norm is None
+                or spec_method_norm in speculation.zero_neural_methods
+                or not isinstance(draft_model, str) or not draft_model.strip()):
+            raise ModelingError("draft_model_requires_eligible_speculative_method_and_checkpoint")
+        select_companion = attach.value
+        if not _accepts_draft_model(select_companion):
+            raise ModelingError("stack_speculative_checkpoint_selection_unsupported")
+        model_spec = select_companion(
             model_spec, spec_method_norm, hw_family=hw_family, tp=tp, proposals=mtp_tokens,
+            draft_model=Slot.of(draft_model),
         )
+    elif mtp_tokens > 0 and attach.present and spec_method_norm in speculation.companion_methods:
+        model_spec = attach.value(model_spec, spec_method_norm, hw_family=hw_family, tp=tp, proposals=mtp_tokens)
     method = "dflash" if "dflash2" in speculation.companion_methods and spec_method_norm == "dflash2" else spec_method_norm
     if mtp_tokens > 0 or method:
         model_spec = prepare_speculation(
@@ -2478,6 +2653,8 @@ def _compose_explicit_case(
         model=model, sku=sku, hardware_backend=hardware_backend, machine=machine,
         production=production, runtime_stack=stack_options["runtime_stack"],
         context_tokens=int(scenario_options.get("prompt_tokens") or DEFAULT_CONTEXT_TOKENS_FOR_QUANT),
+        has_declared_workload=scenario_options["prompt_tokens"] is not None
+        and scenario_options["output_tokens"] is not None,
         role=norm_role, **model_options,
     )
     validate_expert_partition(model_spec, resolved_axes["ep"])
@@ -2510,6 +2687,7 @@ def _compose_explicit_case(
         allow_synthetic_gqa_draft=allow_synthetic_gqa_draft,
         spec_method_norm=spec_method_norm, block_size=block_size,
         va_profile=va_profile, tp=resolved_axes["tp"], stack_id=stack_id, hw_family=_arch_key(sku), runtime_policy=runtime_policy,
+        draft_model=mtp_options["draft_model"],
     )
     if spec_method_norm == "dflash2":
         spec_method_norm = "dflash"
@@ -2518,6 +2696,10 @@ def _compose_explicit_case(
     exclude_set = frozenset(
         str(x).strip() for x in stack_options["exclude_optimizations"] if str(x).strip()
     )
+    if policy_options["enable_mlapo"] is not None and not isinstance(policy_options["enable_mlapo"], bool):
+        raise ModelingError(f"enable_mlapo_requires_bool:{policy_options['enable_mlapo']!r}")
+    if policy_options["mix_placement"] is not None and not isinstance(policy_options["mix_placement"], bool):
+        raise ModelingError(f"mix_placement_requires_bool:{policy_options['mix_placement']!r}")
     policy_out = _resolve_domain2_policy(
         sku=sku, hardware_backend=hardware_backend, production=production,
         va_recommended=va_recommended, raw_eager=raw_eager,
@@ -2534,6 +2716,8 @@ def _compose_explicit_case(
         enable_flashcomm1=policy_options["enable_flashcomm1"],
         enable_fused_mc2=policy_options["enable_fused_mc2"],
         enable_prefill_mc2=policy_options["enable_prefill_mc2"],
+        enable_mlapo=policy_options["enable_mlapo"],
+        mix_placement=policy_options["mix_placement"],
     )
 
     is_zero_neural_spec = bool(spec_method_norm and spec_method_norm in speculation.zero_neural_methods)
@@ -2564,7 +2748,8 @@ def _compose_explicit_case(
     )
     single_spine_policy_opts: _StackPolicyOptions = {
         **policy_options,
-        "sp": bool(policy_out["sp"]),
+        "sp": None if resolved_axes["tp"] == 1 and policy_out["enable_flashcomm1"] is True else bool(policy_out["sp"]),
+        "enable_flashcomm1": policy_out["enable_flashcomm1"],
         "graph_capture_mode": str(policy_out["graph_capture_mode"]),
     }
     resolved_opts, eff_mtp_tokens, single_spine_meta = (
@@ -2583,6 +2768,12 @@ def _compose_explicit_case(
     )
     eff_stack_opts = dict(resolved_opts.effective_mechanisms)
     effective_runtime_options = runtime_options.copy()
+    if norm_role == "pd_decode" and "scoped_linear_sharding" in eff_stack_opts:
+        placements = _project_stack_record(eff_stack_opts["scoped_linear_sharding"], "scoped_linear_sharding")
+        plan = effective_runtime_options["linear_sharding"]
+        for role, width in placements.items():
+            plan = plan.with_width(LinearShardingRole(role), wire_integer(project_json(width), role))
+        effective_runtime_options["linear_sharding"] = plan
     force_eplb_mode = str(eff_stack_opts.get("force_eplb_mode", "off"))
     if policy_options.get("enable_force_eplb") and force_eplb_mode == "off":
         raise ModelingError(f"force_eplb_stack_unsupported:{stack_id}")
@@ -2658,6 +2849,9 @@ def _assemble_composed_case(
         **({"raw_eager": True} if raw_eager else {}),
         "execution_policy": execution_policy,
     }
+    contract_inputs = _mapping(single_spine_meta["contract_inputs"], "contract_inputs")
+    requested_options = _mapping(contract_inputs["requested_options"], "requested_options")
+    runtime_meta.update({key: requested_options[key] for key in PROVIDER_DECLARATION_FIELDS if key in requested_options})
     if ascend_backend:
         runtime_meta.setdefault("arch_family", _arch_key(sku).upper())
     for key in ("moe_dynamic_comm_enabled", "moe_dynamic_default_max_seqs"):
@@ -2677,16 +2871,14 @@ def _assemble_composed_case(
         runtime_meta["moe_route"] = deepcopy(policy_out["moe_route"])
     if policy_out.get("shipping_collective_policy"):
         runtime_meta["shipping_collective_policy"] = deepcopy(policy_out["shipping_collective_policy"])
-    if policy_out["mso"]:
-        runtime_meta["multistream_overlap_shared_expert"] = True
+    if policy_out["mso"].specified:
+        runtime_meta["multistream_overlap_shared_expert"] = policy_out["mso"].value
     if moe_comm_mode is not None:
         runtime_meta["moe_comm_mode"] = str(moe_comm_mode)
     if mtp_tokens > 0:
         mtp_draft = (_present_value(model_spec.auxiliary.value.mtp) if model_spec.auxiliary.present else None)
         dspark_draft = (_present_value(model_spec.auxiliary.value.dspark) if model_spec.auxiliary.present else None)
-        contract_inputs = _mapping(single_spine_meta["contract_inputs"], "contract_inputs")
-        sp_req_opts = _mapping(contract_inputs["requested_options"], "requested_options")
-        eff_spec_method = str(sp_req_opts.get("spec_method") or "").strip().lower()
+        eff_spec_method = str(requested_options.get("spec_method") or "").strip().lower()
         if eff_spec_method:
             runtime_meta["spec_method"] = eff_spec_method
         if mtp_draft is not None or dspark_draft is not None:
@@ -2757,12 +2949,15 @@ def _assemble_composed_case(
             ("sp", bool(policy_out["explicit_sp"])),
             ("enable_torch_compile", policy_options["enable_torch_compile"] is not None),
             ("enable_npugraph_ex", runtime_options["enable_npugraph_ex"] is not None),
-            ("multistream_overlap_shared_expert", policy_options["multistream_overlap_shared_expert"] is not None),
+            ("multistream_overlap_shared_expert", (
+                policy_options["multistream_overlap_shared_expert"].specified
+                or policy_options["mix_placement"] is True
+            )),
             ("moe_comm_mode", moe_comm_mode is not None),
             ("enable_fused_mc2", policy_options["enable_fused_mc2"] is not None or (
                 canonical_track in {"shipping", "proposed"} and (
                     policy_out["enable_fused_mc2"] == 0
-                    or (policy_out["mso"] and policy_out["execution_policy"].get("mso_source") == "caller")
+                    or (policy_out["mso"].value_or(False) and policy_out["execution_policy"].get("mso_source") == "caller")
                 )
             )),
             ("enable_flashcomm1", policy_options["enable_flashcomm1"] is not None),
@@ -2781,6 +2976,7 @@ def _assemble_composed_case(
         runtime_stack=stack_options["runtime_stack"], optimizations=stack_options["optimizations"],
         exclude_optimizations=stack_options["exclude_optimizations"], _stack_phase=stack_options["_stack_phase"],
         diffusion_options=stack_options["diffusion_options"],
+        enable_mlapo=policy_options["enable_mlapo"],
     )
     if eff_stack_opts.get("dense_sp_model_gated") is True and all(layer.ffn != "moe" for layer in model_spec.layer_plans):
         kernels = _optional_record(runtime_dict.get("kernels"), "kernels")
@@ -2837,11 +3033,13 @@ _COMPOSE_OPTION_GROUPS: dict[str, tuple[str, ...]] = {
         "diffusion_options",
     ),
     "auto_extra": (
-        "submission",
+        "submission", "language_model_only", "admission_mode", "stack_version",
         "enable_fused_mc2", "enable_prefill_mc2", "enable_flashcomm1",
         "enable_torch_compile", "recover_ssm", "block_size",
-        "allow_synthetic_gqa_draft", "max_position_embeddings", "enable_force_eplb", "sparse_kv_offload",
-        "scoped_tp_config",
+        "allow_synthetic_gqa_draft", "max_position_embeddings", "enable_force_eplb",
+        "enable_mlapo", "mix_placement", "sparse_kv_offload",
+        "scoped_tp_config", "installed_providers", "config_package_evidence", "pd_kv_transfer",
+        "spec_method", "draft_model",
         "inter_node_bw_gbps", "intra_node_bw_gbps", "intra_package_bw_gbps",
         "inter_node_bw_util", "intra_node_bw_util", "intra_package_bw_util",
         "inter_node_latency_us", "intra_node_latency_us", "intra_package_latency_us",
@@ -2860,7 +3058,7 @@ _COMPOSE_OPTION_GROUPS: dict[str, tuple[str, ...]] = {
         "quant", "kv_cache_dtype", "indexer_kv_dtype", "max_position_embeddings", "layers",
         "n_routed_experts", "num_experts_per_tok", "promote_dense_to_moe",
     ),
-    "mtp_options": ("mtp_proposal_tokens", "mtp_acceptance_length", "observed_acceptance_length", "spec_method"),
+    "mtp_options": ("mtp_proposal_tokens", "mtp_acceptance_length", "observed_acceptance_length", "spec_method", "draft_model"),
     "scenario_options": (
         "prompt_tokens", "output_tokens", "concurrency", "prefix_tokens",
         "arrival_gap_ms", "ttft_slo_ms", "tpot_slo_ms", "require_scenario",
@@ -2870,6 +3068,7 @@ _COMPOSE_OPTION_GROUPS: dict[str, tuple[str, ...]] = {
         "sp", "enable_torch_compile", "multistream_overlap_shared_expert",
         "engram_cpu_offload", "enable_shared_expert_dp", "enable_flashcomm1",
         "enable_fused_mc2", "enable_prefill_mc2", "enable_force_eplb",
+        "enable_mlapo", "mix_placement",
     ),
     "runtime_options": (
         "linear_sharding", "redundant_experts_per_rank",
@@ -2883,8 +3082,8 @@ _COMPOSE_OPTION_GROUPS: dict[str, tuple[str, ...]] = {
         "dcp_q_replicate",
     ),
     "stack_options": (
-        "runtime_stack", "optimizations", "exclude_optimizations", "_stack_phase", "diffusion_options", "sparse_kv_offload",
-        "scoped_tp_config",
+        "runtime_stack", "stack_version", "optimizations", "exclude_optimizations", "_stack_phase", "diffusion_options", "sparse_kv_offload",
+        "scoped_tp_config", "installed_providers", "config_package_evidence", "pd_kv_transfer",
     ),
 }
 
@@ -2962,7 +3161,11 @@ def compose_case(
     enable_fused_mc2: int | None = None,
     enable_prefill_mc2: bool | None = None,
     enable_force_eplb: bool | None = None,
+    enable_mlapo: bool | None = None,
+    mix_placement: bool | None = None,
     sparse_kv_offload: bool | Mapping[str, _CaseValue] | None = None,
+    pd_kv_transfer: Mapping[str, _CaseValue] | None = None,
+    draft_model: str | None = None,
     scoped_tp_config: Mapping[str, _CaseValue] | None = None,
     enable_pcp_o_proj_weight_sharding: bool = False,
     enable_sfa_dcp_sharded_indexer: bool | None = None,
@@ -2986,6 +3189,7 @@ def compose_case(
     mte2_ceiling_bytes_per_s: float | None = None,
     mte2_efficiency: _Efficiency | None = None,
     runtime_stack: _StackInput | None = None,
+    stack_version: str | None = None,
     diffusion_options: Mapping[str, _CaseValue] | None = None,
     feature_track: str = "shipping",
     optimizations: Sequence[str] = (),
@@ -2997,8 +3201,16 @@ def compose_case(
     require_scenario: bool = False,
     submission: Mapping[str, bool | float | None] | None = None,
     _stack_phase: str | None = None,
+    language_model_only: bool = False,
+    admission_mode: SimulationAdmissionMode | str = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    installed_providers: Sequence[str] | None = None,
+    config_package_evidence: Mapping[str, bool] | None = None,
 ) -> _CaseRecord:
     """[Cohesive-Pipeline] Synthesize and validate a complete simulation Case dictionary."""
+    try:
+        mode = SimulationAdmissionMode(admission_mode)
+    except ValueError as exc:
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{admission_mode!r}") from exc
     args = _ComposeOptions(
         model=model, hardware=hardware, tp=tp, dp=dp, ep=ep, pp=pp, pcp=pcp, dcp=dcp, sp=sp,
         num_devices=num_devices, ranks_per_node=ranks_per_node, quant=quant, layers=layers,
@@ -3010,7 +3222,7 @@ def compose_case(
         max_position_embeddings=max_position_embeddings, block_size=block_size,
         enable_chunked_prefill=enable_chunked_prefill, async_scheduling=async_scheduling,
         graph_capture_mode=graph_capture_mode, mtp_proposal_tokens=mtp_proposal_tokens,
-        mtp_acceptance_length=mtp_acceptance_length, spec_method=spec_method,
+        mtp_acceptance_length=mtp_acceptance_length, spec_method=spec_method, draft_model=draft_model,
         draft_max_model_len=draft_max_model_len, draft_enforce_eager=draft_enforce_eager,
         ttft_slo_ms=ttft_slo_ms, tpot_slo_ms=tpot_slo_ms, inter_node_bw_gbps=inter_node_bw_gbps,
         intra_node_bw_gbps=intra_node_bw_gbps, intra_package_bw_gbps=intra_package_bw_gbps,
@@ -3023,11 +3235,13 @@ def compose_case(
         pp_layer_partition=pp_layer_partition, enable_shared_expert_dp=enable_shared_expert_dp,
         observed_acceptance_length=observed_acceptance_length,
         enable_torch_compile=enable_torch_compile, enable_npugraph_ex=enable_npugraph_ex,
-        multistream_overlap_shared_expert=multistream_overlap_shared_expert,
+        multistream_overlap_shared_expert=Override.of(multistream_overlap_shared_expert)
+        if multistream_overlap_shared_expert is not None else Override(),
         engram_cpu_offload=engram_cpu_offload, moe_comm_mode=moe_comm_mode,
         linear_sharding=linear_sharding, enable_flashcomm1=enable_flashcomm1,
         enable_fused_mc2=enable_fused_mc2, enable_prefill_mc2=enable_prefill_mc2,
-        enable_force_eplb=enable_force_eplb, sparse_kv_offload=sparse_kv_offload,
+        enable_force_eplb=enable_force_eplb, enable_mlapo=enable_mlapo, mix_placement=mix_placement,
+        sparse_kv_offload=sparse_kv_offload, pd_kv_transfer=pd_kv_transfer,
         scoped_tp_config=scoped_tp_config,
         enable_pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
         enable_sfa_dcp_sharded_indexer=enable_sfa_dcp_sharded_indexer, dcp_q_replicate=dcp_q_replicate,
@@ -3039,11 +3253,13 @@ def compose_case(
         hardware_derivation=hardware_derivation, aic_count=aic_count, aiv_count=aiv_count,
         memory_bytes=memory_bytes, hbm_peak_bytes_per_s=hbm_peak_bytes_per_s,
         hbm_efficiency=hbm_efficiency, mte2_ceiling_bytes_per_s=mte2_ceiling_bytes_per_s,
-        mte2_efficiency=mte2_efficiency, runtime_stack=runtime_stack,
+        mte2_efficiency=mte2_efficiency, runtime_stack=runtime_stack, stack_version=stack_version,
         diffusion_options=diffusion_options, feature_track=feature_track, optimizations=optimizations,
+        installed_providers=installed_providers, config_package_evidence=config_package_evidence,
         exclude_optimizations=exclude_optimizations, parallel=parallel, deployment=deployment,
         deployment_mode=deployment_mode, role=role, require_scenario=require_scenario,
-        submission=submission, _stack_phase=_stack_phase,
+        submission=submission, _stack_phase=_stack_phase, language_model_only=language_model_only,
+        admission_mode=mode,
     )
     return _plain_case_object(_compose_case_from_options(args))
 
@@ -3085,6 +3301,8 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
     )
     if auto_mode:
         auto_scope: dict[str, _AutoValue] = {
+            "language_model_only": args["language_model_only"],
+            "admission_mode": args["admission_mode"].value,
             "quant": args["quant"],
             "layers": args["layers"],
             "ranks_per_node": args["ranks_per_node"],
@@ -3093,10 +3311,12 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
             "raw_eager": args["raw_eager"],
             "feature_track": args["feature_track"],
             "runtime_stack": args["runtime_stack"],
+            "stack_version": args["stack_version"],
             "optimizations": args["optimizations"],
             "exclude_optimizations": args["exclude_optimizations"],
             "engram_cpu_offload": args["engram_cpu_offload"],
-            "multistream_overlap_shared_expert": args["multistream_overlap_shared_expert"],
+            "multistream_overlap_shared_expert": args["multistream_overlap_shared_expert"].value
+            if args["multistream_overlap_shared_expert"].specified else None,
             "enable_shared_expert_dp": args["enable_shared_expert_dp"],
             "sp": args["sp"],
             "graph_capture_mode": args["graph_capture_mode"],
@@ -3116,8 +3336,15 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
             "allow_synthetic_gqa_draft": args["allow_synthetic_gqa_draft"],
             "max_position_embeddings": args["max_position_embeddings"],
             "enable_force_eplb": args["enable_force_eplb"],
+            "enable_mlapo": args["enable_mlapo"],
+            "mix_placement": args["mix_placement"],
             "sparse_kv_offload": args["sparse_kv_offload"],
+            "pd_kv_transfer": args["pd_kv_transfer"],
+            "spec_method": args["spec_method"],
+            "draft_model": args["draft_model"],
             "scoped_tp_config": args["scoped_tp_config"],
+            "installed_providers": args["installed_providers"],
+            "config_package_evidence": args["config_package_evidence"],
             "inter_node_bw_gbps": args["inter_node_bw_gbps"],
             "intra_node_bw_gbps": args["intra_node_bw_gbps"],
             "intra_package_bw_gbps": args["intra_package_bw_gbps"],
@@ -3181,6 +3408,7 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
             intra_bw_8p_gbps=args["intra_bw_8p_gbps"],
         ),
         model_options=_ModelOptions(
+            language_model_only=args["language_model_only"],
             quant=args["quant"],
             kv_cache_dtype=args["kv_cache_dtype"],
             indexer_kv_dtype=args["indexer_kv_dtype"],
@@ -3195,6 +3423,7 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
             mtp_acceptance_length=args["mtp_acceptance_length"],
             observed_acceptance_length=args["observed_acceptance_length"],
             spec_method=args["spec_method"],
+            draft_model=args["draft_model"],
         ),
         scenario_options=_ScenarioOptions(
             prompt_tokens=args["prompt_tokens"],
@@ -3220,6 +3449,8 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
             enable_fused_mc2=args["enable_fused_mc2"],
             enable_prefill_mc2=args["enable_prefill_mc2"],
             enable_force_eplb=args["enable_force_eplb"],
+            enable_mlapo=args["enable_mlapo"],
+            mix_placement=args["mix_placement"],
         ),
         runtime_options=_RuntimeOptions(
             linear_sharding=args["linear_sharding"],
@@ -3245,14 +3476,28 @@ def _compose_case_from_options(args: _ComposeOptions) -> _CaseRecord:
         ),
         stack_options=_StackOptions(
             runtime_stack=args["runtime_stack"],
+            stack_version=args["stack_version"],
             optimizations=args["optimizations"],
             exclude_optimizations=args["exclude_optimizations"],
             _stack_phase=args["_stack_phase"],
             diffusion_options=args["diffusion_options"],
             sparse_kv_offload=args["sparse_kv_offload"],
+            pd_kv_transfer=args["pd_kv_transfer"],
             scoped_tp_config=args["scoped_tp_config"],
+            installed_providers=args["installed_providers"],
+            config_package_evidence=args["config_package_evidence"],
         ),
     )
+    resolved_mode = (SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+                     if adapter.capabilities().stack_id == StackReleasePin.IDEAL_TARGET.value else args["admission_mode"])
+    runtime = _record(case_dict["runtime"], "runtime")
+    if args["stack_version"] is not None:
+        runtime["stack_version"] = args["stack_version"]
+    model_metadata = _record(_record(case_dict["model"], "model")["metadata"], "metadata")
+    _record(runtime["metadata"], "metadata").update({
+        "stage_e_admission_mode": resolved_mode.value,
+        "language_model_only": args["language_model_only"] or model_metadata.get("language_model_only") is True,
+    })
     return _finalize_composed_case(
         case_dict, adapter, checkpoint,
         hardware_derivation=args["hardware_derivation"],

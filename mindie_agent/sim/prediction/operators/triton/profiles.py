@@ -11,19 +11,33 @@
 """Triton kernel launch profiles expressed in per-program work and live storage."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from math import prod
 from re import IGNORECASE, compile
 from types import MappingProxyType
 from typing import Final, Literal
 
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, ModelingError, PortName
+from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    TritonDot as TritonDot,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    TritonProgramSpec as TritonProgramSpec,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    TritonProgramWork as TritonProgramWork,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    TritonSharedRead as TritonSharedRead,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    TritonTransfer as TritonTransfer,
+)
 from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics, SpeculationSamplingSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalTensorLayout
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 
@@ -32,6 +46,11 @@ _FP32_BYTES = 4
 _WORD_BYTES: Final = 4
 _INDEX64_BYTES: Final = 8
 _NGRAM_SCAN_TILE = 128
+_ROTARY_3D_RANK = 3
+_ROPE_VECTOR_OPS_PER_DIM = 3
+_SIMT_WARP_LANES = 32
+_MERGE_ELEM_OPS = 3
+_MERGE_LSE_OPS = 5
 _SUPER_KERNEL = compile(r"(?:^sk_[0-9a-z]|super[_ -]?kernel|updatable[_ -]?graph)", IGNORECASE)
 
 
@@ -56,173 +75,48 @@ class TritonKernel(StrEnum):
     PENALTIES = "_penalties_kernel"
 
 
-@dataclass(frozen=True, slots=True)
-class TritonTransfer:
-    """Rows with independent transfer granularity and address issue requirements.
+VECTOR_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
+    TritonKernel.NGRAM_SCAN,
+    TritonKernel.NGRAM_FINALIZE,
+    TritonKernel.SELECTOR_WALK,
+    TritonKernel.UPDATE_COMPUTED_TOKENS,
+    TritonKernel.PACK_PROMPT_MASK,
+    TritonKernel.BINCOUNT,
+    TritonKernel.PENALTIES,
+})
+ROTARY_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
+    TritonKernel.ROPE,
+    TritonKernel.SPLIT_QKV,
+    TritonKernel.SPLIT_QKV_SIMT,
+})
+MOE_ROUTING_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
+    TritonKernel.MAP_EXPERTS,
+    TritonKernel.RECORD_EXPERT_TOKENS,
+})
+ATTENTION_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
+    TritonKernel.FUSED_MERGE,
+    TritonKernel.DCP_LOCAL_SEQ_LENS,
+    TritonKernel.PACK_T1_PEER,
+})
+RECURRENT_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
+    TritonKernel.WRITE_OUTPUT,
+    TritonKernel.PREPARE_GDN,
+    TritonKernel.SPLIT_QKVZBA,
+})
+ALL_TRITON_IMPLEMENTATION_IDS: Final[frozenset[str]] = frozenset(kernel.value for kernel in TritonKernel)
 
-    A strided region starts at the first row's address. An indirect row has an
-    independent address and may hold a contiguous payload after index resolution.
-    Conflict degree describes serial issues per participating row.
-    """
-
-    rows: int
-    row_bytes: int
-    pattern: Literal["contiguous", "strided", "indirect"] = "contiguous"
-    stride_bytes: int = 0
-    index_bytes: Literal[0, 4, 8] = 0
-    masked: bool = False
-    bank_conflict_degree: int = 1
-    operand_port: Slot[PortName] = EMPTY_SLOT
-
-    def __post_init__(self) -> None:
-        if self.rows <= 0 or self.row_bytes <= 0 or self.index_bytes not in (0, 4, 8):
-            raise ModelingError("triton_invalid_transfer_shape")
-        if self.pattern not in ("contiguous", "strided", "indirect"):
-            raise ModelingError("triton_invalid_transfer_pattern")
-        if self.pattern == "strided" and self.stride_bytes < self.row_bytes:
-            raise ModelingError("triton_invalid_transfer_stride")
-        if self.pattern != "strided" and self.stride_bytes:
-            raise ModelingError("triton_unexpected_transfer_stride")
-        if self.bank_conflict_degree < 1 or (self.bank_conflict_degree > 1 and self.pattern != "indirect"):
-            raise ModelingError("triton_invalid_bank_conflict_degree")
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "rows": self.rows, "row_bytes": self.row_bytes, "pattern": self.pattern,
-            "stride_bytes": self.stride_bytes, "index_bytes": self.index_bytes,
-            "masked": self.masked, "bank_conflict_degree": self.bank_conflict_degree,
-            "operand_port": encode(self.operand_port),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class TritonDot:
-    """One mixed AIV/Cube dot tile with an FP32 accumulator, including repeated tiles."""
-
-    m: int
-    n: int
-    k: int
-    operand_dtype: Literal["bf16", "fp16", "fp32"] = "bf16"
-    repeats: int = 1
-
-    def __post_init__(self) -> None:
-        if min(self.m, self.n, self.k, self.repeats) <= 0 or self.operand_dtype not in ("bf16", "fp16", "fp32"):
-            raise ModelingError("triton_invalid_dot_tile")
-
-    @property
-    def operand_bytes(self) -> tuple[int, int]:
-        size = _FP32_BYTES if self.operand_dtype == "fp32" else 2
-        return self.m * self.k * size, self.k * self.n * size
-
-    @property
-    def accumulator_bytes(self) -> int:
-        return self.m * self.n * _FP32_BYTES
-
-    @property
-    def flops(self) -> int:
-        return 2 * self.m * self.n * self.k
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {"m": self.m, "n": self.n, "k": self.k, "operand_dtype": self.operand_dtype, "repeats": self.repeats}
-
-
-@dataclass(frozen=True, slots=True)
-class TritonProgramWork:
-    """Live UB storage and work for a single program ID.
-
-    The primary UB budget includes one copy of the buffered tiles. Extra slots
-    duplicate only those tiles. Dot handoff storage is budgeted by the engine.
-    """
-
-    reads: tuple[TritonTransfer, ...] = ()
-    writes: tuple[TritonTransfer, ...] = ()
-    vector_ops: int = 0
-    reduction_ops: int = 0
-    sfu_ops: int = 0
-    scalar_ops: int = 0
-    simt_instructions: int = 0
-    epilogue_ops: int = 0
-    ub_working_bytes: int = 0
-    buffered_bytes: int = 0
-    dots: tuple[TritonDot, ...] = ()
-    atomic_updates: int = 0
-    atomic_contention: int = 1
-    vector_precision: Literal["fp32"] | None = None
-
-    def __post_init__(self) -> None:
-        if min(self.vector_ops, self.reduction_ops, self.sfu_ops, self.scalar_ops, self.simt_instructions,
-               self.epilogue_ops, self.ub_working_bytes, self.buffered_bytes, self.atomic_updates) < 0:
-            raise ModelingError("triton_negative_program_work")
-        if self.buffered_bytes > self.ub_working_bytes or self.atomic_contention < 1:
-            raise ModelingError("triton_invalid_program_storage_or_contention")
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "reads": encode(self.reads), "writes": encode(self.writes), "dots": encode(self.dots),
-            "vector_ops": self.vector_ops, "reduction_ops": self.reduction_ops, "sfu_ops": self.sfu_ops,
-            "scalar_ops": self.scalar_ops, "simt_instructions": self.simt_instructions,
-            "epilogue_ops": self.epilogue_ops, "ub_working_bytes": self.ub_working_bytes,
-            "buffered_bytes": self.buffered_bytes, "atomic_updates": self.atomic_updates,
-            "atomic_contention": self.atomic_contention, "vector_precision": encode(self.vector_precision),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class TritonSharedRead:
-    """A read of the same contiguous row by consecutive program IDs in each group."""
-
-    row_bytes: int
-    programs_per_row: int
-
-    def __post_init__(self) -> None:
-        if min(self.row_bytes, self.programs_per_row) <= 0:
-            raise ModelingError("triton_invalid_shared_read")
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {"row_bytes": self.row_bytes, "programs_per_row": self.programs_per_row}
-
-
-@dataclass(frozen=True, slots=True)
-class TritonProgramSpec:
-    """One Triton launch, optionally with a masked last program and shared L2 reads."""
-
-    implementation_id: str
-    grid_programs: int
-    work: TritonProgramWork
-    tail_work: TritonProgramWork | None = None
-    shared_read: TritonSharedRead | None = None
-    buffers: Literal[1, 2] = 1
-
-    def __post_init__(self) -> None:
-        if not self.implementation_id or self.grid_programs < 0 or self.buffers not in (1, 2):
-            raise ModelingError("triton_invalid_launch")
-        if _SUPER_KERNEL.search(self.implementation_id):
-            raise ModelingError(
-                f"super_kernel_deferred_v0_2_1: unsupported Triton capability {self.implementation_id}"
-            )
-        if not self.grid_programs and self.tail_work is not None:
-            raise ModelingError("triton_tail_without_grid")
-        if self.tail_work is not None and self.tail_work.dots != self.work.dots:
-            raise ModelingError("triton_tail_dot_tiles_must_match")
-        if self.tail_work is not None and self.tail_work.vector_precision != self.work.vector_precision:
-            raise ModelingError("triton_tail_vector_precision_must_match")
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "implementation_id": encode(self.implementation_id), "grid_programs": self.grid_programs,
-            "work": encode(self.work), "tail_work": encode(self.tail_work), "shared_read": encode(self.shared_read),
-            "buffers": self.buffers,
-        }
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TritonKernelSpec(VectorNormKernelSpec):
-    """Bind explicit Triton launch geometry through the existing AIV spec kind."""
-
-    program: TritonProgramSpec
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {**VectorNormKernelSpec.canonical_fields(self, encode), "program": encode(self.program)}
+_TRITON_DOMAIN_PARTITIONS: Final[tuple[frozenset[TritonKernel], ...]] = (
+    VECTOR_TRITON_KERNELS,
+    ROTARY_TRITON_KERNELS,
+    MOE_ROUTING_TRITON_KERNELS,
+    ATTENTION_TRITON_KERNELS,
+    RECURRENT_TRITON_KERNELS,
+)
+if (
+    frozenset[TritonKernel]().union(*_TRITON_DOMAIN_PARTITIONS) != frozenset(TritonKernel)
+    or sum(len(partition) for partition in _TRITON_DOMAIN_PARTITIONS) != len(TritonKernel)
+):
+    raise ValueError("triton_domain_kernel_partition_invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,7 +231,7 @@ def _tiled(kernel: TritonKernel, elements: int, block: int,
     if not full:
         return TritonProgramSpec(kernel, 1, build(tail, True))
     return TritonProgramSpec(kernel, full + bool(tail), build(block, False),
-                             tail_work=build(tail, True) if tail else None)
+                             tail_work=Slot.of(build(tail, True)) if tail else EMPTY_SLOT)
 
 
 def _rope(kernel: TritonKernel, g: RopeGeometry) -> TritonProgramSpec:
@@ -351,8 +245,8 @@ def _rope(kernel: TritonKernel, g: RopeGeometry) -> TritonProgramSpec:
         data = g.rotary_dim * g.element_bytes
         return TritonProgramSpec(kernel, g.tokens * heads, TritonProgramWork(
             reads=(TritonTransfer(1, data),), writes=(TritonTransfer(1, data),),
-            vector_ops=3 * g.rotary_dim, ub_working_bytes=2 * data + coeff,
-        ), shared_read=TritonSharedRead(coeff, heads))
+            vector_ops=_ROPE_VECTOR_OPS_PER_DIM * g.rotary_dim, ub_working_bytes=2 * data + coeff,
+        ), shared_read=Slot.of(TritonSharedRead(coeff, heads)))
 
     qkv = (g.query_heads + 2 * g.kv_heads) * g.head_dim * g.element_bytes
     weights = TritonTransfer(2, g.head_dim * g.element_bytes)
@@ -368,10 +262,10 @@ def _rope(kernel: TritonKernel, g: RopeGeometry) -> TritonProgramSpec:
         reads=(TritonTransfer(1, qkv), weights), writes=outputs, vector_ops=0 if simt else alu,
         reduction_ops=0 if simt else reductions, sfu_ops=0 if simt else heads,
         # One SIMT warp instruction per issued 32-lane group, including short reductions.
-        simt_instructions=(alu + reductions + 31) // 32 + heads if simt else 0,
+        simt_instructions=(alu + reductions + _SIMT_WARP_LANES - 1) // _SIMT_WARP_LANES + heads if simt else 0,
         ub_working_bytes=max(SPLIT_QKV_UB_BYTES - qkv, live), buffered_bytes=qkv,
-        vector_precision="fp32",
-    ), buffers=2, shared_read=TritonSharedRead(coeff, 1))
+        vector_precision=Slot.of("fp32"),
+    ), buffers=2, shared_read=Slot.of(TritonSharedRead(coeff, 1)))
 
 
 def _indexed(kernel: TritonKernel, g: TileGeometry) -> TritonProgramSpec:
@@ -526,10 +420,10 @@ def _merge(g: MergeGeometry) -> TritonProgramSpec:
     live = 2 * (g.width * _FP32_BYTES + _FP32_BYTES)
     return TritonProgramSpec(TritonKernel.FUSED_MERGE, g.rows, TritonProgramWork(
         reads=(partial, lse), writes=(TritonTransfer(1, g.width * g.output_bytes),),
-        vector_ops=updates * (3 * g.width + 5) + (g.width if updates else 0),
+        vector_ops=updates * (_MERGE_ELEM_OPS * g.width + _MERGE_LSE_OPS) + (g.width if updates else 0),
         reduction_ops=updates, sfu_ops=2 * updates + bool(updates),
         ub_working_bytes=live + partial.row_bytes + lse.row_bytes,
-        buffered_bytes=partial.row_bytes + lse.row_bytes, vector_precision="fp32",
+        buffered_bytes=partial.row_bytes + lse.row_bytes, vector_precision=Slot.of("fp32"),
     ), buffers=2)
 
 
@@ -626,6 +520,7 @@ class TritonLaunchGeometry:
     q_width: Slot[int] = EMPTY_SLOT
     k_width: Slot[int] = EMPTY_SLOT
     v_width: Slot[int] = EMPTY_SLOT
+    buffers: Slot[Literal[1, 2]] = EMPTY_SLOT
 
 
 def _physical_geometry(
@@ -677,6 +572,22 @@ def _physical_geometry(
     match kernel:
         case TritonKernel.ROPE | TritonKernel.SPLIT_QKV | TritonKernel.SPLIT_QKV_SIMT:
             split = kernel != TritonKernel.ROPE
+            rotary_sem = semantics.rotary_dim if isinstance(semantics, RotaryPositionalSemantics) else 0
+            if not split and "query" not in reads and ("x" in reads or "output" in writes):
+                if "x" in reads:
+                    x = tensor("x")
+                    coefficient = tensor("r1")
+                    rotary_width = rotary_sem or coefficient.logical_shape[-1]
+                    coeff_bytes = _element_bytes(coefficient)
+                else:
+                    x = tensor("output", output=True)
+                    rotary_width = rotary_sem
+                    coeff_bytes = _element_bytes(x)
+                head = x.logical_shape[-1]
+                tokens = x.logical_shape[0]
+                q_heads = prod(x.logical_shape[1:-1]) if len(x.logical_shape) >= _ROTARY_3D_RANK else 1
+                rotary = positive("rotary_dim", launch.rotary_dim.value_or(rotary_width))
+                return RopeGeometry(tokens, q_heads, 0, head, rotary, _element_bytes(x), coeff_bytes)
             q, k = tensor("query", output=split), tensor("key", output=split)
             if (len(q.logical_shape) < 3 or len(k.logical_shape) < 3
                     or q.logical_shape[:-2] != k.logical_shape[:-2]
@@ -685,7 +596,7 @@ def _physical_geometry(
             q_heads, head = q.logical_shape[-2:]
             kv_heads = k.logical_shape[-2]
             coefficient = tensor("cos_sin_cache")
-            rotary_width = semantics.rotary_dim if isinstance(semantics, RotaryPositionalSemantics) else coefficient.logical_shape[-1]
+            rotary_width = rotary_sem or coefficient.logical_shape[-1]
             rotary = positive("rotary_dim", launch.rotary_dim.value_or(rotary_width))
             tokens = prod(q.logical_shape[:-2])
             if split:
@@ -765,8 +676,11 @@ def _physical_geometry(
             raise ModelingError(f"triton_profile_unsupported:{kernel}")
 
 
+_DEFAULT_LAUNCH_GEOMETRY = TritonLaunchGeometry()
+
+
 def triton_program_for_op(
-    op: PhysicalKernelOp, launch: TritonLaunchGeometry = TritonLaunchGeometry(),
+    op: PhysicalKernelOp, launch: TritonLaunchGeometry = _DEFAULT_LAUNCH_GEOMETRY,
 ) -> TritonProgramSpec:
     """Bind a Triton profile to physical operands and the launch declaration."""
     abi = op.validate_executable_abi()
@@ -777,7 +691,8 @@ def triton_program_for_op(
         kernel = TritonKernel(abi.implementation_id)
     except ValueError as error:
         raise ModelingError(f"triton_profile_unsupported:{abi.implementation_id}") from error
-    if abi.launch_path != "triton" or not isinstance(op.spec, VectorNormKernelSpec):
+    if abi.launch_path != "triton":
         raise ModelingError(f"triton_invalid_profile_binding:{op.occurrence_key}:{kernel}")
     geometry = _physical_geometry(kernel, op, launch)
-    return profile_triton_kernel(kernel, geometry).program
+    program = profile_triton_kernel(kernel, geometry).program
+    return replace(program, buffers=launch.buffers.value) if launch.buffers.present else program

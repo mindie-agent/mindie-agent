@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-from dataclasses import fields, replace
+from dataclasses import replace
 from typing import get_type_hints
 
 import pytest
@@ -213,7 +213,8 @@ def test_local_projection_eligibility_consumes_typed_per_linear_sharding():
 
 def test_cache_dtype_binding_and_layer_cache_abi_are_distinct():
     assert get_type_hints(bind_prefill_cache_store)["abi"] is CacheDtypeBinding
-    assert len(fields(CacheStateABI)) == 28
+    assert "pool_region" in get_type_hints(CacheStateABI)
+    assert "kv_pool_regions" in get_type_hints(CacheDtypeBinding)
 
 
 @pytest.mark.parametrize("role", ("colocated", "pd_disaggregated", "pd_prefill", "pd_decode"))

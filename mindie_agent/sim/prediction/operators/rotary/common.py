@@ -18,7 +18,7 @@ from itertools import product
 
 from mindie_agent.contracts.abi_signatures import AbiSignatureTemplate, lookup_abi_signature
 from mindie_agent.sim.ir import DieMicroarchSpec, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, PortName
+from mindie_agent.sim.ir.bindings import PortName
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
     CaptureEligibility,
@@ -40,9 +40,22 @@ from mindie_agent.sim.ir.leaf_program import (
     ResourceWorkTerms,
     SyncEdge,
 )
-from mindie_agent.sim.ir.leaf_specs import RotaryParams, VectorNormKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    RotaryParams,
+    VectorNormKernelSpec,
+    mrope_lane_work,
+    mrope_scratch_lanes,
+    partial_rotary_work,
+    rotary_invocation_lanes,
+    rotary_lane_work,
+)
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalTensorLayout
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.operators.triton import (
+    ROTARY_TRITON_KERNELS,
+    evaluate_triton_program,
+    triton_program_for_op,
+)
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.operators import operator_choice
@@ -88,7 +101,6 @@ def _owner_partition(tokens: int, heads: int, domain: int) -> dict[str, int]:
 _INT64_POSITION_BYTES = 8
 
 
-_ROTARY_VEC_OPS_PER_ELEM = 3
 
 
 _OPS_PER_TFLOP = 1e12
@@ -149,6 +161,7 @@ CACHE_ABIS = frozenset({
 
 
 ROTARY_LEAF_ABIS = APPLY_ABIS | CACHE_ABIS | {PRECOMPUTE_ABI, SISO_ABI, ROTARY_MUL_ABI}
+ROTARY_TRITON_IDS = frozenset(kernel.value for kernel in ROTARY_TRITON_KERNELS)
 
 
 UPSTREAM_REVISION = "2d3f4f6db0231ac2e9e487cf62e94f6e173eb946"
@@ -236,23 +249,6 @@ _NS_PER_MS = 1_000_000
 _SIMT_WARP_LANES = 32
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class MRopeParams(RotaryParams):
-    """Section lengths of the three position axes for the default cache layout."""
-
-    sections: tuple[int, int, int]
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        fields = RotaryParams.canonical_fields(self, encode)
-        fields["sections"] = encode(self.sections)
-        return fields
-
-    def __post_init__(self) -> None:
-        if (len(self.sections) != len(_MROPE_SECTIONS[0]) or min(self.sections) <= 0
-                or sum(self.sections) * COS_SIN_TENSOR_COUNT != self.rotary_width):
-            raise ValueError("rotary_invalid_mrope_sections")
-
-
 def _check_deferred_primitive(*selectors: str) -> None:
     for selector in selectors:
         compact = "".join(char for char in selector.lower() if char.isalnum())
@@ -293,6 +289,10 @@ class RotaryPhysics:
         spec = op.spec
         if spec.kind != "vector_norm":
             raise ValueError("rotary_requires_vector_norm_spec")
+        if spec.triton_program.present:
+            return evaluate_triton_program(spec.triton_program.value, hw, op=op)
+        if abi.implementation_id in ROTARY_TRITON_IDS:
+            return evaluate_triton_program(triton_program_for_op(op), hw, op=op)
         invocation = _rotary_invocation(op, spec)
         if not hw.microarch.present:
             raise ValueError("rotary_requires_aiv_microarchitecture")
@@ -524,6 +524,7 @@ class _RotaryInvocation:
     k_heads: int = 0
     casts_per_element: int = 0
     cache_sections: int = 1
+    partial_inplace: bool = False
 
     @property
     def dual(self) -> bool:
@@ -594,18 +595,7 @@ def _rotary_invocation(op: PhysicalKernelOp, spec: VectorNormKernelSpec) -> _Rot
 
     width = rotary.rotary_width
     heads = rotary.num_heads
-    # Explicit-head layouts count one head per row. Packed token rows can
-    # account for multiple heads when their width declares the packed stride.
-    rows = spec.rows
-    if spec.width == heads * rotary.head_dim or (
-        route in {ABI_IMPLEMENTATION, SISO_ABI}
-        and spec.width == heads * width
-        and spec.width != rotary.head_dim
-    ):
-        rows *= heads
-    tokens, remainder = divmod(rows, heads)
-    if remainder:
-        raise ValueError("rotary_invalid_token_head_geometry")
+    tokens = rotary.token_rows(spec.rows, spec.width, route)
 
     input_width = width if route in {ABI_IMPLEMENTATION, SISO_ABI} else rotary.head_dim
     input_row = math.ceil(input_width * dtype_bytes(spec.input_dtype))
@@ -640,7 +630,7 @@ def _rotary_invocation(op: PhysicalKernelOp, spec: VectorNormKernelSpec) -> _Rot
              + int(dtype_bytes(spec.output_dtype) != dtype_bytes(spec.compute_dtype))) if route in {IMPLEMENTATION, SISO_ABI} else 0
     return _RotaryInvocation(
         tokens, heads, width, input_row, output_row, coeff_rows, rotary.interleaved,
-        position_row_bytes=positions, casts_per_element=casts,
+        position_row_bytes=positions, casts_per_element=casts, partial_inplace=rotary.partial_inplace,
     )
 
 
@@ -674,8 +664,8 @@ def _mrope_cache(
     if not spec.rotary.present:
         return None
     rotary = spec.rotary.value
-    explicit = isinstance(rotary, MRopeParams)
-    sections = rotary.sections if isinstance(rotary, MRopeParams) else next(
+    explicit = rotary.mrope.present
+    sections = rotary.section_widths() or next(
         (sizes for sizes in _MROPE_SECTIONS if sum(sizes) * COS_SIN_TENSOR_COUNT == invocation.width), (),
     )
     # Shape-only callers of the existing mrope recipe may carry the generic
@@ -683,9 +673,9 @@ def _mrope_cache(
     if ((abi.implementation_id, abi.aclnn_symbol) == (IMPLEMENTATION, ROTARY_ACLNN_SYMBOL)
             and abi.binding_origin == "caller" and op.source_logical_ids == (MROPE_RECIPE,)
             and not (op.inputs or op.outputs) and sections):
-        return _MRopeCache(sections, _INT64_POSITION_BYTES, math.ceil(dtype_bytes(spec.input_dtype)),
+        return _MRopeCache((sections[0], sections[1], sections[2]), _INT64_POSITION_BYTES, math.ceil(dtype_bytes(spec.input_dtype)),
                            (invocation.heads, invocation.heads))
-    if not sections:
+    if len(sections) != len(_MROPE_SECTIONS[0]):
         return None
     if (abi.implementation_id not in CACHE_ABIS or not invocation.dual or position is None
             or position.logical_shape != (len(sections), invocation.tokens)):
@@ -696,7 +686,7 @@ def _mrope_cache(
     # the cache table or section lengths.
     if not explicit and _rotary_input(op, _COEFFICIENT_NAMES) is None:
         return None
-    return _MRopeCache(sections, math.ceil(dtype_bytes(position.dtype)),
+    return _MRopeCache((sections[0], sections[1], sections[2]), math.ceil(dtype_bytes(position.dtype)),
                        _cache_row_bytes(op, 1, rotary.coefficient_dtype),
                        (invocation.q_heads, invocation.k_heads))
 
@@ -735,15 +725,12 @@ def _mrope_vector_work(
     # The paired path uses DeInterleave / Interleave on register-based AIVs,
     # and GatherMask / Gather around the same half rotation on earlier AIVs.
     width = inv.width
-    rotate = _ROTARY_VEC_OPS_PER_ELEM * width
-    sign = width // 2 if reg_pairs else width
-    shuffles = width * COS_SIN_TENSOR_COUNT if inv.interleaved else 0
     casts = int(inv.input_row_bytes != head_dim * _FP32_BYTES) + int(inv.output_row_bytes != head_dim * _FP32_BYTES)
-    coeff_casts = width * int(cache.coefficient_bytes != _FP32_BYTES)
-    ops = (head_rows * (rotate + sign + shuffles + casts * width)
-           + gathers * COS_SIN_TENSOR_COUNT * (scratch_lanes + coeff_casts))
-    if query and not reg_pairs:
-        ops += tiles * width  # Duplicate the two sign halves for Q and K.
+    ops = mrope_lane_work(
+        head_rows, width, casts, gathers, scratch_lanes, interleaved=inv.interleaved,
+        register_pairs=reg_pairs, coefficient_cast=cache.coefficient_bytes != _FP32_BYTES,
+        sign_tiles=tiles if query and not reg_pairs else 0,
+    )
     fp32_row = width * int(_FP32_BYTES)
     # Slice copy, output assembly, two coefficient broadcasts and the
     # half swap or paired permutation. All reside in UB.
@@ -790,7 +777,7 @@ def _build_mrope_program(
     dma_bytes = sum(_round_up(prefix + size, _UB_ALIGNMENT_BYTES) for prefix, size in padded)
     scratch = tuple(prefix + size for prefix, size in padded[:-1]
                     if cache.coefficient_bytes != _FP32_BYTES or size % _UB_ALIGNMENT_BYTES)
-    scratch_lanes = sum(scratch) // cache.coefficient_bytes
+    scratch_lanes = mrope_scratch_lanes(cache.sections, cache.coefficient_bytes, _UB_ALIGNMENT_BYTES)
     gather_waits = len(scratch) or 1
     gather_ms = ((len(cache.sections) * _MTE2_STARTUP_CYCLES + gather_waits * _HBM_READ_LATENCY_CYCLES) * cycle_ms
                  + gather_waits * (load_flag + flag_ms))
@@ -954,16 +941,13 @@ def _vector_work(
     rows: int, tokens: int, vector_peak: float, simt_rate: float,
 ) -> tuple[int, tuple[PipeCapTerm, ...]]:
     width = invocation.width
-    # Interleaving negates one lane per pair for each head. Rotate-half can
-    # negate the shared sine once per token on the owner.
-    sign_rows = rows if invocation.interleaved else tokens
-    passes = _ROTARY_VEC_OPS_PER_ELEM + invocation.casts_per_element
-    if invocation.precompute:
-        # Each cos/sin pair emits two coefficients, with one trig op per coefficient.
-        sign_rows, passes = 0, 1 + invocation.casts_per_element
-    elif invocation.dual:
-        sign_rows = rows if invocation.indexed else 0
-    useful = passes * rows * width + sign_rows * (width if invocation.dual else width // 2)
+    passes, sign_rows, sign_width = rotary_invocation_lanes(
+        tokens, rows, width, invocation.casts_per_element, interleaved=invocation.interleaved,
+        dual=invocation.dual, indexed=invocation.indexed, precompute=invocation.precompute,
+    )
+    useful = rotary_lane_work(passes, rows, width, sign_rows, sign_width)
+    if invocation.partial_inplace:
+        useful = partial_rotary_work(tokens, rows // tokens, width) if tokens else 0
     if simt_rate:
         warp_instructions = rows * (_round_up(width, _SIMT_WARP_LANES) // _SIMT_WARP_LANES * passes + 1)
         equivalent_ops = useful * dict(hw.vector_peaks_tflops)["vector"] / vector_peak
@@ -971,9 +955,11 @@ def _vector_work(
         return useful, (PipeCapTerm("aiv", equivalent_ops * simt_rate / (warp_instructions * MS_PER_SECOND)),)
     lanes = int(VECTOR_WIDTH_BYTES / dtype_bytes(precision))
     issued = passes * rows * _round_up(width, lanes)
-    issued += sign_rows * _round_up(width if invocation.dual else width // 2, lanes)
+    issued += sign_rows * _round_up(sign_width, lanes)
     if invocation.interleaved:
         issued += rows * _round_up(width, lanes)  # UB permutation of the paired lanes.
+    if invocation.partial_inplace:
+        issued = max(issued, useful)
     measured = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv").value_or(0.0)
     nominal = vector_peak * _OPS_PER_TFLOP / hw.microarch.value.aiv_count
     measured_prec = measured * (_FP32_BYTES / dtype_bytes(precision)) if measured else 0.0

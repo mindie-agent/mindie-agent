@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from itertools import combinations
+from itertools import combinations, pairwise
 from math import ceil, fsum, isfinite, isnan, nan
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Literal, Never, Protocol, Self, TypedDict, TypeVar
@@ -3643,54 +3643,113 @@ class ResidentRegion:
 _EXTERNAL_REGION_PIPES = frozenset({"h2d_dma", "d2h_dma", "offload_ssd", "hccl_tx", "hccl_rx", "switch_plane"})
 
 
-def _region_access(leaf: LeafExecutionProgram, direction: _AccessDirection, size: int) -> Slot[DirectionalHbmAccess]:
-    """Match a transfer only when exactly one executed access covers the version."""
-    match = None
+_RegionTxnId = tuple[int, str, int, int, int]
+
+
+def _region_accesses(
+    leaf: LeafExecutionProgram, direction: _AccessDirection,
+) -> dict[_RegionTxnId, tuple[DirectionalHbmAccess, int]]:
+    """Index executed ranges by die, allocation, byte interval and version."""
+    result: dict[_RegionTxnId, tuple[DirectionalHbmAccess, int]] = {}
+    ambiguous: set[_RegionTxnId] = set()
     for stage, count in leaf.stage_runs():
         for access in stage.hbm_accesses:
-            if access.direction != direction or access.logical_bytes != size:
+            if access.direction != direction or not access.access_identity.present:
                 continue
-            if match is not None or count != 1:
-                return EMPTY_SLOT
-            match = access
-    return Slot.of(match) if match is not None else EMPTY_SLOT
+            identity = access.access_identity.value
+            if (identity.access_kind != direction or identity.die != access.die
+                    or identity.byte_span != access.logical_bytes
+                    or identity.operand_role not in {"output", "activation", "scratch"}):
+                continue
+            key = identity.l2_key_tuple
+            if key in result:
+                ambiguous.add(key)
+            result[key] = access, count
+    return {key: value for key, value in result.items() if key not in ambiguous}
 
 
 def _region_leaf_mode(leaf: LeafExecutionProgram) -> _OwnerAxis:
     return "aic" if leaf.total_work.total_aic_flops else "aiv"
 
 
-def _region_routes(datapath: DatapathCapabilitySpec, leaves: Sequence[LeafExecutionProgram], edge: ResidentTransfer) -> tuple[str, ...]:
+@dataclass(frozen=True, slots=True)
+class _ResidentRoutes:
+    pools: tuple[str, ...]
+    store_alignment: int = 0
+    load_alignment: int = 0
+
+
+def _region_routes(datapath: DatapathCapabilitySpec, leaves: Sequence[LeafExecutionProgram], edge: ResidentTransfer) -> _ResidentRoutes:
     producer = _region_leaf_mode(leaves[edge.producer])
     consumers = {_region_leaf_mode(leaves[index]) for index in edge.consumers}
     if producer == "aiv" and consumers == {"aiv"}:
         datapath.route("ub", "ub", edge.dtype, Slot.of(0))
-        return ("ub",)
+        return _ResidentRoutes(("ub",))
     if not datapath.aic_aiv_pairs:
         raise ModelingError("fuse_region_owner_pair_missing")
     core, lanes = datapath.aic_aiv_pairs[0]
     owners = {"aic": core, "aiv": lanes[0]}
-    if producer == "aic":
-        datapath.route("l0c", "ub", edge.dtype, Slot.of(owners))
-    if "aic" in consumers:
-        datapath.route("ub", "l1", edge.dtype, Slot.of(owners))
-        return "ub", "l1"
-    return ("ub",)
+    store = datapath.route("l0c", "ub", edge.dtype, Slot.of(owners)).path if producer == "aic" else None
+    load = datapath.route("ub", "l1", edge.dtype, Slot.of(owners)).path if "aic" in consumers else None
+    if (store is not None and store.unit != "fixpipe") or (load is not None and load.unit != "mte3"):
+        raise ModelingError(f"fuse_region_handoff_pipe_unproven:{edge.name}")
+    return _ResidentRoutes(
+        ("ub", "l1") if load is not None else ("ub",),
+        store.alignment_bytes if store is not None else 0, load.alignment_bytes if load is not None else 0,
+    )
 
 
-def _adjust_region_accesses(leaf: LeafExecutionProgram, removed: set[int]) -> LeafExecutionProgram:
+@dataclass(frozen=True, slots=True)
+class _ResidentHandoff:
+    fixpipe_bytes: int = 0
+    mte3_bytes: int = 0
+
+
+def _adjust_region_accesses(
+    leaf: LeafExecutionProgram, removed: Mapping[int, _ResidentHandoff],
+) -> LeafExecutionProgram:
+    read = write = fixpipe = mte3 = 0.0
+    for stage, count in leaf.stage_runs():
+        for access in stage.hbm_accesses:
+            if id(access) in removed:
+                handoff = removed[id(access)]
+                fixpipe += handoff.fixpipe_bytes * count
+                mte3 += handoff.mte3_bytes * count
+                if access.direction == "read":
+                    read += access.dram_service_bytes * count
+                else:
+                    write += access.dram_service_bytes * count
+
     def stage_accesses(stage: LeafStageSpec) -> LeafStageSpec:
-        accesses = tuple(access for access in stage.hbm_accesses if id(access) not in removed)
-        if len(accesses) == len(stage.hbm_accesses):
+        eliminated = tuple(access for access in stage.hbm_accesses if id(access) in removed)
+        if not eliminated:
             return stage
+        accesses = tuple(access for access in stage.hbm_accesses if id(access) not in removed)
+        moved = tuple(removed[id(access)] for access in eliminated)
+        fixpipe_handoff = sum(handoff.fixpipe_bytes for handoff in moved)
+        mte3_handoff = sum(handoff.mte3_bytes for handoff in moved)
         work = replace(
             stage.work,
             hbm_read_bytes=sum(access.dram_service_bytes for access in accesses if access.direction == "read"),
             hbm_write_bytes=sum(access.dram_service_bytes for access in accesses if access.direction == "write"),
+            fixpipe_bytes=max(stage.work.fixpipe_bytes, fixpipe_handoff + sum(
+                access.aligned_bytes for access in accesses if access.copy_pipe == "fixpipe"
+            )) if fixpipe_handoff else stage.work.fixpipe_bytes,
+            mte3_bytes=max(stage.work.mte3_bytes, mte3_handoff + sum(
+                access.aligned_bytes for access in accesses if access.copy_pipe == "mte3"
+            )) if mte3_handoff else stage.work.mte3_bytes,
         )
         return replace(stage, hbm_accesses=accesses, work=work)
 
-    return map_region_stages(leaf, stage_accesses)
+    if read > leaf.total_work.hbm_read_bytes or write > leaf.total_work.hbm_write_bytes:
+        raise ModelingError(f"fuse_region_hbm_transaction_billing_mismatch:{leaf.occurrence_key}")
+    return replace(map_region_stages(leaf, stage_accesses), total_work=replace(
+        leaf.total_work,
+        hbm_read_bytes=leaf.total_work.hbm_read_bytes - read,
+        hbm_write_bytes=leaf.total_work.hbm_write_bytes - write,
+        fixpipe_bytes=max(leaf.total_work.fixpipe_bytes, fixpipe),
+        mte3_bytes=max(leaf.total_work.mte3_bytes, mte3),
+    ))
 
 
 def map_region_stages(leaf: LeafExecutionProgram, transform: Callable[[LeafStageSpec], LeafStageSpec]) -> LeafExecutionProgram:
@@ -3735,6 +3794,16 @@ def compile_resident_region(
     ):
         raise ModelingError("fuse_region_cv_route_missing")
 
+    for leaf in leaves:
+        if leaf.memory_delta.persistent_delta_bytes:
+            raise ModelingError("fuse_region_persistent_state_effect")
+        if leaf.memory_delta.ub_peak_bytes == 0 and (
+            leaf.total_work.total_hbm_bytes or leaf.total_work.mte2_aiv_bytes or leaf.total_work.mte3_bytes
+            or any(stage.work.total_hbm_bytes or stage.work.mte2_aiv_bytes or stage.work.mte3_bytes
+                   or any(access.logical_bytes for access in stage.hbm_accesses)
+                   for stage, _ in leaf.stage_runs())
+        ):
+            raise ModelingError(f"fuse_region_ub_liveness_missing:{leaf.occurrence_key}")
     buffers = [
         LiveBufferSpec(f"phase:{index}:{pool}", pool, peak, index, index + 1,
                        owner_kind="aiv" if pool == "ub" else "aic")
@@ -3746,24 +3815,45 @@ def compile_resident_region(
             ("l0c", leaf.memory_delta.l0c_peak_bytes),
             ("ub", leaf.memory_delta.ub_peak_bytes),
         )
-        if peak
     ]
-    removed: list[set[int]] = [set() for _ in leaves]
+    removed: list[dict[int, _ResidentHandoff]] = [{} for _ in leaves]
+    reads = tuple(_region_accesses(leaf, "read") for leaf in leaves)
+    writes = tuple(_region_accesses(leaf, "write") for leaf in leaves)
     for edge in transfers:
-        accesses = (
-            (edge.producer, _region_access(leaves[edge.producer], "write", edge.size)),
-            *((idx, _region_access(leaves[idx], "read", edge.size)) for idx in edge.consumers),
+        if (not edge.consumers or len(set(edge.consumers)) != len(edge.consumers)
+                or not 0 <= edge.producer < min(edge.consumers) <= max(edge.consumers) < len(leaves)):
+            raise ModelingError(f"fuse_region_transfer_order_invalid:{edge.name}")
+        exported = tuple(sorted(key for key in writes[edge.producer] if key[1] == edge.name))
+        exported_set = set(exported)
+        if (not exported or any(not exported_set <= reads[index].keys() for index in edge.consumers)
+                or sum(hi - lo for _, _, lo, hi, _ in exported) != edge.size
+                or len({(die, version) for die, _, _, _, version in exported}) != 1
+                or any(left[3] != right[2] for left, right in pairwise(exported))):
+            raise ModelingError(f"fuse_region_private_version_unproven:{edge.name}")
+        accesses = tuple(
+            (index, mapping[key])
+            for index, mapping in ((edge.producer, writes[edge.producer]),
+                                   *((idx, reads[idx]) for idx in edge.consumers))
+            for key in exported
         )
-        if any(not access.present or id(access.value) in removed[index] for index, access in accesses):
-            continue
-        for pool in _region_routes(datapath, leaves, edge):
-            buffers.append(LiveBufferSpec(
-                f"{edge.name}:{pool}", pool, edge.size, edge.producer, max(edge.consumers) + 1,
-                owner_kind="aiv" if pool == "ub" else "aic",
-            ))
-        for idx, access in accesses:
-            if access.present:
-                removed[idx].add(id(access.value))
+        if any(count != 1 or id(access) in removed[index] for index, (access, count) in accesses):
+            raise ModelingError(f"fuse_region_private_handoff_unproven:{edge.name}")
+        routes = _region_routes(datapath, leaves, edge)
+        for pool in routes.pools:
+            for _, _, lo, hi, version in exported:
+                buffers.append(LiveBufferSpec(
+                    f"{edge.name}:{version}:{lo}:{hi}:{pool}", pool, hi - lo,
+                    edge.producer, max(edge.consumers) + 1,
+                    owner_kind="aiv" if pool == "ub" else "aic",
+                    alignment_bytes=max(1, routes.store_alignment, routes.load_alignment),
+                ))
+        for index, (access, _) in accesses:
+            store_alignment = routes.store_alignment if index == edge.producer else 0
+            load_alignment = routes.load_alignment if index != edge.producer and modes[index] == "aic" else 0
+            removed[index][id(access)] = _ResidentHandoff(
+                ceil_div(access.logical_bytes, store_alignment) * store_alignment if store_alignment else 0,
+                ceil_div(access.logical_bytes, load_alignment) * load_alignment if load_alignment else 0,
+            )
 
     uses_simt = any(term.pipe == "simt_ops" for leaf in leaves
                     for stage, _ in leaf.stage_runs() for term in stage.work.extended)
@@ -3779,20 +3869,24 @@ def compile_resident_region(
     handoffs = (0.0, *(envelope.paired_sync_ms if left != right else
                       envelope.aic_barrier_ms if left == "aic" else envelope.aiv_barrier_ms
                       for left, right in zip(modes[:-1], modes[1:], strict=True)))
+    eliminated_bytes = sum(int(leaf.total_work.total_hbm_bytes - phase.total_work.total_hbm_bytes)
+                           for leaf, phase in zip(leaves, phases, strict=True))
     proof = MegaKernelFeasibilityProof(
-        True, *l1, *ub, False, True, active_parallelism, boundaries, bool(layouts), layouts, 0, (), peaks,
+        True, *l1, *ub, False, True, active_parallelism, boundaries, bool(layouts), layouts, eliminated_bytes, (), peaks,
     )
     return ResidentRegion(phases, handoffs, proof)
 
 
 def compile_private_l2_edge(producer: LeafExecutionProgram, consumer: LeafExecutionProgram, size: int, *, usable_bytes: int, memory_access: Slot[MemoryAccessSpec]) -> Slot[tuple[LeafExecutionProgram, LeafExecutionProgram]]:
     """Use the private-workspace cache rule for a version consumed before eviction."""
-    store_slot = _region_access(producer, "write", size)
-    load_slot = _region_access(consumer, "read", size)
-    if not store_slot.present or not load_slot.present:
+    stores, loads = _region_accesses(producer, "write"), _region_accesses(consumer, "read")
+    identities = stores.keys() & loads.keys()
+    if len(identities) != 1:
         return EMPTY_SLOT
-    store, load = store_slot.value, load_slot.value
-    if store.l2_bypass or load.l2_bypass or store.die != load.die:
+    identity, = identities
+    store, writes = stores[identity]
+    load, reads = loads[identity]
+    if writes != 1 or reads != 1 or store.logical_bytes != size or store.l2_bypass or load.l2_bypass:
         return EMPTY_SLOT
     other_demand = sum(
         count * (sum(access.aligned_bytes for access in stage.hbm_accesses
@@ -3804,13 +3898,13 @@ def compile_private_l2_edge(producer: LeafExecutionProgram, consumer: LeafExecut
     if peak > usable_bytes or not store.dram_service_bytes:
         return EMPTY_SLOT
     state = AdmissionMemoryView({store.die: usable_bytes}, memory_access=memory_access)
-    name = "private_intermediate"
+    _, name, base, _, version = identity
     visibility = VisibilityContract(scope="die", live_out=False, private_workspace=True)
-    key = ReuseKey(store.die, name, 0)
-    runs = AddressRunPlan((AddressRun(0, 1, size, size),), sector_bytes=Slot.of(store.sector_bytes))
+    key = ReuseKey(store.die, name, version)
+    runs = AddressRunPlan((AddressRun(base, 1, size, size),), sector_bytes=Slot.of(store.sector_bytes))
     if store.copy_pipe not in ("fixpipe", "mte3") or load.copy_pipe not in ("mte2_aic", "mte2_aiv"):
         raise ModelingError("fuse_region_private_l2_copy_pipe_invalid")
-    write = MemoryAccessPattern(name, 0, store.die, 0, "write", store.copy_pipe, size, runs, Slot.of(key), Slot.of(peak), visibility)
+    write = MemoryAccessPattern(name, version, store.die, base, "write", store.copy_pipe, size, runs, Slot.of(key), Slot.of(peak), visibility)
     read = replace(write, direction="read", pipe=load.copy_pipe)
     for pattern, access in ((write, store), (read, load)):
         hit, miss = state.admit_access(pattern, Slot.of(access.aligned_bytes))

@@ -332,6 +332,7 @@ class Event:
     bound_family: str = "unknown"
     is_comm: bool = False
     is_aicpu: bool = False
+    is_hccl_aicpu_shadow: bool = field(default=False, kw_only=True)
     input_shapes: str = ""
     input_dtypes: str = ""
     input_formats: str = ""

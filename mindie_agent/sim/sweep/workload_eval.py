@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import fsum
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.origin_receipt import CohortIterationPlan, IterationEvents, MemoryBindings
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -50,8 +51,12 @@ class WorkloadScreen:
 class StratifiedWorkloadEvaluator:
     """Submit realized iteration plans without pooling away their replica assignments."""
 
-    def __init__(self, case: Case, *, spine: CanonicalOriginSpine | None = None) -> None:
+    def __init__(
+        self, case: Case, *, spine: CanonicalOriginSpine | None = None,
+        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    ) -> None:
         self.case = case
+        self.admission_mode = admission_mode
         self.spine = spine if spine is not None else CanonicalOriginSpine(case)
 
     def uniform_decode_views(
@@ -81,14 +86,16 @@ class StratifiedWorkloadEvaluator:
         participant_events: Mapping[int, Event], predecessor_events: tuple[Event, ...] = (),
     ) -> IterationEvents[Event]:
         clock = EMPTY_SLOT if engine is None else Slot.of(engine)
-        return self.spine.submit_iteration_plan(clock, cohort, memory, participant_events, predecessor_events)
+        return self.spine.submit_iteration_plan(
+            clock, cohort, memory, participant_events, predecessor_events, admission_mode=self.admission_mode,
+        )
 
     def measure(self, views_by_replica: tuple[tuple[int, tuple[RequestView, ...]], ...]) -> float:
         cohort = CohortIterationPlan(
             "screen", 0, tuple((replica, IterationPlan(views)) for replica, views in views_by_replica),
             tuple((int(die.rank), int(die.rank)) for die in self.case.machine.dies),
         )
-        return self.spine.measure_iteration_ms(cohort)
+        return self.spine.measure_iteration_ms(cohort, admission_mode=self.admission_mode)
 
     def screen(
         self, distribution: WorkloadDistributionSpec, *,

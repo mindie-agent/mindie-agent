@@ -13,10 +13,14 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _typed_engine, leaf_occurrence
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.roofline import dram_service, kernel_roofline
 from mindie_agent.sim.ir import ResolvedHardwareEnv
+from mindie_agent.sim.ir.affine_legalize import BitAffineLayout
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MatrixKernelSpec
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt
@@ -27,6 +31,8 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -41,6 +47,7 @@ def _kernel(
     model: str, sku: str, request: StepRequest, role: str, *, tp: int = 1, kv_cache_dtype: str | None = None,
 ) -> tuple[EvaluatedKernelReceipt, LeafExecutionProgram, ResolvedHardwareEnv]:
     case = compose_case(model, sku, options={
+        "admission_mode": _PROBE,
         "quant": "w8a8", "tp": tp, "layers": 1, "kv_cache_dtype": kv_cache_dtype,
     })
     spine, _, _, plan = compile_origin_step(case, request)
@@ -54,7 +61,7 @@ def _kernel(
 
 
 def _op(model: str, sku: str, request: StepRequest, role: str) -> tuple[PhysicalKernelOp, ResolvedHardwareEnv]:
-    case = compose_case(model, sku, options={"quant": "w8a8", "layers": 1})
+    case = compose_case(model, sku, options={"admission_mode": _PROBE, "quant": "w8a8", "layers": 1})
     _, _, _, plan = compile_origin_step(case, request)
     op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[2:] == (0, f"s0.l0.{role}"))
     return leaf_occurrence(op, DefaultLeafFamilyRegistry()), plan.hardware_env
@@ -95,7 +102,7 @@ def _check_hit_ledger(leaf: LeafExecutionProgram) -> None:
 def test_arch22_fia_prefill_packs_gqa_and_keeps_the_copy_hit_ledger(
     sku: str, tp: int, tokens: int, minimum: float, maximum: float, prior_kv_bytes: int,
 ) -> None:
-    row, leaf, hw = _kernel("qwen3-32b", sku, StepRequest("prefill", tokens=tokens, scope="model"), "attention", tp=tp)
+    row, leaf, hw = _kernel("qwen3-32b", sku, StepRequest("prefill", admission_mode=_PROBE, tokens=tokens, scope="model"), "attention", tp=tp)
     assert minimum <= row.duration_us <= maximum
     assert 0 < row.l_star_us <= row.duration_us
     runs = tuple(leaf.stage_runs())
@@ -121,7 +128,7 @@ def test_arch22_fia_prefill_packs_gqa_and_keeps_the_copy_hit_ledger(
 
 @pytest.mark.parametrize("sku", (_A2, _A3))
 def test_arch22_prefill_packs_mha_and_mqa(sku: str) -> None:
-    request = StepRequest("prefill", tokens=2048, scope="model")
+    request = StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model")
     op, hw = _op("qwen3-32b", sku, request, "attention")
     kernel = DefaultLeafFamilyRegistry().lookup(op).kernel
     assert isinstance(op.spec, AttentionKernelSpec)
@@ -135,9 +142,9 @@ def test_arch22_prefill_packs_mha_and_mqa(sku: str) -> None:
     assert max(timings) <= 1.2 * min(timings)
 
 
-@pytest.mark.parametrize("kv_dtype", ("int8", "fp8_e4m3"))
-def test_arch22_tnd_prefill_excludes_quantized_kv(kv_dtype: str) -> None:
-    op, hw = _op("qwen3-32b", _A3, StepRequest("prefill", tokens=512, scope="model"), "attention")
+@pytest.mark.parametrize("kv_dtype", (DTypeCode.INT8, DTypeCode.FP8_E4M3))
+def test_arch22_tnd_prefill_excludes_quantized_kv(kv_dtype: DTypeCode) -> None:
+    op, hw = _op("qwen3-32b", _A3, StepRequest("prefill", admission_mode=_PROBE, tokens=512, scope="model"), "attention")
     assert isinstance(op.spec, AttentionKernelSpec) and op.spec.kv_layout == "TND"
     variant = replace(op, spec=replace(op.spec, kv_dtype=kv_dtype))
     leaf = DefaultLeafFamilyRegistry().lookup(op).kernel.build_program(variant, hw)
@@ -147,7 +154,7 @@ def test_arch22_tnd_prefill_excludes_quantized_kv(kv_dtype: str) -> None:
 
 
 def test_arch22_prefill_keeps_uncapped_hits_on_l2() -> None:
-    op, hw = _op("qwen3-32b", _A3, StepRequest("prefill", tokens=512, scope="model"), "attention")
+    op, hw = _op("qwen3-32b", _A3, StepRequest("prefill", admission_mode=_PROBE, tokens=512, scope="model"), "attention")
     band_entries = tuple(
         entry for entry in hw.primitive_binding.band_entries
         if "mte2_aic_hit_bytes_per_s_per_core" not in entry.band.value
@@ -168,8 +175,8 @@ def test_arch22_prefill_keeps_uncapped_hits_on_l2() -> None:
 def test_attention_variants_conserve_the_l2_hit_ledger(
     model: str, sku: str, cache: str | None, role: str, phase: str, implementation: str,
 ) -> None:
-    request = (StepRequest("decode", tokens=1, sequences=4, context=256, scope="model") if phase == "decode"
-               else StepRequest("prefill", tokens=512, scope="model"))
+    request = (StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=256, scope="model") if phase == "decode"
+               else StepRequest("prefill", admission_mode=_PROBE, tokens=512, scope="model"))
     _, leaf, _ = _kernel(model, sku, request, role, kv_cache_dtype=cache)
     assert leaf.implementation_id == implementation
     assert leaf.memory_delta.l2_hit_bytes > 0
@@ -177,7 +184,7 @@ def test_attention_variants_conserve_the_l2_hit_ledger(
 
 
 def test_mla_decode_conserves_the_l2_hit_ledger() -> None:
-    request = StepRequest("decode", tokens=1, sequences=4, context=256, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=256, scope="model")
     op, hw = _op("deepseek-v3.2", _A5, request, "latent_attention_batch")
     assert isinstance(op.spec, AttentionKernelSpec)
     mla_op = replace(
@@ -192,10 +199,36 @@ def test_mla_decode_conserves_the_l2_hit_ledger() -> None:
 
 
 def test_a5_fia_prefill_retains_existing_pipeline_timing() -> None:
-    row, leaf, _ = _kernel("qwen3-32b", _A5, StepRequest("prefill", tokens=512, scope="model"), "attention")
+    row, leaf, _ = _kernel("qwen3-32b", _A5, StepRequest("prefill", admission_mode=_PROBE, tokens=512, scope="model"), "attention")
     assert row.duration_us == pytest.approx(33.77, abs=0.1)
     assert row.bound_type == "aic"
     assert dram_service(leaf).copy_pipe_hit_bytes == 0
+
+
+def test_single_kv_head_uses_effective_pitch_and_one_owner() -> None:
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, scope="model")
+    op, hw = _op("qwen3-32b", _A5, request, "attention")
+    assert isinstance(op.spec, AttentionKernelSpec)
+    geometry = replace(op.spec, num_q_heads=1, num_kv_heads=1, kv_layout="PA_BSND")
+    core = replace(op, spec=geometry, stream_overlap=Slot.of(StreamOverlapContract(
+        op.stream_id, "compute_main", aic_core_partition=(0,), aiv_core_partition=(0, 1),
+    )))
+    registry = DefaultLeafFamilyRegistry()
+    leaf = registry.lookup(core).kernel
+    arch = hw.microarch.value
+    dense_rate = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value / arch.aic_count / 1000
+    packed = leaf.build_program(core, hw)
+    packed_caps = [cap.max_rate for stage, _ in packed.stage_runs() for cap in stage.caps if cap.pipe == "hbm_r"]
+    assert any(cap == pytest.approx(dense_rate) for cap in packed_caps)
+
+    layouts = tuple(replace(layout, affine_view=Slot.of(
+        BitAffineLayout("kv_backing", 8192 * 1024, 128, 0, (1024, 128), (8192, 16), 16, DTypeCode.BF16),
+    )) if port.port_name in {"key", "value", "key_cache", "value_cache", "kv_cache", "kv"} else layout
+                    for port, layout in zip(core.input_ports, core.inputs, strict=True))
+    assert layouts != core.inputs
+    strided = leaf.build_program(replace(core, inputs=layouts), hw)
+    strided_caps = [cap.max_rate for stage, _ in strided.stage_runs() for cap in stage.caps if cap.pipe == "hbm_r"]
+    assert strided_caps and min(strided_caps) <= dense_rate
 
 
 @pytest.mark.parametrize(("sku", "minimum", "maximum"), (
@@ -204,7 +237,7 @@ def test_a5_fia_prefill_retains_existing_pipeline_timing() -> None:
 def test_short_fia_decode_is_aiv_bound_with_a_small_compulsory_cut(
     sku: str, minimum: float, maximum: float,
 ) -> None:
-    request = StepRequest("decode", tokens=1, sequences=4, context=256, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=256, scope="model")
     row, leaf, _ = _kernel("qwen3-32b", sku, request, "attention", tp=2)
     assert minimum <= row.duration_us <= maximum
     assert row.bound_type == "aiv"
@@ -223,7 +256,7 @@ def test_short_fia_decode_is_aiv_bound_with_a_small_compulsory_cut(
 def test_short_fia_decode_stays_calibrated_at_tp1(
     ctx: int, sku: str, minimum: float, maximum: float,
 ) -> None:
-    request = StepRequest("decode", tokens=1, sequences=4, context=ctx, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=ctx, scope="model")
     row, _, _ = _kernel("qwen3-32b", sku, request, "attention")
     assert minimum <= row.duration_us <= maximum
     assert row.bound_type == "aiv"
@@ -237,7 +270,7 @@ def test_short_fia_decode_stays_calibrated_at_tp1(
 def test_long_fia_decode_streams_near_the_hbm_floor(sku: str, tp: int, contexts: tuple[int, ...]) -> None:
     previous = 0.0
     for ctx in contexts:
-        request = StepRequest("decode", tokens=1, sequences=4, context=ctx, scope="model")
+        request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=ctx, scope="model")
         row, leaf, hw = _kernel("qwen3-32b", sku, request, "attention", tp=tp)
         assert row.hbm_read_bytes >= 4 * ctx * (8 // tp) * 2 * 128 * 2
         assert row.bound_type == "hbm"
@@ -261,7 +294,7 @@ def test_long_fia_decode_streams_near_the_hbm_floor(sku: str, tp: int, contexts:
     (_A5, 3.2, 4.8), (_A3, 8.5, 13.0), (_A3_9362, 8.5, 13.0), (_A2, 8.5, 13.0),
 ))
 def test_narrow_router_decode_exposes_fixpipe_at_low_occupancy(sku: str, minimum: float, maximum: float) -> None:
-    request = StepRequest("decode", tokens=1, sequences=4, context=256, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=256, scope="model")
     row, leaf, hw = _kernel("qwen3-30b-a3b", sku, request, "router")
     assert row.aclnn_symbol == "aclnnMatmul"
     assert minimum <= row.duration_us <= maximum
@@ -275,7 +308,7 @@ def test_narrow_router_decode_exposes_fixpipe_at_low_occupancy(sku: str, minimum
 
 @pytest.mark.parametrize("tokens", (256, 512))
 def test_a5_narrow_router_prefill_drains_through_fixpipe(tokens: int) -> None:
-    row, leaf, _ = _kernel("qwen3-30b-a3b", _A5, StepRequest("prefill", tokens=tokens, scope="model"), "router")
+    row, leaf, _ = _kernel("qwen3-30b-a3b", _A5, StepRequest("prefill", admission_mode=_PROBE, tokens=tokens, scope="model"), "router")
     assert 7.5 <= row.duration_us <= 10.5
     assert row.bound_type == "aic"
     assert 0 < row.l_star_us <= row.duration_us
@@ -286,7 +319,7 @@ def test_a5_narrow_router_prefill_drains_through_fixpipe(tokens: int) -> None:
 
 @pytest.mark.parametrize("sku", (_A2, _A3, _A5))
 def test_router_matmul_keeps_critical_owner_service_across_width_and_wave_boundaries(sku: str) -> None:
-    request = StepRequest("decode", tokens=1, sequences=4, context=256, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=256, scope="model")
     op, hw = _op("qwen3-30b-a3b", sku, request, "router")
     assert isinstance(op.spec, MatrixKernelSpec)
     kernel = DefaultLeafFamilyRegistry().lookup(op).kernel

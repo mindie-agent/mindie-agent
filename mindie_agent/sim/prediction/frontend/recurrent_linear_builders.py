@@ -23,14 +23,18 @@ from mindie_agent.sim.catalog.config import config_mapping
 from mindie_agent.sim.catalog.ops import comm_op, vector_op
 from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
+    KDA_NATIVE_DECODE_DIM,
     CausalConvParams,
     GdnParams,
     KdaParams,
+    RecoverSsmParams,
     RecurrentKernelSpec,
+    gdn_gate_work,
+    kda_gate_work,
 )
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
@@ -38,6 +42,10 @@ from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpQuantContract,
     OpShardingContract,
+)
+from mindie_agent.sim.ir.op_domain_contracts import (
+    NativeCallDeclaration,
+    TensorGeometry,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     EMPTY_OP_EXECUTION_CONTRACT,
@@ -48,6 +56,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpRecurrentContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend import kda_projection_builders
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import pcp_uniform_peer_rows
@@ -60,13 +69,14 @@ from mindie_agent.sim.prediction.lowering import Builder
 from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
     GDN_CHUNK64_TOKENS,
 )
-from mindie_agent.sim.prediction.operators.recurrent.leaf import recover_ssm_enabled
+from mindie_agent.sim.prediction.operators.recurrent.leaf import KDA_RECOVER_SSM_VERIFY
 from mindie_agent.sim.prediction.projections import (
+    kda_nonmixed_affine_realizations,
     kda_projections,
-    require_packed_slice,
 )
 from mindie_agent.sim.prediction.tensors import TensorLowering
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import wire_integer
 from mindie_agent.sim.schema.parallel import GlobalRank
 
@@ -78,11 +88,23 @@ from .gdn_linear_builders import (
     _gdn_prefill,
     _gdn_projections,
 )
+from .kda_speculative_builders import (
+    KDA_RECOVER_VERIFY_SOURCE as _KDA_RECOVER_VERIFY_SOURCE,
+)
+from .kda_speculative_builders import (
+    KDA_RECURRENT_ABI as _KDA_RECURRENT_ABI,
+)
+from .kda_speculative_builders import (
+    KDA_RECURRENT_SOURCE as _KDA_RECURRENT_SOURCE,
+)
+from .kda_speculative_builders import (
+    build_kda_spec_scatter_contract,
+    build_kda_write_output_contract,
+)
 from .recurrent_builders import record_head_bytes
 from .recurrent_linear_geometry import (
     BF16_BYTES,
     CONV,
-    CONV_OPS_PER_TAP,
     DECODE_OPS_PER_STATE_ELEMENT,
     DEFAULT_CHUNK_TOKENS,
     FLOPS_PER_MAC,
@@ -90,31 +112,23 @@ from .recurrent_linear_geometry import (
     GDN_GATING_OPS_PER_HEAD,
     GDN_L2_NORM_OPS,
     GDN_RECURRENT_RECIPE,
-    KDA_A_LOG_OPS,
-    KDA_BETA_ALIGN,
     KDA_BETA_OPS,
     KDA_DECAY_OPS,
     KDA_DECLARED_UB_BYTES,
-    KDA_GATE_OPS,
-    KDA_GATE_QUEUE_OPS,
     KDA_HEAD_TILE_ALIGNMENT,
     KDA_HOST_KEY_WORKSPACE_ROWS,
     KDA_HOST_UB_GUARD_BYTES,
     KDA_MAX_QUERY_ROWS,
     KDA_PREFILL_STATE,
     KDA_PRODUCT_COUNT,
-    KDA_QK_NORM_EXTRA_OPS,
-    KDA_QK_PREP_OPS,
     KDA_RECURRENT_ARCH22,
     KDA_RECURRENT_ARCH35,
-    KDA_SAFE_GATE_OPS,
     KDA_SOLVE_COST_EXPONENT,
     KDA_SYNC_BUFFER_BYTES,
     KDA_VALUE_TILE_ALIGNMENT,
     OUTPUT_NORM_GATE_OPS_PER_ELEMENT,
     PREFILL_OPS_PER_STATE_ELEMENT,
     QK_INPUTS,
-    SILU_OPS_PER_ELEMENT,
 )
 
 if TYPE_CHECKING:
@@ -196,15 +210,17 @@ def _gdn_options(options: Mapping[str, JsonValue]) -> GdnDecodeOptions:
 def _emit_vector(
     b: Builder, name: str, deps: tuple[str, ...], elements: int, operations: int, *,
     family: str = "elementwise", dtype: str = "", shape: Slot[tuple[int, ...]] = EMPTY_SLOT,
+    recipe: str = "",
     read_bytes_override: Slot[float] = EMPTY_SLOT, write_bytes_override: Slot[float] = EMPTY_SLOT,
     execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT, ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
     quant_contract: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
+    semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT,
 ) -> str:
     return b.add(vector_op(
         op_id=b.prefix + "." + name, deps=deps, elements=elements, ops_per_element=operations,
-        recipe=name, family=family, dtype=dtype or b.model.activation_dtype, shape=shape,
+        recipe=recipe or name, family=family, dtype=dtype or b.model.activation_dtype, shape=shape,
         read_bytes_override=read_bytes_override, write_bytes_override=write_bytes_override,
-        execution=execution, ports=ports, quant_contract=quant_contract, **b.common,
+        execution=execution, ports=ports, quant_contract=quant_contract, semantics=semantics, **b.common,
     ))
 
 
@@ -312,7 +328,7 @@ def _kda_output(
     tp = parallel.tp
     if tp > 1:
         last = communicate("linear_reduce", (last,), QK_INPUTS * (tp - 1) / tp * local_tokens * row_bytes,
-                             "allreduce", dtype=dtype)
+                             "allreduce", dtype=dtype, shape=(local_tokens, hidden))
     return AttentionResult(ops=ops, last=last)
 
 
@@ -339,7 +355,10 @@ def _kda_prefill(
                         family="sigmoid", dtype="fp32", shape=Slot.of((tokens, heads)))
     gated = _emit_vector(b, "delta_gates", (decay, beta), tokens * heads * dk, KDA_DECAY_OPS,
                      dtype=dtype, shape=Slot.of((tokens, heads, dk)))
-    ports = OpPortContract(output_shape=Slot.of(shape))
+    out_dtype = Slot.of(parse_dtype_code(dtype))
+    ports = OpPortContract(tensor_outputs=(
+        TensorGeometry(PortName("output"), out_dtype, Slot.of(shape)),
+    ))
     products = b.work(
         "chunk_products", (gated, *conv), shape, family="recurrent_local", dtype=dtype,
         flops=FLOPS_PER_MAC * KDA_PRODUCT_COUNT * pairs * heads * dk,
@@ -364,7 +383,9 @@ def _kda_prefill(
     )
     if native:
         b.ops[-1] = replace(b.ops[-1], source_boundary="kernel")
-    ports = OpPortContract(output_shape=Slot.of((tokens, heads, dv)))
+    ports = OpPortContract(tensor_outputs=(
+        TensorGeometry(PortName("output"), out_dtype, Slot.of((tokens, heads, dv))),
+    ))
     return b.work(
         "recurrent_output", (scan, *conv), shape, family="recurrent_output", dtype=dtype,
         flops=FLOPS_PER_MAC * (active_tokens * dk + pairs) * heads * dv,
@@ -372,17 +393,48 @@ def _kda_prefill(
     )
 
 
+def _wy_cube_speculative_verify(
+    runtime: Software | None, feature_plan: ResolvedFeaturePlan | None,
+) -> bool:
+    if feature_plan is not None:
+        return feature_plan.speculative.wy_cube_speculative_verify
+    if runtime is None:
+        return False
+    if runtime.engine_feature_essence.present:
+        return runtime.engine_feature_essence.value.speculative.cube_speculative_verify
+    return bool(declared_field(runtime.metadata, "wy_cube_speculative_verify").value_or(False))
+
+
+def _kda_pcp_sharding_enabled(
+    runtime: Software | None, feature_plan: ResolvedFeaturePlan | None,
+) -> bool:
+    if feature_plan is not None:
+        return feature_plan.parallel.kda_pcp_head_sharding
+    if runtime is None:
+        return True
+    entries = runtime.metadata
+    feature_report = config_mapping(
+        declared_field(entries, "feature_track_report").value_or(JsonNull.NULL),
+    )
+    excluded = feature_report.get("explicit_excluded")
+    if isinstance(excluded, (tuple, list)) and "kda_pcp_head_sharding" in excluded:
+        return False
+    explicit = declared_field(entries, "kda_pcp_head_sharding")
+    if explicit.present:
+        return bool(explicit.value)
+    return declared_field(entries, "kda_parallel_axis").value_or("") != "tp"
+
+
 def _kda_decode(
     b: Builder, deps: tuple[str, ...], views: Sequence[RequestView], implementation: str,
     options: Mapping[str, JsonValue], keys: int, heads: int, dk: int, dv: int,
-    runtime: Software | None,
+    runtime: Software | None, *, feature_plan: ResolvedFeaturePlan | None = None,
 ) -> str:
     """Declare the selected RecurrentKda call and its speculative state outputs."""
     lengths = tuple(view.q_len for view in views)
     rows = sum(lengths)
     speculative = any(q > 1 for q in lengths)
-    recover = speculative and runtime is not None and recover_ssm_enabled(runtime.metadata, declared=runtime.recover_ssm)
-    runtime_fields = {key: value for key, value in runtime.metadata} if runtime is not None else {}
+    recover = speculative and runtime is not None and runtime.recover_ssm
     stride = max(lengths)
     if recover and runtime is not None:
         proposals = max(resolve_speculative_proposals(runtime),
@@ -390,12 +442,12 @@ def _kda_decode(
         stride = _option_int(options, "record_stride", max(stride, proposals + 1))
         if stride < max(lengths):
             raise ModelingError("recurrent_kda_record_stride_below_query_width")
-    wy = speculative and bool(runtime_fields.get("wy_cube_speculative_verify"))
+    wy = speculative and _wy_cube_speculative_verify(runtime, feature_plan)
     state_dtype = b.plan.recurrent_state_dtype
     arch22 = implementation == KDA_RECURRENT_ARCH22
-    internal_beta = bool(options.get("use_beta_sigmoid", False))
-    beta_dtype = _option_text(options, "beta_dtype", "bf16" if internal_beta else "fp32")
-    gate_dtype = _option_text(options, "gate_dtype", "bf16")
+    internal_beta = recover or bool(options.get("use_beta_sigmoid", False))
+    beta_dtype = "bf16" if recover else _option_text(options, "beta_dtype", "bf16" if internal_beta else "fp32")
+    gate_dtype = "bf16" if recover else _option_text(options, "gate_dtype", "bf16")
     has_a_log = bool(options.get("has_a_log", True))
     has_dt_bias = bool(options.get("has_dt_bias", True))
     safe_gate = bool(options.get("safe_gate", True))
@@ -413,34 +465,65 @@ def _kda_decode(
     value_step = int((KDA_DECLARED_UB_BYTES - working) // per_value) // KDA_VALUE_TILE_ALIGNMENT * KDA_VALUE_TILE_ALIGNMENT
     if value_step < KDA_VALUE_TILE_ALIGNMENT:
         raise ModelingError("recurrent_kda_source_ub_has_no_valid_value_tile")
-    parts = ceil(dv / value_step)
     head_rows = rows * heads
     request_heads = len(lengths) * heads
     read = (request_heads * (state + fp32 * (int(has_a_log) + dk * int(has_dt_bias)))
             + head_rows * ((QK_INPUTS * dk + dv) * BF16_BYTES + dk * dtype_bytes(gate_dtype))
             + beta_loads * heads * dtype_bytes(beta_dtype))
-    gate_ops = (KDA_GATE_QUEUE_OPS + (KDA_SAFE_GATE_OPS if safe_gate else KDA_GATE_OPS)
-                + int(has_dt_bias)) * dk + KDA_A_LOG_OPS * int(has_a_log)
-    vector = head_rows * (
-        (KDA_QK_PREP_OPS + KDA_QK_NORM_EXTRA_OPS) * dk + dv + gate_ops
-        + QK_INPUTS * parts * int(internal_beta) + dk * dv
-        + ((DECODE_OPS_PER_STATE_ELEMENT + 1 + int(arch22)) * dk + 1) * dv
-    ) + beta_loads * align_up(heads, KDA_BETA_ALIGN)
     geometry = RecurrentKernelSpec(
-        variant="kda_recurrent_decode", lengths=lengths, state_dtype=state_dtype,
+        variant="recover_ssm_verify" if recover else "kda_recurrent_decode", lengths=lengths,
+        state_dtype=parse_dtype_code(state_dtype),
         cache_indices=tuple(view.state_slot for view in views), has_initial_state=(True,) * len(views),
+        recover_ssm=Slot.of(RecoverSsmParams(
+            max_num_seqs=max(runtime.max_num_seqs, len(views)), kg_dtype=DTypeCode.BF16, single_checkpoint=True,
+        )) if recover and runtime is not None else EMPTY_SLOT,
         kda=Slot.of(KdaParams(
             heads, keys, dk, dv, use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid=internal_beta, safe_gate=safe_gate,
             allow_neg_eigval=bool(options.get("allow_neg_eigval")), has_a_log=has_a_log,
-            has_dt_bias=has_dt_bias, state_v_first=True, gate_dtype=gate_dtype, beta_dtype=beta_dtype,
+            has_dt_bias=has_dt_bias, state_v_first=True,
+            gate_dtype=parse_dtype_code(gate_dtype), beta_dtype=parse_dtype_code(beta_dtype),
             wy_cube_verify=wy, inplace_final_state=not recover,
         )),
+    )
+    params = geometry.kda.value
+    vector = (head_rows * sum(params.native_decode_step_work()) if not arch22 and dk == dv == KDA_NATIVE_DECODE_DIM
+              else params.reference_decode_work(rows))
+    state_dtype_code = DTypeCode(state_dtype)
+    scan_inputs: tuple[TensorGeometry, ...] = (
+        TensorGeometry(PortName("q"), Slot.of(DTypeCode.BF16), Slot.of((rows, keys, dk))),
+        TensorGeometry(PortName("k"), Slot.of(DTypeCode.BF16), Slot.of((rows, keys, dk))),
+        TensorGeometry(PortName("v"), Slot.of(DTypeCode.BF16), Slot.of((rows, heads, dv))),
+    )
+    if recover:
+        scan_inputs = (
+            *scan_inputs,
+            TensorGeometry(PortName("raw_g"), Slot.of(DTypeCode.BF16), Slot.of((rows, keys, dk))),
+            TensorGeometry(PortName("raw_beta"), Slot.of(DTypeCode.BF16), Slot.of((rows, heads))),
+            TensorGeometry(PortName("state"), Slot.of(state_dtype_code), Slot.of((len(views), heads, dv, dk))),
+        )
+    scan_outputs: tuple[TensorGeometry, ...] = (
+        TensorGeometry(PortName("out"), Slot.of(DTypeCode.BF16), Slot.of((rows, heads, dv))),
+    )
+    if recover:
+        scan_outputs = (
+            *scan_outputs,
+            TensorGeometry(PortName("replay"), Slot.of(DTypeCode.FP32), Slot.of((len(views), stride, heads, dv, dk))),
+        )
+    scan_call = NativeCallDeclaration(
+        abi_id=Slot.of(KDA_RECOVER_SSM_VERIFY if recover else _KDA_RECURRENT_ABI),
+        caller=Slot.of(KDA_RECOVER_SSM_VERIFY if recover else "RecurrentKda"),
+        source=Slot.of(_KDA_RECOVER_VERIFY_SOURCE if recover else _KDA_RECURRENT_SOURCE),
+        inputs=scan_inputs,
+        outputs=scan_outputs,
+        native_kinds=(KDA_RECOVER_SSM_VERIFY,) if recover else ("RecurrentKda",),
     )
     execution = OpExecutionContract(
         lowering=OpLoweringContract(
             native_kind=Slot.of(SymbolName("RecurrentKda")), implementation=Slot.of(implementation),
             invocation_class=Slot.of("vector"), program_kind=Slot.of("recurrent_vector"),
+            kernel=Slot.of(SymbolName(KDA_RECOVER_SSM_VERIFY)) if recover else EMPTY_SLOT,
+            native_call=Slot.of(scan_call),
             resource_work=Slot.of(ResourceWorkTerms(mte2_aiv_bytes=read)),
         ),
         recurrent=OpRecurrentContract(
@@ -449,21 +532,54 @@ def _kda_decode(
             state_contract=Slot.of("compact_record" if recover else "inplace_per_query_checkpoint"),
             history_shape=Slot.of((len(views), stride, heads, dv, dk)) if recover else EMPTY_SLOT,
         ),
-        kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(geometry), key_heads=Slot.of(keys))),
+        kernels=Slot.of(KernelExecutionDeclarations(
+            recurrent=Slot.of(geometry), key_heads=Slot.of(keys), native_requests=Slot.of(len(views)),
+        )),
     )
     record = record_head_bytes(dk, dv, b.model.activation_dtype)
     writes = sum(q * heads * (record if recover and q > 1 else state) for q in lengths)
+    recipe = "kda_recurrent_raw_beta" if internal_beta else f"vllm_{implementation}"
     op_id = b.work(
         "recurrent_scan0", tuple(dict.fromkeys(deps, False)), (rows, heads, dk, dv),
-        family="recurrent_scan", dtype="bf16", recipe=f"vllm_{implementation}",
+        family="recurrent_scan", dtype="bf16", recipe=recipe,
         read=read, write=writes + head_rows * dv * BF16_BYTES, vector=vector, execution=execution,
+        ports=OpPortContract(
+            tensor_inputs=scan_inputs,
+            tensor_outputs=scan_outputs,
+        ),
     )
     b.ops[-1] = replace(b.ops[-1], layout="TND", source_boundary="kernel",
                         coverage="source_selected_recurrent_kernel",
                         requests=tuple(view.request_id for view in views))
+    output_writeback = bool(options["output_writeback"]) if "output_writeback" in options else b.plan.kda_output_writeback
     if recover:
         commit: Callable[[Builder, str, Sequence[RequestView], int, int, int, int], None] = _recurrent_frontend.emit_commit_op
         commit(b, op_id, views, keys, heads, dk, dv)
+    elif output_writeback and all(view.q_len == 1 for view in views):
+        # Upstream ``glm5next/ops/kda.py:48`` & ``output_writeback.py:40``: pure decode
+        # writes the recurrent output buffer via Triton ``_write_output``.
+        out_shape, out_bytes, ports, write_semantics, write_exec = build_kda_write_output_contract(
+            source_op_id=op_id, rows=rows, heads=heads, dv=dv, num_views=len(views),
+        )
+        op_id = _emit_vector(
+            b, "recurrent_write_output", (op_id,), rows * heads * dv, 0,
+            dtype="bf16", shape=Slot.of(out_shape),
+            read_bytes_override=Slot.of(out_bytes), write_bytes_override=Slot.of(out_bytes),
+            ports=ports, semantics=Slot.of(write_semantics), execution=write_exec,
+        )
+    elif output_writeback and any(view.q_len > 1 for view in views):
+        # Upstream ``glm5next/kda.py:772-775``: non-RecoverSSM speculative decode
+        # scatters ``spec_output`` into ``core_attn_out`` via ``index_copy_``.
+        out_shape, read_b, write_b, scatter_ports, scatter_sem, scatter_exec = build_kda_spec_scatter_contract(
+            source_op_id=op_id, rows=rows, heads=heads, dv=dv,
+        )
+        op_id = _emit_vector(
+            b, "recurrent_write_output", (op_id,), rows * heads * dv, 0,
+            family="tensor_copy", recipe="kda_spec_output_scatter",
+            dtype="bf16", shape=Slot.of(out_shape),
+            read_bytes_override=Slot.of(read_b), write_bytes_override=Slot.of(write_b),
+            ports=scatter_ports, semantics=Slot.of(scatter_sem), execution=scatter_exec,
+        )
     return op_id
 
 
@@ -484,14 +600,7 @@ def linear(
     work = b.work
     hidden = model.hidden_size
     tokens = padded_tokens
-    fields = {key: value for key, value in runtime.metadata} if runtime is not None else {}
-    feature_report = config_mapping(fields.get("feature_track_report", JsonNull.NULL))
-    excluded = feature_report.get("explicit_excluded")
-    sharded = kind == "kda" and parallel.pcp > 1 and (
-        feature_plan.parallel.kda_pcp_head_sharding if feature_plan is not None
-        else bool(fields.get("kda_pcp_head_sharding", fields.get("kda_parallel_axis") != "tp"))
-        and (not isinstance(excluded, (tuple, list)) or "kda_pcp_head_sharding" not in excluded)
-    )
+    sharded = kind == "kda" and parallel.pcp > 1 and _kda_pcp_sharding_enabled(runtime, feature_plan)
     kda_pcp = parallel.pcp if sharded else 1
     gathered = sharded and (not plan.kda_batch_chunk_norm or any(view.phase == "prefill" for view in views))
     if gathered:
@@ -532,7 +641,7 @@ def linear(
     recurrent_inputs: tuple[str, ...]
     conv_deps: tuple[str, ...]
     if kind == "gdn":
-        recover = runtime is not None and recover_ssm_enabled(runtime.metadata, declared=runtime.recover_ssm)
+        recover = runtime is not None and runtime.recover_ssm
         if decode and dtype == "bf16" and (selected or recover and any(view.q_len > 1 for view in active)):
             return _gdn_decode(
                 b, tensors, views, deps, tokens, channels, keys, heads, dk, dv, tp, _gdn_options(options), runtime,
@@ -571,6 +680,8 @@ def linear(
             )
             recurrent_inputs = (gated,)
     else:
+        if decode and runtime is not None and runtime.recover_ssm and any(view.q_len > 1 for view in active):
+            options.update(use_beta_sigmoid=True, beta_dtype="bf16")
         projection = select(lowerings, "kda_input_projection")
         if projection is not None:
             from mindie_agent.sim.prediction.transforms import activation_quantization
@@ -591,34 +702,46 @@ def linear(
             qkv, gate, beta, decay = kda_projections(
                 b, plan=plan, tokens=tokens, hidden=hidden, key_width=key_width,
                 value_width=value_width, heads=heads, dk=dk, deps=deps,
+                runtime=runtime, machine=machine,
             )
-        conv_deps = tuple({producer: None for producer in qkv})
-        if projection is None and (analytical_prefill or (decode and not bool(options.get("use_beta_sigmoid", False)))):
-            if len(conv_deps) == 1:
-                conv_deps = (require_packed_slice(
-                    b, tensors, conv_deps[0], ("q", "k", "v"), "short_convolution", "input",
-                    "convolution_input_contiguous",
-                ),)
-            beta = require_packed_slice(b, tensors, beta, ("b",), "kda_recurrent", "beta",
-                                        "kda_beta_contiguous")
-            beta = _emit_vector(b, "linear_beta_sigmoid", (beta,), tokens * heads, KDA_BETA_OPS,
-                            family="sigmoid", dtype="fp32", shape=Slot.of((tokens, heads)),
-                            read_bytes_override=Slot.of(tokens * heads * dtype_bytes(dtype)),
-                            write_bytes_override=Slot.of(tokens * heads * dtype_bytes("fp32")))
+        if projection is None:
+            recover = decode and runtime is not None and runtime.recover_ssm and any(v.q_len > 1 for v in active)
+            conv_deps, gate, beta = kda_nonmixed_affine_realizations(
+                b, plan=plan, qkv=qkv, gate=gate, beta=beta, tokens=tokens, heads=heads,
+                decode=decode, analytical_prefill=analytical_prefill,
+                use_beta_sigmoid="use_beta_sigmoid" in options and bool(options["use_beta_sigmoid"]),
+                recover=recover, beta_ops=KDA_BETA_OPS,
+            )
+        else:
+            conv_deps = tuple({producer: None for producer in qkv})
         recurrent_inputs = (decay, beta)
 
     initial = tuple(bool(view.context or view.state_version) and not view.padding for view in views)
     indices = tuple(view.state_slot if not view.padding else EMPTY_SLOT for view in views)
     conv = conv_deps
-    if analytical_prefill or (kind == "kda" and decode):
+    if plan.conv_kernel and (analytical_prefill or (kind == "kda" and decode)):
         item = dtype_bytes(dtype)
         rows = sum(lengths)
         history = max(0, plan.conv_kernel - 1) * len(active)
+        conv_params = CausalConvParams(
+            channels, plan.conv_kernel, mode="incremental" if decode else "varlen",
+            has_bias=False, activation="none", state_history_slots=max(0, plan.conv_kernel - 1),
+        )
         conv = (_emit_vector(b,
-            "short_convolution", conv_deps, tokens * channels, CONV_OPS_PER_TAP * plan.conv_kernel,
+            "short_convolution", conv_deps, sum(conv_params.arithmetic(lengths, indices)), 1,
             shape=Slot.of((tokens, channels)),
             read_bytes_override=Slot.of((rows + history + plan.conv_kernel) * channels * item),
             write_bytes_override=Slot.of((rows + history) * channels * item),
+            execution=OpExecutionContract(
+                recurrent=OpRecurrentContract(kernel_width=Slot.of(plan.conv_kernel)),
+                pointwise=OpPointwiseContract(activation=Slot.of("none")),
+                kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(RecurrentKernelSpec(
+                    variant="causal_conv_update" if decode else "causal_conv_prefill", lengths=lengths,
+                    dtype=parse_dtype_code(dtype), state_dtype=parse_dtype_code(plan.conv_state_dtype),
+                    cache_indices=indices, has_initial_state=initial,
+                    causal_conv=Slot.of(conv_params),
+                )))),
+            ),
         ),)
     elif plan.conv_kernel:
         conv_shape = (tokens, channels)
@@ -627,29 +750,34 @@ def linear(
         weights = plan.conv_kernel * channels
         previous = sum(view.context > 0 for view in active) * history
         item = dtype_bytes(dtype)
+        conv_params = CausalConvParams(
+            channels, plan.conv_kernel, mode="incremental" if decode else "varlen",
+            has_bias=False, activation="silu", state_history_slots=history, seq_lengths=lengths,
+        )
         conv = (work(
             "short_convolution", conv_deps, conv_shape, family="conv1d", dtype=dtype,
             read=((total + previous) * channels + weights) * item,
             write=(total + len(active) * history) * channels * item,
-            vector=total * channels * (CONV_OPS_PER_TAP * plan.conv_kernel + SILU_OPS_PER_ELEMENT),
+            vector=sum(conv_params.arithmetic(lengths, indices)),
             recipe=CONV if decode and kind == "gdn" and selected else "short_convolution",
             execution=OpExecutionContract(
                 recurrent=OpRecurrentContract(kernel_width=Slot.of(plan.conv_kernel), state_history_slots=Slot.of(history)),
+                pointwise=OpPointwiseContract(activation=Slot.of("silu")),
                 fusion=OpFusionContract(fusion_role=Slot.of("short_convolution")),
                 kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(RecurrentKernelSpec(
                     variant="causal_conv_update" if decode else "causal_conv_prefill",
-                    lengths=lengths, dtype=dtype, state_dtype=plan.conv_state_dtype,
-                    cache_indices=indices, has_initial_state=initial, causal_conv=Slot.of(CausalConvParams(
-                        channels, plan.conv_kernel, mode="incremental" if decode else "varlen",
-                        state_history_slots=history, seq_lengths=lengths,
-                    )),
+                    lengths=lengths, dtype=parse_dtype_code(dtype), state_dtype=parse_dtype_code(plan.conv_state_dtype),
+                    cache_indices=indices, has_initial_state=initial, causal_conv=Slot.of(conv_params),
                 )))),
             ),
         ),)
 
     if (kind == "kda" and selected and selected.name in {KDA_RECURRENT_ARCH22, KDA_RECURRENT_ARCH35}
             and decode and all(1 <= view.q_len <= KDA_MAX_QUERY_ROWS for view in active)):
-        scan = _kda_decode(b, (*conv, *recurrent_inputs), active, selected.name, options, keys, heads, dk, dv, runtime)
+        scan = _kda_decode(
+            b, (*conv, *recurrent_inputs), active, selected.name, options, keys, heads, dk, dv,
+            runtime, feature_plan=feature_plan,
+        )
         return _kda_output(b, (scan,), gate, tokens, heads, dv, parallel,
                            pcp=kda_pcp, local_tokens=padded_tokens, gathered=gathered, prefill=False)
 
@@ -664,7 +792,8 @@ def linear(
         heads, keys, dk, dv, chunk_size=chunk, safe_gate=bool(options.get("safe_gate", True)),
         use_beta_sigmoid=bool(options.get("use_beta_sigmoid")), has_a_log=bool(options.get("has_a_log")),
         has_dt_bias=bool(options.get("has_dt_bias")), allow_neg_eigval=bool(options.get("allow_neg_eigval")),
-        gate_dtype=_option_text(options, "gate_dtype", "fp32"), beta_dtype=_option_text(options, "beta_dtype", "fp32"),
+        gate_dtype=parse_dtype_code(_option_text(options, "gate_dtype", "fp32")),
+        beta_dtype=parse_dtype_code(_option_text(options, "beta_dtype", "fp32")),
         has_initial_state=any(initial),
     )
     if kind == "kda":
@@ -677,8 +806,10 @@ def linear(
         recipe = selected.name if selected else "gdn"
         family = "gdn"
     geometry = RecurrentKernelSpec(
-        variant="kda_chunk_prefill" if kind == "kda" else "gdn_decode" if decode else "gdn_prefill_chunk64",
-        lengths=lengths, dtype=dtype, state_dtype=plan.recurrent_state_dtype, cache_indices=indices,
+        variant=("kda_recurrent_decode" if decode else "kda_chunk_prefill") if kind == "kda"
+        else "gdn_decode" if decode else "gdn_prefill_chunk64",
+        lengths=lengths, dtype=parse_dtype_code(dtype), state_dtype=parse_dtype_code(plan.recurrent_state_dtype),
+        cache_indices=indices,
         has_initial_state=initial, kda=Slot.of(kda_params) if kind == "kda" else EMPTY_SLOT,
         gdn=Slot.of(GdnParams(keys, keys, heads, dk, dv, chunk_size=chunk, use_initial_state=any(initial)))
         if kind == "gdn" else EMPTY_SLOT,
@@ -703,7 +834,7 @@ def linear(
         elif kind == "gdn":
             fp32 = dtype_bytes("fp32")
             gated = _emit_vector(b,
-                "delta_gates", gate_deps, tokens * heads, GDN_GATING_OPS_PER_HEAD,
+                "delta_gates", gate_deps, sum(gdn_gate_work(tokens * heads, dtype, dtype, dtype)), 1,
                 family="gdn_gating", shape=Slot.of((tokens, heads)),
                 read_bytes_override=Slot.of((tokens + QK_INPUTS) * heads * fp32),
                 write_bytes_override=Slot.of(tokens * heads * (fp32 + dtype_bytes(dtype))),
@@ -713,11 +844,12 @@ def linear(
         else:
             gate_item = dtype_bytes("fp32")
             gated = _emit_vector(b,
-                "delta_gates", (decay, beta), tokens * heads * (dk + 1), KDA_DECAY_OPS,
+                "delta_gates", (decay, beta), sum(kda_gate_work(tokens, heads, dk)), 1,
                 shape=Slot.of((tokens, heads, dk)),
                 read_bytes_override=Slot.of(tokens * heads * dk * dtype_bytes(dtype)
                                             + (tokens * heads + heads + heads * dk) * gate_item),
                 quant_contract=OpQuantContract(dt_bias_dtype=Slot.of(DTypeCode.FP32), beta_dtype=Slot.of(DTypeCode.FP32)),
+                execution=OpExecutionContract(recurrent=OpRecurrentContract(dk=Slot.of(dk))),
             )
         analytical: Callable[
             [Builder, Sequence[RequestView], str, str, int, int, int, int, int], tuple[str, ...]
@@ -748,7 +880,9 @@ def linear(
             write=output_bytes + len(active) * state_bytes,
             vector=(DECODE_OPS_PER_STATE_ELEMENT if decode else PREFILL_OPS_PER_STATE_ELEMENT)
             * active_tokens * state_elements,
-            execution=execution, ports=OpPortContract(output_shape=Slot.of((tokens, heads, dv))),
+            execution=execution, ports=OpPortContract(tensor_outputs=(
+                TensorGeometry(PortName("output"), Slot.of(parse_dtype_code(dtype)), Slot.of((tokens, heads, dv))),
+            )),
         )
         outputs = (scan,)
     if kind == "kda":

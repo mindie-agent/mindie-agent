@@ -9,11 +9,14 @@ Inherits [root `AGENTS.md`](../AGENTS.md). Owns the 300K-line unit, integration,
   - `@pytest.mark.tier1` / default: Local process, temp filesystem, and SQLite WAL integration tests (`<= 30 s` default timeout; `45 s` under `tests/subgraph_guards/`; `60 s` under `tests/perf/test_l3_*` & `test_l4_*`).
   - `@pytest.mark.live_npu`, `@pytest.mark.live_host`, `@pytest.mark.archive_integration`: Opt-in hardware/host/archive suites (`90–120 s`). Use `@pytest.mark.case_timeout(seconds)` when a deterministic test legitimately needs a custom budget.
 
-## Authoring & Execution Discipline
-- **Real Contracts Over Synthetic Stubs**: Exercise real frozen contracts (`contracts/`, `<pkg>/api.py`), temporary SQLite WAL databases (`core.sqlite.open_database`), and real parser/validator code paths so tests catch genuine behavioral regressions.
-- **Cross-Platform Process Hygiene**: Route test subprocesses and liveness checks via `mindie_agent.core.process` (`scripts/ci/check_no_raw_kill0.py` scans `tests/` alongside `mindie_agent/`).
-- **Diff-Scoped Execution**: Use `select_tests.py` to select minimal affected suites before running heavy full-tree sweeps:
+## PR Test & Live-NPU Acceptance Criteria
+- **Mandatory Live-NPU Hardware Coverage**: Any PR adding or modifying NPU-facing features (operators, quantization, parallelisms, stack pins, capture/calibration/closure CLIs) MUST include fast reproducible `@pytest.mark.live_npu` (`MINDIE_LIVE_NPU=1`, `<90 s`) tests runnable on real A3/A5 hardware; CPU-mock-only validation is explicitly insufficient.
+- **Dynamic Die Assignment**: Never hardcode physical die IDs (`"5"`, `"5,6"`) or single-SKU assumptions in `@pytest.mark.live_npu` tests — read `ASCEND_RT_VISIBLE_DEVICES` dynamically (`tests/profiler/live_npu_bench_support.py`) so suites pass on any leased A3/A5 die via `scripts/ci/run_live_npu_pytest.py`.
+- **Zero-Mock & Anti-Gutting Discipline (`ZH006`/`ZH009`)**: Exercise real frozen contracts (`contracts/`, `<pkg>/api.py`), temporary SQLite WAL databases (`core.sqlite.open_database`), and real parser/validator/CLI paths. Never introduce `unittest.mock`, `monkeypatch.setattr`, or `Fake*`/`_Fake*`/`Stub*`/`_Stub*`/`Dummy*` doubles, and never delete tests or assertions to game coverage gates.
+- **Control-Plane Guard & Full-Core Offload**: Offline control-plane tests MUST stay strictly `torch_npu`-free (`conftest.py` `_guard_no_torch_npu`), route subprocesses via `mindie_agent.core.process` (`check_no_raw_kill0.py`), and offload heavy suites to full-core A3 cluster workers (`p2-pytest` / `-n auto`, zero artificial `-n 64` cap) rather than serial dev-box runs.
+- **Diff-Scoped & Live-NPU Commands**:
 ```bash
 python3 scripts/ci/select_tests.py --base HEAD~1
 python3 -m pytest -q -m "not live_npu and not live_host and not archive_integration" <selected_paths>
+MINDIE_LIVE_NPU=1 python3 -m pytest -ra -m live_npu tests/workflows/test_profile_capture_live_npu.py tests/profiler tests/sim/test_stage_e_foundation_live_npu.py tests/scripts/test_stage_e_closure_clis_live_npu.py
 ```

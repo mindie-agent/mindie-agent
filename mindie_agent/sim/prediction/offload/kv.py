@@ -20,8 +20,9 @@ from __future__ import annotations
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import TypeAlias
 
-from mindie_agent.sim.ir.bindings import HBM, SSD_NVME, StoragePoolId
+from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, StoragePoolId
 from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import IterationWork, OpSpec
 
 from .accesses import (
@@ -34,6 +35,7 @@ from .accesses import (
 )
 from .events import (
     EventBindings,
+    PreemptOffloadKey,
     _access_registry,
     _accesses_for_work,
     _event_for_access,
@@ -41,13 +43,99 @@ from .events import (
     _EventTable,
     _has_event_bindings,
     _merge_event_tables,
+    _PreemptTransfer,
     _register_access_events,
     _registered_events,
+    _validate_preempt_offload_key,
     _work_event_table,
 )
 from .policy import _OffloadExecution, _submit_tier_transfer
 
 _WriteGroups: TypeAlias = dict[tuple[Event, int], list[StateAccess]]
+
+
+def _schedule_memcache_import(
+    execution: _OffloadExecution, name: str, replica: int, stage: int, rank: int | None, *,
+    external_hit: int, local_computed: int, imported_tokens: int, skip_recompute_tokens: int,
+    row_bytes: int, lookup_ready: Event, destination_ready: Event,
+) -> Event:
+    """Publish the imported suffix before the caller skips its recompute."""
+    counts = (external_hit, local_computed, imported_tokens, skip_recompute_tokens)
+    if any(type(value) is not int or value < 0 for value in counts) or type(row_bytes) is not int or row_bytes <= 0:
+        raise ModelingError("memcache_import_invalid_counts")
+    missing = max(0, external_hit - local_computed)
+    if imported_tokens != missing or skip_recompute_tokens != missing:
+        raise ModelingError(f"memcache_import_and_skip_require_missing_suffix:{missing}")
+    after = lookup_ready, destination_ready
+    if missing == 0:
+        return execution.engine.submit(f"{name}:local_prefix_ready", after=after)
+    return _submit_tier_transfer(
+        execution, f"{name}:external_import", replica, stage, rank, missing * row_bytes, HOST_DRAM, "h2d", after,
+    )
+
+
+class _PreemptOffload:
+    """Schedule paired D2H saves and H2D restores for one replica and stage."""
+
+    def __init__(self, execution: _OffloadExecution, replica: int, stage: int) -> None:
+        self._execution = execution
+        self._replica = replica
+        self._stage = stage
+        self._copies: dict[PreemptOffloadKey, _PreemptTransfer] = {}
+
+    def save(
+        self, key: PreemptOffloadKey, blocks_by_rank: Mapping[int, Sequence[int]], source_ready: Event,
+    ) -> Event:
+        _validate_preempt_offload_key(key)
+        stage_dies = self._execution.stage_dies.get((self._replica, self._stage))
+        if stage_dies is None or source_ready.runtime_uid != self._execution.engine.uid:
+            raise ModelingError("preempt_offload_invalid_source")
+        available = {die.rank for die in stage_dies}
+        if (not blocks_by_rank or any(type(rank) is not int or rank not in available or not sizes
+                                      or any(type(size) is not int or size <= 0 for size in sizes)
+                                      for rank, sizes in blocks_by_rank.items())):
+            raise ModelingError("preempt_offload_invalid_block_batch")
+        blocks = tuple(sorted((rank, tuple(sizes)) for rank, sizes in blocks_by_rank.items()))
+        saved = self._copies.get(key)
+        if saved is not None:
+            if saved.blocks_by_rank != blocks or saved.source_ready is not source_ready:
+                raise ModelingError("preempt_offload_conflicting_save")
+            return saved.saved
+        event = self._submit_swap(key, blocks, "d2h", (source_ready,))
+        self._copies[key] = _PreemptTransfer(blocks, source_ready, event)
+        return event
+
+    def restore(self, key: PreemptOffloadKey, destination_ready: Event) -> Event:
+        _validate_preempt_offload_key(key)
+        if destination_ready.runtime_uid != self._execution.engine.uid:
+            raise ModelingError("preempt_offload_invalid_destination")
+        saved = self._copies.get(key)
+        if saved is None:
+            raise ModelingError("preempt_offload_missing_paired_save")
+        if saved.restored is not None:
+            if saved.destination_ready is not destination_ready:
+                raise ModelingError("preempt_offload_conflicting_restore")
+            return saved.restored
+        restored = self._submit_swap(key, saved.blocks_by_rank, "h2d", (saved.saved, destination_ready))
+        saved.destination_ready = destination_ready
+        saved.restored = restored
+        return restored
+
+    def _submit_swap(
+        self, key: PreemptOffloadKey, blocks: tuple[tuple[int, tuple[int, ...]], ...],
+        direction: str, after: tuple[Event, ...],
+    ) -> Event:
+        preemption_id, generation, episode = key
+        rank_scope = f"r{self._replica}:s{self._stage}"
+        name = f"{rank_scope}:preempt:{preemption_id}:g{generation}:e{episode}:swap_blocks_batch:{direction}"
+        copies = tuple(
+            _submit_tier_transfer(
+                self._execution, f"{name}:rank{rank}", self._replica, self._stage, rank,
+                sum(sizes), HOST_DRAM, direction, after, version=generation, batch_blocks=sizes,
+            )
+            for rank, sizes in blocks
+        )
+        return self._execution.engine.submit(f"{name}:ready", after=copies)
 
 
 def is_kv_or_state_entry_op(op: OpSpec) -> bool:

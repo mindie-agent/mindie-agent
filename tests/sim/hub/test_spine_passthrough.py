@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from mindie_agent import sim
 from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
@@ -24,13 +25,15 @@ from mindie_agent.sim.public.sdk import evaluate_step
 from mindie_agent.sim.schema.json_wire import plain_json_object
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
-_DECODE = StepRequest(phase="decode", tokens=1, context=16, sequences=1, scope="model")
+_DECODE = StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=16, sequences=1, scope="model")
 
 
 def test_calibration_bundle_is_admitted_for_full_case(tmp_path: Path) -> None:
-    case = parse_case(compose_case("qwen3-32b", "a3", tp=1, layers=8))
+    case = parse_case(compose_case("qwen3-32b", "a3", admission_mode=_PROBE, tp=1, layers=8))
     manifest = {
         "schema_version": "mindie-calibration-bundle/2",
         "target_stack": {
@@ -67,7 +70,7 @@ def test_cache_abi_uses_runtime_block_size_or_format_default(
     dtype: str, block_size: int | None, expected: int,
 ) -> None:
     case = parse_case(compose_case(
-        "qwen3-32b", "a5", tp=1, layers=1, kv_cache_dtype=dtype, block_size=block_size,
+        "qwen3-32b", "a5", admission_mode=_PROBE, tp=1, layers=1, kv_cache_dtype=dtype, block_size=block_size,
     ))
     case = parse_case(json.loads(json.dumps(plain_json_object(case.to_dict()))))
     environment = CanonicalOriginSpine(case).resolve_environment(_DECODE)
@@ -78,11 +81,11 @@ def test_cache_abi_uses_runtime_block_size_or_format_default(
 
 def test_top_level_sla_sizing_uses_canonical_step_evaluation() -> None:
     case = parse_case(compose_case(
-        "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
+        "qwen3-32b", "a3", admission_mode=_PROBE, tp=1, layers=1, prompt_tokens=16, output_tokens=2,
     ))
     step = evaluate_step(case, _DECODE)
     report = sim.solve_sla_sizing(
-        case, sla_ms=2 * step.span_ms, context=_DECODE.context, max_sequences_per_dp=1,
+        case, admission_mode=_PROBE, sla_ms=2 * step.span_ms, context=_DECODE.context, max_sequences_per_dp=1,
         output_budget=0, sensitivity="baseline", fast_span_probes=False,
     )
     scenario, = report["scenarios"]

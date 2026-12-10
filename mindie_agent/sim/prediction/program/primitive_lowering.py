@@ -42,6 +42,11 @@ from typing import (
 )
 from weakref import WeakKeyDictionary
 
+from mindie_agent.sim.ir.leaf_specs import (
+    SORT32_BLOCK_ELEMS,
+    SORT32_MERGE_FAN_IN,
+    sort32_merge_rounds,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.ir.total_values import JsonNull as JsonNull
 from mindie_agent.sim.prediction.collectives.ports import RootComplexKey
@@ -146,11 +151,11 @@ MX_SCALE_GROUP = 32
 LOAD_DATA_BYTES_PER_CYCLE = 256
 MX_SCALE_BYTES_PER_CYCLE = 32
 MIB = 1024 ** 2
-SORT_BLOCK_ELEMS = 32
+SORT_BLOCK_ELEMS = SORT32_BLOCK_ELEMS
 UB_BLOCK_BYTES = 32
 SORTALL_LENGTHS = (64, 128, 256, 512, 1024, 2048)
 _SORT_ALGORITHMS = frozenset({"sort32_mrgsort4", "masked_hist256"})
-MERGE_FAN_IN = 4
+MERGE_FAN_IN = SORT32_MERGE_FAN_IN
 HISTOGRAM_TRUNK_ELEMS = 16384
 HISTOGRAM_BINS = 256
 SIMT_WARP_THREADS = 32
@@ -1638,17 +1643,8 @@ def plan_sort32_mrgsort4(n: int, *, elem_bytes: int | None = None) -> Sort32MrgS
         raise ModelingError("primitive_sort_elem_bytes_invalid")
     sort32_blocks = _ceil(n, SORT_BLOCK_ELEMS)
     padded_n = sort32_blocks * SORT_BLOCK_ELEMS
-    groups = sort32_blocks
-    pass_specs: list[tuple[int, int, int, int]] = []
-    tail_passes = 0
-    while groups > 1:
-        full_merges = groups // MERGE_FAN_IN
-        tail_blocks = groups % MERGE_FAN_IN
-        groups_out = _ceil(groups, MERGE_FAN_IN)
-        if tail_blocks:
-            tail_passes += 1
-        pass_specs.append((groups, full_merges, tail_blocks, groups_out))
-        groups = groups_out
+    pass_specs = tuple(sort32_merge_rounds(n))
+    tail_passes = sum(bool(tail) for _, _, tail, _ in pass_specs)
     merge_passes = len(pass_specs)
     mrgsort4_beats = (padded_n / float(MERGE_FAN_IN)) * float(merge_passes)
     needs_copyback = merge_passes > 0 and merge_passes % 2 == 0
@@ -1665,7 +1661,7 @@ def plan_sort32_mrgsort4(n: int, *, elem_bytes: int | None = None) -> Sort32MrgS
         mrgsort4_beats=mrgsort4_beats,
         needs_copyback=needs_copyback,
         tail_passes=tail_passes,
-        pass_specs=tuple(pass_specs),
+        pass_specs=pass_specs,
         raw_row_bytes=raw_row_bytes,
         aligned_row_bytes=aligned_row_bytes,
         sub_32b_aligned=sub_32b_aligned,

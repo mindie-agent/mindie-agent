@@ -12,6 +12,7 @@ from dataclasses import replace
 from pickle import dumps, loads
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.export.ooxml import Worksheet
 from mindie_agent.sim.export.xlsx_summary import populate_summary_sheet
@@ -32,11 +33,13 @@ from mindie_agent.sim.public.reporting import (
 from mindie_agent.sim.schema.report import ServingPlanReceipt
 from mindie_agent.sim.schema.step import NS_PER_MS, ReplayOptions, StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 
 @pytest.fixture(scope="module")
 def evaluated_steps() -> tuple[OriginStepEvaluation, OriginStepEvaluation]:
-    case = parse_case(api.compose_case("qwen3-8b", "a3", options={"tp": 1, "layers": 1}))
-    request = StepRequest("decode", context=32, scope="model")
+    case = parse_case(api.compose_case("qwen3-8b", "a3", options={"admission_mode": _PROBE, "tp": 1, "layers": 1}))
+    request = StepRequest("decode", admission_mode=_PROBE, context=32, scope="model")
     spine, environment, _, plan = compile_origin_step(case, request)
     fast = evaluate_origin_step(spine, plan, request, ReplayOptions())
     kernel = plan.kernels_by_rank[0][1][0]
@@ -110,8 +113,8 @@ def test_surface_rejects_altered_used_die_goodput_and_tpot(evaluated_steps) -> N
 
 
 def test_surface_rejects_altered_prefill_ttft() -> None:
-    case = parse_case(api.compose_case("qwen3-8b", "a3", options={"tp": 1, "layers": 1}))
-    request = StepRequest("prefill", tokens=32, scope="model")
+    case = parse_case(api.compose_case("qwen3-8b", "a3", options={"admission_mode": _PROBE, "tp": 1, "layers": 1}))
+    request = StepRequest("prefill", admission_mode=_PROBE, tokens=32, scope="model")
     spine, environment, _, plan = compile_origin_step(case, request)
     receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
     step = project_origin_step(case, request, environment, plan, receipt, rewritten=plan,

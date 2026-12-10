@@ -31,7 +31,7 @@ def _write_two_layer_qwen_model(tmp_path: Path) -> Path:
         "head_dim": 128,
         "vocab_size": 151936,
         "max_position_embeddings": 32768,
-        "torch_dtype": "bfloat16",
+        "torch_dtype": "bfloat16", "qkv_bias": False,
     }
     (model_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8", newline="\n")
     return model_dir
@@ -51,7 +51,7 @@ def test_report_from_script_accepts_full_decode_only(tmp_path, isolate_host_envi
     )
 
     rc = main((
-        "sim", "report", "--from-script", str(script), "--hardware", "a5", "--tp", "1", "--dp", "1", "--concurrency", "1",
+        "sim", "report", "--admission-mode", "uncertified_structural_probe", "--from-script", str(script), "--hardware", "a5", "--tp", "1", "--dp", "1", "--concurrency", "1",
         "--deployment-mode", "colocated", "--prompt-tokens", "512", "--output-tokens", "64",
         "--tpot-ms", "50", "--ttft-ms", "5000", "--stdout-only", "--json",
     ))
@@ -81,7 +81,7 @@ def test_report_from_script_rejects_bogus_cudagraph_mode(tmp_path, isolate_host_
     )
 
     rc = main((
-        "sim", "report", "--from-script", str(script), "--hardware", "a5", "--tp", "1", "--dp", "1", "--concurrency", "1",
+        "sim", "report", "--admission-mode", "uncertified_structural_probe", "--from-script", str(script), "--hardware", "a5", "--tp", "1", "--dp", "1", "--concurrency", "1",
         "--deployment-mode", "colocated", "--prompt-tokens", "512", "--output-tokens", "64",
         "--tpot-ms", "50", "--ttft-ms", "5000", "--stdout-only", "--json",
     ))

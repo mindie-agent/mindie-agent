@@ -55,6 +55,7 @@ from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import parse_json, project_json
 from mindie_agent.sim.schema.model import ModelSpec as ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec as QuantSpec
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.parallel import (
     ParallelSpec,
     right_padded_sequence_parallel,
@@ -249,7 +250,8 @@ def _model_supports_shipping_megamoe_activation(ctx: MechanismContext) -> bool:
     return all(
         str(p.ffn_activation or "silu").strip().lower()
         in SHIPPING_MEGAMOE_SUPPORTED_ACTIVATIONS
-        and float(p.swiglu_limit or 0.0) <= 0.0
+        and float(p.swiglu_alpha or 1.0) == 1.0
+        and float(p.swiglu_beta or 0.0) == 0.0
         for p in moe_plans
     )
 
@@ -274,13 +276,22 @@ def _apply_tp_mc2_overlap(rt: _WireRecord, ctx: MechanismContext) -> None:
 
 
 def _apply_shared_expert_overlap(rt: _WireRecord, ctx: MechanismContext) -> None:
-    if "multistream_overlap_shared_expert" in ctx.caller_explicit:
+    field = "multistream_overlap_shared_expert"
+    runtime_fields = _runtime_metadata(rt)
+    override: Override[bool] = next((
+        Override.of(value) for value in (rt.get(field), runtime_fields.get(field))
+        if isinstance(value, bool)
+    ), Override())
+    excluded = ctx.options.get("exclude_optimizations")
+    if isinstance(excluded, Sequence) and "shared_expert_multistream_overlap" in excluded:
+        override = Override.of(False)
+    if override.specified:
+        rt[field] = runtime_fields[field] = override.value
+    elif field not in ctx.caller_explicit and "ep" in ctx.parallel and int(ctx.parallel["ep"]) > 1:
+        rt[field] = runtime_fields[field] = True
+    else:
         return
-    if int(ctx.parallel.get("ep", 1)) > 1:
-        rt["multistream_overlap_shared_expert"] = True
-        runtime_fields = _runtime_metadata(rt)
-        runtime_fields["multistream_overlap_shared_expert"] = True
-        rt["metadata"] = runtime_fields
+    rt["metadata"] = runtime_fields
 
 
 def _is_mxfp_moe(ctx: MechanismContext) -> bool:
@@ -380,7 +391,7 @@ def _has_dspark_mla_draft(model: ModelSpec) -> bool:
 
 
 def _apply_cann_megamoe(rt: _WireRecord, ctx: MechanismContext) -> None:
-    if "moe_comm_mode" in ctx.caller_explicit or "enable_fused_mc2" in ctx.caller_explicit:
+    if ctx.arch.lower() == "a5" or "moe_comm_mode" in ctx.caller_explicit or "enable_fused_mc2" in ctx.caller_explicit:
         return
     if _fused_mc2_explicitly_disabled(rt, ctx):
         return
@@ -570,6 +581,10 @@ def _source_attention_and_moe_mechanisms() -> tuple[OptimizationMechanism, ...]:
             eligible=lambda ctx: (
                 (int(ctx.parallel.get("tp", 1) or 1) > 1 or _has_any_local_tp(ctx))
                 and not _fused_mc2_disabled(ctx)
+                and not (
+                    any(p.attention == "kda" for p in ctx.model.layer_plans)
+                    and "tp_mc2_overlap" not in ctx.caller_explicit
+                )
             ),
             apply=_apply_tp_mc2_overlap,
         ),
@@ -848,11 +863,15 @@ def _mla_prolog_fusion_eligible(ctx: MechanismContext) -> bool:
     proj_w, proj_act = w_ports[0], act_ports[0]
     if proj_w not in {"bf16", "int8", "fp8_e4m3"}:
         return False
-    packed = ctx.arch in {"a3", "a5"} and quant.kv_dtype == "int8"
-    if packed and (proj_w not in _MLA_PROLOG_PACKED_QUERY_FORMATS or proj_act != proj_w):
+    packed = (
+        (ctx.arch in {"a3", "a5"} and quant.kv_dtype == "int8")
+        or (ctx.arch == "a5" and quant.kv_dtype == "fp8_e4m3")
+    )
+    if packed and (proj_w != quant.kv_dtype or proj_w not in _MLA_PROLOG_PACKED_QUERY_FORMATS or proj_act != proj_w):
         return False
     if quant.kv_dtype not in _MLA_PROLOG_BF16_CACHE_DTYPES and not packed:
         return False
+    pcp = int(ctx.parallel["pcp"]) if "pcp" in ctx.parallel else 1
     for plan in mla_layers:
         if (
             plan.mla_variant != "latent_mla"
@@ -860,9 +879,8 @@ def _mla_prolog_fusion_eligible(ctx: MechanismContext) -> bool:
             or plan.qk_rope_head_dim != _MLA_PROLOG_ROPE_HEAD_DIM
             or plan.kv_lora_rank != _MLA_PROLOG_KV_LORA_RANK
             or plan.qk_nope_head_dim not in _MLA_PROLOG_NOPE_HEAD_DIMS
-            or bool(plan.mla_use_nope)
+            or (bool(plan.mla_use_nope) and pcp > 1)
             or bool(plan.mla_qkv_a_gate_fused)
-            or bool(plan.mla_output_gate)
             or plan.q_lora_rank not in _MLA_PROLOG_QUERY_LORA_RANKS
         ):
             return False
@@ -879,7 +897,10 @@ def _apply_mla_prolog(rt: _WireRecord, ctx: MechanismContext) -> None:
     """Declare the selected lowering. The program validates its execution operands."""
     options: JsonObject = {}
     quant = ctx.model.quant
-    if ctx.arch in {"a3", "a5"} and quant.present and quant.value.kv_dtype == "int8":
+    if quant.present and (
+        (ctx.arch in {"a3", "a5"} and quant.value.kv_dtype == "int8")
+        or (ctx.arch == "a5" and quant.value.kv_dtype == "fp8_e4m3")
+    ):
         options["cache_layout"] = _MLA_PROLOG_PACKED_LAYOUT
     _declare_recipe_intent(rt, "mla_prolog", (
         {"implementation": "mla_prolog_v3", "options": options}
@@ -978,7 +999,8 @@ def _apply_gdn_chunk64(rt: _WireRecord, ctx: MechanismContext) -> None:
 
 
 def _apply_recover_ssm(rt: _WireRecord, ctx: MechanismContext) -> None:
-    if "recover_ssm" in ctx.caller_explicit:
+    dcp = ctx.parallel.get("dcp")
+    if "recover_ssm" in ctx.caller_explicit or (dcp is not None and dcp > 1):
         return
     runtime_fields = _runtime_metadata(rt)
     if _wire_int(runtime_fields.get("draft_proposal_tokens", 0) or 0) > 0:
@@ -2245,9 +2267,8 @@ def apply_resolved_mechanisms(
     base_ctx: MechanismContext,
 ) -> None:
     """Apply every active mechanism in deterministic catalog order."""
-    excluded_cp = _CP_MECHANISM_METADATA.intersection(
-        _wire_items(resolved_track.get("explicit_excluded", ()))
-    )
+    excluded = tuple(_wire_items(resolved_track.get("explicit_excluded", ())))
+    excluded_cp = _CP_MECHANISM_METADATA.intersection(excluded)
     if excluded_cp and (runtime_fields := runtime_dict.get("metadata")):
         runtime_dict["metadata"] = {
             key: value for key, value in _wire_record(runtime_fields, method="items").items() if key not in excluded_cp
@@ -2264,6 +2285,7 @@ def apply_resolved_mechanisms(
         if entry is None:
             continue
         opts = {**dict(base_ctx.options or {}), **_copy_wire_record(entry.get("options") or ())}
+        opts["exclude_optimizations"] = excluded
         if unlock_profile_mc2 and opts.get("enable_fused_mc2") == 0:
             opts.pop("enable_fused_mc2", None)
         if entry.get("notes") == "caller_enabled":

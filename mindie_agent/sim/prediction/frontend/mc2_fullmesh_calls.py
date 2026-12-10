@@ -473,9 +473,11 @@ def _native_dispatch_combine(
 ) -> tuple[OpSpec, OpSpec]:
     dispatch_returns = tuple(name for name in dispatch.returns if name != "activation_scales")
     rows = math.ceil(received_assignments)
+    dispatch_dims = (rows, width)
     view = dispatch.ports.native_tensor_view
     dispatch_ports = replace(
-        dispatch.ports, output_shape=Slot.of((rows, width)),
+        dispatch.ports,
+        output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(dispatch_dims))),
         native_tensor_view=Slot.of(replace(view.value, dtype=Slot.of(DTypeCode(payload_dtype))))
         if view.present else EMPTY_SLOT,
     )
@@ -554,15 +556,23 @@ def _native_dispatch_combine(
         returns=dispatch_returns, ports=dispatch_ports, quant=dispatch_quant,
     )
     final_deps = (dispatch.op_id,) + tuple(d for d in unpack.deps if d not in {pack.op_id, combine.op_id})
+    bound_combine = bind(combine, backward, "MoeDistributeCombineV3", forward_phase=False)
+    combine_ports = replace(
+        combine.ports,
+        output_layout=Slot.of(
+            TensorLayoutDeclaration(
+                shape=Slot.of(combine_logical_shape),
+                storage_shape=Slot.of(combine_physical_shape),
+            ),
+        ),
+    )
     combine_op = replace(
-        bind(combine, backward, "MoeDistributeCombineV3", forward_phase=False),
+        bound_combine,
         op_id=unpack.op_id, deps=tuple(dict.fromkeys(combine.deps + final_deps, False)),
         local_shape=combine_logical_shape, semantic_shape=combine_logical_shape,
         padded_shape=combine_physical_shape, launch_shape=combine_physical_shape,
         quant=replace(combine.quant, output_format=Slot.of(op_enums.parse_numeric_format(dtype))),
-        ports=replace(combine.ports, output_shape=Slot.of(combine_logical_shape), output_layout=Slot.of(
-            TensorLayoutDeclaration(shape=Slot.of(combine_logical_shape), storage_shape=Slot.of(combine_physical_shape)),
-        )),
+        ports=combine_ports,
     )
     return dispatch_op, combine_op
 

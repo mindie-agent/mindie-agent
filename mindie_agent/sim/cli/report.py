@@ -65,6 +65,7 @@ from typing import (
 
 from mindie_agent.contracts.ascend_identity import ascend_sku_aliases, resolve_ascend_sku
 from mindie_agent.contracts.ir.types import Phase
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.cli_kit import InputPayloadError
 from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.core.observability import record_degraded
@@ -198,6 +199,7 @@ class _ReportArgs(Protocol):
     def __contains__(self, name: str, /) -> bool: ...
 
     accept_len: float | None
+    admission_mode: SimulationAdmissionMode
     cache_dtype: str | None
     compare_track: str
     concurrency: int | None
@@ -643,6 +645,7 @@ class _Layout(_Parallel):
 
 
 class _SolveOptions(TypedDict):
+    admission_mode: SimulationAdmissionMode
     num_devices: int
     prompt_tokens: int
     output_tokens: int
@@ -743,6 +746,7 @@ def _auto_solve_report_layout(
     allow_unbound_formula: bool = True, phase: str = "decode",
     pinned_parallel: Mapping[str, int] | None = None, max_sequences_per_dp: int | None = None,
     spec_method: str | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _Layout:
     """Auto-solve HBM-safe parallelism + concurrency via ``solve_optimal_deployment``."""
     from mindie_agent.sim.solve import _resolve_kv_pooling_mode
@@ -764,6 +768,7 @@ def _auto_solve_report_layout(
     eff_ttft = None if validated_mode == "pd_decode" else ttft_slo_ms
     active_deadline = ACTIVE_DEADLINE_MONO.get()
     solve_kw = _SolveOptions(
+        admission_mode=admission_mode,
         num_devices=int(num_devices), prompt_tokens=int(prompt_tokens), output_tokens=int(output_tokens),
         ttft_sla_ms=eff_ttft,
         tpot_sla_ms=(float(tpot_slo_ms) if tpot_slo_ms is not None else None),
@@ -843,6 +848,7 @@ def _auto_solve_report_layout(
 
 
 class _ColumnOptions(TypedDict):
+    admission_mode: SimulationAdmissionMode
     topology_preset: str | None
     prompt_tokens: int
     output_tokens: int
@@ -937,11 +943,12 @@ def _report_column(
             from mindie_agent.sim.solve import _resolve_prefill_tokens_and_context
 
             tokens, context = _resolve_prefill_tokens_and_context(solved, parse_case(raw_case), prompt_tokens)
-            request = StepRequest(phase=phase, tokens=tokens, context=context, sequences=conc, scope="model")
+            request = StepRequest(phase=phase, tokens=tokens, context=context, sequences=conc, scope="model",
+                                  admission_mode=common_kw["admission_mode"])
         else:
             request = StepRequest(
                 phase=phase, tokens=1 + _integer(best.get("mtp_proposal_tokens") or 0),
-                context=prompt_tokens, sequences=conc, scope="model",
+                context=prompt_tokens, sequences=conc, scope="model", admission_mode=common_kw["admission_mode"],
             )
         pd_pool_summary = solved.get("pd_pool_summary")
         if launch_ingress is not None:
@@ -998,6 +1005,7 @@ def _report_column(
         request = StepRequest(
             phase=phase, tokens=prompt if phase == "prefill" else 1 + proposals,
             context=0 if phase == "prefill" else prompt, sequences=conc, scope="model",
+            admission_mode=col_kw["admission_mode"],
         )
         if launch_ingress is not None:
             apply_launch_runtime_constraints(raw, launch_ingress)
@@ -1486,6 +1494,7 @@ def _resolve_report_mode_and_phase(
 
 
 class _SolveColumnOptions(TypedDict):
+    admission_mode: SimulationAdmissionMode
     model: _ModelInput
     sku: str
     topology_preset: str | None
@@ -1601,6 +1610,7 @@ def _solve_report_columns(
                 inferred = _estimate_auto_num_devices(policy["model_spec"], policy["sku"], policy["weight_quant"])
             n_dev = max(min_devices, int(inferred))
         common_solve = _SolveColumnOptions(
+            admission_mode=args.admission_mode,
             model=model_arg, sku=policy["sku"], topology_preset=topo_preset, num_devices=n_dev,
             prompt_tokens=prompt_tokens, output_tokens=output_tokens,
             tpot_slo_ms=(float(args.tpot_ms) if args.tpot_ms is not None else None),
@@ -1751,6 +1761,7 @@ def _build_infeasible_report_result(
         "feasible_b_per_dp": 0,
         "requested_concurrency": infeasible.get("requested_concurrency"),
         "command": "report",
+        "admission_mode": args.admission_mode.value,
         "mode": mode,
         "stack_id": resolved_stack_id,
         "deployment_mode": dep_mode,
@@ -1797,7 +1808,7 @@ def _colocated_prefill_requests(
         )
         out.append(StepRequest(
             phase="prefill", tokens=chunk_tok, context=chunk_ctx,
-            sequences=1, scope=request.scope, requests=(view,),
+            sequences=1, scope=request.scope, requests=(view,), admission_mode=request.admission_mode,
         ))
     return tuple(out)
 
@@ -1914,6 +1925,7 @@ def _assemble_report_receipt(
         "hbm_feasible": hbm_feasible,
         "sla_regime": after_bundle.sla_regime,
         "command": "report",
+        "admission_mode": args.admission_mode.value,
         "mode": mode,
         "stack_id": resolved_stack_id,
         "deployment_mode": dep_mode,
@@ -2236,6 +2248,7 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
         deadline_mono=ACTIVE_DEADLINE_MONO.get(),
     )
     common_kw = _ColumnOptions(
+        admission_mode=args.admission_mode,
         topology_preset=topo_preset, prompt_tokens=prompt_tokens, output_tokens=output_tokens,
         tpot_slo_ms=(float(args.tpot_ms) if args.tpot_ms is not None else None),
         ttft_slo_ms=eff_ttft,

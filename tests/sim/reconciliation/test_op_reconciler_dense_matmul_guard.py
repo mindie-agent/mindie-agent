@@ -18,7 +18,7 @@ import pytest
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.profiler.reconcile.op_align import align_kernels
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir import ResolvedAbiCapability
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams, MatrixKernelSpec
 from mindie_agent.sim.ir.origin_receipt import (
     EvaluatedKernelReceipt,
@@ -54,7 +54,7 @@ _GROUPED = replace(_DENSE, variant="grouped_gemm", n=1536, grouped=Slot.of(Group
 
 def _layout(name: str, shape: Shape) -> PhysicalTensorLayout:
     size = 2 * prod(shape)
-    return PhysicalTensorLayout(name, shape, shape, "ND", "bf16", size, size)
+    return PhysicalTensorLayout(name, shape, shape, "ND", DTypeCode.BF16, size, size)
 
 
 def _prediction(
@@ -154,7 +154,7 @@ def test_dense_projection_rejects_each_wrong_axis(shapes: tuple[Shape, ...]) -> 
 def test_dense_projection_accepts_runtime_token_count_variance_with_exact_kn() -> None:
     # Real serving prefill captures can run M=488 for a 512-token declared prompt;
     # immutable weight geometry (K, N) still uniquely identifies the projection.
-    spec = replace(_DENSE, m=512, k=5120, n=10240, dtype_a="int8", dtype_b="int8")
+    spec = replace(_DENSE, m=512, k=5120, n=10240, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8)
     row = _observed(
         "aclnnQuantMatmulWeightNz_QuantBatchMatmulV3_QuantBatchMatmulV3",
         ((488, 5120), (320, 320, 16, 32), (10240,), (488,)),
@@ -174,16 +174,16 @@ def test_dense_projection_accepts_runtime_token_count_variance_with_exact_kn() -
      ((2, 5, 1, 16, 16), (5, 5, 16, 32)), ("FRACTAL_NZ", "FRACTAL_NZ"), ()),
     (replace(_DENSE, padded_m=16), "MatMulV3", ((16, 5120), (5120, 17408)), ("ND", "ND"), ()),
     (replace(_DENSE, m=6, transpose_a=True), "aclnnMatmul", ((5120, 6), (5120, 17408)), ("ND", "ND"), ()),
-    (replace(_DENSE, dtype_a="int8", dtype_b="int8"), "QuantBatchMatmulV3",
+    (replace(_DENSE, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8), "QuantBatchMatmulV3",
      ((1, 5120), (544, 320, 16, 32), (1, 17408), (), (17408,)),
      ("ND", "FRACTAL_NZ", "ND", "NULL", "ND"), ("INT8", "INT8", "FLOAT", "DT_UNDEFINED", "INT32")),
-    (replace(_DENSE, dtype_b="int4"), "WeightQuantBatchMatmulV2",
+    (replace(_DENSE, dtype_b=DTypeCode.INT4), "WeightQuantBatchMatmulV2",
      ((1, 5120), (5120, 2176), (20, 17408), (17408,)), ("ND", "ND", "ND", "ND"), ("DT_BF16", "INT32")),
-    (replace(_DENSE, dtype_a="int4", dtype_b="int4"), "QuantBatchMatmulV3",
+    (replace(_DENSE, dtype_a=DTypeCode.INT4, dtype_b=DTypeCode.INT4), "QuantBatchMatmulV3",
      ((1, 640), (17408, 640)), ("ND", "ND"), ("INT32", "DT_INT32")),
-    (replace(_DENSE, dtype_b="mxfp4"), "WeightQuantBatchMatmulV2",
+    (replace(_DENSE, dtype_b=DTypeCode.MXFP4), "WeightQuantBatchMatmulV2",
      ((1, 5120), (17408, 2560), (17408,)), ("ND", "ND", "ND"), ("BF16", "UINT8")),
-    (replace(_DENSE, dtype_b="int4"), "WeightQuantBatchMatmulV2",
+    (replace(_DENSE, dtype_b=DTypeCode.INT4), "WeightQuantBatchMatmulV2",
      ((1, 5120), (272, 320, 16, 8)), ("ND", "FRACTAL_NZ"), ("BF16", "INT32")),
 ), ids=("nd", "transposed-nd", "padded-nz", "transposed-nz", "batched-activation", "batched-nz",
         "padded-m", "transposed-activation", "quant-auxiliaries", "int4-packed-n", "int4-packed-k",
@@ -209,7 +209,7 @@ def test_explicit_physical_input_layout_is_accepted() -> None:
 def test_packing_requires_compatible_dtype_evidence() -> None:
     row = _observed("MatMulV3", ((1, 5120), (5120, 2176)), ("ND", "ND"), ("BF16", "INT32"))
     assert _align(_prediction(_DENSE), row) == {}
-    assert _align(_prediction(replace(_DENSE, dtype_b="int4")), replace(row, input_dtypes=("BF16", "INT4"))) == {}
+    assert _align(_prediction(replace(_DENSE, dtype_b=DTypeCode.INT4)), replace(row, input_dtypes=("BF16", "INT4"))) == {}
 
 
 def test_profiled_int8_nz_matmul_matches() -> None:
@@ -219,7 +219,7 @@ def test_profiled_int8_nz_matmul_matches() -> None:
         if row.kernel_type == "QuantBatchMatmulV3" and row.input_shapes
         and row.input_shapes[:2] == ((4, 5120), (80, 320, 16, 32))
     )
-    spec = MatrixKernelSpec(m=4, k=5120, n=2560, dtype_a="int8", dtype_b="int8")
+    spec = MatrixKernelSpec(m=4, k=5120, n=2560, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8)
     assert _align(_prediction(spec, symbol=observed.name), observed) == {0: 0}
 
 

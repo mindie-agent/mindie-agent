@@ -1212,11 +1212,12 @@ class DirectedTransportService:
         from ..frontend.ports import resolve_directed_transport_obligation
 
         if self.topology.present:
+            collective = op if op.execution.moe.megamoe_geometry.present else replace(op, op_id=op.family)
             obligation = resolve_directed_transport_obligation(
-                op, topology=self.topology.value, replica=replica,
+                collective, topology=self.topology.value, replica=replica,
                 ep_projections=self._ep_projections,
             )
-            bound = occurrence_transport_bound_ms(obligations=_projection_receipt(obligation))
+            bound = occurrence_transport_bound_ms(obligations=None if obligation is None else obligation["receipt"])
         else:
             bound = occurrence_transport_bound_ms(op=op, replica=replica)
         if bound is None and op.link_bytes > 0.0 and op.family != "barrier":

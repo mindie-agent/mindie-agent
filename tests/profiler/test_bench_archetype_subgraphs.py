@@ -53,7 +53,11 @@ def live(monkeypatch, tmp_path_factory):
     monkeypatch.setenv(
         "TORCHINDUCTOR_CACHE_DIR", str(tmp_path_factory.getbasetemp() / "torchinductor")
     )
-    torch, ctx, executor = live_operator_executor(allocate=False, allowed_phy_ids=(5,))
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    torch, ctx, executor = live_operator_executor(
+        allocate=False, allowed_phy_ids=(visible_live_phy_ids()[0],),
+    )
     protocol = timing.MeasurementProtocol(ctx["runtime"], warmups=1, trials=1, repeats=2)
     runtime = subgraph_runtime.TorchJointRuntime(torch)
     try:

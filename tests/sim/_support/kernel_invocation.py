@@ -28,21 +28,90 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import replace
 
+from mindie_agent.contracts.stage_e_admission import (
+    CertificationScope,
+    FiveTupleKey,
+    SimulationAdmissionMode,
+)
+from mindie_agent.sim.hub.lowering import seal_die_physics
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.domain_types import SubmissionScheduleSpec, SymbolName
 from mindie_agent.sim.ir.op_domain_contracts import KernelGroupBuffer, KernelGroupDeclaration
+from mindie_agent.sim.ir.physical_plan import (
+    PhysicalKernelPlan,
+    ReplayScopeSpec,
+    SealedCapacityState,
+    SealedExecutionEnvelope,
+    SealedPlacementPhysics,
+    SealedPrimitiveSupply,
+    SealedRunnerSchedule,
+)
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.operator_replay import OperatorProgramReplay
 from mindie_agent.sim.prediction.mechanism import OperatorPlan, PlannedRecipe, Work
 from mindie_agent.sim.prediction.program import KernelProgram, Stage
 from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.operators import IterationWork, OpSpec
+from mindie_agent.sim.schema.stack import (
+    AdmissionDecision,
+    evaluate_five_tuple_admission,
+    load_five_tuple_ledger,
+)
 
 from _support.hardware import hardware_case
 
 #: Kernel-scoped scratch buffer id shared by every phase of ``group``.
 BUFFER = "shared_scratch"
+_DEFAULT_PROBE_SUBMISSION = SubmissionScheduleSpec()
+
+
+def probe_admission(
+    family: str, fingerprint: str, sku: str, scope: CertificationScope,
+    *, stack_id: str = "operator-test",
+) -> AdmissionDecision:
+    """Resolve the live ledger commitment for an explicit test workload."""
+    key = FiveTupleKey(family, fingerprint, "bf16", sku, stack_id, scope)
+    return evaluate_five_tuple_admission(
+        key, admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+        runtime_stack=stack_id, ledger=load_five_tuple_ledger(),
+    )
+
+
+def seal_kernel_probe(
+    plan: PhysicalKernelPlan, *, machine: Hardware | None = None,
+    submission: SubmissionScheduleSpec = _DEFAULT_PROBE_SUBMISSION,
+) -> PhysicalKernelPlan:
+    """Bind standalone operator replay to its placement and Stage E probe scope."""
+    hw = plan.hardware_env
+    kernels = tuple(op for _, group in plan.kernels_by_rank for op in group)
+    topology = tuple(sorted({op.occurrence_key[:3] for op in kernels}))
+    batch = max(1, len({replica for replica, _, _ in topology}))
+    captures = "_and_".join(sorted({op.capture_mode for op in kernels})) or "eager"
+    scope = CertificationScope(str(topology), "mixed", captures, (), 1, (batch, batch), (0, 0), (0, 0))
+    decision = probe_admission(
+        "standalone-operator", canonical_sha256(plan.kernels_by_rank), hw.canonical_sku, scope,
+        stack_id=plan.stack_id,
+    )
+    dies = machine.dies if machine is not None else ()
+    supply = hw.primitive_binding
+    envelope = SealedExecutionEnvelope(
+        ReplayScopeSpec(),
+        SealedPlacementPhysics(hw.env_sha256, len(dies) or len(plan.kernels_by_rank),
+                               sum(die.hbm_bytes for die in dies) or hw.installed_hbm_bytes,
+                               canonical_sha256(hw.fabric), seal_die_physics(dies)),
+        SealedRunnerSchedule("eager", "device_only" if submission.device_only else "framework",
+                             len({op.stream_id for op in kernels}), submission),
+        SealedCapacityState(hw.usable_hbm_ratio, 0, 0, 0),
+        SealedPrimitiveSupply(canonical_sha256(supply), canonical_sha256(supply), 0),
+        plan.abi_snapshot_digest,
+        admission_mode=decision.admission_mode, provenance_tier=decision.provenance_tier,
+        five_tuple_key=Slot.of(decision.five_tuple_key), scope_sha256=decision.scope_sha256,
+        ledger_sha256=decision.ledger_sha256,
+    )
+    return replace(plan, execution_envelope=Slot.of(envelope))
 
 
 def op(name, *, flops=0, memory=0, deps=(), stream="main", stage=0):

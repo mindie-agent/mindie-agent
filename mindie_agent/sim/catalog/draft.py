@@ -17,12 +17,22 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import TypedDict
 
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.json_codec import freeze_json_pairs
-from mindie_agent.sim.schema.json_wire import is_wire_null
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_codec import declared_field, freeze_json_pairs
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonValue,
+    decode_slot,
+    is_wire_null,
+    wire_array,
+    wire_integer,
+)
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, OverrideFields, QuantSpec
 
@@ -30,18 +40,83 @@ from .draft_spec import (
     draft_compatible_with_spec_method,
 )
 from .draft_spec import (
-    optional_draft_spec as optional_draft_spec,
+    optional_draft_spec as _optional_draft_spec,
 )
 
 ZERO_EXPERTS = 0
 FLOAT_WEIGHT_FORMATS = frozenset({"bf16", "fp16", "fp32", "bfloat16", "float16", "float32"})
+BLOCK_DRAFT_METHODS = frozenset({"dspark", "dflash", "dflash2"})
+
+
+class DraftCompanionFields(TypedDict, total=False):
+    architecture: str
+    sliding_window_non_causal: bool
+    sample_from_anchor: Slot[bool]
+    markov_head_type: str
+    confidence_head_with_markov: Slot[bool]
+    aux_hidden_state_layer_ids: tuple[int, ...]
+    kv_dtype: str
+    feature_projection_replicated: bool
+    embedding_owned_on_pp: bool
+    checkpoint_repo: str
+    target_hidden_size: int
+
+
+def draft_config_bool(value: JsonValue, reason: str) -> bool:
+    if not isinstance(value, bool):
+        raise ModelingError(reason)
+    return value
+
+
+def draft_companion_fields(raw: Mapping[str, JsonValue]) -> DraftCompanionFields:
+    entries = tuple(raw.items())
+
+    def text(key: str) -> str:
+        value = raw[key]
+        if not isinstance(value, str):
+            raise ModelingError(f"draftspec_{key}_invalid")
+        return value
+
+    def flag(key: str) -> bool:
+        return draft_config_bool(raw[key], f"draftspec_{key}_invalid")
+
+    def optional_flag(key: str) -> Slot[bool]:
+        return decode_slot(declared_field(entries, key).value_or(JsonNull.NULL),
+                           draft_config_bool, f"draftspec_{key}_invalid")
+
+    fields: DraftCompanionFields = {
+        "sample_from_anchor": optional_flag("sample_from_anchor"),
+        "confidence_head_with_markov": optional_flag("confidence_head_with_markov"),
+    }
+    if "architecture" in raw:
+        fields["architecture"] = text("architecture")
+    if "markov_head_type" in raw:
+        fields["markov_head_type"] = text("markov_head_type")
+    if "kv_dtype" in raw:
+        fields["kv_dtype"] = text("kv_dtype")
+    if "checkpoint_repo" in raw:
+        fields["checkpoint_repo"] = text("checkpoint_repo")
+    if "sliding_window_non_causal" in raw:
+        fields["sliding_window_non_causal"] = flag("sliding_window_non_causal")
+    if "feature_projection_replicated" in raw:
+        fields["feature_projection_replicated"] = flag("feature_projection_replicated")
+    if "embedding_owned_on_pp" in raw:
+        fields["embedding_owned_on_pp"] = flag("embedding_owned_on_pp")
+    ids = declared_field(entries, "aux_hidden_state_layer_ids").value_or(JsonNull.NULL)
+    if not is_wire_null(ids):
+        reason = "draftspec_aux_hidden_state_layer_ids_invalid"
+        fields["aux_hidden_state_layer_ids"] = tuple(wire_integer(item, reason) for item in wire_array(ids, reason))
+    target_width = declared_field(entries, "target_hidden_size").value_or(JsonNull.NULL)
+    if not is_wire_null(target_width):
+        fields["target_hidden_size"] = wire_integer(target_width, "draftspec_target_hidden_size_invalid")
+    return fields
 
 
 def declared_draft_for_method(model: ModelSpec, method: str) -> Slot[DraftSpec]:
     if not model.auxiliary.present or model.auxiliary.value.standalone_draft:
         return EMPTY_SLOT
     aux = model.auxiliary.value
-    candidates = (aux.dspark, aux.mtp) if method in {"dflash", "dspark"} else (aux.mtp,)
+    candidates = (aux.dspark, aux.mtp) if method in BLOCK_DRAFT_METHODS else (aux.mtp,)
     for candidate in candidates:
         if candidate.present:
             draft = candidate.value
@@ -49,6 +124,10 @@ def declared_draft_for_method(model: ModelSpec, method: str) -> Slot[DraftSpec]:
                 draft.validate()
                 return candidate
     return EMPTY_SLOT
+
+
+def optional_draft_spec(model: ModelSpec, kind: str) -> DraftSpec:
+    return _optional_draft_spec(model, "dspark" if kind in BLOCK_DRAFT_METHODS else kind)
 
 
 def _draft_layer_quant_overrides(model: ModelSpec, quant: QuantSpec, draft: DraftSpec) -> OverrideFields:
@@ -116,9 +195,10 @@ def _draft_declared_native_dtype(model: ModelSpec, draft: DraftSpec, quant: Quan
 
 
 def _draft_declared_kv_dtype(draft: DraftSpec, *, fallback: str) -> str:
-    src = dict(draft.source)
-    declared = str(src.get("kv_dtype") or "").strip().lower()
-    return declared if declared else fallback
+    raw = draft.kv_dtype.strip().lower()
+    if not raw:
+        return fallback
+    return parse_dtype_code(raw).value
 
 
 def draft_quant(model: ModelSpec, draft: DraftSpec) -> QuantSpec:
@@ -158,7 +238,14 @@ def draft_quant(model: ModelSpec, draft: DraftSpec) -> QuantSpec:
         )
     if not draft.weight_category:
         draft_layer_ov = _draft_layer_quant_overrides(model, quant, draft)
-        return replace(quant, layer_quant_overrides=draft_layer_ov or ()) if quant.layer_quant_overrides else quant
+        kv_dt = _draft_declared_kv_dtype(draft, fallback=str(quant.kv_dtype))
+        if quant.layer_quant_overrides or kv_dt != quant.kv_dtype:
+            return replace(
+                quant,
+                kv_dtype=kv_dt,
+                layer_quant_overrides=draft_layer_ov or () if quant.layer_quant_overrides else quant.layer_quant_overrides,
+            )
+        return quant
     fmt = str(quant.format_for(draft.weight_category)).strip().lower()
     if fmt in FLOAT_WEIGHT_FORMATS:
         draft_overrides = _draft_scoped_overrides(quant, draft)

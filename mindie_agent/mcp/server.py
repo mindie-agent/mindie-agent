@@ -1432,7 +1432,7 @@ def _sim_cli_args(subcommand: str, params: dict[str, Any], *, stdout_only: bool)
             not _SIM_PARAM_NAME.fullmatch(key)
             or key in {"help", "h", "json", "schema", "output", "receipt", "o"}
             or (subcommand == "predict-step" and key not in {
-                "phase", "tokens", "context", "sequences", "scope", "provider", "discover_installed",
+                "phase", "tokens", "context", "sequences", "scope", "provider", "discover_installed", "admission_mode",
             })
         ):
             raise AdapterInputError("Invalid sim parameter name", error_code="invalid_argument")

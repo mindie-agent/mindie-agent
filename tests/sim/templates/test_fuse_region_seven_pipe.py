@@ -14,7 +14,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 import pytest
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, L2AccessIdentity, PortName
 from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -26,6 +26,7 @@ from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
     LeafExecutionProgram,
     LeafStageSpec,
+    MemoryFootprintDelta,
     ResourceWorkTerms,
     TileWaveSpec,
     WavePhaseSpec,
@@ -46,6 +47,7 @@ from mindie_agent.sim.primitives.loader import load_primitives, resolve_dispatch
 from mindie_agent.sim.public.formula_sdk import evaluate_formula_kernel
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.templates.contracts import (
@@ -496,14 +498,17 @@ def test_formula_hbm_floor_excludes_cache_hit_bytes(hardware):
     assert floors["hbm"] == pytest.approx(0.5 + 0.25 * 0.25)
 
 
-@pytest.mark.parametrize("repeated_match", (False, True))
-def test_serial_region_requires_unique_executed_access(hardware, repeated_match):
+@pytest.mark.parametrize("delivery", ("single", "repeated", "tiled"))
+def test_serial_region_requires_unique_executed_access(hardware, delivery):
     sku, _, die = hardware
     datapath = datapath_for_die(die)
     envelope = resolve_dispatch_envelope(load_primitives(sku), datapath).value
     size = 512
-    store = DirectionalHbmAccess(0, "write", size, size, 0, size, 128, size, "mte3")
-    load = replace(store, direction="read", copy_pipe="mte2_aiv")
+    identity = L2AccessIdentity(0, PortName("out"), "private", 0, size, version=1, access_kind="write")
+    store = DirectionalHbmAccess(0, "write", size, size, 0, size, 128, size, "mte3",
+                                 access_identity=Slot.of(identity))
+    load = replace(store, direction="read", copy_pipe="mte2_aiv",
+                   access_identity=Slot.of(replace(identity, port_name=PortName("in"), access_kind="read")))
     write = LeafStageSpec("store", work=ResourceWorkTerms(hbm_write_bytes=size), hbm_accesses=(store,))
     read = LeafStageSpec("load", work=ResourceWorkTerms(hbm_read_bytes=size), hbm_accesses=(load,))
     vector = LeafStageSpec("vector", work=ResourceWorkTerms(aiv_ops=1000))
@@ -515,22 +520,48 @@ def test_serial_region_requires_unique_executed_access(hardware, repeated_match)
             TheoreticalLowerBound(0.0, 0.0, 0.0),
         )
         return LeafExecutionProgram(
-            key, "vector", name, "dag", ResourceWorkTerms(aiv_ops=1000), lineage,
-            StreamOverlapContract(0, "aiv"), stages=(dma, vector), tile_waves=extra_waves,
+            key, "vector", name, "dag", ResourceWorkTerms(
+                aiv_ops=1000, hbm_read_bytes=sum(stage.work.hbm_read_bytes for stage in dma),
+                hbm_write_bytes=sum(stage.work.hbm_write_bytes for stage in dma),
+            ), lineage,
+            StreamOverlapContract(0, "aiv"), stages=(*dma, vector), tile_waves=extra_waves,
+            memory_delta=MemoryFootprintDelta(ub_peak_bytes=size),
         )
 
     wave = TileWaveSpec(0, (0,), (WavePhaseSpec("repeat_load", (read,), repeat_count=2),))
-    producer = leaf("producer", write)
-    consumer = leaf("consumer", read, (wave,) if repeated_match else ())
+
+    def tiles(stage):
+        if delivery != "tiled":
+            return (stage,)
+        access, = stage.hbm_accesses
+        amount = size // 2
+        return tuple(replace(
+            stage, stage_id=f"{stage.stage_id}:{lo}", hbm_accesses=(replace(
+                access, logical_bytes=amount, aligned_bytes=amount, miss_bytes=amount, dram_service_bytes=amount,
+                access_identity=Slot.of(replace(access.access_identity.value, range_lo=lo, range_hi=lo + amount)),
+            ),),
+            work=ResourceWorkTerms(hbm_read_bytes=amount if access.direction == "read" else 0,
+                                   hbm_write_bytes=amount if access.direction == "write" else 0),
+        ) for lo in (0, amount))
+
+    producer = leaf("producer", tiles(write))
+    consumer = leaf("consumer", tiles(read), (wave,) if delivery == "repeated" else ())
+    transfers = (ResidentTransfer(0, (1,), "private", size, "bf16"),)
+    if delivery == "repeated":
+        with pytest.raises(ModelingError, match="fuse_region_private_version_unproven"):
+            compile_resident_region(
+                datapath, (producer, consumer), transfers,
+                envelope=envelope, active_parallelism="single_owner", boundaries=(), layouts=(),
+            )
+        return
     region = compile_resident_region(
-        datapath, (producer, consumer), (ResidentTransfer(0, (1,), "private", size, "bf16"),),
+        datapath, (producer, consumer), transfers,
         envelope=envelope, active_parallelism="single_owner", boundaries=(), layouts=(),
     )
     assert region.handoff_ms == (0.0, envelope.aiv_barrier_ms)
-    if repeated_match:
-        assert region.phases == (producer, consumer)
-    else:
-        for phase in region.phases:
-            assert phase.stages[0].hbm_accesses == ()
-            assert phase.stages[0].work.total_hbm_bytes == 0
-            assert phase.stages[1] == vector
+    assert region.proof.ub_peak_bytes >= 2 * size
+    assert region.proof.eliminated_intermediate_hbm_bytes == 2 * size
+    for phase in region.phases:
+        assert all(not stage.hbm_accesses and stage.work.total_hbm_bytes == 0 for stage in phase.stages)
+        assert phase.total_work.total_hbm_bytes == 0
+        assert phase.stages[-1] == vector

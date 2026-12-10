@@ -31,6 +31,7 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from typing import (
@@ -47,6 +48,7 @@ from typing import (
 
 import mindie_agent.sim.api as sdk_api
 from mindie_agent.contracts.ascend_identity import ascend_sku_aliases, resolve_ascend_sku
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import ProgressTracker, progress_stderr
 from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.core.observability import record_degraded
@@ -57,6 +59,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Sl
 from mindie_agent.sim.prediction.program.primitives import PrimitiveKey, PrimitiveStore
 from mindie_agent.sim.prediction.runtime.host_submission import submission_policy_for
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.public.sdk import _reject_diagnostic
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
@@ -121,7 +124,7 @@ class _StepOptions(Protocol):
     sequences: int | None
     scope: Scope | None
     step_id: str | None
-    allow_diagnostic: bool
+    admission_mode: SimulationAdmissionMode
     event_limit: int
 
 
@@ -147,6 +150,18 @@ class _GeometryOptions(Protocol):
     scope: Scope
 
 
+class _HeadroomOptions(_GeometryOptions, Protocol):
+    model: str
+    hardware: str
+    admission_mode: SimulationAdmissionMode
+    language_model_only: bool
+    tp: int
+    dp: int
+    ep: int
+    pp: int
+    quant: str | None
+
+
 class _GraphOptions(_GeometryOptions, Protocol):
     case: str
     media_tokens_per_sequence: int | None
@@ -162,6 +177,7 @@ class _GraphOptions(_GeometryOptions, Protocol):
 
 
 class _OptimizeOptions(_GeometryOptions, Protocol):
+    admission_mode: SimulationAdmissionMode
     case: str
     isolated: bool
     event_limit: int
@@ -204,6 +220,7 @@ class _ModelOptions(_FleetOptions, Protocol):
 
 
 class _SweepOptions(_PoolOptions, Protocol):
+    admission_mode: SimulationAdmissionMode
     case: str
     decode_case: str | None
     mode: Literal["auto", "pd", "topology"]
@@ -240,6 +257,7 @@ class _SweepOptions(_PoolOptions, Protocol):
 
 
 class _SlaOptions(Protocol):
+    admission_mode: SimulationAdmissionMode
     case: str
     phase: Phase
     scope: Scope
@@ -259,6 +277,7 @@ class _SlaOptions(Protocol):
 
 
 class _SolveOptions(_ModelOptions, _PoolOptions, Protocol):
+    admission_mode: SimulationAdmissionMode
     deployment: str | None
     prompt_tokens: int | None
     output_tokens: int | None
@@ -278,6 +297,7 @@ class _SolveOptions(_ModelOptions, _PoolOptions, Protocol):
 
 
 class _FeatureTrackOptions(_GeometryOptions, _ModelOptions, Protocol):
+    admission_mode: SimulationAdmissionMode
     stack: str | None
     stack_manifest: str | None
     tp: int | None
@@ -289,6 +309,7 @@ class _FeatureTrackOptions(_GeometryOptions, _ModelOptions, Protocol):
 
 
 class _EfficiencyOptions(_GeometryOptions, Protocol):
+    admission_mode: SimulationAdmissionMode
     case: str
     observed_durations: str | None
     pmu: str | None
@@ -580,13 +601,16 @@ def _dispatch_predict_step(args: argparse.Namespace) -> _CliPayload:
         verify_surface_projection,
     )
 
-    case = parse_case(_read_mapping(opts.case))
+    raw = _read_mapping(opts.case)
+    _reject_diagnostic(raw)
+    case = parse_case(raw)
     resolved = resolve_step_request(
         case, phase=_slot(opts.phase), tokens=_slot(opts.tokens), context=_slot(opts.context),
         sequences=_slot(opts.sequences), scope=_slot(opts.scope), step_id=_slot(opts.step_id),
         media_tokens_per_sequence=_slot(opts.media_tokens_per_sequence), draft_prepare=opts.draft_prepare,
-        allow_diagnostic=opts.allow_diagnostic, evidence=ProfileStepEvidence.from_software(case.runtime),
+        evidence=ProfileStepEvidence.from_software(case.runtime),
     )
+    resolved = replace(resolved, request=replace(resolved.request, admission_mode=opts.admission_mode))
     request = resolved.request
     provenance = plain_json_value(project_json(resolved))
     with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
@@ -635,6 +659,7 @@ def _dispatch_optimize(args: argparse.Namespace, tracker: ProgressTracker) -> _P
         context=opts.context,
         sequences=opts.sequences,
         scope=opts.scope,
+        admission_mode=opts.admission_mode,
     )
     replay = ReplayOptions(
         isolated=bool(opts.isolated),
@@ -658,6 +683,38 @@ def _dispatch_optimize(args: argparse.Namespace, tracker: ProgressTracker) -> _P
     return _report_object(project_json(result))
 
 
+def _dispatch_headroom(args: argparse.Namespace) -> _PlainObject:
+    opts: _HeadroomOptions = args
+    mode = opts.admission_mode
+    request = StepRequest(
+        opts.phase, opts.tokens, opts.context, opts.sequences, opts.scope, admission_mode=mode,
+    )
+    case = sdk_api.compose_case(opts.model, opts.hardware, options={
+        "_stack_phase": opts.phase, "admission_mode": mode, "language_model_only": opts.language_model_only,
+        "tp": opts.tp, "dp": opts.dp, "ep": opts.ep, "pp": opts.pp, "quant": opts.quant,
+    })
+    result = sdk_api.compare_simulator_vs_modeler_headroom(case, request)
+    return {
+        "model_id": result.model_id, "hw_sku": result.hw_sku, "phase": result.phase, "scope": result.scope,
+        "units": result.units, "simulator_admission_mode": result.simulator_admission_mode.value,
+        "simulator_provenance_tier": result.simulator_provenance_tier.value,
+        "modeler_provenance_tier": result.modeler_provenance_tier.value,
+        "simulator_step_us": result.simulator_step_us, "modeler_ideal_step_us": result.modeler_ideal_step_us,
+        "roofline_floor_us": result.roofline_floor_us, "roofline_resource_cut_us": result.roofline_resource_cut_us,
+        "roofline_critical_path_us": result.roofline_critical_path_us,
+        "headroom_vs_ideal_us": result.headroom_vs_ideal_us, "headroom_vs_roofline_us": result.headroom_vs_roofline_us,
+        "headroom_vs_ideal_ratio": result.headroom_vs_ideal_ratio, "headroom_vs_roofline_ratio": result.headroom_vs_roofline_ratio,
+        "_stdout_markdown": (
+            f"**{result.model_id} on {result.hw_sku}** ({result.phase}, {result.scope})\n\n"
+            f"- Simulator ({result.simulator_provenance_tier}): {result.simulator_step_us:.3f} us\n"
+            f"- Ideal target ({result.modeler_provenance_tier}): {result.modeler_ideal_step_us:.3f} us\n"
+            f"- Roofline floor: {result.roofline_floor_us:.3f} us\n"
+            f"- Headroom to ideal target: {result.headroom_vs_ideal_us:.3f} us ({result.headroom_vs_ideal_ratio:.3f}×)\n"
+            f"- Headroom to roofline: {result.headroom_vs_roofline_us:.3f} us ({result.headroom_vs_roofline_ratio:.3f}×)"
+        ),
+    }
+
+
 def _dispatch_sdk(args: argparse.Namespace) -> _CliPayload:
     cmd: str = args.command
     opts: _ServingOptions = args
@@ -667,7 +724,9 @@ def _dispatch_sdk(args: argparse.Namespace) -> _CliPayload:
         step_selected = opts.step_id is not None or any(value is not None for value in geometry)
         if scope == "serving" and step_selected:
             raise ModelingError("predict_serving_scope_conflicts_with_step_geometry")
-        case = parse_case(_read_mapping(opts.case))
+        raw = _read_mapping(opts.case)
+        _reject_diagnostic(raw)
+        case = parse_case(raw)
         saved_step = cmd == "predict" and any(key == "profile_step" for key, _ in case.runtime.metadata)
         fixed_step = scope != "serving" and (step_selected or saved_step or scope in {"model", "body"})
         if opts.event_limit and fixed_step:
@@ -680,13 +739,17 @@ def _dispatch_sdk(args: argparse.Namespace) -> _CliPayload:
                 resolved = resolve_step_request(
                     case, phase=_slot(opts.phase), tokens=_slot(opts.tokens), context=_slot(opts.context),
                     sequences=_slot(opts.sequences), scope=_slot(opts.scope), step_id=_slot(opts.step_id),
-                    allow_diagnostic=opts.allow_diagnostic, evidence=ProfileStepEvidence.from_software(case.runtime),
+                    evidence=ProfileStepEvidence.from_software(case.runtime),
                 )
+                resolved = replace(resolved, request=replace(resolved.request, admission_mode=opts.admission_mode))
                 step = sdk_api.evaluate_step(case, resolved.request, primitives=store)
                 return {**_report_object(project_json(step)), "step_request": plain_json_value(project_json(resolved))}
-            result = sdk_api.evaluate_service(case, replay=replay, primitives=store)
+            result = sdk_api.evaluate_service(case, replay=replay, primitives=store, admission_mode=opts.admission_mode)
         payload = _report_object(project_json(result))
         summary = _plain_mapping(payload["summary"], "expected a serving summary object")
+        for field in ("admission_mode", "provenance_tier", "ledger_sha256"):
+            if field in summary:
+                payload[field] = summary[field]
         if "traces" in summary:
             traces = summary["traces"]
             if not isinstance(traces, list):
@@ -696,12 +759,15 @@ def _dispatch_sdk(args: argparse.Namespace) -> _CliPayload:
     if cmd == "predict-step":
         return _dispatch_predict_step(args)
     if cmd == "predict-tiers":
-        case = parse_case(_read_mapping(opts.case))
+        raw = _read_mapping(opts.case)
+        _reject_diagnostic(raw)
+        case = parse_case(raw)
         resolved = resolve_step_request(
             case, phase=_slot(opts.phase), tokens=_slot(opts.tokens), context=_slot(opts.context),
             sequences=_slot(opts.sequences), scope=_slot(opts.scope), step_id=_slot(opts.step_id),
-            allow_diagnostic=opts.allow_diagnostic, evidence=ProfileStepEvidence.from_software(case.runtime),
+            evidence=ProfileStepEvidence.from_software(case.runtime),
         )
+        resolved = replace(resolved, request=replace(resolved.request, admission_mode=opts.admission_mode))
         isolated: bool = args.isolated
         replay = ReplayOptions(isolated=isolated, event_limit=opts.event_limit)
         with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
@@ -779,7 +845,7 @@ def _run_sweep(
             output_tokens=args.output_tokens,
             ttft_sla_ms=args.ttft_sla_ms,
             tpot_sla_ms=args.tpot_sla_ms,
-            deployment=args.deployment,
+            deployment=args.deployment, admission_mode=args.admission_mode,
             pd_transfer_mode=args.pd_transfer_mode,
             kv_transfer_bw_gbps=_kv_transfer_gbps(args),
             arrival_rps=args.arrival_rps,
@@ -799,7 +865,6 @@ def _run_sweep(
         if args.num_devices is None:
             raise missing_scenario_error(("num_devices",))
         decode_data = _read_mapping(args.decode_case) if args.decode_case else case_data
-        pd_mode = args.pd_transfer_mode or "direct_blocking_d2d"
         tracker.stage("evaluate_cases", item=args.case, items_total=1)
         result = sweep_pd_disaggregation_ratios(
             case_data,
@@ -811,7 +876,7 @@ def _run_sweep(
             tpot_sla_ms=args.tpot_sla_ms,
             kv_transfer_bw_gbps=_kv_transfer_gbps(args),
             arrival_rps=args.arrival_rps,
-            pd_transfer_mode=pd_mode,
+            pd_transfer_mode=args.pd_transfer_mode or "direct_blocking_d2d", admission_mode=args.admission_mode,
             pool_dram_ratio=args.pool_dram_ratio,
             pool_ssd_ratio=float(args.pool_ssd_ratio or DEFAULT_POOL_RATIO),
             pool_prefix_hit_ratio=float(args.pool_prefix_hit_ratio or DEFAULT_POOL_RATIO),
@@ -858,6 +923,7 @@ def _run_sweep(
         max_sequences_per_dp=args.max_sequences_per_dp,
         phase=args.phase,
         scope=args.scope,
+        admission_mode=args.admission_mode,
         allow_pp=args.allow_pp,
         allow_pcp=args.allow_pcp,
         allow_dcp=args.allow_dcp,
@@ -981,6 +1047,7 @@ def _dispatch_sla(args: argparse.Namespace) -> _CliPayload:
             phase=opts.phase,
             scope=opts.scope,
             output_budget=int(resolved_output),
+            admission_mode=opts.admission_mode,
             scenarios=scenarios,
             sensitivity=opts.sensitivity,
             deadline_monotonic=execution.deadline,
@@ -1154,6 +1221,7 @@ def _run_solve(args: argparse.Namespace, tracker: ProgressTracker, workers: int)
     solved = solve_deployment(
         opts.model,
         opts.hardware,
+        admission_mode=opts.admission_mode,
         num_devices=opts.num_devices,
         prompt_tokens=opts.prompt_tokens,
         output_tokens=opts.output_tokens,
@@ -1219,6 +1287,7 @@ class _StudyOptions(TypedDict, total=False):
     max_evaluations: int
     observed_steps: _ObservedSteps | None
     accuracy_tier: _StepAccuracyTier
+    admission_mode: SimulationAdmissionMode
 
 
 class _Study(Protocol):
@@ -1241,6 +1310,8 @@ def _study_options(value: PlainJsonValue) -> _StudyOptions:
     result: _StudyOptions = {}
     for name, item in options.items():
         match name, item:
+            case "admission_mode", str(mode):
+                result["admission_mode"] = SimulationAdmissionMode(mode)
             case "level", str(level):
                 result["level"] = level
             case "serving", bool(serving):
@@ -1282,6 +1353,9 @@ def _dispatch_study(args: argparse.Namespace, tracker: ProgressTracker) -> _Plai
     if not probes:
         raise CliUsageError("study manifest requires a nonempty probes array of objects")
     options = _study_options(packet.get("options", {}))
+    match args:
+        case _Namespace(admission_mode=SimulationAdmissionMode() as mode):
+            options["admission_mode"] = mode
     if any(not isinstance(row.get("case"), (str, dict)) for row in candidates):
         raise CliUsageError("study candidates require a case object or path")
     if any(not {"phase", "tokens"} <= row.keys() for row in probes):
@@ -1344,7 +1418,9 @@ def _dispatch_core_analysis(args: argparse.Namespace) -> _CliPayload:
         from mindie_agent.sim.prediction.operator_analysis import operator_costs, target_graphs
 
         opts: _GraphOptions = args
-        case = parse_case(_read_mapping(opts.case))
+        raw = _read_mapping(opts.case)
+        _reject_diagnostic(raw)
+        case = parse_case(raw)
         graphs = target_graphs(
             case, phase=opts.phase, tokens=opts.tokens, context=opts.context,
             sequences=opts.sequences, scope=opts.scope,
@@ -1655,7 +1731,12 @@ def _dispatch_compose(args: argparse.Namespace, tracker: ProgressTracker) -> dic
     compose_options = _report_object(project_json(compose_case_kwargs(args)))
     if not _is_compose_options(compose_options):
         raise CliUsageError("unexpected compose options")
-    result = compose_case(model=model, hardware=hardware or "a3", **compose_options)
+    mode: SimulationAdmissionMode = args.admission_mode
+    language_model_only: bool = args.language_model_only
+    result = compose_case(
+        model=model, hardware=hardware or "a3", admission_mode=mode,
+        language_model_only=language_model_only, **compose_options,
+    )
     tracker.advance(item=model)
     return {**result}
 
@@ -1701,7 +1782,7 @@ def _dispatch_compose_and_efficiency(args: argparse.Namespace) -> _CliPayload:
             runtime_stack=(opts.stack_manifest or opts.stack),
             phase=opts.phase, tokens=opts.tokens, context=opts.context,
             sequences=opts.sequences, scope=opts.scope,
-            ablate_prs=bool(opts.ablate_prs),
+            ablate_prs=bool(opts.ablate_prs), admission_mode=opts.admission_mode,
             **ft_kw,
         )
         return _report_object(project_json(result))
@@ -1713,10 +1794,12 @@ def _dispatch_compose_and_efficiency(args: argparse.Namespace) -> _CliPayload:
 
         geometry: _EfficiencyOptions = args
         case_data = _read_mapping(geometry.case)
+        _reject_diagnostic(case_data)
         if geometry.fit_targets:
             base = analyze_network_efficiency(
                 case_data, phase=geometry.phase, tokens=geometry.tokens,
                 context=geometry.context, sequences=geometry.sequences, scope=geometry.scope,
+                admission_mode=geometry.admission_mode,
             )
             regimes: _PlainObject = fit_case_roofline_regimes(case_data, baseline_analysis=base)
             return _report_object(project_json({
@@ -1730,7 +1813,7 @@ def _dispatch_compose_and_efficiency(args: argparse.Namespace) -> _CliPayload:
             context=geometry.context, sequences=geometry.sequences, scope=geometry.scope,
             observed_durations_ms=_read_json_report(geometry.observed_durations, _load_durations),
             pmu_by_op=_read_json_report(geometry.pmu, _load_pmu),
-            run_graph=not geometry.skip_graph,
+            run_graph=not geometry.skip_graph, admission_mode=geometry.admission_mode,
         )))
     return None
 
@@ -1761,6 +1844,7 @@ def _quickstart(as_json: bool) -> _PlainObject:
     guide["hardware_aliases"] = dict(aliases)
     report = (
         "mindie sim report --hardware a3 --deployment-mode colocated "
+        f"--admission-mode {SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value} "
         "--dp 1 --tp 1 --ep 1 --context 32 --output-tokens 4 --concurrency 1 --tpot-ms 100 "
         "--spec-tokens 0 --lang en --no-xlsx --no-trace"
     )
@@ -1775,7 +1859,7 @@ def _quickstart(as_json: bool) -> _PlainObject:
         "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 1024,
         "intermediate_size": 2048, "num_hidden_layers": 1, "num_attention_heads": 8,
         "num_key_value_heads": 2, "head_dim": 128, "vocab_size": 32768,
-        "max_position_embeddings": 4096, "torch_dtype": "bfloat16", "tie_word_embeddings": True,
+        "max_position_embeddings": 4096, "torch_dtype": "bfloat16", "tie_word_embeddings": True, "qkv_bias": False,
     }
     golden_commands: list[_GoldenCommand] = [
         {"name": "zero_config_modeling_report", "cmd": f"{report} {model} --out-dir ./out"},
@@ -1814,7 +1898,10 @@ def _quickstart(as_json: bool) -> _PlainObject:
         "Use --mode simulation for bound operators or --mode modeling to evaluate the target ceiling.",
     ]
     guide["agent_2_pass_loop"] = list(workflow)
-    prerequisites = "Run in a writable working directory with mindie on PATH. The setups use a POSIX shell."
+    prerequisites = (
+        "Run in a writable working directory with mindie on PATH. The setups use a POSIX shell. "
+        "The examples explicitly run in uncertified structural probe mode."
+    )
     guide["prerequisites"] = prerequisites
     if not as_json:
         lines = ["# MindIE-Sim Quickstart", "", prerequisites, "", "## Golden commands", ""]
@@ -1834,8 +1921,49 @@ def _quickstart(as_json: bool) -> _PlainObject:
     return guide
 
 
+def _dispatch_case_export(args: argparse.Namespace) -> _PlainObject:
+    from .export import (
+        _CaseArguments,
+        _evaluate_export_arm,
+        _EvaluationOptions,
+        _export_destinations,
+        _ExportArguments,
+        _publish_exports,
+        _read_bounded_json_object,
+    )
+
+    case_args: _CaseArguments = args
+    flags: _ExportArguments = args
+    mode: SimulationAdmissionMode = args.admission_mode
+    if case_args.context is None:
+        raise CliUsageError("export requires explicit --context")
+    destinations = _export_destinations(args)
+    raw = _read_bounded_json_object(case_args.case, "case")
+    _reject_diagnostic(raw, mode)
+    request = StepRequest(
+        case_args.phase, case_args.tokens, case_args.context, case_args.sequences, case_args.scope, admission_mode=mode,
+    )
+    options: _EvaluationOptions = {}
+    after = None
+    if flags.command == "export-xlsx":
+        options = {
+            "weight_quant": flags.weight_quant, "cache_dtype": flags.cache_dtype,
+            "engram_host_offload": flags.engram_offload,
+        }
+        if flags.compare_case:
+            compared = _read_bounded_json_object(flags.compare_case, "compare_case")
+            _reject_diagnostic(compared)
+            after = _evaluate_export_arm(compared, request, flags.observations_after, **options)
+        elif flags.observations_after:
+            raise CliUsageError("--observations-after requires --compare-case")
+    before = _evaluate_export_arm(raw, request, flags.observations, **options)
+    return _report_object(project_json(_publish_exports(args, before, after, destinations)))
+
+
 def _dispatch(args: argparse.Namespace) -> _CliPayload:
     cmd: str = args.command
+    if cmd == "headroom":
+        return _dispatch_headroom(args)
     if cmd == "screen":
         from mindie_agent.sim.public.workflow_screen import run_screen
 
@@ -1861,6 +1989,8 @@ def _dispatch(args: argparse.Namespace) -> _CliPayload:
         finally:
             COMPARISON_STARTED_MONO.reset(comparison_token)
             active.reset(token)
+    if cmd in {"export-trace", "export-xlsx"}:
+        return _dispatch_case_export(args)
     if cmd in EXPORT_COMMANDS:
         exported = _report_object(project_json(run_export_command(args)))
         return exported

@@ -25,6 +25,7 @@ from functools import lru_cache
 from math import comb
 from typing import Protocol, TypeAlias
 
+from mindie_agent.sim.ir.comm_group_algebra import force_eplb_communicator_eligible
 from mindie_agent.sim.ir.op_domain_contracts import ExpertAssignmentLedger
 from mindie_agent.sim.ir.op_enums import MoeCommMode
 from mindie_agent.sim.ir.stack_protocol import ForceEplbSourceDescriptor
@@ -592,6 +593,8 @@ def select(
     if layer.zero_expert_num > 0:
         raise ModelingError("source_force_eplb_unsupported_for_zero_experts")
     p = runtime.parallel
+    if not force_eplb_communicator_eligible(tp=p.tp, dp=p.dp, ep=p.ep, pcp=p.pcp, dcp=p.cp, expert_tp=p.etp):
+        raise ModelingError(f"source_force_eplb_dcp_incompatible:dcp={p.cp}:tp={p.tp}:dp={p.dp}:pcp={p.pcp}")
     logical_routing, _ = split_routing_features(runtime.routing)
     wrapper = runtime.kernels.get("moe_token_partition")
     def bind(rows: SourceForceEplb, transport: MoeCommMode, caller: str) -> SourceForceEplb:
@@ -602,13 +605,13 @@ def select(
     dp_ep_mc2 = raw == {"kind": "ascend_dp_ep", "global_bs": 0}
     native = runtime.kernels.get("native_moe_protocol", {})
     if dp_ep_mc2 and (
-        p.ep < 2 or (p.tp * p.dp) % p.ep or not isinstance(native, dict)
+        not isinstance(native, dict)
         or native.get("kind") not in ("arch22_v2_caller", "arch35_fullmesh")
     ):
         raise ModelingError("source_force_eplb_requires_explicit_dp_ep_mc2_caller")
     if explicit_allgather or explicit_alltoall or dp_ep_mc2:
         if (logical_routing != {"policy": "balanced"} or p.dp < 1 or p.ep < 2
-                or p.cp != 1 or replica < 0
+                or replica < 0
                 or runtime.moe_recipe not in {"allgather", "alltoall"}):
             raise ModelingError("source_force_eplb_requires_balanced_allgather_caller")
         transport: MoeCommMode = "mc2" if dp_ep_mc2 else "allgather" if explicit_allgather else "alltoall"
@@ -619,10 +622,15 @@ def select(
             g = source_geometry
             return bind(ledger(layer.num_experts, p.ep, layer.top_k, g.allocated[g.owner],
                                sum(g.valid), p.tp, g.valid, g.allocated, g.owner), transport, caller)
-        total = global_tokens if global_tokens is not None else tokens * p.dp
+        if p.ep_spans_pcp:
+            group = p.ep_group_coords(replica)
+            owner = next(index for index, (source, _, lane) in enumerate(group) if source == replica and lane == 0)
+            total = global_tokens if global_tokens is not None else tokens * len(group)
+        else:
+            owner = replica * min(p.tp, p.ep) % p.ep
+            total = global_tokens if global_tokens is not None else tokens * p.dp
         if not 0 <= valid_tokens <= tokens or total < tokens:
             raise ModelingError("source_force_eplb_requires_declared_caller_valid_prefix")
-        owner = replica * min(p.tp, p.ep) % p.ep
         rows, extra = divmod(total - tokens, p.ep - 1)
         allocated = tuple(
             tokens if rank == owner else rows + int((rank - (rank > owner)) < extra)
@@ -633,7 +641,7 @@ def select(
                            p.tp, valid, allocated, owner), transport, caller)
     if raw == {"kind": "ascend_mc2_tp", "global_bs": 0}:
         if (logical_routing != {"policy": "balanced"} or p.dp < 1 or p.ep < p.tp
-                or p.ep % p.tp != 0 or p.ep < 2 or p.cp != 1 or p.pcp < 1
+                or p.ep % p.tp != 0 or p.ep < 2 or p.pcp < 1
                 or p.pp < 1 or replica < 0
                 or runtime.moe_recipe != "alltoall" or token_shards != 1
                 or not isinstance(wrapper, dict) or wrapper.get("kind") != "ascend_mc2_tp_slice"
@@ -651,7 +659,7 @@ def select(
     if raw != {"kind": "ascend_sp_mc2", "global_bs": 0}:
         raise ModelingError("force_eplb_source_requires_explicit_ascend_sp_mc2_global_bs0")
     if (logical_routing != {"policy": "balanced"} or p.dp < 1 or p.ep < p.tp
-            or p.ep % p.tp != 0 or p.ep < 2 or p.cp != 1 or p.pcp < 1
+            or p.ep % p.tp != 0 or p.ep < 2 or p.pcp < 1
             or p.pp < 1 or replica < 0
             or runtime.moe_recipe != "alltoall" or token_shards != p.tp
             or wrapper

@@ -28,6 +28,7 @@ from mindie_agent.contracts.reconciliation import (
     ObservedStepBundle,
     ObservedStepSelection,
 )
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.io import sha256_file
 from mindie_agent.integrations import reconciliation_bridge
 from mindie_agent.profiler.reconcile import dvfs, ingest
@@ -100,6 +101,8 @@ from tests.sim.prediction.test_wave5c2_disagg_resources import (
 )
 from tests.sim.spec_oracle.oracles import oracle_force_eplb_and_spec_commit
 from tests.sim.stacks.test_wave5c2_force_eplb_qwen4exp_catalog import _FROZEN_WORKLOADS, _Geometry
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 _A3 = "Ascend910_9362"
@@ -257,7 +260,7 @@ def test_p2_d_lagged_leaf_consumes_seed_and_prior_iteration():
 
 def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
     arch, sku = "A6-S2", "Wave5C2-S2"
-    case = api.compose_case("qwen3-32b", "a2", options={"layers": 1, "quant": "bf16"})
+    case = api.compose_case("qwen3-32b", "a2", options={"admission_mode": _PROBE, "layers": 1, "quant": "bf16"})
     base = resolve_abi_registry().get_snapshot("A2")
     catalog = AbiCatalogSnapshot.create(
         arch, sku, base.stack_or_cann_version,
@@ -268,7 +271,7 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
     dies = tuple(replace(die, arch_family=arch, sku=sku, rates=tuple(sorted((dict(die.rates) | rates).items())))
                  for die in case.machine.dies)
     migrated = replace(case, machine=replace(case.machine, arch_family=arch, sku=sku, dies=dies))
-    request = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
+    request = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE)
     register_abi_snapshot(catalog)
     try:
         result = api.evaluate_step(migrated, request)
@@ -331,12 +334,13 @@ def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):
 @pytest.mark.case_timeout(120)
 def test_p3_c_public_sweep_consumes_every_context():
     prompt, output = 512, 128
-    case = api.compose_case("qwen3-8b", _A5, options={"layers": 1, "prompt_tokens": prompt, "output_tokens": output})
+    case = api.compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 1, "prompt_tokens": prompt, "output_tokens": output})
     report = sweep_pd_disaggregation_ratios(
-        case, case, total_dies=2, prompt_tokens=prompt, output_tokens=output,
+        case, case, admission_mode=_PROBE, total_dies=2, prompt_tokens=prompt, output_tokens=output,
         ttft_sla_ms=100, tpot_sla_ms=100,
     )
     row, = report["ratios"]
+    assert row["feasible"], row.get("infeasible_reason")
     assert row["decode_replay_basis"] == "shared_engine"
     assert row["replay_completed_requests"] == 1 and row["replay_completed_output_tokens"] == output
 
@@ -346,7 +350,7 @@ def test_p3_c_public_sweep_consumes_every_context():
     replay = CanonicalOriginSpine.predict_pd({
         **raw, "pools": {"prefill": pool, "decode": pool},
         "connector": {"link": {"capacity_bytes_per_ms": row["kv_transfer_bw_gbps"] * 1_000_000}},
-    }, trace_limit=output, event_limit=100_000)
+    }, trace_limit=output, event_limit=100_000, admission_mode=_PROBE)
     request, = replay["requests"]
     assert request["status"] == "served" and request["committed_tokens"] == output
     decode = [step for step in replay["traces"] if step["pool"] == "decode"]
@@ -399,12 +403,12 @@ def test_p4_b_public_a3_pipeline_force_eplb_and_incompatible_transport():
         "graph_capture_mode": "decode_only_graph_capture", "prompt_tokens": 512,
         "output_tokens": 32, "concurrency": 4,
     }
-    case = api.compose_case(_MOE, _A3, options=options)
+    case = api.compose_case(_MOE, _A3, options={**options, "admission_mode": _PROBE})
     assert case.runtime.parallel.pp == 2
     assert declared_field(case.runtime.metadata, "force_eplb_transport").value == "mc2"
-    assert _routed(api.evaluate_step(case, StepRequest("decode", context=512, sequences=4, scope="model")))
+    assert _routed(api.evaluate_step(case, StepRequest("decode", context=512, sequences=4, scope="model", admission_mode=_PROBE)))
     with pytest.raises(ModelingError, match="requires_compatible_communicator"):
-        api.compose_case(_MOE, _A3, options={**options, "ep": 1})
+        api.compose_case(_MOE, _A3, options={"admission_mode": _PROBE, **options, "ep": 1})
 
 
 @pytest.mark.parametrize(("live", "physical", "spec_k"), (
@@ -460,10 +464,11 @@ def test_p5_a_padded_capture_requires_digest_bound_geometry(tmp_path, live, phys
 ])
 def test_frozen_force_eplb_public_eager_transport(hw, dp, tp, ep, concurrency, prompt, eager):
     case = api.compose_case(_MOE, hw, options={
+        "admission_mode": _PROBE,
         "dp": dp, "tp": tp, "ep": ep, "prompt_tokens": prompt, "output_tokens": 32,
         "concurrency": concurrency, "enable_force_eplb": True, **eager,
     })
-    request = StepRequest("decode", tokens=1, context=prompt, sequences=(concurrency // dp,) * dp, scope="model")
+    request = StepRequest("decode", tokens=1, context=prompt, sequences=(concurrency // dp,) * dp, scope="model", admission_mode=_PROBE)
     layer = case.model.layer_plans[0]
     result = api.evaluate_step(case, request)
     rows = _routed(result)
@@ -530,15 +535,15 @@ def test_force_eplb_frozen_eager_subset():
 def test_force_eplb_explicit_transport_controls(transport):
     options = {"dp": 2, "ep": 2, "layers": 1, "enable_force_eplb": True,
                "raw_eager": True, "moe_comm_mode": transport}
-    case = api.compose_case(_MOE, _A3, options=options)
+    case = api.compose_case(_MOE, _A3, options={**options, "admission_mode": _PROBE})
     assert declared_field(case.runtime.metadata, "force_eplb_transport").value == transport
-    result = api.evaluate_step(case, StepRequest("decode", context=256, sequences=(2, 2), scope="model"))
+    result = api.evaluate_step(case, StepRequest("decode", context=256, sequences=(2, 2), scope="model", admission_mode=_PROBE))
     assert _routed(result) and any(transport in row.family for row in result.operators)
     layer = case.model.layer_plans[0]
     routing = select_realization(case.runtime, layer, phase="decode", tokens=2, valid_tokens=2)
     assert isinstance(routing, SourceForceEplb) and routing.transport == routing.caller_mode == transport
     with pytest.raises(ModelingError, match="requires_compatible_communicator"):
-        api.compose_case(_MOE, _A3, options={**options, "ep": 1})
+        api.compose_case(_MOE, _A3, options={"admission_mode": _PROBE, **options, "ep": 1})
     with pytest.raises(ModelingError, match="requires_caller_descriptor"):
         select_realization(replace(case.runtime, kernels={}), layer, phase="decode", tokens=2, valid_tokens=2)
 
@@ -547,13 +552,14 @@ def test_force_eplb_explicit_transport_controls(transport):
                          ids=("ngram_spec3_acc2", "mtp_spec3_acc2"))
 def test_qwen4exp_public_effective_length_sync(method, selector):
     case = api.compose_case("qwen3.8-flash-next", _A3, options={
+        "admission_mode": _PROBE,
         "tp": 4, "ep": 4, "pcp": 1, "dcp": 1, "spec_method": method,
         "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2, "sparse_kv_offload": False,
         "enable_force_eplb": True,
     })
     request = StepRequest("decode", scope="model", requests=(
         RequestView("r", 4, 256, True, "decode", draft_proposal_tokens=3),
-    ))
+    ), admission_mode=_PROBE)
     plan = CanonicalOriginSpine(case).resolve_environment(request).qwen4_exp_length_sync.value
     assert plan.effective_selector is selector and plan.init_sync_required is selector
     assert plan.steady_copy_and_wait is not selector
@@ -577,5 +583,6 @@ def test_qwen4exp_public_effective_length_sync(method, selector):
 def test_qwen4exp_p22_sparse_offload_rejection():
     with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_requires_uncompressed_index_topk"):
         api.compose_case("qwen3.8-flash-next", _A3, options={
+            "admission_mode": _PROBE,
             "tp": 4, "ep": 4, "spec_method": "mtp", "mtp_proposal_tokens": 3, "sparse_kv_offload": True,
         })

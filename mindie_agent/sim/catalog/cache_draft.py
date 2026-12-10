@@ -15,13 +15,14 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from mindie_agent.sim.catalog.speculative_state import _declared_speculative_policy
 from mindie_agent.sim.catalog.config import entry_value
-from mindie_agent.sim.schema.case import Software
-from mindie_agent.sim.schema.model_types import DraftSpec
-from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.catalog.draft import BLOCK_DRAFT_METHODS
+from mindie_agent.sim.catalog.speculative_state import _declared_speculative_policy
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, LookupResult, Slot
-from mindie_agent.sim.schema.parallel import local_kv_heads, ParallelSpec
+from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 
 from .cache_components import (
     _packed_mla_row_bytes,
@@ -83,7 +84,7 @@ def _draft_c8_mla_override(
     fields = runtime.value.metadata if runtime.present else ()
     if not bool(entry_value(fields, "latent_moe_dspark_c8_mla").value_or(False)) or bool(entry_value(fields, "raw_eager").value_or(False)):
         return EMPTY_SLOT
-    if entry_value(draft.source, "kv_dtype").value_or("").strip():
+    if draft.kv_dtype.strip():
         return EMPTY_SLOT
     arch = _resolve_runtime_arch_family(runtime)
     if arch == "a5":
@@ -213,7 +214,7 @@ def _active_draft_kind(model: ModelSpec, runtime: Slot[Software]) -> str:
         method, k_val = _declared_speculative_policy(runtime.value)
         if method in _NON_NEURAL_DRAFT_MODES or k_val <= 0:
             return ""
-        return "dspark" if method in {"dspark", "dflash"} else method
+        return "dspark" if method in BLOCK_DRAFT_METHODS else method
     spine = entry_value(fields, "single_spine").value_or(JsonNull.NULL)
     spec_method = str(entry_value(fields, "spec_method").value_or("") or "").strip().lower()
     if not spec_method and isinstance(spine, dict):
@@ -230,11 +231,11 @@ def _active_draft_kind(model: ModelSpec, runtime: Slot[Software]) -> str:
     if runtime.value.dspark.present and (aux.dspark.present or aux.mtp.present):
         return "dspark"
     if declared_mode:
-        if declared_mode in {"dspark", "dflash", "verify", "draft_verify"}:
+        if declared_mode in {*BLOCK_DRAFT_METHODS, "verify", "draft_verify"}:
             return "dspark" if (aux.dspark.present or (aux.mtp.present and aux.mtp.value.kind in {"mtp_dspark", "dspark"})) else ""
         return declared_mode if aux.mtp.present else ""
     if spec_method:
-        if spec_method in {"dspark", "dflash"}:
+        if spec_method in BLOCK_DRAFT_METHODS:
             return "dspark" if (aux.dspark.present or (aux.mtp.present and aux.mtp.value.kind in {"mtp_dspark", "dspark"})) else ""
         return spec_method if aux.mtp.present else ""
     return ""

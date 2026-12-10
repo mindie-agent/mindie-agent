@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.npu_checkpoints import DEFAULT_NPU_CHECKPOINTS, normalize_model_key
 from mindie_agent.sim.ir.total_values import LookupResult
 from mindie_agent.sim.schema.model import ModelSpec
@@ -30,11 +31,18 @@ from mindie_agent.sim.schema.model import ModelSpec
 _DIFFUSION_TOKENS = ("dit", "unet", "diffusion", "hunyuan_video", "wan2", "flux", "sdxl", "sd3")
 _VALID_ASCEND_HW = frozenset({"a2", "a3", "a5"})
 
-# Repository view retained for existing profile and launch callers.
-DEFAULT_CHECKPOINTS_BY_MODEL_HW = {
+_REQUIRED_CHECKPOINT_TRACKS = {
+    "qwen4-35b-a3b": StackReleasePin.ASCEND_QWEN4_PREVIEW,
+}
+
+_CHECKPOINTS_BY_MODEL_HW = {
     key: checkpoint.repo_id
     for key, checkpoint in DEFAULT_NPU_CHECKPOINTS.items()
     if not any(token in key[0] for token in _DIFFUSION_TOKENS)
+}
+
+DEFAULT_CHECKPOINTS_BY_MODEL_HW = {
+    key: repo for key, repo in _CHECKPOINTS_BY_MODEL_HW.items() if key[0] not in _REQUIRED_CHECKPOINT_TRACKS
 }
 
 #: Verbatim upstream ``modelslim_config.py`` HF weight-key prefix rewrite tables.
@@ -78,17 +86,16 @@ def normalize_checkpoint_model_key(model_or_name: ModelSpec | str) -> str:
     return normalize_model_key(raw)
 
 
-def lookup_default_checkpoint_repo(canonical_model: str, hw_family: str) -> LookupResult[str]:
-    """Return exact curated checkpoint repo for ``(canonical_model, hw_family)`` when available.
-
-    Enforces strict hardware-generation isolation: zero cross-generation fallback
-    (``a5 -> a3 -> a2`` is forbidden).
-    """
+def lookup_default_checkpoint_repo(
+    canonical_model: str, hw_family: str, *, release: StackReleasePin = StackReleasePin.ASCEND_V0340RC1,
+) -> LookupResult[str]:
+    """Look up a checkpoint for the exact hardware family and required release track."""
     canon = normalize_checkpoint_model_key(canonical_model)
     hw = str(hw_family or "").strip().lower()
-    if hw not in _VALID_ASCEND_HW:
+    required_track = _REQUIRED_CHECKPOINT_TRACKS.get(canon)
+    if hw not in _VALID_ASCEND_HW or (required_track is not None and release != required_track):
         return LookupResult.miss()
-    repo = DEFAULT_CHECKPOINTS_BY_MODEL_HW.get((canon, hw))
+    repo = _CHECKPOINTS_BY_MODEL_HW.get((canon, hw))
     return LookupResult.hit(repo) if repo is not None else LookupResult.miss()
 
 

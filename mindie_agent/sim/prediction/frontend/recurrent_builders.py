@@ -16,6 +16,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Final, Literal
 
+from mindie_agent.sim.ir.leaf_specs import recover_ssm_replay_work
 from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
 from mindie_agent.sim.prediction.operators.kda.leaf import beta_contract
 from mindie_agent.sim.schema.case import Software
@@ -394,10 +395,7 @@ def compute_recover_ssm_commit_work(
         )
     else:
         phys_rec_read = unique_rec_read
-    matrix_ops = (
-        REVERSE_FMA_OPS_PER_STATE_ELEMENT * (total_tokens + active_seqs) * state_elements
-        if active_seqs > 0 else 0
-    )
+    matrix_ops = recover_ssm_replay_work(active_counts, state_elements)
     scalar_coeff = (
         GDN_KEY_DECAY_SCALAR_OPS_PER_KEY_ELEM
         if family_kind == "gdn"

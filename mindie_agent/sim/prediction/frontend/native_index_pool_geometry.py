@@ -328,6 +328,7 @@ def _pool_ledger(
         "pool_row_bytes": int(pool_row_bytes),
         "score_pairs": float(sum(g.scanned_pools for g in geometry) * heads),
         "wave_score_pairs": wave_score_pairs,
+        "scanned_pools_by_wave": scanned_by_wave,
         "wave_cache_bytes": float(mean_wave_cache),
         "wave_cache_bytes_by_wave": mte2_by_wave,
         # BF16 has no descales; FP8 pool scales are already inside pool_row_bytes

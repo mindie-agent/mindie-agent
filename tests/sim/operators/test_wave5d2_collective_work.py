@@ -13,9 +13,11 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import build_typed_replay, leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, StreamWaitHandle
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, VectorNormKernelSpec
 from mindie_agent.sim.ir.total_values import Slot
@@ -30,6 +32,8 @@ from tests.sim.operators.test_collectives_mc2_and_attention_roofline import (
     _standalone,
 )
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 _A5 = "Ascend950DT_9582"
@@ -41,7 +45,7 @@ def test_ccu_allreduce_from_vector_norm_spec_has_no_aiv_floor():
         replace(peak, tflops=1e-7) if peak.dtype.value == "bf16" else peak
         for peak in hw.vector_peak_entries
     ))
-    spec = VectorNormKernelSpec(rows=1, width=32, input_dtype="bf16", output_dtype="bf16")
+    spec = VectorNormKernelSpec(rows=1, width=32, input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.BF16)
     op = leaf_occurrence(
         _standalone(hw, "allreduce", "HcclAllReduce", spec, ranks=2), DefaultLeafFamilyRegistry(),
     )
@@ -88,9 +92,10 @@ def test_complete_communicator_waits_for_residual_declared_skew(kind, symbol, ar
 
 def test_deepseek_dcp_alltoall_includes_packed_lse_sideband():
     case = compose_case("deepseek-v3.2", _A5, options={
+        "admission_mode": _PROBE,
         "quant": "bf16", "tp": 2, "dcp": 2, "layers": 1, "runtime_stack": "vllm_ascend",
     })
-    step = StepRequest("decode", tokens=1, context=4096, sequences=1, scope="model")
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=4096, sequences=1, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     receipt = spine.evaluate(plan, step.scope)
     (row,) = (row for row in receipt.kernels if row.occurrence_key[3].endswith(".dcp_output_alltoall"))

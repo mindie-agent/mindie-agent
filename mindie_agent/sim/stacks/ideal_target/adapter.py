@@ -43,7 +43,11 @@ from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import is_wire_null, wire_array
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec
-from mindie_agent.sim.schema.operators import KERNEL_READINESS_VALUES, KernelReadiness, TensorPrecisionABI
+from mindie_agent.sim.schema.operators import (
+    KERNEL_READINESS_VALUES,
+    KernelReadiness,
+    TensorPrecisionABI,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
     CAPTURE_MODES,
@@ -71,6 +75,7 @@ from mindie_agent.sim.schema.stack import (
     WaitForEvent,
     resolve_checkpoint_cache_abis,
     resolve_checkpoint_tensor_abi,
+    validate_checkpoint_cache_tags,
 )
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
@@ -190,6 +195,7 @@ def _resolve_draft_tag_and_rule(
         candidates.append((f"{draft_prefix}.{offset_id}.{role_alias}", "draft", offset_id))
         candidates.append((f"{prefix}.{offset_id}.{role_alias}", "draft", offset_id))
         candidates.append((f"{prefix}.{offset_id}.{role_alias}", "target", offset_id))
+    index = checkpoint.rule_index
     for tensor_path, scope_try, lid_try in candidates:
         weight_path = f"{tensor_path}.weight"
         for probe in (tensor_path, weight_path):
@@ -199,11 +205,11 @@ def _resolve_draft_tag_and_rule(
             if exc.found:
                 return tensor_path, exc.value, EMPTY_SLOT
         for probe in (tensor_path, weight_path):
-            for rule in checkpoint.rules:
-                if rule.matches(
-                    probe, scope=scope_try, source_native_layer_id=Slot.of(lid_try), expert_id=expert_id,
-                ):
-                    return tensor_path, rule.raw_tag, Slot.of(rule)
+            rule = index.resolve_rule(
+                probe, scope=scope_try, source_native_layer_id=Slot.of(lid_try), expert_id=expert_id,
+            )
+            if rule.found:
+                return tensor_path, rule.value.raw_tag, Slot.of(rule.value)
     primary_path = candidates[0][0]
     if checkpoint.source_format == "modelslim_description":
         return primary_path, "FLOAT", EMPTY_SLOT
@@ -517,6 +523,9 @@ class IdealTargetStackAdapter:
                 f"stack_phase_unsupported:stack={self._capabilities.stack_id}:phase={phase}"
             )
         native_dtype = native_float_dtype(model, checkpoint, error=f"ideal_target_native_dtype_required:{model.name}")
+        for tag in sorted(checkpoint.all_rule_tags):
+            _abi_for_raw_tag(tag, native_dtype)
+        validate_checkpoint_cache_tags(checkpoint, native_dtype)
         layers = stack_layer_plans(model)
         is_diffusion = phase in DIFFUSION_PHASES
         prefix = checkpoint_layer_prefix(checkpoint, is_diffusion=is_diffusion)
@@ -539,11 +548,6 @@ class IdealTargetStackAdapter:
                 )
                 port_abis.append((("target", plan.index, logical_role), abi))
                 dispositions.append((tensor_path, raw_tag, "checkpoint_precision_honored"))
-        for rule in checkpoint.rules:
-            _abi_for_raw_tag(rule.raw_tag, native_dtype, Slot.of(rule))
-        for exc in checkpoint.layer_exceptions:
-            _abi_for_raw_tag(exc.raw_tag, native_dtype)
-
         eff = dict(options.effective_mechanisms)
         spec_k = stack_integer(eff.get("speculative_k") or 0, "ideal_target_speculative_tokens_invalid")
         spec_method = str(eff.get("spec_method", "") or "")

@@ -52,7 +52,6 @@ _GELU_OPS_PER_ELEMENT: Final = 5
 _SILU_OPS_PER_ELEMENT: Final = 5
 _SWIGLU_OPS_PER_ELEMENT: Final = 6
 _SOFTMAX_OPS_PER_SCORE = 5
-_ROPE_OPS_PER_ROTATED_DIM = 6
 _DEFERRED_ABI_TOKENS = ("superkernel", "load3d", "nddma", "dcci", "updatablegraph", "sqcq")
 _CUSTOM_ABI_IDS: Final = {
     "rainfusion": "RainFusionBlockSparseAttention",
@@ -146,7 +145,10 @@ def _precision(dtype: str) -> ComputePrecision:
 
 def _cube_precision(dtype: str, hw: ResolvedHardwareEnv) -> ComputePrecision:
     precision = _precision(dtype)
-    native = hw.microarch.value.native_matrix_dtypes if hw.microarch.present else frozenset()
+    native = (
+        frozenset(dtype.value for dtype in hw.microarch.value.native_matrix_dtypes)
+        if hw.microarch.present else frozenset()
+    )
     mode = next((alias for key, alias in reversed(hw.cube_peak_aliases) if key == precision), precision)
     # Older Cube engines execute unpacked floating-point operands on their BF16 path.
     return precision if mode in (native or dict(hw.cube_peaks_tflops)) else "bf16"
@@ -299,12 +301,11 @@ def _norm_rope_dag(op: PhysicalKernelOp, spec: DiffusionKernelSpec, hw: Resolved
     weights = 2 * width * sum((params.norm_type != "none", bool(text) and params.norm_added_type != "none"))
     read = _port_traffic(op.input_ports, _tensor_bytes(values + weights + 2 * image * rotated, spec.dtype))
     write = _port_traffic(op.output_ports, _tensor_bytes(values, spec.output_dtype))
-    norm = _norm_ops(params.norm_type, 2 * image * heads, width)
-    norm += _norm_ops(params.norm_added_type, 2 * text * heads, width)
+    alu, reduction, sfu, rotation = params.arithmetic()
     return _DiffusionDag((
         _DiffusionStage("load_qkv_norm_rope", _load_vector(read)),
-        _DiffusionStage("normalize_qk", _vector(norm, "fp32", hw)),
-        _DiffusionStage("rotate_qk", _vector(_ROPE_OPS_PER_ROTATED_DIM * image * heads * rotated, spec.dtype, hw)),
+        _DiffusionStage("normalize_qk", _vector(alu + reduction + sfu, "fp32", hw)),
+        _DiffusionStage("rotate_qk", _vector(rotation, spec.dtype, hw)),
         _DiffusionStage("store_qkv", _store(write)),
     ))
 

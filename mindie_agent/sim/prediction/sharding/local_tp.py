@@ -29,6 +29,7 @@ from mindie_agent.sim.catalog.ops import (
     W4A16_WEIGHT_FORMATS,
     barrier_op,
     comm_op,
+    vector_op,
 )
 from mindie_agent.sim.catalog.projection_placement import (
     ROLE_ATTENTION_INPUT,
@@ -49,9 +50,18 @@ from mindie_agent.sim.catalog.projection_roles import (
 )
 from mindie_agent.sim.catalog.weight_terms import padded_shard_width, vocab_parallel_rows
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import NodeId, OpFamilyId, domain_id_text
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    NodeId,
+    OpFamilyId,
+    PortName,
+    SymbolName,
+    domain_id_text,
+)
+from mindie_agent.sim.ir.comm_group_algebra import validate_fine_grained_tp_groups
 from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops
 from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
+from mindie_agent.sim.ir.leaf_specs import group_quant_work
 from mindie_agent.sim.ir.linear_sharding import (
     PerLinearShardingPolicy,
     WidthExpr,
@@ -62,8 +72,9 @@ from mindie_agent.sim.ir.op_contracts import (
     OpQuantContract,
     OpShardingContract,
     PackedProjectionSlice,
+    PortBindingRecord,
 )
-from mindie_agent.sim.ir.op_domain_contracts import IntSpan
+from mindie_agent.sim.ir.op_domain_contracts import IntSpan, TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
@@ -72,6 +83,7 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     TransportExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.values.typed import produced_values
 from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.hardware import Device, Hardware
@@ -93,7 +105,9 @@ from mindie_agent.sim.schema.workload import RequestView
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.topology import Topology
 
-    _GatherKey = tuple[int, str, tuple[str, ...], int, int, tuple[int, ...], int, int, str, str]
+    _ScaleGatherKey = tuple[PortBindingRecord, str, tuple[int, ...], tuple[int, ...], tuple[int, ...], int]
+    _GatherKey = tuple[int, str, tuple[str, ...], int, int, tuple[int, ...], int, int, str, str,
+                       tuple[PortBindingRecord, ...], _ScaleGatherKey | None]
 
     class _RetargetAdapter(Protocol):
         def __call__(
@@ -270,6 +284,9 @@ def _validate_local_projection_placement(hardware: Hardware, parallel: ParallelS
     widths = parallel.linear_sharding.widths()
     if not widths:
         return
+    lattice = parallel.rank_lattice
+    for width in widths:
+        validate_fine_grained_tp_groups(lattice, width)
     dp = max(1, int(parallel.dp))
     tp = max(1, int(parallel.tp))
     lane_plane = dp * tp
@@ -429,6 +446,54 @@ def _layer_scope(op: OpSpec) -> op_enums.CaptureProducerScope:
     return op.capture_replay.producer_scope
 
 
+def publish_logits(
+    op: OpSpec, *, rows: int, vocab: int, storage_rows: int, storage_vocab: int,
+) -> OpSpec:
+    """Expose the valid local logits in the producer's padded row-major buffer."""
+    port = PortName("logits")
+    shape = (rows, vocab)
+    storage = (storage_rows, storage_vocab)
+    dtype = op.quant.output_format.text_or(op.dtype)
+    layout = TensorLayoutDeclaration(
+        shape=Slot.of(shape), storage_shape=Slot.of(storage), strides=(storage_vocab, 1), offset=0,
+    )
+    view = TensorGeometry(port, Slot.of(DTypeCode(dtype)), Slot.of(shape), Slot.of(layout))
+    execution = op.execution
+    role = ROLE_DRAFT_LOGITS if _layer_scope(op) == "draft" else ROLE_LOGITS
+    lowering = execution.lowering
+    if op.family != "logits":
+        lowering = replace(lowering, linear_role=Slot.of(OpFamilyId(role)))
+    return replace(
+        op,
+        ports=replace(
+            op.ports, primary_output=Slot.of(port), component_exit=Slot.of(True), output_layout=Slot.of(layout),
+            tensor_outputs=(view,), source_views=(*(
+                source for source in op.ports.source_views if source.port != port
+            ), view),
+        ),
+        execution=replace(
+            execution,
+            lowering=lowering,
+            token_work=replace(execution.token_work, selected_token_rows=Slot.of(float(rows)),
+                               vocab_size=Slot.of(vocab), vocab_padded_size=Slot.of(storage_vocab)),
+        ),
+    )
+
+
+def vocab_pad_rows(
+    *, op_id: str, deps: tuple[str, ...], stage: int, requests: tuple[str, ...],
+    phase: str, dtype: str, rows: int, padded_rows: int, width: int,
+) -> OpSpec:
+    return vector_op(
+        op_id=op_id, deps=deps, stage=stage, layer=-1, requests=requests,
+        phase=phase, dtype=dtype, family="tensor_materialization",
+        recipe="tensor_pad", elements=padded_rows * width, ops_per_element=0,
+        shape=Slot.of((padded_rows, width)), read_bytes_override=Slot.of(rows * width * dtype_bytes(dtype)),
+        execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("PadV3")))),
+        ports=OpPortContract(input_shape=Slot.of((rows, width)), output_shape=Slot.of((padded_rows, width))),
+    )
+
+
 def _category(op: OpSpec) -> str:
     matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
     return domain_id_text(matrix.quant_category)
@@ -445,7 +510,10 @@ def _role(op: OpSpec) -> str:
         return ROLE_SHARED_EXPERT_UP
     if ffn_role == "down" and ffn_cat == "shared_expert":
         return ROLE_SHARED_EXPERT_DOWN
-    return role_from_category(_category(op)) or domain_id_text(op.execution.lowering.linear_role)
+    role = role_from_category(_category(op)) or domain_id_text(op.execution.lowering.linear_role)
+    if role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS} and len(op.local_shape) != _GEMM_SHAPE_RANK:
+        return ""
+    return role
 
 
 def _is_globally_replicated(
@@ -908,8 +976,10 @@ def _collective(op: OpSpec, *, suffix: str, family: CollectiveKind, recipe: str,
 
 
 def _scaled_typed_matrix_flops(op: OpSpec, new_flops: float) -> tuple[DTypeFlops, ...]:
-    if not op.matrix_flops_typed or new_flops == 0:
+    if new_flops == 0:
         return ()
+    if not op.matrix_flops_typed:
+        return (DTypeFlops(DTypeCode(op.quant.compute_format.text_or(op.dtype)), new_flops),)
     ratio = new_flops / op.flops
     return tuple(DTypeFlops(entry.dtype, entry.flops * ratio) for entry in op.matrix_flops_typed)
 
@@ -1066,12 +1136,136 @@ def _received_quantizer(op: OpSpec, *, rows: int, local_k: int, full_k: int,
         local_shape=(int(rows), int(local_k)), launch_shape=(int(rows), int(local_k)),
         padded_shape=(pad_rows, align_up(int(local_k), ALIGN_ELEMENT)),
         semantic_shape=(int(rows), int(local_k)),
+        ports=replace(op.ports, input_bindings=EMPTY_SLOT),
         vector_ops=float(op.vector_ops) * ratio,
         mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write, flops=0.0,
         sharding=replace(op.sharding, local_tp_applied=Slot.of(True), local_tp_width=Slot.of(width)),
         execution=replace(op.execution, token_work=replace(op.execution.token_work, source_rows=Slot.of(float(rows)))),
         quant=replace(op.quant, activation_scale_shape=Slot.of(scale_shape),
                       activation_scale_bytes=Slot.of(scale_bytes)) if scale_shape else op.quant,
+    )
+
+
+def _split_column_norm(op: OpSpec) -> tuple[OpSpec, OpSpec]:
+    """Separate local normalization from the quantization after the gather."""
+    rows, width = op.local_shape
+    dtype = op.quant.input_format.text_or(op.dtype)
+    quant_work = sum(group_quant_work(rows, width, op.quant.activation_group_size.value_or(0)))
+    payload_bytes = rows * width * dtype_bytes(op.quant.output_format.text_or(op.dtype))
+    scale_bytes = op.quant.activation_scale_bytes.value_or(0.0)
+    norm_write = op.mte3_bytes - payload_bytes - scale_bytes
+    if "norm" not in op.returns:
+        norm_write += rows * width * dtype_bytes(dtype)
+    family = "add_rmsnorm" if op.family == "add_rmsnorm_quant" else "rmsnorm"
+    fusion = op.execution.fusion
+    origins = tuple(origin for origin in fusion.fused_origin_scopes if origin.op_id != op.op_id)
+    origin_ids = tuple(origin.op_id for origin in origins)
+    norm_id = next(origin.op_id for origin in origins
+                   if origin.family == Slot.of(OpFamilyId("rmsnorm")))
+    boundary = fusion.fusion_boundary
+    norm = replace(
+        op, op_id=norm_id, family=family, recipe=family, dtype=dtype, vector_ops=op.vector_ops - quant_work,
+        mte3_bytes=norm_write, hbm_bytes=op.hbm_bytes - op.mte3_bytes + norm_write,
+        returns=tuple(port for port in op.returns if port not in {"norm", "activation_scales"}),
+        ports=replace(op.ports, primary_output=Slot.of(PortName("norm")), tensor_outputs=(
+            TensorGeometry(PortName("norm"), Slot.of(DTypeCode(dtype)), Slot.of(op.local_shape)),
+            *(port for port in op.ports.tensor_outputs if port.port.value not in {"payload", "activation_scales", "norm"}),
+        )),
+        quant=OpQuantContract(norm_parameter_dtype=op.quant.norm_parameter_dtype,
+                             norm_weight_dtype=op.quant.norm_weight_dtype),
+        execution=replace(op.execution, lowering=replace(
+            op.execution.lowering, semantic_family=Slot.of(OpFamilyId(family)),
+            native_kind=EMPTY_SLOT, native_implementation=EMPTY_SLOT, native_source=EMPTY_SLOT,
+        ), fusion=replace(
+            fusion, fused_origin_scopes=origins, fusion_semantic_ids=origin_ids, fused_members=origin_ids,
+            member_recipes=tuple(origin.recipe.value_or("") for origin in origins),
+            fusion_boundary=Slot.of(replace(boundary.value, replaced_occurrences=origin_ids))
+            if boundary.present else EMPTY_SLOT,
+        )),
+    )
+    quantizer = vector_op(
+        op_id=op.op_id, deps=(norm_id,), stage=op.stage, layer=op.layer, requests=op.requests,
+        phase=op.phase, dtype=dtype, family="quantize", recipe="dynamic_quantize",
+        elements=rows * width, ops_per_element=0, vector_ops_override=Slot.of(float(quant_work)),
+        shape=Slot.of(op.local_shape), returns=("activation_scales",),
+        quant_contract=replace(op.quant, norm_parameter_dtype=EMPTY_SLOT, norm_weight_dtype=EMPTY_SLOT),
+        ports=OpPortContract(input_bindings=Slot.of((PortBindingRecord(NodeId(norm_id), PortName("norm")),))),
+        capture=op.capture,
+    )
+    return norm, replace(quantizer, stream=op.stream)
+
+
+def _column_pre_quantizers(
+    ops: Sequence[OpSpec], by_id: Mapping[str, OpSpec], users: Mapping[str, list[str]],
+    runtime: Software, model: ModelSpec, policy: PerLinearShardingPolicy | None,
+) -> tuple[dict[str, OpSpec], dict[str, OpSpec | None]]:
+    quantizers: dict[str, OpSpec] = {}
+    producer_changes: dict[str, OpSpec | None] = {}
+    for pre in ops:
+        if (pre.family not in {"quantize", "rmsnorm_quant", "add_rmsnorm_quant"}
+                or pre.plan_required or not pre.quant.activation_scale_format.present
+                or len(pre.local_shape) != 2):
+            continue
+        payload_users = [
+            by_id[user] for user in (users.get(pre.op_id) or ())
+            if not any(binding.producer.value == pre.op_id and binding.port.value in {"norm", "residual", "rstd"}
+                       for binding in by_id[user].ports.input_bindings.value_or(()))
+        ]
+        consumers = [
+            consumer for consumer in payload_users
+            if consumer.deps == (pre.op_id,) and not consumer.sharding.local_tp_applied.value_or(False)
+            and (role := _role(consumer)) and _partition_kind(role, consumer) == ROLE_COLUMN
+            and _effective_factor(consumer, role, runtime, model, policy)[0] > 1
+        ]
+        if not consumers:
+            continue
+        if pre.family == "quantize":
+            if len(pre.deps) != 1:
+                continue
+            source, quantizer = (None if len(consumers) == len(users[pre.op_id]) else pre), pre
+        elif len(consumers) == len(payload_users) and any(
+            origin.family == Slot.of(OpFamilyId("rmsnorm")) for origin in pre.execution.fusion.fused_origin_scopes
+        ):
+            source, quantizer = _split_column_norm(pre)
+        else:
+            continue
+        producer_changes[pre.op_id] = source
+        quantizers.update((consumer.op_id, quantizer) for consumer in consumers)
+    return quantizers, producer_changes
+
+
+def _column_gemm_input(op: OpSpec, pre: OpSpec | None, gather: str, rows: int, factor: int,
+                       emitted: list[OpSpec], scale: PortBindingRecord | None = None) -> OpSpec:
+    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
+    if pre is None:
+        producer = Slot.of(NodeId(gather))
+        bindings: tuple[PortBindingRecord, ...] = (PortBindingRecord(producer.value, PortName("output")),)
+        dependencies: tuple[str, ...] = (gather,)
+        scale_producer: Slot[NodeId] = EMPTY_SLOT
+        if scale is not None:
+            bindings += (scale,)
+            dependencies += (scale.producer.value,)
+            if scale.port.value == "activation_scales":
+                scale_producer = Slot.of(scale.producer)
+        return replace(
+            op, deps=dependencies, ports=replace(
+                op.ports, input_bindings=Slot.of(bindings), payload_producer=producer,
+                activation_producer=producer, source_output=EMPTY_SLOT,
+            ), execution=replace(op.execution, operands=Slot.of(replace(operands, activation_scale_producer=scale_producer))),
+        )
+    width = op.local_shape[-1]
+    received = _received_quantizer(
+        replace(pre, op_id=f"{op.op_id}:local_tp:quantize", requests=op.requests),
+        rows=rows, local_k=width, full_k=width, exchange_id=gather, width=factor,
+    )
+    emitted.append(received)
+    producer = Slot.of(NodeId(received.op_id))
+    return replace(
+        op, deps=(received.op_id,), ports=replace(
+            op.ports, input_bindings=Slot.of(tuple(
+                PortBindingRecord(producer.value, PortName(port)) for port in ("payload", "activation_scales")
+            )), activation_producer=producer, payload_producer=producer, source_output=EMPTY_SLOT,
+        ), execution=replace(op.execution, operands=Slot.of(replace(operands, activation_scale_producer=producer))),
     )
 
 
@@ -1222,7 +1416,7 @@ def _rewrite_paired_ffn(
     paired: _PairedFfn,
     *, role: str, down_role: str, factor: int, stride: int,
     group: Sequence[int], total_tok: int, pad_tok: int,
-    quant: QuantSpec | None, op_scope: op_enums.CaptureProducerScope,
+    quant: QuantSpec | None, op_scope: op_enums.CaptureProducerScope, column_pre: OpSpec | None,
 ) -> tuple[OpSpec, ...]:
     """Emit one Megatron-style FFN block: AllGather -> (gate_up | gate+up) -> act -> [quant] -> down -> RS."""
     gate_up = paired.producers[0]
@@ -1234,22 +1428,31 @@ def _rewrite_paired_ffn(
     inter_w = int(down.local_shape[2])
     local_w = _local_output_width(inter_w, factor)
     act_dt = _activation_format(gate_up, gate_up.dtype or FALLBACK_ACTIVATION)
+    if column_pre is not None:
+        act_dt = column_pre.quant.input_format.text_or(act_dt)
     out_dt = down.quant.output_format.text_or(FALLBACK_OUTPUT)
     gathered_tok = factor * pad_tok
     gather = _collective(
         gate_up, suffix="gather", family="allgather", recipe="ring_allgather",
         local_rows=pad_tok,
         shape=(gathered_tok, hidden), role=role, group=group, width=factor,
-        deps=gate_up.deps, scope=op_scope, dtype=act_dt, stride=stride,
+        deps=column_pre.deps if column_pre is not None else gate_up.deps,
+        scope=op_scope, dtype=act_dt, stride=stride,
     )
+    if column_pre is not None:
+        gather = gather.with_ports(replace(gather.ports, input_bindings=column_pre.ports.input_bindings))
     emitted: list[OpSpec] = [gather]
+    column_input = _column_gemm_input(gate_up, column_pre, gather.op_id, gathered_tok, factor, emitted)
     is_split = len(paired.producers) > 1
     act_dep_ids: list[str] = []
     for prod, bcast in zip(paired.producers, paired.branch_casts, strict=True):
+        if column_pre is not None:
+            prod = replace(prod, ports=replace(prod.ports, input_bindings=column_input.ports.input_bindings,
+                                               activation_producer=column_input.ports.activation_producer))
         p_gemm = _rewrite_matrix(
             prod, gemm_id=f"{prod.op_id}:local_tp:gemm",
             rows=gathered_tok, cols=local_w if is_split else 2 * local_w, reduced=hidden,
-            partition=ROLE_COLUMN, width=factor, dep_ids=(gather.op_id,),
+            partition=ROLE_COLUMN, width=factor, dep_ids=column_input.deps,
             weight_ratio=float(local_w) / float(max(1, inter_w)),
             quant=quant,
         )
@@ -1315,6 +1518,161 @@ def _logits_tp_gather(
     return None
 
 
+def _rewrite_column_projection(
+    op: OpSpec, *, role: str, factor: int, stride: int,
+    group: Sequence[int], total_tok: int, pad_tok: int,
+    quant: QuantSpec | None, op_scope: op_enums.CaptureProducerScope, by_id: Mapping[str, OpSpec],
+    users: Mapping[str, list[str]],
+    model: ModelSpec | None = None,
+    shared_gathers: dict[_GatherKey, str] | None = None,
+    column_pre: OpSpec | None = None,
+) -> tuple[OpSpec, ...]:
+    m, n, k = (int(op.local_shape[0]), int(op.local_shape[1]), int(op.local_shape[2]))
+    act = _activation_format(op, op.dtype or FALLBACK_ACTIVATION)
+    gather_deps = op.deps
+    gather_bindings: Slot[tuple[PortBindingRecord, ...]] = EMPTY_SLOT
+    if column_pre is not None:
+        act = column_pre.quant.input_format.text_or(act)
+        gather_deps, gather_bindings = column_pre.deps, column_pre.ports.input_bindings
+    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
+    scale_binding: PortBindingRecord | None = None
+    scale_identity: _ScaleGatherKey | None = None
+    if column_pre is None:
+        explicit = op.ports.input_bindings.value_or(())
+        scale_producer = domain_id_text(operands.activation_scale_producer)
+        scale_binding = next((binding for binding in explicit if binding.port.value in {
+            "activation_scales", "scale",
+        }), None)
+        if scale_binding is None and scale_producer:
+            scale_binding = PortBindingRecord(NodeId(scale_producer), PortName("activation_scales"))
+        for dep in ((scale_binding.producer.value,) if scale_binding is not None else op.deps):
+            values = produced_values(by_id[dep]) if dep in by_id else ()
+            name = scale_binding.port.value if scale_binding is not None else "activation_scales"
+            value = next((value for value in values if value["output"] == name), None)
+            if value is not None:
+                scale_binding = PortBindingRecord(NodeId(dep), PortName(name))
+                layout = value.get("layout")
+                scale_identity = (scale_binding, value["dtype"], tuple(value["logical_shape"]),
+                                  tuple(value["storage_shape"]), tuple(layout["strides"]) if layout else (),
+                                  layout["offset"] if layout else 0)
+                break
+        gather_bindings = Slot.of(tuple(binding for binding in explicit
+                                       if binding.port.value not in {"activation_scales", "scale"}))
+        if scale_binding is not None and scale_binding.producer.value in gather_deps and len(gather_deps) > 1:
+            payload_source = domain_id_text(op.ports.payload_producer) or domain_id_text(op.ports.activation_producer)
+            if scale_binding.producer.value != payload_source and not any(
+                binding.producer == scale_binding.producer for binding in gather_bindings.value
+            ):
+                gather_deps = tuple(dep for dep in gather_deps if dep != scale_binding.producer.value)
+    out = op.quant.output_format.text_or(FALLBACK_OUTPUT)
+    gemm_id = f"{op.op_id}:local_tp:gemm"
+    full_n = n
+    is_logits = role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}
+    is_logits_exit = op.recipe == "vocab_logits"
+    token_work = op.execution.token_work
+    vocab = n
+    if is_logits:
+        tp_gather = _logits_tp_gather(op, by_id, users)
+        if tp_gather is not None:
+            full_n = tp_gather.local_shape[-1]
+        elif stride > 1 and not _is_globally_replicated(op, role, None, model):
+            full_n = n * stride
+        full_n = token_work.vocab_padded_size.value_or(full_n)
+        model_vocab = model.vocab_size if _layer_scope(op) != "draft" and model is not None else full_n
+        vocab = token_work.vocab_size.value_or(model_vocab)
+        full_n = max(full_n, vocab)
+    slices = _packed_slices(op)
+    local_n = _packed_local_width(slices, factor, full_n, quant, role=role)
+    restore_payload = _column_restore_reshard_bytes(
+        slices, pad_tok=pad_tok, width=factor, local_n=local_n,
+        full_n=full_n, dtype=out, is_logits=is_logits,
+    )
+    col_rows = factor * pad_tok if is_logits else total_tok
+    restore_n = factor * local_n if is_logits else full_n
+    ports = replace(op.ports, packed_projection_slices=_localize_packed_slices(slices, factor, col_rows))
+    if is_logits:
+        token_work = replace(token_work, vocab_size=Slot.of(vocab),
+                             vocab_padded_size=Slot.of(restore_n), vocab_cols_per_rank=Slot.of(local_n))
+        if ports.component_exit.value_or(False):
+            ports = replace(ports, primary_output=EMPTY_SLOT, component_exit=EMPTY_SLOT, output_layout=EMPTY_SLOT,
+                            tensor_outputs=(), source_views=())
+    localized = replace(op, ports=ports, execution=replace(op.execution, token_work=token_work))
+    gather_key = None if is_logits else (
+        int(op.stage), op_scope, gather_deps, int(factor), int(stride),
+        tuple(int(rank) for rank in group), int(col_rows), int(k), str(act), str(op.stream or ""),
+        gather_bindings.value_or(()), scale_identity,
+    )
+    scale_shape = scale_identity[2] if scale_identity is not None else ()
+    gather_scales = bool(scale_shape) and scale_shape[0] == m and col_rows != m
+    emitted: list[OpSpec] = []
+    shared_gather_id = shared_gathers.get(gather_key) if (gather_key is not None and shared_gathers is not None) else None
+    if shared_gather_id is not None:
+        if gather_scales:
+            scale_binding = PortBindingRecord(NodeId(f"{shared_gather_id}_scales"), PortName("activation_scales"))
+        localized = _column_gemm_input(localized, column_pre, shared_gather_id, col_rows, factor, emitted, scale_binding)
+        gemm = _rewrite_matrix(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
+                               partition=ROLE_COLUMN, width=factor, dep_ids=localized.deps,
+                               weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
+        restore = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
+                              payload=restore_payload,
+                              shape=(m, restore_n),
+                              role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
+                              dtype=out, public_id=op.op_id, stride=stride)
+        restore = restore.with_ports(replace(restore.ports, packed_projection_slices=op.ports.packed_projection_slices))
+        return (*emitted, gemm, restore)
+    if is_logits_exit and pad_tok > m:
+        pad = vocab_pad_rows(
+            op_id=f"{op.op_id}:local_tp:pad", deps=gather_deps, stage=op.stage, requests=op.requests,
+            phase=op.phase, dtype=act, rows=m, padded_rows=pad_tok, width=k,
+        )
+        emitted.append(replace(pad, capture=op.capture, stream=op.stream,
+                               ports=replace(pad.ports, input_bindings=gather_bindings)))
+        gather_deps = (pad.op_id,)
+        gather_bindings = EMPTY_SLOT
+    gather = _collective(op, suffix="gather", family="allgather", recipe="ring_allgather",
+                         local_rows=pad_tok, shape=(col_rows, k), role=role, group=group, width=factor,
+                         deps=gather_deps, scope=op_scope, dtype=act, stride=stride)
+    gather = gather.with_ports(replace(gather.ports, input_bindings=gather_bindings))
+    if is_logits_exit:
+        gather = gather.with_ports(replace(
+            gather.ports, input_shape=Slot.of((pad_tok, k)), output_shape=Slot.of((col_rows, k)),
+        ))
+    if gather_key is not None and shared_gathers is not None:
+        shared_gathers[gather_key] = gather.op_id
+    emitted.append(gather)
+    if gather_scales and scale_binding is not None and scale_identity is not None:
+        scale_dtype = scale_identity[1]
+        columns = math.prod(scale_shape[1:])
+        gathered_shape = (col_rows, *scale_shape[1:])
+        scale_gather = _collective(
+            op, suffix="gather_scales", family="allgather", recipe="ring_allgather",
+            local_rows=pad_tok, shape=(col_rows, columns), role=role, group=group, width=factor,
+            deps=(scale_binding.producer.value,), scope=op_scope, dtype=scale_dtype, stride=stride,
+        )
+        emitted.append(scale_gather.with_ports(replace(
+            scale_gather.ports, input_bindings=Slot.of((scale_binding,)),
+            tensor_outputs=(TensorGeometry(PortName("activation_scales"), Slot.of(DTypeCode(scale_dtype)),
+                                           Slot.of(gathered_shape)),),
+        )))
+        scale_binding = PortBindingRecord(NodeId(scale_gather.op_id), PortName("activation_scales"))
+    localized = _column_gemm_input(localized, column_pre, gather.op_id, col_rows, factor, emitted, scale_binding)
+    gemm = _rewrite_matrix(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
+                           partition=ROLE_COLUMN, width=factor, dep_ids=localized.deps,
+                           weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
+    restore = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
+                          payload=restore_payload, shape=(pad_tok if is_logits_exit else m, restore_n),
+                          role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
+                          dtype=out, public_id=op.op_id, stride=stride)
+    restore = restore.with_ports(replace(restore.ports, packed_projection_slices=op.ports.packed_projection_slices))
+    if is_logits_exit:
+        restore = restore.with_ports(replace(
+            restore.ports, input_shape=Slot.of((col_rows, local_n)), output_shape=Slot.of((factor, pad_tok, local_n)),
+        ))
+        restore = publish_logits(restore, rows=int(token_work.selected_token_rows.value_or(float(m))),
+                                 vocab=vocab, storage_rows=pad_tok, storage_vocab=restore_n)
+    return (*emitted, gemm, restore)
+
+
 def _rewrite_single_projection(
     op: OpSpec, *, role: str, partition: _Partition, factor: int, stride: int,
     group: Sequence[int], total_tok: int, pad_tok: int,
@@ -1322,13 +1680,20 @@ def _rewrite_single_projection(
     users: Mapping[str, list[str]],
     model: ModelSpec | None = None,
     shared_gathers: dict[_GatherKey, str] | None = None,
+    column_pre: OpSpec | None = None,
 ) -> tuple[OpSpec, ...]:
+    if partition == ROLE_COLUMN:
+        return _rewrite_column_projection(
+            op, role=role, factor=factor, stride=stride, group=group, total_tok=total_tok, pad_tok=pad_tok,
+            quant=quant, op_scope=op_scope, by_id=by_id, users=users, model=model, shared_gathers=shared_gathers,
+            column_pre=column_pre,
+        )
     m, n, k = (int(op.local_shape[0]), int(op.local_shape[1]), int(op.local_shape[2]))
     act = _activation_format(op, op.dtype or FALLBACK_ACTIVATION)
     out = op.quant.output_format.text_or(FALLBACK_OUTPUT)
     gemm_id = f"{op.op_id}:local_tp:gemm"
-    groups = max(1, op.execution.lowering.matrix_groups.value_or(1)) if partition == ROLE_GROUP_A else 1
     if partition == ROLE_GROUP_A:
+        groups = max(1, op.execution.lowering.matrix_groups.value_or(1))
         lg = groups // factor
         ex = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
                          payload=_local_tp_reshard_bytes(
@@ -1350,73 +1715,6 @@ def _rewrite_single_projection(
                               role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
                               dtype=out, public_id=op.op_id, stride=stride)
         return (gemm, restore)
-    if partition == ROLE_COLUMN:
-        full_n = n
-        is_logits = role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}
-        is_draft = _layer_scope(op) == "draft"
-        if is_logits:
-            if role == ROLE_LOGITS and not is_draft and model is not None and int(model.vocab_size or 0) > 0:
-                full_n = int(model.vocab_size)
-            elif stride > 1:
-                tp_gather = _logits_tp_gather(op, by_id, users)
-                padded_v = op.execution.token_work.vocab_padded_size.value_or(0)
-                if padded_v > 0:
-                    full_n = padded_v
-                elif tp_gather is not None and len(tp_gather.local_shape) >= 2 and int(tp_gather.local_shape[1]) > n:
-                    full_n = int(tp_gather.local_shape[1])
-                elif not _is_globally_replicated(op, role, None, model):
-                    full_n = n * stride
-        slices = _packed_slices(op)
-        local_n = _packed_local_width(slices, factor, full_n, quant, role=role)
-        restore_payload = _column_restore_reshard_bytes(
-            slices, pad_tok=pad_tok, width=factor, local_n=local_n,
-            full_n=full_n, dtype=out, is_logits=is_logits,
-        )
-        col_rows = (
-            factor * pad_tok if is_logits
-            else total_tok
-        )
-        restore_n = factor * local_n if is_logits else full_n
-        token_work = op.execution.token_work
-        if is_logits and (restore_n != full_n or token_work.vocab_padded_size.present):
-            token_work = replace(token_work, vocab_padded_size=Slot.of(restore_n), vocab_cols_per_rank=Slot.of(local_n))
-        localized = replace(
-            op, ports=replace(op.ports, packed_projection_slices=_localize_packed_slices(slices, factor, col_rows)),
-            execution=replace(op.execution, token_work=token_work),
-        )
-        gather_key = (
-            None if is_logits else (
-                int(op.stage), op_scope, tuple(op.deps), int(factor), int(stride),
-                tuple(int(r) for r in group), int(col_rows), int(k), str(act), str(op.stream or ""),
-            )
-        )
-        shared_gather_id = shared_gathers.get(gather_key) if (gather_key is not None and shared_gathers is not None) else None
-        if shared_gather_id is not None:
-            gemm = _rewrite_matrix(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
-                                   partition=partition, width=factor, dep_ids=(shared_gather_id,),
-                                   weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
-            restore = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
-                                  payload=restore_payload,
-                                  shape=(m, restore_n),
-                                  role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
-                                  dtype=out, public_id=op.op_id, stride=stride)
-            return (gemm, restore)
-        gather = _collective(op, suffix="gather", family="allgather", recipe="ring_allgather",
-                             local_rows=pad_tok,
-                             shape=(col_rows, k),
-                             role=role, group=group, width=factor, deps=op.deps, scope=op_scope, dtype=act,
-                             stride=stride)
-        if gather_key is not None and shared_gathers is not None:
-            shared_gathers[gather_key] = gather.op_id
-        gemm = _rewrite_matrix(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k,
-                               partition=partition, width=factor, dep_ids=(gather.op_id,),
-                               weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
-        restore = _collective(op, suffix="exchange", family="alltoall", recipe="alltoall",
-                              payload=restore_payload,
-                              shape=(m, restore_n),
-                              role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope,
-                              dtype=out, public_id=op.op_id, stride=stride)
-        return (gather, gemm, restore)
     local_k = _local_dimension(k, factor, quant)
     source = op.deps
     pre = _row_pre_quantizer(op, by_id, users)
@@ -1491,10 +1789,10 @@ def lower_local_projection_tp(
         candidate_role = _role(candidate)
         if not candidate_role or candidate.sharding.local_tp_applied.value_or(False):
             continue
-        factor, stride = _effective_factor(candidate, candidate_role, runtime, model, policy)
+        factor, _ = _effective_factor(candidate, candidate_role, runtime, model, policy)
         if factor <= 1:
             continue
-        if candidate_role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS} and stride > 1:
+        if candidate_role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}:
             tp_gather = _logits_tp_gather(candidate, by_id, users)
             if tp_gather is not None:
                 retire.add(tp_gather.op_id)
@@ -1516,11 +1814,24 @@ def lower_local_projection_tp(
             pre = _row_pre_quantizer(candidate, by_id, users)
             if pre is not None:
                 retire.add(pre.op_id)
+    column_quantizers, producer_changes = _column_pre_quantizers(ops, by_id, users, runtime, model, policy)
+    norm_aliases = {old: norm.op_id for old, norm in producer_changes.items() if norm is not None and old != norm.op_id}
     rewritten: list[OpSpec] = []
     shared_gathers: dict[_GatherKey, str] = {}
     for op in ops:
         if op.op_id in retire or op.op_id in paired_members:
             continue
+        if op.op_id in producer_changes:
+            if (producer := producer_changes[op.op_id]) is not None:
+                rewritten.append(producer)
+            continue
+        if op.op_id not in column_quantizers and any(dep in norm_aliases for dep in op.deps):
+            op = replace(op, deps=tuple(norm_aliases.get(dep) or dep for dep in op.deps),
+                         ports=replace(op.ports, input_bindings=Slot.of(tuple(
+                             replace(binding, producer=NodeId(norm_aliases[binding.producer.value]))
+                             if binding.producer.value in norm_aliases else binding
+                             for binding in op.ports.input_bindings.value_or(())
+                         ))))
         if dep_aliases and any(d in dep_aliases for d in op.deps):
             op = replace(op, deps=tuple(dep_aliases.get(d, d) for d in op.deps))
         role = _role(op)
@@ -1549,9 +1860,10 @@ def lower_local_projection_tp(
         if (partition == ROLE_GROUP_A and groups % factor != 0) or (
                 partition == ROLE_GROUP_B and k % factor != 0):
             raise ModelingError("local_tp_group_geometry_indivisible")
-        counts = _row_counts(cohort_views, group, m // groups, op_peers)
+        logits = op.recipe == "vocab_logits"
+        counts = _row_counts({} if logits else cohort_views, group, m // groups, op_peers)
         total_tok, pad_tok = sum(counts), max(counts, default=0)
-        if total_tok <= 0:
+        if total_tok <= 0 and not logits:
             rewritten.append(_empty_passthrough(op, factor))
             if op.op_id in paired_blocks:
                 matched = paired_blocks[op.op_id]
@@ -1567,14 +1879,14 @@ def lower_local_projection_tp(
                 matched, role=role, down_role=down_role,
                 factor=factor, stride=stride, group=group,
                 total_tok=total_tok, pad_tok=pad_tok, quant=quant,
-                op_scope=op_scope,
+                op_scope=op_scope, column_pre=column_quantizers.get(op.op_id),
             ))
             continue
         rewritten.extend(_rewrite_single_projection(
             op, role=role, partition=partition, factor=factor, stride=stride,
             group=group, total_tok=total_tok, pad_tok=pad_tok, quant=quant,
             op_scope=op_scope, by_id=by_id, users=users,
-            model=model, shared_gathers=shared_gathers,
+            model=model, shared_gathers=shared_gathers, column_pre=column_quantizers.get(op.op_id),
         ))
     return tuple(rewritten)
 
@@ -1588,9 +1900,13 @@ def _synth_idle_block(
         z_local = (0, int(tmpl.local_shape[1]), int(tmpl.local_shape[2]))
         z_pad = (0, int(tmpl.padded_shape[1]), int(tmpl.padded_shape[2]))
         z_launch = (0, int(tmpl.launch_shape[1]), int(tmpl.launch_shape[2]))
+        work = tmpl.execution.token_work
+        if _role(tmpl) in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}:
+            work = replace(work, selected_token_rows=Slot.of(0.0))
         return [replace(tmpl, requests=(), deps=dep_ids, local_shape=z_local, padded_shape=z_pad,
                         launch_shape=z_launch, flops=0.0, matrix_flops_typed=(), vector_ops=0.0,
-                        hbm_bytes=0.0, mte2_bytes=0.0, mte3_bytes=0.0)]
+                        hbm_bytes=0.0, mte2_bytes=0.0, mte3_bytes=0.0,
+                        execution=replace(tmpl.execution, token_work=work))]
     chain: list[OpSpec] = []
     act_dep_ids: list[str] = []
     for prod, bcast in zip(paired.producers, paired.branch_casts, strict=True):
@@ -1641,6 +1957,108 @@ def _synth_idle_block(
     return chain
 
 
+def _resize_tensor_ports(
+    ports: tuple[TensorGeometry, ...], shape: tuple[int, int],
+) -> tuple[TensorGeometry, ...]:
+    if not ports:
+        return ()
+    first = ports[0]
+    layout = first.layout
+    if layout.present:
+        lay = layout.value
+        layout = Slot.of(replace(
+            lay,
+            shape=Slot.of(shape),
+            strides=(shape[1], 1),
+            storage_shape=Slot.of(shape) if lay.storage_shape.present else EMPTY_SLOT,
+            storage_elements=Slot.of(shape[0] * shape[1]) if lay.storage_elements.present else EMPTY_SLOT,
+        ))
+    return (replace(first, shape=Slot.of(shape), layout=layout), *ports[1:])
+
+
+def _resize_vocab_collective(
+    op: OpSpec, input_shape: tuple[int, int], output_shape: tuple[int, int], link_bytes: float,
+) -> OpSpec:
+    return replace(
+        op, local_shape=output_shape, semantic_shape=output_shape, padded_shape=output_shape,
+        launch_shape=output_shape, link_bytes=link_bytes,
+        ports=replace(
+            op.ports,
+            input_shape=Slot.of(input_shape),
+            output_shape=Slot.of(output_shape),
+            tensor_inputs=_resize_tensor_ports(op.ports.tensor_inputs, input_shape),
+            tensor_outputs=_resize_tensor_ports(op.ports.tensor_outputs, output_shape),
+        ),
+    )
+
+
+def _align_scoped_vocab_heads(
+    graphs: Mapping[int, Sequence[OpSpec]], runtime: Software, model: ModelSpec,
+) -> dict[int, tuple[OpSpec, ...]]:
+    """Use one wire row count per scoped LM-head call across its DP group."""
+    width = vocab_tp_width(runtime)
+    if width <= 1 or len(graphs) <= 1:
+        return {replica: tuple(ops) for replica, ops in graphs.items()}
+    head_rows: dict[tuple[int, int, str], int] = {}
+    for replica, ops in graphs.items():
+        for op in ops:
+            if op.family == "alltoall" and op.op_id.endswith("logits_vocab_gather") and op.ports.component_exit.value_or(False):
+                key = (replica // width, op.stage, op.op_id)
+                rows = op.local_shape[0]
+                head_rows[key] = max(head_rows.setdefault(key, rows), rows)
+    result: dict[int, tuple[OpSpec, ...]] = {}
+    for replica, ops in graphs.items():
+        by_id = {op.op_id: op for op in ops}
+        changes: dict[str, tuple[OpSpec, ...]] = {}
+        for restored in ops:
+            padded = head_rows.get((replica // width, restored.stage, restored.op_id))
+            if padded is None or padded == restored.local_shape[0]:
+                continue
+            head = by_id[restored.deps[0]]
+            gather = by_id[head.deps[0]]
+            pad_id = f"{head.op_id}_hidden_pad"
+            prior_pad = by_id.get(pad_id)
+            gathered_rows, cols, hidden = head.local_shape
+            rows = int(restored.execution.token_work.selected_token_rows.value)
+            pad = vocab_pad_rows(
+                op_id=pad_id, deps=prior_pad.deps if prior_pad is not None else gather.deps,
+                stage=head.stage, requests=head.requests, phase=head.phase,
+                dtype=gather.dtype, rows=rows, padded_rows=padded, width=hidden,
+            )
+            pad = replace(pad, capture=gather.capture, stream=gather.stream)
+            updated_gather = _resize_vocab_collective(
+                gather, (padded, hidden), (padded * width, hidden),
+                _local_tp_reshard_bytes("allgather", local_rows=padded, cols=hidden, width=width, dtype=gather.dtype),
+            )
+            if prior_pad is None:
+                changes[gather.op_id] = (pad, replace(updated_gather, deps=(pad_id,)))
+            else:
+                changes[pad_id] = (pad,)
+                changes[gather.op_id] = (updated_gather,)
+            changes[head.op_id] = (_rewrite_matrix(
+                head, gemm_id=head.op_id, rows=padded * width, cols=cols, reduced=hidden,
+                partition=ROLE_COLUMN, width=width, dep_ids=head.deps, weight_ratio=1.0,
+                quant=None if gathered_rows else _quant_for_op(model, head),
+            ),)
+            storage_vocab = restored.local_shape[-1]
+            exchange = _resize_vocab_collective(
+                restored, (padded * width, cols), (padded, storage_vocab),
+                _local_tp_reshard_bytes("alltoall", local_rows=padded, cols=cols, width=width, dtype=restored.dtype),
+            )
+            changes[restored.op_id] = (publish_logits(
+                exchange, rows=rows, vocab=restored.execution.token_work.vocab_size.value,
+                storage_rows=padded, storage_vocab=storage_vocab,
+            ),)
+        aligned: list[OpSpec] = []
+        for op in ops:
+            if replacement := changes.get(op.op_id):
+                aligned.extend(replacement)
+            else:
+                aligned.append(op)
+        result[replica] = tuple(aligned)
+    return result
+
+
 def lower_local_projection_tp_cohort(
     graphs: Mapping[int, Sequence[OpSpec]],
     *,
@@ -1650,6 +2068,7 @@ def lower_local_projection_tp_cohort(
     policy: PerLinearShardingPolicy | None = None,
 ) -> dict[int, tuple[OpSpec, ...]]:
     """Cohort-level local-TP rewrite using actual per-rank operator rows and idle synthesis."""
+    graphs = _align_scoped_vocab_heads(graphs, runtime, model)
     if not graphs or (policy is None and not runtime.parallel.linear_sharding.placements):
         return {int(r): tuple(ops) for r, ops in graphs.items()}
     from mindie_agent.sim.prediction.topology import Topology

@@ -14,6 +14,7 @@ import json
 
 import pytest
 from mindie_agent.cli.main import main as cli_main
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.cli_kit import generic_summarize_payload
 from mindie_agent.sim.cli import main
 from mindie_agent.sim.public.api import simulate_cann_call
@@ -23,6 +24,8 @@ from mindie_agent.sim.runtime_advisor import doctor_report
 from mindie_agent.sim.schema.json_wire import plain_json_object
 from mindie_agent.sim.schema.step import StepRequest, json_payload
 from mindie_agent.sim.study import study
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -81,7 +84,7 @@ def test_extension_inspection_keeps_requested_id_in_json(workspace, capsys):
 
 @pytest.mark.parametrize("route", [("predict", "call"), ("call",)])
 def test_cli_native_extension_selects_the_sdk_matmul_provider(workspace, tmp_path, capsys, route):
-    case = compose_case("qwen3-8b", "a5", options={"quant": "bf16", "layers": 2})
+    case = compose_case("qwen3-8b", "a5", options={"admission_mode": _PROBE, "quant": "bf16", "layers": 2})
     case_file = tmp_path / "case.json"
     case_file.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
     declaration_file = tmp_path / "call.json"
@@ -103,16 +106,16 @@ def test_cli_native_extension_selects_the_sdk_matmul_provider(workspace, tmp_pat
 
 @pytest.mark.parametrize("route", [("predict", "step"), ("predict-step",)])
 def test_cli_step_uses_sdk_context_and_preserves_result_shape(workspace, tmp_path, capsys, route):
-    case = compose_case("qwen3-8b", "a5", options={"quant": "bf16", "layers": 2})
+    case = compose_case("qwen3-8b", "a5", options={"admission_mode": _PROBE, "quant": "bf16", "layers": 2})
     case_file = tmp_path / "case.json"
     case_file.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
-    request = StepRequest("decode", context=128)
+    request = StepRequest("decode", context=128, admission_mode=_PROBE)
     context = load_extensions(paths=[workspace])
     ordinary = json_payload(evaluate_step(case, request))
     sdk = json_payload(evaluate_step(case, request, extensions=context))
     assert cli_main([
         "sim", *route, str(case_file), "--phase", "decode", "--tokens", "1", "--context", "128",
-        "--sequences", "1", "--scope", "body", "--extension-path", str(workspace),
+        "--sequences", "1", "--scope", "body", "--extension-path", str(workspace), "--admission-mode", _PROBE.value,
     ]) == 0
     cli = json.loads(capsys.readouterr().out)
     provenance = cli.pop("step_request")
@@ -128,15 +131,15 @@ def test_study_graph_submission_and_compact_summary():
         "submission": submission,
     }
     candidates = [
-        {"id": arch, "case": compose_case("qwen3-8b", arch, options=options)}
+        {"id": arch, "case": compose_case("qwen3-8b", arch, options={**options, "admission_mode": _PROBE})}
         for arch in ("a3", "a5")
     ]
     probes = [
         {"id": "prefill", "phase": "prefill", "tokens": 256},
         {"id": "decode", "phase": "decode", "tokens": 4, "context": 2048, "sequences": 4},
     ]
-    device = study(candidates, probes, level="graph", top_families=5)
-    submitted = study(candidates, probes, level="graph", top_families=5, include_submission=True)
+    device = study(candidates, probes, level="graph", top_families=5, admission_mode=_PROBE)
+    submitted = study(candidates, probes, level="graph", top_families=5, include_submission=True, admission_mode=_PROBE)
     assert device["status"] == submitted["status"] == "completed"
     for bare, host in zip(device["evaluations"], submitted["evaluations"], strict=True):
         span_ms = bare["graph"]["duration_ms"]

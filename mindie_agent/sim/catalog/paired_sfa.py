@@ -31,6 +31,9 @@ from mindie_agent.sim.catalog.config import (
     entry_value,
     replace_declarations,
 )
+from mindie_agent.sim.ir.bindings import CachePoolRegion
+from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE as PAIRED_SFA_FLOAT_RECIPE
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -54,7 +57,7 @@ from mindie_agent.sim.schema.stack import (
 )
 
 from .cache_draft import _draft_is_dcp_sharded, _draft_row_bytes_int
-from .cache_format import cache_format
+from .cache_format import C8_MLA_SCALE_DTYPE, NOPE_BLOCK_SCALE_DTYPE, cache_format
 from .cache_sizes import _ceil_div
 from .cache_traits import (
     independent_draft as independent_draft,
@@ -62,14 +65,13 @@ from .cache_traits import (
 from .draft_spec import effective_draft_context_cap
 from .speculative_state import (
     NON_NEURAL_SPEC_METHODS,
-    kda_total_state_shards,
     resolve_speculative_proposals,
     speculative_state_plan,
 )
 
 QUANT_GROUP = 128
-PAIRED_SFA_FLOAT_RECIPE = "paired_mla_attention_analytic"
 NOPE_FP8_DTYPES = frozenset({"fp8", "fp8_e4m3"})
+_NATIVE_DCP_KV_DTYPES = NOPE_FP8_DTYPES | frozenset({"int8", "c8", "fp8_e4m3fn", "fp8_e5m2"})
 SOURCE = MappingProxyType({
     "repository": evidence.ASCEND_CALLER_UPSTREAM.reference,
     "revision": "c3d1d1fc1dbaee5c38c0601d23be99f14129fa46",
@@ -129,6 +131,29 @@ def execution(model: ModelSpec) -> JsonObject:
     return dict(config_mapping(declared.value)) if declared.present else {}
 
 
+def validate_dcp_cache(model: ModelSpec, dcp: int, kv_dtype: str) -> None:
+    """Require native SFA KV for the mixed MX checkpoint."""
+    mixed_mx = (model.quant.present and model.quant.value.weight_format in NOPE_FP8_DTYPES
+                and model.quant.value.expert_weight_format == "mxfp4")
+    if (dcp > 1 and entry_value(model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+            and any(plan.indexer for plan in model.layer_plans)
+            and any(plan.attention == "kda" for plan in model.layer_plans)
+            and mixed_mx
+            and kv_dtype not in _NATIVE_DCP_KV_DTYPES):
+        raise ModelingError(f"NGP#19:paired_sfa_dcp_requires_native_c8_or_fp8_kv:{kv_dtype}:dcp={dcp}")
+
+
+def validate_dspark_cache(model: ModelSpec, dcp: int, draft: DraftSpec) -> bool:
+    """Require the draft's own block table for a paired-SFA sliding window."""
+    sw = (entry_value(model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+          and draft.attention_kind == "gqa" and draft.sliding_window > 0)
+    if sw and (dcp == 1 or draft.dcp_sharded):
+        raise ModelingError("paired_sfa_draft_swa_requires_separate_unsharded_cache:dcp>1")
+    if sw:
+        validate_dcp_cache(model, dcp, model.kv_dtype)
+    return sw
+
+
 def normalize_formats(model: ModelSpec) -> ModelSpec:
     if entry_value(model.metadata, "cache_allocator").value_or("") != "paired_sfa":
         return model
@@ -158,10 +183,7 @@ def normalize_formats(model: ModelSpec) -> ModelSpec:
     if dtype_bytes(kv_dtype) == 1:
         for plan in mla_plans:
             rope = int(plan.qk_rope_head_dim or 0)
-            is_nope = bool(plan.mla_use_nope) or rope == 0
-            default_scale = (
-                "fp16" if (is_nope and kv_dtype in NOPE_FP8_DTYPES) else "fp32"
-            )
+            default_scale = NOPE_BLOCK_SCALE_DTYPE if rope == 0 and kv_dtype in NOPE_FP8_DTYPES else C8_MLA_SCALE_DTYPE
             decl: JsonObject = {
                 "dtype": kv_dtype,
                 "group_size": QUANT_GROUP,
@@ -206,12 +228,13 @@ def draft_row(model: ModelSpec, draft: DraftSpec, *, tp: int=1) -> int:
     return _draft_row_bytes_int(model, draft, tp=max(1, int(tp)))
 
 
-def _kda_state_page_bytes(plan: LayerPlan, shards: int, proposals: int) -> int:
+def _kda_state_page_bytes(plan: LayerPlan, parallel: ParallelSpec, runtime: Software, spec_slots: int) -> int:
     sp = speculative_state_plan(
         EMPTY_SLOT,
         plan,
-        ParallelSpec(tp=max(1, int(shards))),
-        query_tokens=1 + max(0, int(proposals)),
+        parallel,
+        runtime=Slot.of(runtime),
+        query_tokens=1 + spec_slots,
         recover_ssm=True,
         capacity_padded=True,
     )
@@ -274,6 +297,8 @@ def _project_paired_sfa_stage(
         draft.present and stage == max(1, int(p.pp)) - 1
         and (proposals > 0 or runtime.dspark.present)
     )
+    separate_swa = (draft_active and draft.value.attention_kind == "gqa"
+                    and draft.value.sliding_window > 0)
     draft_bytes = (
         block * draft_row(model, draft.value, tp=p.tp) * draft.value.layers
         if draft_active else 0
@@ -282,11 +307,11 @@ def _project_paired_sfa_stage(
         _draft_is_dcp_sharded(
             model, p, draft_kind, dcp=int(p.cp), draft_page=int(draft_bytes),
         )
-        if draft_active else False
+        if draft_active and not separate_swa else False
     )
     draft_cp = int(p.cp) if draft_sharded else 1
     capped_draft = draft_active and draft_bytes > 0 and 0 < draft_cap < int(runtime.max_model_len)
-    split_draft = draft_active and draft_bytes > 0 and (capped_draft or draft_cp != int(p.cp))
+    split_draft = draft_active and draft_bytes > 0 and (separate_swa or capped_draft or draft_cp != int(p.cp))
     bundled_draft = 0 if split_draft else draft_bytes
 
     if runtime.recover_ssm:
@@ -440,7 +465,6 @@ def _paired_sfa_stage_entries(
     if any(plan.attention not in {"mla", "kda"} for plan in all_plans):
         raise ModelingError("paired_sfa_requires_mla_and_optional_kda_per_stage")
     all_main = [plan for plan in all_plans if plan.attention == "mla"]
-    all_recurrent = [plan for plan in all_plans if plan.attention == "kda"]
     if not all_main:
         raise ModelingError("paired_sfa_requires_mla_and_optional_kda_per_stage")
     mla_indices = {plan.index for plan in all_main}
@@ -450,6 +474,7 @@ def _paired_sfa_stage_entries(
         if plan.index_k_owner_layer_id >= 0 and plan.index_k_owner_layer_id not in mla_indices:
             raise ModelingError("paired_sfa_index_owner_must_be_mla")
 
+    validate_dcp_cache(model, p.cp, model.kv_dtype)
     phases = _paired_sfa_phases(runtime, phase)
     rows = {
         _mla_row_bytes_for_phases(model, plan, phases)
@@ -458,10 +483,6 @@ def _paired_sfa_stage_entries(
     if len(rows) != 1:
         raise ModelingError("paired_sfa_requires_uniform_main_pages")
     main_page = block * rows.pop()
-    kda_shards = kda_total_state_shards(all_recurrent[0], p, runtime) if all_recurrent else p.tp
-    for plan in all_recurrent:
-        if _kda_state_page_bytes(plan, kda_shards, proposals) > main_page:
-            raise ModelingError("paired_sfa_block_too_small_for_recurrent_page")
     has_index_k = any(plan.owns_index_k or plan.indexer for plan in all_main)
     if has_index_k:
         _, idx_kblock, idx_pages_per_mgr = resolve_paired_sfa_index_page_geometry(
@@ -469,6 +490,12 @@ def _paired_sfa_stage_entries(
         )
     else:
         idx_kblock, idx_pages_per_mgr = 0, 1
+    required = minimum_block_size(
+        model, proposals=spec_slots, runtime=Slot.of(runtime), phases=phases,
+        kernel_block_size=Slot.of(idx_kblock) if idx_kblock else EMPTY_SLOT,
+    )
+    if block < required:
+        raise ModelingError("paired_sfa_block_too_small_for_recurrent_page")
 
     raw_draft_mode = str(entry_value(runtime.metadata, "draft_mode").value_or("") or "").strip().lower()
     raw_spec_method = str(entry_value(runtime.metadata, "spec_method").value_or("") or "").strip().lower()
@@ -478,6 +505,8 @@ def _paired_sfa_stage_entries(
         draft_kind = raw_draft_mode or ("dspark" if runtime.dspark.present else "")
     draft = Slot.of(optional_draft_spec(model, draft_kind)) if draft_kind else EMPTY_SLOT
     draft_cap = effective_draft_context_cap(draft.value, runtime.metadata) if draft.present else 0
+    if draft.present and validate_dspark_cache(model, p.cp, draft.value):
+        draft_cap = min(draft_cap or draft.value.sliding_window, draft.value.sliding_window)
 
     group_dicts: list[JsonObject] = []
     descriptors: list[PairedSfaGroupDescriptor] = []
@@ -511,6 +540,53 @@ def paired_sfa_group_descriptors(
     """Explicit group, stage, block-table, and overlay descriptors for paired SFA."""
     _, descriptors = _paired_sfa_stage_entries(case, layer_stage, query_tokens, phase=phase)
     return descriptors
+
+
+def paired_sfa_pool_regions(abis: Sequence[CacheStateABI]) -> tuple[CachePoolRegion, ...]:
+    """Lay out the backing slab for each PP stage using paired allocator ownership."""
+    main = [abi for abi in abis if abi.scope == "target" and abi.component_role == "mla_latent"]
+    index = [abi for abi in abis if abi.scope == "target" and abi.component_role == "index_k"]
+    state = [abi for abi in abis if abi.scope == "target" and abi.component_role == "recurrent_state"]
+    for owners in (main, index, state):
+        owners.sort(key=lambda abi: abi.native_layer)
+    draft = [abi for abi in abis if abi.scope == "draft" and abi.kv_block_size > 0]
+    if {(abi.native_layer, abi.placement.pp_stage) for abi in main} != {
+        (abi.native_layer, abi.placement.pp_stage) for abi in index
+    } or not main:
+        raise ModelingError("paired_sfa_pool_requires_matching_main_and_index_owners")
+    page_sizes = {abi.manager_page_bytes() for abi in main}
+    if len(page_sizes) != 1:
+        raise ModelingError("paired_sfa_requires_uniform_main_pages")
+    main_page = page_sizes.pop()
+    if main_page <= 0:
+        raise ModelingError("paired_sfa_invalid_main_page_bytes")
+    group_count = _ceil_div(len(state), len(main))
+    regions: list[CachePoolRegion] = []
+    for stage in sorted({abi.placement.pp_stage for abi in abis}):
+        stage_main = [abi for abi in main if abi.placement.pp_stage == stage]
+        stage_state = [
+            [abi for abi in state[start::group_count] if abi.placement.pp_stage == stage]
+            for start in range(group_count)
+        ]
+        slots = max([len(stage_main), *(len(group) for group in stage_state)])
+        offset = slots * main_page
+        views = [
+            (abi.producer_key, slot * main_page, main_page)
+            for group in (stage_main, *stage_state)
+            for slot, abi in enumerate(group)
+        ]
+        for abi in (*index, *draft):
+            if abi.placement.pp_stage == stage:
+                stride = abi.manager_page_bytes()
+                if stride <= 0:
+                    raise ModelingError(f"paired_sfa_invalid_cache_region_bytes:{abi.producer_key}")
+                views.append((abi.producer_key, offset, stride))
+                offset += stride
+        regions.extend(
+            CachePoolRegion(key, f"pp{stage}:kv_pool", start, stride, offset)
+            for key, start, stride in views
+        )
+    return tuple(regions)
 
 
 BLOCK_ALIGNMENT = 16
@@ -575,6 +651,8 @@ def minimum_block_size(
     kda_parallel_axis: str = "",
     kernel_block_size: Slot[int] = EMPTY_SLOT,
     base_block_size: int = 0,
+    runtime: Slot[Software] = EMPTY_SLOT,
+    phases: tuple[str, ...] = ("prefill", "decode"),
 ) -> int:
     """Minimum manager ``kv_block_size`` so every KDA state fits one main page.
 
@@ -590,24 +668,18 @@ def minimum_block_size(
     recurrent = [plan for plan in normalized.layer_plans if plan.attention == "kda"]
     if not main or not recurrent:
         return 0
-    row_bytes = min(
-        cache_format(normalized, "mla_kv", plan=Slot.of(plan), phase=ph).row_bytes(plan.cache_row_elements)
-        for plan in main
-        for ph in ("prefill", "decode")
-    )
+    row_bytes = min(_mla_row_bytes_for_phases(normalized, plan, phases) for plan in main)
     if row_bytes <= 0:
         return 0
-    shards = kda_total_state_shards(
-        recurrent[0], ParallelSpec(tp=max(1, tp), pcp=max(1, pcp)),
-        Software(metadata=(("kda_parallel_axis", kda_parallel_axis),)),
+    settings = runtime.value_or(Software(
+        parallel=ParallelSpec(tp=max(1, tp), pcp=max(1, pcp)),
+        metadata=(("kda_parallel_axis", kda_parallel_axis),),
+    ))
+    spec_slots = 0 if settings.recover_ssm else max(0, proposals)
+    required = max(
+        _ceil_div(_kda_state_page_bytes(plan, settings.parallel, settings, spec_slots), row_bytes)
+        for plan in recurrent
     )
-    prop = max(0, int(proposals))
-    required = 0
-    for plan in recurrent:
-        state_page = _kda_state_page_bytes(plan, shards, prop)
-        tokens = _ceil_div(state_page, row_bytes)
-        if tokens > required:
-            required = tokens
     raw_min = ((required + BLOCK_ALIGNMENT - 1) // BLOCK_ALIGNMENT) * BLOCK_ALIGNMENT
     if kernel_block_size.present:
         kblock = kernel_block_size.value

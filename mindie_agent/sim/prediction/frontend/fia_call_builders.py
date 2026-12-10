@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, NodeId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -216,7 +216,8 @@ def _native_attention(
                 "TND" if contract.kv_layout == "TND" else "BNSD" if contract.kv_layout == "BNSD"
                 else "PA_BSND" if contract.kv_layout.startswith("PA_BLK") else "BSND"
             ),
-            kv_dtype=matrix_dtype, query_dtype=matrix_dtype, output_dtype=dtype, cp=cp,
+            kv_dtype=parse_dtype_code(matrix_dtype), query_dtype=parse_dtype_code(matrix_dtype),
+            output_dtype=parse_dtype_code(dtype), cp=cp,
             paged=Slot.of(PagedAttentionParams(
                 page_size=contract.block_size,
                 block_table_cols=max((len(row) for row in contract.block_table), default=0),

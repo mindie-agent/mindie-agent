@@ -40,12 +40,13 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import Counter
 import io
 import os
 import re
 import subprocess
 import sys
+from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -109,6 +110,22 @@ _TAUTOLOGICAL_TRAILING_WORDS = frozenset({
 })
 _DIGIT_TOKEN_RE = re.compile(r"^[FNI]?\d+(?:P\d+)?$")
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_CALIBRATED_TIMING_RULE = "MN_CALIBRATED_TIMING_CONSTANT"
+_TIMING_NAME = re.compile(
+    r"(?:^|_)(?:TIMING|LATENCY|DURATION|OVERHEAD|BW|BANDWIDTH|THROUGHPUT|"
+    r"[KMGTP]BPS|[KMGTP]B_PER_S|NS|US|MS|NSEC|USEC|MSEC|SECONDS|NANOSECONDS|"
+    r"MICROSECONDS|MILLISECONDS|SKU)(?:_|$)"
+)
+_TIME_UNITS = r"(?:NS|US|MS|S|NSEC|USEC|MSEC|SEC|MIN|HR|NANOSECONDS|MICROSECONDS|MILLISECONDS|SECONDS|MINUTES|HOURS)"
+_UNIT_CONVERSION = re.compile(
+    rf"{_TIME_UNITS}_PER_{_TIME_UNITS}"
+    r"|BITS_PER_BYTE|BYTES_PER_(?:KIB|MIB|GIB|TIB|KB|MB|GB|TB|WORD)"
+)
+_ARCHITECTURE_SPEC = re.compile(
+    r"(?:(?:[A-Z]+\d+|[A-Z0-9]+)_)*(?:SRAM|L0[A-C]?|L1|UB|L2|HBM)_"
+    r"(?:CAPACITY(?:_BYTES)?|(?:SIZE_)?BYTES|(?:SIZE_)?[KMGT]I?B)"
+    r"|(?:[A-Z0-9]+_)*(?:ALIGNMENT|ALIGN_BYTES|TILE_SIZE|TILE_ROWS|TILE_COLS|BITWIDTH|BIT_WIDTH)"
+)
 
 
 @dataclass(frozen=True)
@@ -149,7 +166,7 @@ class _Masker(ast.NodeTransformer):
 
 def _masked_statement(node: ast.stmt) -> str:
     """Structural identity with numeric values and unary signs masked."""
-    return ast.dump(_Masker().visit(node), include_attributes=False)
+    return ast.dump(_Masker().visit(deepcopy(node)), include_attributes=False)
 
 
 def _is_tautological_name(name: str) -> bool:
@@ -237,6 +254,28 @@ def _statement_is_allowed(
         name and name.isupper() and not _is_tautological_name(name)
         for name in names
     )
+
+
+def _calibrated_timing_name(
+    path: str, owner: ast.stmt, parents: dict[ast.AST, ast.AST], node: ast.AST,
+) -> str:
+    if not path.startswith("mindie_agent/sim/prediction/") or not isinstance(owner, (ast.Assign, ast.AnnAssign)):
+        return ""
+    scope = parents.get(owner)
+    while scope is not None and not isinstance(scope, (ast.Module, *_SCOPE_NODES)):
+        scope = parents.get(scope)
+    if not isinstance(scope, (ast.Module, ast.ClassDef)) or owner.value is None:
+        return ""
+    ancestor = node
+    while ancestor is not owner.value:
+        ancestor = parents[ancestor]
+        if ancestor is owner:
+            return ""
+    for name in _assignment_target_names(owner) or ():
+        label = name.strip("_").upper()
+        if _TIMING_NAME.search(label) and not (_UNIT_CONVERSION.fullmatch(label) or _ARCHITECTURE_SPEC.fullmatch(label)):
+            return name
+    return ""
 
 
 def _in_structural_ast_position(
@@ -332,7 +371,12 @@ def _collect(tree: ast.Module, path: str) -> list[Occurrence]:
     for owner, value, line, node, parents in _numeric_occurrences(tree):
         names = _assignment_target_names(owner) or []
         tautological = _statement_is_tautological_const(owner)
-        if tautological:
+        calibrated = _calibrated_timing_name(path, owner, parents, node)
+        if calibrated:
+            flagged = True
+            kind = _CALIBRATED_TIMING_RULE
+            name = calibrated
+        elif tautological:
             flagged = True
             kind = "tautological"
             name = next(n for n in names if n.isupper() and _is_tautological_name(n))
@@ -361,10 +405,10 @@ def _collect(tree: ast.Module, path: str) -> list[Occurrence]:
     return occurrences
 
 
-def _grandfathered(tree: ast.Module) -> Counter:
+def _grandfathered(tree: ast.Module, path: str) -> Counter:
     counts: Counter = Counter()
     for owner, value, _line, node, parents in _numeric_occurrences(tree):
-        if _statement_is_allowed(owner, parents):
+        if _statement_is_allowed(owner, parents) and not _calibrated_timing_name(path, owner, parents, node):
             continue
         counts[(_occurrence_key(owner, node, parents), _value_key(value))] += 1
     return counts
@@ -377,8 +421,7 @@ def _git(root: Path, *args: str) -> str:
     completed = subprocess.run(
         ["git", "-C", str(root), *args],
         check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
         timeout=30,
         **kwargs,
@@ -397,12 +440,10 @@ def _is_physics_core_path(rel: str) -> bool:
     )
 
 
-def _load_base_modules(root: Path, base: str) -> dict[str, ast.Module]:
+def _load_base_modules(root: Path, base: str, changed: list[str]) -> dict[str, ast.Module]:
     result: dict[str, ast.Module] = {}
-    names = _git(root, "ls-tree", "-r", "--name-only", base, "--", IMPLEMENTATION_ROOT)
-    for name in names.splitlines():
-        if not _is_physics_core_path(name):
-            continue
+    names = set(_git(root, "ls-tree", "-r", "--name-only", base, "--", IMPLEMENTATION_ROOT).splitlines())
+    for name in sorted(names.intersection(changed)):
         text = _git(root, "show", f"{base}:{name}")
         try:
             result[name] = ast.parse(text)
@@ -411,9 +452,10 @@ def _load_base_modules(root: Path, base: str) -> dict[str, ast.Module]:
     return result
 
 
-def _changed_files(root: Path, base: str) -> list[str]:
-    diff = _git(root, "diff", "--name-only", base, "--", IMPLEMENTATION_ROOT)
-    untracked = _git(
+def _changed_files(root: Path, base: str, target: str | None) -> list[str]:
+    refs = (base, target) if target else (base,)
+    diff = _git(root, "diff", "--no-renames", "--name-only", "--diff-filter=ACM", *refs, "--", IMPLEMENTATION_ROOT)
+    untracked = "" if target else _git(
         root, "ls-files", "--others", "--exclude-standard", "--", IMPLEMENTATION_ROOT
     )
     names = {line for line in diff.splitlines() if _is_physics_core_path(line)}
@@ -421,21 +463,26 @@ def _changed_files(root: Path, base: str) -> list[str]:
     return sorted(names)
 
 
-def check(root: Path, base: str) -> tuple[list[Occurrence], int]:
-    base_modules = _load_base_modules(root, base)
+def check(root: Path, base: str, target: str | None = None) -> tuple[list[Occurrence], int]:
+    base = _git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
+    if target:
+        target = _git(root, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}").strip()
+    changed = _changed_files(root, base, target)
+    base_modules = _load_base_modules(root, base, changed) if changed else {}
     violations: list[Occurrence] = []
     checked = 0
-    for name in _changed_files(root, base):
+    for name in changed:
         path = root / name
-        if not path.is_file():
+        if not target and not path.is_file():
             continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            source = _git(root, "show", f"{target}:{name}") if target else path.read_text(encoding="utf-8")
+            tree = ast.parse(source)
         except SyntaxError as exc:
             raise RuntimeError(f"cannot parse {name}: {exc}") from exc
         checked += 1
         occurrences = _collect(tree, name)
-        remaining = _grandfathered(base_modules[name]) if name in base_modules else Counter()
+        remaining = _grandfathered(base_modules[name], name) if name in base_modules else Counter()
         for item in occurrences:
             key = (item.key, _value_key(item.value))
             if remaining[key] > 0:
@@ -450,6 +497,8 @@ def _render(violations: list[Occurrence]) -> str:
     for item in violations:
         if item.kind == "tautological":
             detail = f"tautological numeric constant {item.name} = {item.value!r}"
+        elif item.kind == _CALIBRATED_TIMING_RULE:
+            detail = f"[{item.kind}] calibrated timing constant {item.name} = {item.value!r}"
         else:
             detail = f"new numeric literal {item.value!r}"
         buffer.write(
@@ -464,10 +513,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="base commit to compare against")
     parser.add_argument("--root", default=".", help="repository root")
+    parser.add_argument("--target", "--head", help="target commit (default: worktree)")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     try:
-        violations, checked = check(root, args.base)
+        violations, checked = check(root, args.base, args.target)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE

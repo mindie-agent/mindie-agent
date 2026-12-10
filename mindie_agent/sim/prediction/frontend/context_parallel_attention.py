@@ -13,11 +13,13 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.cache_format import CacheFormat, cache_format
 from mindie_agent.sim.catalog.context_parallel import (
     SparseDcpSequence,
@@ -27,7 +29,12 @@ from mindie_agent.sim.catalog.context_parallel import (
 )
 from mindie_agent.sim.catalog.paired_sfa import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.affine_legalize import (
+    AffinePortRealization,
+    AffinePortReference,
+    is_contiguous_slice,
+)
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -55,16 +62,24 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import (
     pcp_uniform_peer_rows as pcp_uniform_peer_rows,
 )
+from mindie_agent.sim.prediction.frontend.mla_attention_contracts import SOFTMAX_VECTOR_OPS_PER_PAIR
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     _resolve_arch,
     native_fusion_active,
 )
+from mindie_agent.sim.prediction.frontend.sparse_mla_builders import (
+    bind_nope_a5_sparse_mla_op,
+    bind_nope_c8_attention_op,
+)
 from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
+from mindie_agent.sim.prediction.tensors import affine_index
+from mindie_agent.sim.prediction.values.typed import produced_values
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.tensors import TensorLayout
 from mindie_agent.sim.schema.workload import RequestView
 
 from .context_parallel_geometry import (
@@ -196,15 +211,9 @@ def _packed_sfa_dcp_critical_sequences(
             for r in range(degree):
                 per_rank_by_seq[r][seq_idx] += vals[r]
                 per_rank_totals[r] += vals[r]
-    total_q = sum(per_seq_q_counts)
     r_star = max(range(degree), key=per_rank_totals.__getitem__)
     mean_rank = sum(per_rank_totals) / float(degree)
     cp_sparse_imb = (per_rank_totals[r_star] / mean_rank) if mean_rank > 0.0 else 1.0
-    sharded_topk = (
-        max(1, math.ceil(per_rank_totals[r_star] / float(total_q)))
-        if total_q > 0 and per_rank_totals[r_star] > 0.0
-        else (0 if per_rank_totals[r_star] == 0.0 else max(1, -(-raw_topk // degree)))
-    )
     per_query_selected_rows_by_rank = tuple(
         tuple(
             (per_seq_q_counts[idx], round(per_rank_by_seq[r][idx], 4))
@@ -241,21 +250,21 @@ def _packed_sfa_dcp_critical_sequences(
         exact_compact = (
             step_one
             and owned_per_q[0] >= 1
-            and all(min(owned_per_q[j], max_sel) == sel_ints[j] for j in range(qv))
+            and owned_per_q == sel_ints
         )
         if exact_compact:
-            seq_entries.append((qv, max(0, owned_per_q[0] - 1)))
+            seq_entries.append((qv, owned_per_q[-1]))
             topk_entries.append(max_sel)
             extent_entries.append(ext)
             key_entries.append(pkey)
         else:
             for off in range(qv):
-                seq_entries.append((1, max(0, owned_per_q[off] - 1)))
+                seq_entries.append((1, sel_ints[off]))
                 topk_entries.append(sel_ints[off])
                 extent_entries.append(ext)
                 key_entries.append(pkey)
     return (
-        r_star, sharded_topk, cp_sparse_imb,
+        r_star, max(topk_entries, default=0), cp_sparse_imb,
         tuple(seq_entries), tuple(topk_entries), tuple(extent_entries),
         tuple(key_entries), per_query_selected_rows_by_rank,
     )
@@ -308,34 +317,143 @@ def packed_sfa_geometry(
     else:
         r_star = 0
         sharded_topk = max(1, -(-raw_topk // degree)) if raw_topk > 0 else 0
-        sequences = tuple((int(v.q_len), max(0, -(-int(v.context) // degree))) for v in views)
+        sequences = tuple((int(v.q_len), max(0, -(-int(v.context) // degree)) + int(v.q_len)) for v in views)
     return _PackedSfaGeometry(
         tuple(SequenceLengthPair(query, context) for query, context in sequences), sharded_topk, r_star,
     )
+
+
+_SFA_PAGED_INPUTS = frozenset({"key", "value", "key_rope"})
+_SFA_FLOAT_INPUTS = _SFA_PAGED_INPUTS | {"query", "query_rope"}
+_SFA_INT_INPUTS = frozenset({"sparse_indices", "block_table", "actual_seq_lengths_query", "actual_seq_lengths_kv"})
+_SFA_SKUS = frozenset({"A2", "A3", "A5"})
+_CUSTOM_SFA_RELEASES = frozenset({
+    StackReleasePin.ASCEND_V0340RC1.value, StackReleasePin.ASCEND_NIGHTLY.value,
+    "v0.34.0rc1", "nightly-main",
+})
+_CUSTOM_SFA_CALLER = cann_symbols.SparseFlashAttentionVllm
+_CACHE_WRITE_PORTS = frozenset({"k_cache", "ckv_cache"})
+_SFA_PORT_ALIASES = {
+    "q_nope": "query", "query_nope": "query", "ql_nope": "query", "q_rope": "query_rope", "q_pe": "query_rope",
+    "k_nope": "key", "k_rope": "key_rope",
+}
+
+
+def sparse_attention_affine_port(
+    caller: str, sku: str, port: str, layout: TensorLayout, *,
+    format_name: str, dtype: str, release: str, consumer_field: str = "",
+    write_target: Slot[AffinePortReference] = EMPTY_SLOT, operand_port: str = "",
+) -> Slot[AffinePortRealization]:
+    """Apply the ND input policy of the selected SFA operator definition."""
+    if sku not in _SFA_SKUS or format_name != "ND" or not layout.elements:
+        return EMPTY_SLOT
+    index = Slot.of(affine_index(layout, dtype))
+    if caller == cann_symbols.KvRmsNormRopeCacheV2:
+        if port not in _CACHE_WRITE_PORTS or dtype not in {"bf16", "fp16"} or not write_target.present:
+            return EMPTY_SLOT
+        return Slot.of(AffinePortRealization(
+            consumer_field or port, index, index, required_dtype=parse_dtype_code(dtype), intent="view_write",
+            write_target=write_target, operand_port=operand_port,
+        ))
+    if caller == cann_symbols.KvQuantSparseFlashAttentionVllm and port == "key" and dtype in PACKED_CACHE_DTYPES:
+        return Slot.of(AffinePortRealization(
+            consumer_field or port, index, required_dtype=parse_dtype_code(dtype), operand_port=operand_port,
+        ))
+    if not ((port in _SFA_FLOAT_INPUTS and dtype in {"bf16", "fp16"})
+            or (port in _SFA_INT_INPUTS and dtype == "int32")):
+        return EMPTY_SLOT
+    if caller == cann_symbols.SparseFlashAttention and release.split(".")[:2] == ["9", "3"]:
+        accepts_strided = port in _SFA_PAGED_INPUTS
+    elif caller == _CUSTOM_SFA_CALLER and release in _CUSTOM_SFA_RELEASES:
+        accepts_strided = False
+    else:
+        return EMPTY_SLOT
+    as_strided = (caller == _CUSTOM_SFA_CALLER and sku == "A5" and port in {"key", "value"}
+                  and not layout.is_contiguous and not is_contiguous_slice(
+                      layout.shape, layout.strides, layout.offset, math.prod(layout.storage_shape), 1,
+                  ))
+    return Slot.of(AffinePortRealization(
+        consumer_field or port, index, accepts_strided=accepts_strided,
+        materialize_as_strided=as_strided, operand_port=operand_port,
+    ))
+
+
+def _float_sfa_ports(
+    op: OpSpec, ops: Sequence[OpSpec], runtime: Software | None, *, caller: str,
+) -> tuple[AffinePortRealization, ...]:
+    if runtime is None:
+        return ()
+    release = runtime.stack_version if caller == _CUSTOM_SFA_CALLER else runtime.environment_declaration.cann_version
+    if caller == _CUSTOM_SFA_CALLER and not runtime.stack_impl and release in {"", "shipping"}:
+        release = StackReleasePin.ASCEND_V0340RC1.value
+    sku = _resolve_arch(runtime)
+    predecessors = set(op.deps)
+    bindings: defaultdict[str, set[str]] = defaultdict(set)
+    for binding in op.ports.input_bindings.value_or(()):
+        bindings[binding.producer.value].add(binding.port.value)
+    candidates: defaultdict[str, list[Slot[AffinePortRealization]]] = defaultdict(list)
+    for producer in ops:
+        if producer.op_id not in predecessors:
+            continue
+        outputs = produced_values(producer)
+        selected = bindings.get(producer.op_id)
+        if selected is None or not any(str(value["output"]) in selected for value in outputs):
+            outputs = outputs[:1]
+        else:
+            outputs = tuple(value for value in outputs if str(value["output"]) in selected)
+        for value in outputs:
+            field = str(value["output"])
+            port = _SFA_PORT_ALIASES.get(field) or field
+            if (value["dtype"] == "int32"
+                    and (producer.family in {"indexer", "sparse_indexer", "topk"}
+                         or producer.recipe in {"index_topk", "sparse_index_remap", "candidate_merge"})):
+                port = field = "sparse_indices"
+            format_name = value.get("layout_name")
+            if not format_name and producer.layout in {"ND", "contiguous", "strided"}:
+                format_name = "ND"
+            geometry = value.get("layout")
+            declaration: Slot[AffinePortRealization] = EMPTY_SLOT
+            if geometry is not None and format_name is not None:
+                layout = TensorLayout(tuple(geometry["shape"]), tuple(geometry["strides"]),
+                                      geometry["offset"], tuple(geometry["storage_shape"]))
+                declaration = sparse_attention_affine_port(
+                    caller, sku, port, layout, format_name=format_name, dtype=canonical_format(value["dtype"]),
+                    release=release, consumer_field=field,
+                )
+            candidates[field].append(declaration)
+    return tuple(ports[0].value for ports in candidates.values() if len(ports) == 1 and ports[0].present)
 
 
 def bind_float_sparse_attention(
     ops: list[OpSpec], outputs: Sequence[str], *, model: ModelSpec, plan: LayerPlan,
     views: Sequence[RequestView], runtime: Software | None,
 ) -> None:
-    """Bind local indexed decode to the shipping floating sparse-attention caller."""
-    if (not native_fusion_active(runtime) or _resolve_arch(runtime) not in {"A3", "A5"}
+    """Bind local indexed decode/draft to the shipping NoPE / floating sparse-attention caller."""
+    arch = _resolve_arch(runtime)
+    if (not native_fusion_active(runtime) or arch not in {"A3", "A5"}
             or plan.cache_kind != "dense" or plan.mla_variant != "latent_mla"
             or plan.noncausal_attention or plan.window):
         return
-    cache_dtype = canonical_format(cache_format(model, "mla_kv", plan=Slot.of(plan), phase="decode").dtype)
-    if cache_dtype not in {"bf16", "fp16"} or cache_dtype != canonical_format(model.kv_dtype):
+    resolved_fmt = cache_format(model, "mla_kv", plan=Slot.of(plan), phase="decode")
+    cache_dtype = canonical_format(resolved_fmt.dtype)
+    nope_sparse = plan.qk_rope_head_dim == 0 and bool(plan.indexer)
+    is_float_cache = cache_dtype in {"bf16", "fp16"} and cache_dtype == canonical_format(model.kv_dtype)
+    is_nope_c8 = nope_sparse and cache_dtype == "int8" and resolved_fmt.group_size == PACKED_C8_GROUP_SIZE
+    if not (is_float_cache or is_nope_c8):
         return
     by_request = {view.request_id: view for view in views}
     output_ids = set(outputs)
+    insertions: list[tuple[int, OpSpec]] = []
     for index, op in enumerate(ops):
-        if (op.op_id not in output_ids or op.phase != "decode" or op.source_boundary
-                or op.plan_required or op.sharding.cp.value_or(1) != 1):
+        allowed_phases = {"decode", "draft"} if nope_sparse else {"decode"}
+        if (op.op_id not in output_ids or op.phase not in allowed_phases or op.source_boundary
+                or op.plan_required or (not is_nope_c8 and op.sharding.cp.value_or(1) != 1)):
             continue
         attention = op.execution.attention
         geometry = attention.indexed_attention_geometry
-        if (not geometry.present or not geometry.value.top_k.value_or(0)
-                or cache_dtype != canonical_format(op.dtype)):
+        if not geometry.present or not geometry.value.top_k.value_or(0):
+            continue
+        if is_float_cache and cache_dtype != canonical_format(op.dtype):
             continue
         rows = attention.query_rows.value_or(0)
         heads = attention.heads.value_or(0)
@@ -345,21 +463,45 @@ def bind_float_sparse_attention(
             continue
         request_shapes = tuple(
             RequestShapeRecord(request, (by_request[request].q_len, by_request[request].context))
-            for request in op.requests
+            for request in op.requests if request in by_request
         )
+        sequences = tuple(
+            SequenceLengthPair(by_request[request].q_len, by_request[request].context + by_request[request].q_len)
+            for request in op.requests if request in by_request
+        ) or attention.sequences
+        topk = geometry.value.top_k.value_or(int(plan.index_topk))
+        if is_nope_c8:
+            ops[index] = bind_nope_c8_attention_op(
+                op, model=model, plan=plan, rows=rows, heads=heads, topk=topk,
+                sequences=sequences, request_shapes=request_shapes,
+            )
+            continue
+        if nope_sparse and arch == "A5":
+            meta_op, bound_op = bind_nope_a5_sparse_mla_op(
+                op, plan=plan, rows=rows, heads=heads, topk=topk,
+                sequences=sequences, request_shapes=request_shapes,
+            )
+            insertions.append((index, meta_op))
+            ops[index] = bound_op
+            continue
+        float_caller = cann_symbols.SparseFlashAttentionVllm if nope_sparse else cann_symbols.SparseFlashAttention
         ops[index] = replace(
             op, recipe=PAIRED_SFA_FLOAT_RECIPE,
             launch_shape=(rows, heads, plan.kv_lora_rank),
-            ports=replace(op.ports, request_shapes=request_shapes),
+            ports=replace(op.ports, request_shapes=request_shapes, affine_realizations=_float_sfa_ports(
+                op, ops, runtime, caller=float_caller,
+            )),
             execution=replace(
                 op.execution,
-                lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.SparseFlashAttention))),
+                lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName(float_caller))),
                 kernels=Slot.of(replace(
                     op.execution.kernels.value_or(KernelExecutionDeclarations()),
                     paired_float_sfa=Slot.of(True),
                 )),
             ),
         )
+    for offset, (idx, meta_op) in enumerate(insertions):
+        ops.insert(idx + offset, meta_op)
 
 
 def paired_sfa_attention_batch(
@@ -397,18 +539,17 @@ def paired_sfa_attention_batch(
     )
     launch_heads = SFA_PADDED_QUERY_GROUP_SIZE if pad_bf16_heads else heads
     physical_shape = (phys_rows, launch_heads, plan.kv_lora_rank)
-    head_pad_scale = float(launch_heads) / float(heads) if pad_bf16_heads else 1.0
     padding_output = max(0, phys_rows - shape[0]) * heads * plan.kv_lora_rank * out_bytes
     statistics = phys_rows * heads * 2 * FP32_BYTES if native_packed or cp > 1 else 0
     extra_output = statistics + padding_output
     sequences = packed.sequences if packed is not None else tuple(
-        SequenceLengthPair(view.q_len, view.context) for view in views
+        SequenceLengthPair(view.q_len, view.context + view.q_len) for view in views
     )
     index_geometry = AttentionIndexGeometry(
         query_rows=Slot.of(shape[0]), logical_heads=Slot.of(heads), physical_heads=Slot.of(launch_heads),
         head_dim=Slot.of(plan.kv_lora_rank), context_partitions=Slot.of(cp),
         top_k=Slot.of(packed.topk if packed is not None else int(plan.index_topk)),
-        kv_lengths=tuple(pair.query + pair.context for pair in sequences),
+        kv_lengths=tuple(pair.context for pair in sequences),
     )
     attention = anchor.execution.attention
     attention_view = attention.attention_tensor_view.value_or(AttentionTensorView())
@@ -426,11 +567,12 @@ def paired_sfa_attention_batch(
     native_contract = Slot.of(NativeAttentionContract(
         abi=kernel,
         geometry=AttentionKernelSpec(
-            variant="mla_decode", query_tokens=phys_rows, num_q_heads=launch_heads,
+            variant="mla_decode", query_tokens=shape[0], num_q_heads=launch_heads,
             head_dim=plan.kv_lora_rank + plan.qk_rope_head_dim, v_head_dim=plan.kv_lora_rank,
-            sequences=tuple((pair.query, pair.query + pair.context) for pair in sequences),
-            batch_size=len(sequences), return_lse=bool(statistics), kv_dtype=resolved.dtype,
-            query_dtype=b.model.activation_dtype, output_dtype=b.model.activation_dtype,
+            sequences=tuple((pair.query, pair.context) for pair in sequences),
+            batch_size=len(sequences), return_lse=bool(statistics), kv_dtype=parse_dtype_code(resolved.dtype),
+            query_dtype=parse_dtype_code(b.model.activation_dtype),
+            output_dtype=parse_dtype_code(b.model.activation_dtype),
             fa_quant_mode="int8_c8" if packed is not None else "fp8" if fp8 else "none",
             mla=Slot.of(MlaParams(
                 plan.kv_lora_rank, q_lora_rank=plan.q_lora_rank,
@@ -445,6 +587,16 @@ def paired_sfa_attention_batch(
             )),
         ),
     ))
+    geometry = native_contract.value.geometry
+    local_pairs = geometry.visible_pairs()
+    if local_pairs is None:
+        raise ModelingError("paired_sfa_requires_sequence_geometry")
+    qk_width, value_width = geometry.arithmetic_widths()
+    flops = 2 * local_pairs * launch_heads * (qk_width + value_width)
+    traffic = attention.attention_traffic_plan.map(lambda plan: replace(
+        plan, sequences=sequences, local_pairs=Slot.of(local_pairs), score_flops=Slot.of(flops),
+        physical_query_rows=Slot.of(phys_rows), physical_heads=Slot.of(launch_heads),
+    ))
     batch = replace(
         anchor, op_id=b.prefix + ".latent_attention_batch",
         recipe=recipe,
@@ -452,8 +604,7 @@ def paired_sfa_attention_batch(
         semantic_shape=shape, local_shape=shape, padded_shape=physical_shape,
         launch_shape=physical_shape,
         deps=tuple(dict.fromkeys((dep for op in members for dep in op.deps), False)),
-        flops=sum(op.flops for op in members) * head_pad_scale,
-        vector_ops=sum(op.vector_ops for op in members) * head_pad_scale,
+        flops=flops, vector_ops=SOFTMAX_VECTOR_OPS_PER_PAIR * local_pairs * launch_heads,
         hbm_bytes=sum(op.hbm_bytes for op in members) + extra_output,
         mte2_bytes=sum(op.mte2_bytes for op in members),
         mte3_bytes=sum(op.mte3_bytes for op in members) + extra_output,
@@ -471,6 +622,7 @@ def paired_sfa_attention_batch(
             ),
             attention=replace(
                 attention, sequences=sequences, physical_query_rows=Slot.of(phys_rows),
+                local_pairs=Slot.of(local_pairs), attention_traffic_plan=traffic,
                 paired_sfa=Slot.of(index_geometry) if packed is not None else EMPTY_SLOT,
                 indexed_attention_geometry=Slot.of(index_geometry) if native_packed else EMPTY_SLOT,
                 attention_tensor_view=Slot.of(attention_view), attention_contract=native_contract,
@@ -483,6 +635,10 @@ def paired_sfa_attention_batch(
         ),
         sharding=replace(anchor.sharding, cp=Slot.of(cp), local_heads=Slot.of(local_heads)),
     )
+    if recipe == PAIRED_SFA_FLOAT_RECIPE:
+        batch = batch.with_ports(replace(batch.ports, affine_realizations=_float_sfa_ports(
+            batch, b.ops, runtime, caller=_CUSTOM_SFA_CALLER,
+        )))
     b.ops[:] = [op for op in b.ops if op.op_id not in ids]
     b.ops.append(batch)
     if cp <= 1:

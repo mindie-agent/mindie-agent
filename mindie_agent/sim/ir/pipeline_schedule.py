@@ -26,6 +26,7 @@ PipeName = Literal[
 PipeSpanKind = Literal[
     "service", "hbm_backpressure_stall", "flag_wait", "cv_sync_wait", "tile_setup", "tile_drain"
 ]
+PipeSyncKind = Literal["HardEvent_SetWaitFlag", "FFTS_CrossCore", "Barrier"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +60,7 @@ class PipeSpan:
     end_tick: RationalTick
     ping_pong_slot: int = 0
     tile_index: int = 0
-    sync_kind: str = ""
+    sync_kind: PipeSyncKind | Literal[""] = ""
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -77,7 +78,7 @@ class PipeSpan:
 class PipeSyncEdge:
     src_span_idx: int
     dst_span_idx: int
-    sync_kind: Literal["HardEvent_SetWaitFlag", "FFTS_CrossCore", "Barrier"]
+    sync_kind: PipeSyncKind
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {

@@ -4,6 +4,7 @@ Inherits [`sim/AGENTS.md`](../AGENTS.md). Encapsulates framework-specific loweri
 
 ## Stack Firewall & Adapter Contracts
 - **Inversion-of-Control Boundary (`check_sim_decouple.py`, `AG017`)**: Keep all framework-specific flags, environment variables, fusion schedules, and `StackLoweringPlan` construction inside `sim/stacks/` (`vllm_ascend/`, `diffusion_native/`, `ideal_target/`, `raw_eager/`), registered via [`registry.py`](registry.py) (`mindie_agent.sim.bootstrap` entrypoint in `pyproject.toml`).
+- **Typed `SealedStackState` & Strict Release Isolation**: Emit all stack/parallel/graph/quant policies through typed `SealedStackState` (using typed `StackReleasePin`, never raw `str` revisions) + `CannVersionSpec.build_patch`, strictly isolating RC vs Nightly behavior. Never pass untyped `runtime.metadata` / `.metadata` bags or keep dual-source legacy fallbacks.
 - **Four Built-In Stack Profiles**:
   - **`vllm_ascend/`**: Default LLM/VLM stack owning operator fusions, speculative decoding, `ACLGraph` `CaptureBucketRule` (`FULL_DECODE_ONLY` normalization), `CacheStateABI.kernel_block_size` vs allocator `kv_block_size`, and `--from-script` parsing/emission.
   - **`diffusion_native/`**: DiT denoising steps, VAE codecs, and conditioning branches without autoregressive KV-cache assumptions.

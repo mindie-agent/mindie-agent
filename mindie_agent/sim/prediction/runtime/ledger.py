@@ -78,6 +78,7 @@ class _ReaderOptions(TypedDict, total=False):
 
 class _ReleaseOptions(_ReaderOptions, total=False):
     after: _LedgerEvent
+    after_all: Iterable[_LedgerEvent]
 
 
 __all__ = [
@@ -277,6 +278,7 @@ class Ledger:
         *,
         holder: str | OccurrenceKey,
         at: _LedgerEvent,
+        exclusive_generations: bool = False,
     ) -> GrantResult:
         """Atomically acquire a complete batch or change nothing.
 
@@ -295,6 +297,8 @@ class Ledger:
         backings: dict[BackingKey, BackingRecord] = {}
         deltas: dict[tuple[str, PoolKey], float] = {}
         blocked: list[PoolKey] = []
+        generations: dict[tuple[PoolKey, str], set[int]] = {}
+        reuse_blocked = False
 
         for item in items:
             if not isinstance(item, AllocationBinding):
@@ -310,8 +314,18 @@ class Ledger:
             domain = cls._domain_for_pool(state, item.pool)
             if domain not in domains:
                 domains.append(domain)
+                if exclusive_generations:
+                    for live in domain.grants.values():
+                        generations.setdefault((live.pool, live.storage), set()).add(live.key.generation)
             if key in domain.grants:
                 raise LedgerError("allocation_already_granted")
+            if exclusive_generations:
+                matching = generations.setdefault((item.pool, item.storage), set())
+                if matching and matching != {key.generation}:
+                    reuse_blocked = True
+                    if item.pool not in blocked:
+                        blocked.append(item.pool)
+                matching.add(key.generation)
             amount = _finite2(item.amount, "allocation_amount_invalid")
             ranges = normalise_ranges(item.byte_ranges, extent=amount)
             if item.backing.present and not isinstance(
@@ -360,7 +374,7 @@ class Ledger:
                 granted=False,
                 blocked_pools=tuple(blocked),
                 epoch=min(domain.epoch for domain in domains),
-                reason=Slot.of("capacity_exceeded"),
+                reason=Slot.of("generation_still_live" if reuse_blocked else "capacity_exceeded"),
             )
 
         # Commit all components.
@@ -516,6 +530,8 @@ class Ledger:
         """Complete deferred releases whose last-use events are really done."""
         done = set()
         for event in completed:
+            if not isinstance(event, EventKey) and not _event_done(event):
+                raise LedgerError("settle_event_not_complete")
             done.add(_event_key(state, event))
         results: list[ReleaseResult] = []
         for domain in cls.domains(state).values():
@@ -555,19 +571,21 @@ class Ledger:
             raise LedgerError("generation_mismatch")
         if grant.released:
             return ReleaseResult(released=False, epoch=domain.epoch)
-        after = options.get("after")
-        if after is not None:
-            after_key = _event_key(state, after)
-            after_done = _event_done(after)
-            if not after_done:
-                grant.pending_uses.add(after_key)
-                grant.last_use = Slot.of(after_key)
-                grant.last_use_done = False
-            else:
-                grant.pending_uses.discard(after_key)
+        single = options.get("after")
+        fences = tuple(options["after_all"]) if "after_all" in options else ()
+        if single is not None:
+            fences = (*fences, single)
+        ordered = tuple((_event_key(state, event), _event_done(event)) for event in fences)
+        for event_key, done in ordered:
+            if done:
+                grant.pending_uses.discard(event_key)
                 if not grant.pending_uses:
-                    grant.last_use = Slot.of(after_key)
-                    grant.last_use_done = True
+                    grant.last_use = Slot.of(event_key)
+            else:
+                grant.pending_uses.add(event_key)
+                grant.last_use = Slot.of(event_key)
+        if ordered:
+            grant.last_use_done = not grant.pending_uses
         if grant.children or grant.readers or grant.pending_uses:
             grant.deferred = True
             return ReleaseResult(released=False, deferred=True,

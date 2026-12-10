@@ -71,7 +71,7 @@ def _tensor_descriptor(tensor: PhysicalTensorLayout) -> _TensorDescriptor:
     layout = tensor.storage_format.strip().upper()
     descriptor: _TensorDescriptor = {
         "shape": tensor.logical_shape,
-        "dtype": tensor.dtype,
+        "dtype": tensor.dtype.value,
         "layout": "FRACTAL_NZ" if layout == "NZ" else layout,
     }
     if tensor.physical_shape != tensor.logical_shape:

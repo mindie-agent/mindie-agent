@@ -12,6 +12,7 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.ir.origin_receipt import CohortIterationPlan, MemoryBindings
 from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec, PrefixLineage
@@ -27,12 +28,14 @@ from mindie_agent.sim.workload.dataset_loader import load_builtin_workload_profi
 from mindie_agent.sim.workload.prefix_cache import PrefixCacheModel
 from mindie_agent.sim.workload.sampler import sample_arrival_stream, sample_steady_decode_snapshot
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
 def _case(**parallel):
     return parse_case(compose_case(
-        "qwen3-32b", "A5", layers=2, raw_eager=True, prompt_tokens=32, output_tokens=2, **parallel,
+        "qwen3-32b", "A5", layers=2, raw_eager=True, prompt_tokens=32, output_tokens=2, admission_mode=_PROBE, **parallel,
     ))
 
 
@@ -48,7 +51,7 @@ def test_agentx_sampling_keeps_order_and_five_decode_strata():
 
 def test_independent_ragged_dp_keeps_earlier_replica_completion():
     case = _case(dp=2, tp=1)
-    evaluator = StratifiedWorkloadEvaluator(case)
+    evaluator = StratifiedWorkloadEvaluator(case, admission_mode=_PROBE)
     view = RequestView.create("short", 1, 32, True, "decode", draft_verify=False)
     long_views = tuple(replace(view, request_id=f"long:{index}", context=256) for index in range(8))
     plans = ((0, IterationPlan((view,))), (1, IterationPlan(long_views)))
@@ -63,7 +66,7 @@ def test_independent_ragged_dp_keeps_earlier_replica_completion():
 
 @pytest.mark.parametrize(("dp", "tp"), [(2, 1), (1, 2)])
 def test_mixed_iteration_uses_global_dies_and_shared_predecessors(dp, tp):
-    evaluator = StratifiedWorkloadEvaluator(_case(dp=dp, tp=tp))
+    evaluator = StratifiedWorkloadEvaluator(_case(dp=dp, tp=tp), admission_mode=_PROBE)
     plans = tuple((replica, IterationPlan((
         RequestView.create(f"prefill:{replica}", 8, 0, True, "prefill"),
         RequestView.create(f"decode:{replica}", 1, 32, True, "decode"),
@@ -88,7 +91,7 @@ def test_mixed_iteration_uses_global_dies_and_shared_predecessors(dp, tp):
 
 def test_stratified_probe_measures_canonical_pp():
     case = _case(dp=1, tp=1, pp=2)
-    evaluator = StratifiedWorkloadEvaluator(case)
+    evaluator = StratifiedWorkloadEvaluator(case, admission_mode=_PROBE)
     view = RequestView.create("request", 1, 32, True, "decode", draft_verify=False)
     assert evaluator.measure(((0, (view,)),)) > 0
 
@@ -110,19 +113,21 @@ def test_hybrid_prefix_hit_fails_closed_without_aligned_snapshot():
 def test_agentx_chunk_skew_reverses_synchronized_ep_dp_vs_pp():
     arrivals = sample_arrival_stream(load_builtin_workload_profile("agentx"), max_model_len=131_072)
     short, long = arrivals[0], next(sample for sample in arrivals if sample.bucket_id == "long_session")
-    options = dict(raw_eager=True, layers=2, prompt_tokens=32, output_tokens=2, tp=1)
+    options = dict(raw_eager=True, layers=2, prompt_tokens=32, output_tokens=2, tp=1, admission_mode=_PROBE)
     dp = parse_case(compose_case("qwen3-30b-a3b", "A5", dp=2, ep=2, **options))
     pp = parse_case(compose_case("qwen3-30b-a3b", "A5", pp=2, **options))
     pp = replace(pp, runtime=replace(pp.runtime, pp_microbatches=2))
-    synchronized = StratifiedWorkloadEvaluator(dp)
-    pipeline = StratifiedWorkloadEvaluator(pp)
+    synchronized = StratifiedWorkloadEvaluator(dp, admission_mode=_PROBE)
+    pipeline = StratifiedWorkloadEvaluator(pp, admission_mode=_PROBE)
     # Price two ready chunks from the ordered sessions, before and after one
     # rank reaches a longer prefill chunk while its peer has only a short suffix.
     left = replace(short.view, q_len=64, context=0, prefix_tokens=0, query_ranges=(), global_q_len=0)
     right = replace(long.view, q_len=64, context=0, prefix_tokens=0, query_ranges=(), global_q_len=0)
-    skewed = replace(right, q_len=2048)
+    intermediate = replace(right, q_len=512)
+    skewed = replace(right, q_len=3072)
     equal_dp = synchronized.measure(((0, (left,)), (1, (right,))))
     skewed_dp = synchronized.measure(((0, (left,)), (1, (skewed,))))
     assert equal_dp < pipeline.measure(((0, (left, right)),))
+    assert synchronized.measure(((0, (left,)), (1, (intermediate,)))) < pipeline.measure(((0, (left, intermediate)),))
     assert skewed_dp > pipeline.measure(((0, (left, skewed)),))
     assert skewed_dp / equal_dp > 1.25

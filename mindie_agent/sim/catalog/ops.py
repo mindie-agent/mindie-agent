@@ -42,6 +42,7 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, DTypeCode, ResourceKey
 from mindie_agent.sim.ir.domain_types import AxisName, DTypeFlops, OpFamilyId
 from mindie_agent.sim.ir.leaf_program import PipeWorkTerm, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_specs import int8_dequant_ops_per_output
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
@@ -82,8 +83,6 @@ W4A16_DEQUANT_OPS_PER_WEIGHT = 3
 W4A16_WEIGHT_FORMATS = frozenset({"int4", "w4a8"})
 FP4_FORMATS = frozenset({"mxfp4", "fp4", "fp4_e2m1"})
 FP8_FORMATS = frozenset({"fp8", "fp8_e4m3", "fp8_e5m2", "mxfp8"})
-INT8_EPILOGUE_FP32_OPS = 3
-INT8_EPILOGUE_CAST_OPS = 4
 CUBE_TILE_ALIGN = 16
 _VECTOR_ELEMENT_ALIGNMENT = 256
 
@@ -275,8 +274,7 @@ def _gemm_quant_work(
         scale_kind: Literal["scale_only", "scale_offset"] = "scale_only" if metadata_columns == 1 else "scale_offset"
         column_width = metadata_columns * quant.execution_weight_scale_bytes()
         column_metadata = weight_bytes * column_width / (int(weight_cols or k) + column_width)
-        operations = (INT8_EPILOGUE_FP32_OPS if out_dtype in {"fp32", "float32"}
-                      else INT8_EPILOGUE_CAST_OPS)
+        operations = int8_dequant_ops_per_output(out_dtype)
         vector_ops = float(operations * m * n)
         declaration = replace(
             declaration, int8_weight_metadata=Slot.of(scale_kind),
@@ -736,13 +734,12 @@ def cache_store_op(
     provenance: OpaqueProvenance = EMPTY_PROVENANCE,
 ) -> OpSpec:
     rows = max(0, int(rows))
-    elements = rows * max(1, int(row_bytes))
     shape = (max(1, rows), max(1, int(row_bytes)))
     return OpSpec(
         op_id=op_id, family="cache_store", phase=phase, stage=stage, layer=layer,
         requests=requests, semantic_shape=shape, local_shape=shape,
         padded_shape=(align_up(max(1, rows), 8), max(1, int(row_bytes))),
-        launch_shape=shape, vector_ops=float(elements),
+        launch_shape=shape,
         hbm_bytes=2 * float(rows) * float(row_bytes),
         mte2_bytes=float(rows) * float(row_bytes),
         mte3_bytes=float(rows) * float(row_bytes),

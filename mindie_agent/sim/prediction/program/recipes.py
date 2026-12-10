@@ -146,7 +146,7 @@ HUB_BOUND_OPERATOR_FAMILIES = frozenset({
     "topk", "vector", "zero_fill", "causal_conv", "recurrent_vector",
     "linear_attention", "recurrent_scan", "recurrent_local", "recurrent_output", "triangular_solve",
     "gdn", "gdn_prepare", "gdn_state", "gdn_output", "kda", "moe_routing", "moe_transport", "mc2_protocol", "megamoe",
-    "sharedkv", "triton", "diffusion", "native_fusion", "short_convolution", "causal_conv1d_fn",
+    "sharedkv", "triton", "diffusion", "norm_rope_concat", "native_fusion", "short_convolution", "causal_conv1d_fn",
     "moe_init_routing", "moe_group_list", "dequant_swiglu_quant",
 })
 

@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTrafficPlan,
@@ -178,6 +179,20 @@ def batch_analytic_ops(
     shape = (
         len(sequences), total_queries, max(seq.query + seq.context for seq in sequences), heads, qk_width, value_width,
     )
+    has_view_output = (
+        attention.attention_tensor_view.present
+        and attention.attention_tensor_view.value.output.present
+        and attention.attention_tensor_view.value.output.value.shape.present
+    )
+    batched_outputs = (
+        tuple(_batch_tensor(Slot.of(item), total_queries).value for item in first_op.ports.tensor_outputs)
+        if first_op.ports.tensor_outputs
+        else (() if has_view_output else (TensorGeometry(
+            PortName("output"),
+            Slot.of(parse_dtype_code(first_op.dtype)),
+            Slot.of((total_queries, heads, value_width)),
+        ),))
+    )
     batched = replace(
         first_op, op_id=prefix + ".latent_attention_batch", recipe="latent_attention_batch",
         requests=tuple(view.request_id for view in views),
@@ -190,9 +205,13 @@ def batch_analytic_ops(
             first_op.execution, attention=attention,
             fusion=replace(first_op.execution.fusion, member_recipes=tuple(op.recipe for op in members)),
         ),
-        ports=replace(first_op.ports, request_shapes=tuple(
-            RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views
-        )),
+        ports=replace(
+            first_op.ports,
+            tensor_outputs=batched_outputs,
+            request_shapes=tuple(
+                RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views
+            ),
+        ),
         notes=(*first_op.notes, "Analytic batch uses a single kernel with a shared query-owner grid."),
     )
     first = next(i for i, op in enumerate(ops) if op.op_id in ids)

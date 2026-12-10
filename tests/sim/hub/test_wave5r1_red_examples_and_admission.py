@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.cli import main
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import ir
 from mindie_agent.sim.catalog import derive_source_ledger
 from mindie_agent.sim.catalog.config import entry_value
@@ -59,13 +60,16 @@ from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 from scripts.ci.check_sim_wave5r1_gates import SINGLE_RECEIPT, TOTAL_CMP, check_source
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 ROOT = Path(__file__).resolve().parents[3]
-DECODE = StepRequest("decode", tokens=1, context=16, scope="model")
+DECODE = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model")
 
 
 @pytest.fixture(scope="module")
 def qwen():
     case = sdk.compose_case("qwen3-32b", "A5", options={
+        "admission_mode": _PROBE,
         "layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend",
     })
     case = replace(case, runtime=replace(case.runtime, gpu_memory_utilization=0.9))
@@ -120,7 +124,7 @@ def test_ce1_replay_is_identical_after_ambient_change_and_json_roundtrip(qwen):
 
 def test_ce2b_logical_admission_rejects_same_dtype_swap_and_dead_node(qwen):
     _, invocation, _ = qwen
-    key = ir.TensorSpec("key", (8,), "bf16", 16)
+    key = ir.TensorSpec("key", (8,), ir.DTypeCode.BF16, 16)
     value = replace(key, name="value")
     key_source = ir.LogicalOpNode("k", "linear", 0, "decode", (), (key,), (), (), "linear")
     value_source = replace(key_source, op_id="v", logical_outputs=(value,))
@@ -158,7 +162,7 @@ def test_ce2b_logical_admission_rejects_same_dtype_swap_and_dead_node(qwen):
     assert key.dtype == value.dtype
     with pytest.raises(ModelingError, match="invalid_logical_producer_port"):
         admit(key_source, value_source, swapped)
-    key_edge = ir.LogicalPortEdge(ir.NodeId("k"), ir.PortName("key"), ir.NodeId("consume"), ir.PortName("key"), "bf16")
+    key_edge = ir.LogicalPortEdge(ir.NodeId("k"), ir.PortName("key"), ir.NodeId("consume"), ir.PortName("key"), ir.DTypeCode.BF16)
     value_edge = replace(key_edge, producer_op_id=ir.NodeId("v"), producer_port=ir.PortName("value"),
                          consumer_port=ir.PortName("value"))
     assert isinstance(admit(key_source, value_source, sink, port_edges=(key_edge, value_edge)),
@@ -169,7 +173,7 @@ def test_ce2b_logical_admission_rejects_same_dtype_swap_and_dead_node(qwen):
         admit(key_source, value_source, sink, port_edges=swapped_edges)
     with pytest.raises(ModelingError, match="invalid_logical_producer_port"):
         admit(key_source, value_source, replace(sink, input_producers=()), port_edges=swapped_edges)
-    wrong_dtype = replace(sink, logical_inputs=(replace(key, dtype="fp16"), value))
+    wrong_dtype = replace(sink, logical_inputs=(replace(key, dtype=ir.DTypeCode.FP16), value))
     with pytest.raises(ModelingError, match="logical_port_dtype_mismatch"):
         admit(key_source, value_source, wrong_dtype)
     with pytest.raises(ir.DeadObligationNodeError, match="unused_key"):
@@ -195,7 +199,7 @@ def test_materialized_admission_requires_graph_obligations(qwen, field, obligati
 @pytest.mark.parametrize("plane", ("payload", "kv_k", "bias", "scale"))
 def test_materialized_admission_requires_the_consumer_source_binding(qwen, plane):
     if plane in {"bias", "scale"}:
-        case = sdk.compose_case("deepseek-v3", "A5", options={"layers": 4, "quant": "fp8"})
+        case = sdk.compose_case("deepseek-v3", "A5", options={"admission_mode": _PROBE, "layers": 4, "quant": "fp8"})
         invocation = CanonicalOriginSpine(case).resolve_invocation(DECODE)
     else:
         _, invocation, _ = qwen
@@ -234,8 +238,8 @@ def test_source_bindings_round_trip_with_the_logical_graph(qwen):
     pytest.param("qwen3.6-27b", "prefill", {}, "s0.l0.g_cumsum_caller_copy", "published_exits", id="gdn-caller-output"),
 ))
 def test_source_ledger_is_invariant_to_frontend_omission(model, phase, options, omitted, error):
-    case = sdk.compose_case(model, "A5", options={"layers": 2, **options})
-    request = DECODE if phase == "decode" else StepRequest("prefill", tokens=32, scope="model")
+    case = sdk.compose_case(model, "A5", options={"admission_mode": _PROBE, "layers": 2, **options})
+    request = DECODE if phase == "decode" else StepRequest("prefill", admission_mode=_PROBE, tokens=32, scope="model")
     invocation = CanonicalOriginSpine(case).resolve_invocation(request)
     complete = invocation.program
     replica, nodes = complete.graph.nodes_by_rank[0]
@@ -284,10 +288,11 @@ def test_source_ledger_is_invariant_to_frontend_omission(model, phase, options, 
 def test_speculative_cache_and_terminal_payload_are_admitted(model, method, layers, prefill_kv_dtype, phase):
     prefill = phase == "prefill"
     spine = CanonicalOriginSpine(sdk.compose_case(model, "a5", options={
+        "admission_mode": _PROBE,
         "layers": layers, "spec_method": method, "kv_cache_dtype": prefill_kv_dtype if prefill else "auto",
         "mtp_proposal_tokens": 2, "mtp_acceptance_length": 2.0,
     }))
-    request = StepRequest(phase, tokens=32 if prefill else 1, context=0 if prefill else 32,
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=32 if prefill else 1, context=0 if prefill else 32,
                           scope="model", draft_prepare=prefill)
     invocation = spine.resolve_invocation(request)
     graph = invocation.logical_graph
@@ -306,11 +311,12 @@ def test_speculative_cache_and_terminal_payload_are_admitted(model, method, laye
 def test_scheduled_mtp_keeps_draft_cache_versions_and_output(phase):
     prefill = phase == "prefill"
     spine = CanonicalOriginSpine(sdk.compose_case("deepseek-v3", "A5", options={
+        "admission_mode": _PROBE,
         "layers": 4, "spec_method": "mtp", "mtp_proposal_tokens": 2, "mtp_acceptance_length": 2.0,
     }))
     view = RequestView.create("scheduled", 32 if prefill else 1, 0 if prefill else 32, True, phase,
                               draft_proposal_tokens=0 if prefill else 2)
-    request = StepRequest(phase, tokens=view.q_len, context=view.context, scope="model", draft_prepare=prefill)
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=view.q_len, context=view.context, scope="model", draft_prepare=prefill)
     program = spine.resolve_invocation(request, iterations=((0, IterationPlan((view,))),)).program
     effects = tuple((before, after) for key, _, _, _, _, before, after in program.graph.state_effects
                     if key[1].startswith("draft"))
@@ -322,10 +328,11 @@ def test_scheduled_mtp_keeps_draft_cache_versions_and_output(phase):
 @pytest.mark.parametrize("phase", ("prefill", "decode"))
 def test_gdn_dp4_admits_split_kv_and_caller_outputs(phase):
     spine = CanonicalOriginSpine(sdk.compose_case("qwen3.6-27b", "a5", options={
+        "admission_mode": _PROBE,
         "layers": 4, "dp": 4, "tp": 1, "num_devices": 4, "graph_capture_mode": "none",
     }))
     prefill = phase == "prefill"
-    request = StepRequest(phase, tokens=32 if prefill else 1, context=0 if prefill else 32,
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=32 if prefill else 1, context=0 if prefill else 32,
                           sequences=(2, 2, 2, 2), scope="model")
     invocation = spine.resolve_invocation(request)
     graph = invocation.logical_graph
@@ -345,10 +352,11 @@ def test_gdn_dp4_admits_split_kv_and_caller_outputs(phase):
 @pytest.mark.parametrize("kv_dtype", ("auto", "fp8"))
 def test_glm_flash_keypool_admits_pooled_index_and_tail(phase, kv_dtype):
     spine = CanonicalOriginSpine(sdk.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "layers": 4, "tp": 1, "quant": "fp8", "kv_cache_dtype": kv_dtype,
     }))
     prefill = phase == "prefill"
-    request = StepRequest(phase, tokens=256 if prefill else 1, context=0 if prefill else 512, scope="model")
+    request = StepRequest(phase, admission_mode=_PROBE, tokens=256 if prefill else 1, context=0 if prefill else 512, scope="model")
     invocation = spine.resolve_invocation(request)
     owner = (0, "s0.l3.cann_keypool_cache_write")
     assert {plane for key, _, plane, *_ in invocation.logical_graph.state_effects if key == owner} == {
@@ -360,6 +368,7 @@ def test_glm_flash_keypool_admits_pooled_index_and_tail(phase, kv_dtype):
 
 def test_local_tp_logits_publishes_restored_vocab():
     spine = CanonicalOriginSpine(sdk.compose_case("qwen3-30b-a3b", "a5", options={
+        "admission_mode": _PROBE,
         "layers": 1, "tp": 1, "dp": 4, "ep": 4, "graph_capture_mode": "none",
         "linear_sharding": LinearShardingPlan((("logits", 4),)),
     }))
@@ -532,7 +541,8 @@ def test_ce8_finalize_ladder_sdk_and_cli_publish_canonical_evidence(qwen, tmp_pa
     path = tmp_path / "case.json"
     path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
     assert main(["sim", "optimize", str(path), "--phase", "decode", "--tokens", "1",
-                 "--context", str(DECODE.context), "--max-trials", "0", "--force-local"]) == 0
+                 "--context", str(DECODE.context), "--max-trials", "0", "--force-local",
+                 "--admission-mode", _PROBE.value]) == 0
     wire = json.loads(capsys.readouterr().out)
     assert wire["mainline_eval"]["graph_id"] == evidence.physical_plan_sha256
     assert wire["dual_track_bounds"]["t_sim_ns"] == evidence.summary.step_span_ns
@@ -543,10 +553,10 @@ CONFIG_KEYS = tuple(map(str, sorted(CONFIG_DIR.glob("*.json"))))
 ADMISSION_KEYS = tuple(dict.fromkeys((*BUILTIN_MODEL_KEYS, *CATALOG_MODEL_KEYS, *CONFIG_KEYS)))
 
 
-def test_admission_inventory_is_56_builtin_52_catalog_46_configs():
-    assert len(set(BUILTIN_MODEL_KEYS)) == 56
-    assert len(set(CATALOG_MODEL_KEYS)) == 52
-    assert len(set(CONFIG_KEYS)) == 46
+def test_admission_inventory_is_61_builtin_57_catalog_51_configs():
+    assert len(set(BUILTIN_MODEL_KEYS)) == 61
+    assert len(set(CATALOG_MODEL_KEYS)) == 57
+    assert len(set(CONFIG_KEYS)) == 51
     assert set(CATALOG_MODEL_KEYS) <= set(BUILTIN_MODEL_KEYS)
 
 
@@ -554,11 +564,23 @@ def test_admission_inventory_is_56_builtin_52_catalog_46_configs():
 def test_every_model_derives_a_ledger_and_admits(key):
     model = load_model(key)
     diffusion = entry_value(model.metadata, "dit_config").present
-    options = {"layers": 1, "tp": 1, "quant": "bf16"}
+    options = {"layers": 1, "tp": 1, "quant": "bf16", "language_model_only": True, "admission_mode": _PROBE}
     if not diffusion:
         options["runtime_stack"] = "vllm_ascend"
+    if model.is_standalone_draft:
+        with pytest.raises(ModelingError, match="model_standalone_draft_unsupported"):
+            sdk.compose_case(key, "A5", options=options)
+        return
+    catalog_key = Path(key).name.removesuffix(".json")
+    if catalog_key in {
+        "bailing-v3", "qwen3-vl-8b", "step-3.5-flash", "step-3.7-flash",
+    }:
+        reason = "model_shipping_architecture_unmerged" if catalog_key == "bailing-v3" else "model_coverage_incomplete"
+        with pytest.raises(ModelingError, match=reason):
+            sdk.compose_case(key, "A5", options=options)
+        options["runtime_stack"] = "ideal-target"
     case = sdk.compose_case(key, "A5", options=options)
-    request = StepRequest("denoise_step", tokens=1, scope="model") if diffusion else DECODE
+    request = StepRequest("denoise_step", admission_mode=_PROBE, tokens=1, scope="model") if diffusion else DECODE
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(request)
     program = invocation.program

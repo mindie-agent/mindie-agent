@@ -12,7 +12,11 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypeVar, get_args
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Literal, TypeGuard, TypeVar, get_args
+
+from mindie_agent.contracts.ir.types import DeploymentRole, Phase
 
 from .bindings import ModelingError
 
@@ -29,7 +33,7 @@ AbiRole = Literal["input", "output", "weight", "operand", "parameter", "cache", 
 ActivationFusionMode = Literal["declared_onchip_handoff", "unfused_situ_eager_chain", "unfused_clipped_swiglu_eager_chain", "fused_clipped_swiglu", "fused_swiglu"]
 ActivationKind = Literal["none", "gelu", "gelu_new", "gelu_tanh", "gelu_pytorch_tanh", "quick_gelu", "silu", "situ", "swiglu", "clipped_swiglu", "geglu", "relu", "relu2", "sigmoid", "tanh", "squared_relu", "silu_and_mul", "swish", "swish_glu", "identity", "swiglu_clamped", "swigluoai", "swiglustep"]
 AttentionKind = Literal["mha", "gqa", "mqa", "mla", "dsa", "gdn", "kda", "linear", "full", "sliding_window", "sparse", "indexed", "latent", "diffusion", "vision"]
-AttentionViewKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "paged_gqa", "dense_gqa", "latent_mla", "transpose_batchmatmul", "paged_mla", "indexed_attention", "sparse_mla", "prefill_mla", "dense_gqa_tensor_views", "paged_gqa_tensor_views", "indexed_latent", "input", "output", "query", "shared_kv"]
+AttentionViewKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "paged_gqa", "dense_gqa", "latent_mla", "transpose_batchmatmul", "paged_mla", "indexed_attention", "sparse_mla", "prefill_mla", "dense_gqa_tensor_views", "paged_gqa_tensor_views", "indexed_latent", "input", "output", "query", "shared_kv", "indices"]
 CacheBasis = Literal["hadamard", "identity", "none", "quarot"]
 CacheKind = Literal["none", "gqa", "mla", "latent", "index_pool_tail", "indexer", "swa", "recurrent", "engram", "index_scale_store", "index_store", "cache"]
 CaptureProducerScope = Literal["", "target", "draft"]
@@ -37,6 +41,61 @@ CachePayloadKind = Literal["block_scale", "row_scale", "payload", "offset", "sca
 CachePolicy = Literal["normal", "persistent", "disable", "default", "none", "lru", "reuse", "isolated", "host", "device"]
 CapturedExecutionMode = Literal["NONE", "PIECEWISE", "FULL", "DECODE_ONLY_GRAPH_CAPTURE", "FULL_AND_PIECEWISE"]
 ClippedSwigluStage = Literal["clamp_gate_up", "clamp_gate", "clamp_up", "gate_sigmoid", "gate_mul", "gate_tanh", "activation", "multiply", "prod_mul", "output"]
+CollectiveKind = Literal[
+    "allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv", "broadcast",
+    "gather", "scatter", "send", "recv", "sendrecv", "allgatherv", "direct_peer",
+]
+StepPhase = Literal["prefill", "decode", "mixed", "denoise", "text_encode", "vae_decode", "vision_encode"]
+ExecutionPhase = StepPhase | Phase
+PcpLanePolicy = Literal["park_extra_lanes", "replica_lanes", "shard_decode_requests"]
+KernelFamily = Literal[
+    "Copy_Layout", "acceptance", "activation", "adalayernorm", "add", "add_rmsnorm", "add_rmsnorm_quant",
+    "ai_cpu_metadata", "aicpu_comm", "alias", "all_gather_matmul", "all_to_all", "all_to_allv", "allgather",
+    "allgather_matmul", "allreduce", "alltoall", "alltoallv", "as_strided", "attention", "attention_merge",
+    "attention_metadata", "attention_online", "attention_qk", "attention_residual", "attention_score",
+    "attn_res_prefix", "barrier", "block_sparse_attention", "broadcast", "cache", "cache_load", "cache_store",
+    "cache_transfer", "cast", "causal_conv", "causal_conv1d_fn", "collective", "collectives",
+    "compressed_attention", "compute", "confidence", "constant", "contiguous_tensor_move", "conv", "conv1d",
+    "conv2d", "conv3d", "copy", "custom", "custom_collective", "dcp", "dcp_attention",
+    "dcp_logsumexp_attention_update", "dense", "dequant_swiglu_quant", "dequantize", "diffusion",
+    "down_projection", "draft", "dsa", "dsa_sparse_mla", "eagle_ffn", "elementwise", "embedding",
+    "engram_apply", "engram_broadcast", "engram_gather", "engram_ids", "engram_quarot_inverse_rotation",
+    "engram_query", "engram_rh2d", "event", "exp", "ffn", "fill", "flash_mla", "gate_projection",
+    "gate_up_projection", "gated_rmsnorm", "gather", "gather_d", "gdn", "gdn_gating", "gdn_output",
+    "gdn_prepare", "gdn_recurrent", "gdn_state", "geglu", "gelu", "gelu_tanh", "gemm", "gemma_rmsnorm", "gqa",
+    "graph", "grouped_gemm", "grouped_matmul_swiglu_quant", "grouped_moe", "hccl_boundary", "hccl_local",
+    "head", "histogram", "hyper_connections", "index_pool", "index_projection", "index_select", "indexer",
+    "indexer_quant_cache", "indexer_slot_manage", "inplace_partial_rotary_mul", "iteration_input", "kda",
+    "kda_prefill", "kda_recurrent", "key_pool", "kv_cache_write", "kv_compress", "kv_compress_epilog",
+    "kv_offload_d2h", "kv_offload_exchange", "kv_offload_h2d", "launch", "laurel", "layernorm",
+    "lightning_indexer", "linear", "linear_attention", "lm_head", "logits", "mamba", "matmul",
+    "matmul_reduce_scatter", "matrix", "mc2", "mc2_combine", "mc2_protocol", "mc2_transport", "megamoe",
+    "memory", "memory_gate", "mhc", "minimax_indexer", "mla", "mla_attention", "mla_decode", "mla_prolog",
+    "mla_prolog_composite", "mlp", "moe", "moe_align", "moe_block", "moe_combine", "moe_dispatch", "moe_ffn",
+    "moe_gating_softmax_qwen", "moe_gating_topk", "moe_gating_topk_hash", "moe_gemm", "moe_group_list",
+    "moe_grouped_gemm", "moe_init_routing", "moe_routed", "moe_routing", "moe_transport",
+    "moe_unpermute_finalize", "mqsmla", "mqsmla_attention", "mqsmla_decode", "mul", "multiply",
+    "mx_quant_matrix", "native_fusion", "no_op", "noop", "norm", "norm_activation", "norm_gate", "norm_quant",
+    "norm_rope_concat", "normalization", "o_projection", "offload", "other", "output_projection", "p2p",
+    "p2p_send_recv", "pad", "paged_attention", "paged_mla", "paged_mla_attention",
+    "paired_mla_attention_analytic", "pcp_sparse_mla_prefill", "permute", "permute_view", "ple",
+    "ple_projection", "pooled_indexer", "pp_p2p", "prefetch", "prefix_sum", "projection", "projector", "qf",
+    "qkv_preprocess", "qkv_projection", "quant_four_over_six_a5", "quant_matmul", "quantize", "recover_ssm",
+    "recover_ssm_commit", "recurrent", "recurrent_local", "recurrent_output", "recurrent_scan",
+    "recurrent_vector", "recv", "reduce", "reduce_scatter", "rejection_sampler", "release", "relu", "reshape",
+    "residual_add", "residual_norm", "rewrite_fused", "rmsnorm", "rmsnorm_quant", "rotary",
+    "rotary_embedding", "router", "routing", "sampling", "scatter", "send", "send_recv", "sharedkv",
+    "short_convolution", "sibling_projection", "sigmoid", "silu", "silu_mul", "situ", "situ_mx_quant",
+    "situ_quantize", "situglu", "slice", "slice_view", "softmax", "sp_allgather", "sp_reduce_scatter",
+    "sparse_attention", "sparse_index_remap", "sparse_indexer", "spec_verify", "speculative_acceptance",
+    "split", "ssm", "ssm_state_commit", "state_gather", "state_publish", "state_scatter", "state_transfer",
+    "super_kernel", "swiglu", "swiglu_clamped", "swiglu_quant", "swiglu_quantize", "swigluoai", "swiglustep",
+    "sync", "tanh", "tensor_copy", "tensor_fill", "tensor_materialization", "tensor_move", "tensor_select",
+    "tensor_view", "token_commit", "topk", "tp_all_reduce", "tp_allgather", "tp_allreduce",
+    "tp_reduce_scatter", "transfer", "transport", "transpose", "transpose_view", "triangular_solve", "triton",
+    "unknown", "unpad", "vector", "view", "view_copy", "view_reshape", "vision", "vision_merge",
+    "vision_patch_embed", "vision_projector", "vocab_logits", "wait", "zero_fill",
+]
 CommQuantMode = Literal["", "none", "off", "int8", "fp8", "fp8_e4m3", "mxfp8", "per_token_int8", "per_token", "dynamic_int8", "0", "1", "2", "3", "routed_expert"]
 CommStage = Literal["dispatch", "combine", "intra_dispatch", "inter_relay", "intra_relay", "intra_return", "inter_return", "intra", "inter", "gather", "scatter", "reduce", "fused_dispatch_ffn_combine", "mc2_gemm", "intra_gather", "intra_fanout"]
 CommitPolicy = Literal["commit", "commit_boundary", "commit_plan", "state_publish", "accepted_prefix", "accepted_only", "last_accepted", "inplace_per_query_checkpoint", "compact_record", "publish", "none"]
@@ -110,7 +169,19 @@ NgramSpeculator = Literal["NgramGPUSpeculator", "NgramHostSpeculator"]
 NormKind = Literal["layernorm", "rmsnorm", "gated_rmsnorm", "layer_norm", "rms_norm", "none", "0", "1", "2", "3"]
 Normalization = Literal["inverse_sqrt_width", "l1", "l2", "softmax", "none"]
 NumericFormat = Literal["none", "auto", "bf16", "fp16", "fp32", "float16", "float32", "bfloat16", "fp64", "hf32", "fp4", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_e8m0", "fp4_e2m1", "mxfp4", "mxfp8", "hifloat8", "hif8", "int4", "int8", "int16", "int32", "int64", "uint8", "uint64", "bool", "e8m0", "ue8m0", "nvfp4"]
-OperandLayoutKind = Literal["contiguous", "strided", "view", "semantic", "physical", "dense", "packed", "ND", "NZ"]
+OperandLayoutKind = Literal[
+    "contiguous", "strided", "view", "semantic", "physical", "dense", "packed",
+    "ND", "NZ", "nz", "nd", "fractal", "fractal_nz", "FRACTAL_NZ", "FRACTAL_ZN",
+    "TND", "tnd", "BNSD", "bnsd", "BSND", "bsnd", "NBSD", "PA_BSND", "pa_bsnd",
+    "PA_BBND", "pa_bbnd", "PA_ND", "PA_NZ", "pa_nz", "PA_NZ_SCALE",
+    "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP", "N2TGD",
+    "RowMajor", "ColumnMajor", "row_major", "column_major", "col_major", "rowmajor", "columnmajor",
+    "paged", "paged_kv", "flat", "packed_row", "packed_subbyte", "opaque",
+    "expert_grouped", "packed_int8_bf16_rope_fp32_scale", "packed_k_plus_scale_suffix", "k_only",
+    "NCHW", "NHWC", "NCDHW", "NDCWH", "NCDWH", "NDHWC", "BNSD_BSND", "NCL",
+    "BSH", "bsh", "SBH", "BHSD", "BSND_BNSD",
+    "TN", "TND/PA_BBND", "INT4PACK", "int4pack", "MXFP8", "mxfp8", "MXFP4", "mxfp4",
+]
 PatchEmbedKind = Literal["conv2d", "conv3d", "linear"]
 PointwiseFormula = Literal["beta*tanh(gate/beta)*sigmoid(gate)*clipped_up", "dynamic_block32_e4m3_e8m0", "dynamic_per_row_symmetric_int8_fp32"]
 PrecisionResolutionReason = Literal["fp8_unavailable", "fp4_unavailable", "explicit_compute_identity", "generic_fp8_dequant", "native_fp4_mmad"]
@@ -140,6 +211,7 @@ StorageMode = Literal["device_bf16", "device_int8", "host_bf16", "host_int8", "h
 StructureBlock = Literal["attention", "ffn", "embedding", "head", "vision", "diffusion", "norm", "recurrent", "linear", "moe", "body", "residual"]
 StructureKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "attn_res_prefix", "compressed_attention", "dsa", "gdn", "kda", "mhc", "mla", "moe", "norm_gate", "pooled_indexer", "qkv_preprocess"]
 StructureRole = Literal["body", "residual", "attn_res_prefix_point", "kda_recurrent", "gdn_recurrent", "mla_prolog", "situ_quant", "attention", "ffn", "norm", "query", "key", "value", "output", "embedding", "compressor", "gated_rmsnorm", "gdn_chunk", "grouped_gate_up_act", "grouped_gate_up_activation_quant", "grouped_gate_up_situ_quant", "hc_post", "hc_pre", "kda_chunk", "key_pool", "lightning_indexer", "pool_key_indexer", "qkv_norm_rope", "quant_lightning_indexer", "router_selection"]
+QuantRole = KernelFamily | StructureRole | Literal["", "none", "dense"]
 TensorLayout = Literal["ND", "NZ", "FRACTAL_NZ", "FRACTAL_ZN", "TND", "BNSD", "BSND", "NBSD", "PA_BSND", "PA_BBND", "PA_ND", "PA_NZ", "RowMajor", "ColumnMajor", "row_major", "column_major", "col_major", "contiguous", "paged", "expert_grouped", "packed_int8_bf16_rope_fp32_scale", "packed_k_plus_scale_suffix", "k_only", "NCHW", "NHWC", "NCDHW", "NDCWH", "NCDWH", "NDHWC", "BNSD_BSND", "NCL", "BSH", "SBH", "BHSD", "BSND_BNSD", "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP", "N2TGD"]
 TileLangCubeEpilogue = Literal["fixpipe", "vector", "identity", "none", "l0c_to_ub"]
 TileLangDispatchMode = Literal["eager", "aclgraph_full", "aclgraph_piecewise", "captured", "host", "device", "none"]
@@ -419,9 +491,14 @@ def parse_numeric_format(raw: str) -> NumericFormat:
     tokens: tuple[NumericFormat, ...] = get_args(NumericFormat)
     return _parse(raw, tokens, "numeric_format")
 
+def is_operand_layout_kind(raw: str) -> TypeGuard[OperandLayoutKind]:
+    return raw in _OPERAND_LAYOUT_KIND_MAP
+
+
 def parse_operand_layout_kind(raw: str) -> OperandLayoutKind:
-    tokens: tuple[OperandLayoutKind, ...] = get_args(OperandLayoutKind)
-    return _parse(raw, tokens, "operand_layout_kind")
+    if raw in _OPERAND_LAYOUT_KIND_MAP:
+        return _OPERAND_LAYOUT_KIND_MAP[raw]
+    raise ModelingError(f"invalid_operand_layout_kind:{raw!r}")
 
 def parse_patch_embed_kind(raw: str) -> PatchEmbedKind:
     tokens: tuple[PatchEmbedKind, ...] = get_args(PatchEmbedKind)
@@ -594,3 +671,50 @@ def parse_weight_representation(raw: str) -> WeightRepresentation:
 def parse_fusion_role(raw: str) -> FusionRole:
     tokens: tuple[FusionRole, ...] = get_args(FusionRole)
     return _parse(raw, tokens, "fusion_role")
+
+
+_KERNEL_FAMILY_MAP: Mapping[str, KernelFamily] = MappingProxyType({token: token for token in get_args(KernelFamily)})
+_QUANT_ROLE_TOKENS: tuple[QuantRole, ...] = (*get_args(KernelFamily), *get_args(StructureRole), "", "none", "dense")
+_QUANT_ROLE_MAP: Mapping[str, QuantRole] = MappingProxyType({token: token for token in _QUANT_ROLE_TOKENS})
+_STEP_PHASE_MAP: Mapping[str, StepPhase] = MappingProxyType({token: token for token in get_args(StepPhase)})
+_EXECUTION_PHASE_TOKENS: tuple[ExecutionPhase, ...] = (*get_args(StepPhase), *get_args(Phase))
+_EXECUTION_PHASE_MAP: Mapping[str, ExecutionPhase] = MappingProxyType({token: token for token in _EXECUTION_PHASE_TOKENS})
+_DEPLOYMENT_ROLE_MAP: Mapping[str, DeploymentRole] = MappingProxyType({token: token for token in get_args(DeploymentRole)})
+_PCP_LANE_POLICY_MAP: Mapping[str, PcpLanePolicy] = MappingProxyType({token: token for token in get_args(PcpLanePolicy)})
+_OPERAND_LAYOUT_KIND_MAP: Mapping[str, OperandLayoutKind] = MappingProxyType({token: token for token in get_args(OperandLayoutKind)})
+
+
+def parse_kernel_family(raw: str) -> KernelFamily:
+    if raw in _KERNEL_FAMILY_MAP:
+        return _KERNEL_FAMILY_MAP[raw]
+    raise ModelingError(f"invalid_kernel_family:{raw!r}")
+
+
+def parse_quant_role(raw: str) -> QuantRole:
+    if raw in _QUANT_ROLE_MAP:
+        return _QUANT_ROLE_MAP[raw]
+    raise ModelingError(f"invalid_quant_role:{raw!r}")
+
+
+def parse_step_phase(raw: str) -> StepPhase:
+    if raw in _STEP_PHASE_MAP:
+        return _STEP_PHASE_MAP[raw]
+    raise ModelingError(f"invalid_step_phase:{raw!r}")
+
+
+def parse_execution_phase(raw: str) -> ExecutionPhase:
+    if raw in _EXECUTION_PHASE_MAP:
+        return _EXECUTION_PHASE_MAP[raw]
+    raise ModelingError(f"invalid_execution_phase:{raw!r}")
+
+
+def parse_deployment_role(raw: str) -> DeploymentRole:
+    if raw in _DEPLOYMENT_ROLE_MAP:
+        return _DEPLOYMENT_ROLE_MAP[raw]
+    raise ModelingError(f"invalid_deployment_role:{raw!r}")
+
+
+def parse_pcp_lane_policy(raw: str) -> PcpLanePolicy:
+    if raw in _PCP_LANE_POLICY_MAP:
+        return _PCP_LANE_POLICY_MAP[raw]
+    raise ModelingError(f"pcp_lane_policy_unsupported:{raw}")

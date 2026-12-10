@@ -224,6 +224,12 @@ FUSED_MC2_DISABLED = 0
 FUSED_MC2_DISPATCH_FFN_COMBINE = 1
 FUSED_MC2_MEGAMOE_ROUTED = 2
 FUSED_MC2_MEGAMOE_SHARED = 3
+NGP18_REASON = "NGP#18:a5_w8a8_dynamic_megamoe_level3_unsupported"
+SP_MOE_PIPELINE_REASON = "MX-03:sequence_parallel_moe_pipeline_unsupported"
+_W8A8_DYNAMIC_RECIPES = frozenset({"w8a8", "w8a8_dynamic", "w8a8_int8", "w8a8c8"})
+_MEGAMOE_EP_LIMIT = 64
+_MEGAMOE_TOP_K_LIMIT = 16
+_MEGAMOE_WIDTH_ALIGNMENT = 32
 SUPPORTED_FUSED_MC2_LEVELS = frozenset({
     FUSED_MC2_DISABLED,
     FUSED_MC2_DISPATCH_FFN_COMBINE,
@@ -243,6 +249,29 @@ def _normalize_arch_family(raw_arch: str) -> str:
     return ""
 
 
+def a5_w8a8_dynamic_level3(arch: str, level: int, quantization: str) -> bool:
+    return (
+        _normalize_arch_family(arch) == "a5" and level == FUSED_MC2_MEGAMOE_SHARED
+        and quantization.strip().lower() in _W8A8_DYNAMIC_RECIPES
+    )
+
+
+def flashcomm1_pipeline_supported(pp: int, moe: bool, *, kda_with_hyper_connections: bool) -> bool:
+    """Follow the dense SP patch and the GLM5Next MoE caller's PP guard."""
+    return pp == 1 or (moe and not kda_with_hyper_connections)
+
+
+def megamoe_routed_geometry_supported(model: ModelSpec, ep: int) -> bool:
+    return (
+        1 < ep <= _MEGAMOE_EP_LIMIT
+        and model.num_experts > 0 and model.num_experts % ep == 0
+        and 1 <= model.top_k <= _MEGAMOE_TOP_K_LIMIT
+        and model.moe_intermediate_size > 0
+        and model.hidden_size % _MEGAMOE_WIDTH_ALIGNMENT == 0
+        and model.moe_intermediate_size % _MEGAMOE_WIDTH_ALIGNMENT == 0
+    )
+
+
 def _model_is_latent_moe(model: ModelSpec) -> bool:
     """Literal upstream ``routed_expert_hidden_size is not None`` + latent check."""
     for name, value in reversed(model.catalog_facts):
@@ -258,12 +287,10 @@ def _model_is_latent_moe(model: ModelSpec) -> bool:
 
 
 def _shared_expert_fusion_block_reason(
-    arch_norm: str, model: ModelSpec, *, tp: int = 1, enable_shared_expert_dp: bool = False,
+    model: ModelSpec, *, tp: int = 1, enable_shared_expert_dp: bool = False,
 ) -> str:
     """Upstream ``ascend_config.py:1118-1145`` & ``shared_experts.py:216-253`` guards."""
     del tp, enable_shared_expert_dp
-    if arch_norm and arch_norm != "a5":
-        return f"requires_a5_arch35:{arch_norm}"
     if _model_is_latent_moe(model):
         return "latent_moe_routed_expert_hidden_size"
     moe_plans = [
@@ -339,11 +366,13 @@ def resolve_moe_route_policy(
             effective_level = FUSED_MC2_DISABLED
             disabled_reason = "megamoe_unsupported_on_a2"
     elif raw_level == FUSED_MC2_MEGAMOE_SHARED:
-        if arch_norm and arch_norm != "a5":
+        if arch_norm == "a2":
             if strict_level3:
-                raise ModelingError(f"enable_fused_mc2_level3_requires_a5:{arch_norm}")
-            effective_level = FUSED_MC2_MEGAMOE_ROUTED if arch_norm == "a3" else FUSED_MC2_DISABLED
-            disabled_reason = f"requires_a5_arch35:{arch_norm}"
+                raise ModelingError("enable_fused_mc2_level3_requires_a3_or_a5")
+            effective_level = FUSED_MC2_DISABLED
+            disabled_reason = "megamoe_shared_unsupported_on_a2"
+        elif model.quant.present and a5_w8a8_dynamic_level3(arch_norm, raw_level, model.quant.value.name):
+            raise ModelingError(NGP18_REASON)
         elif _model_is_latent_moe(model):
             if strict_level3:
                 raise ModelingError("enable_fused_mc2_level3_unsupported_latent_moe")
@@ -351,7 +380,7 @@ def resolve_moe_route_policy(
             disabled_reason = "latent_moe_routed_expert_hidden_size"
         else:
             block_reason = _shared_expert_fusion_block_reason(
-                arch_norm, model, tp=tp, enable_shared_expert_dp=enable_shared_expert_dp,
+                model, tp=tp, enable_shared_expert_dp=enable_shared_expert_dp,
             )
             if block_reason:
                 effective_level = FUSED_MC2_MEGAMOE_ROUTED

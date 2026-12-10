@@ -13,6 +13,7 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
@@ -28,17 +29,19 @@ from mindie_agent.sim.prediction.values.typed import produced_values
 from mindie_agent.sim.prediction.values.uses import producer_input_values
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
 @pytest.mark.parametrize(
     ("model", "options", "group_width", "axis"),
     [
-        ("qwen3.5-27b", {"tp": 4, "sp": True}, 4, "tp"),
-        ("qwen3.5-27b", {"tp": 8, "sp": True}, 8, "tp"),
+        ("qwen3.5-27b", {"tp": 4, "sp": True, "language_model_only": True}, 4, "tp"),
+        ("qwen3.5-27b", {"tp": 8, "sp": True, "language_model_only": True}, 8, "tp"),
         ("deepseek-v3.2", {"tp": 8, "ep": 8, "layers": 4, "quant": "fp8"}, 8, "tp"),
         ("qwen3-30b-a3b", {"dp": 2, "tp": 2, "ep": 4}, 2, "tp"),
-        ("kimi-k2.5", {"tp": 8, "ep": 8, "layers": 4}, 8, "tp"),
+        ("kimi-k2.5", {"tp": 8, "ep": 8, "layers": 4, "quant": "bf16", "language_model_only": True}, 8, "tp"),
         (
             "qwen3-32b",
             {"tp": 1, "dp": 4, "linear_sharding": LinearShardingPlan((("dense_mlp", 4),))},
@@ -50,10 +53,10 @@ pytestmark = pytest.mark.tier0
 def test_a5_model_step_counts_collective_buffers_and_wire_bytes(model, options, group_width, axis):
     case = compose_case(
         model, "Ascend950DT_9582",
-        options={"layers": 1, "prompt_tokens": 16, "output_tokens": 2, **options},
+        options={"admission_mode": _PROBE, "layers": 1, "prompt_tokens": 16, "output_tokens": 2, **options},
     )
     spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", context=16, scope="model")
+    step = StepRequest("decode", context=16, scope="model", admission_mode=_PROBE)
     env = spine.resolve_environment(step)
     invocation = spine.resolve_invocation(step, environment=env)
     plan = spine.compile_physical_plan(invocation.program, invocation)
@@ -104,11 +107,11 @@ def test_a5_model_step_counts_collective_buffers_and_wire_bytes(model, options, 
 def test_a3_quantized_ep_dispatch_publishes_the_expert_scale_port():
     case = compose_case(
         "qwen3-next-80b-a3b", "Ascend910B4",
-        options={"tp": 2, "dp": 2, "ep": 4, "layers": 1, "quant": "w8a8",
+        options={"admission_mode": _PROBE, "tp": 2, "dp": 2, "ep": 4, "layers": 1, "quant": "w8a8",
                  "prompt_tokens": 16, "output_tokens": 2, "moe_comm_mode": "alltoall"},
     )
     spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", context=16, scope="model")
+    step = StepRequest("decode", context=16, scope="model", admission_mode=_PROBE)
     env = spine.resolve_environment(step)
     invocation = spine.resolve_invocation(step, environment=env)
     plan = spine.compile_physical_plan(invocation.program, invocation)
@@ -116,7 +119,8 @@ def test_a3_quantized_ep_dispatch_publishes_the_expert_scale_port():
     evaluated = {kernel.occurrence_key: kernel for kernel in receipt.kernels}
     for _, ops in plan.kernels_by_rank:
         by_id = {op.occurrence_key[-1]: op for op in ops}
-        expert, = (op for op in ops if op.occurrence_key[-1].endswith(".expert_up"))
+        expert, = (op for op in ops if op.occurrence_key[-1].endswith(".expert_down.quantize"))
+        assert expert.abi_binding.abi_id == "aclnnGroupedMatmulSwigluQuant"
         scale, = (port for port in expert.input_ports if port.port_name == "activation_scales")
         dispatch = by_id[scale.producer_op_id]
         assert dispatch.abi_binding.abi_id == "hcom_alltoall"
@@ -129,7 +133,7 @@ def test_a3_quantized_ep_dispatch_publishes_the_expert_scale_port():
 
 
 def test_packed_dispatch_overlap_preserves_the_scale_value_through_reorder():
-    case = compose_case("qwen3-next-80b-a3b", "Ascend910B4", options={"layers": 1})
+    case = compose_case("qwen3-next-80b-a3b", "Ascend910B4", options={"layers": 1, "admission_mode": _PROBE})
     layer, = case.model.layer_plans
     ops, tail, overlap, _, reorder = plain_dispatch(
         prefix="s0.l0", plan=layer, stage=0, requests=(), deps=("s0.l0.pack.quantize",),
@@ -156,7 +160,10 @@ def test_packed_dispatch_overlap_preserves_the_scale_value_through_reorder():
 
 
 def test_unquantized_fullmesh_drops_plain_dispatch_scales():
-    case = compose_case("kimi-k2.5", "Ascend950DT_9582", options={"layers": 4, "tp": 8, "ep": 8})
+    case = compose_case(
+        "kimi-k2.5", "Ascend950DT_9582",
+        options={"layers": 4, "tp": 8, "ep": 8, "quant": "bf16", "language_model_only": True, "admission_mode": _PROBE},
+    )
     layer = next(layer for layer in case.model.layer_plans if layer.num_experts)
     prefix = f"s0.l{layer.index}"
     dispatch_ops, *_ = plain_dispatch(

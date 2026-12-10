@@ -38,14 +38,24 @@ from typing import (
     TypeAlias,
     TypeGuard,
     TypeVar,
+    get_args,
     runtime_checkable,
 )
 
+from mindie_agent.contracts.abi_invocation import L1_BACKEND_KINDS, L1BackendKind
 from mindie_agent.contracts.abi_registry.symbols import CANN_API_BACKEND, AbiLaunchPath
 from mindie_agent.contracts.calibration_custody import CalibrationReceipt as CalibrationReceipt
 from mindie_agent.contracts.cann_abi import CannVersionSpec as CannVersionSpec
 from mindie_agent.contracts.ir.types import LinkTier
 from mindie_agent.contracts.ir.types import MeshAxis as MeshAxis
+from mindie_agent.contracts.stage_e_admission import (
+    AdmissionCommitment,
+    CertificationScope,
+    FiveTupleKey,
+    ProvenanceTier,
+    SimulationAdmissionMode,
+    is_valid_nonzero_sha256,
+)
 
 from .total_values import (
     EMPTY_SLOT,
@@ -66,6 +76,29 @@ class ModelingError(ValueError):
     def __init__(self, reason: str) -> None:
         super().__init__(str(reason))
         self.reason = str(reason)
+
+
+def _validate_admission_commitment(
+    mode: SimulationAdmissionMode, tier: ProvenanceTier, key: Slot[FiveTupleKey],
+    scope_sha256: str, ledger_sha256: str,
+) -> None:
+    if not isinstance(mode, SimulationAdmissionMode) or not isinstance(tier, ProvenanceTier):
+        raise ModelingError("invalid_executable_admission_classification")
+    if tier == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ModelingError("diagnostic_unsealed_executable_commitment")
+    identity = key.value if key.present else None
+    if identity is not None and not isinstance(identity, FiveTupleKey):
+        raise ModelingError("invalid_executable_five_tuple_key")
+    if mode == SimulationAdmissionMode.CERTIFIED_SHIPPING or tier == ProvenanceTier.SEALED_SIMULATION:
+        AdmissionCommitment(mode, tier, identity, scope_sha256, ledger_sha256)
+        return
+    if scope_sha256 != "" and (
+        not is_valid_nonzero_sha256(scope_sha256)
+        or (identity is not None and scope_sha256 != identity.scope.scope_sha256())
+    ):
+        raise ModelingError("invalid_executable_admission_scope_sha256")
+    if ledger_sha256 != "" and not is_valid_nonzero_sha256(ledger_sha256):
+        raise ModelingError("invalid_executable_admission_ledger_sha256")
 
 
 class CanonicalValueEncoder(Protocol):
@@ -145,6 +178,19 @@ class BatchGeometry:
 _Label = TypeVar("_Label", bound=str)
 
 
+def normalize_provider_names(providers: Iterable[object]) -> tuple[str, ...]:
+    """Canonicalize optional provider package names."""
+    if isinstance(providers, (str, bytes)):
+        raise ModelingError("installed_providers_requires_collection")
+    names: set[str] = set()
+    for provider in providers:
+        if not isinstance(provider, str):
+            raise ModelingError("installed_providers_requires_strings")
+        if name := provider.strip():
+            names.add(name)
+    return tuple(sorted(names))
+
+
 @dataclass(frozen=True, slots=True, init=False, eq=False, repr=False)
 class SortedLabels(tuple[_Label, ...]):
     """Canonical tuple with set operations used by existing stack and leaf consumers."""
@@ -195,6 +241,10 @@ def domain_id_text(slot: Slot[ValidatedDomainId], default: str = "") -> str:
 @dataclass(frozen=True, slots=True)
 class NodeId(ValidatedDomainId):
     """Validated NodeId identity."""
+
+
+def state_input_node_id(publication: str) -> NodeId:
+    return NodeId(f"state_input.{publication.encode('utf-8').hex()}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +384,15 @@ class BitAffineIndexMap:
         ):
             raise ModelingError(f"bit_affine_coordinates_out_of_bounds:{coords}")
         return self.base_offset_bits + sum(coord * stride for coord, stride in zip(coords, self.stride_bits, strict=True))
+
+    @staticmethod
+    def dense_strides(shape: tuple[int, ...], elem_bits: int) -> tuple[int, ...]:
+        strides = []
+        step = elem_bits
+        for extent in reversed(shape):
+            strides.append(step)
+            step *= extent
+        return tuple(reversed(strides))
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -563,6 +622,8 @@ class _CanonicalEncoder:
         if self._is_known_record(value):
             return self._record(value, identity)
         match value:
+            case FiveTupleKey() | CertificationScope():
+                return self._admission_record(value)
             case Enum():
                 enum_cls = type(value)
                 member_value: object = value.value
@@ -610,6 +671,19 @@ class _CanonicalEncoder:
 
     def _mapping(self, value: Mapping[object, object]) -> JsonObject:
         return {"$map": [[key, self(value[key])] for key in _mapping_keys(value)]}
+
+    def _admission_record(self, value: FiveTupleKey | CertificationScope) -> JsonObject:
+        fields = value.canonical_dict()
+        if isinstance(value, FiveTupleKey):
+            fields["scope"] = value.scope
+        else:
+            fields.update(feature_flags=value.feature_flags, batch_range=value.batch_range,
+                          context_len_range=value.context_len_range, decode_len_range=value.decode_len_range,
+                          prefill_len_range=value.prefill_len_range)
+        raw = {key: self(item) for key, item in fields.items()}
+        cls = type(value)
+        names = self._field_order(cls, raw)
+        return {"$type": f"{cls.__module__}.{cls.__qualname__}", "fields": [[key, raw[key]] for key in names]}
 
     def _record(self, value: CanonicalRecord, identity: int) -> JsonObject:
         raw = value.canonical_fields(self)
@@ -1067,6 +1141,7 @@ class DTypeCode(StrEnum):
     FP32 = "fp32"
     FP16 = "fp16"
     BF16 = "bf16"
+    HF32 = "hf32"
     FP8_E4M3 = "fp8_e4m3"
     FP8_E5M2 = "fp8_e5m2"
     FP8_E8M0 = "fp8_e8m0"
@@ -1080,6 +1155,121 @@ class DTypeCode(StrEnum):
     INT64 = "int64"
     UINT8 = "uint8"
     BOOL = "bool"
+
+
+_DTYPE_CODE_ALIASES: Mapping[str, DTypeCode] = MappingProxyType({
+    **{member.value: member for member in DTypeCode},
+    "bfloat16": DTypeCode.BF16,
+    "float16": DTypeCode.FP16,
+    "float32": DTypeCode.FP32,
+    "fp8": DTypeCode.FP8_E4M3,
+    "fp8_e4m3fn": DTypeCode.FP8_E4M3,
+    "float8_e4m3": DTypeCode.FP8_E4M3,
+    "float8_e4m3fn": DTypeCode.FP8_E4M3,
+    "float8_e5m2": DTypeCode.FP8_E5M2,
+    "e8m0": DTypeCode.FP8_E8M0,
+    "ue8m0": DTypeCode.FP8_E8M0,
+    "hif8": DTypeCode.HIFLOAT8,
+    "mx_fp8": DTypeCode.MXFP8,
+    "mxfp8_e4m3": DTypeCode.MXFP8,
+    "fp4": DTypeCode.FP4_E2M1,
+    "mx_fp4": DTypeCode.MXFP4,
+    "mxfp4_e2m1": DTypeCode.MXFP4,
+})
+
+
+def parse_dtype_code(raw: str | DTypeCode) -> DTypeCode:
+    """Parse a canonical dtype token or alias into ``DTypeCode`` (fail-closed)."""
+    if isinstance(raw, DTypeCode):
+        return raw
+    if not isinstance(raw, str):
+        raise ModelingError(f"invalid_dtype_code:{raw!r}")
+    token = raw.strip().lower()
+    if token not in _DTYPE_CODE_ALIASES:
+        raise ModelingError(f"invalid_dtype_code:{raw!r}")
+    return _DTYPE_CODE_ALIASES[token]
+
+
+def parse_optional_dtype_code(raw: str | DTypeCode) -> DTypeCode | Literal[""]:
+    """Parse an optional dtype token into ``DTypeCode`` or empty string ``""``."""
+    if isinstance(raw, DTypeCode):
+        return raw
+    if not isinstance(raw, str):
+        raise ModelingError(f"invalid_dtype_code:{raw!r}")
+    if not raw.strip():
+        return ""
+    return parse_dtype_code(raw)
+
+
+WeightFormat = Literal[
+    "bf16",
+    "fp16",
+    "fp32",
+    "hf32",
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e4m3fn",
+    "fp8_e5m2",
+    "fp8_block128",
+    "hifloat8",
+    "mxfp8",
+    "mxfp8_e4m3",
+    "mxfp4",
+    "mxfp4_e2m1",
+    "fp4",
+    "fp4_e2m1",
+    "nvfp4",
+    "int8",
+    "int4",
+    "int4_pack",
+    "int32",
+    "w8a8",
+    "w8a8_dynamic",
+    "w8a8_static",
+    "w8a16",
+    "w4a8",
+    "w4a8_dynamic",
+    "w4a8_modelslim",
+    "w4a8_mxfp",
+    "w4a8_mxfp4",
+    "w4a16",
+]
+
+_WEIGHT_FORMAT_MEMBERS: tuple[WeightFormat, ...] = get_args(WeightFormat)
+_WEIGHT_FORMAT_SET: frozenset[str] = frozenset(_WEIGHT_FORMAT_MEMBERS)
+_WEIGHT_FORMAT_ALIASES: Mapping[str, WeightFormat] = MappingProxyType({
+    **{member: member for member in _WEIGHT_FORMAT_MEMBERS},
+    "bfloat16": "bf16",
+    "float16": "fp16",
+    "float32": "fp32",
+    "hif8": "hifloat8",
+    "mx_fp8": "mxfp8",
+    "mx_fp4": "mxfp4",
+    "int4_weight": "int4",
+})
+
+
+def parse_weight_format(raw: str | DTypeCode) -> WeightFormat:
+    """Parse a checkpoint or post-load weight format token into ``WeightFormat``."""
+    if isinstance(raw, DTypeCode):
+        token = raw.value
+    elif isinstance(raw, str):
+        token = raw.strip().lower().replace("-", "_")
+    else:
+        raise ModelingError(f"invalid_weight_format:{raw!r}")
+    if token not in _WEIGHT_FORMAT_ALIASES:
+        raise ModelingError(f"invalid_weight_format:{raw!r}")
+    return _WEIGHT_FORMAT_ALIASES[token]
+
+
+def _require_dtype_code(value: object, field_name: str) -> None:
+    if not isinstance(value, DTypeCode):
+        raise ModelingError(f"{field_name}_requires_dtype_code:{value!r}")
+
+
+def _require_optional_dtype_code(value: object, field_name: str) -> None:
+    if not (isinstance(value, DTypeCode) or (type(value) is str and value == "")):
+        raise ModelingError(f"{field_name}_requires_optional_dtype_code:{value!r}")
 
 
 OccurrenceKey = tuple[int, int, int, str]
@@ -1166,6 +1356,7 @@ class DispatchEnvelopeSpec:
     aiv_first_issue_ms: float = field(default=0.0, kw_only=True)
     stars_queue_depth: int = field(default=64, kw_only=True)
     graph_task_update_ms: float = field(default=0.0, kw_only=True)
+    graph_task_issue_ms: float = field(default=0.0, kw_only=True)
     aicpu_launch_floor_ms: float = field(default=0.0, kw_only=True)
     task_queue_level: Literal[0, 1, 2] = field(default=2, kw_only=True)
     provenance: str = field(default="unmeasured", kw_only=True)
@@ -1215,6 +1406,7 @@ class DispatchEnvelopeSpec:
             "aiv_min_block_floor_ms": encode(self.aiv_min_block_floor_ms),
             "clock_period_ms": encode(self.clock_period_ms),
             "graph_task_update_ms": encode(self.graph_task_update_ms),
+            "graph_task_issue_ms": encode(self.graph_task_issue_ms),
             "host_submit_burst_ms": encode(self.host_submit_burst_ms),
             "host_submit_ms": encode(self.host_submit_ms),
             "issue_interval_includes_min_kernel": encode(self.issue_interval_includes_min_kernel),
@@ -1493,7 +1685,7 @@ class DieMicroarchSpec:
     nominal_clock_hz: float = 0.0
     hbm_burst_granule_bytes: int = 128
     simt_ub_carveout_bytes: int = 0
-    native_matrix_dtypes: tuple[str, ...] = ()
+    native_matrix_dtypes: tuple[DTypeCode, ...] = ()
     compute_peak_alias_entries: tuple[ComputePeakAliasEntry, ...] = ()
     pipe_rate_scope_entries: tuple[PipeRateScopeEntry, ...] = ()
     service_mode_role_entries: tuple[ServiceModeRoleEntry, ...] = ()
@@ -1524,6 +1716,8 @@ class DieMicroarchSpec:
         return tuple((entry.pipe.value, entry.rate_per_s) for entry in self.pipe_rate_entries)
 
     def __post_init__(self) -> None:
+        if any(not isinstance(dtype, DTypeCode) for dtype in self.native_matrix_dtypes):
+            raise ModelingError("native_matrix_dtypes_require_dtype_code")
         if self.native_matrix_dtypes != tuple(sorted(set(self.native_matrix_dtypes))):
             raise ModelingError("native_matrix_dtypes_require_sorted_unique_tuple")
         scope_by_pipe = dict(self.pipe_rate_scopes)
@@ -1932,7 +2126,7 @@ class RuntimeEnvSemantics(_RuntimeEnvSemanticsFields):
     def __init__(
         self,
         cann_version: CannVersionSpec,
-        installed_providers: Iterable[str] = ("ascend_custom_ops", CANN_API_BACKEND, "hccl_mc2", "torch_npu", "triton"),
+        installed_providers: Iterable[str] = (),
         hccl_op_expansion_mode: HcclOpExpansionMode = 'AIV',
         hccl_op_expansion_origin: Literal['env_explicit', 'stack_policy', 'arch_default'] = 'arch_default',
         hccl_buffsize_mib: int = 512,
@@ -1947,7 +2141,7 @@ class RuntimeEnvSemantics(_RuntimeEnvSemanticsFields):
         _RuntimeEnvSemanticsFields.__init__(
             self,
             cann_version=cann_version,
-            installed_providers=SortedLabels(installed_providers),
+            installed_providers=SortedLabels(normalize_provider_names(installed_providers)),
             hccl_op_expansion_mode=hccl_op_expansion_mode,
             hccl_op_expansion_origin=hccl_op_expansion_origin,
             hccl_buffsize_mib=hccl_buffsize_mib,
@@ -2383,7 +2577,14 @@ class ResolvedHardwareEnv:
         mode = next((alias for dtype_key, alias in self.cube_peak_aliases if dtype_key == key), key)
         native = self.microarch.value.native_matrix_dtypes if self.microarch.present else ()
         peak = next((rate for dtype_key, rate in self.cube_peaks_tflops if dtype_key == mode), None)
-        if (native and mode not in native) or peak is None:
+        if native:
+            try:
+                supported = parse_dtype_code(mode) in native
+            except ModelingError:
+                supported = False
+        else:
+            supported = True
+        if (not supported) or peak is None:
             raise ValueError(f"native_compute_mode_unsupported:matrix:{dtype}")
         return peak
 
@@ -2489,6 +2690,9 @@ class ResolvedHardwareEnv:
         }
 
 
+_CANN_L1_BACKEND = L1BackendKind(CANN_API_BACKEND)
+
+
 @dataclass(frozen=True, slots=True)
 class _ResolvedAbiCapabilityFields:
     implementation_id: str
@@ -2496,7 +2700,7 @@ class _ResolvedAbiCapabilityFields:
     abi_available: bool
     fallback_reason: Slot[str]
     launch_path: AbiLaunchPath
-    binding_origin: Literal["caller", "stack_policy", "auto_default"]
+    binding_origin: Literal["caller", "stack_policy", "auto_default", "ideal_hardware_primitive"]
     comm_quant_mode: Slot[int]
     fused_mc2_mode: int = 0
     mc2_comm_alg: str = "default"
@@ -2504,10 +2708,12 @@ class _ResolvedAbiCapabilityFields:
     active_feature_flags: SortedLabels[str] = SortedLabels()
     abi_id: str = ""
     abi_verification_basis: Literal[
-        "verified_shipping", "range_inferred_shipping", "proposed_pr", "caller_unverified", "composite_fallback"
+        "verified_shipping", "range_inferred_shipping", "proposed_pr", "caller_unverified", "composite_fallback",
+        "theoretical_hardware_envelope",
     ] = "composite_fallback"
     hccl_expansion_mode: Slot[HcclOpExpansionMode] = Slot()
     device_kernel_expansion: tuple[str, ...] = field(default_factory=tuple)
+    l1_backend: L1BackendKind = _CANN_L1_BACKEND
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -2520,16 +2726,20 @@ class ResolvedAbiCapability(_ResolvedAbiCapabilityFields):
         abi_available: bool,
         fallback_reason: Slot[str],
         launch_path: AbiLaunchPath,
-        binding_origin: Literal['caller', 'stack_policy', 'auto_default'],
+        binding_origin: Literal["caller", "stack_policy", "auto_default", "ideal_hardware_primitive"],
         comm_quant_mode: Slot[int],
         fused_mc2_mode: int = 0,
         mc2_comm_alg: str = 'default',
         upstream_source_ref: str = '',
         active_feature_flags: Iterable[str] = (),
         abi_id: str = '',
-        abi_verification_basis: Literal['verified_shipping', 'range_inferred_shipping', 'proposed_pr', 'caller_unverified', 'composite_fallback'] = 'composite_fallback',
+        abi_verification_basis: Literal[
+            "verified_shipping", "range_inferred_shipping", "proposed_pr", "caller_unverified", "composite_fallback",
+            "theoretical_hardware_envelope",
+        ] = "composite_fallback",
         hccl_expansion_mode: Slot[HcclOpExpansionMode] = EMPTY_SLOT,
         device_kernel_expansion: Iterable[str] = (),
+        l1_backend: L1BackendKind | str = _CANN_L1_BACKEND,
     ) -> None:
         _ResolvedAbiCapabilityFields.__init__(
             self,
@@ -2548,6 +2758,7 @@ class ResolvedAbiCapability(_ResolvedAbiCapabilityFields):
             abi_verification_basis=abi_verification_basis,
             hccl_expansion_mode=hccl_expansion_mode,
             device_kernel_expansion=tuple(device_kernel_expansion),
+            l1_backend=L1BackendKind(l1_backend),
         )
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
@@ -2564,6 +2775,7 @@ class ResolvedAbiCapability(_ResolvedAbiCapabilityFields):
             "fused_mc2_mode": encode(self.fused_mc2_mode),
             "hccl_expansion_mode": encode(self.hccl_expansion_mode),
             "implementation_id": encode(self.implementation_id),
+            "l1_backend": encode(self.l1_backend),
             "launch_path": encode(self.launch_path),
             "mc2_comm_alg": encode(self.mc2_comm_alg),
             "upstream_source_ref": encode(self.upstream_source_ref),
@@ -2584,9 +2796,17 @@ def assert_non_composite_implementation_id(impl_id: str) -> str:
     return impl_id
 
 
-def validate_executable_abi(cap: ResolvedAbiCapability) -> ResolvedAbiCapability:
+def validate_executable_abi(cap: ResolvedAbiCapability, *, allow_ideal: bool = False) -> ResolvedAbiCapability:
     """Admit only a concrete, available ABI binding with a nonblank symbol."""
     impl_id = assert_non_composite_implementation_id(cap.implementation_id)
+    if not isinstance(cap.l1_backend, L1BackendKind) or cap.l1_backend not in L1_BACKEND_KINDS:
+        raise ValueError(f"executable_abi_invalid_l1_backend:{cap.l1_backend!r}:{impl_id}")
+    ideal_origin = cap.binding_origin == "ideal_hardware_primitive"
+    ideal_basis = cap.abi_verification_basis == "theoretical_hardware_envelope"
+    if ideal_origin != ideal_basis:
+        raise ValueError(f"executable_abi_ideal_origin_basis_mismatch:{impl_id}")
+    if ideal_origin and not allow_ideal:
+        raise ValueError(f"executable_abi_ideal_binding_forbidden:{impl_id}")
     if not cap.launch_path:
         raise ValueError(f"executable_abi_launch_path_required:{impl_id}")
     if cap.launch_path == "torch_composite":
@@ -2599,13 +2819,46 @@ def validate_executable_abi(cap: ResolvedAbiCapability) -> ResolvedAbiCapability
 
 
 @dataclass(frozen=True, slots=True)
+class CachePoolRegion:
+    """One cache owner's view of a rank-local slab.
+
+    The byte offset and slab size are expressed per manager block. Multiply
+    them by the coupled block count to get offsets in the allocated slab.
+    """
+
+    producer_key: str
+    backing_id: str
+    offset_bytes_per_pool_block: int
+    block_stride_bytes: int
+    slab_bytes_per_pool_block: int
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "producer_key": self.producer_key,
+            "backing_id": self.backing_id,
+            "offset_bytes_per_pool_block": self.offset_bytes_per_pool_block,
+            "block_stride_bytes": self.block_stride_bytes,
+            "slab_bytes_per_pool_block": self.slab_bytes_per_pool_block,
+        }
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "producer_key": encode(self.producer_key),
+            "backing_id": encode(self.backing_id),
+            "offset_bytes_per_pool_block": encode(self.offset_bytes_per_pool_block),
+            "block_stride_bytes": encode(self.block_stride_bytes),
+            "slab_bytes_per_pool_block": encode(self.slab_bytes_per_pool_block),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class CacheDtypeBinding:
     """Resolved storage formats and residency for a checkpoint's cache planes."""
-    main_kv_dtype: str
-    prefill_kv_handoff_dtype: Slot[str]
-    index_cache_dtype: Slot[str]
-    mamba_ssm_state_dtype: str
-    mamba_conv_state_dtype: str
+    main_kv_dtype: DTypeCode
+    prefill_kv_handoff_dtype: Slot[DTypeCode]
+    index_cache_dtype: Slot[DTypeCode]
+    mamba_ssm_state_dtype: DTypeCode | Literal[""]
+    mamba_conv_state_dtype: DTypeCode | Literal[""]
     gdn_prefill_checkpoint_enabled: bool
     kv_layout: Literal[
         "ND",
@@ -2623,7 +2876,7 @@ class CacheDtypeBinding:
 
 
     kv_block_size_tokens: int = 128
-    index_scale_dtype: Slot[str] = Slot()
+    index_scale_dtype: Slot[DTypeCode] = Slot()
     fa_quant_layer_indices: tuple[int, ...] = ()
     packed_row_bytes_override: int = 0
     kpool_tail_rows: int = 0
@@ -2631,6 +2884,19 @@ class CacheDtypeBinding:
     kvpp_layer_owner_rank: tuple[int, ...] = field(default_factory=tuple)
     kvpp_scratch_slots_per_rank: int = 0
     engram_residency: Literal["none", "hbm", "host_uva", "host_pinned"] = "none"
+    kv_pool_num_blocks: Slot[int] = EMPTY_SLOT
+    kv_pool_regions: tuple[CachePoolRegion, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.main_kv_dtype, "cache_main_kv_dtype")
+        if self.prefill_kv_handoff_dtype.present:
+            _require_dtype_code(self.prefill_kv_handoff_dtype.value, "cache_prefill_kv_handoff_dtype")
+        if self.index_cache_dtype.present:
+            _require_dtype_code(self.index_cache_dtype.value, "cache_index_cache_dtype")
+        _require_optional_dtype_code(self.mamba_ssm_state_dtype, "cache_mamba_ssm_state_dtype")
+        _require_optional_dtype_code(self.mamba_conv_state_dtype, "cache_mamba_conv_state_dtype")
+        if self.index_scale_dtype.present:
+            _require_dtype_code(self.index_scale_dtype.value, "cache_index_scale_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -2651,6 +2917,8 @@ class CacheDtypeBinding:
             "packed_row_bytes_override": encode(self.packed_row_bytes_override),
             "prefill_kv_handoff_dtype": encode(self.prefill_kv_handoff_dtype),
             "static_kv_scale_bytes_per_layer": encode(self.static_kv_scale_bytes_per_layer),
+            "kv_pool_num_blocks": encode(self.kv_pool_num_blocks),
+            "kv_pool_regions": encode(self.kv_pool_regions),
         }
 
 
@@ -2664,8 +2932,8 @@ class PostLoadWeightABI:
     """
 
     role: str                                # e.g. "attn.qkv", "routed_expert", "lm_head", "engram_table"
-    source_format: str                       # e.g. "fp8_block128", "w4a8_modelslim", "w8a8_dynamic", "bf16"
-    resident_format: str                     # post-load format: "mxfp8", "mxfp4", "int8", "int4_pack", "bf16"
+    source_format: WeightFormat              # e.g. "fp8_block128", "w4a8_modelslim", "w8a8_dynamic", "bf16"
+    resident_format: WeightFormat            # post-load format: "mxfp8", "mxfp4", "int8", "int4_pack", "bf16"
     storage_format: Literal["ND", "FRACTAL_NZ", "INT4PACK"]
     nz_m_align: int = 1                      # 16 when FRACTAL_NZ, 1 when ND
     nz_k_align: int = 1                      # C0: 64(4b), 32(1B), 16(2B), 8(4B) when FRACTAL_NZ, else 1
@@ -2677,6 +2945,12 @@ class PostLoadWeightABI:
     scale_pair_padded: bool = False          # True for A5 MX E8M0 (rounds odd K/32 up to even: H1-5-12)
     pdmix_mode: Literal["none", "static_decode_consumer", "dynamic"] = "none"  # H1-5-09: role-based only!
     host_offloaded: bool = False             # True for Engram cpu_offload=True tables
+
+    def __post_init__(self) -> None:
+        if type(self.source_format) is not str or self.source_format not in _WEIGHT_FORMAT_SET:
+            raise ModelingError(f"invalid_post_load_source_format:{self.source_format!r}")
+        if type(self.resident_format) is not str or self.resident_format not in _WEIGHT_FORMAT_SET:
+            raise ModelingError(f"invalid_post_load_resident_format:{self.resident_format!r}")
 
     def physical_matrix_bytes(self, rows: int, cols: int, elem_bits: int) -> tuple[int, int, int]:
         """Return exact (logical_payload_bytes, nz_pad_bytes, aux_scale_bytes)."""
@@ -2723,9 +2997,15 @@ class LayerQuantBinding:
     attn_o_weight: str
     ffn_routed_weight: str
     ffn_shared_weight: str
-    activation_dtype: str
+    activation_dtype: DTypeCode
     quant_origin: Literal["curated_checkpoint", "hf_config", "runtime_override", "stack_default"]
     post_load_weight_abi: Slot[PostLoadWeightABI] = Slot()
+    routed_activation_dtype: Slot[DTypeCode] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.activation_dtype, "layer_quant_activation_dtype")
+        if self.routed_activation_dtype.present:
+            _require_dtype_code(self.routed_activation_dtype.value, "layer_quant_routed_activation_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -2737,6 +3017,7 @@ class LayerQuantBinding:
             "layer_idx": encode(self.layer_idx),
             "post_load_weight_abi": encode(self.post_load_weight_abi),
             "quant_origin": encode(self.quant_origin),
+            "routed_activation_dtype": encode(self.routed_activation_dtype),
         }
 
 

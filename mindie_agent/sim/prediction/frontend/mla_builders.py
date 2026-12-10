@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,7 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     native_fusion_active,
 )
 from mindie_agent.sim.prediction.frontend.mla_indexer_builders import lower_index_path
+from mindie_agent.sim.prediction.frontend.mla_indexer_selection import _without_floating_index_scale
 from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
     _compressor_native_fusion_active,
     _select_mla_lowerings,
@@ -170,7 +172,8 @@ def dense_mla_default(
                        "options": {"dispatch": "source_split_core_v2"}}
         else:
             domain["min_context_tokens"] = {"min": ARCH22_PAGED_MLA_PAGE_TILE}
-            binding = {"implementation": "ascend_paged_mla_decode_arch22"}
+            binding = {"implementation": "ascend_paged_mla_decode_arch22",
+                       "options": {"dispatch": "source_split_core_v2"}}
         lowerings["paged_mla_attention"] = {
             "cases": [{"domain": domain, "binding": binding}],
             "otherwise": "analytical",
@@ -347,6 +350,11 @@ def mla(
             tp_gather=tp_gather, dp_width=dp_width,
             physical_rank=physical_rank,
             explicit_physical_rank=explicit_physical_rank, hierarchy=hierarchy)
+    quant = _without_floating_index_scale(quant)
+    if model.quant.present:
+        model_quant = _without_floating_index_scale(model.quant.value)
+        if model_quant is not model.quant.value:
+            model = replace(model, quant=Slot.of(model_quant))
     b = _MlaBuilder(prefix, plan, stage, views, model, mode)
     hierarchy = _memory_hierarchy(machine, hierarchy=hierarchy)
     b.effective_l2_bytes = hierarchy.effective_l2_bytes
@@ -486,7 +494,7 @@ def mla(
         rotary_local=rotary_local, q_dcp=q_dcp, rotary_dcp=rotary_dcp,
         store=store, long_store=long_store, metadata_ready=metadata_ready,
         machine=machine, head_contract=head_contract, offload_info=offload_info,
-        kv_b_dep=kv_b_dep)
+        kv_b_dep=kv_b_dep, interleave=cp_interleave_size)
     unabsorbed_outputs = _append_mla_attention(
         b, outputs, views, runtime, selected, parallel, dsa_prefill, model, plan, quant,
         query_tile, cp_interleave_size, attn_topk, heads, dcp_heads, latent_dim, qk_dim,

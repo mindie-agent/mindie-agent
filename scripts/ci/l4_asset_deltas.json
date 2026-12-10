@@ -12,59 +12,70 @@
       "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d"
     },
     {
-      "approval": "R7-B BUG-141 P6-C8 P6-SPEC BUG-150",
+      "approval": "feat/dsv41-flagship-closure B2",
       "byte_length": 1178,
       "destination_path": "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
-      "expected_production_test": "tests/property/test_pbt_abi_spec_and_catalog.py",
-      "new_sha256": "dd4e3fb8c2c1ce3a84e8603468f779d36307c6a4745f9cf3913ab4ecbad137dc",
+      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
+      "new_sha256": "6c7094075137e424dd64802135e5efc752668f7896fda0ac55d796d42895d11f",
       "old_sha256": "4faaa5d0e5a8688bb4c0ecf1fdd46401041d3af7214acf873408132eb7184aa9",
-      "reason": "Use the pinned vLLM-Ascend ScatterPa KV cache caller identity in the ND cache ABI rows for Wave 4A convergence. (sync abi_schema_manifest A5)",
-      "source_commit": "c6e99e3ec7548f5b4d4b797ae52cf08dfff1d766",
-      "source_sha256": "dd4e3fb8c2c1ce3a84e8603468f779d36307c6a4745f9cf3913ab4ecbad137dc"
+      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5. (sync abi_schema_manifest A5)",
+      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
+      "source_sha256": "6c7094075137e424dd64802135e5efc752668f7896fda0ac55d796d42895d11f"
     },
     {
       "approval": "R7-B BUG-141 P6-C8 P6-SPEC BUG-150",
-      "byte_length": 648607,
+      "byte_length": 649920,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a2.json",
       "expected_production_test": "tests/property/test_pbt_abi_spec_and_catalog.py",
-      "new_sha256": "9f28b54c972dcfb7f1774000cf8d6c04d69e772f04f8ba90f7f7d36b437fa898",
+      "new_sha256": "3339f234a6abebbd4c4cc2910554005323d584310ed13a939eb397d1755e6168",
       "old_sha256": "1a502d401bd45eb28aee8a57f5c63f228c8ff88e2b1bbe34cc2a2c7e2854aefe",
-      "reason": "Use the pinned vLLM-Ascend ScatterPa KV cache caller identity in the ND cache ABI rows for Wave 4A convergence.",
-      "source_commit": "c6e99e3ec7548f5b4d4b797ae52cf08dfff1d766",
-      "source_sha256": "9f28b54c972dcfb7f1774000cf8d6c04d69e772f04f8ba90f7f7d36b437fa898"
+      "reason": "Merge Gate 2: seal GLM-5.3-Flash MTP/KDA, Kimi-K3.1 Gated DSA/DSpark/DCP, and Nightly P253 isolated ABIs",
+      "source_commit": "021fd743ddb082597ff82a116d5b01612f3d6d3a",
+      "source_sha256": "3339f234a6abebbd4c4cc2910554005323d584310ed13a939eb397d1755e6168"
     },
     {
-      "approval": "R7-B BUG-141 P6-C8 P6-SPEC BUG-150",
-      "byte_length": 773672,
+      "approval": "feat/dsv41-flagship-closure B2",
+      "byte_length": 881244,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a3.json",
-      "expected_production_test": "tests/property/test_pbt_abi_spec_and_catalog.py",
-      "new_sha256": "2a6f5f46b76554470a6fdbece7766d0b9bdac7349a66393c3d34dab045c18526",
+      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
+      "new_sha256": "fa0966bf3990e709dea674c0f8245bc41e0a2e1a96cfc43a2ff9f38c40630d0b",
       "old_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
-      "reason": "Use the pinned vLLM-Ascend ScatterPa KV cache caller identity in the ND cache ABI rows for Wave 4A convergence.",
-      "source_commit": "c6e99e3ec7548f5b4d4b797ae52cf08dfff1d766",
-      "source_sha256": "2a6f5f46b76554470a6fdbece7766d0b9bdac7349a66393c3d34dab045c18526"
+      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
+      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
+      "source_sha256": "fa0966bf3990e709dea674c0f8245bc41e0a2e1a96cfc43a2ff9f38c40630d0b"
     },
     {
-      "approval": "R7-B BUG-141 P6-C8 P6-SPEC BUG-150",
-      "byte_length": 890048,
+      "approval": "feat/dsv41-flagship-closure B2",
+      "byte_length": 1022116,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a5.json",
-      "expected_production_test": "tests/property/test_pbt_abi_spec_and_catalog.py",
-      "new_sha256": "b85d7bf9a4fef52e5b2f9ce737b419e0a08aa04268231d9a310e68cadf968af0",
+      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
+      "new_sha256": "633bcd458cf93a859814ecc85d733d5f7cfb20730eb641631c61c406fb7eedef",
       "old_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
-      "reason": "Use the pinned vLLM-Ascend ScatterPa KV cache caller identity in the ND cache ABI rows for Wave 4A convergence.",
-      "source_commit": "c6e99e3ec7548f5b4d4b797ae52cf08dfff1d766",
-      "source_sha256": "b85d7bf9a4fef52e5b2f9ce737b419e0a08aa04268231d9a310e68cadf968af0"
+      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
+      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
+      "source_sha256": "633bcd458cf93a859814ecc85d733d5f7cfb20730eb641631c61c406fb7eedef"
     },
     {
-      "approval": "P2-WaveA p2-catalog-quant shard",
-      "byte_length": 211899,
+      "approval": "MP-22 WC-PUB",
+      "byte_length": 6001,
+      "destination_path": "mindie_agent/sim/_data/certification/five_tuple_ledger.json",
+      "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
+      "new_sha256": "72e685ca94a44e0edfc9fae049acfa994cf597abc904cadb2b383495b5ffac6d",
+      "old_sha256": "fd24c01057e68ca7cfdae199529ca0da69bb3c7ad7e5c3c0297f5d4d4f0330a9",
+      "reason": "Record T0 five-tuples as locked pending scoped calibration. Qwen4 uses the dedicated preview track because stock RC1 and nightly reject qwen4_moe (9382-QWEN4MOE-RC1 and 9382-QWEN4MOE-NIGHTLY).",
+      "source_commit": "9bd90f7844fa2e4ac6d8870d82a11238a7f8c82e",
+      "source_sha256": "72e685ca94a44e0edfc9fae049acfa994cf597abc904cadb2b383495b5ffac6d"
+    },
+    {
+      "approval": "MP-22 WC-PUB",
+      "byte_length": 284400,
       "destination_path": "mindie_agent/sim/_data/checkpoints/curated_checkpoints.json",
-      "expected_production_test": "tests/sim/p6/test_p6a_catalog_quant_pools.py",
-      "new_sha256": "751216c57d12230d2afdc823d7493a2bfd217b140c90d03ac4fb526257d86a7e",
+      "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
+      "new_sha256": "97fb0e6f023660e59e9a07012e48dcd2bef460433b395f95de8c3c38fd9e556a",
       "old_sha256": "b52011992540d3713470ccbfa9cb777783cc7d33e24ce28893093771aa1f4c22",
-      "reason": "Consolidate checkpoint identity and hardware defaults alongside the sealed quantization descriptors.",
-      "source_commit": "b0d6dfafcda5d6b68ae5c965f29f72fbb5e179c7",
-      "source_sha256": "751216c57d12230d2afdc823d7493a2bfd217b140c90d03ac4fb526257d86a7e"
+      "reason": "Register the five publisher checkpoint revisions and the Ascend ModelSlim descriptors used by the T0 catalog.",
+      "source_commit": "9bd90f7844fa2e4ac6d8870d82a11238a7f8c82e",
+      "source_sha256": "97fb0e6f023660e59e9a07012e48dcd2bef460433b395f95de8c3c38fd9e556a"
     },
     {
       "approval": "Flywheel A8 dual-acceptance (accept-physics-v2 + accept-guard-v2, 15/15 mutations killed)",
@@ -76,6 +87,17 @@
       "reason": "Align HunyuanVideo-DiT neutral base defaults (no_cache, ulysses_degree=1) and explicit CFG/latent/RoPE structural geometry.",
       "source_commit": "c6826732d31aeb9c898a068dafb7938973c29c0b",
       "source_sha256": "310c630b07b0d1c5feac60f8e1ce1531fca59ab093d0a7c86d0e80c4e9158a45"
+    },
+    {
+      "approval": "MP-22 WC-PUB",
+      "byte_length": 1395,
+      "destination_path": "mindie_agent/sim/_data/model_configs/qwen2.5-vl-72b.json",
+      "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
+      "new_sha256": "6670a0730f4298fc98d7872f074e480a0e51224002b976e816a0ec5845773ecd",
+      "old_sha256": "a63b16b159cdba081a0077e209f6ebdbcb25155a2bef5f8ec8849476401c46bc",
+      "reason": "Declare the QKV bias used by the publisher implementation so the catalog selects the existing biased GQA architecture.",
+      "source_commit": "89c86200743eec961a297729e7990e8f2ddbc4c5",
+      "source_sha256": "3e912dd38a24ccec2c2b148ed391b13efbb9204c242feb69c32da8b50b0b7a45"
     },
     {
       "destination_path": "mindie_agent/sim/_data/model_configs/qwen3-next-80b-a3b.json",
@@ -133,26 +155,48 @@
       "expected_production_test": "tests/sim/test_catalog_43_models_a3_a5.py"
     },
     {
+      "destination_path": "mindie_agent/sim/_data/primitives/arch22_a3_9362.json",
+      "old_sha256": "8e49f977602888b9039080adcb1c02ac50aa19ccf8ff7b545aefcfbd8e8a4d65",
+      "new_sha256": "831c9c47cd4000af122bb14a9cbdcfb1d34bb79fd140f84f97f1e1a7ca56a94c",
+      "byte_length": 81858,
+      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
+      "source_sha256": "831c9c47cd4000af122bb14a9cbdcfb1d34bb79fd140f84f97f1e1a7ca56a94c",
+      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
+      "approval": "MP-10 user-approved systematic calibration contract",
+      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
+    },
+    {
       "destination_path": "mindie_agent/sim/_data/primitives/arch22_a3_9382.json",
       "old_sha256": "b6aac0012c2b5dbc342585ab92d4c60506e844dee6c5b48a38fd70a6fe517ef1",
-      "new_sha256": "42b5748931a46b560ed271560f4d003d7b23339079c0392df787d269e709c279",
-      "byte_length": 74621,
-      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
-      "source_sha256": "42b5748931a46b560ed271560f4d003d7b23339079c0392df787d269e709c279",
-      "reason": "Wave B0c sealed P17 provenance",
-      "approval": "WB-B0-CATALOG-HW",
-      "expected_production_test": "tests/sim/test_catalog_43_models_a3_a5.py"
+      "new_sha256": "61cb85b53e2663d5f5d4315f9a6776ac0052219358fa9708e928f50381c2e722",
+      "byte_length": 75319,
+      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
+      "source_sha256": "61cb85b53e2663d5f5d4315f9a6776ac0052219358fa9708e928f50381c2e722",
+      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
+      "approval": "MP-10 user-approved systematic calibration contract",
+      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/primitives/arch35_a5_950dt.json",
+      "old_sha256": "21022a60dd13e27051ca6e7f35acbf1fe8b165cba30166729f9d8782221e1067",
+      "new_sha256": "2ad9b2b600662e86492da7179db507b5776131e33633258ada0786411ceb72a5",
+      "byte_length": 78325,
+      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
+      "source_sha256": "2ad9b2b600662e86492da7179db507b5776131e33633258ada0786411ceb72a5",
+      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
+      "approval": "MP-10 user-approved systematic calibration contract",
+      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/manifest.json",
       "old_sha256": "0e8d06d7fecb3b0a6dce6eb300e48912eac587b8f0a8fcaca3195f169fdf7bb9",
-      "new_sha256": "9f7e34fb69bf417ef5c1deb569b90f8eb9580ed2c090391a6fb82705055240ba",
-      "byte_length": 6371,
-      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
-      "source_sha256": "9f7e34fb69bf417ef5c1deb569b90f8eb9580ed2c090391a6fb82705055240ba",
-      "reason": "Wave B0c sealed model metadata, fabric, and primitive provenance",
-      "approval": "WB-B0-CATALOG-HW",
-      "expected_production_test": "tests/sim/test_catalog_43_models_a3_a5.py"
+      "new_sha256": "79990d9d0f8d9a50cf76fdcc55b398a3718b968b1a525b16603770b880857262",
+      "byte_length": 6623,
+      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
+      "source_sha256": "79990d9d0f8d9a50cf76fdcc55b398a3718b968b1a525b16603770b880857262",
+      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
+      "approval": "MP-10 user-approved systematic calibration contract",
+      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/profiles/ascend.json",
@@ -199,15 +243,15 @@
       "source_sha256": "2bad4fd376d789e3665a5157ae84d5160721d3c24df487a73fb871123d6f19b2"
     },
     {
-      "approval": "P1.5-IR-W3a feature and ABI shard",
-      "byte_length": 38800,
+      "approval": "feat/dsv41-flagship-closure B2",
+      "byte_length": 38851,
       "destination_path": "mindie_agent/sim/_data/stacks/vllm_ascend.json",
-      "expected_production_test": "tests/sim/hub/test_feature_and_abi_resolver.py",
-      "new_sha256": "b2e86d9b5ceaf9d484f631140947899f51b65a0addb05a255be3a95326d1e799",
+      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
+      "new_sha256": "7c1f844280ae4bf93a900a7d8a935ed88e53505a41c7cda2e874f8a20b6ef983",
       "old_sha256": "2a4b70225f2f50d47a6b8db4d0c26926a4641a985fe99b607c9270b9da5a31b2",
-      "reason": "sync neutral mxfp8_single_group_eager and sharedkv_scfa implementation ids",
-      "source_commit": "4b15a04688582e108ee622c1a9acc7aea89aaf84",
-      "source_sha256": "b2e86d9b5ceaf9d484f631140947899f51b65a0addb05a255be3a95326d1e799"
+      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
+      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
+      "source_sha256": "7c1f844280ae4bf93a900a7d8a935ed88e53505a41c7cda2e874f8a20b6ef983"
     }
   ],
   "schema": "mindie-l4-asset-deltas/1"

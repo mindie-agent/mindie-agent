@@ -37,12 +37,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindie_agent.contracts.ir.types import Phase
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.schema.bench_matrix import DEFAULT_SEQ_MIN
 from mindie_agent.sim.schema.json_wire import PlainJsonValue
 
 from .delegated_schema import _ParserFactory, run_standalone
-from .options import SimArgumentParser, add_execution_arguments, simulation_run
+from .options import SimArgumentParser, add_admission_mode, add_execution_arguments, simulation_run
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.bench_matrix import (
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
 def enumerate_parallel_arms(
     model: ModelSpec, sku: str, requested_arms: Sequence[ParallelArmSpec | str] = (), *,
     model_ref: str | Mapping[str, PlainJsonValue] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     deployment_mode: str = "colocated", ttft_slo_ms: float | None = None, tpot_slo_ms: float | None = None,
     seq_len: int = DEFAULT_SEQ_MIN, layers: int | None = None, feature_track: str = "shipping",
 ) -> tuple[tuple[ParallelArmSpec, ...], tuple[dict[str, str], ...]]:
@@ -69,7 +71,7 @@ def enumerate_parallel_arms(
     from mindie_agent.sim.public.reporting import enumerate_parallel_arms as plan_arms
 
     result: tuple[tuple[ParallelArmSpec, ...], tuple[dict[str, str], ...]] = plan_arms(
-        model, sku, requested_arms, model_ref=model_ref, deployment_mode=deployment_mode,
+        model, sku, requested_arms, model_ref=model_ref, deployment_mode=deployment_mode, admission_mode=admission_mode,
         ttft_slo_ms=ttft_slo_ms, tpot_slo_ms=tpot_slo_ms, seq_len=seq_len, layers=layers, feature_track=feature_track,
     )
     return result
@@ -165,6 +167,7 @@ def build_matrix_parser(*, prog: str = "mindie sim matrix") -> argparse.Argument
 
 def add_matrix_arguments(parser: argparse.ArgumentParser) -> None:
     add_execution_arguments(parser)
+    add_admission_mode(parser)
     parser.add_argument("--models", nargs="+", required=True, help="Catalog model IDs, 'all', or local HF config.json paths")
     parser.add_argument("--skus", nargs="+", default=list[str](("a5",)), help="Target Ascend SKUs or aliases (e.g. a2,a3,a5)")
     parser.add_argument("--phases", nargs="+", default=list[str](("prefill,decode",)), help="Execution phases: prefill, decode")
@@ -222,7 +225,7 @@ class _MatrixCell:
 
 
 def _plan_grid(
-    spec: MatrixSpec, *, layers: int | None, feature_track: str,
+    spec: MatrixSpec, *, layers: int | None, feature_track: str, admission_mode: SimulationAdmissionMode,
 ) -> tuple[list[_MatrixCell], dict[str, HardwareNominalSpec]]:
     from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
     from mindie_agent.sim.export.bundle import resolve_hardware_alias
@@ -292,7 +295,7 @@ def _plan_grid(
                         model, raw_sku, (arm,), model_ref=model_ref, deployment_mode=spec.deployment_mode,
                         ttft_slo_ms=spec.ttft_slo_ms.value if spec.ttft_slo_ms.present else None,
                         tpot_slo_ms=spec.tpot_slo_ms.value if spec.tpot_slo_ms.present else None,
-                        seq_len=spec.seq_min, layers=layers, feature_track=feature_track,
+                        seq_len=spec.seq_min, layers=layers, feature_track=feature_track, admission_mode=admission_mode,
                     )
                     ok, reason = (True, "ok") if solved else (False, rejected[0]["reason"])
                     if solved:
@@ -355,7 +358,7 @@ def _resolve_cell_capacity(
 
 def _evaluate_grid(
     spec: MatrixSpec, cells: Sequence[_MatrixCell], nominal: dict[str, HardwareNominalSpec], *,
-    layers: int | None, feature_track: str, progress: Callable[[int], None],
+    layers: int | None, feature_track: str, admission_mode: SimulationAdmissionMode, progress: Callable[[int], None],
 ) -> OperatorMatrixManifest:
     from mindie_agent.sim.export.matrix_projection import (
         finalize_operator_matrix_manifest,
@@ -385,7 +388,7 @@ def _evaluate_grid(
         case, request = _compose_cell_case(
             planned.model_ref, cell.sku, arm=arm, phase=cell.phase, seq_len=cell.seq_len,
             concurrency=1 if requested == "auto_max" else requested, spec=spec, layers=layers,
-            feature_track=feature_track, topology_preset_override=planned.topology_preset,
+            feature_track=feature_track, topology_preset_override=planned.topology_preset, admission_mode=admission_mode,
         )
         conc, memory = _resolve_cell_capacity(case, cell)
         signature = (
@@ -439,6 +442,7 @@ def _evaluate_grid(
 
 
 class _MatrixArguments(Protocol):
+    admission_mode: SimulationAdmissionMode
     stdout_only: bool
     out_dir: str | Path | None
     plan_only: bool
@@ -530,11 +534,13 @@ def run_matrix_command(args: argparse.Namespace) -> dict[str, PlainJsonValue]:
             prepare_operator_matrix_export,
         )
 
-        cells, nominal = _plan_grid(spec, layers=options.layers, feature_track=options.feature_track)
+        cells, nominal = _plan_grid(
+            spec, layers=options.layers, feature_track=options.feature_track, admission_mode=options.admission_mode,
+        )
         count = len(cells)
         execution.heartbeat.update(0, count, execution.workers)
         manifest = _evaluate_grid(
-            spec, cells, nominal, layers=options.layers, feature_track=options.feature_track,
+            spec, cells, nominal, layers=options.layers, feature_track=options.feature_track, admission_mode=options.admission_mode,
             progress=lambda completed: execution.heartbeat.update(completed, count, execution.workers),
         )
         admitted = any(step.admissible for step in manifest.step_summaries)
@@ -545,7 +551,7 @@ def run_matrix_command(args: argparse.Namespace) -> dict[str, PlainJsonValue]:
             emit_bench_plan=admitted and not stdout_only and options.emit_bench_plan is not None,
             include_fabric=bool(options.include_fabric and admitted),
             layers=options.layers,
-            feature_track=str(options.feature_track),
+            feature_track=str(options.feature_track), admission_mode=options.admission_mode,
         )
         check_active_deadline()
         if stdout_only:

@@ -38,14 +38,15 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import OpFamilyId, dtype_flop_entries
 from mindie_agent.sim.ir.leaf_specs import HyperConnKernelSpec, MhcParams
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import FusionPhaseDeclaration, TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.physical_plan import HC_POST_FUSED, HC_PRE_FUSED, hc_pre_arithmetic
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import JsonValue, project_json
 from mindie_agent.sim.schema.operators import OpSpec, replace_input_ports
@@ -63,8 +64,6 @@ LOWRANK_HC_DEFAULT_MULT = 4
 NO_PORTS: Mapping[str, str | dict[str, str]] = MappingProxyType({})
 COEFFICIENT_FUSION_RECIPE = "hc_coefficients_fused"
 COEFFICIENT_FUSION_DTYPE = "fp32"
-HC_PRE_FUSED = "hc_pre_fused"
-HC_POST_FUSED = "hc_post_fused"
 HC_SCALE_PARAMETERS = 3
 #: Declared native output ports of ``split_qkv_rmsnorm_mrope``.
 QKV_PORTS = ("query", "key", "value", "gate")
@@ -171,6 +170,8 @@ def fuse_native_hyper_connections(
         residual, = values.deps
         if (post.recipe != "hc_post_mix" or post.dtype != mix.dtype or len(post.deps) != 3
                 or post.deps[1] != residual or post.deps[2] != sinkhorn.op_id
+                or tuple(port.port.value for port in post.ports.input_bindings.value_or(())
+                         if port.producer.value == sinkhorn.op_id) != ("post", "comb")
                 or mix.deps != (residual, sinkhorn.op_id)
                 or (project.deps, inverse_rms.deps, affine.deps, sinkhorn.deps) != (
                     (values.op_id,), (values.op_id,), (project.op_id, inverse_rms.op_id), (affine.op_id,),
@@ -193,22 +194,24 @@ def fuse_native_hyper_connections(
             continue
         post_shape, comb_shape = (rows, branches), (rows, branches, branches)
         coefficient_bytes = (math.prod(post_shape) + math.prod(comb_shape)) * dtype_bytes("fp32")
-        # The only HcPre operands crossing HBM are the initial residual and
-        # its projection, scale and base parameters.
-        read = (values.mte2_bytes + project.mte2_bytes - values.mte3_bytes
-                + affine.mte2_bytes - project.mte3_bytes - inverse_rms.mte3_bytes)
+        read = rows * expanded * dtype_bytes(mix.dtype)
+        read += (mixed * expanded + mixed + HC_SCALE_PARAMETERS) * dtype_bytes("fp32")
         write = mix.mte3_bytes + coefficient_bytes
         execution = fold_fusion_execution(mix, members, implementation=HC_PRE_FUSED)
         kernel = HyperConnKernelSpec(
-            variant="mhc_fused_native", tokens=rows, hidden_size=hidden, dtype=mix.dtype,
+            variant="mhc_fused_native", tokens=rows, hidden_size=hidden, dtype=parse_dtype_code(mix.dtype),
             mhc=Slot.of(MhcParams(branches, mixed, sinkhorn_iters[mix.layer])),
         )
+        projection, coefficients, mixing = hc_pre_arithmetic(kernel)
         replacements[mix.op_id] = replace(
             mix, recipe=HC_PRE_FUSED, deps=(residual,), returns=("post", "comb"),
-            flops=project.flops, matrix_flops_typed=project.matrix_flops_typed,
-            vector_ops=sum(op.vector_ops for op in members),
+            flops=projection, matrix_flops_typed=project.matrix_flops_typed,
+            vector_ops=coefficients + mixing,
             hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write,
-            ports=replace(mix.ports, input_bindings=EMPTY_SLOT, tensor_outputs=(
+            ports=replace(mix.ports, input_bindings=Slot.of(tuple(
+                port for port in values.ports.input_bindings.value_or((PortBindingRecord(NodeId(residual), PortName("output")),))
+                if port.producer.value == residual
+            )), tensor_outputs=(
                 TensorGeometry(PortName("output"), Slot.of(DTypeCode(mix.dtype)), Slot.of((rows, hidden))),
                 TensorGeometry(PortName("post"), Slot.of(DTypeCode.FP32), Slot.of(post_shape)),
                 TensorGeometry(PortName("comb"), Slot.of(DTypeCode.FP32), Slot.of(comb_shape)),
@@ -222,6 +225,8 @@ def fuse_native_hyper_connections(
         ports[sinkhorn.op_id] = {"post": "post", "comb": "comb"}
         post_ports = tuple(port for port in post.ports.input_bindings.value_or(())
                            if port.producer.value != sinkhorn.op_id)
+        if not any(port.producer.value == residual for port in post_ports):
+            post_ports = (*post_ports, PortBindingRecord(NodeId(residual), PortName("output")))
         replacements[post.op_id] = replace(
             post, recipe=HC_POST_FUSED,
             ports=replace(post.ports, input_bindings=Slot.of((*post_ports,
@@ -749,6 +754,10 @@ def qkv_norm_rope_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpe
 
 def _with_in_kernel_l2norm(target: OpSpec, source: OpSpec, work: float) -> OpExecutionContract:
     execution = target.execution
+    if execution.kernels.present and (recurrent := execution.kernels.value.recurrent).present and recurrent.value.kda.present:
+        execution = replace(execution, kernels=Slot.of(replace(
+            execution.kernels.value, recurrent=Slot.of(replace(recurrent.value, fused_qk_l2norm_ops=round(work))),
+        )))
     phase = FusionPhaseDeclaration(
         "in_kernel_qk_l2norm", family=Slot.of(OpFamilyId(source.family)), recipe=Slot.of(source.recipe),
         source_id=Slot.of(NodeId(source.op_id)), vector_ops=Slot.of(work),

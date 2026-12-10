@@ -37,11 +37,12 @@ from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
     GDN_HEAD_DIM_K,
 )
 from mindie_agent.sim.prediction.program.implementation_audit import add_input_ports
+from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
-from .recurrent_linear_geometry import _value_geometry
+from .recurrent_linear_geometry import GDN_L2_NORM_OPS, _tensor_layout, _value_geometry
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -62,6 +63,35 @@ GATING_SOURCE = DeclarationSource(
 GATING_KERNEL_LINES = (14, 56)
 GATING_WRAPPER_LINES = (59, 101)
 GATING_ELEMENT_OPS = 13
+GDN_VERIFY_KERNEL = "_gdn_recoverssm_verify_kernel"
+
+
+def emit_decode_qk_norm(
+    b: Builder, values: tuple[TensorValue, ...], rows: int, keys: int, dk: int,
+    caller: OpLoweringContract, prefix: str,
+) -> tuple[str, ...]:
+    normalized = []
+    for name, value in zip(("q", "k"), values, strict=True):
+        recipe = f"decode_{name}_l2norm"
+        normalized.append(b.vector(
+            prefix + recipe, (value.producer,), rows * keys * dk, GDN_L2_NORM_OPS,
+            shape=Slot.of((1, rows, keys, dk)),
+            ports=OpPortContract(source_layout=Slot.of(_tensor_layout(value.layout))),
+            execution=OpExecutionContract(lowering=caller),
+        ))
+        b.ops[-1] = replace(b.ops[-1], recipe=recipe)
+    return tuple(normalized)
+
+
+def gdn_verify_outputs(tokens: int, rows: int, heads: int, dk: int, dv: int) -> OpPortContract:
+    return OpPortContract(
+        primary_output=Slot.of(PortName("out")),
+        output_shape=Slot.of((tokens, heads, dv)),
+        tensor_outputs=(
+            _gdn_chunk_tensor("out", DTypeCode.BF16, (tokens, heads, dv)),
+            _gdn_chunk_tensor("replay", DTypeCode.FP32, (rows, heads, dk + dv + 1)),
+        ),
+    )
 GATING_INPUTS = 2
 GATING_OUTPUTS = 2
 GATING_SOFTPLUS_THRESHOLD = 20.0
@@ -88,6 +118,40 @@ WRAPPER_SOURCE = MappingProxyType({
 _CallReportValue: TypeAlias = (
     "NullToken | bool | int | float | str | None | tuple[_CallReportValue, ...] | _CallReportArray | _CallReportObject"
 )
+
+
+def gdn_decode_parameters(b: Builder, heads: int) -> tuple[str, ...]:
+    parameters = []
+    for name in ("gdn_A_log", "gdn_dt_bias"):
+        parameters.append(b.parameter_view(name, (heads,), "fp32"))
+        op = b.ops[-1]
+        b.ops[-1] = op.with_ports(replace(op.ports, materialized=Slot.of(True)))
+    return tuple(parameters)
+
+
+def gdn_verify_query_ports(call: RecurrentKernelSpec) -> tuple[OperandPortSig, ...]:
+    gdn, tokens = call.gdn.value, sum(call.lengths)
+    batch = len(call.lengths)
+    return (
+        OperandPortSig.create("q", call.dtype, "ND", False, (tokens, gdn.hq, gdn.dk), "dense", (), "none", ()),
+        OperandPortSig.create("k", call.dtype, "ND", False, (tokens, gdn.hk, gdn.dk), "dense", (), "none", ()),
+        OperandPortSig.create("v", call.dtype, "ND", False, (tokens, gdn.hv, gdn.dv), "dense", (), "none", ()),
+        OperandPortSig.create("state", call.state_dtype, "ND", False, (batch, gdn.hv, gdn.dv, gdn.dk),
+                              "dense", (), "none", ()),
+        OperandPortSig.create("query_start_loc", "int32", "ND", False, (batch + 1,), "none", (), "none", ()),
+    )
+
+
+def gdn_state_abi_evidence(query: AbiQueryKey, call: Slot[RecurrentKernelSpec]) -> AbiQueryKey:
+    """Use the sealed FP32 launch as evidence for the source-declared BF16 state specialization."""
+    if (not call.present or not call.value.gdn.present or call.value.state_dtype != "bf16"
+            or call.value.variant not in {"recover_ssm_verify", "recover_ssm_commit"}):
+        return query
+    return replace(
+        query,
+        operands=tuple(replace(port, dtype="fp32") if port.role == "state" else port for port in query.operands),
+        outputs=tuple(replace(port, dtype="fp32") if port.role == "state_out" else port for port in query.outputs),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +326,7 @@ def _conv_prefill(params: Mapping[str, JsonValue]) -> GDNCall:
         raise ModelingError("gdn_conv_call_state_rows_below_cache_index")
     history = width - 1
     kernel = RecurrentKernelSpec(
-        variant="causal_conv_prefill", lengths=lengths, state_dtype="bf16",
+        variant="causal_conv_prefill", lengths=lengths, state_dtype=DTypeCode.BF16,
         has_initial_state=(False,) * batch,
         cache_indices=tuple(Slot.of(index) for index in indices) if indices is not None else (),
         causal_conv=Slot.of(CausalConvParams(
@@ -443,11 +507,14 @@ def _gdn_chunk_view(b: Builder, name: str, value: TensorValue, role: str, *, scr
     else:
         geometry = replace(geometry, storage_bytes=Slot.of(0))
     output = b.work(
-        name, (value.producer,), value.layout.shape, family="tensor_view", dtype=value.dtype,
+        name, (value.producer,), value.layout.shape, family="tensor_fill" if scratch else "tensor_view",
+        dtype=value.dtype,
         ports=OpPortContract(
-            materialized=Slot.of(False), alias_of=EMPTY_SLOT if scratch else Slot.of(NodeId(value.producer)),
+            materialized=Slot.of(scratch), alias_of=EMPTY_SLOT if scratch else Slot.of(NodeId(value.producer)),
             tensor_outputs=(geometry,), primary_output=Slot.of(geometry.port),
         ),
+        execution=OpExecutionContract(lowering=OpLoweringContract(launch_count=Slot.of(0))) if scratch
+        else OpExecutionContract(),
     )
     b.ops[-1] = add_input_ports(b.ops[-1], ({"op": value.producer, "output": str(value.output)},))
     return output
@@ -473,11 +540,11 @@ def bind_gdn_chunk_ports(
     stage_by_recipe = {op.recipe: op for op in stages if op.recipe != "chunk_fwd_h"}
     scans = iter(op for op in stages if op.recipe == "chunk_fwd_h")
     key_width = keys * dk
-    k = TensorValue(normalized, "bf16", TensorLayout.contiguous((rows, QK_PLANES * key_width)))
-    v = TensorValue(conv, "bf16", TensorLayout.contiguous((rows, QK_PLANES * key_width + heads * dv)))
+    k = TensorValue(normalized, DTypeCode.BF16, TensorLayout.contiguous((rows, QK_PLANES * key_width)))
+    v = TensorValue(conv, DTypeCode.BF16, TensorLayout.contiguous((rows, QK_PLANES * key_width + heads * dv)))
     gate_layout = TensorLayout.contiguous((1, rows, heads))
-    beta = TensorValue(gated, "bf16", gate_layout, "bf16_beta")
-    decay = TensorValue(gated, "fp32", gate_layout, "fp32_decay")
+    beta = TensorValue(gated, DTypeCode.BF16, gate_layout, "bf16_beta")
+    decay = TensorValue(gated, DTypeCode.FP32, gate_layout, "fp32_decay")
     offset = 0
     for index, view in enumerate(views):
         count = view.q_len
@@ -499,7 +566,7 @@ def bind_gdn_chunk_ports(
         b.ops.append(product)
         # The triangular stage includes the 16x16 pre-inverse and the merge.
         diag_shape = (1, count, heads, TRIANGULAR_DIAGONAL_TILE)
-        diagonal = TensorValue(product.op_id, "fp32", TensorLayout.contiguous(diag_shape), "a")
+        diagonal = TensorValue(product.op_id, DTypeCode.FP32, TensorLayout.contiguous(diag_shape), "a")
         diagonal_view = _gdn_chunk_view(b, f"chunk_diagonal_inverse{index}", diagonal, "ad", scratch=True)
         solve = stage_by_recipe[f"triangular_solve{index}"]
         solve = _gdn_chunk_outputs(

@@ -26,10 +26,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from mindie_agent.contracts.cann_op_taxonomy import classify_cann_op
 from mindie_agent.profiler.sources.events import Event, Observation
 
 from .anomaly_discovery import KernelEvent
+from .classify import classify_event, event_comm_role
 
 ADVISOR_SCHEMA = "mindie-profile-advisor/1"
 
@@ -46,18 +46,6 @@ DTYPE_ITEMSIZE_BYTES: dict[str, int] = {
 }
 
 DOUBLE_DTYPES = {"DOUBLE", "FP64", "FLOAT64", "DT_DOUBLE", "COMPLEX64", "COMPLEX128", "DT_COMPLEX64", "DT_COMPLEX128"}
-
-#: CANN HCCL collective schedule/controller kernels executed on AI_CPU when
-#: ``HCCL_OP_EXPANSION_MODE=AICPU`` (co-scheduled with ``hcom_*`` collectives).
-HCCL_AICPU_SCHEDULE_KERNELS: frozenset[str] = frozenset({
-    "allreduceaicpukernel",
-    "allgatheraicpukernel",
-    "reducescatteraicpukernel",
-    "alltoallaicpukernel",
-    "alltoallvaicpukernel",
-    "broadcastaicpukernel",
-    "hccllaunchaicpukernel",
-})
 
 AICPU_FALLBACK_CATALOG: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("aicpu_nonzero_dynamic_mask", ("nonzero", "where"), "torch.where / masked_fill (static-shape mask)",
@@ -99,6 +87,7 @@ class _AdvisorKernel:
     duration_ns: int
     is_comm: bool
     is_aicpu: bool
+    is_hccl_aicpu_shadow: bool
     input_shapes: str | None
     input_dtypes: str | None
     input_formats: str | None
@@ -150,17 +139,6 @@ FUSION_PATTERN_RULES: tuple[FusionPatternRule, ...] = (
 def _ms(ns: int | float | None) -> float:
     return 0.0 if ns is None else round(float(ns) / 1_000_000.0, 6)
 
-def _is_hccl_schedule_aicpu_name(op_type: str, name: str) -> bool:
-    """Return True iff the kernel name matches a known HCCL AI_CPU schedule controller."""
-    if classify_cann_op(name, op_type).family == "HCCL_AICPU_Sched":
-        return True
-    for raw in (op_type, name):
-        base = re.sub(r"_\d+$", "", raw.strip())
-        if base.replace("_", "").casefold() in HCCL_AICPU_SCHEDULE_KERNELS:
-            return True
-    return False
-
-
 def _canon_op_token(op_type: str, name: str) -> str:
     raw = f"{op_type} {name}".lower()
     for needle, token in (
@@ -201,13 +179,16 @@ def _canon_op_token(op_type: str, name: str) -> str:
 
 def _event_to_kernel(ev: Event, rank_id: str, rank_index: int | None, step: int | None, wlabel: str | None) -> _AdvisorKernel:
     dur = max(0, int(ev.end_ns) - int(ev.start_ns))
+    role = event_comm_role(ev)
+    shadow = role == "hccl_aicpu_schedule_shadow"
     return _AdvisorKernel(
         rank_id=str(rank_id), rank_index=rank_index, step=step, window_label=wlabel,
         name=str(ev.name or ""), op_type=str(ev.op_type or ""), task_type=str(ev.task_type or ""),
         core=str(ev.core or ""), stream_id=str(ev.stream_id) if ev.stream_id is not None else None,
         task_id=str(ev.task_id) if ev.task_id is not None else None,
         start_ns=int(ev.start_ns), end_ns=int(ev.end_ns), duration_ns=dur,
-        is_comm=bool(ev.is_comm), is_aicpu=bool(ev.is_aicpu),
+        is_comm=not shadow and (ev.is_comm or role == "physical_comm"),
+        is_aicpu=ev.is_aicpu or shadow, is_hccl_aicpu_shadow=shadow,
         input_shapes=ev.input_shapes, input_dtypes=ev.input_dtypes, input_formats=ev.input_formats,
         size_bytes=None, pmu=dict(ev.pmu) if ev.pmu else {}, bound_family=str(ev.bound_family or ""),
     )
@@ -229,44 +210,45 @@ def _coerce_kernels(
                 s_ns = int(round(float(item.start_us) * 1000.0))
                 d_ns = max(0, int(round(float(item.duration_us) * 1000.0)))
                 tt = str(item.task_type or item.accelerator_core or "")
-                is_aicpu = "AI_CPU" in tt.upper() or "AICPU" in tt.upper()
-                is_comm = any(tok in tt.upper() or tok in str(item.name).upper() for tok in ("HCCL", "COMM", "HCOM"))
+                core = str(item.accelerator_core or tt)
+                cls = classify_event(name=str(item.name or ""), task_type=tt, core=core)
                 kernels.append(
                     _AdvisorKernel(
                         rank_id=f"rank_{item.rank}" if item.rank is not None else "rank_0",
                         rank_index=item.rank, step=item.step,
                         window_label=f"step_{item.step}" if item.step is not None else None,
                         name=str(item.name or ""), op_type=str(item.name or ""), task_type=tt,
-                        core=str(item.accelerator_core or tt),
+                        core=core,
                         stream_id=str(item.stream_id) if item.stream_id is not None else None,
                         task_id=str(item.event_id) if item.event_id is not None else str(idx),
                         start_ns=s_ns, end_ns=s_ns + d_ns, duration_ns=d_ns,
-                        is_comm=is_comm, is_aicpu=is_aicpu,
+                        is_comm=cls.is_comm, is_aicpu=cls.is_aicpu,
+                        is_hccl_aicpu_shadow=cls.is_hccl_aicpu_shadow,
                         input_shapes=None, input_dtypes=None, input_formats=None, size_bytes=None,
-                        pmu=dict(item.pmu_counters) if item.pmu_counters else {}, bound_family="",
+                        pmu=dict(item.counters), bound_family="",
                     )
                 )
             elif isinstance(item, Mapping):
-                s_ns = item.get("start_ns")
-                if s_ns is None and item.get("start_us") is not None:
-                    s_ns = int(round(float(item["start_us"]) * 1000.0))
-                s_ns = int(s_ns or 0)
+                start_ns = item.get("start_ns")
+                if start_ns is None and item.get("start_us") is not None:
+                    start_ns = int(round(float(item["start_us"]) * 1000.0))
+                s_ns = int(start_ns or 0)
                 e_ns = item.get("end_ns")
                 if e_ns is None:
-                    d_ns = item.get("duration_ns")
-                    if d_ns is None and item.get("duration_us") is not None:
-                        d_ns = int(round(float(item["duration_us"]) * 1000.0))
-                    e_ns = s_ns + int(d_ns or 0)
+                    duration_ns = item.get("duration_ns")
+                    if duration_ns is None and item.get("duration_us") is not None:
+                        duration_ns = int(round(float(item["duration_us"]) * 1000.0))
+                    e_ns = s_ns + int(duration_ns or 0)
                 e_ns = int(e_ns)
                 tt = str(item.get("task_type") or item.get("core") or "")
                 core = str(item.get("core") or tt)
                 name = str(item.get("name") or item.get("op_name") or "")
                 op_type = str(item.get("op_type") or name)
-                is_aicpu = bool(item.get("is_aicpu") or "AI_CPU" in tt.upper() or "AICPU" in tt.upper() or "AI_CPU" in core.upper())
-                is_comm = bool(
-                    item.get("is_comm")
-                    or any(tok in tt.upper() or tok in op_type.upper() or tok in name.upper() for tok in ("HCCL", "COMMUNICATION", "HCOM", "SDMA"))
+                cls = classify_event(
+                    name=name, op_type=op_type, task_type=tt, core=core,
+                    table=str(item.get("table") or ""), transport=str(item.get("transport") or ""),
                 )
+                shadow = cls.is_hccl_aicpu_shadow or item.get("is_hccl_aicpu_shadow") is True
                 kernels.append(
                     _AdvisorKernel(
                         rank_id=str(item.get("rank_id") or (f"rank_{item['rank']}" if item.get("rank") is not None else "rank_0")),
@@ -277,7 +259,9 @@ def _coerce_kernels(
                         stream_id=str(item["stream_id"]) if item.get("stream_id") is not None else "0",
                         task_id=str(item["task_id"]) if item.get("task_id") is not None else str(idx),
                         start_ns=s_ns, end_ns=e_ns, duration_ns=max(0, e_ns - s_ns),
-                        is_comm=is_comm, is_aicpu=is_aicpu,
+                        is_comm=not shadow and bool(cls.is_comm or item.get("is_comm")),
+                        is_aicpu=shadow or bool(cls.is_aicpu or item.get("is_aicpu")),
+                        is_hccl_aicpu_shadow=shadow,
                         input_shapes=str(item["input_shapes"]) if item.get("input_shapes") is not None else None,
                         input_dtypes=str(item["input_dtypes"]) if item.get("input_dtypes") is not None else None,
                         input_formats=str(item["input_formats"]) if item.get("input_formats") is not None else None,

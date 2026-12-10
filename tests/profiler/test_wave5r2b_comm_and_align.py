@@ -40,7 +40,11 @@ from mindie_agent.profiler.reconcile.ingest import (
     restrict_capture,
     select_steady_decode_step,
 )
-from mindie_agent.profiler.reconcile.op_align import align_kernels_entailed, compare_op
+from mindie_agent.profiler.reconcile.op_align import (
+    _compatible_core,
+    align_kernels_entailed,
+    compare_op,
+)
 from mindie_agent.profiler.sources.comm_normalize import (
     DEFAULT_HCCL_SHADOW_TOLERANCE_NS,
     decompose_cross_rank_entry_skew,
@@ -85,10 +89,31 @@ def _align(predicted, observed):
 
 @pytest.mark.parametrize("name", (
     "allreduceAicpuKernel", "allgatherAicpuKernel", "reduce_scatterAicpuKernel",
-    "alltoallvAicpuKernel", "sendAicpuKernel", "broadcastAicpuKernel", "HcclLaunchAicpuKernel",
+    "alltoallAicpuKernel", "alltoallvAicpuKernel", "sendAicpuKernel",
+    "receiveAicpuKernel", "broadcastAicpuKernel", "HcclLaunchAicpuKernel",
 ))
 def test_scheduler_classifies_as_non_kernel(name):
     assert classify_observed_kernel_signature(name, "AI_CPU") == ("hccl_aicpu_schedule", None)
+
+
+def test_collective_alignment_accepts_aicpu_and_hccl_core_types():
+    assert _compatible_core("HCCL", "AICPU", collective=True)
+    assert _compatible_core("AICPU", "HCCL", collective=True)
+    assert not _compatible_core("HCCL", "AICPU", collective=False)
+    assert not _compatible_core("AICPU", "HCCL", collective=False)
+    pred_hccl = _pred(
+        0, "HcclAllGather", family="allgather", core="HCCL", start=0, duration=40_000,
+        spec_kind="collective", device_kernel_expansion=("hcom_allGather_AicpuKernel",),
+        collective=ExpectedCollectiveGeometry("allgather", "tp", "d2d_intra_node", 4),
+    )
+    obs_aicpu = replace(
+        _row("hcom_allGather_AicpuKernel_503_1_0", 0, 42_000, op_type="HcclAllGather"),
+        core_type="AICPU", family="collective", collective_kind="allgather",
+    )
+    assert _align((pred_hccl,), (obs_aicpu,)).pairs == {0: 0}
+    pred_aicpu = replace(pred_hccl, core_type="AICPU")
+    obs_hccl = replace(obs_aicpu, core_type="HCCL")
+    assert _align((pred_aicpu,), (obs_hccl,)).pairs == {0: 0}
 
 
 def test_scheduler_shadow_cannot_expand_step_or_break_waterfall():

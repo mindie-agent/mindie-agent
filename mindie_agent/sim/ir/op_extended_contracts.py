@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 from . import op_enums
-from .bindings import CanonicalBytesEncoder, CanonicalValueEncoder
+from .bindings import CanonicalBytesEncoder, CanonicalValueEncoder, DTypeCode, ModelingError
 from .domain_types import (
     AxisName,
     BufferName,
@@ -30,7 +30,10 @@ from .domain_types import (
 from .leaf_program import LeafStageSpec
 from .leaf_specs import (
     AttentionKernelSpec,
+    CandidateMergeParams,
     CollectiveKernelSpec,
+    CompressionPoolParams,
+    DcpLseMergeParams,
     DiffusionKernelSpec,
     GroupedMatrixParams,
     HyperConnKernelSpec,
@@ -156,10 +159,10 @@ class EvgVisitorDeclaration:
     inputs: tuple[str, ...] = ()
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "node_id": encode(self.node_id), "kind": encode(self.kind), "dtype": encode(self.dtype), "layout": encode(self.layout),
-            "aux_tensor_id": encode(self.aux_tensor_id), "scalar_param": encode(self.scalar_param), "inputs": encode(self.inputs),
-        }
+        return {"node_id": encode(self.node_id), "kind": encode(self.kind),
+                "dtype": encode(self.dtype), "layout": encode(self.layout),
+                "aux_tensor_id": encode(self.aux_tensor_id), "scalar_param": encode(self.scalar_param),
+                "inputs": encode(self.inputs)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,10 +274,8 @@ class Mc2MatrixDeclaration:
     padding: Slot[Literal["none", "right_to_tp"]] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "tokens_local": encode(self.tokens_local), "internal_chunks": encode(self.internal_chunks), "independent_buffers": encode(self.independent_buffers),
-            "padding": encode(self.padding),
-        }
+        return {"tokens_local": encode(self.tokens_local), "internal_chunks": encode(self.internal_chunks),
+                "independent_buffers": encode(self.independent_buffers), "padding": encode(self.padding)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,10 +359,9 @@ class TritonLaunchDeclaration:
     v_width: Slot[int] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "atomic_contention": encode(self.atomic_contention), "ngram_scan_tile": encode(self.ngram_scan_tile), "rows_per_program": encode(self.rows_per_program),
-            "q_width": encode(self.q_width), "k_width": encode(self.k_width), "v_width": encode(self.v_width),
-        }
+        return {"atomic_contention": encode(self.atomic_contention), "ngram_scan_tile": encode(self.ngram_scan_tile),
+                "rows_per_program": encode(self.rows_per_program), "q_width": encode(self.q_width),
+                "k_width": encode(self.k_width), "v_width": encode(self.v_width)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,6 +404,9 @@ class KernelExecutionDeclarations:
     hyper_connection: Slot[HyperConnKernelSpec] = EMPTY_SLOT
     diffusion: Slot[DiffusionKernelSpec] = EMPTY_SLOT
     triton: Slot[TritonLaunchDeclaration] = EMPTY_SLOT
+    compression_pool: Slot[CompressionPoolParams] = EMPTY_SLOT
+    candidate_merge: Slot[CandidateMergeParams] = EMPTY_SLOT
+    dcp_lse_merge: Slot[DcpLseMergeParams] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -418,7 +421,8 @@ class KernelExecutionDeclarations:
             "sequence_lengths": encode(self.sequence_lengths), "state_shape": encode(self.state_shape), "q_lens": encode(self.q_lens), "lengths": encode(self.lengths),
             "full_allocation_shape": encode(self.full_allocation_shape), "active_mask": encode(self.active_mask), "q_shape": encode(self.q_shape),
             "kv_shape": encode(self.kv_shape), "encoder_q_shape": encode(self.encoder_q_shape), "block_shape": encode(self.block_shape),
-            "sparse_indexer": encode(self.sparse_indexer),
+            "sparse_indexer": encode(self.sparse_indexer), "dcp_lse_merge": encode(self.dcp_lse_merge),
+            "compression_pool": encode(self.compression_pool), "candidate_merge": encode(self.candidate_merge),
             "recurrent": encode(self.recurrent), "routing": encode(self.routing), "hyper_connection": encode(self.hyper_connection),
             "diffusion": encode(self.diffusion), "triton": encode(self.triton),
         }
@@ -444,10 +448,8 @@ class ActivationInputSegment:
     width: int
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "producer": encode(self.producer), "row_start": encode(self.row_start), "row_stop": encode(self.row_stop),
-            "rows": encode(self.rows), "width": encode(self.width),
-        }
+        return {"producer": encode(self.producer), "row_start": encode(self.row_start),
+                "row_stop": encode(self.row_stop), "rows": encode(self.rows), "width": encode(self.width)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,7 +479,7 @@ class OperandExecutionDeclaration:
     native_norm_vector_ops: Slot[float] = EMPTY_SLOT
     activation_concat_shape: Slot[tuple[int, ...]] = EMPTY_SLOT
     group_list_shape: Slot[tuple[int, ...]] = EMPTY_SLOT
-    activation_output_dtypes: Slot[tuple[str, ...]] = EMPTY_SLOT
+    activation_output_dtypes: Slot[tuple[DTypeCode, ...]] = EMPTY_SLOT
     source_outputs: Slot[tuple[str, ...]] = EMPTY_SLOT
     target_output: Slot[PortName] = EMPTY_SLOT
     activation_scale_producer: Slot[NodeId] = EMPTY_SLOT
@@ -488,6 +490,12 @@ class OperandExecutionDeclaration:
     resident_input_bytes: Slot[float | tuple[PortByteCount, ...]] = EMPTY_SLOT
     parameter_read_bytes: Slot[float | tuple[PortByteCount, ...]] = EMPTY_SLOT
     operand_read_bytes: Slot[float | tuple[PortByteCount, ...]] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        if self.activation_output_dtypes.present and any(
+            not isinstance(dtype, DTypeCode) for dtype in self.activation_output_dtypes.value
+        ):
+            raise ModelingError("operand_activation_output_dtypes_require_dtype_code")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -545,9 +553,8 @@ class RegionAddressRun:
     row_bytes: int
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "base_byte": encode(self.base_byte), "stride_bytes": encode(self.stride_bytes), "rows": encode(self.rows), "row_bytes": encode(self.row_bytes),
-        }
+        return {"base_byte": encode(self.base_byte), "stride_bytes": encode(self.stride_bytes),
+                "rows": encode(self.rows), "row_bytes": encode(self.row_bytes)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,11 +569,10 @@ class RegionTensorObligation:
     required_final_visibility: Slot[Literal["owner", "die", "device", "host"]] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "die": encode(self.die), "allocation_id": encode(self.allocation_id), "tensor_version": encode(self.tensor_version), "ranges": encode(self.ranges),
-            "address_runs": encode(self.address_runs), "initial_residency": encode(self.initial_residency),
-            "required_final_visibility": encode(self.required_final_visibility),
-        }
+        return {"die": encode(self.die), "allocation_id": encode(self.allocation_id),
+                "tensor_version": encode(self.tensor_version), "ranges": encode(self.ranges),
+                "address_runs": encode(self.address_runs), "initial_residency": encode(self.initial_residency),
+                "required_final_visibility": encode(self.required_final_visibility)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -638,9 +644,7 @@ class DslVariantDeclaration:
     members: tuple[NodeId, ...] = ()
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "kernel": encode(self.kernel), "problem": encode(self.problem), "members": encode(self.members),
-        }
+        return {"kernel": encode(self.kernel), "problem": encode(self.problem), "members": encode(self.members)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,7 +675,7 @@ class TilePipelineCandidate:
 class TilePipelineDeclaration:
     """Named tile search space and its admitted resource budget."""
     variant_id: str
-    family: str
+    family: op_enums.KernelFamily
     simt_ub_carveout_bytes: Slot[int] = EMPTY_SLOT
     active_l2_streams: Slot[int] = EMPTY_SLOT
     l2_reserved_bytes: Slot[int] = EMPTY_SLOT
@@ -851,9 +855,7 @@ class FragmentExecutionDeclaration:
     state_shape: Slot[tuple[int, ...]] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "accepted_per_request": encode(self.accepted_per_request), "sequence_lengths": encode(self.sequence_lengths), "state_shape": encode(self.state_shape),
-        }
+        return {"accepted_per_request": encode(self.accepted_per_request), "sequence_lengths": encode(self.sequence_lengths), "state_shape": encode(self.state_shape)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -866,10 +868,8 @@ class StructureExecutionDeclaration:
     absorbed_source_ops: Slot[tuple[str, ...]] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "gate_width": encode(self.gate_width), "input_capacity_rows": encode(self.input_capacity_rows), "semantic_recipe": encode(self.semantic_recipe),
-            "structure_model_scope": encode(self.structure_model_scope), "absorbed_source_ops": encode(self.absorbed_source_ops),
-        }
+        return {"gate_width": encode(self.gate_width), "input_capacity_rows": encode(self.input_capacity_rows), "semantic_recipe": encode(self.semantic_recipe),
+                "structure_model_scope": encode(self.structure_model_scope), "absorbed_source_ops": encode(self.absorbed_source_ops)}
 
 
 @dataclass(frozen=True, slots=True)

@@ -136,6 +136,23 @@ def apply_layer_quant_override(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
     return merge_layer_quant_override(quant, matched.value) if matched.found else quant
 
 
+_PER_CHANNEL_BLOCK = (1, 1)
+_V41_W8A8_EXCLUSIONS = ("mla.o_b",)
+_V41_W4A8_EXCLUSIONS = ("mla.q_a", "mla.kv_a", "mla.o_a", "mla.o_b", "indexer.wk")
+_V41_W4A8_W8A8_ROLES = ("shared_expert", "mla.q_b", "indexer.wq")
+
+
+def _is_v41_body_layer_plan(plan: LayerPlan) -> bool:
+    """Structural predicate for DeepSeek-V4.1 body layers (zero model-name branching)."""
+    return (
+        plan.scope == "body"
+        and plan.attention == "mla"
+        and plan.mla_variant == "latent_mqa"
+        and plan.cache_kind == "window_compressed"
+        and plan.index_source_status == "exact_config_source_ids"
+    )
+
+
 def projection_quant(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
     """Resolve per-layer native projection defaults before explicit roles.
 
@@ -153,6 +170,32 @@ def projection_quant(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
             "weight_format": quant.native_format,
             "activation_format": quant.native_format,
         }
+    if _is_v41_body_layer_plan(plan):
+        native_fields: dict[str, FrozenJsonValue] = {
+            "weight_format": quant.native_format,
+            "activation_format": quant.native_format,
+        }
+        # Upstream vllm_ascend/models/deepseek_v41/model.py:354-359 constructs
+        # engram.wkv as an unquantized BF16 nn.Linear.
+        defaults["engram_gate"] = dict(native_fields)
+        if quant.activation_format == "int8" and quant.weight_format in {"int8", "int4"}:
+            for category in (_V41_W4A8_EXCLUSIONS if quant.weight_format == "int4" else _V41_W8A8_EXCLUSIONS):
+                defaults[category] = dict(native_fields)
+            if quant.weight_format == "int4":
+                w8a8_fields: dict[str, FrozenJsonValue] = {
+                    "weight_format": "int8",
+                    "activation_format": "int8",
+                    "weight_block": _PER_CHANNEL_BLOCK,
+                    "scale_format": "fp32",
+                    "scale_bytes": FP32_SCALE_BYTES,
+                    "activation_scale_format": "fp32",
+                    "runtime_weight_scale_format": quant.native_format,
+                    "runtime_weight_scale_bytes": dtype_bytes(quant.native_format),
+                    "runtime_activation_scale_format": "fp32",
+                    "runtime_int8_weight_metadata": "scale_only",
+                }
+                for category in _V41_W4A8_W8A8_ROLES:
+                    defaults[category] = dict(w8a8_fields)
     if plan.projection_dtype:
         fields: dict[str, FrozenJsonValue] = {"weight_format": plan.projection_dtype,
                   "activation_format": plan.projection_dtype}
@@ -187,7 +230,7 @@ MX_EXPERT_SCALE_PACK = 2
 LONG_CONTEXT_KV_QUANT_THRESHOLD = 32768
 _STANDARD_MXFP4_EXCLUSIONS: tuple[str, ...] = (
     "mtp", "norm", "router", "lm_head", "embedding", "mhc", "attn_res_proj",
-    "compressor", "vision", "projector", "conv_weight_f32", "conv_weight_bf16",
+    "compressor", "engram_gate", "vision", "projector", "conv_weight_f32", "conv_weight_bf16",
 )
 _STANDARD_MXFP8_EXCLUSIONS: tuple[str, ...] = ("gdn", *_STANDARD_MXFP4_EXCLUSIONS)
 _MXFP4_ROUTED_ACTIVATION = _normalize_override_fields({
@@ -273,11 +316,10 @@ def _quant_deepseek(c: Mapping[str, JsonValue], *, v41: bool) -> QuantSpec:
         activation_scale_pack=MX_EXPERT_SCALE_PACK if scale_bytes == 1 else 1,
         index_dtype="int8", index_scale_dtype="fp16",
         category_overrides=category_overrides,
-        # V4.1 executes the Engram gate as an MXFP8 (32, 32) projection; the
-        # earlier V4 checkpoint keeps it in the BF16 exclusion set.
-        exclusions=(("router", "lm_head", "embedding", "norm", "mhc", "attn_res_proj",
-                     "compressor", "vision", "projector")
-                    + (() if v41 else ("engram_gate",))),
+        # Upstream vllm_ascend/models/deepseek_v41/model.py:354-359 constructs
+        # engram.wkv as an unquantized BF16 nn.Linear on both V4 and V4.1.
+        exclusions=("router", "lm_head", "embedding", "norm", "mhc", "attn_res_proj",
+                    "compressor", "engram_gate", "vision", "projector"),
         source=merge_source({"quant_method": q.get("quant_method", "fp8"),
                              "weight_block_size": str(block),
                              "scale_fmt": scale_fmt,

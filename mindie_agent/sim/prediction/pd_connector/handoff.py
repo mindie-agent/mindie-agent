@@ -23,7 +23,13 @@ from typing import TypeVar
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.ir.workload_distribution import HandoffDemand
-from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.prediction.runtime.contracts import (
+    AllocationBinding,
+    AllocationKey,
+    Event,
+    OccurrenceKey,
+    PoolKey,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
 from mindie_agent.sim.schema.json_wire import WireEncoder
@@ -449,6 +455,34 @@ class PDHandoff(_PDHandoffFields):
     def host_transfers(self) -> tuple[PDTransfer, ...]:
         return tuple(item for item in self.transfers
                      if item.destination_tier == "host")
+
+    def source_ledger_bindings(
+        self, domain: str, ready: Mapping[int, Event],
+    ) -> dict[int, tuple[AllocationBinding, ...]]:
+        """Bind the declared source planes and generations to the prefill ledger."""
+        planes: defaultdict[int, set[tuple[str, tuple[int, ...], str, int]]] = defaultdict(set)
+        for transfer in self.transfers:
+            planes[transfer.source_rank].add((
+                transfer.source_storage or self.request_id, transfer.source_layers,
+                transfer.component, transfer.source_version,
+            ))
+        return {
+            rank: tuple(
+                AllocationBinding(
+                    key=AllocationKey(
+                        occurrence=OccurrenceKey(
+                            runtime_uid=ready[rank].runtime_uid, launch=ready[rank].sequence,
+                            rank=rank, op_id=self.request_id,
+                        ),
+                        scope_kind="pd_source", scope_ordinal=0, symbol=index, generation=generation,
+                    ),
+                    pool=PoolKey(physical_domain=domain, rank=rank, tier="hbm", name="pd_source"),
+                    storage=f"{storage}:{layers}:{component}", amount=0, access="read", acquire=False,
+                )
+                for index, (storage, layers, component, generation) in enumerate(sorted(items))
+            )
+            for rank, items in planes.items()
+        }
 
     def capacity_for(self, rank: int) -> float | None:
         for destination, value in self.receive_capacity_bytes:

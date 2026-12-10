@@ -276,7 +276,7 @@ def test_trace_exact_target_intervals_and_service_lanes(bundle, tmp_path):
     target = replace(bundle, feature_track="target", graph_capture_mode="eager", kpi_receipt=Slot.of(kpis),
                      operators=(main, next_main, vector, shared, dma, aicpu, collective), total_target_layers=1)
     path = tmp_path / "trace_view.json"
-    export_msprof_trace(prepare_msprof_trace(target), path)
+    export_msprof_trace(prepare_msprof_trace(seal_synthetic_bundle(target)), path)
     events = json.loads(path.read_bytes())
     meta = events[0]["args"]
     assert meta["exposed_host_bubble_ns"] == 800
@@ -317,7 +317,7 @@ def test_folded_trace_retains_distinct_die_timestamps(bundle, tmp_path):
         },
     )
     path = tmp_path / "trace_view.json"
-    export_msprof_trace(prepare_msprof_trace(target), path)
+    export_msprof_trace(prepare_msprof_trace(seal_synthetic_bundle(target)), path)
     events = json.loads(path.read_bytes())
     assert [(event["pid"], event["ts"], event["dur"]) for event in events if event.get("cat") == "Kernel"] == [
         (110, 0, 1), (210, 1.001, 1),

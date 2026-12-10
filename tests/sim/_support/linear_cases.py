@@ -34,6 +34,7 @@ from typing import Any
 from mindie_agent.sim import target_graphs
 from mindie_agent.sim.catalog.quant import quant_preset
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_specs import KdaParams, RecurrentKernelSpec
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
@@ -510,7 +511,7 @@ def serpentine(major, minor):
 
 def flash_kda_op(problem):
     kernel = RecurrentKernelSpec(
-        variant="kda_chunk_prefill", lengths=problem.lengths, dtype="bf16",
+        variant="kda_chunk_prefill", lengths=problem.lengths, dtype=DTypeCode.BF16,
         has_initial_state=(problem.has_initial_state,) * len(problem.lengths),
         kda=Slot.of(KdaParams(problem.value_heads, problem.query_heads, 128, 128)),
     )

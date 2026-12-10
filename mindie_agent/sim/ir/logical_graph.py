@@ -19,18 +19,22 @@ from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEn
 from mindie_agent.sim.ir.total_values import JsonObject
 
 from .bindings import (
+    DTypeCode,
     LayerQuantBinding,
     LogicalSourceBinding,
     ModelingError,
     ResolvedCheckpointQuant,
     ValidatedDomainId,
     _cache_canonical_defaults,
+    _require_dtype_code,
     canonical_sha256,
 )
+from .comm_group_algebra import CANONICAL_RANK_GRID_ORDER
 from .feature_plan import StepPhase
 from .leaf_linkage import SpeculativeMethod
 from .linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
 from .op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttributes
+from .op_enums import KernelFamily, PcpLanePolicy, QuantRole
 from .op_semantics import OpAlgebraicSemantics
 from .total_values import EMPTY_SLOT, Slot
 
@@ -38,30 +42,19 @@ _SHA256_HEX_LENGTH = 64
 CANONICAL_ATTENTION_KINDS = frozenset({"gqa", "mla", "kda", "gdn", "dcp", "linear_attention", "mqsmla"})
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class MixedActivationLayerQuantBinding(LayerQuantBinding):
-    """A layer whose routed experts use a different activation format from QKV."""
-
-    routed_activation_dtype: str
-
-    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        fields = LayerQuantBinding.canonical_fields(self, encode)
-        fields["routed_activation_dtype"] = encode(self.routed_activation_dtype)
-        return fields
-
-
-def routed_activation_dtype(binding: LayerQuantBinding) -> str:
-    if isinstance(binding, MixedActivationLayerQuantBinding):
-        return binding.routed_activation_dtype
-    return binding.activation_dtype
+def routed_activation_dtype(binding: LayerQuantBinding) -> DTypeCode:
+    return binding.routed_activation_dtype.value_or(binding.activation_dtype)
 
 
 @dataclass(frozen=True, slots=True)
 class TensorSpec:
     name: str
     shape: tuple[int, ...]
-    dtype: str
+    dtype: DTypeCode
     logical_bytes: int
+
+    def __post_init__(self) -> None:
+        _require_dtype_code(self.dtype, "tensor_spec_dtype")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -103,7 +96,7 @@ class _ParallelFields:
     expert_dp: int
     rank_table: tuple[tuple[int, ...], ...]
     cp_plan: ContextParallelPlan
-    pcp_lane_policy: str
+    pcp_lane_policy: PcpLanePolicy
     redundant_experts_per_rank: int
     linear_sharding: LinearShardingPlan
 
@@ -130,7 +123,7 @@ class ParallelTopology(_ParallelFields):
         expert_dp: int | Literal["derive"] = "derive",
         rank_table: tuple[tuple[int, ...], ...] = (),
         cp_plan: ContextParallelPlan | Literal["derive"] = "derive",
-        pcp_lane_policy: str = "park_extra_lanes",
+        pcp_lane_policy: PcpLanePolicy = "park_extra_lanes",
         redundant_experts_per_rank: int = 0,
         linear_sharding: LinearShardingPlan = EMPTY_LINEAR_SHARDING,
     ) -> None:
@@ -145,7 +138,8 @@ class ParallelTopology(_ParallelFields):
             len(pp_layer_partition) != pp or any(layers < 0 for layers in pp_layer_partition)
         ):
             raise ValueError("pp_layer_partition_invalid")
-        if len(rank_grid_order) != 4 or set(rank_grid_order) != {"tp", "pcp", "dp", "pp"}:
+        if (len(rank_grid_order) != len(CANONICAL_RANK_GRID_ORDER)
+                or set(rank_grid_order) != set(CANONICAL_RANK_GRID_ORDER)):
             raise ValueError("rank_grid_order_invalid")
         flat_ranks = tuple(rank for group in rank_table for rank in group)
         if rank_table and (
@@ -325,14 +319,14 @@ class SuperKernelRegionSpec:
 @dataclass(frozen=True, slots=True)
 class LogicalOpNode:
     op_id: str
-    semantic_kind: str
+    semantic_kind: KernelFamily
     layer_idx: int
     role: LogicalRole
     logical_inputs: tuple[TensorSpec, ...]
     logical_outputs: tuple[TensorSpec, ...]
     data_deps: tuple[str, ...]
     control_deps: tuple[str, ...]
-    quant_role: str
+    quant_role: QuantRole
     semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT
     input_producers: tuple[tuple[int, str, str], ...] = ()
     native_layer_id: Slot[int] = EMPTY_SLOT

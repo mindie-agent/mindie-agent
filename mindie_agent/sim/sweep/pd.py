@@ -44,6 +44,7 @@ from mindie_agent.contracts.ir.capability import (
     ResolvedDeploymentBinding,
 )
 from mindie_agent.contracts.ir.types import DeploymentRole, KvTransferProtocol
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import SimHeartbeatEmitter
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline
@@ -83,6 +84,7 @@ from mindie_agent.sim.schema.common import (
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.hardware_links import Link, disjoint_destination_rank_offset
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonTree,
@@ -105,8 +107,10 @@ from mindie_agent.sim.schema.scenario import (
     missing_scenario_error,
     validate_deployment_mode,
 )
+from mindie_agent.sim.schema.stack import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import LoweringRequest, Phase, Scope, StepRequest
 from mindie_agent.sim.schema.workload import (
+    IterationPlan,
     RequestView,
     _prefill_step_token_budget,
     resolve_prefix_split,
@@ -657,6 +661,18 @@ class _PDReplayTask:
     arrival_rps: float | None = None
 
 
+def _deployment_admission_mode(case: CaseSpec) -> SimulationAdmissionMode:
+    # The deployment ingress stamps its explicit mode into the case sent to each worker.
+    declared = declared_field(case.runtime.metadata, "stage_e_admission_mode")
+    return SimulationAdmissionMode(str(declared.value_or(SimulationAdmissionMode.CERTIFIED_SHIPPING.value)))
+
+
+def _bind_deployment_admission(case: CaseSpec, mode: SimulationAdmissionMode) -> CaseSpec:
+    mode = SimulationAdmissionMode(mode)
+    metadata = tuple((name, value) for name, value in case.runtime.metadata if name != "stage_e_admission_mode")
+    return replace(case, runtime=replace(case.runtime, metadata=(*metadata, ("stage_e_admission_mode", mode.value))))
+
+
 def _replicate_endpoint(case: CaseSpec, instances: int) -> CaseSpec:
     if instances == 1:
         return case
@@ -679,7 +695,7 @@ def _deployment_binding(
 ) -> ResolvedDeploymentBinding:
     """Seal the resolved runtime's physical binding prior to serving replay."""
     spine = CanonicalOriginSpine(case)
-    environment = spine.resolve_environment(StepRequest(phase, scope="model"))
+    environment = spine.resolve_environment(StepRequest(phase, scope="model", admission_mode=_deployment_admission_mode(case)))
     policy = environment.feature_plan.essence
     capture = next((mode for name, mode in policy.capture.mode_by_phase if name == phase), policy.capture.mode)
     domains = tuple(ResolvedCaptureDomainBinding(
@@ -869,7 +885,7 @@ def _evaluate_isolated_prefill(case: CaseSpec, view: RequestView) -> EvaluatedOr
     return CanonicalOriginSpine._evaluate_sla_step(
         case, StepRequest(
             "prefill", view.q_len, view.context, scope="model",
-            requests=(view,), draft_prepare=view.draft_prepare,
+            requests=(view,), draft_prepare=view.draft_prepare, admission_mode=_deployment_admission_mode(case),
         ),
     )
 
@@ -1047,8 +1063,11 @@ def _isolated_decode_evaluator(
     Each decode step observes the scheduler's current context and the engine's
     resident state. Commit and release advance that state before the next step.
     """
+    def admit(case: CaseSpec, plans: Mapping[int, IterationPlan]) -> None:
+        CanonicalOriginSpine(case).admit_serving_iteration(plans, _deployment_admission_mode(case))
+
     replay = CanonicalOriginSpine.predict_pd(
-        declaration, trace_limit=0, event_limit=0, first_token_boundary=task.first_token_boundary,
+        declaration, admit_iteration=admit, trace_limit=0, event_limit=0, first_token_boundary=task.first_token_boundary,
         rank_nodes=placement.rank_nodes, max_concurrency=task.max_concurrency,
         evaluate_isolated_prefill=_evaluate_isolated_prefill, rank_endpoints=placement.rank_endpoints,
     )
@@ -1246,6 +1265,7 @@ def sweep_pd_disaggregation_ratios(
     itl_sla_ms: float | None = None, arrival_rps: float | None = None,
     arrival_scv: float = 1.0, service_scv: float = 1.0, sla_quantile: float | None = None,
     workload_distribution: WorkloadDistributionSpec | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> dict[str, _ReportValue]:
     """Replay each realizable P/D instance ratio against the same arrival stream."""
     if first_token_boundary not in ("prefill_commit", "post_handoff_commit"):
@@ -1263,7 +1283,7 @@ def sweep_pd_disaggregation_ratios(
         has_pool_options=bool(pool_dram_ratio or pool_ssd_ratio or pool_prefix_hit_ratio or ddr_bw_gbps or ssd_bw_gbps),
     )
     assert transfer_mode is not None
-    p, d = parse_case(prefill_case), parse_case(decode_case)
+    p, d = (_bind_deployment_admission(parse_case(case), admission_mode) for case in (prefill_case, decode_case))
     prompt, output, ttft, tpot, mode, _, _, _ = _resolve_pd_sla_and_pool_args(
         p, d, prompt_tokens=prompt_tokens, output_tokens=output_tokens,
         ttft_sla_ms=ttft_sla_ms, tpot_sla_ms=tpot_sla_ms, pd_transfer_mode=transfer_mode,
@@ -2259,7 +2279,7 @@ def _lower_prepared_step_graphs(
     spine: StepCompiler | None = None,
 ) -> tuple[dict[int, tuple[OpSpec, ...]], PreparedStep]:
     """Use the canonical executable rank graphs and their replay metadata."""
-    step = StepRequest(phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope)
+    step = StepRequest(phase, tokens, context, sequences, scope, admission_mode=_deployment_admission_mode(parsed))
     prepared = compile_step(parsed, LoweringRequest(step=Slot.of(step)), spine=spine)
     return {entry.replica: entry.ops for entry in prepared.graph.executable}, prepared
 
@@ -2278,6 +2298,7 @@ def _step_probe_cache_key(
     context: int,
     sequences: int | tuple[int, ...],
     scope: Scope,
+    admission_mode: SimulationAdmissionMode,
 ) -> str:
     """Lossless SHA-256 fingerprint for one canonical baseline step evaluation."""
     payload = {
@@ -2287,6 +2308,8 @@ def _step_probe_cache_key(
         "context": int(context),
         "sequences": sequences,
         "scope": str(scope),
+        "admission_mode": admission_mode.value,
+        "ledger_sha256": load_five_tuple_ledger().ledger_sha256,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=repr).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
@@ -2303,7 +2326,7 @@ def _step_span_ms(
             allow_unbound_formula=allow_unbound_formula, spine=spine,
         )
     key = _step_probe_cache_key(parsed, phase=step.phase, tokens=step.tokens,
-                                context=step.context, sequences=step.sequences, scope=step.scope)
+                                context=step.context, sequences=step.sequences, scope=step.scope, admission_mode=step.admission_mode)
     if key in _STEP_PROBE_CACHE:
         return _STEP_PROBE_CACHE[key]
     span = spine.measure_step_span_ms(step)
@@ -2508,7 +2531,7 @@ def _prefill_step_ms(
     return math.fsum(
         _step_span_ms(
             parsed, StepRequest("prefill", min(budget, compute_tokens - offset),
-                                hit_tokens + offset, scope="model"),
+                                hit_tokens + offset, scope="model", admission_mode=_deployment_admission_mode(parsed)),
             apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
             allow_unbound_formula=allow_unbound_formula,
         ) for offset in range(0, compute_tokens, budget)
@@ -2659,7 +2682,7 @@ def _solve_single_pool_sla(
         parsed.runtime.max_num_batched_tokens / (q_tok + compute_tokens * turnover),
     )) if (colocated and not apply_target_envelope and rewrite_plan is None) else 0
     if colocated and not apply_target_envelope and rewrite_plan is None and flow_limit >= 1:
-        evaluator = StratifiedWorkloadEvaluator(parsed)
+        evaluator = StratifiedWorkloadEvaluator(parsed, admission_mode=_deployment_admission_mode(parsed))
 
         def probe(batch: int) -> _MixedStep | None:
             if batch not in mixed:
@@ -2704,7 +2727,7 @@ def _solve_single_pool_sla(
         sizing = CanonicalOriginSpine.solve_sla_sizing(
             parsed, sla_ms=sla_ms * emit_est if math.isfinite(sla_ms) else sys.float_info.max,
             context=context, output_budget=output_budget, max_sequences_per_dp=max(1, limit),
-            scenarios=CanonicalOriginSpine.DEFAULT_SLA_SCENARIOS[:1],
+            scenarios=CanonicalOriginSpine.DEFAULT_SLA_SCENARIOS[:1], admission_mode=_deployment_admission_mode(parsed),
             deadline_monotonic=(active_deadline.value if (active_deadline := ACTIVE_DEADLINE_MONO.get()).present else None),
         )["scenarios"][0]
         candidate = _record_or_empty(sizing.get("feasible_candidate"))
@@ -4155,6 +4178,7 @@ def solve_optimal_deployment(
     arrival_rps: float | None = None,
     binding_resolver: _DeploymentBindingResolver | None = None,
     workload_distribution: WorkloadDistributionSpec | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> dict[str, _ReportValue]:
     """[Cohesive-Pipeline] Solve the optimal colocated or disaggregated P/D deployment under SLA bounds.
 
@@ -4180,6 +4204,7 @@ def solve_optimal_deployment(
     ):
         raise ModelingError(f"conflicting_deployment_mode:{deployment_mode}!={deployment}")
     overrides_clean = {k: v for k, v in (compose_overrides or {}).items() if v is not None}
+    overrides_clean["admission_mode"] = SimulationAdmissionMode(admission_mode).value
     override_role = overrides_clean.pop("role", None)
     raw_dep = deployment_mode if deployment_mode is not None else deployment
     override_role_promoted = False

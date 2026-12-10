@@ -50,6 +50,8 @@ from ...contracts.capture_evidence import (
     ObservedClockSample,
     positive_clock_mhz,
 )
+from ...contracts.diagnostic import OnboardingGapLedger
+from ...contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
 from ...core.io import safe_read_bounded
 from ...core.outcome import PreconditionError
 from ..analyze.dvfs_provenance import capture_mode_to_dict, dvfs_to_dict
@@ -422,13 +424,21 @@ def _validate_case(case: Mapping[str, Any], *, precomposed: bool = False,
                    diagnostic: bool = False) -> None:
     from . import require_sim_export_services
 
+    if isinstance(case, OnboardingGapLedger) or case == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ProfilerUsageError("diagnostic_unsealed_execution_forbidden")
     sections = ("machine", "model", "runtime", "workload", "slo")
     if missing := [key for key in sections if not isinstance(case.get(key), Mapping)]:
         raise ProfilerUsageError("invalid simulation case: missing_case_sections:" + ",".join(missing))
     runtime, model = case["runtime"], case["model"]
     par = _mapping(runtime.get("parallel"))
+    metadata = _mapping(runtime.get("metadata"))
+    if any(
+        record.get(field) == ProvenanceTier.DIAGNOSTIC_UNSEALED
+        for record in (case, runtime, metadata)
+        for field in ("provenance_tier", "admission_mode", "stage_e_admission_mode")
+    ):
+        raise ProfilerUsageError("diagnostic_unsealed_execution_forbidden")
     if precomposed and not diagnostic:
-        metadata = _mapping(runtime.get("metadata"))
         if metadata.get("diagnostic_mode") is True or metadata.get("production_prediction") is False:
             raise ProfilerUsageError("invalid simulation case: diagnostic_case_not_production")
         if gaps := _case_request_gaps(case):
@@ -468,7 +478,7 @@ def _validate_case(case: Mapping[str, Any], *, precomposed: bool = False,
     services = require_sim_export_services()
     try:
         if validator := services.validate_case:
-            validator(case)
+            validator(dict(case))
         else:
             # Structure export also parses the case. Skip expanding calls.
             services.export_structure(
@@ -597,7 +607,6 @@ _CLOCK_SAMPLE_SOURCES: dict[str, ClockSource] = {
     "trace_aicore_freq": "trace_aicore_freq",
     "db_aicore_freq": "db_aicore_freq",
     "capture_meta": "capture_meta",
-    "npu_smi": "npu_smi",
 }
 _MAX_C7_CLOCK_SAMPLES = 64
 
@@ -617,7 +626,10 @@ def _report_capture_provenance(
                 sample = _mapping(row)
                 timestamp, die_id = sample.get("timestamp_ns"), sample.get("die_id")
                 sample_mhz = positive_clock_mhz(sample.get("freq_mhz"))
-                sample_source = _CLOCK_SAMPLE_SOURCES.get(str(sample.get("source")))
+                source_name = str(sample.get("source"))
+                if source_name == "npu_smi":
+                    raise ValueError("invalid clock source")
+                sample_source = _CLOCK_SAMPLE_SOURCES.get(source_name)
                 if (type(timestamp) is int and timestamp >= 0 and sample_mhz is not None
                         and sample_source is not None and (die_id is None or type(die_id) is int and die_id >= 0)):
                     samples.append(ObservedClockSample(timestamp, sample_mhz, die_id, sample_source))
@@ -644,7 +656,10 @@ def _attach_metadata(case: dict[str, Any], facts: Mapping[str, Any], observed: M
     )
     if bucket_field and not runtime.get(bucket_field):
         metadata["graph_capture_gap"] = bucket_field
-    metadata.update(execution_mode=facts["execution_mode"], observed_profile=dict(observed))
+    metadata.update(
+        execution_mode=facts["execution_mode"], observed_profile=dict(observed),
+        stage_e_admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value,
+    )
     expansion = facts["hccl_op_expansion_mode"]
     if str(expansion or "").strip().lower() not in {"", "unspecified"}:
         metadata["hccl_op_expansion_mode"] = expansion
@@ -823,11 +838,12 @@ def _runtime_facts(
 ) -> dict[str, Any]:
     """Collect only explicitly declared scheduler/runtime facts."""
     sources: list[Mapping[str, Any]] = []
-    for value in (run_meta, bench, client, capture, report, record):
-        if isinstance(value, Mapping):
-            sources.append(value)
-            sources.extend(value[n] for n in ("runtime", "scheduler", "engine") if isinstance(value.get(n), Mapping))
-    int_specs = (
+    for source in (run_meta, bench, client, capture, report, record):
+        if isinstance(source, Mapping):
+            sources.append(source)
+            sources.extend(source[name] for name in ("runtime", "scheduler", "engine")
+                           if isinstance(source.get(name), Mapping))
+    int_specs: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
         ("max_num_seqs", ("max_num_seqs", "max_num_seq", "max_seqs", "maxBatchSize"), ("MAX_NUM_SEQS", "MAX_SEQS"), ("max-num-seqs", "max-seqs", "max-running-requests")),
         ("max_num_batched_tokens", ("max_num_batched_tokens", "max_batched_tokens", "maxPrefillTokens"), ("MAX_NUM_BATCHED_TOKENS",), ("max-num-batched-tokens",)),
         ("max_model_len", ("max_model_len", "max_sequence_length", "max_seq_len"), ("MAX_MODEL_LEN", "MAX_SEQ_LEN"), ("max-model-len", "max-seq-len", "context-length")),
@@ -1127,8 +1143,8 @@ def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: 
     )
     obs_p = next((x[0] for x in (client.get("observed_prompt_tokens"), bench.get("observed_prompt_tokens"))
                   if isinstance(x, Sequence) and not isinstance(x, (str, bytes)) and x), None)
-    pref_suf = next((prefix + suffix for source in (bench, client)
-                     if (prefix := _first_int(source.get("prefix_len"))) is not None
+    pref_suf = next((shared + suffix for source in (bench, client)
+                     if (shared := _first_int(source.get("prefix_len"))) is not None
                      and (suffix := _first_int(source.get("suffix_len"))) is not None), None)
     seq = _first_int(
         overrides.get("seq_len"), req0.get("prompt_tokens"), declared_prompt,
