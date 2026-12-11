@@ -26,7 +26,7 @@ jobs:
     name: Test
     select: selected_by_default
     needs: [ ]
-    runs-on: [ self-hosted, default, arm, cpu=32 ]
+    runs-on: [ self-hosted, default, "${{ inputs.runs_on_arch }}", cpu=32 ]
     container:
       image: ${{ inputs.CP_DOCKER_IMG }}
     steps:
@@ -82,21 +82,26 @@ jobs:
                 --json
           done
 
-          echo "[Pytest] 跑全部 tier0 + tier1 单元与本地集成测试（排除需真实 NPU/宿主/重型归档的 opt-in 用例）"
-          PYTHONPATH=. PYTHONUTF8=1 python3 -m pytest -q \
-            -m "not live_npu and not live_host and not archive_integration" tests/
+          echo "[Pytest] 与 GitHub CI pytest-matrix 完全一致的命令（收集错误不阻断其余用例）"
+          pytest_status=0
+          PYTHONPATH=. PYTHONUTF8=1 python3 -m pytest -m "not live_npu" -q \
+            --continue-on-collection-errors tests/ || pytest_status=$?
 
-          echo "[Pytest] 与 GitHub CI pytest-matrix 完全一致的命令"
-          PYTHONPATH=. PYTHONUTF8=1 python3 -m pytest -m "not live_npu" -q tests/
-
+          live_status=0
           if [ "${{ inputs.live_npu }}" = "true" ]; then
               echo "[Pytest] live_npu 实机昇腾 A2/A3/A5 验证"
               if [ -n "${{ inputs.live_npu_host }}" ]; then
                   python3 scripts/ci/run_live_npu_pytest.py \
-                    --host "${{ inputs.live_npu_host }}" -- -ra tests/
+                    --host "${{ inputs.live_npu_host }}" -- -ra tests/ || live_status=$?
               else
-                  MINDIE_LIVE_NPU=1 python3 -m pytest -ra -m live_npu tests/
+                  MINDIE_LIVE_NPU=1 python3 -m pytest -ra -m live_npu tests/ || live_status=$?
               fi
           else
               echo "[Pytest] live_npu 未开启（传入 live_npu=true 时执行实机用例）"
           fi
+
+          if [ "${pytest_status}" -ne 0 ] || [ "${live_status}" -ne 0 ]; then
+              echo "ERROR: pytest_status=${pytest_status} live_status=${live_status}"
+              exit 1
+          fi
+          echo "[Pytest] 全部通过"
