@@ -21,7 +21,6 @@ jobs:
     needs: [ ]
     runs-on: [ self-hosted, default, "${{ inputs.runs_on_arch }}", cpu=64 ]
     permissions:
-      id-token: write
       repository: read
     container:
       image: ${{ inputs.CP_DOCKER_IMG }}
@@ -33,14 +32,6 @@ jobs:
         with:
           repository: ${{atomgit.repositoryurl}}
           ref: refs/merge-requests/${{ inputs.pr_id }}/merge
-
-      - name: oidc-auth
-        uses: huaweicloud-oidc-auth
-        with:
-          audience: mindie_pr_trust
-          region: cn-north-4
-          agency_urn: iam::0d335fcedd00f3140f8ac01eaca892e0:agency:mindie_pr_trust
-          provider_urn: iam::0d335fcedd00f3140f8ac01eaca892e0:oidcProvider:mindie_pr_trust
 
       - name: Execute_shell
         id: build_dist
@@ -64,18 +55,17 @@ jobs:
           fi
           echo "[Build] artifacts: wheel=${WHEEL_NUM} sdist=${SDIST_NUM}"
 
-          echo "[Build] 打包为固定名产物，供同 PR 的 UT 作业从 OBS 拉取"
+          echo "[Build] 打包为固定名产物，供同 PR 的 UT 作业下载流水线 artifact"
           rm -rf "${WORKSPACE}/dist"
           mkdir -p "${WORKSPACE}/dist"
           cp /tmp/mindie-dist/*.whl /tmp/mindie-dist/*.tar.gz "${WORKSPACE}/dist/"
           tar -czf "${WORKSPACE}/dist/mindie-agent-dist.tar.gz" -C /tmp/mindie-dist .
           ls -lh "${WORKSPACE}/dist"
 
-      - name: upload build artifacts to obs
-        id: upload_obs_build
-        uses: obs-upload
+      - name: upload build artifact
+        id: upload_build_artifact
+        uses: upload-artifact
         with:
-          endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
-          bucket: "mindie-pr"
-          artifact-path: dist/mindie-agent-dist.tar.gz
-          object-prefix: monitor/ascend/MindIE-Agent/${{ inputs.pr_id }}/build/${{ inputs.runs_on_arch }}
+          name: mindie-agent-dist-pr${{ inputs.pr_id }}-${{ inputs.runs_on_arch }}
+          path: dist/mindie-agent-dist.tar.gz
+          overwrite: true
