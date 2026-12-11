@@ -1,0 +1,102 @@
+name: UT Job
+
+on:
+  workflow_call:
+    inputs:
+      CP_DOCKER_IMG:
+        required: true
+        type: string
+      pr_id:
+        required: true
+        type: string
+      runs_on_arch:
+        required: true
+        type: string
+      live_npu:
+        required: false
+        type: string
+        default: "false"
+      live_npu_host:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  JOB_Compile:
+    name: Test
+    select: selected_by_default
+    needs: [ ]
+    runs-on: [ self-hosted, default, arm, cpu=32 ]
+    container:
+      image: ${{ inputs.CP_DOCKER_IMG }}
+    steps:
+      - name: Checkout repository with pre merge
+        uses: checkout
+        with:
+          repository: ${{atomgit.repositoryurl}}
+          ref: refs/merge-requests/${{ inputs.pr_id }}/merge
+
+      - name: Execute_shell
+        run: |-
+          set -euo pipefail
+          WORKSPACE=${{atomgit.workspace}}
+          cd "${WORKSPACE}"
+
+          python3 --version
+          python3 -m pip install --no-cache-dir --upgrade build pytest "PyYAML>=6.0,<7" "packaging>=24.0"
+
+          echo "[Release] 生成发布门禁消费的离线发布目录（Wheel + Wheelhouse + SHA256SUMS + release-channel.json）"
+          python3 scripts/release/build_release.py \
+            --output-dir /tmp/mindie-release \
+            --corpora-dir ./corpora \
+            --revision 1 \
+            --json
+
+          shopt -s nullglob
+          release_wheels=(/tmp/mindie-release/wheelhouse/mindie_agent-*.whl)
+          if [ ${#release_wheels[@]} -eq 0 ]; then
+              echo "ERROR: 未在 /tmp/mindie-release/wheelhouse 找到 mindie_agent-*.whl"
+              exit 1
+          fi
+          WHEEL_PATH="${release_wheels[0]}"
+          echo "[Release] wheel: ${WHEEL_PATH}"
+
+          echo "[R3] 发布消费端契约与防篡改自检"
+          PYTHONPATH=. python3 scripts/release/check_r3_consumer.py \
+            --release-dir /tmp/mindie-release \
+            --ssot plugins/ssot.yaml \
+            --json
+
+          echo "[R7] 隔离虚拟环境安装、冷启动耗时与 MCP 握手冒烟"
+          PYTHONPATH=. python3 scripts/release/check_r7_wheel_smoke.py \
+            --wheelhouse-dir /tmp/mindie-release/wheelhouse \
+            --repo-root . \
+            --json
+
+          for profile in mac wsl2 win11 ascend; do
+              echo "===== [HostSurface] verify_host_surface --profile ${profile} ====="
+              python3 scripts/verify_host_surface.py \
+                --profile "${profile}" \
+                --wheel "${WHEEL_PATH}" \
+                --wheelhouse-dir /tmp/mindie-release/wheelhouse \
+                --json
+          done
+
+          echo "[Pytest] 跑全部 tier0 + tier1 单元与本地集成测试（排除需真实 NPU/宿主/重型归档的 opt-in 用例）"
+          PYTHONPATH=. PYTHONUTF8=1 python3 -m pytest -q \
+            -m "not live_npu and not live_host and not archive_integration" tests/
+
+          echo "[Pytest] 与 GitHub CI pytest-matrix 完全一致的命令"
+          PYTHONPATH=. PYTHONUTF8=1 python3 -m pytest -m "not live_npu" -q tests/
+
+          if [ "${{ inputs.live_npu }}" = "true" ]; then
+              echo "[Pytest] live_npu 实机昇腾 A2/A3/A5 验证"
+              if [ -n "${{ inputs.live_npu_host }}" ]; then
+                  python3 scripts/ci/run_live_npu_pytest.py \
+                    --host "${{ inputs.live_npu_host }}" -- -ra tests/
+              else
+                  MINDIE_LIVE_NPU=1 python3 -m pytest -ra -m live_npu tests/
+              fi
+          else
+              echo "[Pytest] live_npu 未开启（传入 live_npu=true 时执行实机用例）"
+          fi
