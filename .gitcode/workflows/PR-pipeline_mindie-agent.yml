@@ -140,6 +140,39 @@ stages:
               apply_label: 'true'
               run_url: https://gitcode.com/${{ env.owner_name }}/${{ atomgit.event.repository.name }}/actions/runs/${{ atomgit.workflow_run_id }}
 
+  stage2:
+    name: Build
+    select: selected_by_default
+    jobs:
+      Build_linux_x86:
+        name: Build_linux_x86
+        if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          CP_DOCKER_IMG: "swr.cn-north-4.myhuaweicloud.com/inference/ascend_mindie_ubuntu_x86:20260908_ubuntu24_3.2.0_cann9.1.0_torch2.9.0_py311"
+          runs_on_arch: "x86"
+          pr_id: "${{ atomgit.event.pull_request.number }}"
+
+      Build_linux_arm:
+        name: Build_linux_arm
+        if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
+        uses: .gitcode/workflows/build_job.yml
+        with:
+          CP_DOCKER_IMG: "swr.cn-north-4.myhuaweicloud.com/inference/ascend_mindie_ubuntu_aarch64:20260908_ubuntu24_3.2.0_cann9.1.0_torch2.9.0_py311"
+          runs_on_arch: "arm"
+          pr_id: "${{ atomgit.event.pull_request.number }}"
+
+      UT_linux_arm:
+        name: UT_linux_arm
+        if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
+        uses: .gitcode/workflows/ut_job.yml
+        with:
+          CP_DOCKER_IMG: "swr.cn-north-4.myhuaweicloud.com/inference/ascend_mindie_ubuntu_aarch64:20260908_ubuntu24_3.2.0_cann9.1.0_torch2.9.0_py311"
+          runs_on_arch: "arm"
+          pr_id: "${{ atomgit.event.pull_request.number }}"
+          # live_npu 默认关闭；需要真实昇腾 A2/A3/A5 时在调用侧打开
+          live_npu: "false"
+
 post:
   jobs:
     query_pipeline:
