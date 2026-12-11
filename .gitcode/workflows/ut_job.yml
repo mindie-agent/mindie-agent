@@ -45,9 +45,42 @@ jobs:
           python3 --version
           python3 -m pip install --no-cache-dir --upgrade build pytest openpyxl "PyYAML>=6.0,<7" "packaging>=24.0"
 
-          echo "[Release] 生成发布门禁消费的离线发布目录（Wheel + Wheelhouse + SHA256SUMS + release-channel.json）"
+          echo "[BuildArtifact] 从 PR build 产物拉取 wheel/sdist（等待同 stage 的 Build 作业上传）"
+          export BUILD_ARTIFACT_URL="https://mindie-pr.obs.cn-north-4.myhuaweicloud.com/monitor/ascend/MindIE-Agent/${{ inputs.pr_id }}/build/${{ inputs.runs_on_arch }}/mindie-agent-dist.tar.gz"
+          rm -rf /tmp/mindie-dist /tmp/mindie-dist.tgz
+          python3 - <<'PY'
+          import os, sys, time, urllib.request
+
+          url = os.environ["BUILD_ARTIFACT_URL"]
+          for attempt in range(1, 31):
+              try:
+                  with urllib.request.urlopen(url, timeout=60) as resp:
+                      payload = resp.read()
+                  with open("/tmp/mindie-dist.tgz", "wb") as fh:
+                      fh.write(payload)
+                  print(f"[BuildArtifact] 下载成功（第 {attempt} 次尝试）: {url} ({len(payload)} bytes)")
+                  break
+              except Exception as exc:  # noqa: BLE001 - 重试直至构建产物可用
+                  print(f"[BuildArtifact] 第 {attempt} 次拉取失败: {exc}")
+                  time.sleep(10)
+          else:
+              sys.exit(f"[BuildArtifact] ERROR: 30 次重试后仍无法拉取 {url}（Build 作业未成功或未上传产物）")
+          PY
+
+          mkdir -p /tmp/mindie-dist
+          tar -xzf /tmp/mindie-dist.tgz -C /tmp/mindie-dist
+          ls -lh /tmp/mindie-dist
+          BUILD_WHEEL=$(find /tmp/mindie-dist -maxdepth 1 -name 'mindie_agent-*.whl' | head -n 1)
+          if [ -z "${BUILD_WHEEL}" ]; then
+              echo "ERROR: PR build 产物中缺少 mindie_agent-*.whl"
+              exit 1
+          fi
+          echo "[BuildArtifact] 使用 PR build wheel: ${BUILD_WHEEL}"
+
+          echo "[Release] 基于 PR build 产物生成发布门禁消费的离线发布目录（Wheel + Wheelhouse + SHA256SUMS + release-channel.json）"
           python3 scripts/release/build_release.py \
             --output-dir /tmp/mindie-release \
+            --wheel "${BUILD_WHEEL}" \
             --corpora-dir ./corpora \
             --revision 1 \
             --json
