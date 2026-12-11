@@ -43,7 +43,7 @@ jobs:
           cd "${WORKSPACE}"
 
           python3 --version
-          python3 -m pip install --no-cache-dir --upgrade build pytest "PyYAML>=6.0,<7" "packaging>=24.0"
+          python3 -m pip install --no-cache-dir --upgrade build pytest openpyxl "PyYAML>=6.0,<7" "packaging>=24.0"
 
           echo "[Release] 生成发布门禁消费的离线发布目录（Wheel + Wheelhouse + SHA256SUMS + release-channel.json）"
           python3 scripts/release/build_release.py \

@@ -21,7 +21,6 @@ jobs:
     needs: [ ]
     runs-on: [ self-hosted, default, "${{ inputs.runs_on_arch }}", cpu=64 ]
     permissions:
-      id-token: write
       repository: read
     container:
       image: ${{ inputs.CP_DOCKER_IMG }}
@@ -33,14 +32,6 @@ jobs:
         with:
           repository: ${{atomgit.repositoryurl}}
           ref: refs/merge-requests/${{ inputs.pr_id }}/merge
-
-      - name: oidc-auth
-        uses: huaweicloud-oidc-auth
-        with:
-          audience: mindie_pr_trust
-          region: cn-north-4
-          agency_urn: iam::0d335fcedd00f3140f8ac01eaca892e0:agency:mindie_pr_trust
-          provider_urn: iam::0d335fcedd00f3140f8ac01eaca892e0:oidcProvider:mindie_pr_trust
 
       - name: Execute_shell
         id: build_dist
@@ -54,9 +45,6 @@ jobs:
 
           echo "[Build] 同时构建 .whl 与 .tar.gz，产物输出到 /tmp/mindie-dist"
           python3 -m build -o /tmp/mindie-dist
-
-          echo "[Build] 仅构建 Wheel，复用同一输出目录"
-          python3 -m build --wheel -o /tmp/mindie-dist
 
           ls -lh /tmp/mindie-dist
           WHEEL_NUM=$(find /tmp/mindie-dist -maxdepth 1 -name 'mindie_agent-*.whl' | wc -l)
