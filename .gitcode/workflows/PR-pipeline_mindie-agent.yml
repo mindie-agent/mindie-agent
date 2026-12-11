@@ -162,6 +162,10 @@ stages:
           runs_on_arch: "arm"
           pr_id: "${{ atomgit.event.pull_request.number }}"
 
+  stage3:
+    name: UT
+    select: selected_by_default
+    jobs:
       UT_linux_arm:
         name: UT_linux_arm
         if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
