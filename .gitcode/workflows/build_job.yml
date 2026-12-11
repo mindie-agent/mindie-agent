@@ -3,9 +3,6 @@ name: Build Job
 on:
   workflow_call:
     inputs:
-      abi_type:
-        required: true
-        type: string
       CP_DOCKER_IMG:
         required: true
         type: string
@@ -16,9 +13,6 @@ on:
         required: false
         type: string
         default: "x64"
-      arch:
-        required: true
-        type: string
 
 jobs:
   JOB_Compile:
