@@ -16,6 +16,7 @@ env:
 permissions:
   project: read
   repository: read
+  id-token: write
   pr: write
   note: write
 
