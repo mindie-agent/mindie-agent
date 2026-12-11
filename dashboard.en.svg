@@ -20,12 +20,12 @@
   <rect x="1" y="1" width="958" height="56" rx="12" fill="#F8FAFC"/>
   <line x1="1" y1="57" x2="959" y2="57" stroke="#E2E8F0" stroke-width="1"/>
   <text x="24" y="35" class="font title">MindIE Agent Repository &amp; Download Statistics</text>
-  <text x="936" y="35" text-anchor="end" class="font sync">Updated every 12h · 2026-12-10 09:54 (UTC+8)</text>
+  <text x="936" y="35" text-anchor="end" class="font sync">Updated every 12h · 2026-12-11 12:56 (UTC+8)</text>
   <rect x="24" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="24" y="72" width="4" height="86" rx="2" fill="#7045F5"/>
   <text x="38" y="95" class="font kpi-label">Stars / Forks</text>
-  <text x="38" y="124" class="font kpi-val">125 ★  ·  69 ⑂</text>
-  <text x="38" y="144" class="font kpi-sub">Org total: 141 Stars · 128 Forks</text>
+  <text x="38" y="124" class="font kpi-val">126 ★  ·  69 ⑂</text>
+  <text x="38" y="144" class="font kpi-sub">Org total: 144 Stars · 129 Forks</text>
   <rect x="256" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="256" y="72" width="4" height="86" rx="2" fill="#10A37F"/>
   <text x="270" y="95" class="font kpi-label">Client Plugin Clones</text>
@@ -39,8 +39,8 @@
   <rect x="720" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="720" y="72" width="4" height="86" rx="2" fill="#0F766E"/>
   <text x="734" y="95" class="font kpi-label">Release Downloads</text>
-  <text x="734" y="124" class="font kpi-val">36,764</text>
-  <text x="734" y="144" class="font kpi-sub">74,529 total asset downloads</text>
+  <text x="734" y="124" class="font kpi-val">37,541</text>
+  <text x="734" y="144" class="font kpi-sub">75,518 total asset downloads</text>
   <rect x="24" y="174" width="912" height="178" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <text x="40" y="198" class="font sec-title">Client Plugin Distribution</text>
   <rect x="40" y="210" width="880" height="12" rx="6" fill="#E2E8F0"/>
@@ -93,17 +93,17 @@
   <text x="50" y="427" class="mono td-repo">mindie-agent</text>
   <text x="268" y="427" class="font td-cat">Main Entry</text>
   <text x="368" y="427" class="mono td-sub">v0.1.18</text>
-  <text x="545" y="427" text-anchor="end" class="mono td-num">125 / 69</text>
+  <text x="545" y="427" text-anchor="end" class="mono td-num">126 / 69</text>
   <text x="665" y="427" text-anchor="end" class="mono td-bold">6,638</text>
   <text x="815" y="427" text-anchor="end" class="mono td-num">774 (316)</text>
-  <text x="920" y="427" text-anchor="end" class="mono td-num">4,031</text>
+  <text x="920" y="427" text-anchor="end" class="mono td-num">4,241</text>
   <rect x="25" y="439" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="439" x2="936" y2="439" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="456" r="3.5" fill="#0F766E"/>
   <text x="50" y="460" class="mono td-repo">awesome-mindie-skills</text>
   <text x="268" y="460" class="font td-cat">Skills Hub</text>
   <text x="368" y="460" class="mono td-sub">commit@13619351</text>
-  <text x="545" y="460" text-anchor="end" class="mono td-num">5 / 8</text>
+  <text x="545" y="460" text-anchor="end" class="mono td-num">6 / 8</text>
   <text x="665" y="460" text-anchor="end" class="mono td-bold">426</text>
   <text x="815" y="460" text-anchor="end" class="mono td-num">49 (34)</text>
   <text x="920" y="460" text-anchor="end" class="mono td-num">-</text>
@@ -112,10 +112,10 @@
   <text x="50" y="493" class="mono td-repo">mindie-agent-codex</text>
   <text x="268" y="493" class="font td-cat">Client Plugin</text>
   <text x="368" y="493" class="mono td-sub">v0.1.40</text>
-  <text x="545" y="493" text-anchor="end" class="mono td-num">0 / 6</text>
+  <text x="545" y="493" text-anchor="end" class="mono td-num">0 / 7</text>
   <text x="665" y="493" text-anchor="end" class="mono td-bold">18,378</text>
   <text x="815" y="493" text-anchor="end" class="mono td-num">2,727 (228)</text>
-  <text x="920" y="493" text-anchor="end" class="mono td-num">22,873</text>
+  <text x="920" y="493" text-anchor="end" class="mono td-num">23,436</text>
   <rect x="25" y="505" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="505" x2="936" y2="505" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="522" r="3.5" fill="#D97757"/>
@@ -198,7 +198,7 @@
   <text x="50" y="790" class="mono td-repo">remote-dev</text>
   <text x="268" y="790" class="font td-cat">Core Runtime</text>
   <text x="368" y="790" class="mono td-sub">v0.11.15</text>
-  <text x="545" y="790" text-anchor="end" class="mono td-num">2 / 3</text>
+  <text x="545" y="790" text-anchor="end" class="mono td-num">3 / 3</text>
   <text x="665" y="790" text-anchor="end" class="mono td-bold">11,009</text>
   <text x="815" y="790" text-anchor="end" class="mono td-num">158 (85)</text>
   <text x="920" y="790" text-anchor="end" class="mono td-num">450</text>
@@ -229,7 +229,7 @@
   <text x="545" y="889" text-anchor="end" class="mono td-num">3 / 3</text>
   <text x="665" y="889" text-anchor="end" class="mono td-bold">8,456</text>
   <text x="815" y="889" text-anchor="end" class="mono td-num">683 (131)</text>
-  <text x="920" y="889" text-anchor="end" class="mono td-num">441</text>
+  <text x="920" y="889" text-anchor="end" class="mono td-num">443</text>
   <rect x="25" y="901" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="901" x2="936" y2="901" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="918" r="3.5" fill="#D97706"/>
@@ -258,7 +258,7 @@
   <text x="545" y="988" text-anchor="end" class="mono td-num">0 / 0</text>
   <text x="665" y="988" text-anchor="end" class="mono td-bold">4,113</text>
   <text x="815" y="988" text-anchor="end" class="mono td-num">67 (48)</text>
-  <text x="920" y="988" text-anchor="end" class="mono td-num">282</text>
+  <text x="920" y="988" text-anchor="end" class="mono td-num">284</text>
   <line x1="24" y1="1000" x2="936" y2="1000" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="1017" r="3.5" fill="#64748B"/>
   <text x="50" y="1021" class="mono td-repo">mindie-bench</text>
