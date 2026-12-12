@@ -1,3 +1,14 @@
+<!-- github-mirror-notice:start -->
+> [!IMPORTANT]
+> **项目整体迁移公告 / Project Migration Notice**
+>
+> **MindIE-Agent 主仓库已正式迁移至 GitCode**：👉 **[https://gitcode.com/Ascend/MindIE-Agent](https://gitcode.com/Ascend/MindIE-Agent)**
+>
+> - **主开发与社区入口**：请前往 **[Ascend/MindIE-Agent (GitCode)](https://gitcode.com/Ascend/MindIE-Agent)** 提交 Issue、Pull Request、获取最新版本发布与最新安装脚本。
+> - **本仓库定位**：本 GitHub 仓库（`mindie-agent/mindie-agent`）已切换为 GitCode 主仓 `master` 分支的**定时自动只读镜像**。
+> - **旧版多仓归档**：原 v0.1.x 多仓架构的核心组件、插件与知识语料已全部整合至 GitCode 单仓，对应历史组件仓已转为私有归档；原主仓 v0.1 历史保留在 [`archive/v0.1`](https://github.com/mindie-agent/mindie-agent/tree/archive/v0.1) 分支。
+<!-- github-mirror-notice:end -->
+
 <p align="center">
   <img src="assets/brand/mindie-agent-logo.png" alt="MindIE-Agent Logo" width="128" height="128">
 </p>

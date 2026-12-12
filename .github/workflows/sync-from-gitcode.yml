@@ -1,0 +1,78 @@
+name: Sync Mirror from GitCode
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force re-sync even if upstream commit SHA is unchanged"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-from-gitcode
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Mirror Ascend/MindIE-Agent (GitCode -> GitHub)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GitHub mirror
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Fetch GitCode master
+        id: fetch
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git -c credential.helper= fetch --no-tags https://gitcode.com/Ascend/MindIE-Agent.git master
+          UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
+          SHORT_SHA="$(git rev-parse --short=12 FETCH_HEAD)"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Fetched GitCode Ascend/MindIE-Agent@${UPSTREAM_SHA}"
+
+      - name: Synchronize tree and apply GitHub migration banner
+        run: |
+          set -euo pipefail
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 .github/scripts/sync_from_gitcode.py \
+            --upstream-sha "${{ steps.fetch.outputs.upstream_sha }}" \
+            ${FORCE_FLAG}
+
+      - name: Commit and push mirror updates
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain -- .github/workflows)" ]; then
+            echo "ERROR: sync touched .github/workflows; aborting to preserve GITHUB_TOKEN compatibility." >&2
+            git status --short -- .github/workflows >&2
+            exit 1
+          fi
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to push; mirror is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit \
+            -m "chore(mirror): sync Ascend/MindIE-Agent@${{ steps.fetch.outputs.short_sha }}" \
+            -m "Upstream-GitCode-Commit: ${{ steps.fetch.outputs.upstream_sha }}"
+          git push origin HEAD:main

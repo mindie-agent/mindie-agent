@@ -1,3 +1,14 @@
+<!-- github-mirror-notice:start -->
+> [!IMPORTANT]
+> **Project Migration Notice**
+>
+> **The primary MindIE-Agent repository has migrated to GitCode**: 👉 **[https://gitcode.com/Ascend/MindIE-Agent](https://gitcode.com/Ascend/MindIE-Agent)**
+>
+> - **Primary Home**: Please file Issues, submit Pull Requests, and download official releases at **[Ascend/MindIE-Agent (GitCode)](https://gitcode.com/Ascend/MindIE-Agent)**.
+> - **Mirror Status**: This GitHub repository (`mindie-agent/mindie-agent`) is an **automated read-only mirror** of the GitCode `master` branch.
+> - **Legacy Multi-Repo Consolidation**: Core runtime components, host plugins, and knowledge corpora from v0.1.x have been consolidated into the unified GitCode monorepo and their legacy GitHub repositories have been archived as private; legacy v0.1 main-repo history is preserved on the [`archive/v0.1`](https://github.com/mindie-agent/mindie-agent/tree/archive/v0.1) branch.
+<!-- github-mirror-notice:end -->
+
 <p align="center">
   <img src="assets/brand/mindie-agent-logo.png" alt="MindIE-Agent Logo" width="128" height="128">
 </p>
