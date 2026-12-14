@@ -37,22 +37,22 @@ LAYER_PATHS = (
         "hardware_derivation.py", "custom_hardware.py", "feature_mechanisms.py", "workload/",
     ),
     (
-        "hub/__init__.py", "hub/hardware_env.py", "hub/abi_resolver.py", "hub/quant_resolver.py",
-        "hub/feature_resolver.py", "stacks/", "compose/",
+        "hub/__init__.py", "hub/hardware_env.py", "hub/abi_resolver.py", "hub/abi/",
+        "hub/quant_resolver.py", "hub/feature_resolver.py", "stacks/", "compose/",
     ),
     (
         "prediction/operators/", "prediction/runtime/", "prediction/engine_periodic/",
         "prediction/scheduling/", "prediction/cache_path/", "prediction/cache_execution/",
-        "templates/", "prediction/__init__.py",
+        "prediction/__init__.py",
         # Shared Engine submission primitives used by both hub and leaves.
         "prediction/engine.py", "prediction/ownership.py",
         "prediction/program/__init__.py", "prediction/program/pipeline.py", "prediction/program/stages.py",
     ),
     (
-        "hub/spine.py", "hub/lowering.py", "hub/graph_rewrite.py",
+        "hub/spine.py", "hub/lowering/", "hub/graph_rewrite.py",
         "hub/evaluator.py", "hub/roofline.py", "hub/leaf_registry.py", "prediction/",
     ),
-    ("rewrite/", "optimization/", "sweep/", "solve.py"),
+    ("modeling/", "sweep/", "solve.py"),
     (
         "export/", "structure/", "structure_values/", "structure_contracts.py",
         "structure_implementations.py", "structure_subgraphs.py", "observations/",
@@ -679,7 +679,7 @@ def obligation_deriver_imports(root: Path) -> Iterator[Edge]:
     """Follow local imports reachable from the source-obligation owner."""
     owner = f"{SIM}.catalog.obligation_deriver"
     banned = tuple(f"{SIM}.{part}" for part in (
-        "prediction", "hub", "rewrite", "optimization", "public", "export", "cli",
+        "prediction", "hub", "modeling", "public", "export", "cli",
     ))
     modules = {module_name(path, root): path for path in (root / "mindie_agent").rglob("*.py")}
     if owner not in modules:
@@ -821,8 +821,8 @@ def self_test() -> None:
         "prediction/implementation_registry.py": 'REGISTRY = {"m": "mindie_agent.sim.ir.clean"}\n',
         "primitives/loader.py": "def lookup(): ...\n",
         "export/wire.py": "from mindie_agent.sim.hub.spine import run\n",
-        "optimization/solver.py": "from mindie_agent.sim.hub.spine import run\n",
-        "optimization/allowed.py": "from mindie_agent.sim.hub.spine import CanonicalOriginSpine\n",
+        "modeling/solver.py": "from mindie_agent.sim.hub.spine import run\n",
+        "modeling/allowed.py": "from mindie_agent.sim.hub.spine import CanonicalOriginSpine\n",
         "prediction/operators/leaf.py": (
             "from typing import TYPE_CHECKING as CHECK\n"
             "from mindie_agent.sim.primitives import loader as tables\n"
@@ -892,7 +892,7 @@ def self_test() -> None:
             (f"{SIM}.export.wire", "import_module", False, "D4"),
             (f"{SIM}.export.wire", "lazy_import", False, "D4"),
         } <= forbidden
-        assert not any(item["src"] == f"{SIM}.optimization.allowed" for item in all_layers["forbidden_edges"])
+        assert not any(item["src"] == f"{SIM}.modeling.allowed" for item in all_layers["forbidden_edges"])
         for name in ("__init__.py", "prediction/implementation_registry.py"):
             package = SIM if name == "__init__.py" else f"{SIM}.prediction.implementation_registry"
             edges, _ = extract(ast.parse(fixtures[name]), package, Path(name), set(all_layers["layers"]))

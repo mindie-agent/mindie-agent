@@ -25,140 +25,120 @@ from typing import TypeAlias
 
 from mindie_agent.sim.ir.bindings import NodeId, PortName
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import FusionBoundaryDeclaration
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import JsonObject, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import project_json
-from mindie_agent.sim.schema.operators import FieldDisposition, OpSpec
 from mindie_agent.sim.schema.structure_native import WireValue
 
 _AuditValue: TypeAlias = "WireValue | CaptureSegmentKey | None | Sequence[_AuditValue] | Mapping[str, _AuditValue]"
-
+_ProgramOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
 CAPTURE_SEGMENT_FIELD = "capture_segment_key"
-LEGACY_CAPTURE_ORDINAL = "graph_segment"
 
 
-def capture_segment_key(op: OpSpec) -> CaptureSegmentKey | None:
-    """Read a capture assignment, adapting legacy ordinals at the boundary."""
-    if op.capture.present:
-        capture = op.capture_replay
-        if capture.segment.present:
-            return capture.segment.value
-        segment_ordinal = capture.segment_ordinal
-        if type(segment_ordinal) is int and segment_ordinal != 0:
-            return CaptureSegmentKey("body", "body", segment_ordinal)
-        if isinstance(segment_ordinal, str) and segment_ordinal:
-            return (CaptureSegmentKey("body", "body", int(segment_ordinal)) if segment_ordinal.isdecimal()
-                    else CaptureSegmentKey("body", segment_ordinal, 0))
+def _capture_split_tokens(op: _ProgramOp) -> tuple[str, ...]:
+    """Return strong-typed split-matching identifiers with zero ``.recipe`` reads."""
+    if isinstance(op, PhysicalKernelOp):
+        abi = op.abi_binding
+        return tuple(tok for tok in (op.family, abi.implementation_id, abi.abi_id, abi.aclnn_symbol) if tok)
+    lowering = op.execution.lowering
+    family = lowering.semantic_family.value.value if lowering.semantic_family.present else op.semantic_kind
+    raw = (
+        family,
+        lowering.implementation.value_or(""),
+        lowering.kernel.value.value if lowering.kernel.present else "",
+        lowering.native_kind.value.value if lowering.native_kind.present else "",
+        lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else "",
+        lowering.caller.value_or(""),
+        lowering.native_call.value.caller.value_or("") if lowering.native_call.present else "",
+        op.capture.value.capture_split_source.value.family.value
+        if (op.capture.present and op.capture.value.capture_split_source.present) else "",
+    )
+    return tuple(tok for tok in raw if tok)
+
+
+def capture_segment_key(op: _ProgramOp) -> CaptureSegmentKey | None:
+    """Read a capture assignment directly from typed ``PhysicalCaptureDeclaration``."""
+    if isinstance(op, PhysicalKernelOp) or not op.capture.present:
         return None
+    capture = op.capture.value
+    if capture.segment.present:
+        return capture.segment.value
+    seg = capture.segment_ordinal
+    if type(seg) is int and seg != 0:
+        return CaptureSegmentKey("body", "body", seg)
+    if isinstance(seg, str) and seg:
+        return (
+            CaptureSegmentKey("body", "body", int(seg)) if seg.isdecimal()
+            else CaptureSegmentKey("body", seg, 0)
+        )
     return None
 
 
+def _op_phase(op: _ProgramOp) -> str:
+    return op.role if isinstance(op, LogicalOpNode) else ""
+
+
 def capture_partition(
-    ops: Iterable[OpSpec],
+    ops: Iterable[_ProgramOp],
     runtime: Software,
     replay_scope: str | None = None,
 ) -> dict[str, tuple[bool, CaptureSegmentKey]] | None:
-    """Predict the capture split before transforms run.
-
-    ``GraphPolicy.apply`` normally runs after generic fusion.  The transforms
-    need the same split rule now so a split (eager) family is not folded into
-    a captured neighbour and then relabelled as a fused captured node.
-    """
-    if replay_scope == "none":
+    """Predict the capture split before transforms run."""
+    if replay_scope in {"none", "full"} or str(runtime.graph_mode).lower() in {"none", "off", "eager", "disabled"}:
         return None
-    if replay_scope == "full":
-        return None
-    mode = str(runtime.graph_mode).lower()
-    if mode in {"none", "off", "eager", "disabled"}:
-        return None
-    phases = {op.phase for op in ops if op.phase}
+    items = tuple(ops)
+    phases = {p for op in items if (p := _op_phase(op))}
     if replay_scope is None:
-        full = (str(runtime.graph_capture_mode) == "full"
-                and not bool(runtime.invalid_full_modes)
-                and phases <= {"decode"})
-        if full:
+        if (str(runtime.graph_capture_mode) == "full"
+                and not bool(runtime.invalid_full_modes) and phases <= {"decode"}):
             return None
-        if not (phases <= {"decode"}
-                or str(runtime.mixed_mode) not in {"none", "off"}):
+        if not (phases <= {"decode"} or str(runtime.mixed_mode) not in {"none", "off"}):
             return None
         if not tuple(runtime.piecewise_capture_keys):
             return None
-    splitting_ops = runtime.splitting_ops
-    split = set(splitting_ops.value) if splitting_ops.present else {
-        "attention", "attention_qk", "attention_pv", "attention_softmax",
-        "attention_merge",
+    split = set(runtime.splitting_ops.value) if runtime.splitting_ops.present else {
+        "attention", "attention_qk", "attention_pv", "attention_softmax", "attention_merge",
     }
-    state, segment, last_stage, last_captured = {}, 0, None, False
-    for op in ops:
-        captured = bool(replay_scope == "full"
-                        or (op.family not in split and op.recipe not in split))
-        if op.stage != last_stage or captured != last_captured:
+    state: dict[str, tuple[bool, CaptureSegmentKey]] = {}
+    segment, last_stage, last_captured = 0, None, False
+    for op in items:
+        stage, op_id = (op.occurrence_key[1], op.occurrence_key[3]) if isinstance(op, PhysicalKernelOp) else (op.stage, op.op_id)
+        captured = bool(replay_scope == "full" or split.isdisjoint(_capture_split_tokens(op)))
+        if stage != last_stage or captured != last_captured:
             segment += 1
-        state[op.op_id] = (captured, CaptureSegmentKey("body", "body", segment))
-        last_stage, last_captured = op.stage, captured
+        state[op_id] = (captured, CaptureSegmentKey("body", "body", segment))
+        last_stage, last_captured = stage, captured
     return state
 
 
-def capture_fusion_overlap(
-    ops: Sequence[OpSpec],
-    *,
-    kind: str,
-) -> dict[str, dict[str, _AuditValue]]:
-    """Keep capture, fusion and overlap as separate declared dimensions."""
-    captured = tuple(op.capture_replay.graph_captured for op in ops)
-    common_captured: str | bool | None = "mixed"
-    if captured and all(value == captured[0] for value in captured):
-        common_captured = captured[0].value if captured[0].present else None
-
-    streams = sorted({op.stream or "main" for op in ops})
-    keys = tuple(capture_segment_key(op) for op in ops)
-    segment = keys[0] if keys and all(key == keys[0] for key in keys) else "mixed"
-    # The existing fusion report carries an ordinal alongside the typed key.
-    ordinal = segment.local_segment_ordinal if isinstance(segment, CaptureSegmentKey) else segment
-    return {
-        "capture": {
-            "graph_captured": common_captured,
-            "capture_segment_key": segment,
-            "graph_segment": ordinal,
-            "declared": any(value.present for value in captured),
-        },
-        "fusion": {"kind": kind, "members": len(ops),
-                   "member_occurrences": tuple(op.op_id for op in ops)},
-        "overlap": {
-            "streams": tuple(streams),
-            "cross_stream": len(streams) > 1,
-            "declared_concurrency": "not_implied_by_fusion",
-        },
-    }
-
-
-def _boundary(op: OpSpec) -> FusionBoundaryDeclaration | None:
+def _boundary(op: LogicalOpNode) -> FusionBoundaryDeclaration | None:
     fusion = op.execution.fusion
     boundary = fusion.transform_boundary if fusion.transform_boundary.present else fusion.fusion_boundary
     return boundary.value if boundary.present else None
 
 
-def input_ports(op: OpSpec) -> tuple[dict[str, str], ...]:
+def input_ports(op: _ProgramOp) -> tuple[dict[str, str], ...]:
     """Project positional producer ports for the submission boundary."""
-    return tuple({"op": binding.producer.value, "output": binding.port.value}
-                 for binding in op.ports.input_bindings.value_or(()))
-
-
-def _audit_outputs(op: OpSpec) -> tuple[tuple[Mapping[str, WireValue], bool], ...]:
-    """Project the typed retained ports of a contracted occurrence."""
-    return tuple((
-        {
-            "output": port.port_id.value, "value_id": port.value_id.value,
-            "dtype": port.dtype.value, "shape": port.shape, "layout": port.layout,
-            "public": port.public,
-            **({"declared_bytes": port.storage_bytes.value} if port.storage_bytes.present else {}),
-        },
-        False,
-    ) for port in op.ports.retained_ports.value_or(()))
+    if isinstance(op, PhysicalKernelOp):
+        return tuple(
+            {"op": port.producer_op_id, "output": port.producer_port_name}
+            for port in op.input_ports
+            if port.producer_op_id and port.producer_port_name
+        )
+    if op.ports.input_bindings.present:
+        return tuple(
+            {"op": binding.producer.value, "output": binding.port.value}
+            for binding in op.ports.input_bindings.value
+        )
+    if op.input_producers:
+        return tuple({"op": prod, "output": port} for _, prod, port in op.input_producers)
+    return ()
 
 
 def append_audit(
@@ -197,21 +177,9 @@ def append_audit(
     wire_fields["fused_origin_scopes"] = origins
 
 
-def field_disposition(field: str, action: str, source: str = "", detail: str = "") -> JsonObject:
-    """Validate and freeze one preserve/rewrite/consume decision."""
-    return FieldDisposition(field, action, source, detail).to_dict()
-
-
-def replaced_occurrences(*ops: OpSpec) -> tuple[str, ...]:
-    """Flatten nested contractions into an ordered set of source occurrences."""
-    members: dict[str, None] = {}
-    for op in ops:
-        for occurrence in op.contraction_source_ids or (op.op_id,):
-            members[occurrence] = None
-    return tuple(members)
-
-
-def nested_boundary(op: OpSpec) -> dict[str, _AuditValue]:
+def nested_boundary(op: _ProgramOp) -> dict[str, _AuditValue]:
+    if isinstance(op, PhysicalKernelOp):
+        return {"replaced_occurrences": op.source_logical_ids} if len(op.source_logical_ids) > 1 else {}
     boundary = _boundary(op)
     if boundary is None:
         return {}
@@ -223,12 +191,7 @@ def nested_boundary(op: OpSpec) -> dict[str, _AuditValue]:
     }
 
 
-def member_contracts(ops: Iterable[OpSpec]) -> tuple[JsonObject, ...]:
-    """Project each replaced member's typed execution contract."""
-    return tuple(op.semantic_projection() for op in ops)
-
-
-def add_input_ports(op: OpSpec, entries: Iterable[Mapping[str, str]]) -> OpSpec:
+def add_input_ports(op: LogicalOpNode, entries: Iterable[Mapping[str, str]]) -> LogicalOpNode:
     """Attach named output ports to the consumer's positional bindings."""
     existing = op.ports.input_bindings.value_or(())
     merged: dict[PortBindingRecord, None] = {binding: None for binding in existing}
@@ -238,4 +201,4 @@ def add_input_ports(op: OpSpec, entries: Iterable[Mapping[str, str]]) -> OpSpec:
     bindings = tuple(merged)
     if bindings == existing:
         return op
-    return op.with_ports(replace(op.ports, input_bindings=Slot.of(bindings)))
+    return replace(op, ports=replace(op.ports, input_bindings=Slot.of(bindings)))

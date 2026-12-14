@@ -22,7 +22,6 @@ from mindie_agent.sim.prediction.operators.kda.leaf import beta_contract
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import JsonTree, project_json
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import (
@@ -161,19 +160,12 @@ def _config_record(raw: JsonTree, name: str) -> Mapping[str, JsonTree]:
     return result
 
 
-def _native_kda_excluded(report: JsonTree) -> bool:
-    exclusions = _config_record(report, "feature_track_report").get("explicit_excluded")
-    if exclusions is None or exclusions is JsonNull.NULL:
+def _native_kda_excluded(runtime: Software) -> bool:
+    report_slot = runtime.stack_context.feature_track_report
+    if not report_slot.present:
         return False
-    if not isinstance(exclusions, (list, tuple)):
-        raise ModelingError("operator_array_expected:explicit_excluded")
-    return NATIVE_KDA_MECHANISM in exclusions
-
-
-def _native_kda_config(
-    runtime: Software, key: Literal["execution_policy", "feature_track_report"],
-) -> JsonValue:
-    return next((value for name, value in reversed(runtime.metadata) if name == key), JsonNull.NULL)
+    excluded = report_slot.value.explicit_excluded
+    return excluded.present and NATIVE_KDA_MECHANISM in excluded.value
 
 
 def native_kda_forbidden(runtime: Software) -> bool:
@@ -184,10 +176,12 @@ def native_kda_forbidden(runtime: Software) -> bool:
     selector its mechanism would install.  A bare declaration without either
     policy is still allowed to resolve the structural source default.
     """
-    policy = _config_record(_native_kda_config(runtime, "execution_policy"), "execution_policy")
-    if policy.get("automatic_optional_fusions") is False:
+    policy_slot = runtime.execution_overrides.execution_policy
+    if (policy_slot.present
+            and policy_slot.value.automatic_optional_fusions.present
+            and policy_slot.value.automatic_optional_fusions.value is False):
         return True
-    return _native_kda_excluded(_native_kda_config(runtime, "feature_track_report"))
+    return _native_kda_excluded(runtime)
 
 
 def strip_excluded_native_kda(runtime: Software | None) -> Software | None:
@@ -200,7 +194,7 @@ def strip_excluded_native_kda(runtime: Software | None) -> Software | None:
     """
     if runtime is None:
         return runtime
-    if not _native_kda_excluded(_native_kda_config(runtime, "feature_track_report")):
+    if not _native_kda_excluded(runtime):
         return runtime
     kernels = dict(runtime.kernels)
     raw_lowerings = kernels.get("lowerings")
@@ -265,14 +259,12 @@ def _is_a5_arch_family(arch_family: str) -> bool:
 def _is_align_mode_active(align_mode: bool | None, runtime: Software | None) -> bool:
     if align_mode is not None:
         return align_mode
-    entries = runtime.metadata if runtime is not None else ()
-    align_flag = declared_field(entries, "align_mode")
-    if align_flag.present:
-        return bool(align_flag.value)
-    cache_mode = str(declared_field(entries, "mamba_cache_mode").value_or("") or "").strip().lower()
+    if runtime is None:
+        return False
+    cache_mode = runtime.speculative_input.mamba_cache_mode.strip().lower()
     if cache_mode:
         return cache_mode == "align"
-    return bool(declared_field(entries, "enable_prefix_caching").value_or(False))
+    return runtime.execution_overrides.enable_prefix_caching.value_or(False)
 
 
 KDA_GROUPED_HEAD_COUNTS = frozenset({32, 64})
@@ -422,9 +414,8 @@ def compute_recover_ssm_commit_work(
 def _resolve_arch_family(
     runtime: Software | None, *, machine: Hardware | None = None,
 ) -> str:
-    entries = runtime.metadata if runtime is not None else ()
     for candidate in (
-        declared_field(entries, "arch_family").value_or(""),
+        runtime.stack_context.target_arch if runtime is not None else "",
         machine.arch_family if machine is not None else "",
     ):
         text = str(candidate or "").strip()
@@ -454,41 +445,34 @@ def _track_readiness(track: str) -> KernelReadiness | None:
 
 def _resolve_readiness(runtime: Software | None, *, family_kind: str) -> KernelReadiness:
     """Resolve KernelBinding readiness strictly from the selected feature or stack track."""
-    entries = runtime.metadata if runtime is not None else ()
-    if bool(declared_field(entries, "raw_eager").value_or(False)):
+    if runtime is None:
+        raise ModelingError(f"recover_ssm_readiness_unresolved:{family_kind}")
+    ctx = runtime.stack_context
+    if ctx.raw_eager:
         raise ModelingError("recover_ssm_incompatible_with_eager_track")
-    spine = declared_field(entries, "single_spine").value_or({})
-    if isinstance(spine, Mapping):
-        track_spec = spine.get("track_spec")
-        if isinstance(track_spec, Mapping) and str(track_spec.get("track", "")).strip().lower() == "eager":
-            raise ModelingError("recover_ssm_incompatible_with_eager_track")
-        if str(spine.get("stack_track") or "").strip().lower() == "eager":
-            raise ModelingError("recover_ssm_incompatible_with_eager_track")
-    explicit = str(declared_field(entries, "recover_ssm_readiness").value_or("") or "").strip()
+    spine = runtime.spine_contract.value if runtime.spine_contract.present else None
+    report = ctx.feature_track_report.value if ctx.feature_track_report.present else None
+    spine_track = (spine.stack_track if spine is not None else "").strip().lower()
+    ctx_track = ctx.stack_track.strip().lower()
+    if "eager" in {spine_track, ctx_track}:
+        raise ModelingError("recover_ssm_incompatible_with_eager_track")
+    explicit = runtime.speculative_input.recover_ssm_readiness.strip()
     if explicit:
         readiness = _readiness_by_name(explicit)
         if readiness is None:
             raise ModelingError(f"recover_ssm_invalid_readiness:{explicit!r}")
         return readiness
-    if isinstance(spine, Mapping):
-        track_spec = spine.get("track_spec")
-        if isinstance(track_spec, Mapping):
-            target_mech = "fused_recover_ssm"
-            active = track_spec.get("active_bindings")
-            for binding in active if isinstance(active, (tuple, list)) else ():
-                if isinstance(binding, Mapping) and binding.get("mechanism_id") == target_mech:
-                    state = str(binding.get("readiness") or binding.get("state") or "").strip()
-                    readiness = _readiness_by_name(state)
-                    if readiness is not None:
-                        return readiness
-            track = str(track_spec.get("track", "")).strip().lower()
-            readiness = _track_readiness(track)
+    if report is not None:
+        for binding in report.active_mechanisms:
+            if binding.mechanism_id == "fused_recover_ssm":
+                readiness = _readiness_by_name(binding.state.strip())
+                if readiness is not None:
+                    return readiness
+    for track_candidate in (spine_track, ctx_track):
+        if track_candidate:
+            readiness = _track_readiness(track_candidate)
             if readiness is not None:
                 return readiness
-        stack_track = str(spine.get("stack_track") or "").strip().lower()
-        readiness = _track_readiness(stack_track)
-        if readiness is not None:
-            return readiness
     raise ModelingError(f"recover_ssm_readiness_unresolved:{family_kind}")
 
 
@@ -581,18 +565,6 @@ def commit_number(value: JsonValue | None) -> float:
     raise TypeError(f"recover_ssm_expected_number:{value!r}")
 
 
-def _lookup_block_table_row(
-    raw_tables: JsonValue | None, req_id: str, req_ordinal: int,
-) -> Sequence[JsonValue] | None:
-    if isinstance(raw_tables, Mapping):
-        row = raw_tables.get(req_id)
-        return row if isinstance(row, (list, tuple)) else None
-    if isinstance(raw_tables, (list, tuple)) and 0 <= req_ordinal < len(raw_tables):
-        row = raw_tables[req_ordinal]
-        return row if isinstance(row, (list, tuple)) else None
-    return None
-
-
 def _has_align_boundary(
     family_kind: str, *, b_idx: int, f_idx: int, j_i: int, u_i: int, null_id: int,
 ) -> bool:
@@ -616,14 +588,9 @@ def _evaluate_align_boundaries(
     family_kind: str = "gdn",
 ) -> tuple[list[tuple[str, int]], list[tuple[str, int]], int, float, int]:
     """Evaluate exact upstream null-slot & align-boundary guards per family."""
-    entries = runtime.metadata if runtime is not None else ()
-    raw_bounds = next(iter(declared_field(entries, "recover_ssm_boundaries").entries), None)
-    raw_tables = next(iter(declared_field(entries, "mamba_block_table").entries), None)
     view_by_id = {str(v.request_id): v for v in active_views}
-    ordinal_by_id = {str(v.request_id): idx for idx, v in enumerate(active_views)}
     block_size = commit_integer(
         mamba_block_size
-        or declared_field(entries, "mamba_block_size").value_or(0)
         or (runtime.kv_block_size if runtime is not None else 0)
         or 0
     )
@@ -632,32 +599,21 @@ def _evaluate_align_boundaries(
     boundary_ops = 0
     boundary_write = 0.0
     triggered_count = 0
-    for idx, (req_id, u_i) in enumerate(active_selected):
+    for req_id, u_i in active_selected:
         view = view_by_id.get(req_id)
         typed_bound = (view.recover_ssm_boundary.value
                        if view is not None and view.recover_ssm_boundary.present else None)
         src_slot = view.state_slot.value if view is not None and view.state_slot.present else None
-        entry = raw_bounds.get(req_id) if isinstance(raw_bounds, Mapping) else None
-        if typed_bound is not None or isinstance(entry, Mapping):
-            src_raw: JsonValue | None
-            if typed_bound is not None:
-                null_id = typed_bound.null_block_id
-                source = typed_bound.source_state_idx
-                src_raw = (next(iter(source.value.entries), None) if source.specified else src_slot)
-                final = typed_bound.final_state_idx
-                f_idx = final.value_or(null_id + 1)
-                has_final_key = final.present
-                b_idx = typed_bound.boundary_state_idx.value_or(null_id)
-                j_i = typed_bound.boundary_tokens
-            else:
-                assert isinstance(entry, Mapping)
-                null_id = commit_integer(entry.get("null_block_id", DEFAULT_NULL_BLOCK_ID))
-                src_raw = entry.get("source_state_idx", src_slot)
-                has_final_key = "final_state_idx" in entry and entry["final_state_idx"] is not None
-                f_idx = commit_integer(entry["final_state_idx"]) if has_final_key else null_id + 1
-                b_idx = commit_integer(entry.get("boundary_state_idx", null_id))
-                j_i = commit_integer(entry.get("boundary_tokens", 0) or 0)
-            if src_raw is not None and src_raw is not JsonNull.NULL and commit_integer(src_raw) <= null_id:
+        if typed_bound is not None:
+            null_id = typed_bound.null_block_id
+            source = typed_bound.source_state_idx
+            src_raw = next(iter(source.value.entries), None) if source.specified else src_slot
+            final = typed_bound.final_state_idx
+            f_idx = final.value_or(null_id + 1)
+            has_final_key = final.present
+            b_idx = typed_bound.boundary_state_idx.value_or(null_id)
+            j_i = typed_bound.boundary_tokens
+            if src_raw is not None and commit_integer(src_raw) <= null_id:
                 continue
             if has_final_key and f_idx <= null_id:
                 continue
@@ -672,21 +628,16 @@ def _evaluate_align_boundaries(
             else:
                 ordinary_selected.append((req_id, u_i))
             continue
-        null_id = commit_integer(declared_field(entries, "null_block_id").value_or(ALIGN_DEFAULT_NULL_BLOCK_ID) or ALIGN_DEFAULT_NULL_BLOCK_ID)
+        null_id = ALIGN_DEFAULT_NULL_BLOCK_ID
         if src_slot is not None and int(src_slot) <= null_id:
             continue
         if align_mode and block_size > 0 and view is not None:
             num_computed = int(view.context or 0)
             final_num = num_computed + int(u_i)
-            req_ord = ordinal_by_id.get(req_id, idx)
-            typed_tbl = view.mamba_block_table
-            req_table = typed_tbl if typed_tbl else _lookup_block_table_row(raw_tables, req_id, req_ord)
-            if req_table is not None:
-                if not req_table:
-                    continue
+            req_table = view.mamba_block_table
+            if req_table:
                 final_col = min(max(final_num - 1, 0) // block_size, len(req_table) - 1)
-                f_raw = req_table[final_col]
-                f_idx = null_id if f_raw is None else commit_integer(f_raw)
+                f_idx = commit_integer(req_table[final_col])
                 if f_idx <= null_id:
                     continue
                 next_boundary = (num_computed // block_size + 1) * block_size
@@ -694,8 +645,7 @@ def _evaluate_align_boundaries(
                 boundary_col = next_boundary // block_size - 1
                 j_i = next_boundary - num_computed
                 if crosses and 0 <= boundary_col < len(req_table):
-                    b_raw = req_table[boundary_col]
-                    b_idx = null_id if b_raw is None else commit_integer(b_raw)
+                    b_idx = commit_integer(req_table[boundary_col])
                 else:
                     b_idx = null_id
                 has_boundary = crosses and _has_align_boundary(

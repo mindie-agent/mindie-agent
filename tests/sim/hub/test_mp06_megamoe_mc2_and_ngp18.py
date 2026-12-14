@@ -27,6 +27,7 @@ from mindie_agent.sim.ir.feature_plan import (
     ResolvedMoeComm,
     SequenceParallelPolicy,
 )
+from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.moe_communication import (
     ALLGATHER,
@@ -106,11 +107,12 @@ def test_a3_int8_megamoe_level3_admits_and_contracts_the_eligible_branch(gated, 
     case = _megamoe_case(_A3, "w8a8", gated)
     plan, invocation = _compile(case)
     assert plan.verify_work_conservation().value.is_clean
+    kernels_by_rank = dict(plan.kernels_by_rank)
     for _, kernels in plan.kernels_by_rank:
-        fused = next(kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.MegaMoe)
-        assert fused.abi_binding.fused_mc2_mode == effective
-    assert invocation.base.case.runtime.resolved_moe_comm.value == ResolvedMoeComm(3, True)
-    for ops in invocation.graphs.values():
+        fused_kernel = next(kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.MegaMoe)
+        assert fused_kernel.abi_binding.fused_mc2_mode == effective
+    assert invocation.base.case.runtime.resolved_moe_comm.value == ResolvedMoeComm(effective, True)
+    for rank, ops in invocation.logical_graphs.items():
         fused = next(op for op in ops if op.execution.moe.megamoe_geometry.present)
         geo = fused.execution.moe.megamoe_geometry.value
         assert fused.execution.lowering.aclnn_symbol.value.value == symbols.MegaMoe
@@ -118,8 +120,13 @@ def test_a3_int8_megamoe_level3_admits_and_contracts_the_eligible_branch(gated, 
         layer = case.model.layer_plans[0]
         routed = 6 * geo.routed_rows * case.model.hidden_size * layer.moe_intermediate_size
         shared = 6 * geo.base.logical_rows.value * case.model.hidden_size * layer.shared_intermediate_size
-        assert fused.flops == routed + (0 if gated else shared)
-        separate = sum(op.flops for op in ops if op.op_id.endswith((".shared.gate_up", ".shared.down")))
+        rank_kernels = kernels_by_rank[rank]
+        fused_kernel = next(kernel for kernel in rank_kernels if kernel.abi_binding.aclnn_symbol == symbols.MegaMoe)
+        assert kernel_work_totals(fused_kernel)[0] == routed + (0 if gated else shared)
+        separate = sum(
+            kernel_work_totals(kernel)[0] for kernel in rank_kernels
+            if kernel.occurrence_key[-1].endswith((".shared.gate_up", ".shared.down"))
+        )
         assert separate == (shared if gated else 0)
         assert any(op.op_id.endswith(".shared_gate_apply") for op in ops) == gated
 
@@ -128,7 +135,7 @@ def test_a3_int8_megamoe_level3_admits_and_contracts_the_eligible_branch(gated, 
 def test_a5_mxfp_megamoe_shared_branch_work_is_counted_once(gated, effective):
     case = _megamoe_case(_A5, "mxfp8", gated)
     plan, invocation = _compile(case)
-    assert invocation.base.case.runtime.resolved_moe_comm.value == ResolvedMoeComm(3, True)
+    assert invocation.base.case.runtime.resolved_moe_comm.value == ResolvedMoeComm(effective, True)
     for _, kernels in plan.kernels_by_rank:
         fused = next(kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.MegaMoe)
         geo = fused.fused_expert_geometry.value
@@ -138,10 +145,12 @@ def test_a5_mxfp_megamoe_shared_branch_work_is_counted_once(gated, effective):
         hidden, intermediate = case.model.hidden_size, layer.moe_intermediate_size
         routed = 6 * geo.routed_rows * hidden * intermediate
         shared = 6 * geo.base.logical_rows.value * hidden * layer.shared_intermediate_size
-        separate = sum(kernel.declared_work.total_aic_flops for kernel in kernels
-                       if kernel.occurrence_key[-1].endswith((".shared.gate_up", ".shared.down")))
+        separate = sum(
+            kernel_work_totals(kernel)[0] for kernel in kernels
+            if kernel.occurrence_key[-1].endswith((".shared.gate_up", ".shared.down"))
+        )
         assert separate == (shared if gated else 0)
-        assert fused.declared_work.total_aic_flops == routed + (0 if gated else shared)
+        assert kernel_work_totals(fused)[0] == routed + (0 if gated else shared)
         assert any(kernel.occurrence_key[-1].endswith(".shared_gate_apply") for kernel in kernels) == gated
     assert plan.verify_work_conservation().value.is_clean
 

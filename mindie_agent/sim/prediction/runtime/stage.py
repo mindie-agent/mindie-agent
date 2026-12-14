@@ -17,6 +17,7 @@ from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
 from typing import Protocol, TypedDict, Unpack
 
+from mindie_agent.sim.ir.leaf_program import LeafStageSpec, StageRole
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import ProgramFragment
@@ -133,6 +134,7 @@ class _StageFields:
     delivery_terms: tuple[_StageDelivery, ...] = ()
     latency_from_first_service: bool = False
     lagged_dependencies: tuple[_PreviousLag, ...] = ()
+    execution_origin: LeafStageSpec | StageRole = field(default=StageRole.WORK, repr=False)
     deliveries: InitVar[tuple[tuple[str, float], ...] | None] = field(default=None, kw_only=True)
     previous_lags: InitVar[tuple[tuple[str, int], ...] | None] = field(default=None, kw_only=True)
 
@@ -160,6 +162,7 @@ class Stage(_StageFields):
         previous_lags: tuple[tuple[str, int], ...] | None = None,
         *, delivery_terms: tuple[_StageDelivery, ...] = (),
         lagged_dependencies: tuple[_PreviousLag, ...] = (),
+        execution_origin: LeafStageSpec | StageRole = StageRole.WORK,
     ) -> None:
         if isinstance(priority, bool) or not isinstance(priority, int) or priority < 0:
             raise ModelingError(f"stage_priority_invalid:{name}")
@@ -197,7 +200,7 @@ class Stage(_StageFields):
             tuple(previous), coupled, MappingProxyType(units), priority,
             fragment, cohort_size, keep_empty, widened, MappingProxyType(members),
             StageAnnotations.snapshot(name, metadata),
-            delivery_terms, latency_from_first_service, tuple(normalized_lags),
+            delivery_terms, latency_from_first_service, tuple(normalized_lags), execution_origin,
         )
 
     def _with_buffers(self, acquire: tuple[Allocation, ...], free: tuple[Allocation, ...]) -> Stage:
@@ -208,7 +211,7 @@ class Stage(_StageFields):
             acquire, free, self.program, self.placement, self.previous, self.coupled,
             self.work_units, self.priority, self.fragment, self.cohort_size,
             self.keep_empty, self.cohort_widened, self.cohort_members, self.metadata,
-            self.delivery_terms, self.latency_from_first_service, self.lagged_dependencies,
+            self.delivery_terms, self.latency_from_first_service, self.lagged_dependencies, self.execution_origin,
         )
         return clone
 
@@ -258,13 +261,13 @@ class Stage(_StageFields):
         if prepared is not None:
             event = engine._submit_prepared(
                 prepared, name, after=predecessors, owner=owner,
-                metadata=annotations, deliveries=self.deliveries,
+                metadata=annotations, deliveries=self.deliveries, execution_origin=self.execution_origin,
             )
         else:
             event = engine.submit(
                 name, self.work, after=predecessors, latency=self.latency, caps=self.caps,
                 acquire=acquire, free=free, placement=self.placement, coupled=self.coupled,
-                priority=self.priority, owner=owner, metadata=annotations,
+                priority=self.priority, owner=owner, metadata=annotations, execution_origin=self.execution_origin,
                 deliveries=self.deliveries, cohort_size=self.cohort_size,
                 cohort_widened=self.cohort_widened, cohort_members=self.cohort_members,
                 latency_from_first_service=self.latency_from_first_service,

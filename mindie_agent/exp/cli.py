@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
@@ -41,6 +42,7 @@ from mindie_agent.core.artifacts import (
     RunArtifactRef,
     read_active_campaign,
     read_verified_run_artifact,
+    validate_artifact_id,
 )
 from mindie_agent.core.cli_kit import (
     DEFAULT_MAX_INPUT_BYTES,
@@ -67,9 +69,12 @@ from mindie_agent.core.outcome import (
 )
 from mindie_agent.core.platform import resolve_exp_ledger_path
 from mindie_agent.core.result import ToolResult, attach_receipt_warning
+from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.exp.api import (
     EXP_RECORD_SCHEMA,
+    AbGateVerdict,
     ExperimentFingerprint,
+    ExperimentRecord,
     LoadedNativeLib,
     TrialMeasurement,
 )
@@ -82,7 +87,9 @@ from mindie_agent.exp.evaluator import (
     validate_record_evidence_schema,
 )
 from mindie_agent.exp.ledger import (
+    CampaignSelection,
     EvidenceIntent,
+    ExperimentComparison,
     ExperimentLedger,
     ExperimentNotFoundError,
     build_experiment_fingerprint,
@@ -91,6 +98,8 @@ from mindie_agent.exp.ledger import (
     parse_loaded_so_spec,
     sanitize_runtime_env,
 )
+from mindie_agent.exp.planning import PlanPreviewRunner, profile_plan, select_plan_points
+from mindie_agent.exp.tasks import TaskBoard
 
 __all__ = ("build_parser", "main", "run", "run_cli")
 
@@ -127,9 +136,78 @@ def _add_input_file(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input-file", help="Read JSON from a file or '-' for stdin")
 
 
+def _task_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("plan", "Preview observations ranked by measured time or enqueue them in a campaign"),
+        ("next", "Claim the next eligible investigation in a ranked plan"),
+        ("add", "Define one optimization point in an existing campaign"),
+        ("list", "Read task ownership, dependencies, expiry and delivery digests"),
+        ("claim", "Exclusively claim a pending task and its scopes"),
+        ("renew", "Renew a live task attempt"),
+        ("submit", "Save a worker's handoff file without recording a performance verdict"),
+        ("recover", "Restore a verified submission to a new file"),
+        ("requeue", "Return a stopped attempt to the queue after explicit reconciliation"),
+    ):
+        p = actions.add_parser(action, parents=[common], help=help_text)
+        if action == "plan":
+            p.add_argument("--campaign", type=validate_artifact_id, help="Required only with --enqueue")
+            source = p.add_mutually_exclusive_group(required=True)
+            source.add_argument("--profile", type=Path, help="Full profiler analyze --hash --output report")
+            source.add_argument(
+                "--from-analysis", metavar="FILE",
+                help="Read the small profiler analyze --hash --output receipt locally (or '-' for stdin). "
+                     "Check the host and report SHA-256 before dispatch.",
+            )
+            p.add_argument(
+                "--target", metavar="HOST",
+                help="Read and rank on HOST (default MINDIE_TASK_TARGET, otherwise local). "
+                     "Keep the campaign and task board on the coordinator.",
+            )
+            p.add_argument("--baseline", required=True, help="Baseline source fingerprint sha256:<hex>")
+            p.add_argument(
+                "--config-key",
+                help="Non-secret baseline config key from exp propose. Included in task identity and worker briefs.",
+            )
+            p.add_argument("--top", type=int, default=4, help="Maximum distinct points in the plan (1..32)")
+            p.add_argument("--pick", action="append", type=int, metavar="N",
+                           help="Select 1-based positions from the ranked preview in dispatch order (repeatable)")
+            p.add_argument("--depends-on", action="append", default=[], help="Require predecessor delivery (repeatable)")
+            p.add_argument("--enqueue", action="store_true", help="Atomically add the plan. Default is preview only.")
+            continue
+        p.add_argument("--campaign", required=True)
+        if action == "next":
+            p.add_argument("--plan", required=True, help="Plan ID returned by plan --enqueue")
+            p.add_argument("--max-active", type=int, default=2, help="Plan concurrency including expired assignments")
+        elif action == "list":
+            view = p.add_mutually_exclusive_group()
+            view.add_argument("--compact", action="store_true", help="Group task IDs by readiness and state")
+            view.add_argument("--task", help="Show the full assignment for one task ID")
+            view.add_argument("--plan", help="Show assignments in the original plan order")
+        else:
+            p.add_argument("--task", required=True, help="Stable campaign-local task ID")
+        if action in ("next", "claim", "renew", "submit", "requeue"):
+            p.add_argument("--owner", required=True, help="Worker assignment label")
+        if action in ("renew", "submit", "requeue"):
+            p.add_argument("--attempt", type=int, required=True, help="Attempt returned by claim")
+        if action in ("next", "claim", "renew"):
+            p.add_argument("--ttl", type=int, default=900, help="Ownership duration in seconds (default 900)")
+        if action == "add":
+            p.add_argument("--brief", required=True, help="Goal, baseline, evidence and expected handoff")
+            p.add_argument("--depends-on", action="append", default=[], help="Require a predecessor submission (repeatable)")
+            p.add_argument("--scope", action="append", default=[], help="Exact exclusive resource label (repeatable)")
+        elif action == "submit":
+            p.add_argument("--file", type=Path, required=True, help="Handoff file up to 8 MiB")
+        elif action == "recover":
+            p.add_argument("--output", type=Path, required=True, help="New file path, never overwritten")
+        elif action == "requeue":
+            p.add_argument("--confirmed-stopped", action="store_true", required=True,
+                           help="Confirm that this worker and its outstanding jobs have stopped")
+
+
 def build_parser() -> AgentArgumentParser:
     """Build `AgentArgumentParser` for `mindie-agent exp` subcommands."""
-    common = argparse.ArgumentParser(add_help=False)
+    common = AgentArgumentParser(add_help=False)
     _add_common_flags(common)
 
     parser = AgentArgumentParser(
@@ -137,6 +215,7 @@ def build_parser() -> AgentArgumentParser:
         description="Unified scientific experiment ledger, AB/BA gates, and model-free stagnation detection.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
+    _task_parser(sub.add_parser("task", help="Coordinate optimization handoffs across host sessions"), common)
 
     # init
     p_init = sub.add_parser("init", parents=[common], help="Initialize an optimization campaign")
@@ -512,15 +591,17 @@ def _extract_trials(
     inline_compare = bool(evidence.keys() & {"baseline_metric", "candidate_metric"})
     if sum((inline_trials, inline_compare, pr_ab_file is not None, compare_file is not None)) > 1:
         raise InputPayloadError("Conflicting trial sources. Supply inline trials, --pr-ab-file, or --compare-file.")
-    if pr_ab_file is not None or compare_file is not None:
-        source = pr_ab_file if pr_ab_file is not None else compare_file
+    source = pr_ab_file if pr_ab_file is not None else compare_file
+    if source is not None:
         data = _input_bytes(source)
         raw = _json_object(data, "external trial evidence")
-        parser = parse_pr_ab_trials if pr_ab_file is not None else parse_compare_trials
-        kind, schema = ("profiler_pr_ab", "mindie-bench-pr-ab/1") if pr_ab_file is not None else (
-            "profiler_compare", "mindie-profile-diff/1",
-        )
-        return parser(raw), _evidence_intent(ledger, source, data, kind=kind, schema=schema, exp_id=exp_id)
+        if pr_ab_file is not None:
+            trials = parse_pr_ab_trials(raw)
+            kind, schema = "profiler_pr_ab", "mindie-bench-pr-ab/1"
+        else:
+            trials = parse_compare_trials(raw)
+            kind, schema = "profiler_compare", "mindie-profile-diff/1"
+        return trials, _evidence_intent(ledger, source, data, kind=kind, schema=schema, exp_id=exp_id)
     if inline_trials:
         return parse_pr_ab_trials(evidence, schema=EXP_RECORD_SCHEMA), None
     if inline_compare:
@@ -547,8 +628,8 @@ def _extract_trials(
             error_code="MEASUREMENT_ARTIFACT_INVALID",
         ) from exc
     raw = _json_object(verified.content, "linked trial evidence")
-    parser = parse_pr_ab_trials if ref.kind in ("profiler_pr_ab", "pr_ab") else parse_compare_trials
-    return parser(raw), EvidenceIntent(ref)
+    trials = parse_pr_ab_trials(raw) if ref.kind in ("profiler_pr_ab", "pr_ab") else parse_compare_trials(raw)
+    return trials, EvidenceIntent(ref)
 
 
 def _target_knobs(items: Sequence[str]) -> dict[str, str]:
@@ -631,6 +712,8 @@ def _handle_screen_import(args: argparse.Namespace, op_id: str) -> int:
         )
     data = load_json_input_file(target_file)
     ledger = _make_ledger(args)
+    if not isinstance(data, Mapping):
+        raise ValueError("sim screen result must be an object")
     summary = ledger.import_screen_result(args.campaign, data)
     res: ToolResult[Any] = ToolResult(
         outcome=OutcomeState.SUCCEEDED,
@@ -712,9 +795,9 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
     ledger.resolve_evidence_home()
     cli_loaded_so = tuple(parse_loaded_so_spec(spec) for spec in args.loaded_so)
     for lib in cli_loaded_so:
-        path = Path(lib.path).expanduser()
-        if path.exists() and (
-            not path.is_file() or sha256_file(path) != lib.sha256.removeprefix("sha256:").lower()
+        loaded_path = Path(lib.path).expanduser()
+        if loaded_path.exists() and (
+            not loaded_path.is_file() or sha256_file(loaded_path) != lib.sha256.removeprefix("sha256:").lower()
         ):
             raise ValueError(f"Local loaded library SHA-256 mismatch: {lib.path}")
     fp = _extract_fingerprint_from_evidence(
@@ -1005,9 +1088,83 @@ def _handle_verify(args: argparse.Namespace, op_id: str) -> int:
     )
 
 
+def _analysis_source(path: str, target: str) -> tuple[Path, str]:
+    """Receipts name a report. The caller chooses the data host and the planner re-reads the C7."""
+    raw = load_json_input_file(path)
+    if not isinstance(raw, dict) or raw.get("schema_version") != "mindie-profile-summary/1":
+        raise InputPayloadError("--from-analysis expects the stdout of profiler analyze --hash --output")
+    output, digest = raw.get("output"), raw.get("profile_sha256")
+    if not isinstance(output, str) or not output.strip() or not isinstance(digest, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", digest,
+    ):
+        raise InputPayloadError("Missing output or profile_sha256. Run profiler analyze --hash --output.")
+    if raw.get("host", "local") != target or raw.get("location", "local") != (
+        "local" if target == "local" else "remote"
+    ):
+        raise InputPayloadError("Use --target with the same data host named in the analysis receipt")
+    return Path(output).expanduser() if target == "local" else Path(output), digest
+
+
+def _handle_task(args: argparse.Namespace, op_id: str, run_remote_plan: PlanPreviewRunner | None) -> int:
+    ledger = _make_ledger(args)
+    if args.action == "plan":
+        if args.enqueue and args.campaign is None:
+            raise InputPayloadError("--enqueue requires --campaign. Omit --enqueue to preview the plan.")
+        target = resolve_task_target(args.target) or "local"
+        profile, expected = (_analysis_source(args.from_analysis, target)
+                             if args.from_analysis is not None else (args.profile, None))
+        plan = profile_plan(
+            profile, args.baseline, config_key=args.config_key, top=args.top, depends_on=args.depends_on,
+            target=target, run_remote=run_remote_plan,
+        )
+        if expected is not None and plan.profile_sha256 != expected:
+            raise InputPayloadError("Report SHA-256 changed since analysis. Re-analyze into a fresh output path.")
+        if args.pick is not None:
+            plan = select_plan_points(plan, args.pick)
+        if args.enqueue:
+            TaskBoard(ledger, args.campaign).enqueue(plan)
+        return emit_tool_result(
+            ToolResult(outcome=OutcomeState.SUCCEEDED, op_id=op_id, payload=plan,
+                       effect_state=EffectState.COMPLETED if args.enqueue else EffectState.NOT_APPLIED),
+            as_json=args.as_json, data_home=ledger.data_home,
+        )
+
+    board = TaskBoard(ledger, args.campaign)
+    effect = EffectState.COMPLETED
+    if args.action == "list":
+        effect = EffectState.NOT_APPLIED
+        payload: object = board.queue() if args.compact else {
+            "campaign_id": board.campaign_id, "tasks": board.list_tasks(task_id=args.task, plan_id=args.plan),
+        }
+    elif args.action == "next":
+        dispatch = board.claim_next(args.plan, args.owner, max_active=args.max_active, ttl=args.ttl)
+        if dispatch.state != "claimed":
+            effect = EffectState.NOT_APPLIED
+        payload = dispatch
+    elif args.action == "add":
+        payload = board.add(args.task, args.brief, depends_on=args.depends_on, scopes=args.scope)
+    elif args.action == "claim":
+        payload = board.claim(args.task, args.owner, ttl=args.ttl)
+    elif args.action == "renew":
+        payload = board.renew(args.task, args.owner, args.attempt, ttl=args.ttl)
+    elif args.action == "submit":
+        payload = board.submit(args.task, args.owner, args.attempt, args.file)
+    elif args.action == "recover":
+        payload = board.recover(args.task, args.output)
+    elif args.action == "requeue":
+        payload = board.requeue(args.task, args.owner, args.attempt, confirmed_stopped=args.confirmed_stopped)
+    else:
+        raise ValueError(f"Unknown task action {args.action!r}")
+    return emit_tool_result(
+        ToolResult(outcome=OutcomeState.SUCCEEDED, op_id=op_id, payload=payload, effect_state=effect),
+        as_json=args.as_json, data_home=ledger.data_home,
+    )
+
+
 def _handle_lifecycle(args: argparse.Namespace, op_id: str) -> int:
     ledger = _make_ledger(args)
     verb = args.subcommand
+    payload: tuple[ExperimentRecord, ...] | dict[str, AbGateVerdict] | ExperimentComparison | CampaignSelection
     if verb == "list":
         payload = ledger.list_experiments(args.campaign)
     elif verb == "evaluate":
@@ -1043,7 +1200,7 @@ def _handle_promote_to_kb(args: argparse.Namespace, op_id: str) -> int:
     )
 
 
-def run_cli(argv: Sequence[str] | None = None) -> int:
+def run_cli(argv: Sequence[str] | None = None, *, run_remote_plan: PlanPreviewRunner | None = None) -> int:
     """Lazy entrypoint for `mindie-agent exp`."""
     reconfigure_stdio_utf8()
     raw_args = list(sys.argv[1:] if argv is None else argv)
@@ -1052,6 +1209,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     leaf = resolve_subparser(parser, raw_args)
     verbs = build_parser_schema(parser)["subcommands"]
+    if not isinstance(verbs, list) or not all(isinstance(verb, str) for verb in verbs):
+        raise TypeError("Expected a list of subcommand names in the experiment CLI schema")
     leading = next((token for token in raw_args if token != "--json"), None)
     if leading and not leading.startswith("-") and leading not in verbs:
         close = get_close_matches(leading, verbs, n=1)
@@ -1072,13 +1231,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         pre_args = raw_args[: raw_args.index("--")] if "--" in raw_args else raw_args
         pos_tokens = [tok for tok in pre_args if not tok.startswith("-")]
         unknown_flags = [tok for tok in pre_args if tok.startswith("-") and tok not in ("--schema", "--json")]
-        valid_subcommands = build_parser_schema(parser)["subcommands"]
-        unknown_subcommand = pos_tokens and pos_tokens[0] not in valid_subcommands
-        if len(pos_tokens) > 1 or unknown_flags or unknown_subcommand:
+        unknown_subcommand = pos_tokens and pos_tokens[0] not in verbs
+        if leaf.prog != " ".join((parser.prog, *pos_tokens)) or unknown_flags or unknown_subcommand:
             bad_tok = pos_tokens[0] if unknown_subcommand else (
                 unknown_flags[0] if unknown_flags else " ".join(pos_tokens)
             )
-            valid_cmds = ", ".join(valid_subcommands)
+            valid_cmds = ", ".join(verbs)
             return emit_error_result(
                 InputPayloadError(
                     f"Unknown or invalid argument {bad_tok!r} with --schema. Valid exp subcommands: {valid_cmds}.",
@@ -1097,6 +1255,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     args.as_json = args.as_json or as_json
 
     try:
+        if args.subcommand == "task":
+            return _handle_task(args, op_id, run_remote_plan)
         handlers = {
             "init": _handle_init,
             "propose": _handle_propose,

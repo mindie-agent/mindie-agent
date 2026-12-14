@@ -45,6 +45,7 @@ from .contracts import EventCallback as EventCallback
 from .contracts import OccurrenceKey, _json_to_wire, _JsonData, _snapshot_json
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.leaf_program import LeafStageSpec, StageRole
     from mindie_agent.sim.schema.step import OpOccurrence
 
 
@@ -664,6 +665,7 @@ class _PreparationOptions(TypedDict, total=False):
 
 
 class _SubmissionOptions(TypedDict, total=False):
+    execution_origin: LeafStageSpec | StageRole
     after: Iterable[Event] | Event
     release: float
     owner: str

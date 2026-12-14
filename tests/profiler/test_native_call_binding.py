@@ -50,11 +50,32 @@ from mindie_agent.profiler.sources.events import (
     SourceRef,
     Window,
 )
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.total_values import Slot
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _tp_allgather_node(layer: int = 0) -> LogicalOpNode:
+    return LogicalOpNode(
+        op_id=f"s0.l{layer}.tp_all_gather",
+        semantic_kind="allgather",
+        layer_idx=layer,
+        role="decode",
+        logical_inputs=(TensorSpec("input", (5120,), DTypeCode.BF16, 10240),),
+        logical_outputs=(TensorSpec("output", (5120,), DTypeCode.BF16, 10240),),
+        data_deps=(),
+        control_deps=(),
+        quant_role="allgather",
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("tp")),
+            collective=Slot.of("allgather"),
+            wire_bytes=Slot.of(10240.0),
+        ),
+    )
 
 
 def _qbmm_node(call_id: str = "c" * 64) -> dict:
@@ -357,7 +378,6 @@ def test_ordinary_mapper_ranks_one_call_and_rejects_signature_mismatch() -> None
 
 
 def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
-    schema = pytest.importorskip('mindie_agent.sim.schema.operators')
     collective_builders = pytest.importorskip('mindie_agent.sim.prediction.frontend.collective_builders')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
     structure_module = pytest.importorskip('mindie_agent.sim.structure')
@@ -377,27 +397,10 @@ def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
             "comm_name": "hcom_allGather__612_0_1",
         }
     ]
-    op = schema.OpSpec(
-        "s0.l0.tp_all_gather",
-        "allgather",
-        "decode",
-        0,
-        0,
-        (),
-        (5120,),
-        (5120,),
-        (5120,),
-        (5120,),
-        link_bytes=10240,
-        dtype="bf16",
-        sharding=OpShardingContract(
-            group_axis=Slot.of(AxisName("tp")),
-            collective=Slot.of("allgather"),
-        ),
-    )
+    op = _tp_allgather_node(0)
     from mindie_agent.sim.schema.case import Software
 
-    lowered = list(collective_builders.lower_hccl((op,), Software(), "bf16"))
+    lowered = list(collective_builders.lower_hccl_logical((op,), Software(), "bf16"))
     lowered[0] = native_binding.declare_native_call(
         lowered[0],
         api={"namespace": "hccl", "entry": "HcclAllGather"},
@@ -656,34 +659,13 @@ def test_declared_input_output_role_multiplicity_and_ambiguous_hccl_alias_guards
     assert mapper.sample[0].get("native_call_occurrence") is None
 
     # 3. Same call_id across two distinct layer owners (sim v0.9.11 behavior) NEVER promotes to observed_proof!
-    schema = pytest.importorskip('mindie_agent.sim.schema.operators')
     collective_builders = pytest.importorskip('mindie_agent.sim.prediction.frontend.collective_builders')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
     structure_module = pytest.importorskip('mindie_agent.sim.structure')
-    two_layer_ops = [
-        schema.OpSpec(
-            f"s0.l{layer}.tp_all_gather",
-            "allgather",
-            "decode",
-            0,
-            layer,
-            (),
-            (5120,),
-            (5120,),
-            (5120,),
-            (5120,),
-            link_bytes=10240,
-            dtype="bf16",
-            sharding=OpShardingContract(
-                group_axis=Slot.of(AxisName("tp")),
-                collective=Slot.of("allgather"),
-            ),
-        )
-        for layer in (0, 1)
-    ]
+    two_layer_ops = [_tp_allgather_node(layer) for layer in (0, 1)]
     from mindie_agent.sim.schema.case import Software
 
-    lowered_two = list(collective_builders.lower_hccl(tuple(two_layer_ops), Software(), "bf16"))
+    lowered_two = list(collective_builders.lower_hccl_logical(tuple(two_layer_ops), Software(), "bf16"))
     lowered_two = [
         native_binding.declare_native_call(
             item,
@@ -692,7 +674,7 @@ def test_declared_input_output_role_multiplicity_and_ambiguous_hccl_alias_guards
             kernels=[{"name": "AivKernel", "role": "aiv", "evidence": "source_declared"}],
             observed_aliases=[alias],
         )
-        if item.family != "barrier"
+        if item.semantic_kind != "barrier"
         else item
         for item in lowered_two
     ]

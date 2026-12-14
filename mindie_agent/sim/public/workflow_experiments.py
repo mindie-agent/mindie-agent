@@ -81,8 +81,8 @@ from .workflow_screen import (
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.evaluation import ExecutionProgramSelection
     from mindie_agent.sim.prediction.program.binding import Recipe
-    from mindie_agent.sim.schema.operators import OpSpec
 
+    from .api_support import _DeclaredOperator
     from .environment import ExecutionEnvironment
 
 CALIBRATION_RECONCILE_SCHEMA = "mindie-sim.calibration-reconciliation/1"
@@ -751,7 +751,7 @@ def _evaluate_l0_baseline(
 
 class _NativeCall(Protocol):
     @property
-    def ops(self) -> tuple[OpSpec, ...]: ...
+    def ops(self) -> tuple[_DeclaredOperator, ...]: ...
 
     @property
     def recipes(self) -> ExecutionProgramSelection | Mapping[str, Recipe]: ...

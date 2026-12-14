@@ -8,9 +8,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Shared dependency redirection, affine realization and graph contraction."""
+"""Shared SSA dependency redirection, affine realization, and graph contraction."""
+from __future__ import annotations
+
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import prod
 from types import MappingProxyType
@@ -18,183 +20,112 @@ from types import MappingProxyType
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry
-from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.affine_legalize import (
-    BITS_PER_BYTE,
-    AbsorbedByFusedKernelWitness,
-    AffinePortRealization,
-    AffineTransfer,
-    AliasZeroCopyWitness,
-    AuthorizedBitRegion,
-    BitAffineLayout,
-    ConsumerPortContract,
-    ExplicitCapabilityGap,
-    LegalizationVerdict,
-    MaterializeGlueOpWitness,
-    check_authorized_bit_region,
-    legalize_affine_edge,
+from mindie_agent.sim.ir import (
+    affine_legalize,
+    leaf_specs,
+    op_contracts,
+    op_domain_contracts,
+    op_enums,
+    op_execution_contracts,
+    physical_plan,
 )
-from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    ResolvedAbiCapability,
+    domain_id_text,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.domain_types import (
     AxisName,
     NodeId,
+    OpFamilyId,
     PortName,
     SymbolName,
-    dtype_flop_entries,
+    parse_stack_revision,
 )
 from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
+from mindie_agent.sim.ir.graph_rewriter import SubgraphRewriteSession
 from mindie_agent.sim.ir.hub_contracts import CannAbiSnapshot
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_specs import (
-    HyperConnKernelSpec,
-    MhcParams,
-    TextGatedResidualParams,
-    VectorNormKernelSpec,
+from mindie_agent.sim.ir.logical_graph import (
+    ZERO_KERNEL_VIEW_FAMILIES,
+    LogicalOpNode,
+    TensorSpec,
+    is_zero_kernel_view_node,
 )
-from mindie_agent.sim.ir.op_contracts import (
-    ControlEdgeRecord,
-    OpPortContract,
-    PhysicalCaptureDeclaration,
-    PortBindingRecord,
-)
-from mindie_agent.sim.ir.op_domain_contracts import NativeCallDeclaration, TensorGeometry
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
-from mindie_agent.sim.ir.physical_plan import (
-    HC_COMBINE,
-    HC_COMBINE_FINAL,
-    HC_COMBINE_NORM,
-    HC_POST_FUSED,
-    HC_PRE_FUSED,
-    OutputAddressRunBinding,
-    PhysicalKernelOp,
-    affine_output_runs,
-    hc_combine_arithmetic,
-    text_gated_arithmetic,
-)
-from mindie_agent.sim.ir.subgraph_conservation import (
-    PrecisionTransition,
-    SemanticWorkItem,
-    SubgraphDemandEntry,
-)
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.prediction.execution.submission import is_zero_kernel_view
-from mindie_agent.sim.prediction.frontend.moe_native_calls import bind_mc2_call as bind_mc2_call
-from mindie_agent.sim.prediction.fusion_regions import fold_fusion_execution
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.graph import GraphPolicy
-from mindie_agent.sim.prediction.program.recipes import expand_call
+from mindie_agent.sim.prediction.program.recipes import expand_call_logical
 from mindie_agent.sim.prediction.rewrite_mhc_rules import (
     HC_SCALE_PARAMETERS,
-    fuse_native_hyper_connections,
 )
-from mindie_agent.sim.prediction.values.rewrite import rewire_replacements
+from mindie_agent.sim.prediction.rewrite_mhc_rules import (
+    hc_down_logical_shape_logical as hc_down_logical_shape_logical,
+)
+from mindie_agent.sim.prediction.rewrite_mhc_rules import (
+    rewrite_hyper_connections_logical as rewrite_hyper_connections_logical,
+)
 from mindie_agent.sim.prediction.values.typed import LoweringValue, typed_value
-from mindie_agent.sim.prediction.values.uses import consumer_index
-from mindie_agent.sim.schema.abi import OperandPortSig
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.operators import rewritten_control_edges as rewritten_control_edges
-from mindie_agent.sim.schema.step import RankOps
 from mindie_agent.sim.schema.tensors import TensorLayout
 from mindie_agent.sim.schema.workload import RequestView
 
-
-def bind_capture_regions(ops: tuple[OpSpec, ...], views: tuple[RequestView, ...], runtime: Software) -> tuple[OpSpec, ...]:
-    """Apply the graph boundary after source calls have expanded into kernels."""
-    policy = GraphPolicy()
-    bucket, scope = policy.select(views, runtime)
-    if scope == "none":
-        return tuple(ops)
-    phase = views[0].phase
-    phases = {view.phase for view in views}
-    invocation = ",".join(view.request_id for view in views)
-    pool = f"{phase if len(phases) == 1 else 'mixed'}:{bucket}"
-    return policy.apply(ops, scope, runtime, pool_key=pool, invocation_id=invocation,
-                        phase=phase if len(phases) == 1 else None)
-
-
-def expand_source_calls(operators: tuple[OpSpec, ...], kernels: Mapping[str, JsonValue]) -> tuple[OpSpec, ...]:
-    """Retain source-owned call expansion before binding the resulting kernel ABIs."""
-    del kernels
-    from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
-        expand_dcp_merge_call,
-    )
-
-    executable: list[OpSpec] = []
-    for op in operators:
-        if op.source_boundary == "call" and op.recipe == "dcp_lse_merge":
-            executable.extend(
-                kernel.with_source_call_capture(op)
-                for kernel in expand_call(op, expand_dcp_merge_call)
-            )
-        elif op.source_boundary == "call":
-            raise ModelingError(f"source_kernel_expansion_required:{op.op_id}:{op.recipe}")
-        else:
-            executable.append(op)
-    return tuple(executable)
-
-
-def remap_dependencies(
-    dependencies: Iterable[str], aliases: Mapping[str, str],
-) -> tuple[str, ...]:
-    """Redirect producer IDs and retain first-occurrence order."""
-    return tuple(dict.fromkeys((aliases.get(dep, dep) for dep in dependencies), True))
-
-
-rewritten_control_metadata = rewritten_control_edges
-
-
-def contraction_features(family: str, sources: tuple[str, ...]) -> tuple[str, ...]:
-    if family == "add_rmsnorm_quant" and len(sources) > 1:
-        return ("add_rmsnorm_quant_fusion",)
-    return ()
-
-
 _Values = tuple[LoweringValue, ...]
-_AbiPorts = tuple[OperandPortSig, ...]
 _Edges = tuple[tuple[str, ...], tuple[str, ...]]
 _PortKey = tuple[str, str]
 _ReadersByVersion = dict[tuple[str, int], dict[str, None]]
-_BindInputs = Callable[[OpSpec, tuple[str, ...], Mapping[str, _Values], Mapping[str, OpSpec]], _Values]
-QKV_AFFINE_ABIS = frozenset({
-    "split_qkv_rmsnorm_rope_kernel", "split_qkv_rmsnorm_rope_simt_kernel", "split_qkv_rmsnorm_mrope_kernel",
-})
-CAST_ABSORBING_ABIS = frozenset({
-    cann_symbols.QuantBatchMatmulV3, cann_symbols.AddRmsNormDynamicQuant, cann_symbols.AddRmsNormDynamicQuantV2,
-})
-_AFFINE_FAMILIES = MappingProxyType({
+_BindLogicalInputs = Callable[[LogicalOpNode, tuple[str, ...], Mapping[str, _Values], Mapping[str, LogicalOpNode]], _Values]
+
+rewritten_control_metadata = rewritten_control_edges
+QKV_AFFINE_ABIS = frozenset({"split_qkv_rmsnorm_rope_kernel", "split_qkv_rmsnorm_rope_simt_kernel", "split_qkv_rmsnorm_mrope_kernel"})
+CAST_ABSORBING_ABIS = frozenset({cann_symbols.QuantBatchMatmulV3, cann_symbols.AddRmsNormDynamicQuant, cann_symbols.AddRmsNormDynamicQuantV2})
+_AFFINE_FAMILIES: Mapping[str, op_enums.KernelFamily] = MappingProxyType({
     "Slice": "slice", "Cast": "cast", "ContiguousTensorMove": "contiguous_tensor_move",
     "AsStrided": "as_strided", "Transpose": "transpose", "ViewCopy": "view_copy", "TensorMove": "tensor_move",
 })
 _CONTIGUOUS_REF = SourceRef("ops-math", "3cc7e5bcbb8a592ee327319692ea390567a8dac6", "conversion/contiguous/op_host/op_api/contiguous.cpp", "")
 _AFFINE_SOURCE_REFS = MappingProxyType({
-    "Slice": f"{_CONTIGUOUS_REF.relative_path}#L412-L417",
-    "AsStrided": f"{_CONTIGUOUS_REF.relative_path}#L460-L485",
-    "Transpose": f"{_CONTIGUOUS_REF.relative_path}#L428-L435",
-    "ViewCopy": f"{_CONTIGUOUS_REF.relative_path}#L671-L726",
+    "Slice": f"{_CONTIGUOUS_REF.relative_path}#L412-L417", "AsStrided": f"{_CONTIGUOUS_REF.relative_path}#L460-L485",
+    "Transpose": f"{_CONTIGUOUS_REF.relative_path}#L428-L435", "ViewCopy": f"{_CONTIGUOUS_REF.relative_path}#L671-L726",
     "TensorMove": f"{_CONTIGUOUS_REF.relative_path}#L683-L695",
     "Cast": SourceRef(_CONTIGUOUS_REF.repository, _CONTIGUOUS_REF.revision, "math/cast/op_api/aclnn_cast.cpp", "").relative_path,
 })
 _SLICE_CALL_REF = SourceRef(_CONTIGUOUS_REF.repository, _CONTIGUOUS_REF.revision, "conversion/slice/op_api/aclnn_slice.cpp#L182-L190", "").relative_path
-_TEXTGR = "text_gated_residual"
-_HC_FINAL_RECIPE = "hc_final_collapse_mix"
-_HC_POST_SYMBOL = "_C_ascend.hc_post"
-_HC_PRE_SYMBOL = "_C_ascend.hc_pre"
-_HC_NPU_POST = "_C_ascend.npu_hc_post"
-_HC_NORM_RECIPE = "hc_combine_norm"
-HC_RECIPES = frozenset({
-    HC_PRE_FUSED, HC_POST_FUSED, _TEXTGR, _HC_FINAL_RECIPE, _HC_NORM_RECIPE, "hc_combine", "hc_post_mix",
-})
+_HC_POST_SYMBOL, _HC_PRE_SYMBOL = "_C_ascend.hc_post", "_C_ascend.hc_pre"
+HC_NATIVE_ROLES = frozenset({"pre_fused", "post_fused", "text_gated_residual", "final_collapse_mix", "combine_norm", "combine", "post_mix"})
+_RANK_2D = 2
+# ops-math@7d6b3fab conversion/tensor_move/op_api/tensor_move.cpp:27,105-132.
+# DAV_2201 and RegBase dispatch CopyNpuToNpu through this inclusive byte limit.
+_D2D_COPY_LIMIT_BYTES = 400_000
+_NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY = 2
+_NIGHTLY_SK_DAV_BY_ARCH: Mapping[str, str] = MappingProxyType({"A3": "2201", "A5": "3510"})
+_NIGHTLY_TENSOR_MOVE_DTYPES = frozenset({DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32})
+_NIGHTLY_MOE_NORM_FAMILIES = frozenset({"rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant"})
+# This fast path in spine is keyed by framework revision, even for stacks
+# distributed with the same P253 runtime.
+_P253_STACK_REVISIONS = frozenset({StackReleasePin.ASCEND_NIGHTLY.value})
+_NIGHTLY_SK_MARKER_SHAPE, _NIGHTLY_SK_MARKER_BYTES = (1,), 2
+
+
+def remap_dependencies(dependencies: Iterable[str], aliases: Mapping[str, str]) -> tuple[str, ...]:
+    """Redirect producer IDs and retain first-occurrence order."""
+    return tuple(dict.fromkeys((fr.lookup_or(aliases, dep, dep) for dep in dependencies), True))
+
+
+def contraction_features(family: str, sources: tuple[str, ...]) -> tuple[str, ...]:
+    return ("add_rmsnorm_quant_fusion",) if family == "add_rmsnorm_quant" and len(sources) > 1 else ()
 
 
 def bound_operand(
-    name: str, dtype: str, shape: tuple[int, ...], *,
-    producer: str = "", output: str = "", layout: str = "ND",
-    storage_shape: tuple[int, ...] | None = None,
+    name: str, dtype: str, shape: tuple[int, ...], *, producer: str = "", output: str = "",
+    layout: str = "ND", storage_shape: tuple[int, ...] | None = None,
 ) -> LoweringValue:
     return {
         **typed_value(producer=producer, dtype=dtype, shape=shape, storage_shape=storage_shape,
@@ -203,388 +134,210 @@ def bound_operand(
     }
 
 
-def native_hc_iterations(
-    model: ModelSpec, snapshot: CannAbiSnapshot, registry: ProbedAbiRegistry,
-) -> dict[int, int]:
+def native_hc_iterations(model: ModelSpec, snapshot: CannAbiSnapshot, registry: ProbedAbiRegistry) -> dict[int, int]:
     iterations = {layer.index: layer.hc_sinkhorn_iters for layer in model.layer_plans if layer.hyper_connections}
     if not iterations or snapshot.soc_arch not in {"A3", "A5"} or _HC_POST_SYMBOL not in snapshot.available_symbols:
         return {}
     admitted = {entry.entry_id for entry in snapshot.entries}
     rows = registry.lookup(_HC_PRE_SYMBOL, snapshot.soc_arch, available_only=True)
-    if not any(row.entry_id in admitted
-               and model.hidden_size % (row.shape_constraints.hidden_divisibility or 1) == 0 for row in rows):
+    if not any(r.entry_id in admitted and model.hidden_size % (r.shape_constraints.hidden_divisibility or 1) == 0 for r in rows):
         return {}
     return iterations
 
 
 def text_gated_admitted(snapshot: CannAbiSnapshot) -> bool:
     return cann_symbols.TextGatedResidual in snapshot.available_symbols and any(
-        row.symbol_or_kernel == cann_symbols.TextGatedResidual and "TextGatedResidual" in row.device_kernel_expansion
-        and (snapshot.soc_arch == "A5" or (snapshot.soc_arch == "A3" and row.optional_provider_pkg))
-        for row in snapshot.entries
+        r.symbol_or_kernel == cann_symbols.TextGatedResidual and "TextGatedResidual" in r.device_kernel_expansion
+        and snapshot.soc_arch in {"A3", "A5"} for r in snapshot.entries
     )
-
-
-def rewrite_hyper_connections(
-    ops: tuple[OpSpec, ...], iterations: Mapping[int, int], *, text_gated: bool, combine_norm: bool,
-) -> tuple[OpSpec, ...]:
-    if iterations:
-        ops = fuse_native_hyper_connections(ops, iterations)
-    if not any(op.recipe == "hc_gate_mix" for op in ops):
-        return ops
-    if not text_gated:
-        return _bind_hc_combine_norm(ops) if combine_norm else ops
-    by_id, users = consumer_index(ops)
-    control_sources = {edge.predecessor.value for op in ops for edge in op.ports.control_edges.value_or(())}
-    replacements: dict[str, OpSpec] = {}
-    aliases: dict[str, str] = {}
-    ports: dict[str, str] = {}
-    for anchor in ops:
-        if anchor.recipe != "hc_gate_mix" or anchor.dtype not in {"bf16", "fp16"}:
-            continue
-        group = next((group for group in anchor.execution.lowering.structure_subgraphs
-                      if group.role.text_or("") == "hc_pre"), None)
-        if group is None or any(member.value not in by_id for member in group.member_ids):
-            continue
-        members = tuple(by_id[member.value] for member in group.member_ids)
-        if len(members) != 5:
-            continue
-        norm, down, silu, up, mix = members
-        internal = (norm, down, silu, up)
-        gate = down.recipe == "hc_lowrank_down_inject"
-        if (not _is_hc_norm(norm) or (down.recipe, silu.recipe, up.recipe, mix.recipe) != (
-                "hc_lowrank_down_inject" if gate else "hc_lowrank_head_down",
-                "hc_silu", "hc_lowrank_up" if gate else "hc_lowrank_head_up", "hc_gate_mix")
-                or mix.op_id != anchor.op_id or len(norm.deps) != 1 or len(up.local_shape) != 3
-                or (down.deps, silu.deps, up.deps, mix.deps) != (
-                    (norm.op_id,), (down.op_id,), (silu.op_id,), (norm.op_id, up.op_id))
-                or any(op.plan_required or op.source_boundary or op.link_bytes or op.op_id in control_sources
-                       or op.ports.control_edges.present or op.ports.published_call_output.present
-                       or op.ports.component_exit.value_or(False)
-                       or (op.stage, op.phase, op.stream, op.capture_replay.segment, op.capture_replay.graph_captured) != (
-                           mix.stage, mix.phase, mix.stream, mix.capture_replay.segment, mix.capture_replay.graph_captured)
-                       for op in internal)):
-            continue
-        if any({user.op_id for _, user in users[member.op_id]} != expected
-               for member, expected in ((norm, {down.op_id, mix.op_id}), (silu, {up.op_id}), (up, {mix.op_id}))):
-            continue
-        residual, = norm.deps
-        post_ids = {user.op_id for _, user in users[down.op_id]} - {silu.op_id}
-        if len(post_ids) != int(gate):
-            continue
-        post = by_id[next(iter(post_ids))] if gate else None
-        if post is not None and (post.recipe != "hc_combine" or post.deps[1:] != (residual, down.op_id)):
-            continue
-        rows, expanded, rank = up.local_shape
-        hidden = norm.execution.pointwise.hidden_size.value_or(0)
-        streams = norm.execution.pointwise.hc_mult.value_or(0)
-        if (min(rows, hidden, streams, rank) <= 0 or expanded != hidden * streams
-                or down.semantic_shape != (rows, rank + streams * gate, expanded)
-                or norm.local_shape != (rows, expanded) or mix.local_shape != (rows, hidden)):
-            continue
-        spec = HyperConnKernelSpec(variant="text_gated_residual", tokens=rows, hidden_size=hidden, dtype=parse_dtype_code(mix.dtype),
-                                   text_gated=Slot.of(TextGatedResidualParams(streams, expanded, rank, gate)))
-        matrix, norm_work, activation, mixing, gates = text_gated_arithmetic(spec)
-        read = expanded * ((rows + 2 * rank + gates) * dtype_bytes(mix.dtype) + dtype_bytes("fp32"))
-        gate_bytes = rows * gates * dtype_bytes(mix.dtype)
-        write = mix.mte3_bytes + gate_bytes
-        execution = fold_fusion_execution(mix, members, implementation=_TEXTGR)
-        outputs: tuple[TensorGeometry, ...] = (
-            TensorGeometry(PortName("output"), Slot.of(DTypeCode(mix.dtype)), Slot.of((rows, hidden))),
-        )
-        if gate:
-            outputs += (TensorGeometry(PortName("inject"), Slot.of(DTypeCode(mix.dtype)), Slot.of((rows, gates))),)
-        replacements[mix.op_id] = replace(
-            mix, recipe=_TEXTGR, deps=norm.deps, flops=matrix, matrix_flops_typed=dtype_flop_entries(((mix.dtype, matrix),)),
-            vector_ops=sum(norm_work) + activation + mixing, mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write,
-            returns=("inject",) if gate else (),
-            ports=replace(mix.ports, input_bindings=norm.ports.input_bindings, tensor_outputs=outputs),
-            execution=replace(execution, pointwise=norm.execution.pointwise, kernels=Slot.of(replace(
-                execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(spec),
-            ))),
-        )
-        aliases.update((op.op_id, mix.op_id) for op in internal)
-        if post is not None:
-            ports[down.op_id] = "inject"
-            read = rows * (expanded + hidden) * dtype_bytes(post.dtype) + gate_bytes
-            replacements[post.op_id] = replace(
-                post, recipe=_HC_FINAL_RECIPE, vector_ops=hc_combine_arithmetic(rows, hidden, streams, True),
-                mte2_bytes=read, hbm_bytes=read + post.mte3_bytes,
-                ports=replace(post.ports, input_bindings=Slot.of((
-                    *post.ports.input_bindings.value_or(()), PortBindingRecord(NodeId(down.op_id), PortName("output")),
-                ))),
-            )
-    if not aliases:
-        return ops
-    return tuple(rewire_replacements(ops, replacements=replacements, aliases=aliases, removed=aliases.keys(), ports=ports))
-
-
-def _is_hc_norm(op: OpSpec) -> bool:
-    pointwise = op.execution.pointwise
-    return (op.family == "rmsnorm" and pointwise.hc_mult.present and pointwise.hidden_size.present
-            and pointwise.norm_weight_offset.value_or(0.0) == 1.0)
-
-
-def _bind_hc_combine_norm(ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]:
-    by_id, _ = consumer_index(ops)
-    control_sources = {edge.predecessor.value for op in ops for edge in op.ports.control_edges.value_or(())}
-    replacements: dict[str, OpSpec] = {}
-    aliases: dict[str, str] = {}
-    for norm in ops:
-        if not _is_hc_norm(norm) or norm.dtype != "bf16" or len(norm.deps) != 1:
-            continue
-        combine = by_id.get(norm.deps[0])
-        if (combine is None or combine.recipe != "hc_combine" or combine.op_id in aliases or len(combine.deps) != 3
-                or combine.op_id in control_sources or combine.ports.control_edges.present
-                or combine.ports.published_call_output.present or combine.ports.component_exit.value_or(False)
-                or combine.plan_required or combine.source_boundary or combine.local_shape != norm.local_shape
-                or (combine.stage, combine.phase, combine.stream, combine.capture_replay.segment)
-                != (norm.stage, norm.phase, norm.stream, norm.capture_replay.segment)):
-            continue
-        rows, expanded = norm.local_shape
-        pointwise = norm.execution.pointwise
-        hidden, streams = pointwise.hidden_size.value, pointwise.hc_mult.value
-        spec = HyperConnKernelSpec(variant="mhc_post_mix", tokens=rows, hidden_size=hidden, dtype=parse_dtype_code(norm.dtype),
-                                   mhc=Slot.of(MhcParams(streams)))
-        execution = fold_fusion_execution(norm, (combine, norm), implementation=_HC_NORM_RECIPE)
-        read = combine.mte2_bytes + expanded * dtype_bytes(norm.dtype)
-        write = combine.mte3_bytes + norm.mte3_bytes
-        geometry = tuple(TensorGeometry(PortName(port), Slot.of(DTypeCode(norm.dtype)), Slot.of(norm.local_shape))
-                         for port in ("norm", "combined"))
-        replacements[norm.op_id] = replace(
-            norm, recipe=_HC_NORM_RECIPE, family="mhc", deps=combine.deps,
-            vector_ops=combine.vector_ops + norm.vector_ops, mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write,
-            ports=replace(norm.ports, input_bindings=combine.ports.input_bindings, tensor_outputs=geometry),
-            execution=replace(execution, kernels=Slot.of(replace(
-                execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(spec),
-            ))),
-        )
-        aliases[combine.op_id] = norm.op_id
-    if not aliases:
-        return ops
-    return tuple(rewire_replacements(
-        ops, replacements=replacements, aliases=aliases, removed=aliases.keys(),
-        ports={op_id: "combined" for op_id in aliases},
-    ))
 
 
 def _hc_projection_slice(value: LoweringValue, start: int, width: int) -> LoweringValue:
     layout = TensorLayout.contiguous(tuple(value["logical_shape"])).narrow(-1, start, width)
     payload = prod(layout.shape) * dtype_bytes(value["dtype"])
-    return {**value, "logical_shape": layout.shape, "layout": layout.to_dict(),
-            "shape": list(layout.shape), "bytes": payload, "read_bytes": payload}
+    return {**value, "logical_shape": layout.shape, "layout": layout.to_dict(), "shape": list(layout.shape), "bytes": payload, "read_bytes": payload}
 
 
-def hc_physical_inputs(op: OpSpec, inputs: _Values, by_id: Mapping[str, OpSpec], *, rank: int) -> _Values:
-    spec = op.execution.kernels.value_or(KernelExecutionDeclarations()).hyper_connection
-    if op.recipe == HC_PRE_FUSED:
-        (residual,) = inputs
-        params = spec.value.mhc.value
-        return (
-            {**residual, "consumer_field": "x"},
-            bound_operand("hc_fn", "fp32", (params.n_mix, params.hc_mult * spec.value.hidden_size)),
-            bound_operand("hc_scale", "fp32", (HC_SCALE_PARAMETERS,)),
-            bound_operand("hc_base", "fp32", (params.n_mix,)),
-        )
-    if op.recipe in {HC_POST_FUSED, "hc_post_mix"} and len(inputs) == 4:
-        by_port = {str(value["output"]): value for value in inputs if value["output"] in {"post", "comb"}}
+ATTN_RES_INPUTS = ("prefix_sum", "addend", "block_residual", "proj_weight", "norm_weight", "output_norm_weight")
+
+
+def node_source_ids(node: LogicalOpNode) -> tuple[str, ...]:
+    """Resolve the SSA sources carried by a contracted producer."""
+    fusion = node.execution.fusion
+    boundary = fusion.fusion_boundary if fusion.fusion_boundary.present else fusion.transform_boundary
+    if boundary.present and boundary.value.replaced_occurrences:
+        return boundary.value.replaced_occurrences
+    return fusion.fusion_semantic_ids or (node.op_id,)
+
+
+def is_attn_res(node: LogicalOpNode) -> bool:
+    hc = node.execution.kernels.value_or(KernelExecutionDeclarations()).hyper_connection
+    return (hc.present and hc.value.attn_res.present) or domain_id_text(node.execution.lowering.native_kind) == "AttnResFwd"
+
+
+def attn_res_physical_inputs_logical(
+    node: LogicalOpNode, inputs: _Values, by_id: Mapping[str, LogicalOpNode], values: Mapping[str, _Values],
+) -> _Values:
+    """Preserve the prefix return when consecutive calls also publish hidden states."""
+    declared = {p.port.value: p for p in node.ports.tensor_inputs}
+    result: list[LoweringValue] = []
+    for role in ATTN_RES_INPUTS:
+        port = declared.get(role)
+        if port is None or not port.shape.present:
+            continue
+        source, output = domain_id_text(port.producer), domain_id_text(port.producer_port)
+        if source and source != "analysis_input":
+            if source not in by_id:
+                parent = next((
+                    value for value in inputs
+                    if (ancestor := by_id.get(value["producer"])) is not None and source in node_source_ids(ancestor)
+                ), None)
+                if parent is None:
+                    raise ModelingError(f"attn_res_operand_producer_missing:{node.op_id}:{role}:{source}")
+                source, output = parent["producer"], str(parent["output"])
+            if not output:
+                output = ("prefix_out" if role == "prefix_sum" and is_attn_res(by_id[source])
+                          else str(values[source][0]["output"]))
+            if not any(str(value["output"]) == output for value in values[source]):
+                raise ModelingError(f"attn_res_operand_port_missing:{node.op_id}:{role}:{source}:{output}")
+        dtype = port.dtype.value_or(fr.node_primary_dtype(node))
+        result.append(bound_operand(role, dtype.value, port.shape.value, producer=source, output=output))
+    return tuple(result)
+
+
+def hc_physical_inputs_logical(node: LogicalOpNode, inputs: _Values, by_id: Mapping[str, LogicalOpNode], *, rank: int) -> _Values:
+    """Resolve physical hyper-connection input operands from typed SSA ``LogicalOpNode`` contracts."""
+    spec = node.execution.kernels.value_or(KernelExecutionDeclarations()).hyper_connection
+    role, dtype = node.execution.pointwise.hc_role.text_or(""), fr.node_primary_dtype(node).value
+    if role == "pre_fused":
+        (residual,), p = inputs, spec.value.mhc.value
+        return ({**residual, "consumer_field": "x"}, bound_operand("hc_fn", "fp32", (p.n_mix, p.hc_mult * spec.value.hidden_size)),
+                bound_operand("hc_scale", "fp32", (HC_SCALE_PARAMETERS,)), bound_operand("hc_base", "fp32", (p.n_mix,)))
+    if role in {"post_fused", "post_mix"} and len(inputs) == 4:
+        by_port = {str(v["output"]): v for v in inputs if v["output"] in {"post", "comb"}}
         if by_port.keys() == {"post", "comb"}:
-            data = tuple(value for value in inputs if value["output"] not in by_port)
-            return tuple({**value, "consumer_field": role} for value, role in zip(
-                (*data, by_port["post"], by_port["comb"]), ("x", "residual", "post", "comb"), strict=True,
-            ))
-    if op.recipe == _TEXTGR:
-        (residual,) = inputs
-        text = spec.value.text_gated.value
-        return (
-            {**residual, "consumer_field": "x"},
-            bound_operand("w_down", op.dtype, (text.rank, text.d_dim)),
-            bound_operand("w_up", op.dtype, (text.d_dim, text.rank)),
-            *((bound_operand("w_gate", op.dtype, (text.hc_mult, text.d_dim)),) if text.has_gate else ()),
-            *((bound_operand("gamma", "fp32", (text.d_dim,),
-                             producer=f"r{rank}:{op.op_id}.gamma", output="weight"),) if text.has_gamma else ()),
-        )
-    if op.recipe == "hc_silu" and len(inputs) == 1 and len(op.local_shape) == 2:
+            data = tuple(v for v in inputs if v["output"] not in by_port)
+            return tuple({**v, "consumer_field": r} for v, r in zip((*data, by_port["post"], by_port["comb"]), ("x", "residual", "post", "comb"), strict=True))
+    if role == "text_gated_residual":
+        (residual,), t = inputs, spec.value.text_gated.value
+        return ({**residual, "consumer_field": "x"}, bound_operand("w_down", dtype, (t.rank, t.d_dim)),
+                bound_operand("w_up", dtype, (t.d_dim, t.rank)),
+                *((bound_operand("w_gate", dtype, (t.hc_mult, t.d_dim)),) if t.has_gate else ()),
+                *((bound_operand("gamma", "fp32", (t.d_dim,), producer=f"r{rank}:{node.op_id}.gamma", output="weight"),) if t.has_gamma else ()))
+    if role == "lowrank_silu" and len(inputs) == 1 and len(silu_sh := fr.node_primary_shape(node)) == _RANK_2D:
         (down,) = inputs
-        producer = by_id.get(down["producer"])
-        if producer is not None and producer.recipe == "hc_lowrank_down_inject":
-            return (_hc_projection_slice(down, 0, op.local_shape[-1]),)
-    if op.recipe in {"hc_combine", _HC_FINAL_RECIPE, _HC_NORM_RECIPE} and (
-        op.recipe != _HC_FINAL_RECIPE or op.execution.pointwise.hidden_size.present
-    ):
+        prod_node = by_id.get(down["producer"])
+        if prod_node is not None and prod_node.execution.pointwise.hc_role == Slot.of("lowrank_down_inject"):
+            return (_hc_projection_slice(down, 0, silu_sh[-1]),)
+    if role in {"combine", "final_collapse_mix", "combine_norm"} and (role != "final_collapse_mix" or node.execution.pointwise.hidden_size.present):
         block, residual, *args = inputs
-        result: _Values = ({**residual, "consumer_field": "residual"}, {**block, "consumer_field": "block_output"})
+        res: _Values = ({**residual, "consumer_field": "residual"}, {**block, "consumer_field": "block_output"})
         if args:
-            injection, = args
-            if op.recipe != _HC_FINAL_RECIPE:
-                channels = op.execution.pointwise.hc_mult.value
-                producer = by_id.get(injection["producer"])
-                if producer is not None and producer.recipe == "hc_lowrank_down_inject":
-                    injection = _hc_projection_slice(injection, producer.semantic_shape[1] - channels, channels)
-            result += ({**injection, "consumer_field": "injection"},)
-        if op.recipe == _HC_NORM_RECIPE:
-            result += (bound_operand("weight", op.dtype, (spec.value.hidden_size * spec.value.mhc.value.hc_mult,)),)
-        return result
+            (inj,) = args
+            if role != "final_collapse_mix":
+                ch, prod_node = node.execution.pointwise.hc_mult.value, by_id.get(inj["producer"])
+                if prod_node is not None and prod_node.execution.pointwise.hc_role == Slot.of("lowrank_down_inject"):
+                    inj = _hc_projection_slice(inj, hc_down_logical_shape_logical(prod_node)[1] - ch, ch)
+            res += ({**inj, "consumer_field": "injection"},)
+        if role == "combine_norm":
+            res += (bound_operand("weight", dtype, (spec.value.hidden_size * spec.value.mhc.value.hc_mult,)),)
+        return res
     return inputs
 
 
-def hc_query_ports(
-    op: OpSpec, inputs: _AbiPorts, outputs: _AbiPorts,
-) -> tuple[str, str, _AbiPorts, _AbiPorts, tuple[tuple[str, float], ...]]:
-    inputs = tuple(replace(port, layout="ND", quant_mode="dense") for port in inputs)
-    params: tuple[tuple[str, float], ...] = ()
-    if op.recipe == HC_PRE_FUSED:
-        spec = op.execution.kernels.value.hyper_connection.value
-        mhc = spec.mhc.value
-        inputs = (replace(inputs[0], shape=(spec.tokens, mhc.hc_mult, spec.hidden_size)), *inputs[1:])
-        outputs = tuple(replace(port, role=role) for port, role in zip(outputs, ("y", "post", "comb_frag"), strict=True))
-        return _HC_PRE_SYMBOL, "mhc_pre", inputs, outputs, params
-    if op.recipe in {HC_POST_FUSED, "hc_post_mix"}:
-        if len(inputs) == 4:
-            x, residual, post, comb = inputs
-            rows, branches = post.shape
-            hidden = op.execution.pointwise.hidden_size.value
-            inputs = (replace(x, shape=(rows, hidden)), replace(residual, shape=(rows, branches, hidden)), post, comb)
-        symbol, result = (_HC_POST_SYMBOL, "y") if op.recipe == HC_POST_FUSED else (_HC_NPU_POST, "out")
-        return symbol, "mhc_post", inputs, (replace(outputs[0], role=result, shape=inputs[1].shape),), params
-    if op.recipe == _TEXTGR:
-        spec = op.execution.kernels.value.hyper_connection.value
-        text = spec.text_gated.value
-        x, down, up, *optional = inputs
-        rows = outputs[0].shape[0]
-        expected = tuple(role for role, present in (("w_gate", text.has_gate), ("gamma", text.has_gamma)) if present)
-        if tuple(port.role for port in optional) != expected or len(outputs) != 1 + text.has_gate:
-            raise ModelingError(f"text_gated_residual_optional_ports:{op.op_id}")
-        if text.has_gate and (optional[0].shape != (text.hc_mult, text.d_dim) or optional[0].dtype != x.dtype
-                              or outputs[1].shape != (rows, text.hc_mult) or outputs[1].dtype != x.dtype):
-            raise ModelingError(f"text_gated_residual_injection_signature:{op.op_id}")
-        if text.has_gamma and (optional[-1].shape != (text.d_dim,) or optional[-1].dtype != "fp32"):
-            raise ModelingError(f"text_gated_residual_gamma_signature:{op.op_id}")
-        inputs = (replace(x, shape=(1, rows, text.d_dim)), down, up)
-        mixed = replace(outputs[0], role="mixed", shape=(1, rows, spec.hidden_size))
-        params = (("channels", float(text.hc_mult)), ("eps", op.execution.pointwise.norm_eps.value))
-        return cann_symbols.TextGatedResidual, _TEXTGR, inputs, (mixed,), params
-    if op.recipe == _HC_NORM_RECIPE:
-        normalized, combined = outputs
-        return HC_COMBINE_NORM, _HC_NORM_RECIPE, inputs, (combined, replace(normalized, role="normalized")), params
-    if op.recipe == _HC_FINAL_RECIPE and len(inputs) == 3:
-        residual, block, injection = inputs
-        rows, branches = outputs[0].shape[0], op.execution.pointwise.hc_mult.value
-        if injection.role != "injection" or injection.shape != (rows, branches):
-            raise ModelingError(f"hc_final_injection_signature:{op.op_id}")
-        if injection.dtype == residual.dtype:
-            inputs = (residual, block)
-    symbol, motif = (HC_COMBINE_FINAL, "hc_post_mix") if op.recipe == _HC_FINAL_RECIPE else (HC_COMBINE, "hc_combine")
-    return symbol, motif, inputs, outputs, params
-
-
-def materialize_affine_op(op: OpSpec, glue: MaterializeGlueOpWitness, outputs: _Values) -> OpSpec:
-    """Retain the existing unary view and cast lowering contract."""
-    if op.family == "cast" and op.quant.input_format.present and op.quant.output_format.present:
-        return op
-    size = prod(outputs[0]["logical_shape"])
-    read, write = size * dtype_bytes(glue.src_dtype), size * dtype_bytes(glue.dst_dtype)
-    family = _AFFINE_FAMILIES[glue.kind]
-    quant = op.quant
-    if family == "cast":
-        quant = replace(quant, input_format=Slot.of(op_enums.parse_numeric_format(glue.src_dtype)),
-                        output_format=Slot.of(op_enums.parse_numeric_format(glue.dst_dtype)))
+def materialize_affine_op_logical(node: LogicalOpNode, glue: affine_legalize.MaterializeGlueOpWitness, outputs: _Values) -> LogicalOpNode:
+    """Materialize a unary affine view or cast node on pure SSA ``LogicalOpNode``."""
+    if node.semantic_kind == "cast" and node.quant.input_format.present and node.quant.output_format.present:
+        return node
+    shape, dst_code, family = tuple(outputs[0]["logical_shape"]), parse_dtype_code(glue.dst_dtype), _AFFINE_FAMILIES[glue.kind]
+    quant = (
+        replace(node.quant, input_format=Slot.of(op_enums.parse_numeric_format(glue.src_dtype)),
+                output_format=Slot.of(op_enums.parse_numeric_format(glue.dst_dtype)))
+        if family == "cast" else node.quant
+    )
+    out_name = node.logical_outputs[0].name if node.logical_outputs else "output"
     return replace(
-        op, family=family, dtype=glue.dst_dtype, quant=quant, vector_ops=size if family == "cast" else 0,
-        mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write,
+        node, semantic_kind=family, quant=quant,
+        logical_outputs=(TensorSpec(out_name, shape, dst_code, round(prod(shape) * dtype_bytes(glue.dst_dtype))), *node.logical_outputs[1:]),
     )
 
 
-def _structural_op(
-    op: OpSpec, aliases: frozenset[str], affine_glue: Mapping[str, MaterializeGlueOpWitness],
-) -> bool:
-    return (op.family == "barrier" or op.op_id in aliases
-            or (op.op_id not in affine_glue and is_zero_kernel_view(op))
-            or (op.family == "engram_broadcast" and op.sharding.group_axis == Slot.of(AxisName("local"))))
+def _structural_node(node: LogicalOpNode, aliases: frozenset[str], affine_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness]) -> bool:
+    return (
+        node.semantic_kind == "barrier" or node.op_id in aliases
+        or (node.op_id not in affine_glue and is_zero_kernel_view_node(node))
+        or (node.semantic_kind == "engram_broadcast" and node.sharding.group_axis == Slot.of(AxisName("local")))
+    )
 
 
-def executable_edges(
-    ops: tuple[OpSpec, ...], edges: Mapping[str, _Edges], aliases: frozenset[str],
-    affine_glue: Mapping[str, MaterializeGlueOpWitness],
-) -> dict[str, _Edges]:
-    """Contract structural boundaries before executable ABI admission."""
-    structural = {op.op_id for op in ops if _structural_op(op, aliases, affine_glue)}
+_STRUCTURAL_OP_FAMILIES = ZERO_KERNEL_VIEW_FAMILIES | frozenset({"barrier", "slice_view", "tensor_view", "engram_broadcast"})
+
+
+def _contract_edges(op_ids: Sequence[str], structural: set[str], edges: Mapping[str, _Edges]) -> dict[str, _Edges]:
     contracted: dict[str, tuple[str, ...]] = {}
-
     def expand(plane: tuple[str, ...]) -> tuple[str, ...]:
-        expanded: dict[str, None] = {}
-        for dep in plane:
-            producers = contracted.get(dep)
-            for producer in (dep,) if producers is None else producers:
-                expanded[producer] = None
-        return tuple(expanded)
-
-    for op in ops:
-        if op.op_id in structural:
-            parents = (*edges[op.op_id][0], *edges[op.op_id][1])
-            contracted[op.op_id] = expand(parents)
-
-    return {
-        op.op_id: (expand(edges[op.op_id][0]), expand(edges[op.op_id][1]))
-        for op in ops if op.op_id not in structural
-    }
+        return tuple(dict.fromkeys((p for dep in plane for p in fr.lookup_or(contracted, dep, (dep,))), False))
+    for op_id in op_ids:
+        if op_id in structural:
+            contracted[op_id] = expand((*edges[op_id][0], *edges[op_id][1]))
+    return {op_id: (expand(edges[op_id][0]), expand(edges[op_id][1])) for op_id in op_ids if op_id not in structural}
 
 
-def validate_affine_contraction(
-    op: OpSpec, abi: ResolvedAbiCapability, witnesses: tuple[AbsorbedByFusedKernelWitness, ...], inputs: _Values,
+def executable_edges_logical(
+    nodes: Sequence[LogicalOpNode], edges: Mapping[str, _Edges], aliases: frozenset[str],
+    affine_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness],
+) -> dict[str, _Edges]:
+    return _contract_edges([n.op_id for n in nodes], {n.op_id for n in nodes if _structural_node(n, aliases, affine_glue)}, edges)
+
+
+def validate_affine_contraction_logical(
+    node: LogicalOpNode, abi: ResolvedAbiCapability, witnesses: tuple[affine_legalize.AbsorbedByFusedKernelWitness, ...], inputs: _Values,
 ) -> None:
+    """Validate absorbed affine conversion witnesses against a ``LogicalOpNode`` and bound ABI."""
     if not witnesses:
         return
-    declarations = {port.port_name: port for port in op.ports.affine_realizations}
-    operands = {_operand_name(value): value for value in inputs}
-    for witness in witnesses:
-        accepted = QKV_AFFINE_ABIS if witness.absorbed_conversion == "Slice" else CAST_ABSORBING_ABIS
-        if (witness.fused_op_id != op.op_id or abi.aclnn_symbol not in accepted
-                or (witness.abi_symbol and (not abi.abi_available or abi.aclnn_symbol != witness.abi_symbol
-                    or not _matches_affine_operand(witness, declarations.get(witness.port_name),
-                                                   operands.get(witness.port_name))))):
-            raise ModelingError(f"affine_fusion_abi_mismatch:{op.op_id}:{witness.absorbed_conversion}:{abi.aclnn_symbol}")
+    decls, operands = {p.port_name: p for p in node.ports.affine_realizations}, {_operand_name(v): v for v in inputs}
+    for w in witnesses:
+        accepted = QKV_AFFINE_ABIS if w.absorbed_conversion == "Slice" else CAST_ABSORBING_ABIS
+        if (w.fused_op_id != node.op_id or abi.aclnn_symbol not in accepted
+                or (w.abi_symbol and (not abi.abi_available or abi.aclnn_symbol != w.abi_symbol
+                    or not _matches_affine_operand(w, decls.get(w.port_name), operands.get(w.port_name))))):
+            raise ModelingError(f"affine_fusion_abi_mismatch:{node.op_id}:{w.absorbed_conversion}:{abi.aclnn_symbol}")
 
 
 def _matches_affine_operand(
-    witness: AbsorbedByFusedKernelWitness, declaration: AffinePortRealization | None, value: LoweringValue | None,
+    w: affine_legalize.AbsorbedByFusedKernelWitness, decl: affine_legalize.AffinePortRealization | None, val: LoweringValue | None,
 ) -> bool:
-    if (declaration is None or declaration.fused_abi != witness.abi_symbol or value is None
-            or not witness.auth.present or not witness.source.present or "layout" not in value
-            or not _matches_producer(value, witness.auth.value)
-            or not check_authorized_bit_region(witness.source.value, witness.auth.value)):
+    if (decl is None or decl.fused_abi != w.abi_symbol or val is None or not w.auth.present or not w.source.present
+            or "layout" not in val or (val["producer"], str(val["output"]), val.get("state_version") or 0)
+            != (w.auth.value.producer_op_id, w.auth.value.producer_port_name, w.auth.value.version)
+            or not affine_legalize.check_authorized_bit_region(w.source.value, w.auth.value)):
         return False
-    operand, _ = _producer_layout(value, {})
-    if witness.operand_geometry != Slot.of(operand.geometry):
+    operand, _ = _producer_layout(val, {})
+    if w.operand_geometry != Slot.of(operand.geometry):
         return False
-    if declaration.source.present:
-        index = declaration.source.value
-        return witness.source.value.geometry == (index.base_offset_bits, index.domain_shape, index.stride_bits, index.elem_bits)
-    return witness.source.value.geometry == operand.geometry
-
-
-def _matches_producer(value: LoweringValue, auth: AuthorizedBitRegion) -> bool:
-    return (value["producer"], str(value["output"]), value.get("state_version") or 0) == (
-        auth.producer_op_id, auth.producer_port_name, auth.version,
-    )
+    if decl.source.present:
+        idx = decl.source.value
+        return w.source.value.geometry == (idx.base_offset_bits, idx.domain_shape, idx.stride_bits, idx.elem_bits)
+    return w.source.value.geometry == operand.geometry
 
 
 @dataclass(frozen=True, slots=True)
 class _AffineCopyKey:
     temporary: str
-    producer_version: AuthorizedBitRegion
-    views: tuple[AffineTransfer, ...]
+    producer_version: affine_legalize.AuthorizedBitRegion
+    views: tuple[affine_legalize.AffineTransfer, ...]
     placement: tuple[int, int, str]
-    capture_lifetime: Slot[PhysicalCaptureDeclaration]
+    capture_lifetime: Slot[op_contracts.PhysicalCaptureDeclaration]
 
 
 @dataclass(frozen=True, slots=True)
-class AffineRankRewrite:
-    ops: tuple[OpSpec, ...]
+class AffineLogicalRankRewrite:
+    nodes: tuple[LogicalOpNode, ...]
     inputs: Mapping[str, _Values]
-    transfers: Mapping[str, AffineTransfer]
-    verdicts: Mapping[tuple[str, str], LegalizationVerdict]
-    absorbed: Mapping[str, tuple[AbsorbedByFusedKernelWitness, ...]]
+    transfers: Mapping[str, affine_legalize.AffineTransfer]
+    verdicts: Mapping[tuple[str, str], affine_legalize.LegalizationVerdict]
+    absorbed: Mapping[str, tuple[affine_legalize.AbsorbedByFusedKernelWitness, ...]]
 
 
 def _operand_name(value: LoweringValue) -> str:
@@ -592,579 +345,544 @@ def _operand_name(value: LoweringValue) -> str:
 
 
 def _producer_layout(
-    value: LoweringValue, backing: Mapping[_PortKey, tuple[BitAffineLayout, AuthorizedBitRegion]],
-) -> tuple[BitAffineLayout, AuthorizedBitRegion]:
-    geometry = value.get("layout")
-    if geometry is None:
+    value: LoweringValue, backing: Mapping[_PortKey, tuple[affine_legalize.BitAffineLayout, affine_legalize.AuthorizedBitRegion]],
+) -> tuple[affine_legalize.BitAffineLayout, affine_legalize.AuthorizedBitRegion]:
+    geo = value.get("layout")
+    if geo is None:
         raise ModelingError(f"affine_producer_geometry_required:{value['value_id']}")
-    bits = int(BITS_PER_BYTE * dtype_bytes(value["dtype"]))
-    capacity = prod(geometry["storage_shape"]) * bits
-    allocation_bits = min(capacity, int(value["storage_bytes"] * BITS_PER_BYTE)) if value["materialized"] else capacity
-    full_write = (value["materialized"] and not geometry["offset"] and (value.get("write_bytes") or 0) * BITS_PER_BYTE == capacity
-                  and tuple(geometry["shape"]) == tuple(value["logical_shape"]))
-    layout = BitAffineLayout(
-        value.get("alias_of") or value["value_id"], allocation_bits, max(BITS_PER_BYTE, bits),
-        geometry["offset"] * bits, tuple(geometry["storage_shape"] if full_write else geometry["shape"]),
-        tuple(stride * bits for stride in geometry["strides"]), bits, parse_dtype_code(value["dtype"]),
+    bits = int(affine_legalize.BITS_PER_BYTE * dtype_bytes(value["dtype"]))
+    cap = prod(geo["storage_shape"]) * bits
+    alloc_b = min(cap, int(value["storage_bytes"] * affine_legalize.BITS_PER_BYTE)) if value["materialized"] else cap
+    full = value["materialized"] and not geo["offset"] and (value.get("write_bytes") or 0) * affine_legalize.BITS_PER_BYTE == cap and tuple(geo["shape"]) == tuple(value["logical_shape"])
+    layout = affine_legalize.BitAffineLayout(
+        value.get("alias_of") or value["value_id"], alloc_b, max(affine_legalize.BITS_PER_BYTE, bits), geo["offset"] * bits,
+        tuple(geo["storage_shape"] if full else geo["shape"]), tuple(s * bits for s in geo["strides"]), bits, parse_dtype_code(value["dtype"]),
     )
-    version = value.get("state_version")
-    parent = backing.get((value["producer"], str(value["output"])))
+    ver, parent = value.get("state_version"), backing.get((value["producer"], str(value["output"])))
     if parent is not None:
-        allocation, parent_region = parent
-        layout = replace(layout, alloc_id=allocation.alloc_id, alloc_align_bits=allocation.alloc_align_bits,
-                         alloc_bits=allocation.alloc_bits)
-        version = parent_region.version if version is None else version
+        alloc, preg = parent
+        layout = replace(layout, alloc_id=alloc.alloc_id, alloc_align_bits=alloc.alloc_align_bits, alloc_bits=alloc.alloc_bits)
+        ver = preg.version if ver is None else ver
     first, end = layout.bounds()
     if parent is not None:
-        first, end = max(first, parent_region.start_bits), min(end, parent_region.end_bits)
-    return layout, AuthorizedBitRegion(value["producer"], str(value["output"]), version or 0, first, end)
+        first, end = max(first, parent[1].start_bits), min(end, parent[1].end_bits)
+    return layout, affine_legalize.AuthorizedBitRegion(value["producer"], str(value["output"]), ver or 0, first, end)
 
 
-def _view_value(value: LoweringValue, view: BitAffineLayout, name: str) -> LoweringValue:
-    if all(bits % view.elem_bits == 0 for bits in (view.offset_bits, *view.strides_bits)):
-        layout = TensorLayout(view.shape, tuple(stride // view.elem_bits for stride in view.strides_bits),
-                              view.offset_bits // view.elem_bits, tuple(value["storage_shape"]))
-    else:
-        layout = TensorLayout.contiguous(view.shape)
-    repeats = value.get("repeats")
-    if repeats is None:
-        repeats = 1
+def _view_value(value: LoweringValue, view: affine_legalize.BitAffineLayout, name: str) -> LoweringValue:
+    layout = (
+        TensorLayout(view.shape, tuple(s // view.elem_bits for s in view.strides_bits), view.offset_bits // view.elem_bits, tuple(value["storage_shape"]))
+        if all(b % view.elem_bits == 0 for b in (view.offset_bits, *view.strides_bits)) else TensorLayout.contiguous(view.shape)
+    )
+    repeats = 1 if (raw := value.get("repeats")) is None else raw
     return {
         **value, "layout": layout.to_dict(), "shape": list(view.shape), "logical_shape": view.shape,
-        "dtype": view.dtype.value, "bytes": view.payload_bytes,
-        "read_bytes": view.payload_bytes * repeats, "consumer_field": name,
-        "layout_kind": "ND" if view.dense else "strided",
+        "dtype": view.dtype.value, "bytes": view.payload_bytes, "read_bytes": view.payload_bytes * repeats,
+        "consumer_field": name, "layout_kind": "ND" if view.dense else "strided",
     }
 
 
-def _write_target(
-    op: OpSpec, declaration: AffinePortRealization, produced: Mapping[_PortKey, LoweringValue],
-    predecessors: frozenset[str], backing: Mapping[_PortKey, tuple[BitAffineLayout, AuthorizedBitRegion]],
-) -> tuple[Slot[BitAffineLayout], Slot[AuthorizedBitRegion], Slot[LoweringValue]]:
-    if not declaration.write_target.present:
+def _write_target_logical(
+    node: LogicalOpNode, decl: affine_legalize.AffinePortRealization, produced: Mapping[_PortKey, LoweringValue],
+    preds: frozenset[str], backing: Mapping[_PortKey, tuple[affine_legalize.BitAffineLayout, affine_legalize.AuthorizedBitRegion]],
+) -> tuple[Slot[affine_legalize.BitAffineLayout], Slot[affine_legalize.AuthorizedBitRegion], Slot[LoweringValue]]:
+    if not decl.write_target.present:
         return EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT
-    target = declaration.write_target.value
-    candidate = produced.get((target.producer_op_id, target.producer_port_name))
-    if target.producer_op_id not in predecessors or candidate is None:
-        raise ModelingError(f"affine_write_target_unbound:{op.op_id}:{declaration.port_name}")
-    layout, auth = _producer_layout(candidate, backing)
-    if target.version.present and auth.version != target.version.value:
-        raise ModelingError(f"affine_write_target_version_mismatch:{op.op_id}:{declaration.port_name}")
-    return Slot.of(layout), Slot.of(auth), Slot.of(candidate)
+    tgt = decl.write_target.value
+    cand = produced.get((tgt.producer_op_id, tgt.producer_port_name))
+    if tgt.producer_op_id not in preds or cand is None:
+        raise ModelingError(f"affine_write_target_unbound:{node.op_id}:{decl.port_name}")
+    layout, auth = _producer_layout(cand, backing)
+    if tgt.version.present and auth.version != tgt.version.value:
+        raise ModelingError(f"affine_write_target_version_mismatch:{node.op_id}:{decl.port_name}")
+    return Slot.of(layout), Slot.of(auth), Slot.of(cand)
 
 
-def _expand_affine_transfer(
-    op: OpSpec, port: str, stages: tuple[AffineTransfer, ...], value: LoweringValue,
-    destination: Slot[LoweringValue], controls: tuple[str, ...], by_id: dict[str, OpSpec],
-    edges: dict[str, _Edges], values: dict[str, _Values], transfers: dict[str, AffineTransfer],
-    inputs: dict[str, _Values], expanded: list[OpSpec], readers: _ReadersByVersion,
-    *, after_call: bool = False,
+def _expand_affine_transfer_logical(
+    node: LogicalOpNode, port: str, stages: tuple[affine_legalize.AffineTransfer, ...], value: LoweringValue,
+    destination: Slot[LoweringValue], controls: tuple[str, ...], by_id: dict[str, LogicalOpNode],
+    edges: dict[str, _Edges], values: dict[str, _Values], transfers: dict[str, affine_legalize.AffineTransfer],
+    inputs: dict[str, _Values], expanded: list[LogicalOpNode], readers: _ReadersByVersion, *, after_call: bool = False,
 ) -> LoweringValue:
-    previous: AffineTransfer | None = None
+    previous: affine_legalize.AffineTransfer | None = None
     for index, stage in enumerate(stages):
-        phase = "after" if after_call else "before"
-        op_id = f"{op.op_id}.affine.{phase}.{port}.{index}"
+        op_id = f"{node.op_id}.affine.{'after' if after_call else 'before'}.{port}.{index}"
         if op_id in by_id:
             raise ModelingError(f"duplicate_affine_occurrence:{op_id}")
         if previous is not None:
-            source_auth = AuthorizedBitRegion(value["producer"], str(value["output"]), previous.destination_version,
-                                              *previous.destination.bounds())
-            stage = replace(stage, source=replace(stage.source, alloc_id=previous.destination.alloc_id),
-                            source_version=source_auth.version, source_auth=Slot.of(source_auth))
-        target = stage.destination
-        if not target.alloc_id:
-            target = replace(target, alloc_id=f"{op_id}.output")
-        stage = replace(stage, destination=target, consumer_op_id=op.op_id)
-        shape = target.shape
-        inputs[op_id] = (_view_value(value, stage.source, "src"),)
+            src_auth = affine_legalize.AuthorizedBitRegion(value["producer"], str(value["output"]), previous.destination_version, *previous.destination.bounds())
+            stage = replace(stage, source=replace(stage.source, alloc_id=previous.destination.alloc_id), source_version=src_auth.version, source_auth=Slot.of(src_auth))
+        target = stage.destination if stage.destination.alloc_id else replace(stage.destination, alloc_id=f"{op_id}.output")
+        stage = replace(stage, destination=target, consumer_op_id=node.op_id)
+        shape, inputs[op_id] = target.shape, (_view_value(value, stage.source, "src"),)
         write_target = destination.present and stage.destination_version > 0
         backing = destination.value if write_target else None
         result = typed_value(
             producer=op_id, output="output", dtype=target.dtype.value, shape=shape, layout_kind="ND",
             role="output", source="affine_materialization", state_version=stage.destination_version,
-            alias_of=target.alloc_id if write_target else "",
-            write_bytes=target.payload_bytes,
+            alias_of=target.alloc_id if write_target else "", write_bytes=target.payload_bytes,
         )
         if backing is not None:
-            result["storage_shape"] = backing["storage_shape"]
-            result["storage_bytes"] = backing["storage_bytes"]
+            result["storage_shape"], result["storage_bytes"] = backing["storage_shape"], backing["storage_bytes"]
         values[op_id] = (_view_value(result, target, "output"),)
-        read, write = stage.source.payload_bytes, target.payload_bytes
         data: tuple[str, ...] = (value["producer"],)
-        waits: tuple[str, ...] = ()
+        preds: tuple[str, ...] = controls if (index == 0 and not after_call and node.stream) else ()
         if backing is not None:
             data = tuple(dict.fromkeys((*data, backing["producer"]), True))
             outstanding = readers.pop((target.alloc_id, stage.destination_version - 1), None)
-            predecessors = controls if outstanding is None else (*controls, *outstanding)
-            waits = tuple(dict.fromkeys((dep for dep in predecessors if dep not in data), True))
+            preds = controls if outstanding is None else (*controls, *outstanding)
+        waits = tuple(dict.fromkeys((d for d in preds if d not in data), True))
         readers.setdefault((stage.source.alloc_id, stage.source_version), {})[op_id] = None
-        glue = OpSpec(
-            op_id, _AFFINE_FAMILIES[stage.kind], op.phase, op.stage, op.layer, op.requests, shape, shape, shape, shape,
-            hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write,
-            vector_ops=prod(shape) if stage.kind == "Cast" else 0,
-            deps=data, dtype=target.dtype.value, layout="ND", stream=op.stream, capture=op.capture, precision_abi=EMPTY_SLOT,
-            ports=OpPortContract(materialized=Slot.of(True)),
+        family = _AFFINE_FAMILIES[stage.kind]
+        glue = LogicalOpNode(
+            op_id=op_id, semantic_kind=family, layer_idx=node.layer_idx, role=node.role,
+            logical_inputs=(TensorSpec("src", stage.source.shape, stage.source.dtype, round(stage.source.payload_bytes)),),
+            logical_outputs=(TensorSpec("output", shape, target.dtype, round(target.payload_bytes)),),
+            data_deps=data, control_deps=waits, quant_role=family,
+            input_producers=((0, value["producer"], str(value["output"])),),
+            ports=op_contracts.OpPortContract(materialized=Slot.of(True)),
+            stage=node.stage, requests=node.requests, stream=node.stream, capture=node.capture,
         )
-        edges[op_id] = data, waits
-        by_id[op_id] = glue
-        transfers[op_id] = stage
+        edges[op_id], by_id[op_id], transfers[op_id] = (data, waits), glue, stage
         expanded.append(glue)
-        value = values[op_id][0]
-        previous = stage
+        value, previous = values[op_id][0], stage
     return value
 
 
 def _record_affine_readers(
     op_id: str, operands: _Values, produced: Mapping[_PortKey, LoweringValue],
-    backing: Mapping[_PortKey, tuple[BitAffineLayout, AuthorizedBitRegion]],
-    transfers: Mapping[str, AffineTransfer], readers: _ReadersByVersion,
+    backing: Mapping[_PortKey, tuple[affine_legalize.BitAffineLayout, affine_legalize.AuthorizedBitRegion]],
+    transfers: Mapping[str, affine_legalize.AffineTransfer], readers: _ReadersByVersion,
 ) -> None:
-    for operand in operands:
-        key = operand["producer"], str(operand["output"])
-        if (transfer := transfers.get(key[0])) is not None:
-            version = transfer.destination.alloc_id, transfer.destination_version
-        elif (value := produced.get(key)) is not None:
-            state = value.get("state_version")
-            if (parent := backing.get(key)) is not None:
-                allocation, region = parent
-                version = allocation.alloc_id, region.version if state is None else state
-            else:
-                version = value.get("alias_of") or value["value_id"], state or 0
+    for opnd in operands:
+        key = opnd["producer"], str(opnd["output"])
+        if (tr := transfers.get(key[0])) is not None:
+            ver = tr.destination.alloc_id, tr.destination_version
+        elif (val := produced.get(key)) is not None:
+            st = val.get("state_version")
+            ver = (p[0].alloc_id, p[1].version if st is None else st) if (p := backing.get(key)) is not None else (val.get("alias_of") or val["value_id"], st or 0)
         else:
             continue
-        readers.setdefault(version, {})[op_id] = None
+        readers.setdefault(ver, {})[op_id] = None
 
 
-def prepare_affine_ports(
-    entry: RankOps, by_id: dict[str, OpSpec], values: dict[str, _Values], edges: dict[str, _Edges],
-    bind_inputs: _BindInputs, structural_aliases: frozenset[str], legacy_glue: Mapping[str, MaterializeGlueOpWitness],
-) -> AffineRankRewrite:
-    if not has_affine_ports(entry):
-        return AffineRankRewrite(entry.ops, {}, {}, {}, {})
-    inputs: dict[str, _Values] = {}
-    transfers: dict[str, AffineTransfer] = {}
-    verdicts: dict[tuple[str, str], LegalizationVerdict] = {}
-    absorbed: defaultdict[str, list[AbsorbedByFusedKernelWitness]] = defaultdict(list)
-    expanded: list[OpSpec] = []
-    copies: dict[_AffineCopyKey, LoweringValue] = {}
-    published: dict[_PortKey, LoweringValue] = {}
-    completed_writes: dict[str, str] = {}
-    produced = {(op_id, str(value["output"])): value for op_id, outputs in values.items() for value in outputs}
-    backing: dict[_PortKey, tuple[BitAffineLayout, AuthorizedBitRegion]] = {}
+def prepare_affine_ports_logical(
+    nodes: Sequence[LogicalOpNode], replica: int, by_id: dict[str, LogicalOpNode], values: dict[str, _Values],
+    edges: dict[str, _Edges], bind_inputs: _BindLogicalInputs, structural_aliases: frozenset[str],
+    affine_glue: Mapping[str, affine_legalize.MaterializeGlueOpWitness],
+) -> AffineLogicalRankRewrite:
+    """Legalize affine realizations and emit typed SSA ``LogicalOpNode`` glue operators."""
+    node_tuple = tuple(nodes)
+    if not any(n.ports.affine_realizations for n in node_tuple):
+        return AffineLogicalRankRewrite(node_tuple, {}, {}, {}, {})
+    inputs, transfers = dict[str, _Values](), dict[str, affine_legalize.AffineTransfer]()
+    verdicts: dict[tuple[str, str], affine_legalize.LegalizationVerdict] = {}
+    absorbed: defaultdict[str, list[affine_legalize.AbsorbedByFusedKernelWitness]] = defaultdict(list)
+    expanded, copies, published, completed_writes = list[LogicalOpNode](), dict[_AffineCopyKey, LoweringValue](), dict[_PortKey, LoweringValue](), dict[str, str]()
+    produced = {(oid, str(v["output"])): v for oid, outs in values.items() for v in outs}
+    backing: dict[_PortKey, tuple[affine_legalize.BitAffineLayout, affine_legalize.AuthorizedBitRegion]] = {}
     versions: dict[str, int] = {}
     readers: _ReadersByVersion = {}
-    track_readers = any(port.write_target.present for op in entry.ops for port in op.ports.affine_realizations)
-    for op in entry.ops:
-        data, controls = edges[op.op_id]
-        structural = _structural_op(op, structural_aliases, legacy_glue)
-        after: list[tuple[str, tuple[AffineTransfer, ...], LoweringValue, Slot[LoweringValue]]] = []
-        if op.ports.affine_realizations or any(dep in completed_writes for dep in (*data, *controls)):
-            bound = list(bind_inputs(op, data, values, by_id))
-            original_producers = [value["producer"] for value in bound]
+    track_readers = any(p.write_target.present for n in node_tuple for p in n.ports.affine_realizations)
+    for node in node_tuple:
+        data, controls = edges[node.op_id]
+        structural = _structural_node(node, structural_aliases, affine_glue)
+        after: list[tuple[str, tuple[affine_legalize.AffineTransfer, ...], LoweringValue, Slot[LoweringValue]]] = []
+        if node.ports.affine_realizations or any(dep in completed_writes for dep in (*data, *controls)):
+            bound = list(bind_inputs(node, data, values, by_id))
+            orig_prods = [v["producer"] for v in bound]
             indices: defaultdict[str, list[int]] = defaultdict(list)
-            for index, value in enumerate(bound):
-                indices[_operand_name(value)].append(index)
-                if (new := published.get((value["producer"], str(value["output"])))) is not None:
-                    bound[index] = {**new, "consumer_field": _operand_name(value)}
-            formal_ports = {declaration.port_name for declaration in op.ports.affine_realizations}
-            replaced_inputs: set[int] = set()
-            for declaration in op.ports.affine_realizations:
-                if declaration.operand_port and len(indices[declaration.operand_port]) == 1:
-                    source_index, = indices[declaration.operand_port]
-                    indices[declaration.port_name].append(len(bound))
-                    bound.append(bound[source_index])
-                    original_producers.append(original_producers[source_index])
-                    if declaration.operand_port not in formal_ports:
-                        replaced_inputs.add(source_index)
-            data_predecessors = frozenset(data)
-            predecessors = data_predecessors.union(controls)
-            controls = tuple(dict.fromkeys((*controls, *(completed_writes[dep] for dep in (*data, *controls)
-                                                         if dep in completed_writes)), True))
-            retained = [dep for dep in data if dep not in frozenset(original_producers)]
-            for declaration in op.ports.affine_realizations:
-                if (structural and declaration.intent == "view_write"
-                        and op.ports.materialization_reason.text_or("") == "caller_owned_output"):
-                    declaration = replace(declaration, intent="copy_into")
-                name = declaration.port_name
-                key = op.op_id, name
+            for idx, v in enumerate(bound):
+                indices[_operand_name(v)].append(idx)
+            # Resolve only unnamed operands by their declared SSA origin.
+            # A realized view with operand_port creates its own slot below.
+            missing = {d.port_name for d in node.ports.affine_realizations if not d.operand_port} - indices.keys()
+            for port in node.ports.tensor_inputs:
+                if port.port.value in missing and port.producer.present and port.producer_port.present:
+                    indices[port.port.value].extend(
+                        i for i, v in enumerate(bound)
+                        if (v["producer"], v["output"]) == (port.producer.value.value, port.producer_port.value.value)
+                    )
+            for idx, v in enumerate(bound):
+                if (new := published.get((v["producer"], str(v["output"])))) is not None:
+                    bound[idx] = {**new, "consumer_field": _operand_name(v)}
+            formal, replaced_in = {d.port_name for d in node.ports.affine_realizations}, set[int]()
+            for d in node.ports.affine_realizations:
+                if d.operand_port and len(indices[d.operand_port]) == 1:
+                    (src_idx,) = indices[d.operand_port]
+                    indices[d.port_name].append(len(bound))
+                    bound.append(bound[src_idx])
+                    orig_prods.append(orig_prods[src_idx])
+                    if d.operand_port not in formal:
+                        replaced_in.add(src_idx)
+            data_preds = frozenset(data)
+            preds = data_preds.union(controls)
+            controls = tuple(dict.fromkeys((*controls, *(completed_writes[d] for d in (*data, *controls) if d in completed_writes)), True))
+            retained = [d for d in data if d not in frozenset(orig_prods)]
+            for decl in node.ports.affine_realizations:
+                if structural and decl.intent == "view_write" and node.ports.materialization_reason.text_or("") == "caller_owned_output":
+                    decl = replace(decl, intent="copy_into")
+                name, key = decl.port_name, (node.op_id, decl.port_name)
                 if len(indices[name]) != 1 or key in verdicts:
-                    raise ModelingError(f"affine_consumer_port_not_unique:{op.op_id}:{name}")
-                index, = indices[name]
-                operand = bound[index]
+                    raise ModelingError(f"affine_consumer_port_not_unique:{node.op_id}:{name}")
+                (idx,) = indices[name]
+                operand = bound[idx]
                 original = produced.get((operand["producer"], str(operand["output"])))
                 if original is None:
-                    raise ModelingError(f"affine_producer_port_unbound:{op.op_id}:{name}")
+                    raise ModelingError(f"affine_producer_port_unbound:{node.op_id}:{name}")
                 source, auth = _producer_layout(original, backing)
-                target, target_auth, target_value = _write_target(op, declaration, produced, predecessors, backing)
-                if auth.version < (versions.get(source.alloc_id) or 0) or (
-                    target.present and target_auth.value.version < (versions.get(target.value.alloc_id) or 0)
-                ):
-                    raise ModelingError(f"affine_stale_producer_version:{op.op_id}:{name}")
-                required_dtype = (
-                    declaration.required_dtype
-                    if isinstance(declaration.required_dtype, DTypeCode)
-                    else source.dtype
-                )
-                verdict = legalize_affine_edge(source, auth, ConsumerPortContract(
-                    op.op_id, name, required_dtype, declaration.required_align_bits,
-                    accepts_strided=declaration.accepts_strided, realization=Slot.of(declaration),
+                target, target_auth, target_value = _write_target_logical(node, decl, produced, preds, backing)
+                if auth.version < (versions.get(source.alloc_id) or 0) or (target.present and target_auth.value.version < (versions.get(target.value.alloc_id) or 0)):
+                    raise ModelingError(f"affine_stale_producer_version:{node.op_id}:{name}")
+                req_dt = decl.required_dtype if isinstance(decl.required_dtype, DTypeCode) else source.dtype
+                verdict = affine_legalize.legalize_affine_edge(source, auth, affine_legalize.ConsumerPortContract(
+                    node.op_id, name, req_dt, decl.required_align_bits, accepts_strided=decl.accepts_strided, realization=Slot.of(decl),
                 ), write_layout=target, write_auth=target_auth)
-                if isinstance(verdict, ExplicitCapabilityGap):
-                    raise ModelingError(f"affine_legalization:{op.op_id}:{name}:{verdict.reason}")
-                if isinstance(verdict, AbsorbedByFusedKernelWitness):
-                    layout, _ = _producer_layout(operand, backing)
-                    verdict = replace(verdict, operand_geometry=Slot.of(layout.geometry))
-                    absorbed[op.op_id].append(verdict)
-                    bound[index] = {**operand, "state_version": auth.version}
-                elif isinstance(verdict, AliasZeroCopyWitness):
-                    bound[index] = _view_value(operand, verdict.layout, name)
-                else:
-                    stages = verdict.before_stages
-                    cache_key = _AffineCopyKey(declaration.shared_temporary, auth, stages,
-                                               (entry.replica, op.stage, op.stream or "main"), op.capture)
-                    reusable = bool(declaration.shared_temporary) and not target.present
-                    realized = copies.get(cache_key) if reusable else None
-                    if realized is None:
-                        immediate_target = EMPTY_SLOT if verdict.after_stages else target_value
-                        realized = _expand_affine_transfer(op, name, stages, operand, immediate_target, controls, by_id,
-                                                           edges, values, transfers, inputs, expanded, readers)
-                        produced[realized["producer"], str(realized["output"])] = realized
-                        if target.present and not verdict.after_stages:
-                            versions[target.value.alloc_id] = stages[-1].destination_version
-                        if reusable:
-                            copies[cache_key] = realized
-                    if verdict.after_stages:
-                        packed = transfers[realized["producer"]].destination
-                        version = verdict.after_stages[0].source_version
-                        mutation = _view_value(typed_value(
-                            producer=op.op_id, output=name, dtype=packed.dtype, shape=packed.shape,
-                            layout_kind="ND", role="output", source="affine_parent_mutation", state_version=version,
-                            alias_of=packed.alloc_id, write_bytes=packed.payload_bytes,
-                        ), packed, name)
-                        outputs = values[op.op_id]
-                        if any(value["output"] == name for value in outputs):
-                            values[op.op_id] = tuple(mutation if value["output"] == name else value for value in outputs)
-                        else:
-                            values[op.op_id] = (*outputs, mutation)
-                        source_auth = AuthorizedBitRegion(op.op_id, name, version, *packed.bounds())
-                        after_stages = (replace(verdict.after_stages[0], source=packed,
-                                                source_auth=Slot.of(source_auth)), *verdict.after_stages[1:])
-                        after.append((name, after_stages, mutation, target_value))
-                    bound[index] = {**realized, "consumer_field": name}
-                verdicts[key] = verdict
-            edges[op.op_id] = tuple(dict.fromkeys((
-                *(value["producer"] for index, (value, previous) in enumerate(zip(bound, original_producers, strict=True))
-                  if index not in replaced_inputs and previous in data_predecessors),
-                *retained,
-            ), True)), controls
-            inputs[op.op_id] = tuple(value for index, value in enumerate(bound) if index not in replaced_inputs)
-        if structural and len(data) == 1:
-            views = tuple(value for value in values[op.op_id] if not value["materialized"])
-            if views:
-                operands = inputs[op.op_id] if op.op_id in inputs else bind_inputs(op, data, values, by_id)
-                named = {value["output"]: value for value in operands}
-                for value in views:
-                    parent = operands[0] if len(operands) == 1 else named.get(value["output"])
-                    if parent is not None and parent["dtype"] == value["dtype"] and "layout" in parent:
-                        transfer = transfers.get(parent["producer"])
-                        if transfer is None:
-                            backing[op.op_id, str(value["output"])] = _producer_layout(parent, backing)
-                        else:
-                            backing[op.op_id, str(value["output"])] = transfer.destination, AuthorizedBitRegion(
-                                parent["producer"], str(parent["output"]), transfer.destination_version,
-                                *transfer.destination.bounds(),
+                match verdict:
+                    case affine_legalize.ExplicitCapabilityGap():
+                        raise ModelingError(f"affine_legalization:{node.op_id}:{name}:{verdict.reason}")
+                    case affine_legalize.AbsorbedByFusedKernelWitness():
+                        layout, _ = _producer_layout(operand, backing)
+                        verdict = replace(verdict, operand_geometry=Slot.of(layout.geometry))
+                        absorbed[node.op_id].append(verdict)
+                        bound[idx] = {**operand, "state_version": auth.version}
+                    case affine_legalize.AliasZeroCopyWitness():
+                        bound[idx] = _view_value(operand, verdict.layout, name)
+                    case _:
+                        stages = verdict.before_stages
+                        ckey = _AffineCopyKey(decl.shared_temporary, auth, stages, (replica, node.stage, node.stream or "main"), node.capture)
+                        reusable = bool(decl.shared_temporary) and not target.present
+                        realized = copies.get(ckey) if reusable else None
+                        if realized is None:
+                            st_ctrl = (*controls, *retained) if (structural and not reusable and retained) else controls
+                            realized = _expand_affine_transfer_logical(
+                                node, name, stages, operand, EMPTY_SLOT if verdict.after_stages else target_value,
+                                st_ctrl, by_id, edges, values, transfers, inputs, expanded, readers,
                             )
+                            produced[realized["producer"], str(realized["output"])] = realized
+                            if target.present and not verdict.after_stages:
+                                versions[target.value.alloc_id] = stages[-1].destination_version
+                            if reusable:
+                                copies[ckey] = realized
+                        if verdict.after_stages:
+                            packed, version = transfers[realized["producer"]].destination, verdict.after_stages[0].source_version
+                            mut = _view_value(typed_value(
+                                producer=node.op_id, output=name, dtype=packed.dtype, shape=packed.shape, layout_kind="ND",
+                                role="output", source="affine_parent_mutation", state_version=version, alias_of=packed.alloc_id, write_bytes=packed.payload_bytes,
+                            ), packed, name)
+                            outs = values[node.op_id]
+                            values[node.op_id] = tuple(mut if v["output"] == name else v for v in outs) if any(v["output"] == name for v in outs) else (*outs, mut)
+                            src_auth = affine_legalize.AuthorizedBitRegion(node.op_id, name, version, *packed.bounds())
+                            after.append((name, (replace(verdict.after_stages[0], source=packed, source_auth=Slot.of(src_auth)), *verdict.after_stages[1:]), mut, target_value))
+                        bound[idx] = {**realized, "consumer_field": name}
+                verdicts[key] = verdict
+            edges[node.op_id] = tuple(dict.fromkeys((*(v["producer"] for i, (v, p) in enumerate(zip(bound, orig_prods, strict=True)) if i not in replaced_in and p in data_preds), *retained), True)), controls
+            inputs[node.op_id] = tuple(v for i, v in enumerate(bound) if i not in replaced_in)
+        if structural and len(data) == 1 and (views := tuple(v for v in values[node.op_id] if not v["materialized"])):
+            opnds = inputs[node.op_id] if node.op_id in inputs else bind_inputs(node, data, values, by_id)
+            named = {v["output"]: v for v in opnds}
+            for v in views:
+                parent = opnds[0] if len(opnds) == 1 else named.get(v["output"])
+                if parent is not None and parent["dtype"] == v["dtype"] and "layout" in parent:
+                    tr = transfers.get(parent["producer"])
+                    backing[node.op_id, str(v["output"])] = (
+                        _producer_layout(parent, backing) if tr is None
+                        else (tr.destination, affine_legalize.AuthorizedBitRegion(parent["producer"], str(parent["output"]), tr.destination_version, *tr.destination.bounds()))
+                    )
         if track_readers and data and not structural:
-            operands = inputs[op.op_id] if op.op_id in inputs else bind_inputs(op, data, values, by_id)
-            _record_affine_readers(op.op_id, operands, produced, backing, transfers, readers)
-        expanded.append(op)
-        for name, stages, mutation, target_value in after:
-            prior = completed_writes.get(op.op_id)
-            waits = controls if prior is None else (*controls, prior)
-            result = _expand_affine_transfer(op, name, stages, mutation, target_value, waits, by_id,
-                                             edges, values, transfers, inputs, expanded, readers, after_call=True)
-            transfer = transfers[result["producer"]]
-            versions[transfer.destination.alloc_id] = transfer.destination_version
-            produced[result["producer"], str(result["output"])] = result
-            published[op.op_id, name] = result
-            completed_writes[op.op_id] = result["producer"]
-    return AffineRankRewrite(tuple(expanded), inputs, transfers, verdicts,
-                             {owner: tuple(witnesses) for owner, witnesses in absorbed.items()})
-
-
-def has_affine_ports(entry: RankOps) -> bool:
-    return any(op.ports.affine_realizations for op in entry.ops)
+            _record_affine_readers(node.op_id, inputs[node.op_id] if node.op_id in inputs else bind_inputs(node, data, values, by_id), produced, backing, transfers, readers)
+        expanded.append(node)
+        for name, stages, mut, target_value in after:
+            prior = completed_writes.get(node.op_id)
+            res = _expand_affine_transfer_logical(
+                node, name, stages, mut, target_value, controls if prior is None else (*controls, prior),
+                by_id, edges, values, transfers, inputs, expanded, readers, after_call=True,
+            )
+            tr = transfers[res["producer"]]
+            versions[tr.destination.alloc_id] = tr.destination_version
+            produced[res["producer"], str(res["output"])] = res
+            published[node.op_id, name], completed_writes[node.op_id] = res, res["producer"]
+    return AffineLogicalRankRewrite(tuple(expanded), inputs, transfers, verdicts, {k: tuple(v) for k, v in absorbed.items()})
 
 
 def bind_affine_transfer(
-    transfer: AffineTransfer, snapshot: CannAbiSnapshot, soc_arch: str, *, ideal: bool = False,
+    transfer: affine_legalize.AffineTransfer, snapshot: CannAbiSnapshot, soc_arch: str, *, ideal: bool = False,
 ) -> ResolvedAbiCapability:
     anchor = transfer.aclnn_symbol
-    if not ideal and (
-        soc_arch != snapshot.soc_arch or not snapshot.entries or (
-            anchor not in snapshot.available_symbols and anchor not in {cann_symbols.Contiguous, cann_symbols.Slice}
-        )
-    ):
+    if not ideal and (soc_arch != snapshot.soc_arch or not snapshot.entries or (anchor not in snapshot.available_symbols and anchor not in {cann_symbols.Contiguous, cann_symbols.Slice})):
         raise ModelingError(f"affine_device_abi_unavailable:{soc_arch}:{transfer.kind}:{anchor}")
-    source = _SLICE_CALL_REF if transfer.aclnn_symbol == cann_symbols.Slice else _AFFINE_SOURCE_REFS[transfer.kind]
-    implementation = cann_symbols.Cast if transfer.kind == "Cast" else cann_symbols.InplaceCopy
+    src = _SLICE_CALL_REF if anchor == cann_symbols.Slice else _AFFINE_SOURCE_REFS[transfer.kind]
     return ResolvedAbiCapability(
-        implementation, anchor, True, EMPTY_SLOT, cann_symbols.CANN_CALL_NAMESPACE,
+        cann_symbols.Cast if transfer.kind == "Cast" else cann_symbols.InplaceCopy, anchor, True, EMPTY_SLOT, cann_symbols.CANN_CALL_NAMESPACE,
         "ideal_hardware_primitive" if ideal else "auto_default", EMPTY_SLOT,
-        upstream_source_ref=f"{_CONTIGUOUS_REF.repository}@{_CONTIGUOUS_REF.revision}:{source}", abi_id=transfer.aclnn_symbol,
-        abi_verification_basis="theoretical_hardware_envelope" if ideal else "range_inferred_shipping",
-        device_kernel_expansion=(transfer.kind,),
+        upstream_source_ref=f"{_CONTIGUOUS_REF.repository}@{_CONTIGUOUS_REF.revision}:{src}", abi_id=anchor,
+        abi_verification_basis="theoretical_hardware_envelope" if ideal else "range_inferred_shipping", device_kernel_expansion=(transfer.kind,),
     )
 
 
-def affine_leaf_spec(transfer: AffineTransfer) -> VectorNormKernelSpec:
-    return VectorNormKernelSpec(
-        variant="affine_transfer",
-        rows=1, width=prod(transfer.destination.shape),
-        input_dtype=transfer.source.dtype, output_dtype=transfer.destination.dtype,
-        affine_transfer=Slot.of(transfer),
+def affine_leaf_spec(transfer: affine_legalize.AffineTransfer) -> leaf_specs.VectorNormKernelSpec:
+    return leaf_specs.VectorNormKernelSpec(
+        variant="affine_transfer", rows=1, width=prod(transfer.destination.shape),
+        input_dtype=transfer.source.dtype, output_dtype=transfer.destination.dtype, affine_transfer=Slot.of(transfer),
     )
 
 
-def affine_parent_id(kernel: PhysicalKernelOp) -> str:
-    if kernel.spec.kind == "vector_norm" and kernel.spec.affine_transfer.present:
-        return kernel.spec.affine_transfer.value.consumer_op_id or kernel.occurrence_key[-1]
-    return kernel.occurrence_key[-1]
+def affine_parent_id(kernel: physical_plan.PhysicalKernelOp) -> str:
+    return (kernel.spec.affine_transfer.value.consumer_op_id or kernel.occurrence_key[-1]) if (kernel.spec.kind == "vector_norm" and kernel.spec.affine_transfer.present) else kernel.occurrence_key[-1]
 
 
-def seal_affine_inputs(kernel: PhysicalKernelOp, rewrite: AffineRankRewrite) -> PhysicalKernelOp:
-    op_id = kernel.occurrence_key[-1]
-    if (transfer := rewrite.transfers.get(op_id)) is not None:
-        source, target = transfer.source, transfer.destination
-        return replace(
-            kernel,
-            inputs=(replace(kernel.inputs[0], affine_view=Slot.of(source), affine_version=Slot.of(transfer.source_version)),),
-            outputs=(replace(kernel.outputs[0], affine_view=Slot.of(target),
-                             affine_version=Slot.of(transfer.destination_version)),),
-            output_address_runs=(OutputAddressRunBinding(PortName("output"), affine_output_runs(target)),),
-        )
-    if op_id not in rewrite.inputs:
-        return kernel
-    layouts = list(kernel.inputs)
-    for index, port in enumerate(kernel.input_ports):
-        verdict = rewrite.verdicts.get((op_id, port.port_name))
-        if isinstance(verdict, AliasZeroCopyWitness):
-            layouts[index] = replace(layouts[index], affine_view=Slot.of(verdict.layout),
-                                     affine_version=Slot.of(verdict.auth.version))
-        elif (copied := rewrite.transfers.get(port.producer_op_id)) is not None:
-            layouts[index] = replace(layouts[index], affine_view=Slot.of(copied.destination),
-                                     affine_version=Slot.of(copied.destination_version))
-    return replace(kernel, inputs=tuple(layouts))
-
-
-def affine_transfer_demands(
-    entry: RankOps, rewrite: AffineRankRewrite, owner_die: Callable[[int, int], int],
-) -> Iterable[SubgraphDemandEntry]:
-    for op in rewrite.ops:
-        if (transfer := rewrite.transfers.get(op.op_id)) is None:
-            continue
-        target = transfer.destination
-        owner = entry.replica, op.stage, owner_die(entry.replica, op.stage)
-        casts = prod(target.shape) if transfer.kind == "Cast" else 0
-        yield SubgraphDemandEntry(
-            *owner, op.op_id, f"{op.op_id}:affine:output",
-            required_aiv_ops=casts, required_payload_bytes=target.payload_bytes,
-            address_runs=affine_output_runs(target),
-            semantic_work=(SemanticWorkItem(
-                f"{op.op_id}:cast", "vector_alu", transfer.source.dtype, casts, ("aiv_simd", "aiv_simt"),
-                replica=owner[0], pp_stage=owner[1], die=owner[2],
-            ),) if casts else (),
-            precision_transitions=(PrecisionTransition(transfer.source.dtype, target.dtype),) if casts else (),
-            payload_dtype=target.dtype, payload_shape=Slot.of(target.shape), bound_output_port="output",
-        )
-
-
-_NIGHTLY_ALLREDUCE_TENSOR_MOVE_MIN_BYTES = 393_216
-_NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY = 2
-_NIGHTLY_SK_DAV_BY_ARCH: Mapping[str, str] = MappingProxyType({"A3": "2201", "A5": "3510"})
-_NIGHTLY_TENSOR_MOVE_DTYPES = frozenset({"bf16", "fp16", "fp32"})
-_NIGHTLY_MOE_NORM_FAMILIES = frozenset({"rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant"})
-_NIGHTLY_SK_MARKER_SHAPE = (1,)
-_NIGHTLY_SK_MARKER_BYTES = 2
-
-
-def _nightly_sk_marker_op(
-    anchor: OpSpec, *, op_id: str, symbol: str, control_dep: str,
-) -> OpSpec:
-    dtype = DTypeCode.BF16
-    in_geo = (TensorGeometry(PortName("x"), Slot.of(dtype), Slot.of(_NIGHTLY_SK_MARKER_SHAPE)),)
-    out_geo = (TensorGeometry(PortName("out"), Slot.of(dtype), Slot.of(_NIGHTLY_SK_MARKER_SHAPE)),)
-    port_in = TensorPortContract(
-        "x", "ND", dtype, _NIGHTLY_SK_MARKER_SHAPE, _NIGHTLY_SK_MARKER_SHAPE,
-        _NIGHTLY_SK_MARKER_BYTES, _NIGHTLY_SK_MARKER_BYTES,
+def _nightly_copy_semantics(term_name: str, shape: tuple[int, ...], dt: DTypeCode, nbytes: int) -> VectorSemantics:
+    return VectorSemantics(
+        inputs=((PortName("x"), TensorPortContract("x", "ND", dt, shape, shape, nbytes, nbytes)),),
+        terms=(VectorTermBinding(term_name, "indexed_move", "copy", ("x",), shape, dt),),
+        outputs=((PortName(term_name), TensorPortContract("out", "ND", dt, shape, shape, nbytes, nbytes)),),
     )
-    port_out = TensorPortContract(
-        "out", "ND", dtype, _NIGHTLY_SK_MARKER_SHAPE, _NIGHTLY_SK_MARKER_SHAPE,
-        _NIGHTLY_SK_MARKER_BYTES, _NIGHTLY_SK_MARKER_BYTES,
-    )
-    semantics = VectorSemantics(
-        inputs=((PortName("x"), port_in),),
-        terms=(VectorTermBinding("marker", "indexed_move", "copy", ("x",), _NIGHTLY_SK_MARKER_SHAPE, dtype),),
-        outputs=((PortName("marker"), port_out),),
-    )
-    controls = (ControlEdgeRecord(NodeId(control_dep)),) if control_dep else ()
-    return OpSpec(
-        op_id=op_id, deps=(), stage=anchor.stage, layer=anchor.layer, requests=anchor.requests,
-        family="elementwise", phase=anchor.phase, recipe=symbol,
-        semantic_shape=_NIGHTLY_SK_MARKER_SHAPE, local_shape=_NIGHTLY_SK_MARKER_SHAPE,
-        padded_shape=_NIGHTLY_SK_MARKER_SHAPE, launch_shape=_NIGHTLY_SK_MARKER_SHAPE,
-        dtype="bf16", stream=anchor.stream, capture=anchor.capture,
-        ports=OpPortContract(
-            tensor_inputs=in_geo, tensor_outputs=out_geo,
-            control_edges=Slot.of(controls) if controls else EMPTY_SLOT,
-        ),
-        execution=OpExecutionContract(lowering=OpLoweringContract(
-            native_kind=Slot.of(SymbolName(symbol)),
-            native_kinds=(SymbolName(symbol),),
-            native_implementation=Slot.of(NativeCallDeclaration(
-                abi_id=Slot.of(symbol), inputs=in_geo, outputs=out_geo, native_kinds=(symbol,),
-            )),
+
+
+def _nightly_sk_marker_node(anchor: LogicalOpNode, *, op_id: str, symbol: str, control_dep: str) -> LogicalOpNode:
+    dt = DTypeCode.BF16
+    in_g = (op_domain_contracts.TensorGeometry(PortName("x"), Slot.of(dt), Slot.of(_NIGHTLY_SK_MARKER_SHAPE)),)
+    out_g = (op_domain_contracts.TensorGeometry(PortName("out"), Slot.of(dt), Slot.of(_NIGHTLY_SK_MARKER_SHAPE)),)
+    ctrls = (op_contracts.ControlEdgeRecord(NodeId(control_dep)),) if control_dep else ()
+    return LogicalOpNode(
+        op_id=op_id, semantic_kind="elementwise", layer_idx=anchor.layer_idx, role=anchor.role,
+        logical_inputs=(TensorSpec("x", _NIGHTLY_SK_MARKER_SHAPE, dt, _NIGHTLY_SK_MARKER_BYTES),),
+        logical_outputs=(TensorSpec("out", _NIGHTLY_SK_MARKER_SHAPE, dt, _NIGHTLY_SK_MARKER_BYTES),),
+        data_deps=(), control_deps=(control_dep,) if control_dep else (), quant_role="elementwise",
+        semantics=Slot.of(_nightly_copy_semantics("marker", _NIGHTLY_SK_MARKER_SHAPE, dt, _NIGHTLY_SK_MARKER_BYTES)),
+        stage=anchor.stage, requests=anchor.requests, stream=anchor.stream, capture=anchor.capture,
+        ports=op_contracts.OpPortContract(tensor_inputs=in_g, tensor_outputs=out_g, control_edges=Slot.of(ctrls) if ctrls else EMPTY_SLOT),
+        execution=op_execution_contracts.OpExecutionContract(lowering=op_execution_contracts.OpLoweringContract(
+            native_kind=Slot.of(SymbolName(symbol)), native_kinds=(SymbolName(symbol),),
+            native_implementation=Slot.of(op_domain_contracts.NativeCallDeclaration(abi_id=Slot.of(symbol), inputs=in_g, outputs=out_g, native_kinds=(symbol,))),
         )),
-        semantics=Slot.of(semantics),
-        precision_abi=EMPTY_SLOT,
     )
 
 
-def _nightly_allreduce_tensor_move_op(allreduce: OpSpec) -> OpSpec:
-    shape = allreduce.local_shape
-    dtype_code = DTypeCode(allreduce.dtype)
-    payload_bytes = round(prod(shape) * dtype_bytes(allreduce.dtype))
-    producer = allreduce.deps[0]
-    producer_port = (
-        Slot.of(allreduce.ports.input_bindings.value[0].port)
-        if allreduce.ports.input_bindings.present and allreduce.ports.input_bindings.value
-        else EMPTY_SLOT
-    )
-    in_geo = (TensorGeometry(
-        PortName("x"), Slot.of(dtype_code), Slot.of(shape),
-        producer=Slot.of(NodeId(producer)),
-        producer_port=producer_port,
-    ),)
-    out_geo = (TensorGeometry(PortName("out"), Slot.of(dtype_code), Slot.of(shape)),)
-    port_in = TensorPortContract("x", "ND", dtype_code, shape, shape, payload_bytes, payload_bytes)
-    port_out = TensorPortContract("out", "ND", dtype_code, shape, shape, payload_bytes, payload_bytes)
-    semantics = VectorSemantics(
-        inputs=((PortName("x"), port_in),),
-        terms=(VectorTermBinding("copied", "indexed_move", "copy", ("x",), shape, dtype_code),),
-        outputs=((PortName("copied"), port_out),),
-    )
-    return OpSpec(
-        op_id=f"{allreduce.op_id}.nightly_tensor_move", deps=allreduce.deps,
-        stage=allreduce.stage, layer=allreduce.layer, requests=allreduce.requests,
-        family="tensor_copy", phase=allreduce.phase, recipe="nightly_allreduce_tensor_move",
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-        hbm_bytes=float(payload_bytes + payload_bytes),
-        mte2_bytes=float(payload_bytes), mte3_bytes=float(payload_bytes),
-        dtype=allreduce.dtype, stream=allreduce.stream, capture=allreduce.capture,
-        ports=OpPortContract(
-            input_shape=Slot.of(shape), output_shape=Slot.of(shape),
-            input_bindings=allreduce.ports.input_bindings,
-            tensor_inputs=in_geo, tensor_outputs=out_geo,
-        ),
-        execution=OpExecutionContract(lowering=OpLoweringContract(
-            aclnn_symbol=Slot.of(SymbolName(cann_symbols.InplaceCopy)),
-            native_kind=Slot.of(SymbolName("TensorMove")),
+def _nightly_allreduce_tensor_move_node(ar: LogicalOpNode, shape: tuple[int, ...]) -> LogicalOpNode:
+    dt = fr.node_primary_dtype(ar)
+    nbytes = round(prod(shape) * dtype_bytes(dt.value))
+    p_port = Slot.of(ar.ports.input_bindings.value[0].port) if ar.ports.input_bindings.present and ar.ports.input_bindings.value else EMPTY_SLOT
+    in_g = (op_domain_contracts.TensorGeometry(PortName("x"), Slot.of(dt), Slot.of(shape), producer=Slot.of(NodeId(ar.data_deps[0])), producer_port=p_port),)
+    out_g = (op_domain_contracts.TensorGeometry(PortName("out"), Slot.of(dt), Slot.of(shape)),)
+    return LogicalOpNode(
+        op_id=f"{ar.op_id}.nightly_tensor_move", semantic_kind="tensor_copy", layer_idx=ar.layer_idx, role=ar.role,
+        logical_inputs=ar.logical_inputs or (TensorSpec("x", shape, dt, nbytes),),
+        logical_outputs=(TensorSpec("out", shape, dt, nbytes),),
+        data_deps=ar.data_deps, control_deps=(), quant_role="tensor_copy", input_producers=ar.input_producers,
+        semantics=Slot.of(_nightly_copy_semantics("copied", shape, dt, nbytes)),
+        stage=ar.stage, requests=ar.requests, stream=ar.stream, capture=ar.capture,
+        ports=op_contracts.OpPortContract(input_shape=Slot.of(shape), output_shape=Slot.of(shape), input_bindings=ar.ports.input_bindings, tensor_inputs=in_g, tensor_outputs=out_g),
+        execution=op_execution_contracts.OpExecutionContract(lowering=op_execution_contracts.OpLoweringContract(
+            aclnn_symbol=Slot.of(SymbolName(cann_symbols.InplaceCopy)), native_kind=Slot.of(SymbolName("TensorMove")),
             native_kinds=(SymbolName("TensorMove"),),
-            native_implementation=Slot.of(NativeCallDeclaration(
-                abi_id=Slot.of("TensorMove"), inputs=in_geo, outputs=out_geo, native_kinds=("TensorMove",),
-            )),
+            native_implementation=Slot.of(op_domain_contracts.NativeCallDeclaration(abi_id=Slot.of("TensorMove"), inputs=in_g, outputs=out_g, native_kinds=("TensorMove",))),
         )),
-        semantics=Slot.of(semantics),
-        precision_abi=EMPTY_SLOT,
     )
 
 
-def apply_release_track_isolation(
-    ops: tuple[OpSpec, ...],
-    *,
-    soc_arch: str,
-    feature_plan: ResolvedFeaturePlan,
-    stack_revision: str,
-) -> tuple[OpSpec, ...]:
-    """Emit verified Nightly-only (9.3.0.P253) runtime kernels; keep RC1 (9.3.0.P257) untouched."""
-    if stack_revision != StackReleasePin.ASCEND_NIGHTLY.value or soc_arch not in _NIGHTLY_SK_DAV_BY_ARCH:
-        return ops
-    work = list(ops)
+def _clone_payload_bytes(shape: tuple[int, ...], dt: DTypeCode, capture: Slot[op_contracts.PhysicalCaptureDeclaration]) -> int:
+    """Return effective contiguous clone bytes, honoring captured bucket rows when padded."""
+    if shape and capture.present and capture.value.graph_captured.value_or(False) and capture.value.graph_physical_query_rows.present:
+        shape = (max(shape[0], capture.value.graph_physical_query_rows.value), *shape[1:])
+    return round(prod(shape) * dtype_bytes(dt.value))
 
-    # 1. Nightly-only pre-hcom_allReduce_ staging TensorMove for payloads >= 384 KiB.
-    staged: list[OpSpec] = []
-    for op in work:
-        if (op.family in {"allreduce", "tp_allreduce"}
-                and op.local_shape
-                and op.dtype in _NIGHTLY_TENSOR_MOVE_DTYPES
-                and len(op.deps) == 1
-                and prod(op.local_shape) * dtype_bytes(op.dtype) >= _NIGHTLY_ALLREDUCE_TENSOR_MOVE_MIN_BYTES):
-            tm_op = _nightly_allreduce_tensor_move_op(op)
-            staged.append(tm_op)
-            rewired_ports = (
-                replace(op.ports, input_bindings=Slot.of((PortBindingRecord(NodeId(tm_op.op_id), PortName("out")),)))
-                if op.ports.input_bindings.present
-                else op.ports
-            )
-            staged.append(replace(op, deps=(tm_op.op_id,), ports=rewired_ports))
-        else:
-            staged.append(op)
-    work = staged
 
-    # 2. Nightly-only MSO SuperKernel scope/placeholder markers under captured MSO.
-    if not (
-        feature_plan.moe.multistream_overlap_shared_expert
-        and feature_plan.capture.capture_mode != "NONE"
-        and not feature_plan.capture.raw_eager_baseline
+def _nightly_rotary_inputs(node: LogicalOpNode, by_id: Mapping[str, LogicalOpNode]) -> LogicalOpNode:
+    """Honor the out-of-place Triton Q/K contract from a28bbccfd, rotary_embedding.py:279-283."""
+    if (
+        node.execution.lowering.native_kind != Slot.of(SymbolName("_triton_rope"))
+        or fr.node_primary_dtype(node) not in _NIGHTLY_TENSOR_MOVE_DTYPES
+        or node.ports.affine_realizations or node.ports.tensor_inputs
     ):
-        return tuple(work)
-    dav = _NIGHTLY_SK_DAV_BY_ARCH[soc_arch]
-    begin_sym = f"sk_scope_kernel_begin_dav_{dav}"
-    placeholder_sym = f"sk_placeholder_kernel_dav_{dav}"
-    end_sym = f"sk_scope_kernel_end_dav_{dav}"
+        return node
+    bindings = tuple((b.producer.value, b.port.value) for b in node.ports.input_bindings.value_or(()))
+    if not bindings:
+        bindings = tuple((producer, port) for _, producer, port in sorted(node.input_producers))
+    if not bindings:
+        bindings = tuple((producer, "") for producer in node.data_deps)
+    if len(bindings) != _RANK_2D:
+        return node
+    copies: list[affine_legalize.AffinePortRealization] = []
+    operands: list[op_domain_contracts.TensorGeometry] = []
+    for role, (producer, output) in zip(("query", "key"), bindings, strict=True):
+        src = by_id.get(producer)
+        if src is None or (not output and len(src.logical_outputs) != 1):
+            return node
+        operand = fr.node_output_spec(src, output)
+        if operand is None or operand.dtype != fr.node_primary_dtype(node) or len(operand.shape) != 3:
+            return node
+        port = PortName(operand.name.removeprefix(producer + "."))
+        operands.append(op_domain_contracts.TensorGeometry(
+            PortName(role), Slot.of(operand.dtype), Slot.of(operand.shape), producer=Slot.of(NodeId(producer)), producer_port=Slot.of(port),
+        ))
+        # Payloads > 400_000 B launch AICore TensorMove; <= 400_000 B take CANN
+        # CopyNpuToNpu D2D DMA (0 AICore kernels, modeled inline by triton/profiles).
+        if _clone_payload_bytes(operand.shape, operand.dtype, node.capture) > _D2D_COPY_LIMIT_BYTES:
+            copies.append(affine_legalize.AffinePortRealization(role, intent="dense_copy", required_dtype=operand.dtype))
+    return replace(node, ports=replace(node.ports, tensor_inputs=tuple(operands), affine_realizations=tuple(copies)))
 
-    entry_inserts: dict[int, tuple[str, ...]] = {}
-    exit_inserts: dict[int, tuple[str, ...]] = {}
-    for exit_idx, op in enumerate(work):
-        if op.recipe != "expert_add":
+
+def rotary_physical_inputs_logical(node: LogicalOpNode, inputs: _Values, *, extent: int) -> _Values:
+    """Bind a rotary pair after a28bbccfd's contiguous clones and views."""
+    if len(inputs) != _RANK_2D or tuple(v.port.value for v in node.ports.tensor_inputs) != ("query", "key"):
+        return inputs
+    # rotary_embedding.py:279-289 calls view(T, -1, D) after clone.
+    # GemmaRmsNorm exposes (T * H, D), regular RMSNorm (T, H, D).
+    pair: list[LoweringValue] = []
+    for value, view in zip(inputs, node.ports.tensor_inputs, strict=True):
+        shape, capacity = view.shape.value, prod(value["storage_shape"])
+        if len(shape) != 3 or prod(shape) != capacity:
+            raise ModelingError(f"rotary_view_geometry:{node.op_id}:{view.port.value}:{shape}:{capacity}")
+        pair.append(bound_operand(
+            view.port.value, value["dtype"], shape, producer=value["producer"], output=str(value["output"]),
+        ))
+    # ops/triton/rope.py:595-614 indexes one row per token. Backing cache
+    # capacity is independent of the size of the current launch.
+    rows, _, width = pair[0]["logical_shape"]
+    attn = node.execution.attention
+    rotary = attn.rope_parameters.value.rotary_dim if attn.rope_parameters.present else attn.rotary_dim.value_or(width)
+    return (
+        *pair,
+        bound_operand("cos_sin_cache", pair[0]["dtype"], (rows, rotary), storage_shape=(extent if extent > 0 else rows, rotary)),
+        bound_operand("positions", "int64", (rows,)),
+    )
+
+
+def apply_release_track_isolation_logical(
+    nodes: Sequence[LogicalOpNode], *, soc_arch: str, feature_plan: ResolvedFeaturePlan, stack_revision: str,
+) -> tuple[LogicalOpNode, ...]:
+    """Apply vLLM-Ascend source-specific launches independently of shared CANN releases."""
+    work = tuple(nodes)
+    if not stack_revision or parse_stack_revision(stack_revision) != StackReleasePin.ASCEND_NIGHTLY or soc_arch not in _NIGHTLY_SK_DAV_BY_ARCH:
+        return work
+    existing = {node.op_id: node for node in work}
+    work = tuple(_nightly_rotary_inputs(node, existing) for node in work)
+    # a28bbccfd, npu_communicator.py:204-210. Both the ordinary path and
+    # an ineligible quantized request clone the payload. Only a reduction
+    # already expanded by the quantized communicator skips that clone.
+    ar_targets = [
+        (n, sh) for n in work
+        if n.semantic_kind in {"allreduce", "tp_allreduce"} and (sh := fr.node_primary_shape(n))
+        and (n.semantic_kind == "tp_allreduce" or n.sharding.group_axis == Slot.of(AxisName("tp")))
+        and n.sharding.comm_group_size != Slot.of(1) and not n.sharding.quantized_allreduce.value_or(False)
+        and f"{n.op_id}.nightly_tensor_move" not in existing
+        and (dt := fr.node_primary_dtype(n)) in _NIGHTLY_TENSOR_MOVE_DTYPES and len(n.data_deps) == 1
+        and _clone_payload_bytes(sh, dt, n.capture) > _D2D_COPY_LIMIT_BYTES
+    ]
+    if ar_targets:
+        session = SubgraphRewriteSession(work)
+        for orig_ar, shape in ar_targets:
+            ar = session.by_id.get(orig_ar.op_id)
+            if ar is None:
+                continue
+            tm = _nightly_allreduce_tensor_move_node(ar, shape)
+            rw_ports = replace(ar.ports, input_bindings=Slot.of((op_contracts.PortBindingRecord(NodeId(tm.op_id), PortName("out")),))) if ar.ports.input_bindings.present else ar.ports
+            rw_ar = replace(ar, data_deps=(tm.op_id,), logical_inputs=tm.logical_outputs, input_producers=((0, tm.op_id, "out"),), ports=rw_ports)
+            fr.apply_subgraph_rewrite_session(session, (ar,), (tm, rw_ar), {NodeId(ar.op_id): NodeId(ar.op_id)})
+        work = session.result()
+    if not (
+        feature_plan.moe.multistream_overlap_shared_expert and feature_plan.capture.capture_mode != "NONE"
+        and not feature_plan.capture.raw_eager_baseline and "enable_super_kernel" not in feature_plan.enabled_feature_ids
+    ):
+        return work
+    dav = _NIGHTLY_SK_DAV_BY_ARCH[soc_arch]
+    begin_s, ph_s, end_s = f"sk_scope_kernel_begin_dav_{dav}", f"sk_placeholder_kernel_dav_{dav}", f"sk_scope_kernel_end_dav_{dav}"
+    entry_ins, exit_ins = dict[int, tuple[str, ...]](), dict[int, tuple[str, ...]]()
+    for exit_idx, node in enumerate(work):
+        if node.execution.moe.ffn_role != Slot.of("shared_join"):
             continue
-        key = (op.stage, op.layer, op.phase)
-        norm_idx = -1
+        key, norm_idx = (node.stage, node.layer_idx, node.role), -1
         for idx in range(exit_idx - 1, -1, -1):
-            candidate = work[idx]
-            if (candidate.stage, candidate.layer, candidate.phase) != key:
+            c = work[idx]
+            if (c.stage, c.layer_idx, c.role) != key:
                 break
-            if candidate.family in _NIGHTLY_MOE_NORM_FAMILIES:
+            if c.execution.pointwise.hc_role == Slot.of("gate_mix") or c.semantic_kind in _NIGHTLY_MOE_NORM_FAMILIES:
                 norm_idx = idx
                 break
-        if norm_idx < 0 or norm_idx + 1 >= exit_idx:
-            continue
-        entry_inserts[norm_idx + 1] = (begin_sym, *(placeholder_sym,) * _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY)
-        exit_inserts[exit_idx] = (*(placeholder_sym,) * _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY, end_sym)
-
-    if not entry_inserts and not exit_inserts:
-        return tuple(work)
-
-    out: list[OpSpec] = []
-    for idx, op in enumerate(work):
-        prev_id = out[-1].op_id if out else ""
-        added_tail = ""
-        for tag, table in (("entry", entry_inserts), ("exit", exit_inserts)):
+        if 0 <= norm_idx < exit_idx - 1 and f"{node.op_id}.nightly_exit_sk_0" not in existing:
+            entry_ins[norm_idx + 1] = (begin_s, *(ph_s,) * _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY)
+            exit_ins[exit_idx] = (*(ph_s,) * _NIGHTLY_SK_PLACEHOLDERS_PER_BOUNDARY, end_s)
+    if not entry_ins and not exit_ins:
+        return work
+    out: list[LogicalOpNode] = []
+    for idx, node in enumerate(work):
+        prev_id, added_tail = (out[-1].op_id if out else ""), ""
+        for tag, table in (("entry", entry_ins), ("exit", exit_ins)):
             if idx not in table:
                 continue
             cursor = prev_id
             for seq, sym in enumerate(table[idx]):
-                marker = _nightly_sk_marker_op(
-                    op, op_id=f"{op.op_id}.nightly_{tag}_sk_{seq}", symbol=sym, control_dep=cursor,
-                )
-                out.append(marker)
-                cursor = marker.op_id
-            added_tail = cursor
-            prev_id = cursor
+                m = _nightly_sk_marker_node(node, op_id=f"{node.op_id}.nightly_{tag}_sk_{seq}", symbol=sym, control_dep=cursor)
+                out.append(m)
+                cursor = m.op_id
+            added_tail = prev_id = cursor
         if added_tail:
-            existing = op.ports.control_edges.value_or(())
-            op = op.with_ports(replace(
-                op.ports, control_edges=Slot.of((*existing, ControlEdgeRecord(NodeId(added_tail)))),
-            ))
-        out.append(op)
+            node = replace(
+                node, control_deps=(*node.control_deps, added_tail),
+                ports=replace(node.ports, control_edges=Slot.of((*node.ports.control_edges.value_or(()), op_contracts.ControlEdgeRecord(NodeId(added_tail))))),
+            )
+        out.append(node)
+    return tuple(out)
+
+
+def _inherit_source_call_capture_logical(
+    child: LogicalOpNode, source: LogicalOpNode,
+) -> LogicalOpNode:
+    src_cap = fr.node_capture(source)
+    cur = fr.node_capture(child)
+    low = source.execution.lowering
+    src_impl = (
+        low.implementation.value if low.implementation.present
+        else low.kernel.value.value if low.kernel.present else ""
+    )
+    merged = replace(
+        cur,
+        producer_scope=cur.producer_scope or src_cap.producer_scope,
+        draft_step=cur.draft_step if cur.draft_step.present else src_cap.draft_step,
+        spec_module_idx=cur.spec_module_idx if cur.spec_module_idx.present else src_cap.spec_module_idx,
+        graph_captured=cur.graph_captured if cur.graph_captured.present else src_cap.graph_captured,
+        capture_split_source=(
+            cur.capture_split_source if cur.capture_split_source.present
+            else Slot.of(op_contracts.CaptureSplitSource(OpFamilyId(source.semantic_kind), src_impl))
+        ),
+    )
+    return replace(child, capture=Slot.of(merged))
+
+
+def bind_capture_regions_logical(
+    nodes: tuple[LogicalOpNode, ...], views: tuple[RequestView, ...], runtime: Software,
+) -> tuple[LogicalOpNode, ...]:
+    """Apply the graph boundary on SSA ``LogicalOpNode``s after source calls expand."""
+    policy = GraphPolicy()
+    bucket, scope = policy.select(views, runtime)
+    if scope == "none":
+        return tuple(nodes)
+    phase, phases = views[0].phase, {v.phase for v in views}
+    pool_key = f"{phase if len(phases) == 1 else 'mixed'}:{bucket}"
+    return policy.apply(
+        nodes, scope, runtime, pool_key=pool_key,
+        invocation_id=",".join(v.request_id for v in views),
+        phase=phase if len(phases) == 1 else None,
+    )
+
+
+def expand_source_calls_logical(nodes: Sequence[LogicalOpNode]) -> tuple[LogicalOpNode, ...]:
+    """Expand source-owned call boundaries on an SSA ``LogicalOpNode`` sequence."""
+    from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
+        expand_dcp_merge_call_logical,
+    )
+
+    out: list[LogicalOpNode] = []
+    for node in nodes:
+        if node.source_boundary == "call" and (
+            (node.execution.kernels.present and node.execution.kernels.value.dcp_lse_merge.present)
+            or node.semantic_kind == "attention_merge"
+        ):
+            expanded = expand_call_logical(node, expand_dcp_merge_call_logical)
+            out.extend(_inherit_source_call_capture_logical(child, node) for child in expanded)
+        elif node.source_boundary == "call":
+            raise ModelingError(f"source_kernel_expansion_required:{node.op_id}:{node.semantic_kind}")
+        else:
+            out.append(node)
     return tuple(out)

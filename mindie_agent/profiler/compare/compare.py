@@ -392,7 +392,7 @@ def _compare_profiles(
     matching["scene"] = entries
 
     b_basis, c_basis = window_basis(baseline), window_basis(candidate)
-    independent_windows = bool({"measured_forward", "inferred_cadence"} & {b_basis, c_basis})
+    independent_windows = bool({"measured_forward", "inferred_cadence", "request_overlap"} & {b_basis, c_basis})
     matching["window_basis"] = {"baseline": b_basis, "candidate": c_basis}
     if b_basis is not None and c_basis is not None and b_basis != c_basis:
         hard.append(_lim("window_basis_mismatch", "use matching --full-range or per-side --steps-file scope"))
@@ -403,6 +403,11 @@ def _compare_profiles(
         ))
     if "mixed_rank_local_windows" in (b_basis, c_basis):
         hard.append(_lim("mixed_rank_local_windows", "use the same window basis for all selected ranks"))
+    if "request_overlap" in (b_basis, c_basis):
+        (hard if diff_mode == "strict" else limits).append(_lim(
+            "request_overlap_unpaired",
+            "Primary-to-primary intervals lack paired scheduler steps. Their distributions are diagnostic only.",
+        ))
 
     b_clock, c_clock = scene.get("clock_domain"), other_scene.get("clock_domain")
     b_clock_names, c_clock_names = _clock_evidence(baseline), _clock_evidence(candidate)
@@ -547,7 +552,7 @@ def _compare_profiles(
         input_entry["status"] not in {"match", "model_shape_match"}
         or binding_entry["status"] != "match"
         or bool(axes) and rank_entry["status"] != "match"
-        or "inferred_cadence" in (b_basis, c_basis)
+        or "inferred_cadence" in (b_basis, c_basis) or "request_overlap" in (b_basis, c_basis)
     ) and not hard
     if "whole_capture" in (b_basis, c_basis):
         result = _compare_whole_capture(baseline, candidate, matching, hard, limits, applicability=applicability)

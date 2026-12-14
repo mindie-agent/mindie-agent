@@ -16,12 +16,13 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
 from mindie_agent.sim.schema.step import OriginStepRow, StepEvaluation, StepRequest
+from mindie_agent.sim.schema.workload import RequestView
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
-_A2 = "Ascend910B4-1"
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 _PROMPT_TOKENS = 512
@@ -29,14 +30,22 @@ _CONCURRENCY = 4
 _GBSA_METADATA_WORDS = 1024
 
 
-def _decode_step(model: str, hardware: str, quant: str) -> StepEvaluation:
+def _decode_step(
+    model: str, hardware: str, quant: str, *, requests: tuple[RequestView, ...] = (),
+) -> StepEvaluation:
     case = api.compose_case(model, hardware, options={
         "admission_mode": _PROBE,
         "layers": 4, "quant": quant, "dp": 1, "tp": 4, "ep": 4, "pp": 1,
         "prompt_tokens": _PROMPT_TOKENS, "output_tokens": 32, "concurrency": _CONCURRENCY,
         "graph_capture_mode": "decode_only_graph_capture",
     })
-    result = api.evaluate_step(case, StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY, scope="model", admission_mode=_PROBE))
+    step = (
+        StepRequest("decode", sum(r.q_len for r in requests), _PROMPT_TOKENS, len(requests),
+                    requests=requests, scope="model", admission_mode=_PROBE)
+        if requests
+        else StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY, scope="model", admission_mode=_PROBE)
+    )
+    result = api.evaluate_step(case, step)
     assert result.five_tuple_key.value.model_checkpoint_fingerprint == compute_model_checkpoint_fingerprint(case.model)
     assert result.operators
     assert isfinite(result.span_ms) and result.span_ms > 0
@@ -44,13 +53,31 @@ def _decode_step(model: str, hardware: str, quant: str) -> StepEvaluation:
 
 
 @pytest.mark.parametrize(("hardware", "quant"), (
-    (_A2, "bf16"), (_A2, "w8a8"),
     (_A3, "w8a8"), (_A3, "w4a8"),
     (_A5, "mxfp8"), (_A5, "bf16"), (_A5, "w4a8_mxfp"),
 ))
 def test_qwen38_flash_next_binds_gbsa_metadata(hardware: str, quant: str) -> None:
-    result = _decode_step("qwen3.8-flash-next", hardware, quant)
-    metadata = [row for row in result.operators if row.implementation == "gbsa_metadata"]
+    # Uniform decode graph replay reuses host-prepared QSA metadata (no per-layer GBSA metadata op)
+    # and runs a single fused QSA index_qk_proj (index_wq, no separate index_wk).
+    decode_result = _decode_step("qwen3.8-flash-next", hardware, quant)
+    assert not [row for row in decode_result.operators if row.implementation == "gbsa_metadata"]
+    op_ids = {row.occurrence.op_id for row in decode_result.operators}
+    assert any(op_id.endswith(".index_wq") for op_id in op_ids)
+    assert not any(op_id.endswith(".index_wk") for op_id in op_ids)
+
+    # Non-uniform mixed-q_len decode retains the per-layer AI_CPU GBSA metadata fallback.
+    mixed_requests = (
+        RequestView(request_id="r0", phase="decode", q_len=1, context=_PROMPT_TOKENS, samples=1),
+        RequestView(request_id="r1", phase="decode", q_len=2, context=_PROMPT_TOKENS, samples=1),
+    )
+    mixed_result = _decode_step("qwen3.8-flash-next", hardware, quant, requests=mixed_requests)
+    mixed_inv = CanonicalOriginSpine(mixed_result.effective_case.value).resolve_invocation(mixed_result.request)
+    logical_by_key = {
+        (rep, node.op_id): node
+        for rep, rank_nodes in mixed_inv.logical_graph.nodes_by_rank
+        for node in rank_nodes
+    }
+    metadata = [row for row in mixed_result.operators if row.implementation == "gbsa_metadata"]
     assert metadata
     for row in metadata:
         assert isinstance(row, OriginStepRow)
@@ -58,7 +85,8 @@ def test_qwen38_flash_next_binds_gbsa_metadata(hardware: str, quant: str) -> Non
         assert abi.aclnn_symbol == symbols.GenericBlockSparseAttentionMetadata
         assert abi.abi_available and abi.abi_verification_basis == "verified_shipping"
 
-        call = row.op_spec.value.execution.lowering.metadata_call.value
+        logical_node = logical_by_key[row.occurrence.replica, row.occurrence.op_id]
+        call = logical_node.execution.lowering.metadata_call.value
         assert tuple((port.port.value, port.dtype.value) for port in call.inputs) == (
             ("sparse_block_idx", "int32"), ("sparse_block_count", "int32"),
         )

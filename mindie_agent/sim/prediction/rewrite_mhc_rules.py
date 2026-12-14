@@ -8,56 +8,45 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Physical mHC boundary fusion/overlap and attention/recurrent lowering passes.
-
-[Role]
-  Rewrite semantic operator DAGs for mHC sublayer boundary fusion and stream
-  overlap, QKV RMSNorm+MRoPE split fusion, in-kernel KDA L2Norm, and GDN BA
-  projection overlap.
-
-[Invariants]
-  * Every pass preserves total mathematical FLOPs and non-eliminated external
-    HBM bytes; only genuinely fused intermediate HBM round-trips and launches
-    disappear.
-  * Secondary-stream placement (``mhc_aux``, ``gdn_proj_aux``) never deletes
-    work; ``Engine`` arbitrates shared AIC/AIV/HBM contention dynamically.
-  * Passes match structural operator families, recipes, and dependency edges,
-    never model-name strings.
-
-[Timeouts & Locks]
-  Linear O(|V| + |E|) passes over one active layer graph; no I/O or locks.
-
-[Side-Effect Policy]
-  Pure functional transforms returning new immutable ``OpSpec`` sequences.
-"""
+"""SSA hyper-connection, QKV Norm+RoPE, KDA L2Norm, and GDN overlap passes."""
 from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import OpFamilyId, dtype_flop_entries
-from mindie_agent.sim.ir.leaf_specs import HyperConnKernelSpec, MhcParams
+from mindie_agent.sim.ir import (
+    leaf_specs,
+    op_domain_contracts,
+    op_execution_contracts,
+    physical_plan,
+)
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.domain_types import OpFamilyId, ResourceKey, SymbolName
+from mindie_agent.sim.ir.graph_rewriter import PortRef, SubgraphRewriteSession, build_def_use_index
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
-from mindie_agent.sim.ir.op_domain_contracts import FusionPhaseDeclaration, TensorGeometry
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
-from mindie_agent.sim.ir.physical_plan import HC_POST_FUSED, HC_PRE_FUSED, hc_pre_arithmetic
+from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_wire import JsonValue, project_json
-from mindie_agent.sim.schema.operators import OpSpec, replace_input_ports
+from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.json_wire import project_json
 
-from .fusion_regions import fold_fusion_execution
-from .fusion_regions import fold_region_metadata as _fold_legacy_region
-from .program.implementation_audit import input_ports
+from .fusion_regions import (
+    apply_subgraph_rewrite_session,
+    fold_fusion_execution_logical,
+    lookup_or,
+    node_capture,
+    node_has_collective,
+    node_matrix_shape,
+    node_output_spec,
+    node_primary_dtype,
+    node_primary_shape,
+    node_users_map,
+)
 from .structure_groups import declared_group_outputs
-from .values.rewrite import rewire_value_graph
-from .values.typed import LoweringValue, produced_values
-from .values.uses import consumer_index
 
 MHC_DEFAULT_CUTOFF_ROWS = 72
 LOWRANK_HC_DEFAULT_MULT = 4
@@ -65,791 +54,741 @@ NO_PORTS: Mapping[str, str | dict[str, str]] = MappingProxyType({})
 COEFFICIENT_FUSION_RECIPE = "hc_coefficients_fused"
 COEFFICIENT_FUSION_DTYPE = "fp32"
 HC_SCALE_PARAMETERS = 3
-#: Declared native output ports of ``split_qkv_rmsnorm_mrope``.
 QKV_PORTS = ("query", "key", "value", "gate")
+_HC_PRE_MEMBERS = 6
+_HC_POST_DEPS = 3
+_PAIR_RANK = 2
+_MATRIX_RANK = 3
+_QKV_FUSED_IMPL, _TEXTGR, _HC_COMBINE_NORM_IMPL = "split_qkv_rmsnorm_mrope_fused", "text_gated_residual", "hc_combine_norm"
+_QKV_1D_KERNEL = SymbolName("split_qkv_rmsnorm_rope_kernel")
+_L2NORM_OPS_PER_ELEM = 5
+_L2NORM_SYMBOL = Slot.of(SymbolName("l2norm_fwd"))
+_CHUNK_PRODUCTS_SYMBOLS = frozenset({
+    SymbolName("chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra"),
+    SymbolName("chunk_scaled_dot_kkt_fwd_kernel"),
+})
+_RECURRENT_CONSUMER_FAMILIES = frozenset({"recurrent_local", "recurrent_scan", "recurrent_output"})
+_GDN_BA_CATEGORY = Slot.of(ResourceKey("gdn.beta_alpha"))
+_GDN_SPLIT_CATEGORIES = frozenset({ResourceKey("gdn.b"), ResourceKey("gdn.a")})
+_HC_PRE_ROLES = ("values_fp32", "inverse_rms", "affine", "sinkhorn", "pre_mix")
 
 
-def users_map(ops: Iterable[OpSpec]) -> defaultdict[str, list[str]]:
-    users = defaultdict(list)
-    for op in ops:
-        for dep in op.deps:
-            users[dep].append(op.op_id)
-    return users
+def _spec(name: str, shape: tuple[int, ...], dtype: DTypeCode) -> TensorSpec:
+    return TensorSpec(name, shape, dtype, round(math.prod(shape) * dtype_bytes(dtype.value)) if shape else 0)
 
 
-def merge_meta(
-    *ops: OpSpec, primary_anchor_id: str | None = None,
-    output_port_aliases: Mapping[str, JsonValue] | None = None,
-    extra: Sequence[tuple[str, JsonValue]] | Mapping[str, JsonValue] = (),
-) -> tuple[tuple[str, JsonValue], ...]:
-    return tuple((key, project_json(value)) for key, value in _fold_legacy_region(
-        ops, primary_anchor_id=primary_anchor_id, output_port_aliases=output_port_aliases, extra=extra,
-    ))
+def _node_inputs_for_deps(
+    deps: tuple[str, ...], bindings: tuple[PortBindingRecord, ...], by_id: Mapping[str, LogicalOpNode],
+) -> tuple[tuple[TensorSpec, ...], tuple[tuple[int, str, str], ...]]:
+    inputs, producers, bound = list[TensorSpec](), list[tuple[int, str, str]](), set[str]()
+    for rec in bindings:
+        if (prod := by_id.get(rec.producer.value)) is not None and (spec := node_output_spec(prod, rec.port.value) or node_output_spec(prod)) is not None:
+            producers.append((len(inputs), prod.op_id, spec.name))
+            inputs.append(spec)
+            bound.add(prod.op_id)
+    for dep in deps:
+        if dep not in bound and (prod := by_id.get(dep)) is not None and (spec := node_output_spec(prod)) is not None:
+            producers.append((len(inputs), prod.op_id, spec.name))
+            inputs.append(spec)
+    return tuple(inputs), tuple(producers)
 
 
-def _rewire_replacements_scoped(
-    ops: Sequence[OpSpec],
-    *,
-    replacements: Mapping[str, OpSpec],
-    aliases: Mapping[str, str],
-    removed: set[str],
-    ports: Mapping[str, str | dict[str, str]],
-) -> list[OpSpec]:
-    """Rewire replacements while computing ``produced_values`` only for affected ops."""
-    affected_ids = set(replacements) | set(removed)
-    relevant_ids = affected_ids | set(aliases)
-    values_by_id = {}
-    for candidate in ops:
-        if candidate.op_id not in relevant_ids:
+def _dep_ordered_inputs(
+    deps: tuple[str, ...], bindings: tuple[PortBindingRecord, ...], by_id: Mapping[str, LogicalOpNode],
+) -> tuple[tuple[TensorSpec, ...], tuple[tuple[int, str, str], ...]]:
+    inputs, producers = list[TensorSpec](), list[tuple[int, str, str]]()
+    for dep in deps:
+        if (prod := by_id.get(dep)) is None:
             continue
-        try:
-            values_by_id[candidate.op_id] = produced_values(candidate)
-        except ModelingError:
-            values_by_id[candidate.op_id] = ()
-    fused_values_cache: dict[str, dict[str | int, LoweringValue]] = {}
-    port_map: dict[tuple[str, str | int], tuple[str, str | int, LoweringValue]] = {}
-    for old_id in affected_ids:
-        fused = replacements.get(old_id)
-        if fused is None and old_id in aliases:
-            fused = replacements.get(aliases[old_id])
-        if fused is None:
-            continue
-        fused_values = fused_values_cache.get(fused.op_id)
-        if fused_values is None:
-            fused_values = {
-                value["output"]: value for value in produced_values(fused)
-            }
-            fused_values_cache[fused.op_id] = fused_values
-        requested = ports.get(old_id)
-        for value in values_by_id.get(old_id, ()):
-            if isinstance(requested, dict):
-                output = value["output"]
-                target_name: str | int = requested.get(output, output) if isinstance(output, str) else output
-            else:
-                target_name = requested or value["output"]
-            target = fused_values.get(target_name)
-            if target is not None:
-                port_map[(old_id, value["output"])] = (
-                    fused.op_id, target["output"], target,
-                )
-    return rewire_value_graph(
-        ops, replacements=replacements, aliases=aliases,
-        removed=set(removed), port_map=port_map, values_by_id=values_by_id,
+        pnames = tuple(rec.port.value for rec in bindings if rec.producer.value == dep) or ("",)
+        for pname in pnames:
+            if (spec := (node_output_spec(prod, pname) if pname else node_output_spec(prod)) or node_output_spec(prod)) is not None:
+                producers.append((len(inputs), prod.op_id, spec.name))
+                inputs.append(spec)
+    return tuple(inputs), tuple(producers)
+
+
+def _is_hc_norm_node(node: LogicalOpNode) -> bool:
+    pw = node.execution.pointwise
+    return node.semantic_kind == "rmsnorm" and pw.hc_mult.present and pw.hidden_size.present and pw.norm_weight_offset.value_or(0.0) == 1.0
+
+
+def hc_down_logical_shape_logical(down: LogicalOpNode) -> tuple[int, ...]:
+    """Derive unpadded logical ``(rows, width, k)`` from typed SSA ports and matrix contracts."""
+    matrix_shape = node_matrix_shape(down)
+    k_dim = (
+        down.ports.tensor_inputs[0].shape.value[-1]
+        if down.ports.tensor_inputs and down.ports.tensor_inputs[0].shape.present and down.ports.tensor_inputs[0].shape.value
+        else (matrix_shape[-1] if len(matrix_shape) == _MATRIX_RANK else 0)
     )
-
-
-def fuse_native_hyper_connections(
-    ops: tuple[OpSpec, ...], sinkhorn_iters: Mapping[int, int],
-) -> tuple[OpSpec, ...]:
-    """Contract the closed HcPre region and bind both coefficients to HcPost."""
-    by_id, consumers = consumer_index(ops)
-    control_sources = {edge.predecessor.value for op in ops for edge in op.ports.control_edges.value_or(())}
-    replacements: dict[str, OpSpec] = {}
-    aliases: dict[str, str] = {}
-    ports: dict[str, str | dict[str, str]] = {}
-    for mix in ops:
-        if (mix.recipe != "hc_pre_mix" or mix.dtype != "bf16" or mix.layer not in sinkhorn_iters
-                or mix.phase.startswith("draft")):
-            continue
-        declaration = next((group for group in mix.execution.lowering.structure_subgraphs
-                            if group.role.text_or("") == "hc_pre"), None)
-        if declaration is None or any(member.value not in by_id for member in declaration.member_ids):
-            continue
-        members = tuple(by_id[member.value] for member in declaration.member_ids)
-        if tuple(op.recipe for op in members) != (
-            "hc_values_fp32", "hc_projection", "hc_inverse_rms", "hc_normalize_scale_bias_gate",
-            "hc_sinkhorn", "hc_pre_mix",
-        ):
-            continue
-        values, project, inverse_rms, affine, sinkhorn, _ = members
-        constituents = {op.op_id for op in members}
-        post_ids = {op.op_id for _, op in consumers.get(sinkhorn.op_id, ())} - constituents
-        if len(post_ids) != 1 or len(values.deps) != 1 or len(project.local_shape) != 3:
-            continue
-        post = by_id[next(iter(post_ids))]
-        residual, = values.deps
-        if (post.recipe != "hc_post_mix" or post.dtype != mix.dtype or len(post.deps) != 3
-                or post.deps[1] != residual or post.deps[2] != sinkhorn.op_id
-                or tuple(port.port.value for port in post.ports.input_bindings.value_or(())
-                         if port.producer.value == sinkhorn.op_id) != ("post", "comb")
-                or mix.deps != (residual, sinkhorn.op_id)
-                or (project.deps, inverse_rms.deps, affine.deps, sinkhorn.deps) != (
-                    (values.op_id,), (values.op_id,), (project.op_id, inverse_rms.op_id), (affine.op_id,),
-                )
-                or any(user.op_id not in constituents for op in members[:-2]
-                       for _, user in consumers.get(op.op_id, ()))
-                or any(op.plan_required or op.source_boundary or op.link_bytes
-                       or op.ports.published_call_output.present or op.ports.component_exit.value_or(False)
-                       or op.ports.control_edges.present or op.op_id in control_sources for op in members[:-1])
-                or any((op.stage, op.phase, op.stream, op.capture_replay.segment) !=
-                       (mix.stage, mix.phase, mix.stream, mix.capture_replay.segment)
-                       or op.capture_replay.graph_captured != mix.capture_replay.graph_captured for op in members)):
-            continue
-        rows, mixed, expanded = project.local_shape
-        pointwise = post.execution.pointwise
-        hidden = pointwise.hidden_size.value_or(0)
-        branches = pointwise.hc_mult.value_or(0)
-        if (not rows or not hidden or not branches or expanded != hidden * branches or mixed != (2 + branches) * branches
-                or post.local_shape != (rows, expanded)):
-            continue
-        post_shape, comb_shape = (rows, branches), (rows, branches, branches)
-        coefficient_bytes = (math.prod(post_shape) + math.prod(comb_shape)) * dtype_bytes("fp32")
-        read = rows * expanded * dtype_bytes(mix.dtype)
-        read += (mixed * expanded + mixed + HC_SCALE_PARAMETERS) * dtype_bytes("fp32")
-        write = mix.mte3_bytes + coefficient_bytes
-        execution = fold_fusion_execution(mix, members, implementation=HC_PRE_FUSED)
-        kernel = HyperConnKernelSpec(
-            variant="mhc_fused_native", tokens=rows, hidden_size=hidden, dtype=parse_dtype_code(mix.dtype),
-            mhc=Slot.of(MhcParams(branches, mixed, sinkhorn_iters[mix.layer])),
-        )
-        projection, coefficients, mixing = hc_pre_arithmetic(kernel)
-        replacements[mix.op_id] = replace(
-            mix, recipe=HC_PRE_FUSED, deps=(residual,), returns=("post", "comb"),
-            flops=projection, matrix_flops_typed=project.matrix_flops_typed,
-            vector_ops=coefficients + mixing,
-            hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write,
-            ports=replace(mix.ports, input_bindings=Slot.of(tuple(
-                port for port in values.ports.input_bindings.value_or((PortBindingRecord(NodeId(residual), PortName("output")),))
-                if port.producer.value == residual
-            )), tensor_outputs=(
-                TensorGeometry(PortName("output"), Slot.of(DTypeCode(mix.dtype)), Slot.of((rows, hidden))),
-                TensorGeometry(PortName("post"), Slot.of(DTypeCode.FP32), Slot.of(post_shape)),
-                TensorGeometry(PortName("comb"), Slot.of(DTypeCode.FP32), Slot.of(comb_shape)),
-            )),
-            execution=replace(execution, kernels=Slot.of(replace(
-                execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(kernel),
-            ))),
-        )
-        for op in members[:-1]:
-            aliases[op.op_id] = mix.op_id
-        ports[sinkhorn.op_id] = {"post": "post", "comb": "comb"}
-        post_ports = tuple(port for port in post.ports.input_bindings.value_or(())
-                           if port.producer.value != sinkhorn.op_id)
-        if not any(port.producer.value == residual for port in post_ports):
-            post_ports = (*post_ports, PortBindingRecord(NodeId(residual), PortName("output")))
-        replacements[post.op_id] = replace(
-            post, recipe=HC_POST_FUSED,
-            ports=replace(post.ports, input_bindings=Slot.of((*post_ports,
-                PortBindingRecord(NodeId(sinkhorn.op_id), PortName("post")),
-                PortBindingRecord(NodeId(sinkhorn.op_id), PortName("comb")),
-            ))),
-        )
-    if not aliases:
-        return ops
-    return tuple(_rewire_replacements_scoped(
-        ops, replacements=replacements, aliases=aliases, removed=set(aliases), ports=ports,
-    ))
-
-
-def mhc_boundary_fusion_overlap(ops: Sequence[OpSpec], source_dtype: str, *, max_rows: int = 0,
-                                require_captured: bool = False) -> list[OpSpec]:
-    """Fuse ``hc_post + hc_pre_mix + rmsnorm`` and overlap ``HcPreCoefficients``.
-
-    Physical mechanism (vLLM-Ascend PR #22142 & #20824, ROCm vLLM #59802):
-    1) Standard ``HyperConnection`` (``hc_post_mix -> hc_pre_mix -> rmsnorm``):
-       * One boundary kernel produces updated multi-stream residual ``R_k`` and
-         normalized sublayer input ``norm_k``, eliminating ``hc_pre_mix``'s
-         ``[T, hc*H]`` HBM read and the ``[T, H]`` HBM write+read into ``norm``.
-       * Coefficient chain ``hc_values_fp32 -> hc_project -> hc_inv_rms ->
-         hc_affine -> hc_sinkhorn`` depends on ``R_k`` (not blocking Attention
-         or MoE) and executes on ``stream="mhc_aux"`` when graph-captured,
-         joining at the sublayer's ``hc_post_mix``.  When ``max_rows == 0`` the
-         closed chain collapses into one resident ``hc_coefficients_fused``
-         call, removing only its internal HBM round-trip and its extra launches.
-    2) ``LowRankHyperConnection`` (``hc_lowrank_down_inject -> hc_silu -> hc_up``):
-       * ``hc_gate_mix`` consumes gate columns from ``hc_lowrank_down_inject``
-         directly so Attention/MoE starts immediately on ``main``, while
-         ``hc_silu -> hc_up`` runs on ``stream="mhc_aux"`` and joins at
-         ``hc_combine`` (``hc_post``). Consecutive ``hc_combine -> hc_norm``
-         boundaries fuse their ``[T, hc*H]`` HBM round-trip when ``max_rows == 0``.
-    """
-    del source_dtype
-    by_id = {op.op_id: op for op in ops}
-    users = users_map(ops)
-    replacements: dict[str, OpSpec] = {}
-    removed: set[str] = set()
-    aliases: dict[str, str] = {}
-    stream_rewrites: dict[str, str] = {}
-
-    for op in ops:
-        if op.recipe not in ("hc_pre_mix", "hc_gate_mix") or len(op.deps) != 2:
-            continue
-        captured = op.capture_replay.graph_captured.value_or(False)
-        if require_captured and not captured:
-            continue
-        active_rows = op.execution.attention.query_rows.value_or(op.local_shape[0] if op.local_shape else 0)
-        if max_rows > 0 and active_rows > max_rows:
-            continue
-
-        # Branch A: HyperConnection sublayer boundary
-        if op.recipe == "hc_pre_mix":
-            _fuse_pre_mix_boundary(
-                op, by_id, users, captured, max_rows,
-                replacements, removed, aliases, stream_rewrites)
-
-        # Branch B: Qwen4Exp LowRankHyperConnection (PR #20824 + UB-resident ideal fusion)
-        else:
-            norm_id, up_id = op.deps[0], op.deps[1]
-            hc_norm = by_id.get(norm_id)
-            hc_up = by_id.get(up_id)
-            hc_silu = by_id.get(hc_up.deps[0]) if hc_up and hc_up.deps else None
-            hc_down = by_id.get(hc_silu.deps[0]) if hc_silu and hc_silu.deps else None
-            if hc_norm is None or hc_up is None or hc_silu is None or hc_down is None:
-                continue
-            if (max_rows == 0
-                    and _try_fuse_lowrank_hc_ideal(
-                        op, hc_norm, hc_down, hc_silu, hc_up,
-                        by_id=by_id, users=users,
-                        replacements=replacements, removed=removed, aliases=aliases,
-                    )):
-                continue
-            aux_stream = "mhc_aux" if captured else (op.stream or "")
-            stream_rewrites[hc_silu.op_id] = aux_stream
-            stream_rewrites[hc_up.op_id] = aux_stream
-            # Preserve the declared ``hc_up -> hc_gate_mix`` (injection) and
-            # ``hc_down -> hc_combine`` (gate-slice) data edges and byte reads
-            # when placing the low-rank injection branch onto ``mhc_aux``.
-            replacements[op.op_id] = replace(
-                op,
-                deps=(norm_id, hc_up.op_id),
-            )
-
-    if not replacements and not stream_rewrites:
-        return list(ops)
-    updated = [
-        replace(op, stream=stream_rewrites[op.op_id])
-        if op.op_id in stream_rewrites and op.op_id not in replacements else op
-        for op in ops
-    ]
-    if not replacements:
-        return updated
-    full_aliases = {old: old for old in replacements}
-    full_aliases.update(aliases)
-    return _rewire_replacements_scoped(
-        updated, replacements=replacements, aliases=full_aliases,
-        removed=removed, ports=NO_PORTS,
-    )
-
-
-def _fuse_pre_mix_boundary(
-    op: OpSpec,
-    by_id: Mapping[str, OpSpec],
-    users: Mapping[str, list[str]],
-    captured: bool,
-    max_rows: int,
-    replacements: dict[str, OpSpec],
-    removed: set[str],
-    aliases: dict[str, str],
-    stream_rewrites: dict[str, str],
-) -> None:
-    ready_id, sinkhorn_id = op.deps[0], op.deps[1]
-    sinkhorn = by_id.get(sinkhorn_id)
-    affine = by_id.get(sinkhorn.deps[0]) if sinkhorn and sinkhorn.deps else None
-    if sinkhorn is None or affine is None or len(affine.deps) < 2:
-        return
-    proj = by_id.get(affine.deps[0])
-    inv_rms = by_id.get(affine.deps[1])
-    vals = by_id.get(proj.deps[0]) if proj and proj.deps else None
-    if proj is None or inv_rms is None or vals is None or vals.deps != (ready_id,):
-        return
-
-    # Decouple coefficient chain onto auxiliary stream when captured:
-    # Attention/MoE input only needs collapsed pre_mix + norm; post/comb
-    # coefficients are consumed at this sublayer's hc_post_mix.
-    coeff_stream = "mhc_aux" if captured else (op.stream or "")
-    for coeff_op in (vals, proj, inv_rms, affine, sinkhorn):
-        stream_rewrites[coeff_op.op_id] = coeff_stream
-
-    mix_users = users[op.op_id]
-    norm_op = by_id.get(mix_users[0]) if len(mix_users) == 1 else None
-    # The Sinkhorn pre-gates are computed from the residual that the
-    # preceding ``hc_post`` produces.  A single fused node cannot both
-    # produce that residual and wait for coefficients derived from it,
-    # so the post boundary stays separate and the fused norm keeps the
-    # coefficient producer as a real dependency.
-    if (
-        norm_op is not None
-        and norm_op.family in {"rmsnorm", "rmsnorm_quant"}
-        and norm_op.stage == op.stage
-        and (norm_op.stream or "") == (op.stream or "")
+    for sh in (
+        down.ports.tensor_outputs[0].shape.value if down.ports.tensor_outputs and down.ports.tensor_outputs[0].shape.present else (),
+        down.ports.output_layout.value.shape.value if down.ports.output_layout.present and down.ports.output_layout.value.shape.present else (),
     ):
-        # Fuse ``hc_pre_mix + norm``; the residual producer and the
-        # coefficient producer are both required inputs.
-        gamma = norm_op.execution.pointwise.norm_gamma_runtime_bytes
-        gamma_bytes = gamma.value_or(0.0)
-        fused_read = float(op.mte2_bytes) + gamma_bytes
-        fused_write = float(norm_op.mte3_bytes)
-        fused_vec = float(op.vector_ops) + float(norm_op.vector_ops)
-        # Only the post/comb Sinkhorn iterations overlap the sublayer;
-        # the pre-gate producer (``affine``) must finish before the
-        # fused norm reads its mixing gates.  When ``max_rows == 0``
-        # collapses the closed chain into ``sinkhorn``, ``aliases``
-        # rewires ``affine`` to that resident region automatically.
-        fused_deps = tuple({dep: None for dep in (ready_id, affine.op_id)})
+        if len(sh) == _PAIR_RANK and k_dim:
+            return (sh[0], sh[1], k_dim)
+    return matrix_shape
+
+
+def _hc_pre_input_geometry(
+    prod_shape: tuple[int, ...], branches: int, hidden: int, fallback_rows: int,
+) -> tuple[int, tuple[int, int, int]]:
+    """Derive explicit ``[M, C, H]`` input geometry from producer edge without double-dividing ``C``."""
+    expanded = branches * hidden
+    actual_m = fallback_rows
+    if prod_shape:
+        if len(prod_shape) >= _MATRIX_RANK and prod_shape[-_PAIR_RANK:] == (branches, hidden):
+            actual_m = math.prod(prod_shape[:-_PAIR_RANK])
+        elif len(prod_shape) >= _PAIR_RANK and prod_shape[-1] in {expanded, hidden}:
+            actual_m = math.prod(prod_shape[:-1])
+        elif len(prod_shape) == 1 and expanded > 0 and prod_shape[0] % expanded == 0:
+            actual_m = prod_shape[0] // expanded
+    if actual_m <= 0:
+        actual_m = fallback_rows
+    return actual_m, (actual_m, branches, hidden)
+
+
+def fuse_native_hyper_connections_logical(
+    nodes: tuple[LogicalOpNode, ...], sinkhorn_iters: Mapping[int, int],
+) -> tuple[LogicalOpNode, ...]:
+    """Contract closed HcPre regions into one SSA node and bind coefficients to HcPost."""
+    work = tuple(nodes)
+    by_id, def_use = {n.op_id: n for n in work}, build_def_use_index(work)
+    ctrl_srcs = {dep for n in work for dep in n.control_deps}
+    pending: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, LogicalOpNode, str, bool]] = []
+    claimed: set[str] = set()
+    for mix in work:
+        if (mix.execution.pointwise.hc_role != Slot.of("pre_mix") or node_primary_dtype(mix) != DTypeCode.BF16
+                or mix.layer_idx not in sinkhorn_iters or mix.role == "draft"):
+            continue
+        decl = next((g for g in mix.execution.lowering.structure_subgraphs if g.role.text_or("") == "hc_pre"), None)
+        if decl is None or len(decl.member_ids) != _HC_PRE_MEMBERS or any(m.value not in by_id or m.value in claimed for m in decl.member_ids):
+            continue
+        members = tuple(by_id[m.value] for m in decl.member_ids)
+        values, project, inverse_rms, affine, sinkhorn, tail = members
+        roles = tuple(n.execution.pointwise.hc_role.text_or("") for n in (values, inverse_rms, affine, sinkhorn, tail))
+        if roles != _HC_PRE_ROLES or project.semantic_kind != "gemm" or tail.op_id != mix.op_id:
+            continue
+        constituents = {n.op_id for n in members}
+        post_ids = {cid.value for cid in lookup_or(def_use, NodeId(sinkhorn.op_id), ())} - constituents
+        proj_shape = node_matrix_shape(project)
+        if len(post_ids) != 1 or len(values.data_deps) != 1 or len(proj_shape) != _MATRIX_RANK:
+            continue
+        post, (residual,), mix_cap = by_id[next(iter(post_ids))], values.data_deps, node_capture(mix)
+        if (post.execution.pointwise.hc_role != Slot.of("post_mix") or node_primary_dtype(post) != node_primary_dtype(mix)
+                or len(post.data_deps) != _HC_POST_DEPS or post.data_deps[1] != residual or post.data_deps[2] != sinkhorn.op_id
+                or tuple(p.port.value for p in post.ports.input_bindings.value_or(()) if p.producer.value == sinkhorn.op_id) != ("post", "comb")
+                or mix.data_deps != (residual, sinkhorn.op_id)
+                or (project.data_deps, inverse_rms.data_deps, affine.data_deps, sinkhorn.data_deps) != ((values.op_id,), (values.op_id,), (project.op_id, inverse_rms.op_id), (affine.op_id,))
+                or any(cid.value not in constituents for n in members[:-2] for cid in lookup_or(def_use, NodeId(n.op_id), ()))
+                or any(n.source_boundary or node_has_collective(n) or n.published_call_output_port.present or n.is_component_exit
+                       or n.ports.control_edges.present or n.op_id in ctrl_srcs for n in members[:-1])
+                or any((n.stage, n.role, n.stream, node_capture(n).segment, node_capture(n).graph_captured)
+                       != (mix.stage, mix.role, mix.stream, mix_cap.segment, mix_cap.graph_captured) for n in members)):
+            continue
+        rows, mixed, expanded = proj_shape
+        hidden, branches = post.execution.pointwise.hidden_size.value_or(0), post.execution.pointwise.hc_mult.value_or(0)
+        post_shape = node_primary_shape(post)
+        if (not rows or not hidden or not branches or expanded != hidden * branches
+                or mixed != (_PAIR_RANK + branches) * branches
+                or post_shape not in {(rows, expanded), (rows, branches, hidden)}):
+            continue
+        res_bind = tuple(p for p in values.ports.input_bindings.value_or((PortBindingRecord(NodeId(residual), PortName("output")),)) if p.producer.value == residual)
+        in_specs, in_prods = _node_inputs_for_deps((residual,), res_bind, by_id)
+        prod_shape = in_specs[0].shape if in_specs else ()
+        actual_m, hc_in_shape = _hc_pre_input_geometry(prod_shape, branches, hidden, rows)
+        mix_dt = node_primary_dtype(mix)
+        in_name = in_specs[0].name if in_specs else f"{residual}.output"
+        in_dt = in_specs[0].dtype if in_specs else mix_dt
+        explicit_in_specs = (_spec(in_name, hc_in_shape, in_dt), *in_specs[1:])
+        x_geom = op_domain_contracts.TensorGeometry(PortName("x"), Slot.of(in_dt), Slot.of(hc_in_shape))
+        out_sh, post_sh, comb_sh = (actual_m, hidden), (actual_m, branches), (actual_m, branches, branches)
+        execution = fold_fusion_execution_logical(mix, members, implementation=physical_plan.HC_PRE_FUSED)
+        kernel = leaf_specs.HyperConnKernelSpec(
+            variant="mhc_fused_native", tokens=actual_m, hidden_size=hidden, dtype=mix_dt,
+            mhc=Slot.of(leaf_specs.MhcParams(branches, mixed, sinkhorn_iters[mix.layer_idx])),
+        )
+        fused_mix = replace(
+            mix, logical_inputs=explicit_in_specs, data_deps=(residual,), input_producers=in_prods,
+            logical_outputs=(_spec("output", out_sh, mix_dt), _spec("post", post_sh, DTypeCode.FP32), _spec("comb", comb_sh, DTypeCode.FP32)),
+            ports=replace(mix.ports, input_bindings=Slot.of(res_bind), tensor_inputs=(x_geom,), tensor_outputs=(
+                op_domain_contracts.TensorGeometry(PortName("output"), Slot.of(mix_dt), Slot.of(out_sh)),
+                op_domain_contracts.TensorGeometry(PortName("post"), Slot.of(DTypeCode.FP32), Slot.of(post_sh)),
+                op_domain_contracts.TensorGeometry(PortName("comb"), Slot.of(DTypeCode.FP32), Slot.of(comb_sh)),
+            )),
+            execution=replace(
+                execution, pointwise=replace(
+                    execution.pointwise, hidden_size=Slot.of(hidden), hc_mult=Slot.of(branches),
+                    hc_role=Slot.of("pre_fused"),
+                ),
+                kernels=Slot.of(replace(execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(kernel))),
+            ),
+        )
+        post_ports = tuple(p for p in post.ports.input_bindings.value_or(()) if p.producer.value != sinkhorn.op_id)
+        if not any(p.producer.value == residual for p in post_ports):
+            post_ports = (*post_ports, PortBindingRecord(NodeId(residual), PortName("output")))
+        upd_post = replace(
+            post, execution=replace(post.execution, pointwise=replace(post.execution.pointwise, hc_role=Slot.of("post_fused"))),
+            ports=replace(post.ports, input_bindings=Slot.of((*post_ports, PortBindingRecord(NodeId(sinkhorn.op_id), PortName("post")), PortBindingRecord(NodeId(sinkhorn.op_id), PortName("comb"))))),
+        )
+        claimed.update(constituents)
+        pending.append((members, fused_mix, upd_post, sinkhorn.op_id, actual_m == rows))
+    if not pending:
+        return work
+    post_updates = {post.op_id: post for _, _, post, _, _ in pending}
+    session = SubgraphRewriteSession(tuple(lookup_or(post_updates, n.op_id, n) for n in work))
+    for members, fused_mix, _, sinkhorn_id, same_rows in pending:
+        out_map = {
+            PortRef(NodeId(fused_mix.op_id), PortName("output")): PortRef(NodeId(fused_mix.op_id), PortName("output")),
+            PortRef(NodeId(sinkhorn_id), PortName("post")): PortRef(NodeId(fused_mix.op_id), PortName("post")),
+            PortRef(NodeId(sinkhorn_id), PortName("comb")): PortRef(NodeId(fused_mix.op_id), PortName("comb")),
+        }
+        apply_subgraph_rewrite_session(
+            session, members, (fused_mix,), out_map, preserve_shape=same_rows,
+            execution_aliases={m.op_id: fused_mix.op_id for m in members[:-1]},
+        )
+    return session.result()
+
+
+def _bind_hc_combine_norm_logical(nodes: Sequence[LogicalOpNode]) -> tuple[LogicalOpNode, ...]:
+    work = tuple(nodes)
+    by_id = {n.op_id: n for n in work}
+    ctrl_srcs = {edge.predecessor.value for n in work for edge in n.ports.control_edges.value_or(())}
+    consumed, matches = set[str](), list[tuple[LogicalOpNode, LogicalOpNode, LogicalOpNode]]()
+    for norm in work:
+        if not _is_hc_norm_node(norm) or node_primary_dtype(norm) != DTypeCode.BF16 or len(norm.data_deps) != 1:
+            continue
+        combine = by_id.get(norm.data_deps[0])
+        if (combine is None or combine.execution.pointwise.hc_role != Slot.of("combine") or combine.op_id in consumed
+                or len(combine.data_deps) != _MATRIX_RANK or combine.op_id in ctrl_srcs or combine.ports.control_edges.present
+                or combine.ports.published_call_output.present or combine.ports.component_exit.value_or(False)
+                or combine.source_boundary or (norm_sh := node_primary_shape(norm)) != node_primary_shape(combine)
+                or len(norm_sh) != _PAIR_RANK
+                or (combine.stage, combine.role, combine.stream, node_capture(combine).segment)
+                != (norm.stage, norm.role, norm.stream, node_capture(norm).segment)):
+            continue
+        pw, dt = norm.execution.pointwise, node_primary_dtype(norm)
+        spec = leaf_specs.HyperConnKernelSpec(variant="mhc_post_mix", tokens=norm_sh[0], hidden_size=pw.hidden_size.value, dtype=dt, mhc=Slot.of(leaf_specs.MhcParams(pw.hc_mult.value)))
+        execution = fold_fusion_execution_logical(norm, (combine, norm), implementation=_HC_COMBINE_NORM_IMPL)
+        geometry = tuple(op_domain_contracts.TensorGeometry(PortName(p), Slot.of(dt), Slot.of(norm_sh)) for p in ("norm", "combined"))
         fused = replace(
-            norm_op,
-            deps=fused_deps,
-            vector_ops=fused_vec,
-            mte2_bytes=fused_read,
-            mte3_bytes=fused_write,
-            hbm_bytes=fused_read + fused_write,
-            execution=fold_fusion_execution(norm_op, (op, norm_op)),
+            norm, semantic_kind="mhc", data_deps=combine.data_deps, control_deps=combine.control_deps,
+            logical_inputs=combine.logical_inputs, input_producers=combine.input_producers,
+            logical_outputs=tuple(_spec(p, norm_sh, dt) for p in ("norm", "combined")),
+            ports=replace(norm.ports, input_bindings=combine.ports.input_bindings, tensor_outputs=geometry),
+            execution=replace(
+                execution, pointwise=replace(execution.pointwise, hc_role=Slot.of("combine_norm")),
+                kernels=Slot.of(replace(execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(spec))),
+            ),
         )
-        replacements[norm_op.op_id] = fused
-        removed.add(op.op_id)
-        aliases[op.op_id] = norm_op.op_id
+        matches.append((combine, norm, fused))
+        consumed.add(combine.op_id)
+    if not matches:
+        return work
+    session = SubgraphRewriteSession(work)
+    for combine, norm, fused in matches:
+        cur = session.by_id
+        if combine.op_id not in cur or norm.op_id not in cur:
+            continue
+        cur_comb = cur[combine.op_id]
+        cur_fused = replace(
+            fused, data_deps=cur_comb.data_deps, control_deps=cur_comb.control_deps,
+            logical_inputs=cur_comb.logical_inputs, input_producers=cur_comb.input_producers,
+            ports=replace(fused.ports, input_bindings=cur_comb.ports.input_bindings),
+        )
+        c_out = cur_comb.logical_outputs[0].name if cur_comb.logical_outputs else "output"
+        n_out = cur[norm.op_id].logical_outputs[0].name if cur[norm.op_id].logical_outputs else "output"
+        apply_subgraph_rewrite_session(
+            session, (cur_comb, cur[norm.op_id]), (cur_fused,),
+            {PortRef(NodeId(norm.op_id), PortName(n_out)): PortRef(NodeId(cur_fused.op_id), PortName("norm")),
+             PortRef(NodeId(combine.op_id), PortName(c_out)): PortRef(NodeId(cur_fused.op_id), PortName("combined"))},
+            execution_aliases={combine.op_id: cur_fused.op_id},
+        )
+    return session.result()
 
-    if max_rows == 0:
-        coeff_ops = (vals, proj, inv_rms, affine, sinkhorn)
-        vals_users = set(users[vals.op_id])
-        if (vals_users <= {proj.op_id, inv_rms.op_id}
-                and {proj.op_id, inv_rms.op_id} <= vals_users
-                and users[proj.op_id] == [affine.op_id]
-                and users[inv_rms.op_id] == [affine.op_id]
-                and users[affine.op_id] == [sinkhorn.op_id]
-                and not any(item.plan_required or item.op_id in removed
-                            for item in coeff_ops)):
-            # One resident coefficient region: the only removable
-            # traffic is the internal 3V + 2P + 2R + 2A round-trip.
-            proj_weight_bytes = max(
-                0.0, float(proj.mte2_bytes) - float(vals.mte3_bytes))
-            affine_param_bytes = max(
-                0.0, float(affine.mte2_bytes) - float(proj.mte3_bytes)
-                - float(inv_rms.mte3_bytes))
-            coeff_read = (float(vals.mte2_bytes) + proj_weight_bytes
-                          + affine_param_bytes)
-            coeff_write = float(sinkhorn.mte3_bytes)
-            fused_coeff = replace(
-                sinkhorn,
-                deps=vals.deps,
-                stream=coeff_stream,
-                family=proj.family,
-                recipe=COEFFICIENT_FUSION_RECIPE,
-                dtype=COEFFICIENT_FUSION_DTYPE,
-                returns=sinkhorn.returns,
-                # The resident region keeps the projection's declared
-                # matrix geometry; only its internal round-trips vanish.
-                semantic_shape=proj.semantic_shape,
-                local_shape=proj.local_shape,
-                padded_shape=proj.padded_shape,
-                launch_shape=proj.launch_shape,
-                layout=proj.layout,
-                flops=sum(float(item.flops) for item in coeff_ops),
-                matrix_flops_typed=proj.matrix_flops_typed,
-                vector_ops=sum(float(item.vector_ops)
-                               for item in coeff_ops),
-                mte2_bytes=coeff_read,
-                mte3_bytes=coeff_write,
-                hbm_bytes=coeff_read + coeff_write,
-                execution=fold_fusion_execution(proj, coeff_ops, implementation=COEFFICIENT_FUSION_RECIPE),
+
+def rewrite_hyper_connections_logical(
+    nodes: Sequence[LogicalOpNode], iterations: Mapping[int, int], *, text_gated: bool, combine_norm: bool,
+) -> tuple[LogicalOpNode, ...]:
+    """Rewrite native mHC, text-gated residual, and combine-norm patterns on SSA ``LogicalOpNode``s."""
+    work = fuse_native_hyper_connections_logical(tuple(nodes), iterations) if iterations else tuple(nodes)
+    if not any(n.execution.pointwise.hc_role == Slot.of("gate_mix") for n in work):
+        return work
+    if not text_gated:
+        return _bind_hc_combine_norm_logical(work) if combine_norm else work
+    by_id, users = {n.op_id: n for n in work}, node_users_map(work)
+    ctrl_srcs = {edge.predecessor.value for n in work for edge in n.ports.control_edges.value_or(())}
+    rewrites: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, str | None, str, str, str]] = []
+    for anchor in work:
+        dt = node_primary_dtype(anchor)
+        if anchor.execution.pointwise.hc_role != Slot.of("gate_mix") or dt not in {DTypeCode.BF16, DTypeCode.FP16}:
+            continue
+        group = next((g for g in anchor.execution.lowering.structure_subgraphs if g.role.text_or("") == "hc_pre"), None)
+        if group is None or len(group.member_ids) != 5 or any(m.value not in by_id for m in group.member_ids):
+            continue
+        members = tuple(by_id[m.value] for m in group.member_ids)
+        norm, down, silu, up, mix = members
+        gate = down.execution.pointwise.hc_role == Slot.of("lowrank_down_inject")
+        up_sh, mix_cap = node_matrix_shape(up), node_capture(mix)
+        roles = tuple(n.execution.pointwise.hc_role.text_or("") for n in (down, silu, up, mix))
+        expected = ("lowrank_down_inject" if gate else "lowrank_head_down", "lowrank_silu", "lowrank_up" if gate else "lowrank_head_up", "gate_mix")
+        if (not _is_hc_norm_node(norm) or roles != expected or mix.op_id != anchor.op_id
+                or len(norm.data_deps) != 1 or len(up_sh) != _MATRIX_RANK
+                or (down.data_deps, silu.data_deps, up.data_deps, mix.data_deps) != ((norm.op_id,), (down.op_id,), (silu.op_id,), (norm.op_id, up.op_id))
+                or any(n.source_boundary or node_has_collective(n) or n.op_id in ctrl_srcs or n.ports.control_edges.present
+                       or n.ports.published_call_output.present or n.ports.component_exit.value_or(False)
+                       or (n.stage, n.role, n.stream, node_capture(n).segment, node_capture(n).graph_captured)
+                       != (mix.stage, mix.role, mix.stream, mix_cap.segment, mix_cap.graph_captured) for n in members[:4])):
+            continue
+        if any(set(lookup_or(users, m.op_id, ())) != exp for m, exp in ((norm, {down.op_id, mix.op_id}), (silu, {up.op_id}), (up, {mix.op_id}))):
+            continue
+        (residual,), post_ids = norm.data_deps, set(lookup_or(users, down.op_id, ())) - {silu.op_id}
+        if len(post_ids) != int(gate):
+            continue
+        post = by_id[next(iter(post_ids))] if gate else None
+        if post is not None and (post.execution.pointwise.hc_role != Slot.of("combine") or post.data_deps[1:] != (residual, down.op_id)):
+            continue
+        rows, expanded, rank = up_sh
+        hidden, streams = norm.execution.pointwise.hidden_size.value_or(0), norm.execution.pointwise.hc_mult.value_or(0)
+        if (min(rows, hidden, streams, rank) <= 0 or expanded != hidden * streams
+                or hc_down_logical_shape_logical(down) != (rows, rank + streams * gate, expanded)
+                or node_primary_shape(norm) != (rows, expanded) or node_primary_shape(mix) != (rows, hidden)):
+            continue
+        spec = leaf_specs.HyperConnKernelSpec(variant="text_gated_residual", tokens=rows, hidden_size=hidden, dtype=dt,
+                                              text_gated=Slot.of(leaf_specs.TextGatedResidualParams(streams, expanded, rank, gate)))
+        _, _, _, _, gates = physical_plan.text_gated_arithmetic(spec)
+        execution = fold_fusion_execution_logical(mix, members, implementation=_TEXTGR)
+        outs: tuple[op_domain_contracts.TensorGeometry, ...] = (op_domain_contracts.TensorGeometry(PortName("output"), Slot.of(dt), Slot.of((rows, hidden))),)
+        specs: tuple[TensorSpec, ...] = (_spec("output", (rows, hidden), dt),)
+        if gate:
+            outs += (op_domain_contracts.TensorGeometry(PortName("inject"), Slot.of(dt), Slot.of((rows, gates))),)
+            specs += (_spec("inject", (rows, gates), dt),)
+        fused = replace(
+            mix, data_deps=norm.data_deps, control_deps=norm.control_deps,
+            logical_inputs=norm.logical_inputs, input_producers=norm.input_producers, logical_outputs=specs,
+            ports=replace(mix.ports, input_bindings=norm.ports.input_bindings, tensor_outputs=outs),
+            execution=replace(
+                execution, pointwise=replace(norm.execution.pointwise, hc_role=Slot.of("text_gated_residual")),
+                kernels=Slot.of(replace(execution.kernels.value_or(KernelExecutionDeclarations()), hyper_connection=Slot.of(spec))),
+            ),
+        )
+        m_out = mix.logical_outputs[0].name if mix.logical_outputs else "output"
+        d_out = down.logical_outputs[0].name if down.logical_outputs else "output"
+        rewrites.append((members, fused, post.op_id if post is not None else None, down.op_id, m_out, d_out))
+    if not rewrites:
+        return work
+    session = SubgraphRewriteSession(work)
+    for members, fused, post_id, down_id, m_out, d_out in rewrites:
+        cur = session.by_id
+        if any(m.op_id not in cur for m in members):
+            continue
+        cur_norm = cur[members[0].op_id]
+        cur_fused = replace(
+            fused, data_deps=cur_norm.data_deps, control_deps=cur_norm.control_deps,
+            logical_inputs=cur_norm.logical_inputs, input_producers=cur_norm.input_producers,
+            ports=replace(fused.ports, input_bindings=cur_norm.ports.input_bindings),
+        )
+        out_map = {PortRef(NodeId(cur_fused.op_id), PortName(m_out)): PortRef(NodeId(cur_fused.op_id), PortName("output"))}
+        if post_id is not None:
+            out_map[PortRef(NodeId(down_id), PortName(d_out))] = PortRef(NodeId(cur_fused.op_id), PortName("inject"))
+        apply_subgraph_rewrite_session(
+            session, tuple(cur[m.op_id] for m in members), (cur_fused,), out_map,
+            preserve_shape=False, execution_aliases={m.op_id: cur_fused.op_id for m in members[:-1]},
+        )
+        if post_id is not None and (p_idx := session.pos.get(post_id)) is not None:
+            pn = session.nodes[p_idx]
+            p_binds = (
+                *(b for b in pn.ports.input_bindings.value_or(()) if b.producer.value != cur_fused.op_id),
+                PortBindingRecord(NodeId(cur_fused.op_id), PortName("inject")),
             )
-            replacements[sinkhorn.op_id] = fused_coeff
-            for item in (vals, proj, inv_rms, affine):
-                removed.add(item.op_id)
-                aliases[item.op_id] = sinkhorn.op_id
+            p_ins, p_prods = _dep_ordered_inputs(pn.data_deps, p_binds, session.by_id)
+            session.splice(p_idx, p_idx, (replace(
+                pn, logical_inputs=p_ins, input_producers=p_prods,
+                ports=replace(pn.ports, input_bindings=Slot.of(p_binds)),
+                execution=replace(pn.execution, pointwise=replace(pn.execution.pointwise, hc_role=Slot.of("final_collapse_mix"))),
+            ),))
+    return session.result()
 
 
-def _merge_matrix_flops(
-    left: Sequence[tuple[str, float]], right: Sequence[tuple[str, float]]
-) -> tuple[tuple[str, float], ...]:
-    totals: dict[str, float] = {}
-    for entries in (left, right):
-        for dtype, amount in (entries or ()):
-            totals[str(dtype)] = totals.get(str(dtype), 0.0) + float(amount)
-    return tuple(totals.items())
-
-
-def _resolve_lowrank_hc_mult(hc_norm: OpSpec, hc_down: OpSpec, op: OpSpec) -> int:
-    for item in (hc_down, hc_norm, op):
-        declared = item.execution.pointwise.hc_mult
-        if declared.present and declared.value > 0:
-            return declared.value
-    if (hc_norm.local_shape and op.local_shape
-            and len(hc_norm.local_shape) >= 2 and len(op.local_shape) >= 2):
-        hidden = int(op.local_shape[1])
-        hc_dim = int(hc_norm.local_shape[1])
-        if hidden > 0 and hc_dim >= hidden and hc_dim % hidden == 0:
-            return hc_dim // hidden
-    return LOWRANK_HC_DEFAULT_MULT
-
-
-def _try_fuse_lowrank_hc_ideal(
-    op: OpSpec,
-    hc_norm: OpSpec,
-    hc_down: OpSpec,
-    hc_silu: OpSpec,
-    hc_up: OpSpec,
-    *,
-    by_id: Mapping[str, OpSpec],
-    users: Mapping[str, list[str]],
-    replacements: dict[str, OpSpec],
-    removed: set[str],
-    aliases: dict[str, str],
-) -> bool:
-    """Collapse 5-op low-rank mHC pre-sublayer chain into UB-resident Qwen4ExpGatedResidualMix."""
-    chain = (hc_norm, hc_down, hc_silu, hc_up, op)
-    if any(item.plan_required or item.op_id in removed for item in chain):
-        return False
-    if not (set(users[hc_norm.op_id]) <= {hc_down.op_id, op.op_id}
-            and users[hc_silu.op_id] == [hc_up.op_id]
-            and users[hc_up.op_id] == [op.op_id]):
-        return False
-    down_weight_read = max(0.0, float(hc_down.mte2_bytes) - float(hc_norm.mte3_bytes))
-    up_weight_read = max(0.0, float(hc_up.mte2_bytes) - float(hc_silu.mte3_bytes))
-    fused_read = float(hc_norm.mte2_bytes) + down_weight_read + up_weight_read
-    rows = int(op.local_shape[0]) if op.local_shape else 0
-    chain_ids = {item.op_id for item in chain}
-    has_external_gate_consumer = any(
-        user_id not in chain_ids and user_id not in removed
-        for user_id in users[hc_down.op_id]
-    )
-    if has_external_gate_consumer:
-        hc_mult = _resolve_lowrank_hc_mult(hc_norm, hc_down, op)
-        if not op.dtype:
-            raise ModelingError(f"lowrank_hc_dtype_required:{op.op_id}")
-        gate_slice_bytes = min(
-            float(hc_down.mte3_bytes),
-            float(rows * hc_mult) * dtype_bytes(op.dtype),
+def _collect_pre_mix_rewrites(
+    node: LogicalOpNode, by_id: Mapping[str, LogicalOpNode], users: Mapping[str, list[str]], captured: bool,
+    max_rows: int, stream_rewrites: dict[str, str],
+    pending: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, dict[PortRef, PortRef], bool]], claimed: set[str],
+) -> None:
+    ready_id, sinkhorn = node.data_deps[0], by_id.get(node.data_deps[1])
+    affine = by_id.get(sinkhorn.data_deps[0]) if sinkhorn and sinkhorn.data_deps else None
+    if sinkhorn is None or affine is None or len(affine.data_deps) < _PAIR_RANK:
+        return
+    proj, inv_rms = by_id.get(affine.data_deps[0]), by_id.get(affine.data_deps[1])
+    vals = by_id.get(proj.data_deps[0]) if proj and proj.data_deps else None
+    if proj is None or inv_rms is None or vals is None or vals.data_deps != (ready_id,):
+        return
+    coeff_stream = "mhc_aux" if captured else node.stream
+    for coeff in (vals, proj, inv_rms, affine, sinkhorn):
+        stream_rewrites[coeff.op_id] = coeff_stream
+    mix_users = lookup_or(users, node.op_id, [])
+    norm_node = by_id.get(mix_users[0]) if len(mix_users) == 1 else None
+    if (norm_node is not None and norm_node.semantic_kind in {"rmsnorm", "rmsnorm_quant"}
+            and norm_node.stage == node.stage and norm_node.stream == node.stream
+            and node.op_id not in claimed and norm_node.op_id not in claimed):
+        fused_deps = tuple(dict.fromkeys((ready_id, affine.op_id), False))
+        in_specs, in_prods = _node_inputs_for_deps(fused_deps, (), by_id)
+        fused_norm = replace(
+            norm_node, data_deps=fused_deps, logical_inputs=in_specs, input_producers=in_prods,
+            execution=fold_fusion_execution_logical(norm_node, (node, norm_node)),
         )
-    else:
-        gate_slice_bytes = 0.0
-    fused_write = float(op.mte3_bytes) + gate_slice_bytes
-    fused_flops = float(hc_down.flops) + float(hc_up.flops)
-    fused_matrix = _merge_matrix_flops(hc_down.matrix_flops, hc_up.matrix_flops)
-    fused_vec = float(hc_norm.vector_ops) + float(hc_silu.vector_ops) + float(op.vector_ops)
-    replacements[op.op_id] = replace(
-        op,
-        deps=hc_norm.deps,
-        flops=fused_flops,
-        matrix_flops_typed=dtype_flop_entries(fused_matrix),
-        vector_ops=fused_vec,
-        mte2_bytes=fused_read,
-        mte3_bytes=fused_write,
-        hbm_bytes=fused_read + fused_write,
-        execution=fold_fusion_execution(op, chain),
-    )
-    for item in (hc_norm, hc_down, hc_silu, hc_up):
-        removed.add(item.op_id)
-        aliases[item.op_id] = op.op_id
+        out_map = {PortRef(NodeId(norm_node.op_id), PortName(s.name)): PortRef(NodeId(norm_node.op_id), PortName(s.name)) for s in norm_node.logical_outputs}
+        claimed.update((node.op_id, norm_node.op_id))
+        pending.append(((node, norm_node), fused_norm, out_map, True))
+    if max_rows == 0:
+        coeff_nodes = (vals, proj, inv_rms, affine, sinkhorn)
+        if (set(lookup_or(users, vals.op_id, ())) == {proj.op_id, inv_rms.op_id} and users.get(proj.op_id) == [affine.op_id]
+                and users.get(inv_rms.op_id) == [affine.op_id] and users.get(affine.op_id) == [sinkhorn.op_id]
+                and not any(item.source_boundary or item.op_id in claimed for item in coeff_nodes)):
+            in_specs, in_prods = _node_inputs_for_deps(vals.data_deps, vals.ports.input_bindings.value_or(()), by_id)
+            fused_coeff = replace(
+                sinkhorn, semantic_kind=proj.semantic_kind, data_deps=vals.data_deps, logical_inputs=in_specs,
+                input_producers=in_prods, stream=coeff_stream, logical_attrs=proj.logical_attrs,
+                execution=fold_fusion_execution_logical(proj, coeff_nodes, implementation=COEFFICIENT_FUSION_RECIPE),
+            )
+            out_map = {PortRef(NodeId(sinkhorn.op_id), PortName(s.name)): PortRef(NodeId(sinkhorn.op_id), PortName(s.name)) for s in sinkhorn.logical_outputs}
+            if affine.logical_outputs and sinkhorn.logical_outputs:
+                out_map[PortRef(NodeId(affine.op_id), PortName(affine.logical_outputs[0].name))] = PortRef(NodeId(sinkhorn.op_id), PortName(sinkhorn.logical_outputs[0].name))
+            claimed.update(item.op_id for item in coeff_nodes)
+            pending.append((coeff_nodes, fused_coeff, out_map, False))
+
+
+def _try_collect_lowrank_ideal(
+    node: LogicalOpNode, hc_norm: LogicalOpNode, hc_down: LogicalOpNode, hc_silu: LogicalOpNode, hc_up: LogicalOpNode,
+    *, by_id: Mapping[str, LogicalOpNode], users: Mapping[str, list[str]],
+    pending: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, dict[PortRef, PortRef], bool]], claimed: set[str],
+) -> bool:
+    chain = (hc_norm, hc_down, hc_silu, hc_up, node)
+    if (any(item.source_boundary or item.op_id in claimed for item in chain)
+            or not (set(lookup_or(users, hc_norm.op_id, ())) <= {hc_down.op_id, node.op_id}
+                    and users.get(hc_silu.op_id) == [hc_up.op_id] and users.get(hc_up.op_id) == [node.op_id])):
+        return False
+    in_specs, in_prods = _node_inputs_for_deps(hc_norm.data_deps, hc_norm.ports.input_bindings.value_or(()), by_id)
+    fused = replace(node, data_deps=hc_norm.data_deps, logical_inputs=in_specs, input_producers=in_prods, execution=fold_fusion_execution_logical(node, chain))
+    primary_out = node.logical_outputs[0].name if node.logical_outputs else "output"
+    out_map = {PortRef(NodeId(node.op_id), PortName(primary_out)): PortRef(NodeId(node.op_id), PortName(primary_out))}
+    if hc_down.logical_outputs:
+        out_map[PortRef(NodeId(hc_down.op_id), PortName(hc_down.logical_outputs[0].name))] = PortRef(NodeId(node.op_id), PortName(primary_out))
+    claimed.update(item.op_id for item in chain)
+    pending.append((chain, fused, out_map, False))
     return True
 
 
-def _qkv_declared_outputs(members: Sequence[OpSpec], key: str) -> tuple[TensorGeometry, ...]:
-    """Decode the source group's output ABI before creating the fused ports."""
-    for member in members:
-        for group in member.execution.lowering.structure_subgraphs:
+def mhc_boundary_fusion_overlap_logical(
+    nodes: Sequence[LogicalOpNode], source_dtype: str, *, max_rows: int = 0, require_captured: bool = False,
+) -> tuple[LogicalOpNode, ...]:
+    """Fuse ``hc_pre_mix + rmsnorm`` / ideal chains and overlap coefficients in SSA."""
+    del source_dtype
+    work = tuple(nodes)
+    by_id, users = {n.op_id: n for n in work}, node_users_map(work)
+    stream_rewrites, claimed = dict[str, str](), set[str]()
+    pending: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, dict[PortRef, PortRef], bool]] = []
+    for node in work:
+        role = node.execution.pointwise.hc_role.text_or("")
+        if role not in {"pre_mix", "gate_mix"} or len(node.data_deps) != _PAIR_RANK:
+            continue
+        captured = node_capture(node).graph_captured.value_or(False)
+        if require_captured and not captured:
+            continue
+        shape = node_primary_shape(node)
+        if max_rows > 0 and node.execution.attention.query_rows.value_or(shape[0] if shape else 0) > max_rows:
+            continue
+        if role == "pre_mix":
+            _collect_pre_mix_rewrites(node, by_id, users, captured, max_rows, stream_rewrites, pending, claimed)
+        else:
+            hc_norm, hc_up = by_id.get(node.data_deps[0]), by_id.get(node.data_deps[1])
+            hc_silu = by_id.get(hc_up.data_deps[0]) if hc_up and hc_up.data_deps else None
+            hc_down = by_id.get(hc_silu.data_deps[0]) if hc_silu and hc_silu.data_deps else None
+            if hc_norm is None or hc_up is None or hc_silu is None or hc_down is None:
+                continue
+            if max_rows == 0 and _try_collect_lowrank_ideal(node, hc_norm, hc_down, hc_silu, hc_up, by_id=by_id, users=users, pending=pending, claimed=claimed):
+                continue
+            aux = "mhc_aux" if captured else node.stream
+            stream_rewrites[hc_silu.op_id] = stream_rewrites[hc_up.op_id] = aux
+    if not pending and not stream_rewrites:
+        return work
+    if stream_rewrites:
+        work = tuple(replace(n, stream=stream_rewrites[n.op_id]) if n.op_id in stream_rewrites else n for n in work)
+    if not pending:
+        return work
+    session = SubgraphRewriteSession(work)
+    for members, rep, out_map, strict in pending:
+        cur = session.by_id
+        cur_m = tuple(cur[m.op_id] for m in members if m.op_id in cur)
+        if len(cur_m) == len(members):
+            apply_subgraph_rewrite_session(
+                session, cur_m, (rep,), out_map, preserve_shape=strict, preserve_dtype=strict,
+                execution_aliases={m.op_id: rep.op_id for m in members if m.op_id != rep.op_id},
+            )
+    return session.result()
+
+
+def _qkv_declared_outputs_logical(members: Sequence[LogicalOpNode], key: str) -> tuple[op_domain_contracts.TensorGeometry, ...]:
+    for m in members:
+        for group in m.execution.lowering.structure_subgraphs:
             if group.key == key:
-                outputs = declared_group_outputs(group) or member.ports.tensor_outputs
-                return tuple(output for output in outputs
-                             if output.port.value in QKV_PORTS and output.shape.present)
+                outs = declared_group_outputs(group) or m.ports.tensor_outputs
+                return tuple(o for o in outs if o.port.value in QKV_PORTS and o.shape.present)
     return ()
 
 
-def _qkv_source_index(
-    ops: Sequence[OpSpec], group_member_ids: Mapping[str, Iterable[str]]
+def _is_mrope_qkv_group_logical(members: Sequence[LogicalOpNode], key: str) -> bool:
+    for m in members:
+        if m.semantics.present and isinstance(m.semantics.value, RotaryPositionalSemantics) and (
+            m.semantics.value.rope_variant == "mrope_3d" or len(m.semantics.value.section_dims) > 1
+        ):
+            return True
+        for group in m.execution.lowering.structure_subgraphs:
+            if group.key == key:
+                sel = group.canonical_fields(project_json).get("selection")
+                if isinstance(sel, Mapping) and sel.get("implementation") == "split_qkv_rmsnorm_mrope_kernel":
+                    return True
+    return False
+
+
+def _qkv_source_index_logical(
+    nodes: Sequence[LogicalOpNode], group_member_ids: Mapping[str, frozenset[str]],
 ) -> dict[str, dict[str, tuple[str, ...]]]:
-    """Map ``consumer_op_id -> {anchor_id: used_sources}`` in one O(|ops|) pass."""
     member_to_anchors: dict[str, list[str]] = defaultdict(list)
     for anchor_id, member_ids in group_member_ids.items():
-        for member_id in member_ids:
-            member_to_anchors[member_id].append(anchor_id)
+        for mid in member_ids:
+            member_to_anchors[mid].append(anchor_id)
     consumer_sources: dict[str, dict[str, tuple[str, ...]]] = {}
-    for op in ops:
-        by_anchor: dict[str, list[str]] | None = None
-        for entry in input_ports(op):
-            source = entry.get("source_op") or entry.get("op")
-            if source is None:
-                continue
-            anchors = member_to_anchors.get(source)
-            if anchors:
-                if by_anchor is None:
-                    by_anchor = {}
-                for anchor_id in anchors:
-                    by_anchor.setdefault(anchor_id, []).append(source)
-        for dep in op.deps:
-            anchors = member_to_anchors.get(dep)
-            if anchors:
-                if by_anchor is None:
-                    by_anchor = {}
-                for anchor_id in anchors:
-                    by_anchor.setdefault(anchor_id, []).append(dep)
-        if by_anchor is not None:
-            existing = consumer_sources.get(op.op_id)
-            if existing is None:
-                consumer_sources[op.op_id] = {
-                    anchor_id: tuple({dep: None for dep in used})
-                    for anchor_id, used in by_anchor.items()
-                }
-            else:
-                for anchor_id, used in by_anchor.items():
-                    existing[anchor_id] = tuple({dep: None for dep in used})
+    for node in nodes:
+        by_anchor: dict[str, list[str]] = {}
+        for rec in node.ports.input_bindings.value_or(()):
+            for anchor_id in lookup_or(member_to_anchors, rec.producer.value, ()):
+                by_anchor.setdefault(anchor_id, []).append(rec.producer.value)
+        for dep in node.data_deps:
+            for anchor_id in lookup_or(member_to_anchors, dep, ()):
+                by_anchor.setdefault(anchor_id, []).append(dep)
+        if by_anchor:
+            consumer_sources[node.op_id] = {aid: tuple(dict.fromkeys(srcs, False)) for aid, srcs in by_anchor.items()}
     return consumer_sources
 
 
-def _qkv_port_for(op: OpSpec, source: str, member_ports: Mapping[str, str]) -> str:
-    # Attention consumes the query plane; the cache store consumes key/value.
-    # The fused anchor's member port is the key plane, so resolving members
-    # first would mis-bind the query output to a key consumer edge.
-    if op.family == "attention":
+def _qkv_port_for_logical(node: LogicalOpNode, source: str, member_ports: Mapping[str, str]) -> str:
+    if node.semantic_kind == "attention":
         return "query"
-    if source in member_ports:
-        return member_ports[source]
-    return "key"
+    return lookup_or(member_ports, source, "key")
 
 
-def _replace_input_ports(op: OpSpec, entries: Iterable[dict[str, str]]) -> OpSpec:
-    """Single-allocation equivalent of ``set_input_ports(op, entries)``."""
-    ports = tuple(
-        PortBindingRecord(NodeId(entry["op"]), PortName(entry["output"]))
-        for entry in entries if entry
-    )
-    return replace_input_ports(op, ports)
-
-
-def _bind_all_qkv_output_ports(
-    ops: Sequence[OpSpec],
-    replacements: Mapping[str, OpSpec],
-    group_member_ports: Mapping[str, Mapping[str, str]],
-    consumer_sources: Mapping[str, Mapping[str, tuple[str, ...]]],
-) -> list[OpSpec]:
-    """Name every fused QKV producer's consumed ports in a single O(|ops|) pass."""
-    anchor_order = {
-        anchor_id: idx
-        for idx, (anchor_id, replacement) in enumerate(replacements.items())
-        if replacement.recipe == "split_qkv_rmsnorm_mrope_fused"
-    }
-    if not anchor_order:
-        return list(ops)
-    result = []
-    for op in ops:
-        by_anchor = consumer_sources.get(op.op_id)
+def _bind_qkv_consumer_ports_logical(
+    nodes: Sequence[LogicalOpNode], group_member_ports: Mapping[str, Mapping[str, str]],
+    consumer_sources: Mapping[str, Mapping[str, tuple[str, ...]]], anchor_order: Mapping[str, int],
+) -> tuple[LogicalOpNode, ...]:
+    out: list[LogicalOpNode] = []
+    for node in nodes:
+        by_anchor = consumer_sources.get(node.op_id)
         if not by_anchor:
-            result.append(op)
+            out.append(node)
             continue
-        matched = [
-            anchor_id for anchor_id in by_anchor
-            if anchor_id in anchor_order and anchor_id != op.op_id
-        ]
+        matched = sorted((aid for aid in by_anchor if aid in anchor_order and aid != node.op_id), key=anchor_order.__getitem__)
         if not matched:
-            result.append(op)
+            out.append(node)
             continue
-        if len(matched) > 1:
-            matched.sort(key=anchor_order.__getitem__)
         matched_set = set(matched)
-        existing = [
-            dict(entry) for entry in input_ports(op)
-            if entry.get("op") not in matched_set
-        ]
-        mapped = []
-        for anchor_id in matched:
-            member_ports = group_member_ports[anchor_id]
-            anchor_mapped = []
-            for source in by_anchor[anchor_id]:
-                entry = {
-                    "op": anchor_id,
-                    "output": _qkv_port_for(op, source, member_ports),
-                    "source_op": source,
-                }
-                if entry not in anchor_mapped:
-                    anchor_mapped.append(entry)
-            mapped.extend(anchor_mapped)
-        result.append(_replace_input_ports(op, tuple(existing + mapped)))
-    return result
+        existing = [r for r in node.ports.input_bindings.value_or(()) if r.producer.value not in matched_set]
+        mapped: list[PortBindingRecord] = []
+        primary_by_anchor: dict[str, str] = {}
+        for aid in matched:
+            mports = group_member_ports[aid]
+            for src in by_anchor[aid]:
+                pname = _qkv_port_for_logical(node, src, mports)
+                primary_by_anchor.setdefault(aid, pname)
+                rec = PortBindingRecord(NodeId(aid), PortName(pname))
+                if rec not in mapped:
+                    mapped.append(rec)
+        new_prods = tuple(
+            (idx, prod_id, primary_by_anchor[prod_id]) if prod_id in primary_by_anchor else (idx, prod_id, prod_port)
+            for idx, prod_id, prod_port in node.input_producers
+        )
+        out.append(replace(
+            node, input_producers=new_prods,
+            ports=replace(node.ports, input_bindings=Slot.of(tuple((*existing, *mapped)))),
+        ))
+    return tuple(out)
 
 
-def qkv_norm_rope_fusion(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """Fuse ``split_qkv_rmsnorm_mrope`` (QK norm + RoPE + split copies) into 1 op."""
+def qkv_norm_rope_fusion_logical(nodes: Sequence[LogicalOpNode], source_dtype: str) -> tuple[LogicalOpNode, ...]:
+    """Fuse Q/K RMSNorm + RoPE + QKV split into one ``split_qkv_rmsnorm_mrope`` SSA op."""
     del source_dtype
-    by_id = {op.op_id: op for op in ops}
-    groups: dict[str, list[OpSpec]] = defaultdict(list)
-    for op in ops:
-        for membership in op.execution.lowering.structure_subgraph_memberships:
-            if membership.key.endswith(".norm_rope"):
-                groups[membership.key].append(op)
-    if not groups:
-        return list(ops)
-    replacements: dict[str, OpSpec] = {}
-    removed: set[str] = set()
-    aliases: dict[str, str] = {}
-    ports: dict[str, str | dict[str, str]] = {}
+    work = tuple(nodes)
+    by_id, pos = {n.op_id: n for n in work}, {n.op_id: i for i, n in enumerate(work)}
+    groups: dict[str, list[LogicalOpNode]] = defaultdict(list)
+    for node in work:
+        for m in node.execution.lowering.structure_subgraph_memberships:
+            if m.role.text_or("") == "qkv_norm_rope":
+                groups[m.key].append(node)
+    rewrites: list[tuple[tuple[LogicalOpNode, ...], LogicalOpNode, dict[PortRef, PortRef], dict[tuple[str, str], str]]] = []
     group_member_ports: dict[str, dict[str, str]] = {}
-    group_member_ids: dict[str, set[str]] = {}
+    group_member_ids: dict[str, frozenset[str]] = {}
+    def _member_pos(node: LogicalOpNode) -> int:
+        return pos[node.op_id]
+
     for key, members in groups.items():
-        if len(members) < 2:
+        if len(members) < _PAIR_RANK:
             continue
-        member_ids = {m.op_id for m in members}
-        anchor = members[-1]
-        outputs = _qkv_declared_outputs(members, key)
+        ordered = tuple(sorted(members, key=_member_pos))
+        outputs = _qkv_declared_outputs_logical(ordered, key)
         if not outputs:
             continue
-        shapes = {output.port.value: output.shape.value for output in outputs}
-        ext_deps = tuple({
-            dep: None for m in members for dep in m.deps if dep not in member_ids
-        })
-        qkv_id = ext_deps[0] if ext_deps else ""
-        qkv_op = by_id.get(qkv_id)
-        input_read = (float(qkv_op.mte3_bytes) if qkv_op and qkv_op.mte3_bytes > 0
-                      else max(float(m.mte2_bytes) for m in members))
-        gamma_read = sum(m.execution.pointwise.norm_gamma_runtime_bytes.value_or(0.0) for m in members)
-        total_read = input_read + gamma_read
-        # All four declared outputs are written, including the normalized,
-        # unrotated tails of a partial-RoPE Q/K projection.
-        total_write = sum(
-            math.prod(output.shape.value) * dtype_bytes(output.dtype.value.value if output.dtype.present else anchor.dtype)
-            for output in outputs
-        )
-        total_vec = sum(float(m.vector_ops) for m in members)
-        primary = shapes.get("query") or next(iter(shapes.values()))
+        member_ids = frozenset(m.op_id for m in ordered)
+        anchor = ordered[-1]
+        ext_deps = tuple(dict.fromkeys((dep for m in ordered for dep in m.data_deps if dep not in member_ids), False))
+        shapes = {o.port.value: o.shape.value for o in outputs}
         member_ports = {anchor.op_id: "key"}
-        for m in members:
-            source_output = m.ports.source_output.value.value if m.ports.source_output.present else ""
-            if source_output in QKV_PORTS and m.op_id != anchor.op_id:
-                member_ports[m.op_id] = source_output
-            if m.op_id != anchor.op_id:
-                removed.add(m.op_id)
-                aliases[m.op_id] = anchor.op_id
-        replacements[anchor.op_id] = replace(
-            anchor,
-            deps=ext_deps,
-            family="rotary",
-            recipe="split_qkv_rmsnorm_mrope_fused",
-            semantic_shape=primary,
-            local_shape=primary,
-            padded_shape=primary,
-            launch_shape=primary,
-            vector_ops=total_vec,
-            mte2_bytes=total_read,
-            mte3_bytes=total_write,
-            hbm_bytes=total_read + total_write,
-            returns=tuple(name for name in shapes if name != "query"),
-            execution=fold_fusion_execution(anchor, members, implementation="split_qkv_rmsnorm_mrope_fused"),
+        for mem in ordered:
+            src_out = mem.ports.source_output.value.value if mem.ports.source_output.present else ""
+            if src_out in QKV_PORTS and mem.op_id != anchor.op_id:
+                member_ports[mem.op_id] = src_out
+        primary_geo = next((o for o in outputs if o.port.value == "query"), outputs[0])
+        ordered_outs = (primary_geo, *(o for o in outputs if o.port.value != primary_geo.port.value))
+        out_specs = tuple(_spec(o.port.value, o.shape.value, o.dtype.value_or(node_primary_dtype(anchor))) for o in ordered_outs)
+        execution = fold_fusion_execution_logical(anchor, ordered, implementation=_QKV_FUSED_IMPL)
+        if not _is_mrope_qkv_group_logical(ordered, key):
+            execution = replace(execution, lowering=replace(execution.lowering, native_kind=Slot.of(_QKV_1D_KERNEL)))
+        in_specs, in_prods = _node_inputs_for_deps(ext_deps, (), by_id)
+        fused = replace(
+            anchor, semantic_kind="rotary", data_deps=ext_deps, logical_inputs=in_specs,
+            input_producers=in_prods, logical_outputs=out_specs,
             ports=replace(
-                anchor.ports, primary_output=Slot.of(PortName("query")), output_shape=Slot.of(primary),
-                tensor_outputs=outputs,
-                output_port_aliases=tuple(
-                    TensorGeometry(PortName(name), producer=Slot.of(NodeId(source)))
-                    for source, name in member_ports.items()
-                ),
+                anchor.ports, primary_output=Slot.of(PortName("query")), tensor_outputs=outputs,
+                output_port_aliases=tuple(op_domain_contracts.TensorGeometry(PortName(name), producer=Slot.of(NodeId(src))) for src, name in member_ports.items()),
             ),
+            execution=execution,
         )
-        ports[anchor.op_id] = {"output": "key"}
-        for old, name in member_ports.items():
-            if old != anchor.op_id:
-                ports[old] = {"output": name}
+        out_map, port_renames = dict[PortRef, PortRef](), dict[tuple[str, str], str]()
+        for mem in ordered:
+            target = member_ports[mem.op_id] if mem.op_id in member_ports and member_ports[mem.op_id] in shapes else out_specs[0].name
+            for s in mem.logical_outputs:
+                out_map[PortRef(NodeId(mem.op_id), PortName(s.name))] = PortRef(NodeId(anchor.op_id), PortName(target))
+                port_renames[(mem.op_id, s.name)] = target
+        rewrites.append((ordered, fused, out_map, port_renames))
         group_member_ports[anchor.op_id] = member_ports
         group_member_ids[anchor.op_id] = member_ids
-    if not replacements:
-        return list(ops)
-    consumer_sources = _qkv_source_index(ops, group_member_ids)
-    full_aliases = {old: old for old in replacements}
-    full_aliases.update(aliases)
-    lowered = _rewire_replacements_scoped(
-        ops, replacements=replacements, aliases=full_aliases,
-        removed=removed, ports=ports,
-    )
-    return _bind_all_qkv_output_ports(
-        lowered, replacements, group_member_ports, consumer_sources,
+    if not rewrites:
+        return work
+    consumer_sources = _qkv_source_index_logical(work, group_member_ids)
+    anchor_order = {fused.op_id: idx for idx, (_, fused, _, _) in enumerate(rewrites)}
+    session = SubgraphRewriteSession(work)
+    for ordered, fused, out_map, port_renames in rewrites:
+        cur = session.by_id
+        if any(m.op_id not in cur for m in ordered):
+            continue
+        apply_subgraph_rewrite_session(
+            session, tuple(cur[m.op_id] for m in ordered), (fused,), out_map,
+            preserve_shape=False, preserve_dtype=False,
+            execution_aliases={m.op_id: fused.op_id for m in ordered}, port_renames=port_renames,
+        )
+    return _bind_qkv_consumer_ports_logical(session.result(), group_member_ports, consumer_sources, anchor_order)
+
+
+def _is_qk_l2norm_node(node: LogicalOpNode) -> bool:
+    return (
+        (node.execution.lowering.native_kind == _L2NORM_SYMBOL
+         or (node.semantic_kind == "elementwise" and node.execution.recurrent.batch_chunk_norm.present))
+        and not node.source_boundary
     )
 
 
-def _with_in_kernel_l2norm(target: OpSpec, source: OpSpec, work: float) -> OpExecutionContract:
+def _with_in_kernel_l2norm_logical(target: LogicalOpNode, norm: LogicalOpNode, vec_ops: float) -> op_execution_contracts.OpExecutionContract:
     execution = target.execution
-    if execution.kernels.present and (recurrent := execution.kernels.value.recurrent).present and recurrent.value.kda.present:
+    if execution.kernels.present and (rec := execution.kernels.value.recurrent).present and rec.value.kda.present:
         execution = replace(execution, kernels=Slot.of(replace(
-            execution.kernels.value, recurrent=Slot.of(replace(recurrent.value, fused_qk_l2norm_ops=round(work))),
+            execution.kernels.value, recurrent=Slot.of(replace(rec.value, fused_qk_l2norm_ops=round(vec_ops))),
         )))
-    phase = FusionPhaseDeclaration(
-        "in_kernel_qk_l2norm", family=Slot.of(OpFamilyId(source.family)), recipe=Slot.of(source.recipe),
-        source_id=Slot.of(NodeId(source.op_id)), vector_ops=Slot.of(work),
+    phase = op_domain_contracts.FusionPhaseDeclaration(
+        "in_kernel_qk_l2norm", family=Slot.of(OpFamilyId(norm.semantic_kind)),
+        source_id=Slot.of(NodeId(norm.op_id)), vector_ops=Slot.of(vec_ops),
     )
     return replace(execution, fusion=replace(execution.fusion, fusion_phases=(*execution.fusion.fusion_phases, phase)))
 
 
-def kda_in_kernel_l2norm(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """Fold standalone ``qk_l2norm`` into KDA prefill ``chunk_products`` (PR #22048)."""
+def _reachable_from(seed_id: str, users: Mapping[str, list[str]]) -> set[str]:
+    visited, stack = {seed_id}, [seed_id]
+    while stack:
+        for nxt in lookup_or(users, stack.pop(), ()):
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    return visited
+
+
+def kda_in_kernel_l2norm_logical(nodes: Sequence[LogicalOpNode], source_dtype: str) -> tuple[LogicalOpNode, ...]:
+    """Fold KDA Q/K L2Norm into the downstream chunk-products kernel via SSA rewriter."""
     del source_dtype
-    by_id, users = {op.op_id: op for op in ops}, users_map(ops)
-    replacements: dict[str, OpSpec] = {}
-    removed: set[str] = set()
-    aliases: dict[str, str] = {}
-    for op in ops:
-        if op.recipe != "qk_l2norm":
+    work = tuple(nodes)
+    by_id, users = {n.op_id: n for n in work}, node_users_map(work)
+    rewrites: list[tuple[LogicalOpNode, dict[str, LogicalOpNode], str]] = []
+    for node in work:
+        if not _is_qk_l2norm_node(node):
             continue
-        consumers = [by_id[u] for u in users.get(op.op_id, ()) if u in by_id]
-        recurrent_families = {"recurrent_local", "recurrent_scan", "recurrent_output"}
-        if not consumers or not all(c.family in recurrent_families for c in consumers):
+        direct = lookup_or(users, node.op_id, [])
+        consumers = [by_id[u] for u in direct if u in by_id]
+        if not consumers or not all(c.semantic_kind in _RECURRENT_CONSUMER_FAMILIES for c in consumers):
             continue
-        products = [c for c in consumers
-                    if str(c.recipe).startswith("chunk_products")]
-        if products and op.execution.recurrent.batch_chunk_norm.value_or(False):
-            product_indices = {
-                str(product.recipe)[len("chunk_products"):] for product in products
-            }
-            decode_scans = [
-                c for c in consumers
-                if str(c.recipe).startswith("recurrent_scan")
-                and "_seg" not in str(c.recipe)
-                and str(c.recipe)[len("recurrent_scan"):] not in product_indices
-            ]
+        if any(c.execution.recurrent.recurrent_attention_kind.text_or("") == "gdn" for c in consumers):
+            continue
+        products = [c for c in consumers if c.semantic_kind == "recurrent_local" and c.execution.lowering.native_kind.present and c.execution.lowering.native_kind.value in _CHUNK_PRODUCTS_SYMBOLS]
+        norm_sh = node_primary_shape(node)
+        l2_ops = float(math.prod(norm_sh) * _L2NORM_OPS_PER_ELEM) if norm_sh else 0.0
+        if products and node.execution.recurrent.batch_chunk_norm.value_or(False):
+            prod_reqs = {p.requests for p in products}
+            decode_scans = [c for c in consumers if c.semantic_kind == "recurrent_scan" and c.requests not in prod_reqs and not c.sharding.pcp_peer_rows.present]
             targets = [*products, *decode_scans]
-            rows = sum(target.local_shape[0] for target in targets)
-            if rows:
-                for target in targets:
-                    share = op.vector_ops * target.local_shape[0] / rows
-                    replacements[target.op_id] = replace(
-                        target, vector_ops=target.vector_ops + share,
-                        execution=_with_in_kernel_l2norm(target, op, share),
-                    )
-                removed.add(op.op_id)
-                aliases[op.op_id] = op.deps[0]
+            rows = sum(sh[0] for t in targets if (sh := node_primary_shape(t)))
+            if rows and node.data_deps:
+                updates = {t.op_id: replace(t, execution=_with_in_kernel_l2norm_logical(t, node, l2_ops * node_primary_shape(t)[0] / rows)) for t in targets if node_primary_shape(t)}
+                rewrites.append((node, updates, node.data_deps[0]))
             continue
         if len(products) != 1:
             continue
         first_prod = products[0]
-        seq_suffix = str(first_prod.recipe)[len("chunk_products"):]
-        allowed_exact = {
-            f"chunk_products{seq_suffix}",
-            f"recurrent_scan{seq_suffix}",
-            f"recurrent_output{seq_suffix}",
-            f"pcp_remote_initial_state{seq_suffix}",
-        }
-        seg_prefix = f"recurrent_scan{seq_suffix}_seg"
-        if any(
-            (str(consumer.recipe) not in allowed_exact
-             and not str(consumer.recipe).startswith(seg_prefix))
-            or consumer.phase != first_prod.phase
-            or consumer.requests != first_prod.requests
-            for consumer in consumers
-        ):
+        seq_reach = _reachable_from(first_prod.op_id, users)
+        if any(c.op_id not in seq_reach or c.source_boundary or c.role != first_prod.role or c.requests != first_prod.requests for c in consumers):
             continue
-        # Fold L2Norm vector ops into chunk_products0; Q and K are already read there!
-        replacements[first_prod.op_id] = replace(
-            first_prod,
-            vector_ops=float(first_prod.vector_ops) + float(op.vector_ops),
-            execution=_with_in_kernel_l2norm(first_prod, op, op.vector_ops),
+        upd = replace(first_prod, execution=_with_in_kernel_l2norm_logical(first_prod, node, l2_ops))
+        rewrites.append((node, {first_prod.op_id: upd}, node.data_deps[0] if node.data_deps else first_prod.op_id))
+    if not rewrites:
+        return work
+    session = SubgraphRewriteSession(work)
+    for norm_node, target_updates, redirect_id in rewrites:
+        cur = session.by_id
+        target_node = cur.get(redirect_id)
+        if norm_node.op_id not in cur or target_node is None:
+            continue
+        for tid, tnode in target_updates.items():
+            if (t_idx := session.pos.get(tid)) is not None:
+                session.splice(t_idx, t_idx, (tnode,))
+        target_out = target_node.logical_outputs[0].name if target_node.logical_outputs else "output"
+        out_map = {PortRef(NodeId(norm_node.op_id), PortName(s.name)): PortRef(NodeId(redirect_id), PortName(target_out)) for s in norm_node.logical_outputs}
+        apply_subgraph_rewrite_session(
+            session, (session.by_id[norm_node.op_id],), (), out_map, preserve_shape=False, preserve_dtype=False,
+            execution_aliases={norm_node.op_id: redirect_id},
         )
-        removed.add(op.op_id)
-        aliases[op.op_id] = op.deps[0] if op.deps else first_prod.op_id
-    if not replacements:
-        return list(ops)
-    full_aliases = {old: old for old in replacements}
-    full_aliases.update(aliases)
-    return _rewire_replacements_scoped(
-        ops, replacements=replacements, aliases=full_aliases,
-        removed=removed, ports=NO_PORTS,
-    )
+    return session.result()
 
 
-def gdn_projection_overlap(ops: Sequence[OpSpec], source_dtype: str) -> list[OpSpec]:
-    """Place ``linear_beta_alpha`` on ``gdn_proj_aux`` stream during captured decode (PR #21037)."""
+def gdn_projection_overlap_logical(nodes: Sequence[LogicalOpNode], source_dtype: str) -> tuple[LogicalOpNode, ...]:
+    """Place packed ``gdn.beta_alpha`` on ``gdn_proj_aux`` during captured decode."""
     del source_dtype
-    result = []
-    for op in ops:
-        if (op.recipe == "linear_beta_alpha"
-                and op.phase == "decode"
-                and not op.stream
-                and op.capture_replay.graph_captured.value_or(False)):
-            result.append(replace(op, stream="gdn_proj_aux"))
+    work = tuple(nodes)
+    split_layers = {
+        (n.stage, n.layer_idx) for n in work
+        if n.execution.matrix.present and n.execution.matrix.value.quant_category.present and n.execution.matrix.value.quant_category.value in _GDN_SPLIT_CATEGORIES
+    }
+    changed, out = False, list[LogicalOpNode]()
+    for node in work:
+        is_ba = node.execution.matrix.present and node.execution.matrix.value.quant_category == _GDN_BA_CATEGORY and (node.stage, node.layer_idx) not in split_layers
+        if is_ba and node.role == "decode" and not node.stream and node_capture(node).graph_captured.value_or(False):
+            out.append(replace(node, stream="gdn_proj_aux"))
+            changed = True
         else:
-            result.append(op)
-    return result
+            out.append(node)
+    return tuple(out) if changed else work

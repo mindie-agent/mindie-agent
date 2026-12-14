@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from math import isfinite
 from typing import Literal
 
@@ -31,6 +32,7 @@ from .bindings import (
     RateUnitScope,
     ResourceKey,
     cached_canonical_sha256,
+    is_format_token,
 )
 from .leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -108,6 +110,7 @@ ExtendedPipeName = Literal[
     "ub_write_bytes",
     "pipe_s_issue",
     "simt_ops",
+    "sdma",
     "h2d_dma",
     "d2h_dma",
     "offload_ssd",
@@ -121,7 +124,41 @@ PipeName = PrimaryPipeName | ExtendedPipeName
 PipeCapTarget = PipeName | Literal["link"] | ResourceKey
 WorkUnit = Literal["flops", "ops", "bytes", "lanes", "instructions", "calls", "ms", "row_fraction"]
 BufferPoolKind = Literal["l1", "l0a", "l0b", "l0c", "ub", "l2", "hbm", "ssbuffer"]
-StageRole = Literal["work", "launch", "fixpipe_setup", "sync", "aicpu"]
+
+
+class StageRole(StrEnum):
+    """Typed semantic role of a LeafStageSpec, replacing semantic stage_id string dispatch."""
+
+    WORK = "work"
+    LAUNCH = "launch"
+    FIXPIPE_SETUP = "fixpipe_setup"
+    SYNC = "sync"
+    AICPU = "aicpu"
+    TRANSFER = "transfer"
+    DMA_READ = "dma_read"
+    DMA_WRITE = "dma_write"
+    GM_READ = "gm_read"
+    RESIDUAL_STORE = "residual_store"
+    RESULT_STORE = "result_store"
+    CACHE_LOAD = "cache_load"
+    CACHE_STORE = "cache_store"
+    LOAD_L0 = "load_l0"
+    CUBE_COMPUTE = "cube_compute"
+    PAIRED_VECTOR = "paired_vector"
+    RECURRENT_STEP = "recurrent_step"
+    RECURRENT_VERIFY = "recurrent_verify"
+    WIRE_LAUNCH = "wire_launch"
+    WIRE_STARTUP = "wire_startup"
+    RANK_BARRIER = "rank_barrier"
+    CCU_PRESYNC = "ccu_presync"
+    CCU_POSTSYNC = "ccu_postsync"
+    WIRE_EXCHANGE = "wire_exchange"
+    WIRE_REDUCE = "wire_reduce"
+    PEER_ARRIVAL = "peer_arrival"
+    PUBLISH_OPERAND = "publish_operand"
+    RANK_READY_SKEW = "rank_ready_skew"
+    DISPATCH_SCALES = "dispatch_scales"
+    DISPATCH_PAYLOAD = "dispatch_payload"
 
 _AIC_CORE_PIPES = frozenset({"aic", "mte1", "mte2_aic", "fixpipe"})
 _AIC_COPY_PIPES = frozenset({"mte2_aic", "fixpipe"})
@@ -137,7 +174,7 @@ _AIV_EXTENDED_PIPES = frozenset({
     "ub_copy", "pipe_v_lanes", "pipe_v_issue", "ub_read_bytes", "ub_write_bytes",
     "pipe_s_issue", "simt_ops",
 })
-_FABRIC_CORE_PIPES = frozenset({"hccl", "hccl_tx", "hccl_rx", "switch_plane", "h2d_dma", "d2h_dma", "offload_ssd"})
+_FABRIC_CORE_PIPES = frozenset({"hccl", "hccl_tx", "hccl_rx", "switch_plane", "sdma", "h2d_dma", "d2h_dma", "offload_ssd"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,6 +453,13 @@ class DirectionalHbmAccess:
     operand_port: Slot[PortName] = EMPTY_SLOT
     access_identity: Slot[L2AccessIdentity] = EMPTY_SLOT
 
+    def __post_init__(self) -> None:
+        # Validate each operand before aggregation. A negative scale tail
+        # would otherwise cancel traffic from an unrelated weight tensor.
+        if (not isfinite(self.dram_service_bytes) or self.dram_service_bytes < 0
+                or min(self.logical_bytes, self.aligned_bytes, self.hit_bytes, self.miss_bytes) < 0):
+            raise ModelingError(f"invalid_directional_hbm_traffic:{self.operand_port.entries}")
+
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "access_identity": encode(self.access_identity),
@@ -463,12 +507,13 @@ class SyncEdge:
         }
 
 
-@dataclass(frozen=True, slots=True)
-class LeafStageSpec:
-    """One atomic scheduling stage inside a DAG, parallel branch, or periodic wave phase."""
+_EMPTY_WORK = ResourceWorkTerms()
 
+
+@dataclass(frozen=True, slots=True)
+class _LeafStageSpecFields:
     stage_id: str
-    work: ResourceWorkTerms = field(default_factory=ResourceWorkTerms)
+    work: ResourceWorkTerms = _EMPTY_WORK
     latency_ms: float = 0.0
     latency_from_first_service: bool = False
     coupled: bool = False
@@ -477,11 +522,41 @@ class LeafStageSpec:
     stream_id: int = 0
     caps: tuple[PipeCapTerm, ...] = ()
     placement: tuple[PipePlacement, ...] = ()
-    cohort: Slot[CohortSpec] = field(default_factory=Slot.empty)
+    cohort: Slot[CohortSpec] = EMPTY_SLOT
     allocations: tuple[BufferAllocation, ...] = ()
     deliveries: tuple[DeliveryTerm, ...] = ()
     hbm_accesses: tuple[DirectionalHbmAccess, ...] = ()
-    stage_role: StageRole = "work"
+    stage_role: StageRole = StageRole.WORK
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class LeafStageSpec(_LeafStageSpecFields):
+    """One atomic scheduling stage inside a DAG, parallel branch, or periodic wave phase."""
+
+    def __init__(
+        self,
+        stage_id: str,
+        work: ResourceWorkTerms = _EMPTY_WORK,
+        latency_ms: float = 0.0,
+        latency_from_first_service: bool = False,
+        coupled: bool = False,
+        priority: int = 0,
+        keep_empty: bool = False,
+        stream_id: int = 0,
+        caps: tuple[PipeCapTerm, ...] = (),
+        placement: tuple[PipePlacement, ...] = (),
+        cohort: Slot[CohortSpec] = EMPTY_SLOT,
+        allocations: tuple[BufferAllocation, ...] = (),
+        deliveries: tuple[DeliveryTerm, ...] = (),
+        hbm_accesses: tuple[DirectionalHbmAccess, ...] = (),
+        stage_role: StageRole | str = StageRole.WORK,
+    ) -> None:
+        role = stage_role if type(stage_role) is StageRole else StageRole(stage_role)
+        _LeafStageSpecFields.__init__(
+            self, stage_id, work, latency_ms, latency_from_first_service, coupled, priority,
+            keep_empty, stream_id, caps, placement, cohort, allocations, deliveries,
+            hbm_accesses, role,
+        )
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -549,11 +624,17 @@ class TileWaveSpec:
             raise ValueError(f"tile_wave_repeats_invalid:{self.wave_repeats}")
 
 
+    def service_runs(self) -> Iterator[tuple[LeafStageSpec, int, int]]:
+        """Expose sequential repetitions separately from independent owner templates."""
+        for phase in (*self.phases, *self.drain_phase.entries):
+            repeats = self.wave_repeats * phase.repeat_count
+            for stage in phase.stages:
+                yield stage, repeats, len(self.owner_cores)
+
     def stage_runs(self) -> Iterator[tuple[LeafStageSpec, int]]:
-        for phase in self.phases:
-            yield from ((stage, self.wave_repeats * phase.repeat_count) for stage in phase.stages)
-        for phase in self.drain_phase.entries:
-            yield from ((stage, phase.repeat_count) for stage in phase.stages)
+        """Count each actual execution, including the drain of every template."""
+        for stage, repeats, owners in self.service_runs():
+            yield stage, repeats * owners
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -721,7 +802,7 @@ class ShippingTilingSpec:
         dimensions = (self.tile_m, self.tile_n, self.tile_k, self.split_k, self.active_cores, self.swizzle_m)
         if any(type(value) is not int or value <= 0 for value in dimensions):
             raise ModelingError("invalid_shipping_tiling_dimensions")
-        if any(type(layout) is not str or not layout for layout in (self.layout_a, self.layout_b)):
+        if any(not is_format_token(layout) for layout in (self.layout_a, self.layout_b)):
             raise ModelingError("invalid_shipping_tiling_layout")
         if type(self.evidence_ref) is not str:
             raise ModelingError("invalid_shipping_tiling_evidence_ref")
@@ -810,15 +891,20 @@ class LeafExecutionProgram:
         ):
             raise ValueError("c11_wave_accel_requires_tile_waves")
 
+    def service_runs(self) -> Iterator[tuple[LeafStageSpec, int, int]]:
+        """Return a stage, its sequential repetitions and its independent owner count."""
+        yield from ((stage, 1, 1) for stage in self.stages)
+        for wave in self.tile_waves:
+            yield from wave.service_runs()
+        for branch in self.branches:
+            yield from ((stage, 1, 1) for stage in branch.stages)
+            for wave in branch.tile_waves:
+                yield from wave.service_runs()
+
     def stage_runs(self) -> Iterator[tuple[LeafStageSpec, int]]:
         """Stream exact stage multiplicities without expanding periodic waves."""
-        yield from ((stage, 1) for stage in self.stages)
-        for wave in self.tile_waves:
-            yield from wave.stage_runs()
-        for branch in self.branches:
-            yield from ((stage, 1) for stage in branch.stages)
-            for wave in branch.tile_waves:
-                yield from wave.stage_runs()
+        for stage, repeats, owners in self.service_runs():
+            yield stage, repeats * owners
 
     def bind_vector_service(self, peaks_tflops: dict[str, float]) -> LeafExecutionProgram:
         """Convert tagged stage work to equivalent operations on the shared vector row."""
@@ -850,7 +936,7 @@ class LeafExecutionProgram:
         runs = tuple(self.stage_runs())
         work = self.total_work
         if (work.aicpu_ms > 0
-                or any(stage.work.aicpu_ms > 0 or stage.stage_role == "aicpu"
+                or any(stage.work.aicpu_ms > 0 or stage.stage_role is StageRole.AICPU
                        or any(place.pipe == "aicpu" for place in stage.placement)
                        for stage, _ in runs)):
             return "AICPU"
@@ -861,7 +947,7 @@ class LeafExecutionProgram:
             or any(
                 stage.work.total_aic_flops > 0 or stage.work.mte1_bytes > 0
                 or stage.work.mte2_aic_bytes > 0 or stage.work.fixpipe_bytes > 0
-                or stage.stage_role == "fixpipe_setup"
+                or stage.stage_role is StageRole.FIXPIPE_SETUP
                 or any(place.pipe in _AIC_CORE_PIPES for place in stage.placement)
                 or any(access.copy_pipe in _AIC_COPY_PIPES for access in stage.hbm_accesses)
                 or any(term.pipe in _AIC_EXTENDED_PIPES for term in stage.work.extended)

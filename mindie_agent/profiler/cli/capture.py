@@ -62,6 +62,7 @@ from ..capture.collect import (
     _endpoint_parts,
     check_profile_window,
     post_profile_action,
+    profile_iteration_options,
     profile_window_from_serve_args,
     redact_capture_text,
 )
@@ -159,6 +160,8 @@ def _build_http_capture_parser() -> argparse.ArgumentParser:
         help="online profile control action ('start' or 'stop')",
     )
     parser.add_argument("--endpoint", required=True, help="HTTP(S) serving endpoint URL")
+    parser.add_argument("--delay-iterations", type=int, help="vLLM start only, delay tracing by worker iterations")
+    parser.add_argument("--max-iterations", type=int, help="vLLM start only, request a positive iteration cap")
     parser.add_argument("--execution-id", default=None, help="stable execution reconciliation identifier")
     parser.add_argument(
         "--timeout-s", "--timeout", dest="timeout_s", type=float,
@@ -191,6 +194,7 @@ def _http_error_reason(raw_result: Mapping[str, Any]) -> str | None:
 
 def _dispatch_receipt_action(
     args: argparse.Namespace, receipt: Path, endpoint: str, execution_id: str, action: str,
+    options: dict[str, int],
 ) -> tuple[str, dict[str, Any]]:
     try:
         if receipt.exists():
@@ -212,7 +216,7 @@ def _dispatch_receipt_action(
                     endpoint=endpoint, execution_id=execution_id, environ={},
                 )
             controller = ProfileController(injection, timeout=args.timeout_s, receipt_path=receipt)
-        result = controller.start() if action == "start_profile" else controller.stop()
+        result = controller.start(**options) if action == "start_profile" else controller.stop()
         return controller.window.execution_id, result
     except LockContentionError as exc:
         return execution_id, {
@@ -271,6 +275,10 @@ def _http_capture_main(argv: Sequence[str]) -> int:
         raise ProfilerUsageError("--execution-id must be non-empty")
 
     wire_action = _HTTP_ACTION_TO_WIRE[args.action]
+    try:
+        options = profile_iteration_options(wire_action, args.delay_iterations, args.max_iterations)
+    except ValueError as exc:
+        raise ProfilerUsageError(str(exc)) from exc
     short_action = _WIRE_TO_HTTP_ACTION[wire_action]
     exec_len = int(cfg["exec_id_hex_len"])
     execution_id = (args.execution_id or f"prof-{uuid.uuid4().hex[:exec_len]}").strip()
@@ -298,6 +306,7 @@ def _http_capture_main(argv: Sequence[str]) -> int:
                 raise ProfilerUsageError(f"invalid profiler window: {window_check['issues']}")
         return emit_report(
             {"status": "dry_run", "action": short_action, "endpoint": sanitize_url(raw_endpoint),
+             **({"requested_iterations": options} if options else {}),
              "timeout_s": args.timeout_s, "executed": False,
              "deferred_checks": ["target connectivity", "serving profiler state"]}, args.output,
         )
@@ -308,7 +317,7 @@ def _http_capture_main(argv: Sequence[str]) -> int:
         }
     elif receipt_path is not None:
         execution_id, raw_result = _dispatch_receipt_action(
-            args, receipt_path, base_endpoint, execution_id, wire_action,
+            args, receipt_path, base_endpoint, execution_id, wire_action, options,
         )
     else:
         raw_result = None
@@ -342,6 +351,8 @@ def _http_capture_main(argv: Sequence[str]) -> int:
                 wire_action,
                 execution_id=execution_id,
                 timeout=args.timeout_s,
+                delay_iterations=args.delay_iterations,
+                max_iterations=args.max_iterations,
             )
 
     raw_status = str(raw_result.get("status") or "failed")
@@ -368,6 +379,8 @@ def _http_capture_main(argv: Sequence[str]) -> int:
         "error_reason": None if cli_status == "completed" else _http_error_reason(raw_result),
         "reconcile": raw_result.get("reconcile"),
     }
+    if options:
+        payload["requested_iterations"] = options
     if raw_result.get("receipt_unconfirmed"):
         payload["receipt_unconfirmed"] = True
         payload["receipt_warning"] = raw_result.get("receipt_warning")
@@ -874,7 +887,7 @@ def build_capture_command(
     # online_http
     h_opts = _capture_options(http_options, {
         "duration_s", "window_s", "endpoint", "timeout_s", "profile_dir", "receipt",
-        "execution_id", "profiler_config",
+        "execution_id", "profiler_config", "delay_iterations", "max_iterations",
     })
     duration = float(h_opts.get("duration_s", h_opts.get("window_s", capture_s)))
     if not math.isfinite(duration) or not 0 < duration <= capture_s:
@@ -912,6 +925,9 @@ def build_capture_command(
         "--profile-dir",
         profile_dir,
     ]
+    limits = profile_iteration_options("start_profile", h_opts.get("delay_iterations"), h_opts.get("max_iterations"))
+    for key, value in limits.items():
+        start_argv.extend(("--" + key.replace("_", "-"), str(value)))
     for key in ("timeout_s", "receipt", "execution_id", "profiler_config"):
         if h_opts.get(key) is not None:
             option = ["--" + key.replace("_", "-"), str(h_opts[key])]

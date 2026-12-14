@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 from mindie_agent.contracts.ir.types import KvTransferProtocol, MeshAxisName, Phase
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
 from .bindings import (
@@ -30,6 +30,7 @@ from .bindings import (
     RegionId,
     SortedLabels,
     cached_canonical_sha256,
+    is_format_token,
 )
 from .cache_abi import StateEffect
 from .comm_group_algebra import force_eplb_communicator_eligible
@@ -59,11 +60,48 @@ StepPhase = Literal["prefill", "decode", "mixed", "denoise", "text_encode", "vae
 MhcBoundaryMode = Literal["none", "pr", "ideal"]
 EplbMode = Literal["off", "dynamic", "static"]
 ForceEplbMode = Literal["off", "sp_mc2", "mc2_tp", "dp_ep"]
+ForceEplbTransportKind = Literal["", "alltoall", "mc2", "allgather"]
 MoeCommPolicy = Literal["auto", "allgather", "alltoall", "alltoallv", "mc2", "dynamic", "ep_alltoall"]
 QuantAllReduceDtype = Literal["none", "int8", "mxfp8"]
 MambaCacheMode = Literal["none", "align"]
 MambaCacheDtype = Literal["auto", "bf16", "fp16", "fp32"]
-_MAMBA_CACHE_DTYPES: frozenset[str] = frozenset(get_args(MambaCacheDtype))
+ArchFamilyCode = Literal["", "A2", "A3", "A5"]
+CapturedExecutionMode = Literal["", "NONE", "PIECEWISE", "FULL", "DECODE_ONLY_GRAPH_CAPTURE", "FULL_AND_PIECEWISE"]
+BindingOriginKind = Literal["caller", "stack_profile", "body_default"]
+KdaParallelAxisKind = Literal["", "head", "sequence", "cp", "tp", "tp_x_pcp"]
+ModelCoverageKind = Literal["unknown", "complete", "partial"]
+ModelDomainKind = Literal["", "llm", "vlm", "diffusion", "multimodal"]
+CacheAllocatorKind = Literal[
+    "",
+    "standard",
+    "paired_sfa",
+    "component",
+    "shared_slab",
+    "shared_slab_private_aux",
+]
+RuntimeKvPoolStorageKind = Literal["", "paged", "flat_slab"]
+RuntimeMambaCacheMode = Literal["", "none", "align"]
+RuntimeMambaCacheDtype = Literal["", "auto", "bf16", "fp16", "fp32"]
+MmEncoderTpMode = Literal["", "weights", "data"]
+SpScopeKind = Literal["", "all", "body", "draft", "moe_only", "attention_only"]
+RuntimeOptimizationMode = Literal["", "simulation", "modeling"]
+StageEAdmissionModeKind = Literal[
+    "",
+    "certified_shipping",
+    "uncertified_structural_probe",
+    "DIAGNOSTIC_UNSEALED",
+]
+StageEProvenanceTierKind = Literal[
+    "",
+    "SEALED_SIMULATION",
+    "UNCERTIFIED_STRUCTURAL_PROBE",
+    "LEGACY_A2_ARCHIVED",
+    "THEORETICAL_UPPER_BOUND",
+    "DIAGNOSTIC_UNSEALED",
+]
+DcpOutputMergeKind = Literal["", "alltoall", "allgather", "local"]
+_MAMBA_CACHE_MEMBERS: tuple[MambaCacheDtype, ...] = get_args(MambaCacheDtype)
+_MAMBA_CACHE_DTYPES: frozenset[str] = frozenset(_MAMBA_CACHE_MEMBERS)
 _MAMBA_CACHE_DTYPE_ALIASES: Mapping[str, MambaCacheDtype] = MappingProxyType({
     "": "auto",
     "auto": "auto",
@@ -95,6 +133,7 @@ SpeculativeDraftMode = Literal[
     "dflash2",
     "dspark",
     "ngram",
+    "ngram_gpu",
     "draft_model",
     "verify",
     "draft_verify",
@@ -412,9 +451,9 @@ class SpeculativeRecurrentFeatureConfig:
     num_hash_lookahead_tokens: int = 0
 
     def __post_init__(self) -> None:
-        if type(self.mamba_cache_dtype) is not str or self.mamba_cache_dtype not in _MAMBA_CACHE_DTYPES:
+        if not is_format_token(self.mamba_cache_dtype) or self.mamba_cache_dtype not in _MAMBA_CACHE_DTYPES:
             raise ModelingError(f"invalid_mamba_cache_dtype:{self.mamba_cache_dtype!r}")
-        if type(self.mamba_ssm_cache_dtype) is not str or self.mamba_ssm_cache_dtype not in _MAMBA_CACHE_DTYPES:
+        if not is_format_token(self.mamba_ssm_cache_dtype) or self.mamba_ssm_cache_dtype not in _MAMBA_CACHE_DTYPES:
             raise ModelingError(f"invalid_mamba_ssm_cache_dtype:{self.mamba_ssm_cache_dtype!r}")
         # Upstream vllm-ascend@0744daa RecoverSSM & FF-28 WY-Cube invariants!
         if self.recover_ssm_enabled and self.num_speculative_tokens <= 0:
@@ -747,6 +786,9 @@ class CaptureSegmentKey:
             "local_segment_ordinal": encode(self.local_segment_ordinal),
         }
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.capture_pool_key), wire(self.graph_invocation_id), wire(self.local_segment_ordinal))
+
 
 @dataclass(frozen=True, slots=True)
 class CaptureRegion:
@@ -762,6 +804,9 @@ class CaptureRegion:
             "mode": encode(self.mode),
             "segment_key": encode(self.segment_key),
         }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.break_reasons), wire(self.member_op_ids), wire(self.mode), wire(self.segment_key))
 
 
 @dataclass(frozen=True, slots=True)

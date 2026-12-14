@@ -88,7 +88,7 @@ Distributed communication spans all four physical Ascend interconnect tiers—in
 `mindie_agent/sim/catalog/` and `_data/model_configs/*.json` ship **56 built-in catalog models** (`46` packaged JSON architecture configs + `10` curated checkpoint entries: `53` autoregressive LLM/VLMs, `1` DiT diffusion model, and `2` standalone draft models, spanning `DeepSeek-V3.2`, `Qwen3/3.5/3.6/3.8`, `Kimi-K2.5`, `GLM-4.5`, `Llama-3.1`, and `MiniMax-M2`), paired with **5 realistic session workload profiles** under `_data/workloads/*.json` (`agentx`, `code_agent`, `long_context_rag`, `reasoning_r1`, `sharegpt`) and structured prefix-cache session modeling (retiring the legacy scalar `--prefix-hit-rate` flag), directly from `config.json` and quantization descriptors without loading weights:
 - **Attention & Sequence State Blocks**: MHA / GQA / sliding-window attention, Multi-head Latent Attention (`MLA` and absorbed Paged-MLA), Dynamic Sparse Lightning Indexers (`DSA`), gated linear attention & recurrent state transitions (`GDN` / `KDA`), Prefill Context Parallelism (`PCP`, `--pcp`), and `mHC` hyper-connection residuals;
 - **Feed-Forward, Sparse & Multimodal Blocks**: Dense SwiGLU/GeGLU MLPs, fine-grained routed `MoE` (including shared-expert overlap and integer expert load-balancing slot maps), `Engram` memory layers, Multi-Token Prediction speculative heads (`MTP` `--mtp-tokens`, EAGLE / N-gram, including A5 speculative decode), vision encoders (ViT), and Diffusion Transformer (`DiT`) denoising steps;
-- **Bounded-Memory Streaming Quantization (`CheckpointQuantMap`)**: Streams `> 50 MiB` ModelSlim `quant_model_description*.json` manifests and HuggingFace `quantization_config` metadata (`BF16`, `FP16`, `W8A8`, `FP8`, `MXFP8`, `MXFP4`, `W4A8`, `FlatQuant`, `AWQ`, `GPTQ`, including per-layer and per-expert exceptions) in $O(\text{unique patterns})$ memory; unknown quantization tags raise `ModelingError` immediately rather than silently falling back to float.
+- **Bounded-Memory Streaming Quantization (`CheckpointQuantMap`)**: Streams `> 50 MiB` ModelSlim `quant_model_description*.json` manifests and HuggingFace `quantization_config` descriptors (`BF16`, `FP16`, `W8A8`, `FP8`, `MXFP8`, `MXFP4`, `W4A8`, `FlatQuant`, `AWQ`, `GPTQ`, including per-layer and per-expert exceptions) in $O(\text{unique patterns})$ memory; unknown quantization tags raise `ModelingError` immediately rather than silently falling back to float.
 
 ### 3.2 Governed Operator Families, CANN ABI Matrices & Stack Adapters
 
@@ -99,11 +99,11 @@ Distributed communication spans all four physical Ascend interconnect tiers—in
   - **`ideal-target`**: Hardware-achievable target stack respecting on-disk checkpoint precision boundaries;
   - **`raw-eager`**: Unfused, eager-dispatch baseline stack for ablation and overhead attribution.
 
-### 3.3 Single Track A Execution Core
+### 3.3 Single-SSA Track A Execution Core & Governance Ratchets
 
-The frontend builders in `prediction/frontend/` assemble the logical graph (`LogicalModelGraph`). `hub/lowering.py` builds the physical kernel plan. `hub/abi_resolver.py` resolves the CANN ABI, and `hub/leaf_registry.py` binds the plan to the L3 operator leaf implementations. The leaf package under `prediction/operators/` contains 51 Python modules. Its boundary is designed for pure kernel modeling from typed inputs. `hub/evaluator.py` submits the lowered leaf programs to the discrete-event `Engine` in `prediction/runtime/engine.py`.
+The frontend builders in `prediction/frontend/` assemble the pure-SSA logical graph (`LogicalModelGraph` / `LogicalOpNode`) directly via `prediction/ssa/assemble.py` and `prediction/ssa_builder.py`, unifying precision across IR contracts on the `DTypeCode` enum (`NumericFormat`, `ScaleFormat`, and `WeightOffsetFormat` all unify on `DTypeCode`, with zero bare `Slot.of("<dtype>")` literals). The `hub/lowering/` package (13 pure-SSA modular files, soft ceiling `<= 16`, zero sibling private imports) builds the physical kernel plan. The `hub/abi/` package (9 modules, soft ceiling `<= 12`, zero sibling private imports, driven strictly by the declarative spec in `_data/abi/abi_schema_manifest.json` with zero `source_recipe` / `temp_legacy` / `legacy_tag` and exposed via the `hub/abi_resolver.py` facade) resolves the CANN ABI, and `hub/leaf_registry.py` binds the plan to the L3 operator leaf implementations. The leaf package under `prediction/operators/` contains 51 Python modules modeling pure kernel physics from typed inputs. `hub/evaluator.py` submits the lowered leaf programs to the discrete-event `Engine` in `prediction/runtime/engine.py`.
 
-Wave 4B retired the Track B operator shell and three legacy registries (`prediction/operators/registry.py`, `prediction/operators/diffusion/registry.py`, and `prediction/physical_recipe_registry.py`). It refactored `prediction/program/implementation_registry.py` into the L4 frontend binding table `prediction/frontend/software_bindings.py`. Of the five affected files in `prediction/execution/`, `runner.py`, `lazy_submit.py`, `lazy_dag.py`, and `state.py` were retired, and `split_barrier.py` moved to `prediction/runtime/split_barrier.py`. `AG015-B` uses `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` as the witness root for leaf reachability.
+Campaign II-B closed the single-SSA algebraic pipeline by physically removing legacy dual-track operator shells, SSA/port bridge shims, and three unreachable orphan modules (`execution/capture_barriers.py`, `frontend/mx_quant_work.py`, and `sharding/ffn_rules.py`). Earlier, Wave 4B retired the Track B operator shell, three legacy registries, and four execution shims while refactoring `implementation_registry.py` into `prediction/frontend/software_bindings.py`. `AG015-B` uses `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` as the witness root for leaf reachability; permanent zero-tolerance ratchets **`AG027`** (single-SSA closure, zero `hub/{abi,lowering}/` sibling private imports, zero `source_recipe`/`temp_legacy`, unified `DTypeCode`, and soft hub module budgets) and **`AG026`** (Gate 2B ban on untyped config key-value bags and legacy declaration helpers) lock against regression.
 
 ---
 
@@ -156,11 +156,13 @@ To prevent silent misconfiguration—such as evaluating a dedicated Decode pool 
 | **`pd_prefill`** | Standalone Prefill pool | **Forbidden** (rejected fail-closed) | **Required** | Evaluates Prefill TTFT and throughput ceilings only |
 | **`pd_decode`** | Standalone Decode pool | **Required** | **Forbidden** (rejected fail-closed) | Requires an explicit `ReadyStateAssumption` (pre-populated HBM or pooled DRAM/SSD restore bandwidth) |
 
-### 6.2 Four-Stage Optimization Waterfall, Primal-Dual Lower Bounds (`L*`) & Co-Design
+### 6.2 Resource bounds and replayed optimization opportunities
 
-- **Four-Stage Causal Optimization Waterfall (`optimization/ladder.py`)**: Evaluates `Before -> Graph_cfg (ops_config) -> Graph_fwk (framework_python) -> Graph_After (kernel_dev_tune)` on the exact same `Engine` and `PrimitiveTable`, recomputing `ResidentMemoryReceipt` digests whenever buffer lifetimes or placements change.
-- **Independent Primal-Dual Physical Lower Bounds (`rewrite/dual_cert.py` & `optimization/dual_bound.py`)**: Certifies `PrimitiveTable`-backed physical lower bounds `L*` across both `current_op` and `global_pre_lowering` scopes—accounting for directional sector-interval compulsory HBM cuts, host-origin `HostStaging` DMA cuts, and unavoidable cross-rank transport cuts. `DualTrackBoundSummary` cleanly separates remaining software/fusion headroom from irreducible silicon physics.
-- **Actionable Kernel Co-Design Cards (`optimization/codesign.py`)**: Surfaces typed `CoDesignOpportunity` specs (`MegaFusionBound`, recurrent snapshot rings, absorbed KV projections, cross-tier offload) targeting open `TileLang / AscendC / Catlass` kernel development.
+`evaluate_modeling` derives latency, resource attribution, and bounds from one Engine execution. Reports in `ir/modeling_contracts.py` bind the physical plan and execution receipt by digest. Exporters read that report directly.
+
+- `modeling/bounds.py` computes a hardware bound from the work issued on each device and the available resources, then includes the dependency critical path. Each bound applies to its declared work and candidate set. Reads served by L2 contribute no compulsory HBM traffic.
+- `modeling/linear_program.py` checks the dual certificate and the path witness. Work that a legal alternative can bypass cannot be treated as compulsory across all candidates.
+- With search enabled, the Engine reruns candidates on the same hardware and inputs. The report separates observed changes in replay time from remaining theoretical headroom. `evaluate_formula_kernel` reports only the service bound of the supplied tensors and resources.
 
 ---
 
@@ -223,7 +225,7 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
     {
       "id": "L0_SCHEMA",
       "layer": "L0",
-      "interface": "ir/stack_protocol.py declares stack hooks. ir/total_values.py owns total values. schema/json_wire.py and schema/overrides.py own JSON and overrides at ingress.",
+      "interface": "ir/stack_protocol.py declares stack hooks. ir/total_values.py owns total values. schema/json_wire.py and schema/overrides.py own JSON and overrides at ingress. ir/modeling_contracts.py defines the read-only execution and resource report.",
       "selectors": [
         "mindie_agent/sim/schema/**",
         "mindie_agent/sim/_data/certification/*.json",
@@ -273,24 +275,11 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
       ]
     },
     {
-      "id": "L3_TEMPLATES",
-      "layer": "L3",
-      "selectors": [
-        "mindie_agent/sim/templates/**"
-      ],
-      "allowed_edges": [
-        "L0_SCHEMA",
-        "L2_ENGINE_RUNTIME",
-        "L2_PROGRAM_SCHED"
-      ]
-    },
-    {
       "id": "L2_ENGINE_RUNTIME",
       "layer": "L2",
       "selectors": [
         "mindie_agent/sim/prediction/runtime/**",
         "mindie_agent/sim/prediction/engine_periodic/**",
-        "mindie_agent/sim/prediction/execution/capture_barriers.py",
         "mindie_agent/sim/prediction/engine.py",
         "mindie_agent/sim/prediction/graph.py",
         "mindie_agent/sim/prediction/network/exposed_breakdown.py",
@@ -303,7 +292,7 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
       "allowed_edges": [
         "L0_SCHEMA",
         "L2_PROGRAM_SCHED",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L3_OPERATORS_SHARDING"
       ]
     },
@@ -321,9 +310,11 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "mindie_agent/sim/prediction/streams.py",
         "mindie_agent/sim/prediction/tensors.py",
         "mindie_agent/sim/prediction/lowering.py",
+        "mindie_agent/sim/prediction/ssa/**",
         "mindie_agent/sim/prediction/ssa_builder.py",
         "mindie_agent/sim/prediction/structure_groups.py",
         "mindie_agent/sim/prediction/fusion_regions.py",
+        "mindie_agent/sim/prediction/superkernel_fusion.py",
         "mindie_agent/sim/prediction/ownership.py",
         "mindie_agent/sim/prediction/projections.py",
         "mindie_agent/sim/prediction/rewrite_mhc_rules.py",
@@ -383,7 +374,11 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
     {
       "id": "L3_OPERATORS_SHARDING",
       "layer": "L3",
-      "ep_transport": ["frontend/expert_parallelism.py", "frontend/expert_overlap.py", "frontend/moe_transport_builders.py"],
+      "ep_transport": [
+        "frontend/expert_parallelism.py",
+        "frontend/expert_overlap.py",
+        "frontend/moe_transport_builders.py"
+      ],
       "selectors": [
         "mindie_agent/sim/prediction/operators/**",
         "mindie_agent/sim/prediction/execution/__init__.py",
@@ -410,7 +405,6 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "mindie_agent/sim/prediction/fusion/pool.py",
         "mindie_agent/sim/prediction/sharding/__init__.py",
         "mindie_agent/sim/prediction/sharding/context_parallel.py",
-        "mindie_agent/sim/prediction/sharding/ffn_rules.py",
         "mindie_agent/sim/prediction/frontend/**",
         "mindie_agent/sim/prediction/disaggregated/**",
         "mindie_agent/sim/prediction/pd_connector/**",
@@ -440,12 +434,11 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
@@ -462,18 +455,17 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L2_HUB_RESOLVERS"
       ]
     },
     {
-      "id": "L5A_COMPOSE_REWRITE",
+      "id": "L5A_COMPOSE",
       "layer": "L5a",
       "selectors": [
         "mindie_agent/sim/compose/__init__.py",
         "mindie_agent/sim/compose/inputs.py",
         "mindie_agent/sim/compose/runtime.py",
-        "mindie_agent/sim/rewrite/**",
         "mindie_agent/sim/feature_mechanisms.py",
         "mindie_agent/sim/runtime_advisor.py",
         "mindie_agent/sim/sku_comparison.py",
@@ -485,21 +477,20 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L5B_OPT_SOLVE_EXPORT_CLI",
+        "L5B_MODELING_SOLVE_EXPORT_CLI",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
     },
     {
-      "id": "L5B_OPT_SOLVE_EXPORT_CLI",
+      "id": "L5B_MODELING_SOLVE_EXPORT_CLI",
       "layer": "L5b",
       "selectors": [
-        "mindie_agent/sim/optimization/**",
+        "mindie_agent/sim/modeling/**",
         "mindie_agent/sim/sweep/**",
         "mindie_agent/sim/solve.py",
         "mindie_agent/sim/reporting.py",
@@ -518,13 +509,12 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L1_WORKLOAD",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L5_OBSERVATIONS_SSOT",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
@@ -554,8 +544,8 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
         "L3_OPERATORS_SHARDING",
-        "L5A_COMPOSE_REWRITE",
-        "L5B_OPT_SOLVE_EXPORT_CLI",
+        "L5A_COMPOSE",
+        "L5B_MODELING_SOLVE_EXPORT_CLI",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
@@ -565,6 +555,15 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
       "layer": "L2",
       "selectors": [
         "mindie_agent/sim/hub/__init__.py",
+        "mindie_agent/sim/hub/abi/__init__.py",
+        "mindie_agent/sim/hub/abi/port_projection.py",
+        "mindie_agent/sim/hub/abi/query_attention.py",
+        "mindie_agent/sim/hub/abi/query_indexer.py",
+        "mindie_agent/sim/hub/abi/resolver.py",
+        "mindie_agent/sim/hub/abi/rule_engine.py",
+        "mindie_agent/sim/hub/abi/signatures.py",
+        "mindie_agent/sim/hub/abi/spec_loader.py",
+        "mindie_agent/sim/hub/abi/types.py",
         "mindie_agent/sim/hub/abi_resolver.py",
         "mindie_agent/sim/hub/feature_resolver.py",
         "mindie_agent/sim/hub/hardware_env.py",
@@ -574,7 +573,7 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L5A_COMPOSE_REWRITE"
+        "L5A_COMPOSE"
       ]
     },
     {
@@ -584,7 +583,19 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "mindie_agent/sim/hub/evaluator.py",
         "mindie_agent/sim/hub/graph_rewrite.py",
         "mindie_agent/sim/hub/leaf_registry.py",
-        "mindie_agent/sim/hub/lowering.py",
+        "mindie_agent/sim/hub/lowering/__init__.py",
+        "mindie_agent/sim/hub/lowering/abi_ports.py",
+        "mindie_agent/sim/hub/lowering/abi_query.py",
+        "mindie_agent/sim/hub/lowering/compile.py",
+        "mindie_agent/sim/hub/lowering/contractions.py",
+        "mindie_agent/sim/hub/lowering/kernel_spec.py",
+        "mindie_agent/sim/hub/lowering/physical_inputs.py",
+        "mindie_agent/sim/hub/lowering/seal.py",
+        "mindie_agent/sim/hub/lowering/semantics.py",
+        "mindie_agent/sim/hub/lowering/specs_domain.py",
+        "mindie_agent/sim/hub/lowering/specs_matrix_attn.py",
+        "mindie_agent/sim/hub/lowering/types.py",
+        "mindie_agent/sim/hub/lowering/values.py",
         "mindie_agent/sim/hub/roofline.py",
         "mindie_agent/sim/hub/spine.py"
       ],
@@ -598,8 +609,8 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L5B_OPT_SOLVE_EXPORT_CLI",
-        "L5A_COMPOSE_REWRITE"
+        "L5B_MODELING_SOLVE_EXPORT_CLI",
+        "L5A_COMPOSE"
       ]
     }
   ]
@@ -611,15 +622,14 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
 
 ```mermaid
 flowchart TD
-    L0_SCHEMA["L0_SCHEMA (L0)\nir/** (incl. ir/graph_rewriter.py), schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3"]
+    L0_SCHEMA["L0_SCHEMA (L0)\nir/** (incl. ir/modeling_contracts.py, ir/graph_rewriter.py, unified DTypeCode NumericFormat/ScaleFormat/WeightOffsetFormat), schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3, AG027/AG026 Permanent Ratchets"]
 
     L1_WORKLOAD["L1_WORKLOAD (L1)\nworkload/**, _data/workloads/*.json\nJoint session profiles and bounded token-count dataset ingress"]
     L1_HW_PRIM_ABI["L1_HW_PRIM_ABI (L1)\nbackends/**, primitives/**, hardware_derivation.py,\n_data/abi/*.json, _data/primitives/*.json, _data/profiles/*.json\nAscend + Neutral Primitives ONLY (0 NVIDIA/CUDA), Single PrimitiveTable SSOT (AG019), OperatorAbiValidator,\nprimitives/loader.py:resolve_gather_cold_bw (sealed P01_datacopy gather_v2_cold_surface), ascend_channels.py physical ceiling preserved separate from service overrides"]
     L1_CATALOG["L1_CATALOG (L1)\ncatalog/**, _data/model_configs/*.json, _data/checkpoints/*.json, model_catalog.py\nStreaming CheckpointQuantMap, curated_checkpoints.json, CacheStateABI Delegate, engram.py explicit transfer-mode binding (UVA vs pinned HostStaging),\npaired_sfa.py manager-block minimum, kernel-page divisibility & physical kernel-page ID expansion"]
-    L3_TEMPLATES["L3_TEMPLATES (L3)\ntemplates/**\nFormulaKernelSpec, CATLASS/DSL Live+Static Periodic & Streaming Oracle, 216K/248K UB,\nCompact Row-Aligned Wave Repetition (fuse_region.py), dsl_catalog -> L0 commit_tokens_for_view (AG010)"]
 
-    L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, execution/capture_barriers.py, engine.py, graph.py + L2 metrics\nTrack A discrete-event Engine (Python and C11 ABI v2), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
-    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, ssa_builder.py\nStreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
+    L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, engine.py, graph.py + L2 metrics\nTrack A discrete-event Engine (Python and C11 ABI v2), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
+    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, ssa/assemble.py, ssa_builder.py\nSingle-SSA LogicalOpNode assembly (AG027), StreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
     L2_COLLECTIVES["L2_COLLECTIVES (L2)\nprediction/collectives/**, sharding/{local_tp,routing,sequence_parallel}.py\nPhysical Directional Ports (host_solo:dir:dR), RootComplexKey, Uncapped Issuance,\nExact shard packing once, (owner, round) clockwise/reverse ring chunks, explicit rank-shard hierarchical_2d & selected-rail lookup,\nSingle JSON-safe physical invocation receipt (ordered communicator ranks in groups & invocation_id; sorted participants for set ops only; deduplicated per-source TX/RX/switch demands preserving pair-only traffic; dual physical directional ceiling vs matched service rate, zero P18 link-capacity overwrite/cross-scope fallback/unproven 280 GB/s cut; single boundary-matched startup publisher; ledger total_wire_bytes)"]
     L2_CAPACITY_OFFLOAD["L2_CAPACITY_OFFLOAD (L2)\nprediction/{capacity,cache_path,cache_execution,offload}/**\nResidentMemoryReceipt (current/reclaimable/peak + allocation_digest), Full-Duplex H2D/D2H,\noffload/policy.py:resolve_sku_host_dma_rates calibrated service rate & provenance separate from 64 GB/s physical die & RootComplexKey cuts"]
 
@@ -627,23 +637,20 @@ flowchart TD
 
     L4_STACKS["L4_STACKS (L4 — Core Firewall)\nstacks/**, _data/stacks/*.json (incl. checkpoint_registry.py)\nRuntimeStackAdapter, registry.py bootstraps stack hooks, vllm_ascend/wire.py translates legacy fields, diffusion-native, ideal-target, raw-eager,\nSource ABI selection, CaptureBucketRule and StarsSubmitPolicy per occurrence or captured segment,\nvllm_ascend/{adapter,quant_policy}.py publishes backend index kernel page in per-layer CacheStateABI.kernel_block_size"]
 
-    L5A_COMPOSE_REWRITE["L5A_COMPOSE_REWRITE (L5a)\ncompose/{__init__,inputs,runtime}.py, rewrite/**, feature_mechanisms.py, custom_hardware.py\nProcess-Cache-Safe Compose (manager block divisibility + physical kernel-page ID expansion; compose/runtime.py unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config),\nPure Forward K2/K3 catalog_replay, Directional Interval-Union Compulsory HBM (rewrite/reload_bounds.py:compute_compulsory_hbm_cut),\nSingle Semantic-Origin Specialization DualCert (dual_cert.py: current_op + global_pre_lowering; HostStaging H2D + per-die/RootComplexKey compulsory cuts; route-specific global cuts only when unavoidable), Zero Reverse Pattern-Guessing (AG020),\nOne-way physical invocation receipt & clock-precision bound check (dual_cert.py, verify.py); ReshardAction semantic cut from one origin"]
-    L5B_OPT_SOLVE_EXPORT_CLI["L5B_OPT_SOLVE_EXPORT_CLI (L5b)\noptimization/**, sweep/**, solve.py, reporting.py, export/{models,bundle,operator_matrix,matrix_writer,ooxml,*.py}, cli/{matrix,*.py}, public/**, onboarding/**, spine.py\nNeutral Spine (zero dup transport serializer; unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config), DualTrackBoundSummary,\nPlaced Per-Die ResidentGrantEntry Workspaces (fusion_witness/ladder), One-Way abi_attribution & framework_solver <- L3 Native Port Projectors (AG020), AG018-Pure Export,\nspine.py, reporting.py & export/{models,bundle}.py consume evaluated transport receipt, directional compute_compulsory_hbm_cut (no MTE proration) & HostStaging H2D/RootComplexKey cuts (retiring 5-slot fabric-last zeroing); operator_matrix.py exports BUILDER_TO_CANONICAL_FAMILY_MAP & structured geometry/ABI builder routing (inference/MLA attention, lightning_indexer, legal kv_kernel_block_size vs allocator, 2D vocab_embedding; no hardcoded ring/range(gsize))"]
+    L5A_COMPOSE["L5A_COMPOSE (L5a)\ncompose/**, feature_mechanisms.py, custom_hardware.py\nCase composition, graph capture buckets and block geometry"]
+    L5B_MODELING_SOLVE_EXPORT_CLI["L5B_MODELING_SOLVE_EXPORT_CLI (L5b)\nmodeling/**, sweep/**, solve.py, reporting.py, export/**, cli/**, public/**, onboarding/**\nExecution evidence, resource bounds, candidate replays, SLA search and read-only reports"]
     L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)\nL5 observations/**, structure/**, calibration/**, reconciliation/** (incl. campaign_integrity.py), prediction/structure_*.py, study.py\nCANN 9.3 Profiler SSOT, Packaged mindie sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns},\ncampaign_reconcile.py sealed cache-alias resolution & CasePredictionReference binding (retiring replay_step_dag_us/L1-median step) consumed by verify_law5_silicon_bands.py with candidate-independent frozen M1/M2/M3b boundaries, cold L1 + same-Engine L2 + transitive Spine DAG check & witnessed ACTIVE=268/268 gate"]
 
-    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi_resolver.py resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
-    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering.py builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
+    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi/** (9 table-driven modules, soft cap <=12, zero private sibling imports, zero source_recipe/temp_legacy via AG027) resolves CANN ABIs via hub/abi_resolver.py.\nHardware, feature, and checkpoint quantization resolution"]
+    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering/** (13 pure-SSA modules, soft cap <=16, zero private sibling imports via AG027) builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
 
     subgraph RETIRED["Retired Shims & Legacy Modules (Excluded from AG015-A Runtime Graph)"]
-        W0_RET["Wave 4B retired the Track B operator shell and three legacy registries.\nprediction/program/implementation_registry.py became the L4 binding table prediction/frontend/software_bindings.py.\nFive prediction/execution/ files retired or moved. runner.py, lazy_submit.py, lazy_dag.py, and state.py retired. split_barrier.py moved to prediction/runtime/split_barrier.py."]
+        W0_RET["Campaign II-B retired legacy dual-track operator shells, SSA/port bridge shims, and orphans capture_barriers.py, mx_quant_work.py, ffn_rules.py (locked by AG027/AG026).\nWave 4B retired Track B shells, three legacy registries, and runner/lazy_submit/lazy_dag/state; implementation_registry.py became frontend/software_bindings.py and split_barrier.py moved to prediction/runtime/."]
     end
 
     L1_HW_PRIM_ABI --> L0_SCHEMA
     L1_CATALOG --> L0_SCHEMA
     L1_CATALOG --> L1_HW_PRIM_ABI
-    L3_TEMPLATES --> L0_SCHEMA
-    L3_TEMPLATES --> L2_ENGINE_RUNTIME
-    L3_TEMPLATES --> L2_PROGRAM_SCHED
 
     L2_ENGINE_RUNTIME --> L0_SCHEMA
     L2_ENGINE_RUNTIME --> L2_PROGRAM_SCHED
@@ -670,7 +677,6 @@ flowchart TD
     L3_OPERATORS_SHARDING --> L0_SCHEMA
     L3_OPERATORS_SHARDING --> L1_HW_PRIM_ABI
     L3_OPERATORS_SHARDING --> L1_CATALOG
-    L3_OPERATORS_SHARDING --> L3_TEMPLATES
     L3_OPERATORS_SHARDING --> L2_ENGINE_RUNTIME
     L3_OPERATORS_SHARDING --> L2_PROGRAM_SCHED
     L3_OPERATORS_SHARDING --> L2_COLLECTIVES
@@ -680,29 +686,27 @@ flowchart TD
     L4_STACKS --> L1_HW_PRIM_ABI
     L4_STACKS --> L1_CATALOG
 
-    L5A_COMPOSE_REWRITE --> L0_SCHEMA
-    L5A_COMPOSE_REWRITE --> L1_HW_PRIM_ABI
-    L5A_COMPOSE_REWRITE --> L1_CATALOG
-    L5A_COMPOSE_REWRITE --> L3_TEMPLATES
-    L5A_COMPOSE_REWRITE --> L2_ENGINE_RUNTIME
-    L5A_COMPOSE_REWRITE --> L2_PROGRAM_SCHED
-    L5A_COMPOSE_REWRITE --> L2_CAPACITY_OFFLOAD
-    L5A_COMPOSE_REWRITE --> L3_OPERATORS_SHARDING
-    L5A_COMPOSE_REWRITE --> L5B_OPT_SOLVE_EXPORT_CLI
+    L5A_COMPOSE --> L0_SCHEMA
+    L5A_COMPOSE --> L1_HW_PRIM_ABI
+    L5A_COMPOSE --> L1_CATALOG
+    L5A_COMPOSE --> L2_ENGINE_RUNTIME
+    L5A_COMPOSE --> L2_PROGRAM_SCHED
+    L5A_COMPOSE --> L2_CAPACITY_OFFLOAD
+    L5A_COMPOSE --> L3_OPERATORS_SHARDING
+    L5A_COMPOSE --> L5B_MODELING_SOLVE_EXPORT_CLI
 
     L1_WORKLOAD --> L0_SCHEMA
-    L5B_OPT_SOLVE_EXPORT_CLI --> L1_WORKLOAD
-    L5B_OPT_SOLVE_EXPORT_CLI --> L0_SCHEMA
-    L5B_OPT_SOLVE_EXPORT_CLI --> L1_HW_PRIM_ABI
-    L5B_OPT_SOLVE_EXPORT_CLI --> L1_CATALOG
-    L5B_OPT_SOLVE_EXPORT_CLI --> L3_TEMPLATES
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_ENGINE_RUNTIME
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_PROGRAM_SCHED
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_COLLECTIVES
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_CAPACITY_OFFLOAD
-    L5B_OPT_SOLVE_EXPORT_CLI --> L3_OPERATORS_SHARDING
-    L5B_OPT_SOLVE_EXPORT_CLI --> L5A_COMPOSE_REWRITE
-    L5B_OPT_SOLVE_EXPORT_CLI --> L5_OBSERVATIONS_SSOT
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L1_WORKLOAD
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L0_SCHEMA
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L1_HW_PRIM_ABI
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L1_CATALOG
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_ENGINE_RUNTIME
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_PROGRAM_SCHED
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_COLLECTIVES
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_CAPACITY_OFFLOAD
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L3_OPERATORS_SHARDING
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L5A_COMPOSE
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L5_OBSERVATIONS_SSOT
 
     L5_OBSERVATIONS_SSOT --> L0_SCHEMA
     L5_OBSERVATIONS_SSOT --> L1_HW_PRIM_ABI
@@ -711,16 +715,16 @@ flowchart TD
     L5_OBSERVATIONS_SSOT --> L2_PROGRAM_SCHED
     L5_OBSERVATIONS_SSOT --> L2_COLLECTIVES
     L5_OBSERVATIONS_SSOT --> L3_OPERATORS_SHARDING
-    L5_OBSERVATIONS_SSOT --> L5A_COMPOSE_REWRITE
-    L5_OBSERVATIONS_SSOT --> L5B_OPT_SOLVE_EXPORT_CLI
+    L5_OBSERVATIONS_SSOT --> L5A_COMPOSE
+    L5_OBSERVATIONS_SSOT --> L5B_MODELING_SOLVE_EXPORT_CLI
 
     W0_RET -. "physically removed" .-> L3_OPERATORS_SHARDING
 
     style RETIRED fill:#fff0f0,stroke:#c00,stroke-dasharray: 5 5
     style W0_RET fill:#ffe0e0,stroke:#c00,stroke-dasharray: 5 5
-    L5A_COMPOSE_REWRITE --> L2_HUB_RESOLVERS
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_HUB_RESOLVERS
-    L5B_OPT_SOLVE_EXPORT_CLI --> L4_HUB_SPINE
+    L5A_COMPOSE --> L2_HUB_RESOLVERS
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_HUB_RESOLVERS
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L4_HUB_SPINE
     L5_OBSERVATIONS_SSOT --> L2_HUB_RESOLVERS
     L2_HUB_RESOLVERS --> L0_SCHEMA
     L2_HUB_RESOLVERS --> L1_HW_PRIM_ABI
@@ -736,17 +740,17 @@ flowchart TD
     L4_HUB_SPINE --> L3_OPERATORS_SHARDING
     L2_CAPACITY_OFFLOAD --> L3_OPERATORS_SHARDING
     L2_ENGINE_RUNTIME --> L3_OPERATORS_SHARDING
-    L2_ENGINE_RUNTIME --> L5A_COMPOSE_REWRITE
-    L2_HUB_RESOLVERS --> L5A_COMPOSE_REWRITE
+    L2_ENGINE_RUNTIME --> L5A_COMPOSE
+    L2_HUB_RESOLVERS --> L5A_COMPOSE
     L2_PROGRAM_SCHED --> L4_HUB_SPINE
     L3_OPERATORS_SHARDING --> L2_HUB_RESOLVERS
     L3_OPERATORS_SHARDING --> L4_HUB_SPINE
-    L3_OPERATORS_SHARDING --> L5A_COMPOSE_REWRITE
-    L4_HUB_SPINE --> L5A_COMPOSE_REWRITE
-    L4_HUB_SPINE --> L5B_OPT_SOLVE_EXPORT_CLI
+    L3_OPERATORS_SHARDING --> L5A_COMPOSE
+    L4_HUB_SPINE --> L5A_COMPOSE
+    L4_HUB_SPINE --> L5B_MODELING_SOLVE_EXPORT_CLI
     L4_STACKS --> L2_HUB_RESOLVERS
-    L4_STACKS --> L5A_COMPOSE_REWRITE
-    L5A_COMPOSE_REWRITE --> L4_HUB_SPINE
+    L4_STACKS --> L5A_COMPOSE
+    L5A_COMPOSE --> L4_HUB_SPINE
     L5_OBSERVATIONS_SSOT --> L4_HUB_SPINE
 ```
 

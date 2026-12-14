@@ -110,9 +110,11 @@ def test_hybrid_prefix_hit_fails_closed_without_aligned_snapshot():
 
 
 @pytest.mark.case_timeout(45)
-def test_agentx_chunk_skew_reverses_synchronized_ep_dp_vs_pp():
+def test_agentx_chunk_skew_preserves_ep_participation_and_pipeline_transfers():
     arrivals = sample_arrival_stream(load_builtin_workload_profile("agentx"), max_model_len=131_072)
     short, long = arrivals[0], next(sample for sample in arrivals if sample.bucket_id == "long_session")
+    # Exercise the same workload and chips under both placements. The crossover
+    # depends on the admitted supply rates and is not a hardware invariant.
     options = dict(raw_eager=True, layers=2, prompt_tokens=32, output_tokens=2, tp=1, admission_mode=_PROBE)
     dp = parse_case(compose_case("qwen3-30b-a3b", "A5", dp=2, ep=2, **options))
     pp = parse_case(compose_case("qwen3-30b-a3b", "A5", pp=2, **options))
@@ -123,11 +125,22 @@ def test_agentx_chunk_skew_reverses_synchronized_ep_dp_vs_pp():
     # rank reaches a longer prefill chunk while its peer has only a short suffix.
     left = replace(short.view, q_len=64, context=0, prefix_tokens=0, query_ranges=(), global_q_len=0)
     right = replace(long.view, q_len=64, context=0, prefix_tokens=0, query_ranges=(), global_q_len=0)
-    intermediate = replace(right, q_len=512)
     skewed = replace(right, q_len=3072)
-    equal_dp = synchronized.measure(((0, (left,)), (1, (right,))))
-    skewed_dp = synchronized.measure(((0, (left,)), (1, (skewed,))))
-    assert equal_dp < pipeline.measure(((0, (left, right)),))
-    assert synchronized.measure(((0, (left,)), (1, (intermediate,)))) < pipeline.measure(((0, (left, intermediate)),))
-    assert skewed_dp > pipeline.measure(((0, (left, skewed)),))
-    assert skewed_dp / equal_dp > 1.25
+    for evaluator, balanced, ragged, cross_stage in (
+        (synchronized, ((0, (left,)), (1, (right,))), ((0, (left,)), (1, (skewed,))), False),
+        (pipeline, ((0, (left, right)),), ((0, (left, skewed)),), True),
+    ):
+        engine = Engine(())
+        cohort = CohortIterationPlan(
+            "agentx", 0, tuple((replica, IterationPlan(views)) for replica, views in ragged), ((0, 0), (1, 1)),
+        )
+        events = evaluator.submit(engine, cohort, MemoryBindings("placement", "initial"), {})
+        engine.advance()
+        completions = dict(events.rank_device_complete)
+        assert set(completions) == {0, 1}
+        assert len(events.replica_completions) == len(ragged)
+        assert {commit.request_id for commit in events.request_commits} == {left.request_id, skewed.request_id}
+        assert bool(events.stage_p2p_events) is cross_stage
+        span = max(event.time for _, event in events.replica_completions)
+        assert span > evaluator.measure(balanced)
+        assert evaluator.measure(ragged) == pytest.approx(span)

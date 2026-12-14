@@ -24,6 +24,7 @@ from mindie_agent.sim.calibration.primitive_fitter import (
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.primitives.sealer import load_sku_hardware_spec
 from mindie_agent.sim.public.calibration_bundle import (
     _build_calibrated_solver_hardware,
@@ -35,7 +36,6 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.workflows.calibrate_stack import (
     CalibrationBundleIntegrityError,
     _require_acquisition_environment,
-    _require_calibration_driver,
     discover_calibration_bundle,
     load_calibration_bundle,
 )
@@ -79,6 +79,34 @@ def test_pg01_blackbox_firewall_and_physical_peaks(tmp_path):
     after = resolve_hardware_env(SKU, calibration_bundle=Slot.of(path))
     assert (before.cube_peaks_tflops, before.hbm_peak_gbps) == (after.cube_peaks_tflops, after.hbm_peak_gbps)
     assert tree_digest(ASSETS) == assets
+
+
+@pytest.mark.parametrize("sku", (SKU, "Ascend910_9362", "Ascend950DT_9582"))
+def test_partial_fit_retains_execution_evidence_and_its_original_owner(sku):
+    packaged = load_primitives(sku)
+    spec = load_sku_hardware_spec(sku)
+    env = FitEnvironment(sku, "9.3", "26.1.1", "pg-env", spec["nominal_clock_mhz"])
+    donor = FitCapture(env, f"capture://fit/launch/{'b' * 64}", launch=(LaunchSample("eager_single", 10000),))
+    fitted = fit_primitives((donor,)).table
+    lineage = fitted.to_envelope_dict()["provenance"]
+    assert "P15_rts_stars.host_submit_ns" in lineage["fitted_metrics"]
+    assert lineage["packaged_prior_envelope_sha256"] == packaged.envelope_sha256
+    for key, modes in (("P15_rts_stars", ("async", "sync_queue")), ("P20_host_dma_sync", ("async",))):
+        prior = packaged.cell(key)
+        result = fitted.cell(key)
+        assert result.execution_metrics == prior.execution_metrics
+        assert result.execution_metrics
+        for mode in modes:
+            slot = Slot.of(mode)
+            assert result.mode_status(slot) == prior.mode_status(slot)
+            assert result.modes[mode]["evidence_id"] == prior.evidence_id
+            for metric in prior.execution_metrics:
+                assert result.band(metric, mode=slot) == prior.band(metric, mode=slot)
+                label = f"{key}.{mode}.{metric}"
+                assert label in lineage["packaged_prior_bands"]
+                assert label not in lineage["fitted_metrics"]
+    with pytest.raises(ModelingError, match="primitive_mode_unknown"):
+        fitted.cell("P15_rts_stars").band("issue_interval_ns", mode=Slot.of("not_measured"))
 
 
 def test_pg02_sealed_member_tampering(tmp_path):
@@ -128,30 +156,22 @@ def test_pg02_sealed_member_tampering(tmp_path):
         property_examples(check, lower=0, upper=len(original) - 1, name=f"pg02_{member.role}")
 
 
-def test_pg03_driver_quarantine_across_consumers(tmp_path):
+def test_pg03_driver_continuity_across_consumers(tmp_path):
     directory = tmp_path / "calibrations"
     directory.mkdir()
     path = directory / "calibration_bundle.v1.json"
-    for token in ("26.1.1", "V100R001C10SPC009B220"):
-        for driver in (token, f"release-{token}-build", f"driver ({token.lower()})"):
-            _write_bundle(path, driver=driver)
-            with pytest.raises(CalibrationBundleIntegrityError) as exc:
-                _require_calibration_driver({"soc_arch": "A3", "driver_version": driver})
-            assert exc.value.error_code == "CALIBRATION_DRIVER_QUARANTINED"
-            with pytest.raises(CalibrationBundleIntegrityError) as exc:
-                load_calibration_bundle(path)
-            assert exc.value.error_code == "CALIBRATION_DRIVER_QUARANTINED"
-            assert discover_calibration_bundle(SKU, data_home=tmp_path) is None
-            with pytest.raises(ModelingError, match="CALIBRATION_DRIVER_QUARANTINED"):
-                resolve_hardware_env(SKU, calibration_bundle=Slot.of(path))
-    for sku, arch, driver in ((SKU, "A3", "26.2.rc1"), ("Ascend910B4", "A2", "26.1.1"),
-                              ("Ascend950DT_9582", "A5", "26.1.1")):
+    for sku, arch, driver in (
+        (SKU, "A3", "26.1.1"), (SKU, "A3", "V100R001C10SPC009B220"),
+        (SKU, "A3", "26.2.rc1"), ("Ascend910B4", "A2", "26.1.1"), ("Ascend950DT_9582", "A5", "26.1.1"),
+    ):
         digest = _write_bundle(path, sku=sku, arch=arch, driver=driver)
-        _require_calibration_driver({"soc_arch": arch, "driver_version": driver})
         assert load_calibration_bundle(path).bundle_sha256 == digest
         assert discover_calibration_bundle(sku, data_home=tmp_path) == path
-        hw = resolve_hardware_env(sku, calibration_bundle=Slot.of(path))
+        hw = resolve_hardware_env(sku, calibration_bundle=Slot.of(path), driver_version=driver)
         assert hw.calibration_receipt.value.bundle_sha256 == digest
+        assert hw.calibration_receipt.value.driver_version == driver
+        with pytest.raises(ModelingError, match="CALIBRATION_ENVIRONMENT_CHANGED:driver_version"):
+            resolve_hardware_env(sku, calibration_bundle=Slot.of(path), driver_version="different")
 
 
 def test_pg04_resume_environment_continuity():

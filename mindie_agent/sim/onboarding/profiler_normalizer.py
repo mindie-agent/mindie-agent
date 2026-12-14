@@ -94,7 +94,7 @@ def _require_document(value: _ProfilerJson) -> _Document:
 def _model_ref(value: _ProfilerJson | os.PathLike[str] | ModelSpec) -> str | Path | _Document | ModelSpec:
     from mindie_agent.sim.schema.model import ModelSpec
 
-    if isinstance(value, (str, Path, Mapping, ModelSpec)):
+    if isinstance(value, (str, Mapping, ModelSpec)):
         return value
     if isinstance(value, os.PathLike):
         return Path(value)
@@ -247,39 +247,49 @@ _cache_one_layer: Callable[[_OneLayerLowering], _OneLayerLowering] = lru_cache(m
 @_cache_one_layer
 def _lower_one_layer_cached(sku: str, profile_override: ResolvedSkuProfile | None, topo: str, phase: Phase, q_tok: int, ctx_len: int, seqs: int, sim_case_json: str,
 ) -> tuple[_LoweredOp, ...]:
+    from mindie_agent.sim.hub.lowering.types import node_dtype, node_link_bytes, node_shape
+    from mindie_agent.sim.prediction.fusion_regions import node_matrix_shape
     from mindie_agent.sim.schema.step import StepRequest
     case = _materialize_one_layer_case(sku, topo, sim_case_json, profile_override=profile_override)
     step_req = StepRequest(phase=phase, tokens=int(q_tok), context=int(ctx_len), sequences=int(seqs), scope="body")
     profile = profile_override if case.machine.sku == sku else None
     _spine, compiled = whitebox_runner.compile_onboarding_plan(case, step_req, profile_override=profile)
     physical = compiled.physical_plan
-    entry = compiled.executable[0]
+    replica, nodes = compiled.logical_nodes[0]
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank_kernels in physical.kernels_by_rank for kernel in rank_kernels
-        if kernel.occurrence_key[0] == entry.replica}
+        if kernel.occurrence_key[0] == replica}
     out: list[_LoweredOp] = []
-    for op in entry.ops:
-        _require(op.op_id in kernels, f"profiler_physical_occurrence_missing:{op.op_id}")
-        abi = derive_modeled_abi_invocation(kernels[op.op_id]).invocation
-        op_dt = str(op.dtype or "").strip().lower()
-        _require(bool(op_dt), f"lowered_op_missing_dtype:{op.op_id}")
-        lowering = op.execution.lowering
-        view = op.execution.attention.attention_tensor_view
-        contract = op.execution.attention.attention_contract
+    for node in nodes:
+        _require(node.op_id in kernels, f"profiler_physical_occurrence_missing:{node.op_id}")
+        abi = derive_modeled_abi_invocation(kernels[node.op_id]).invocation
+        family = str(node.semantic_kind)
+        op_dt = (
+            node.quant.compute_dtype.value.value
+            if family in _GEMM_FAMILIES and node.quant.compute_dtype.present
+            else node_dtype(node)
+        ).strip().lower()
+        _require(bool(op_dt), f"lowered_op_missing_dtype:{node.op_id}")
+        lowering = node.execution.lowering
+        view = node.execution.attention.attention_tensor_view
+        contract = node.execution.attention.attention_contract
         geometry = contract.value.geometry if contract.present else None
         layout = view.value.output.value.layout if view.present and view.value.output.present else None
-        out.append({"op_id": str(op.op_id), "family": str(op.family), "recipe": str(op.recipe), "abi_invocation": contracts._compact_invocation(abi),
-            "dtype": op_dt, "quant_mode": geometry.fa_quant_mode if geometry is not None else op.quant.linear_method.value_or("none"),
-            "local_shape": tuple(int(x) if isinstance(x, (int, float)) else x for x in (op.local_shape or ())),
-            "deps": tuple(str(d) for d in (op.deps or ())), "link_bytes": int(round(float(op.link_bytes or 0.0))),
+        local_shape = (node_matrix_shape(node) or node_shape(node)) if family in _GEMM_FAMILIES else node_shape(node)
+        out.append({
+            "op_id": str(node.op_id), "family": family, "recipe": lowering.implementation.text_or(""),
+            "abi_invocation": contracts._compact_invocation(abi),
+            "dtype": op_dt, "quant_mode": geometry.fa_quant_mode if geometry is not None else node.quant.linear_method.value_or("none"),
+            "local_shape": tuple(int(x) for x in local_shape),
+            "deps": tuple(str(d) for d in node.data_deps), "link_bytes": int(round(node_link_bytes(node))),
             "matrix_groups": lowering.matrix_weight_bank_groups.value_or(0) or lowering.matrix_groups.value_or(1),
             "matrix_group_rows": lowering.matrix_group_rows,
-            "group_axis": op.sharding.group_axis.value.value if op.sharding.group_axis.present else "",
-            "query_layout": whitebox_runner._attention_query_layout(op),
+            "group_axis": node.sharding.group_axis.value.value if node.sharding.group_axis.present else "",
+            "query_layout": whitebox_runner._attention_query_layout(node),
             "cache_layout": geometry.kv_layout if geometry is not None else "",
             "output_layout": layout.value.format if layout is not None and layout.present else "",
-            "kv_len": whitebox_runner._attention_kv_length(op) or 0,
-            "page_count": whitebox_runner._attention_page_count(op) or 0,
-            "partial_count": whitebox_runner._attention_partial_count(op) or 0,
+            "kv_len": whitebox_runner._attention_kv_length(node) or 0,
+            "page_count": whitebox_runner._attention_page_count(node) or 0,
+            "partial_count": whitebox_runner._attention_partial_count(node) or 0,
         })
     return tuple(out)
 def _lower_one_layer_step_ops(sku: str, topo: str, phase: Phase, q_tok: int, ctx_len: int, seqs: int,
@@ -296,7 +306,7 @@ def _lowered_collective_node(nid: str, oid: str, fam: str, rec: str, dt: str, op
     raw_link = int(op_rec.get("link_bytes") or 0)
     grp_axis = "dcp" if fam == "dcp_allgather" else (str(op_rec.get("group_axis") or "") or ("dcp" if "dcp" in rec else ("pcp" if "pcp" in rec else "tp")))
     grp_sz = dcp if grp_axis in {"dcp", "cp"} else (pcp if grp_axis == "pcp" else tp)
-    _pf, _pr, bld, impl = matrix_projection.resolve_onboarding_builder_and_abi(arch, fam)
+    _pf, _pr, bld, impl = contracts.resolve_onboarding_builder_and_abi(arch, fam)
     if fam in {"dcp_allgather", "allgather"}:
         nbytes = max(_MIN_COLLECTIVE_BYTES, (raw_link // max(1, grp_sz - 1)) if raw_link > 0 else _DEFAULT_COLLECTIVE_BYTES)
     elif fam == "allreduce":
@@ -319,7 +329,7 @@ def _lowered_op_to_profiler_node(pid: str, op_rec: _LoweredOp, *, attn_shape: _D
     oid, fam, rec, loc = str(op_rec["op_id"]), str(op_rec["family"]), str(op_rec["recipe"]), tuple(op_rec["local_shape"])
     dt = str(op_rec.get("dtype") or "").strip().lower()
     _require(bool(dt), f"lowered_op_missing_dtype:{oid}")
-    resolve_builder = matrix_projection.resolve_onboarding_builder_and_abi
+    resolve_builder = contracts.resolve_onboarding_builder_and_abi
     nid = f"{pid}:{oid}"
     identity = {"node_id": nid, "op_id": oid, "family": fam, "recipe": rec, "dtype": dt}
     if fam == "attention":
@@ -453,7 +463,7 @@ def resolve_point_binding_and_shape(plan_doc: _Document, pt: _Document, *, sku: 
         exp_dt = str(pt.get("query_dtype") or pt.get("cache_dtype") or plan_doc.get("query_dtype") or plan_doc.get("cache_dtype") or cm_q.get("index_dtype") or "").strip().lower()
         is_q_idx = (exp_dt in {"int8", "fp8", "fp8_e4m3"}) if exp_dt else (plan_family == "sparse_indexer" and arch == "A5")
         idx_dt = (exp_dt if exp_dt in {"int8", "fp8_e4m3"} else "fp8_e4m3") if is_q_idx else "bf16"
-        pfam, prec, pbld, impl = matrix_projection.resolve_onboarding_builder_and_abi(arch, "indexer", prefer_quant_indexer=is_q_idx)
+        pfam, prec, pbld, impl = contracts.resolve_onboarding_builder_and_abi(arch, "indexer", prefer_quant_indexer=is_q_idx)
         sim_fam, probe_indexed = "indexer", True
         ctx_len = val if axis == "context_len" else max(val, _DEFAULT_CONTEXT_FALLBACK)
         kv_len = ctx_len if is_abi_reject else (ctx_len + q_tok)
@@ -467,7 +477,7 @@ def resolve_point_binding_and_shape(plan_doc: _Document, pt: _Document, *, sku: 
         if attn_rec is None:
             raise ModelingError(f"sku_profile_unsupported_decoder_architecture:{sku}:{preset}")
         pfam, prec, pbld = ("attention", attn_rec, "absorbed_mla")
-        impl = matrix_projection.resolve_onboarding_builder_and_abi(arch, "attention")[3]
+        impl = contracts.resolve_onboarding_builder_and_abi(arch, "attention")[3]
         sim_fam = "attention"
         ctx_len = val if axis == "context_len" else _DEFAULT_CONTEXT_FALLBACK
         seqs = _bxkv_seqs(val, local_kv, pt) if axis == "batch_x_kv_heads" else batch
@@ -482,11 +492,11 @@ def resolve_point_binding_and_shape(plan_doc: _Document, pt: _Document, *, sku: 
             shape["batch_x_kv_heads"] = val
         probe_single_layer = level == "L3" and plan_family == "sku_suite"
     elif plan_family == "sku_suite":
-        pfam, prec, pbld, impl = matrix_projection.resolve_onboarding_builder_and_abi(arch, "rmsnorm")
+        pfam, prec, pbld, impl = contracts.resolve_onboarding_builder_and_abi(arch, "rmsnorm")
         sim_fam = "rmsnorm"
         shape = {"tokens": val, "width": _MLA_HIDDEN_WIDTH, "parallel_topology": topo}
-    elif matrix_projection.is_onboarding_family(plan_family):
-        pfam, prec, pbld, impl = matrix_projection.resolve_onboarding_builder_and_abi(arch, plan_family)
+    elif contracts.is_onboarding_family(plan_family):
+        pfam, prec, pbld, impl = contracts.resolve_onboarding_builder_and_abi(arch, plan_family)
         sim_fam = pfam
         width = _structural_width_for_point(plan_doc, pt, sim_fam=sim_fam, custom_sim=custom_sim)
         probe_hidden = width
@@ -533,7 +543,7 @@ def _build_case_nodes(pid: str, *, sku: str, pt: _Document, level: str, pfam: st
     if level == "L2":
         attn_id = _attention_probe_id(prec)
         v_m = total_tokens * local_heads
-        gmm_impl = matrix_projection.resolve_onboarding_builder_and_abi(arch, "grouped_gemm")[3]
+        gmm_impl = contracts.resolve_onboarding_builder_and_abi(arch, "grouped_gemm")[3]
         nodes = [
             {"node_id": f"{pid}:{attn_id}", "op_id": attn_id, "kind": "operator", "op": pbld, "builder": pbld, "family": pfam, "recipe": prec, "implementation": impl, "dtype": node_dt, "paged": True, "layout": str(shape.get("query_layout") or "TND"), "shape": dict(shape)},
             {"node_id": f"{pid}:s0.l0.v_expand", "op_id": "s0.l0.v_expand", "kind": "operator", "op": "grouped_matmul", "builder": "grouped_matmul", "family": "grouped_gemm", "recipe": "grouped_matmul", "implementation": gmm_impl, "dtype": node_dt, "group_list": [total_tokens] * local_heads, "group_list_type": 1, "shape": {"m": v_m, "n": _MLA_HEAD_DIM, "k": _MLA_LATENT_DIM, "e": local_heads, "matrix_groups": local_heads, "dtype": node_dt}},
@@ -986,7 +996,9 @@ def normalize_profiler_records(raw_records: Sequence[_ProfilerJson], *, plan_doc
             if rank_int < 0 or (exp_ranks is not None and rank_int not in exp_ranks) or (exp_world > 1 and rank_int >= exp_world):
                 raise ModelingError(f"profiler_observation_rank_invalid:{cid}:rank={raw_rank!r}")
             ranks_seen.add(rank_int)
-            slot_key = (row.get("trial"), row.get("repeat_index")) if ("trial" in row or "repeat_index" in row) else idx_g
+            slot_key: int | tuple[_ProfilerJson, _ProfilerJson] = (
+                (row.get("trial"), row.get("repeat_index")) if ("trial" in row or "repeat_index" in row) else idx_g
+            )
             by_slot.setdefault(slot_key, []).append((round(duration_us * (contracts.NS_PER_MS / 1000)), rank_int, row))
         if exp_ranks is not None:
             for entries in by_slot.values():
@@ -1116,11 +1128,12 @@ def acquire_stage3_observations(plan_doc: _Document, *, sku: str, raw_source: st
         if custom_runner is not None:
             raw_list = list(custom_runner(plan_doc))
         else:
-            if isinstance(raw_source, (str, Path)):
-                raw_obs: _ProfilerJson = contracts.read_bounded_json(raw_source)
-                raw_list = _capture_rows(raw_obs)
-            else:
+            if isinstance(raw_source, Sequence) and not isinstance(raw_source, str):
                 raw_list = _capture_rows(raw_source)
+            elif raw_source is not None:
+                raw_list = _capture_rows(contracts.read_bounded_json(raw_source))
+            else:
+                raise ModelingError("profiler_raw_source_required")
         rows, norm_abi = normalize_profiler_records(raw_list, plan_doc=plan_doc, sku=sku, endpoint_alias=endpoint_alias,
             capture_out_dir=capture_root, profile_override=profile_override,)
         abi_obs = abi_obs or norm_abi

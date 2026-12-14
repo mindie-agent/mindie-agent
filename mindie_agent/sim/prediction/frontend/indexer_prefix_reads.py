@@ -15,9 +15,12 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import AttentionTrafficPlan
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.prefix_reads import (
     CacheAccess,
-    apply_prefix_read_plan,
+    PrefixReadPlan,
     plan_prefix_reads,
 )
 from mindie_agent.sim.schema.common import ModelingError
@@ -25,7 +28,6 @@ from mindie_agent.sim.schema.runtime_features import canonical_prefix_cache_key
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.workload import RequestView
 
 EMPTY_INDEX_ROWS = 0
@@ -34,21 +36,17 @@ EMPTY_INDEX_ROWS = 0
 MIN_COMPRESSION_RATIO = 1
 
 
-RECIPE_NAME = "batch_prefix_indexer"
-
-
-def apply_indexer_prefix_reads(
-    op: OpSpec, *, views: Sequence[RequestView], rows_by_view: Sequence[int],
+def apply_indexer_prefix_reads_logical(
+    node: LogicalOpNode, *, views: Sequence[RequestView], rows_by_view: Sequence[int],
     shared_rows_by_view: Sequence[int], row_bytes: float, layer_index: int,
-    runtime: Software | None, kernel_reuse: str = "tile", allow_recipe_rebind: bool = True,
-    hbm_component: float | None = None,
+    runtime: Software | None, kernel_reuse: str = "tile",
     mte2_component: float | None = None,
     compression_ratio: int = MIN_COMPRESSION_RATIO,
     window_tokens: int = EMPTY_INDEX_ROWS,
-) -> OpSpec:
-    """Replace the precharged index-K components with their physical union."""
+) -> tuple[LogicalOpNode, PrefixReadPlan | None]:
+    """Attach typed prefix-read reuse contracts onto a pure SSA indexer ``LogicalOpNode``."""
     if runtime is None or runtime.prefix_cache_mode != "shared":
-        return op
+        return node, None
     if compression_ratio < MIN_COMPRESSION_RATIO:
         raise ModelingError("index_prefix_compression_must_be_positive")
     if not len(views) == len(rows_by_view) == len(shared_rows_by_view):
@@ -92,9 +90,22 @@ def apply_indexer_prefix_reads(
     if mte2_component is not None:
         # A shared HBM fill does not eliminate independent owner refills.
         plan = replace(plan, l2_to_core_bytes=float(mte2_component))
-    updated = apply_prefix_read_plan(
-        op, plan, hbm_component=hbm_component,
-        mte2_component=mte2_component)
-    if allow_recipe_rebind and read_mode != "per_sequence" and plan.read_reuse_applied:
-        updated = replace(updated, recipe=RECIPE_NAME)
-    return updated
+    attention = node.execution.attention
+    traffic = attention.attention_traffic_plan.value_or(AttentionTrafficPlan())
+    updated = replace(
+        node,
+        execution=replace(
+            node.execution,
+            attention=replace(
+                attention,
+                cert_kv_hbm_read_bytes=(
+                    Slot.of(plan.unique_hbm_bytes)
+                    if plan.read_reuse_applied else attention.cert_kv_hbm_read_bytes
+                ),
+                attention_traffic_plan=Slot.of(replace(
+                    traffic, cache_read_bytes=Slot.of(plan.l2_to_core_bytes),
+                )),
+            ),
+        ),
+    )
+    return updated, plan

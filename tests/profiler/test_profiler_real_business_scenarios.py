@@ -345,7 +345,10 @@ def test_harvested_a3_bugs_gdn_gating_analysis_db_cadence_and_native_abi(tmp_pat
     assert len(rep["window_accounting"]) == 1
     assert rep["step_count"] == 0
     assert rep["unsliceable_reason"] == "no_complete_layer"
-    assert any(item["code"] == "auto_step_full_range_fallback" for item in rep["degradation_reasons"])
+    assert rep["degraded"] is True
+    assert any(item["code"] == "auto_step_unscoped_full_range" for item in rep["degradation_reasons"])
+    assert rep["window_provenance"]["selection_basis"] == "full_range"
+    assert len(rep["window_provenance"]["missing_forward_ranks"]) == 1
     assert any(item["code"] == "step_trace_summary_only" for item in rep["limitations"])
     assert rep["model_structure"]["blocks"]["Attention"] > 0.0
 

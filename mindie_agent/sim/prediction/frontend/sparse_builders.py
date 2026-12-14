@@ -18,9 +18,10 @@ from typing import Literal
 
 from mindie_agent.sim.catalog.attention_common import _floor_sum
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import BufferName, DTypeFlops, PortName, SymbolName
+from mindie_agent.sim.ir.domain_types import BufferName, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
     CachePageGeometry,
     CacheRepresentation,
@@ -42,47 +43,70 @@ from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclaration
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import ARCH22_TOPK_LIMIT
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.operators import OpSpec
 
 IMPLEMENTATION = 'ascend_sparse_mla_metadata'
 
 
-def before_forward(ops: list[OpSpec], ready: str) -> list[OpSpec]:
-    """The runner builds metadata groups before entering layer execution."""
-    calls = [op for op in ops if op.execution.lowering.metadata_schedule.text_or('') == 'pre_forward']
+def before_forward_logical(nodes: Sequence[LogicalOpNode], ready: str) -> tuple[LogicalOpNode, ...]:
+    """Hoist ``pre_forward`` metadata groups ahead of layer execution on pure SSA nodes."""
+    calls = [node for node in nodes if node.execution.lowering.metadata_schedule.text_or('') == 'pre_forward']
     if not calls:
-        return ops
-    ids = {op.op_id for op in calls}
-    publications = tuple(op.op_id for op in calls
-                         if op.execution.memory.metadata_buffer_publication.value_or(False))
-    prepared = [replace(op, deps=(ready,)) if op.recipe == IMPLEMENTATION else op
-                for op in calls]
-    def with_publications(op: OpSpec) -> OpSpec:
-        dependencies: dict[str, None] = dict.fromkeys((*op.deps, *publications))
-        return replace(op, deps=tuple(dependencies))
+        return tuple(nodes)
+    ids = {node.op_id for node in calls}
+    publications = tuple(
+        node.op_id for node in calls
+        if node.execution.memory.metadata_buffer_publication.value_or(False)
+    )
+    prepared = [
+        replace(node, data_deps=(ready,))
+        if node.execution.lowering.implementation == Slot.of(IMPLEMENTATION)
+        else node
+        for node in calls
+    ]
+
+    def with_publications(node: LogicalOpNode) -> LogicalOpNode:
+        dependencies: dict[str, None] = dict.fromkeys((*node.data_deps, *publications))
+        return replace(node, data_deps=tuple(dependencies))
 
     rest = [
-        with_publications(op) if ready in op.deps else op
-        for op in ops if op.op_id not in ids
+        with_publications(node) if ready in node.data_deps else node
+        for node in nodes if node.op_id not in ids
     ]
-    return [*prepared, *rest]
+    return (*prepared, *rest)
 
 
 def strip_case(model: ModelSpec, runtime: Software) -> tuple[ModelSpec, Software]:
-    """Remove derived sparse_kv_offload metadata when unselected on case reuse."""
+    """Remove derived sparse_kv_offload declarations when unselected on case reuse."""
     memory_cfg = dict(runtime.memory)
-    runtime_meta: list[tuple[str, JsonValue]] = []
-    for key, value in runtime.metadata:
-        if key == "sparse_kv_offload_base_page_groups":
-            memory_cfg["cache_page_groups"] = value
-        elif key != "sparse_kv_offload":
-            runtime_meta.append((key, value))
-    model_meta = tuple((k, v) for k, v in model.metadata if k != "sparse_kv_offload")
-    return replace(model, metadata=model_meta), replace(runtime, memory=memory_cfg, metadata=tuple(runtime_meta))
+    overrides = runtime.execution_overrides
+    if overrides.sparse_kv_offload_base_page_groups.present:
+        memory_cfg["cache_page_groups"] = [
+            group.to_wire_dict() for group in overrides.sparse_kv_offload_base_page_groups.value
+        ]
+    clean_model = replace(
+        model,
+        cache_policy=replace(
+            model.cache_policy,
+            sparse_kv_offload=False,
+            sparse_kv_offload_base_page_groups=EMPTY_SLOT,
+        ),
+    )
+    clean_runtime = replace(
+        runtime,
+        memory=memory_cfg,
+        execution_overrides=replace(
+            overrides,
+            sparse_kv_offload=False,
+            sparse_kv_offload_budget=EMPTY_SLOT,
+            sparse_kv_offload_base_page_groups=EMPTY_SLOT,
+        ),
+    )
+    return clean_model, clean_runtime
 
 
 def is_block_msa_indexer(plan: LayerPlan | None) -> bool:
@@ -282,16 +306,7 @@ _CAUSAL_MASK_MODE = 3
 BF16_V2_WEIGHT_DTYPES = frozenset({"fp32", "bf16", "fp16"})
 
 
-QUERY_TILE_ROWS = 16
-
-
-SCORE_ELEMENT_BYTES = int(dtype_bytes("fp32"))
-
-
 INDEX_ELEMENT_BYTES = int(dtype_bytes("int32"))
-
-
-LOCAL_LIST_ELEMENT_BYTES = SCORE_ELEMENT_BYTES + INDEX_ELEMENT_BYTES
 
 
 _WEIGHTED_REDUCTION_OPS_PER_HEAD = 3
@@ -328,9 +343,6 @@ def _compressed_rows(query_rows: int, context: int, compression: int) -> int:
 
 def _physical_key_pages(compressed_rows: int, key_rows_per_page: int) -> int:
     return _ceil_div(compressed_rows, key_rows_per_page)
-
-
-_DEFAULT_COMPRESSION = 4
 
 
 def causal_pairs(query_rows: int, context: int, compression: int = _DEFAULT_COMPRESSION) -> int:
@@ -388,10 +400,19 @@ def _topk_comparisons(
     return pairs * kv_heads * math.log2(topk)
 
 
-_DEFAULT_HEAD_DIM = 128
+def _logical_role(phase: str) -> LogicalRole:
+    if phase == "draft_prefill":
+        return "draft"
+    if phase == "denoise_step":
+        return "denoise"
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
-def make_bf16_lightning_op(
+def make_bf16_lightning_node_logical(
     *, query_rows: int | None = None, context: int | None = None,
     op_id: str = "lightning_indexer", deps: Iterable[str] = (),
     stage: int = 0, layer: int = 0, requests: Iterable[str] = (),
@@ -404,14 +425,8 @@ def make_bf16_lightning_op(
     block_table_columns: int | None = None, cache_owner: int = 0,
     l2_capacity_bytes: int | None = None, exchange_grant: str | dict[str, JsonValue | None] | None = None,
     binding_revision: str = "unknown", runtime_version: str = "unknown",
-) -> OpSpec:
-    """One or more contiguous causal spans with an explicit native geometry.
-
-    Disjoint PCP spans need separate calls because each call rereads its own
-    metadata and key range.  The caller supplies an observed binding/runtime
-    identity explicitly; the analytical operator also works with unknown or
-    different binary identity.
-    """
+) -> LogicalOpNode:
+    """Emit one BF16 LightningIndexerV2 pure SSA ``LogicalOpNode`` with typed contracts."""
     spans = _gather_spans(query_rows, context, query_lengths, context_lengths)
     for name, value in (("heads", heads), ("head_dim", head_dim),
                         ("topk", topk), ("page_size", page_size),
@@ -447,8 +462,6 @@ def make_bf16_lightning_op(
     pairs = sum(causal_pairs(q, c, compression) for q, c in spans)
     compressed_rows = tuple(_compressed_rows(q, c, compression) for q, c in spans)
     key_rows = sum(compressed_rows)
-    # ``page_size`` is key rows per physical compressed-K page, not logical
-    # (uncompressed) tokens.  The caller's token page relation is separate.
     key_pages = tuple(_physical_key_pages(count, page_size)
                       for count in compressed_rows)
     required_columns = max(key_pages)
@@ -459,19 +472,15 @@ def make_bf16_lightning_op(
         if columns < required_columns:
             raise ModelingError("bf16_lightning_indexer_block_table_too_short")
     batch = len(spans)
-    # Keep native payload and logical arithmetic distinct.  HBM is the unique
-    # external tensor payload; native query-tile reloads and local-list
-    # exchange are added by the executable plan from declared mechanisms.
     query_bytes = rows * heads * head_dim * dtype_bytes("bf16")
     key_bytes = key_rows * kv_heads * head_dim * dtype_bytes("bf16")
     weight_bytes = rows * heads * dtype_bytes(weight_dtype)
-    # Each request supplies two int32 lengths and one block table row.
     metadata_bytes = batch * (2 + columns) * INDEX_ELEMENT_BYTES
     output_bytes = rows * kv_heads * topk * INDEX_ELEMENT_BYTES
     weighted_ops = _weighted_vector_ops(pairs, heads, kv_heads)
     comparison_ops = _topk_comparisons(pairs, topk, kv_heads, spans, compression)
     sentinel = _sentinel_elements(spans, compression, topk, kv_heads)
-    vector_ops = weighted_ops + comparison_ops + sentinel
+    total_vec_ops = weighted_ops + comparison_ops + sentinel
     read_bytes = query_bytes + key_bytes + weight_bytes + metadata_bytes
     qk_flops = 2 * pairs * heads * head_dim
     shape = (rows, heads, head_dim)
@@ -513,20 +522,28 @@ def make_bf16_lightning_op(
             columns=Slot.of(columns), index_width=Slot.of(head_dim),
         )),
         lightning_indexer_work=Slot.of(ResourceWorkTerms(
-            aic_flops=(("bf16", qk_flops),), aiv_ops=float(vector_ops), hbm_read_bytes=read_bytes,
+            aic_flops=(("bf16", qk_flops),), aiv_ops=float(total_vec_ops), hbm_read_bytes=read_bytes,
             hbm_write_bytes=output_bytes, mte2_aic_bytes=query_bytes + key_bytes,
             mte2_aiv_bytes=weight_bytes + metadata_bytes, mte3_bytes=output_bytes,
         )),
     )
-    return OpSpec(
-        op_id=op_id, family="lightning_indexer", phase=phase, stage=stage,
-        layer=layer, requests=tuple(requests), deps=tuple(deps), stream=stream,
-        semantic_shape=shape, local_shape=shape, padded_shape=shape,
-        launch_shape=shape, flops=qk_flops, matrix_flops_typed=(DTypeFlops(DTypeCode.BF16, qk_flops),),
-        hbm_bytes=read_bytes + output_bytes, mte2_bytes=read_bytes,
-        mte3_bytes=output_bytes, vector_ops=vector_ops,
-        recipe=BF16_V2_RECIPE, dtype="bf16", layout="TND/PA_BBND", precision_abi=EMPTY_SLOT,
-        source_boundary="kernel", coverage="bf16_li_mechanism_program",
+    role = _logical_role(phase)
+    idx_builder = LogicalGraphBuilder(
+        layer_idx=layer, role=role, stage=stage, requests=tuple(requests),
+    )
+    q_val = idx_builder.input("query", shape, DTypeCode.BF16)
+    k_val = idx_builder.input("key", (sum(key_pages), page_size, kv_heads, head_dim), DTypeCode.BF16)
+    w_val = idx_builder.input("weights", (rows, heads), parse_dtype_code(weight_dtype))
+    idx_builder.sparse_indexer(
+        q_val, k_val, kind="lightning_indexer", spec=kernel, output_dtype=Slot.of(DTypeCode.INT32),
+        native_call=Slot.of(native_call), extra_inputs=((PortName("weights"), w_val),),
+        name=op_id, stream=stream,
+    )
+    (emitted,) = idx_builder.emit_logical_nodes()
+    return replace(
+        emitted,
+        data_deps=tuple(deps),
+        source_boundary="kernel",
         ports=OpPortContract(
             layout_query=Slot.of("TND"), layout_key=Slot.of("PA_BBND"),
             native_tensor_view=Slot.of(query_port), tensor_inputs=native_call.inputs,
@@ -550,7 +567,4 @@ def make_bf16_lightning_op(
             )),
         ),
         provenance=evidence,
-        notes=("Native scan and TopK only; metadata generation/fills/packing outside",
-               "Query-tile key reload and local-list exchange are modeled plan phases",
-               "HBM keeps the unique payload; reload/exchange are on-chip or workspace traffic"),
     )

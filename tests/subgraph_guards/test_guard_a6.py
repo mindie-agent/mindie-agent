@@ -16,7 +16,6 @@ from math import isclose
 from mindie_agent import sim
 from mindie_agent.sim.catalog.ops import packed_weight_bytes
 from mindie_agent.sim.compose import resolve_case_contracts
-from mindie_agent.sim.optimization.dual_bound import compute_global_compulsory_lower_bound_ns
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.frontend.moe_transport_config import _transport_format
 from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
@@ -27,15 +26,10 @@ from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
 from mindie_agent.sim.prediction.network.capacity_window import capacity_window
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives import load_primitives, load_tilelang_calibration
-from mindie_agent.sim.rewrite.apply import resolve_scenario
-from mindie_agent.sim.schema.scenario import resolve_layer_geometry
+from mindie_agent.sim.public import sdk
+from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.stacks.vllm_ascend.speculative import draft_invocation_count_for_method
-from mindie_agent.sim.templates.dsl_catalog import (
-    FLASH_KDA,
-    build_flash_kda_problem_from_region,
-    describe_dsl_kernel,
-)
 
 DT = "Ascend950DT_9582"
 DT_TILELANG = "Ascend950DT_tilelang"
@@ -362,21 +356,6 @@ def test_a6_tilelang_and_native_fp8():
     assert KV_QUANT_ROW_BYTES[KV_QUANT_FP8] == 576 + 32
 
 
-def test_a6_tilelang_flash_kda_template():
-    case = sim.compose_case(K31_MX, DT, tp=8, ep=1, layers=1, sp=False,
-                            graph_capture_mode="none", prompt_tokens=128, output_tokens=1, concurrency=1)
-    request = StepRequest(phase="prefill", tokens=128, scope="body")
-    scenario = resolve_scenario(case, request)
-    region = next(region for region in scenario.semantic_regions if region.kind == "linear_attention")
-    geometry = resolve_layer_geometry(scenario.case.model, scenario.case.runtime.parallel, 0)
-    problem = build_flash_kda_problem_from_region(
-        region, geometry, scenario.runtime_quant_plan, request,
-        {op.op_id: op for op in scenario.atomic_ops[0].ops},
-    )
-    assert (problem.lengths, problem.value_heads, problem.query_heads) == ((128,), 12, 12)
-    kernel, _ = describe_dsl_kernel(FLASH_KDA, problem, scenario.datapath)
-    assert kernel.kernel_id == "dsl.flash_kda.persistent" and kernel.tile_shape == (64, 64, 128)
-    assert (kernel.aic_budget, kernel.aiv_budget) == (32, 64) and kernel.workspace_bytes_total > 0
 
 
 def test_a6_speculative_serving_commit_width():
@@ -442,14 +421,14 @@ def test_a6_wave2_kda_and_wave3_grouped_matmul_conservation():
     assert all(op.recipe != "vllm_ascend_recurrent_kda_arch35" for op in scans), "q=9 entered q<=8 kernel"
 
 
-def test_a6_heldout_a3_decode_certified_lower_bound():
+def test_a6_heldout_a3_decode_resource_lower_bound():
     sku = ARCH22[1]
     case = sim.compose_case(K3_W4, sku, tp=8, ep=8, layers=4, sp=False,
                             prompt_tokens=196608, output_tokens=384, concurrency=1)
     primitives = load_primitives(sku, require_calibrated=True)
     request = StepRequest(phase="decode", context=196608, scope="body")
-    scenario = resolve_scenario(case, request, primitive_table=primitives)
-    bound_ns = compute_global_compulsory_lower_bound_ns(scenario, primitive_table=primitives)
+    report = sdk.evaluate_modeling(case, request, primitive_table=primitives)
+    bound_ns = report.bounds.l_hw_global_ns
     measured_ms = 11.168130059015645  # kimik3_4l_tp8_ep8_decode_192k_c1 device step metric
     assert 0 < bound_ns <= measured_ms * 1e6, (bound_ns, measured_ms)
 
@@ -459,11 +438,12 @@ def test_a6_uneven_dp_pod_certifies_local_tp_and_global_ep():
                             prompt_tokens=65536, output_tokens=1, concurrency=1)
     primitives = load_primitives(DT, require_calibrated=True)
     request = StepRequest(phase="decode", context=65536, sequences=(1, 0, 0, 0), scope="body")
-    scenario = resolve_scenario(case, request, primitive_table=primitives)
-    assert len(scenario.atomic_ops) == 4
-    local_tp_owners = {entry.replica for entry in scenario.atomic_ops
-                       if any(op.op_id == "s0.l1.shared.tp" for op in entry.ops)}
+    report = sdk.evaluate_modeling(case, request, primitive_table=primitives)
+    _, _, graph, _ = compile_origin_step(sim.parse_case(case), request, primitive_table=primitives)
+    assert len(graph.nodes_by_rank) == 4
+    local_tp_owners = {replica for replica, nodes in graph.nodes_by_rank
+                       if any(op.op_id == "s0.l1.shared.tp" for op in nodes)}
     assert local_tp_owners == {0}, local_tp_owners
-    bound_ns = compute_global_compulsory_lower_bound_ns(scenario, primitive_table=primitives)
+    bound_ns = report.bounds.l_hw_global_ns
     # Four-layer prefix on the same topology. The archived base workload runs all 93 layers.
     assert 0 < bound_ns <= 35.735e6, bound_ns

@@ -12,7 +12,7 @@
 
 [Role]
   Turn extracted profile facts into one complete ``mindie-sim`` Case through
-  ``mindie_sim.public.compose_case`` and attach the measured-profile metadata.
+  ``mindie_sim.public.compose_case`` and attach the measured-profile provenance.
 
 [Invariants]
   * Construction precedence is explicit model override, supplied sim model,
@@ -56,6 +56,9 @@ from ..sources.profiler_configs import DEFAULT_SIM_BRIDGE_POLICY, SimBridgeBottl
 from .sim_bridge_catalog import (
     _JSON_NAMES,
     _PARALLEL_AXES,
+    _RUN_DECLARATIONS,
+    JsonObject,
+    JsonValue,
     _attach_metadata,
     _case_request_gaps,
     _checkpoint_source,
@@ -77,6 +80,7 @@ from .sim_bridge_catalog import (
     _resolve_hw_spec,
     _runtime_bool,
     _strip_timings,
+    _validate_export_admission,
     resolve_sim_model_key,
 )
 
@@ -1211,8 +1215,11 @@ def _full_explicit_case(value: Any) -> bool:
         and not _case_request_gaps(value)
     )
 
-def _bundle_from_mapping(payload: Mapping[str, Any], path: Path | None) -> dict[str, Any]:
+def _bundle_from_mapping(
+    payload: Mapping[str, Any], path: Path | None, *, diagnostic: bool = False,
+) -> dict[str, Any]:
     _require_measured_lineage(payload)
+    _validate_export_admission(payload, diagnostic=diagnostic)
     bundle = _empty_bundle(path.parent if path is not None else None)
     bundle["source_path"] = str(path) if path is not None else None
     if supplied := _native_timing_path(payload, predicted_only=True):
@@ -1224,8 +1231,9 @@ def _bundle_from_mapping(payload: Mapping[str, Any], path: Path | None) -> dict[
         if hardware is None:
             raise ProfilerUsageError("sim_case_incomplete:machine.hardware")
         _resolve_hw_spec(hardware, strict=True)
-    for key in ("run_meta", "benchmark_summary", "client_cell", "capture", "provenance"):
+    for key in _RUN_DECLARATIONS:
         if isinstance(data.get(key), Mapping):
+            _validate_export_admission(data[key], diagnostic=diagnostic)
             bundle["json"][key] = dict(data[key])
     cfg = data.get("model_config") or data.get("config")
     if isinstance(cfg, Mapping):
@@ -1283,9 +1291,15 @@ def _bundle_from_mapping(payload: Mapping[str, Any], path: Path | None) -> dict[
 def _require_measured_lineage(document: Mapping[str, Any]) -> None:
     from ..sources.camodel import declares_simulated_trace
 
-    runtime = _mapping(_mapping(document.get("runtime")).get("metadata"))
-    for facts in (document, _mapping(document.get("scene")), _mapping(document.get("evidence")),
-                  runtime, _mapping(runtime.get("observed_profile"))):
+    runtime_doc = _mapping(document.get("runtime"))
+    provenance = _mapping(runtime_doc.get("profiler_provenance"))
+    # JSON wire input for Software.from_mapping: inspect wire runtime["metadata"] for simulated markers.
+    legacy_meta = _mapping(runtime_doc.get("metadata"))
+    for facts in (
+        document, _mapping(document.get("scene")), _mapping(document.get("evidence")),
+        provenance, _mapping(provenance.get("observed_profile")),
+        legacy_meta, _mapping(legacy_meta.get("observed_profile")),
+    ):
         if declares_simulated_trace(facts):
             raise ProfilerUsageError("simulated trace cannot be exported as measured hardware evidence")
 
@@ -1410,7 +1424,7 @@ def _declare_step(facts: Mapping[str, Any]) -> _ProfileStep | None:
 def _profile_step_gaps(facts: Mapping[str, Any]) -> list[str]:
     step = _mapping(facts.get("profile_step"))
     if not step:
-        return ["runtime.metadata.profile_step"]
+        return ["runtime.profiler_provenance.profile_step"]
     candidates = step.get("steps", (step,))
     if not isinstance(candidates, (list, tuple)) or not candidates:
         raise ProfilerUsageError("profile_step.steps must be a nonempty array")
@@ -1421,10 +1435,10 @@ def _profile_step_gaps(facts: Mapping[str, Any]) -> list[str]:
         sequences = candidate.get("sequences") or ()
         assignment = _mapping(candidate.get("replica_assignment"))
         if {row["request_id"] for row in sequences} != assignment.keys():
-            gaps.append("runtime.metadata.profile_step.replica_assignment")
+            gaps.append("runtime.profiler_provenance.profile_step.replica_assignment")
         if (candidate.get("phase") == "prefill" and facts.get("image_size") is not None
                 and candidate.get("media_tokens_per_sequence") is None):
-            gaps.append("runtime.metadata.profile_step.processor_grid_or_media_tokens")
+            gaps.append("runtime.profiler_provenance.profile_step.processor_grid_or_media_tokens")
     return list(dict.fromkeys(gaps))
 
 
@@ -1589,6 +1603,49 @@ def _compact_draft(draft: Mapping[str, Any]) -> dict[str, Any]:
     ]}
 
 
+def _optional_dict(container: Mapping[str, JsonValue] | None, key: str) -> JsonObject | None:
+    if container is None:
+        return None
+    value = container.get(key)
+    return value if isinstance(value, dict) else None
+
+
+def _compact_index_cache_page_geometry(geometry: JsonObject) -> None:
+    default_mgr = geometry.get("manager_block_size")
+    default_kbs = geometry.get("default_kernel_block_size")
+    default_ppm = geometry.get("pages_per_manager_block")
+    default_row = {
+        "manager_block_size": default_mgr,
+        "kernel_block_size": default_kbs,
+        "pages_per_manager_block": default_ppm,
+    }
+    layers = geometry.get("layers")
+    if isinstance(layers, dict):
+        geometry["layers"] = {key: row for key, row in layers.items() if row != default_row}
+    elif isinstance(layers, list):
+        geometry["layers"] = [
+            row for row in layers
+            if not (
+                isinstance(row, Mapping)
+                and row.get("manager_block_size") == default_mgr
+                and row.get("kernel_block_size") == default_kbs
+                and row.get("pages_per_manager_block") == default_ppm
+            )
+        ]
+
+
+def _set_spine_field_origin(container: JsonObject, field_name: str, origin: str) -> None:
+    origins = container.get("field_origins")
+    if isinstance(origins, dict):
+        origins[field_name] = origin
+    elif isinstance(origins, list):
+        for row in origins:
+            if isinstance(row, dict) and row.get("field_name") == field_name:
+                row["origin"] = origin
+                return
+        origins.append({"field_name": field_name, "origin": origin})
+
+
 def _build_case(
     facts: Mapping[str, Any], observed: Mapping[str, Any], applied: Sequence[str],
 ) -> dict[str, Any]:
@@ -1631,15 +1688,16 @@ def _build_case(
         dvfs = provenance[0]
         if isinstance(dvfs, DvfsEvidence) and dvfs.status == "observed" and dvfs.observed_aicore_freq_mhz is not None:
             cleaned["machine"]["observed_aicore_freq_mhz"] = dvfs.observed_aicore_freq_mhz
-    cleaned["runtime"].get("metadata", {}).pop("feature_track_report", None)
-    geometry = cleaned["runtime"].get("metadata", {}).get("index_cache_page_geometry")
-    if geometry is not None:
-        default = {
-            "manager_block_size": geometry["manager_block_size"],
-            "kernel_block_size": geometry["default_kernel_block_size"],
-            "pages_per_manager_block": geometry["pages_per_manager_block"],
-        }
-        geometry["layers"] = {key: row for key, row in geometry["layers"].items() if row != default}
+    runtime = cleaned["runtime"]
+    if (stack_ctx := _optional_dict(runtime, "stack_context")) is not None:
+        stack_ctx.pop("feature_track_report", None)
+    if (typed_geom := _optional_dict(_optional_dict(runtime, "execution_overrides"), "index_cache_page_geometry")) is not None:
+        _compact_index_cache_page_geometry(typed_geom)
+    # JSON wire input for Software.from_mapping: strip/compact composed wire metadata fields.
+    if (legacy_meta := _optional_dict(runtime, "metadata")) is not None:
+        legacy_meta.pop("feature_track_report", None)
+        if (legacy_geom := _optional_dict(legacy_meta, "index_cache_page_geometry")) is not None:
+            _compact_index_cache_page_geometry(legacy_geom)
     cleaned["workload"] = {
         "requests": [{key: value for key, value in item.items() if key != "arrival_ms"}
                      for item in cleaned["workload"]["requests"]]}
@@ -1654,17 +1712,31 @@ def _build_case(
         if key in explicit_runtime:
             cleaned["runtime"][key] = explicit_runtime[key]
     compilation = _mapping(facts.get("capture_compilation"))
-    runtime = cleaned["runtime"]
-    metadata = runtime["metadata"]
-    contract = metadata["single_spine"]["contract_inputs"]
-    options = contract["requested_options"]
+    spine_targets: list[tuple[JsonObject, JsonObject]] = []
+    if ((typed_spine := _optional_dict(runtime, "spine_contract")) is not None
+            and (typed_opts := _optional_dict(typed_spine, "requested_options")) is not None):
+        spine_targets.append((typed_spine, typed_opts))
+    # JSON wire input for Software.from_mapping: update composed wire single_spine options.
+    legacy_meta = _optional_dict(runtime, "metadata")
+    legacy_contract = _optional_dict(_optional_dict(legacy_meta, "single_spine"), "contract_inputs")
+    if legacy_contract is not None and (legacy_opts := _optional_dict(legacy_contract, "requested_options")) is not None:
+        spine_targets.append((legacy_contract, legacy_opts))
     if "enable_prefix_caching" in facts:
-        contract["field_origins"]["enable_prefix_caching"] = facts["runtime_origins"]["enable_prefix_caching"]
+        prefix_origin = str(facts["runtime_origins"]["enable_prefix_caching"])
+        for contract_node, _ in spine_targets:
+            _set_spine_field_origin(contract_node, "enable_prefix_caching", prefix_origin)
     if expansion != "unspecified":
-        options["hccl_op_expansion_mode"] = expansion
-        contract["field_origins"]["hccl_op_expansion_mode"] = "cli_override"
-        metadata.pop("shipping_collective_policy", None)
-        metadata.get("execution_policy", {}).pop("shipping_collective_policy", None)
+        for contract_node, options_node in spine_targets:
+            options_node["hccl_op_expansion_mode"] = expansion
+            _set_spine_field_origin(contract_node, "hccl_op_expansion_mode", "cli_override")
+        if (shard_ov := _optional_dict(runtime, "sharding_overrides")) is not None:
+            shard_ov.pop("shipping_collective_policy", None)
+        if (exec_pol := _optional_dict(_optional_dict(runtime, "execution_overrides"), "execution_policy")) is not None:
+            exec_pol.pop("shipping_collective_policy", None)
+        if legacy_meta is not None:
+            legacy_meta.pop("shipping_collective_policy", None)
+            if (legacy_pol := _optional_dict(legacy_meta, "execution_policy")) is not None:
+                legacy_pol.pop("shipping_collective_policy", None)
     graph_mode = _first_string(compilation.get("cudagraph_mode"), facts.get("capture_graph_mode"))
     mode = graph_mode.upper() if graph_mode else ""
     if mode == "FULL_DECODE_ONLY":
@@ -1672,11 +1744,18 @@ def _build_case(
     families = {"FULL": "full", "DECODE_ONLY_GRAPH_CAPTURE": "full",
                 "PIECEWISE": "piecewise", "FULL_AND_PIECEWISE": "full_and_piecewise"}
     if mode in families and families[mode] == facts["graph_capture_mode"]:
-        metadata["captured_execution_mode"] = mode
+        if (stack_ctx := _optional_dict(runtime, "stack_context")) is not None:
+            stack_ctx["captured_execution_mode"] = mode
+        if legacy_meta is not None:
+            legacy_meta["captured_execution_mode"] = mode
         config = runtime.setdefault("compilation_config", {})
-        config["cudagraph_mode"] = options["cudagraph_mode"] = mode
+        config["cudagraph_mode"] = mode
+        for _, options_node in spine_targets:
+            options_node["cudagraph_mode"] = mode
         if sizes := compilation.get("cudagraph_capture_sizes"):
-            config["cudagraph_capture_sizes"] = options["cudagraph_capture_sizes"] = sizes
+            config["cudagraph_capture_sizes"] = sizes
+            for _, options_node in spine_targets:
+                options_node["cudagraph_capture_sizes"] = sizes
             if mode in {"FULL", "DECODE_ONLY_GRAPH_CAPTURE", "FULL_AND_PIECEWISE"}:
                 runtime["graph_capture_keys"] = sizes
             if mode in {"PIECEWISE", "FULL_AND_PIECEWISE"}:
@@ -1689,13 +1768,27 @@ def _build_case(
     trace = _mapping(facts.get("trace_facts"))
     if (trace.get("kv_cache_write") == "bf16_row_scatter"
             and cleaned["model"].get("kv_dtype") == "bf16"):
-        metadata = cleaned["runtime"]["metadata"]
         # An observed scatter writes native BF16 rows. The optional MLA
         # compression epilog has a packed cache ABI and cannot bind these rows.
-        metadata.setdefault("execution_policy", {})["automatic_optional_fusions"] = False
-        metadata["profiler_provenance"]["runtime_origins"]["execution_policy.automatic_optional_fusions"] = {
-            "source": "trace:bf16_row_scatter",
-        }
+        if (exec_ov := _optional_dict(runtime, "execution_overrides")) is not None:
+            trace_exec_pol = exec_ov.setdefault("execution_policy", {})
+            if isinstance(trace_exec_pol, dict):
+                trace_exec_pol["automatic_optional_fusions"] = False
+        if (typed_prov := _optional_dict(runtime, "profiler_provenance")) is not None:
+            typed_origins = typed_prov.setdefault("runtime_origins", {})
+            if isinstance(typed_origins, dict):
+                typed_origins["execution_policy.automatic_optional_fusions"] = {
+                    "source": "trace:bf16_row_scatter",
+                }
+        # JSON wire input for Software.from_mapping: record trace override on exported wire metadata.
+        if (legacy_meta := _optional_dict(runtime, "metadata")) is not None:
+            legacy_exec_pol = legacy_meta.setdefault("execution_policy", {})
+            if isinstance(legacy_exec_pol, dict):
+                legacy_exec_pol["automatic_optional_fusions"] = False
+            if (legacy_origins := _optional_dict(_optional_dict(legacy_meta, "profiler_provenance"), "runtime_origins")) is not None:
+                legacy_origins["execution_policy.automatic_optional_fusions"] = {
+                    "source": "trace:bf16_row_scatter",
+                }
     return cleaned
 
 

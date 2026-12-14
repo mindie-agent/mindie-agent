@@ -28,24 +28,21 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     MatrixEpilogueContract,
-    TensorGeometry,
-    TensorLayoutDeclaration,
 )
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import (
-    MatrixExecutionDeclaration,
     MatrixTilingDeclaration,
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Allocation
+from mindie_agent.sim.prediction.fusion_regions import node_matrix_shape, node_primary_dtype
 from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan, PlannedRecipe, Work
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import (
     IMPLEMENTATION_ID,
@@ -59,9 +56,9 @@ from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.program.pipeline import PipelineProgram
 from mindie_agent.sim.prediction.program.refill import RefillPipeline
 from mindie_agent.sim.prediction.program.stages import KernelProgram, ParallelProgram, Stage
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
 
 from .matrix_replay import MatrixReplayRecipe
 
@@ -70,6 +67,23 @@ if TYPE_CHECKING:
         def __call__(self, work: Work, /, *, kernel: str) -> RecipeContext: ...
 
 TARGET_BACKEND: Literal["ascend"] = "ascend"
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case ("prefill" | "decode" | "mixed" | "denoise"
+              | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"):
+            return phase
+        case "primitive":
+            return "decode"
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 API = "torch_npu.npu_grouped_matmul"
 PRODUCER_PATH = "capture://calibration/qwen35-grouped/probe_grouped_graph.py"
 PRODUCER_SHA256 = "e04e38ccf8a6f27be886ad7db9856fa97491c1cf9d41bd11cf3efa170edb8e5a"
@@ -241,7 +255,7 @@ GroupedCallbackValue: TypeAlias = (
 @dataclass(frozen=True, slots=True)
 class GroupedCallback:
     spec: GroupedCallbackSpec
-    ops: tuple[OpSpec, ...]
+    ops: tuple[LogicalOpNode, ...]
     recipes: Mapping[str, Recipe | PlannedRecipe]
     ledger: dict[str, GroupedCallbackValue]
     limitations: tuple[str, ...]
@@ -404,109 +418,128 @@ def _ledger(spec: GroupedCallbackSpec, geometry: dict[str, int | tuple[int, ...]
     }
 
 
-def build_quantized_grouped_call(arguments: Mapping[str, GroupedCallbackValue]) -> GroupedCallback:
-    """Build the one-boundary callback for the retained INT8/FRACTAL_NZ branch."""
+def build_quantized_grouped_call_logical(
+    arguments: Mapping[str, GroupedCallbackValue],
+) -> tuple[GroupedCallbackSpec, tuple[LogicalOpNode, ...]]:
+    """Build the pure SSA ``LogicalOpNode`` for the retained INT8/FRACTAL_NZ branch."""
     spec = _parse_arguments(arguments)
-    geometry = _geometry(spec)
     rows, cols = spec.rows, spec.n
     weight_shape = (spec.experts, spec.k, cols)
     scale_bytes = spec.groups * cols * FP32_BYTES
     activation_bytes = rows * FP32_BYTES
     weight_bytes = spec.groups * spec.k * cols * INT8_BYTES + scale_bytes
     count_bytes = spec.experts * INT64_BYTES
-    op = OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id="grouped_matmul",
-        family="grouped_gemm",
-        phase=spec.phase,
-        stage=0,
-        layer=0,
-        requests=(),
-        semantic_shape=(spec.rows, spec.n, spec.k),
-        local_shape=(spec.rows, spec.n, spec.k),
-        padded_shape=(spec.rows, spec.n, spec.k),
-        launch_shape=(spec.rows, spec.n, spec.k),
-        flops=2 * rows * cols * spec.k,
-        hbm_bytes=rows * spec.k + activation_bytes + weight_bytes + count_bytes + rows * cols * BF16_BYTES,
-        mte2_bytes=rows * spec.k + activation_bytes + weight_bytes,
-        mte3_bytes=rows * cols * BF16_BYTES,
-        vector_ops=_EPILOGUE_VECTOR_OPS_PER_OUTPUT * spec.rows * spec.n,
-        deps=(),
-        recipe=RECIPE_NAME,
-        coverage="analytic_tensor_dataflow",
-        quant=OpQuantContract(
-            activation_format=Slot.of(DTypeCode.INT8), weight_format=Slot.of(op_enums.parse_numeric_format(spec.weight_dtype)),
-            weight_layout=Slot.of(op_enums.parse_tensor_layout(NZ_LAYOUT)), output_format=Slot.of(op_enums.parse_numeric_format(spec.output_dtype)),
-            compute_format=Slot.of(op_enums.parse_numeric_format(spec.x_dtype)), accum_dtype=Slot.of(DTypeCode.INT32),
+    epilogue = MatrixEpilogueContract(
+        activation_bytes, scale_bytes, _EPILOGUE_VECTOR_OPS_PER_OUTPUT,
+    )
+    builder = LogicalGraphBuilder(
+        layer_idx=0, role=_ssa_role(spec.phase), stage=0, requests=(),
+    )
+    x_val = builder.input("x", (rows, spec.k), DTypeCode.INT8)
+    builder.grouped_matmul(
+        x_val, weight_shape=weight_shape, group_rows=spec.expert_rows, transpose_b=False,
+        weight_storage_shape=Slot.of(spec.nz_storage_shape), weight_layout=NZ_LAYOUT,
+        group_list_encoding="count",
+        output_dtype=Slot.of(parse_dtype_code(spec.output_dtype)),
+        weight_dtype=Slot.of(parse_dtype_code(spec.weight_dtype)),
+        compute_dtype=Slot.of(parse_dtype_code(spec.x_dtype)),
+        accum_dtype=DTypeCode.INT32, epilogue=Slot.of(epilogue), tile_alignment=1,
+        name="grouped_matmul",
+    )
+    (emitted,) = builder.emit_logical_nodes(stage=0, requests=())
+    node = replace(
+        emitted,
+        quant=replace(
+            emitted.quant,
+            output_format=Slot.of(op_enums.parse_numeric_format(spec.output_dtype)),
             activation_scale_format=Slot.of(op_enums.parse_scale_format(spec.per_token_scale_dtype)),
-            activation_scale_bytes=Slot.of(float(activation_bytes)), activation_scale_shape=Slot.of((rows,)),
-            weight_scale_format=Slot.of(op_enums.parse_scale_format(spec.scale_dtype)), weight_scale_shape=Slot.of((spec.experts, cols)),
+            activation_scale_bytes=Slot.of(float(activation_bytes)),
+            activation_scale_shape=Slot.of((rows,)),
+            weight_scale_format=Slot.of(op_enums.parse_scale_format(spec.scale_dtype)),
+            weight_scale_shape=Slot.of((spec.experts, cols)),
             packed_weight_bytes=Slot.of(weight_bytes),
-            matrix_epilogue=Slot.of(MatrixEpilogueContract(
-                activation_bytes, scale_bytes, _EPILOGUE_VECTOR_OPS_PER_OUTPUT,
-            )),
         ),
-        ports=OpPortContract(
-            output_shape=Slot.of((rows, cols)), tensor_inputs=(
-                TensorGeometry(
-                    PortName("weight"), dtype=Slot.of(DTypeCode.INT8), shape=Slot.of(weight_shape),
-                    layout=Slot.of(TensorLayoutDeclaration(
-                        shape=Slot.of(weight_shape), storage_shape=Slot.of(spec.nz_storage_shape), format=NZ_LAYOUT,
-                    )),
-                ),
-            ),
-        ),
-        execution=OpExecutionContract(
-            lowering=OpLoweringContract(
-                api=Slot.of(API), program_kind=Slot.of("matmul"), matrix_groups=Slot.of(spec.groups),
+        execution=replace(
+            emitted.execution,
+            lowering=replace(
+                emitted.execution.lowering,
+                api=Slot.of(API),
                 source=Slot.of(DeclarationSource("capture_producer", path=PRODUCER_PATH, sha256=PRODUCER_SHA256)),
             ),
-            matrix=Slot.of(MatrixExecutionDeclaration(
-                variant=Slot.of("grouped_gemm"), expert_rows=Slot.of(spec.expert_rows),
-                group_list_values=Slot.of(spec.expert_rows),
-                grouped=Slot.of(GroupedMatrixParams(
-                    group_rows=spec.expert_rows, group_list=spec.expert_rows,
-                    group_list_type="count", allocated_rows=rows,
-                )),
-            )),
             operands=Slot.of(OperandExecutionDeclaration(
-                group_list_dtype=Slot.of("int64"), group_list_shape=Slot.of((spec.experts,)),
+                group_list_dtype=Slot.of(DTypeCode.INT64), group_list_shape=Slot.of((spec.experts,)),
                 group_list_scan_bytes=Slot.of(float(count_bytes)),
             )),
         ),
-        notes=(
-            "one API callback covers all active expert matrices",
-            "expert groups are independent equal-row matrix domains",
-            "group list contains direct counts and preserves expert ids",
-            "full weight bank residency is distinct from active payload",
-            "fused epilogue vector work executes after final K in the common core",
-        ),
-        dtype="int8",
-        layout=NZ_LAYOUT,
     )
-    MatrixEpilogue.from_op(op)
-    ledger = _ledger(spec, geometry)
-    recipes = MappingProxyType({RECIPE_NAME: _GroupedCallbackMatmul()})
-    return GroupedCallback(spec, (op,), recipes, ledger, _LIMITATIONS)
+    return spec, (node,)
+
+
+def _grouped_work_terms(spec: GroupedCallbackSpec) -> ResourceWorkTerms:
+    """Compute exact grouped matmul resource work terms from ``GroupedCallbackSpec``."""
+    rows, cols = spec.rows, spec.n
+    activation_bytes = rows * FP32_BYTES
+    weight_bytes = spec.groups * spec.k * cols * INT8_BYTES + spec.groups * cols * FP32_BYTES
+    count_bytes = spec.experts * INT64_BYTES
+    mte2 = float(rows * spec.k + activation_bytes + weight_bytes)
+    mte3 = float(rows * cols * BF16_BYTES)
+    return ResourceWorkTerms(
+        aic_flops=(("int8", float(2 * rows * cols * spec.k)),),
+        aiv_ops=float(rows * cols * _EPILOGUE_VECTOR_OPS_PER_OUTPUT),
+        mte2_aic_bytes=mte2,
+        mte3_bytes=mte3,
+        hbm_read_bytes=mte2 + float(count_bytes),
+        hbm_write_bytes=mte3,
+    )
+
+
+def _bind_grouped_node(
+    spec: GroupedCallbackSpec, node: LogicalOpNode, *, implementation: str,
+) -> LogicalOpNode:
+    """Attach explicit callback implementation and resource work terms onto ``node``."""
+    return replace(
+        node,
+        execution=replace(
+            node.execution,
+            lowering=replace(
+                node.execution.lowering,
+                implementation=Slot.of(implementation),
+                resource_work=Slot.of(_grouped_work_terms(spec)),
+            ),
+        ),
+    )
+
+
+def build_quantized_grouped_call(arguments: Mapping[str, GroupedCallbackValue]) -> GroupedCallback:
+    """Build pure SSA ``GroupedCallback`` over ``build_quantized_grouped_call_logical``."""
+    spec, (raw_node,) = build_quantized_grouped_call_logical(arguments)
+    node = _bind_grouped_node(spec, raw_node, implementation=RECIPE_NAME)
+    MatrixEpilogue.from_op(node)
+    return GroupedCallback(
+        spec, (node,), MappingProxyType({RECIPE_NAME: _GroupedCallbackMatmul()}),
+        _ledger(spec, _geometry(spec)), _LIMITATIONS,
+    )
 
 
 class _GroupedCallbackMatmul(MatrixReplayRecipe):
     """Fetch the count argument without adding it to matrix operand traffic."""
 
     def lower(self, context: RecipeContext) -> KernelProgram:
-        op = context.op
-        if not isinstance(op, OpSpec):
+        node = context.op
+        if not isinstance(node, LogicalOpNode):
             raise ModelingError("quantized_grouped_requires_operator")
-        count_bytes = op.execution.operands.value_or(OperandExecutionDeclaration()).group_list_scan_bytes.value_or(0.0)
+        count_bytes = node.execution.operands.value_or(OperandExecutionDeclaration()).group_list_scan_bytes.value_or(0.0)
+        rw = node.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+        compute_dt = node.quant.compute_format.text_or(node_primary_dtype(node).value)
         bind_phase: _BindPhase = context.for_phase
         matrix_context = bind_phase(
             Work(
-                matrix={op.dtype: op.flops},
+                matrix={compute_dt: rw.total_aic_flops},
                 resources={
-                    "hbm": op.hbm_bytes - count_bytes,
-                    "mte2": op.mte2_bytes,
-                    "mte3": op.mte3_bytes,
-                    "vector": op.vector_ops,
+                    "hbm": rw.total_hbm_bytes - count_bytes,
+                    "mte2": rw.mte2_aic_bytes + rw.mte2_aiv_bytes,
+                    "mte3": rw.mte3_bytes,
+                    "vector": rw.aiv_ops,
                 },
             ),
             kernel="quantized_grouped_matrix",
@@ -516,7 +549,7 @@ class _GroupedCallbackMatmul(MatrixReplayRecipe):
             Stage("group_counts", {context.resource_names["hbm"]: count_bytes},
                   after=("setup",)),
             Stage("matrix", after=("group_counts",),
-                  program=Slot.of(super().lower(matrix_context))),
+                  program=Slot.of(self.lower_logical(node, matrix_context))),
         ), minimum_ms=context.minimum_ms)
 
 
@@ -545,17 +578,17 @@ _TileShape = tuple[int, int]
 
 
 def _source_owner_program(
-    context: RecipeContext, op: OpSpec, tiling: QuantGroupedTiling, core: int,
+    context: RecipeContext, node: LogicalOpNode, tiling: QuantGroupedTiling, core: int,
     tiles: tuple[_TileShape, ...], k_slices: tuple[int, ...],
     subtile_flops: Callable[[int, int, int, tuple[int, int, int]], tuple[int, ...]],
     dims: tuple[int, int, int], compute_m: int, compute_n: int,
 ) -> KernelProgram:
     """Bind source-ordered L1 refills and partitioned Fixpipe publication."""
     cores = context.core_count
-    total_m, n, k = op.local_shape
-    epilogue = MatrixEpilogue.from_op(op)
-    inputs, weights = epilogue.operands(op)
-    groups = op.execution.lowering.matrix_groups.value_or(1)
+    total_m, n, k = node_matrix_shape(node)
+    epilogue = MatrixEpilogue.from_op(node)
+    inputs, weights = epilogue.operands(node)
+    groups = node.execution.lowering.matrix_groups.value_or(1)
     names = context.resource_names
     operand_role = read_role(names)
     scale_role = read_role(names, aiv=0)
@@ -577,7 +610,7 @@ def _source_owner_program(
     buffers = tuple(context.allocate(f"partition{i}", "ub", resident, (core * partitions + i,))
                     for i in range(partitions))
     slices = len(k_slices)
-    admitted = op.execution.operands.value_or(OperandExecutionDeclaration()).admitted_l2_read_hit_bytes.value_or(0.0)
+    admitted = node.execution.operands.value_or(OperandExecutionDeclaration()).admitted_l2_read_hit_bytes.value_or(0.0)
     full_reads = inputs + weights + epilogue.row_scale_bytes + epilogue.column_scale_bytes
     read_scale = 1.0 - min(max(0.0, admitted), full_reads) / full_reads
 
@@ -668,8 +701,10 @@ def _source_owner_program(
 
 
 
-def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackValue]) -> GroupedCallback:
-    """[Cohesive-Pipeline] Build one source-tiled quantized grouped GEMM call with explicit tiling contract."""
+def build_quantized_grouped_source_call_logical(
+    arguments: Mapping[str, GroupedCallbackValue],
+) -> tuple[GroupedCallbackSpec, QuantGroupedTiling, tuple[LogicalOpNode, ...]]:
+    """Build pure SSA ``LogicalOpNode`` with explicit source-tiling contract."""
     raw = dict(arguments)
     declared_tiling = raw.pop("tiling", None)
     if declared_tiling is None:
@@ -684,15 +719,34 @@ def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackV
     if type(base_m) is not int or type(base_n) is not int or type(base_k) is not int or type(used_cores) is not int:
         raise ModelingError("source_grouped_tiling_requires_integer_fields")
     tiling = QuantGroupedTiling(base_m, base_n, base_k, used_cores)
-    base = build_quantized_grouped_call(raw)
-    spec, original = base.spec, base.ops[0]
+    spec, (base_node,) = build_quantized_grouped_call_logical(raw)
+    node = replace(
+        base_node, source_boundary="kernel",
+        execution=replace(base_node.execution, matrix=Slot.of(replace(
+            base_node.execution.matrix.value,
+            tiling=Slot.of(MatrixTilingDeclaration(
+                tile_m=Slot.of(tiling.base_m), tile_n=Slot.of(tiling.base_n), tile_k=Slot.of(tiling.base_k),
+            )),
+        ))),
+        provenance=OpaqueProvenance.from_diagnostic("historical_dispatch_identified", "False"),
+    )
+    return spec, tiling, (node,)
+
+
+def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackValue]) -> GroupedCallback:
+    """[Cohesive-Pipeline] Pure SSA grouped source callback over ``build_quantized_grouped_source_call_logical``."""
+    spec, tiling, (raw_node,) = build_quantized_grouped_source_call_logical(arguments)
+    base_ledger = _ledger(spec, _geometry(spec))
+    original = _bind_grouped_node(spec, raw_node, implementation=IMPLEMENTATION_ID)
+    rw = original.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+    MatrixEpilogue.from_op(original)
     schedule = plan_quant_grouped(spec.expert_rows, spec.n, spec.k, tiling)
     compute_m = math.gcd(_SOURCE_COMPUTE_TILE_LIMIT, tiling.base_m)
     compute_n = math.gcd(_SOURCE_COMPUTE_TILE_LIMIT, tiling.base_n)
     counts = spec.experts * INT64_BYTES
     base_resources = {
-        "hbm": original.hbm_bytes - counts, "mte2": original.mte2_bytes,
-        "mte3": original.mte3_bytes, "vector": original.vector_ops,
+        "hbm": rw.total_hbm_bytes - counts, "mte2": rw.mte2_aic_bytes + rw.mte2_aiv_bytes,
+        "mte3": rw.mte3_bytes, "vector": rw.aiv_ops,
     }
     # This ledger counts declared copies, not native cache transactions or
     # scalar instructions. It streams the same finite rectangular partition.
@@ -725,7 +779,8 @@ def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackV
             out.append(math.ceil(ai / tm) * math.ceil(bi / tn) * k_issues * unit)
         return tuple(out)
 
-    def plan(op: OpSpec, geometry: Geometry) -> OperatorPlan:
+    def plan_logical(node: LogicalOpNode, geometry: Geometry) -> OperatorPlan:
+        del node
         arch = geometry.compute_arch
         datapath = geometry.datapath
         has_l0c_to_ub = bool(datapath.has_l0c_to_ub) if datapath is not None else False
@@ -746,8 +801,8 @@ def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackV
         phase_work = Work(matrix={"int8": issued_flops}, resources=base_resources)
         operand_role = read_role(geometry.resource_units)
         scale_role = read_role(geometry.resource_units, aiv=0)
-        resources = {"hbm": original.hbm_bytes, "mte1": inner, "fixpipe": publish,
-                     "vector": original.vector_ops, "mte3": original.mte3_bytes}
+        resources = {"hbm": rw.total_hbm_bytes, "mte1": inner, "fixpipe": publish,
+                     "vector": rw.aiv_ops, "mte3": rw.mte3_bytes}
         resources[operand_role] = resources.get(operand_role, 0) + copies
         resources[scale_role] = resources.get(scale_role, 0) + scales
 
@@ -772,22 +827,11 @@ def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackV
         return OperatorPlan(Work({"int8": issued_flops}, resources), execute)
 
     summary = schedule.summary()
-    op = replace(
-        original, recipe=IMPLEMENTATION_ID, source_boundary="kernel",
-        coverage="source_geometry_declared_matrix_micro_mapping",
-        execution=replace(original.execution, matrix=Slot.of(replace(
-            original.execution.matrix.value,
-            tiling=Slot.of(MatrixTilingDeclaration(
-                tile_m=Slot.of(tiling.base_m), tile_n=Slot.of(tiling.base_n), tile_k=Slot.of(tiling.base_k),
-            )),
-        ))),
-        provenance=OpaqueProvenance.from_diagnostic("historical_dispatch_identified", "False"),
-    )
-    matrix = base.ledger["matrix"]
+    matrix = base_ledger["matrix"]
     if not isinstance(matrix, Mapping):
         raise ModelingError("source_grouped_requires_matrix_ledger")
     ledger: dict[str, GroupedCallbackValue] = {
-        **base.ledger,
+        **base_ledger,
         "model": IMPLEMENTATION_ID,
         "coverage_basis": "pinned_source_schedule_with_declared_tiling_and_shared_matrix_core",
         "source_schedule": summary,
@@ -815,7 +859,7 @@ def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackV
             "publication_bytes": publish,
             "private_scale_bytes": scales,
             "buffer_lifetime": "owner_invocation",
-            "useful_store_bytes": original.mte3_bytes,
+            "useful_store_bytes": rw.mte3_bytes,
         },
         "group_control": {
             "original_groups": spec.experts,
@@ -830,8 +874,8 @@ def build_quantized_grouped_source_call(arguments: Mapping[str, GroupedCallbackV
             "timing calibration, event-boundary equality or accuracy claim."
         ),
     }
-    recipes = MappingProxyType({IMPLEMENTATION_ID: PlannedRecipe(plan)})
-    return GroupedCallback(spec, (op,), recipes, ledger, _SOURCE_LIMITATIONS)
+    recipes = MappingProxyType({IMPLEMENTATION_ID: PlannedRecipe(build_logical=plan_logical)})
+    return GroupedCallback(spec, (original,), recipes, ledger, _SOURCE_LIMITATIONS)
 
 
 # Public result name used by the capture reader.

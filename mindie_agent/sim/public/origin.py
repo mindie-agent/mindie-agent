@@ -19,7 +19,6 @@ import json
 import re
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -40,6 +39,7 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_API_BACKEND,
     CANN_ENTRY_PREFIX,
 )
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.contracts.ir.spine import (
     EvaluationReceipt,
     FractionMetric,
@@ -64,10 +64,11 @@ from mindie_agent.sim.export.kernel_catalog import (
     strip_op_prefix,
 )
 from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv, canonical_sha256
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
+from mindie_agent.sim.ir.hbm import hbm_linear_alpha
 from mindie_agent.sim.ir.leaf_linkage import CaptureAndCalibrationLineage
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, VectorNormKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
 from mindie_agent.sim.ir.op_extended_contracts import RegionTensorObligation
 from mindie_agent.sim.ir.origin_receipt import (
@@ -77,6 +78,7 @@ from mindie_agent.sim.ir.origin_receipt import (
     RepresentativeDetailRef,
 )
 from mindie_agent.sim.ir.physical_plan import (
+    PhysicalKernelOp,
     PhysicalKernelPlan,
     PhysicalTensorLayout,
 )
@@ -90,6 +92,7 @@ from mindie_agent.sim.prediction.collectives.ports import (
     host_transfer_demand,
 )
 from mindie_agent.sim.prediction.execution.layer_runs import discover_layer_cohorts
+from mindie_agent.sim.prediction.fusion_regions import node_primary_dtype
 from mindie_agent.sim.prediction.memory_accounting import (
     _resolve_case_overrides,
     compute_memory_quant_ledger,
@@ -130,12 +133,12 @@ from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import _table_band_p50
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.reconciliation.ruler import require_reconciliation_runtime
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, FeatureTrackMechanismEntry, FeatureTrackReportSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef, datapath_for_die
 from mindie_agent.sim.schema.export_format import EXPOSED_BUCKET_MAP
 from mindie_agent.sim.schema.hardware import Device, Hardware
-from mindie_agent.sim.schema.json_codec import FrozenJsonObject, FrozenJsonValue, declared_field
+from mindie_agent.sim.schema.json_codec import FrozenJsonObject, FrozenJsonValue
 from mindie_agent.sim.schema.json_wire import (
     JsonObject,
     JsonTree,
@@ -148,7 +151,6 @@ from mindie_agent.sim.schema.memory import MemoryCalculatorLedger, ResidentMemor
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import (
     KernelBinding,
-    OpSpec,
     TensorPrecisionABI,
 )
 from mindie_agent.sim.schema.parallel import GlobalRank, ReshardAction
@@ -239,11 +241,6 @@ from mindie_agent.sim.schema.step import (
 )
 from mindie_agent.sim.schema.structure_native import WireMap, WireValue
 from mindie_agent.sim.schema.workload import RequestView
-from mindie_agent.sim.templates.contracts import (
-    FusedRegionSummary,
-    TensorRangeObligation,
-    compose_step_obligations,
-)
 
 _RECURRENT_MICRO_PATTERN = re.compile(r"^(.*)\.(recurrent_scan|chunk_kda)(\d+)$")
 _RECOVER_SSM_MICRO_PATTERN = re.compile(r"^(?:(s\d+)\.)?l\d+\.(recover_ssm_commit\w*)$")
@@ -266,6 +263,10 @@ def _slot_value(value: Slot[_Value]) -> _Value | None:
     return value.value if value.present else None
 
 
+def _opt_slot(value: _Value | None) -> Slot[_Value]:
+    return EMPTY_SLOT if value is None else Slot.of(value)
+
+
 def _number(value: WireValue | JsonTree, key: str) -> float:
     if isinstance(value, (int, float, str)):
         return float(value)
@@ -278,11 +279,6 @@ def _numeric_metric(value: float | None) -> Metric[float]:
     return Metric.present(value)
 
 
-def _runtime_record(case: Case, key: str) -> WireMap:
-    field = _slot_value(declared_field(case.runtime.metadata, key))
-    return field if isinstance(field, Mapping) else {}
-
-
 def _count(value: WireValue | PlainJsonValue, key: str) -> int:
     if isinstance(value, (int, float, str)):
         return int(value)
@@ -291,6 +287,35 @@ def _count(value: WireValue | PlainJsonValue, key: str) -> int:
 
 def _json_fields(fields: WireMap) -> JsonObject:
     return {key: project_json(value) for key, value in fields.items()}
+
+
+def _node_impl_label(node: LogicalOpNode | None, physical: PhysicalKernelOp | None = None) -> str:
+    if physical is not None and physical.abi_binding.implementation_id:
+        return physical.abi_binding.implementation_id
+    if node is None:
+        return ""
+    lw = node.execution.lowering
+    return (
+        lw.kernel.value.value if lw.kernel.present
+        else lw.implementation.value if lw.implementation.present
+        else lw.native_kind.value.value if lw.native_kind.present
+        else lw.aclnn_symbol.value.value if lw.aclnn_symbol.present else ""
+    )
+
+
+def _node_contraction_source_ids(node: LogicalOpNode) -> tuple[str, ...]:
+    fusion = node.execution.fusion
+    typed = fusion.fusion_boundary if fusion.fusion_boundary.present else fusion.transform_boundary
+    if typed.present and typed.value.replaced_occurrences:
+        return tuple(dict.fromkeys(typed.value.replaced_occurrences, False))
+    return tuple(dict.fromkeys(fusion.fusion_semantic_ids, False)) if fusion.fusion_semantic_ids else (node.op_id,)
+
+
+def _lift_origin_spec(
+    row: OperatorSequenceRow | OperatorExportRow | None,
+) -> LogicalOpNode | None:
+    """Resolve a row's pure SSA ``LogicalOpNode``."""
+    return row.logical_op.value if (row is not None and row.logical_op.present) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,24 +356,31 @@ def _lookup_transport(obligations: _Transport, occurrence: OpOccurrence) -> _Tra
     return result
 
 
-def _issued_origin_work(row: OperatorSequenceRow | None) -> ResourceWorkTerms | None:
+def _issued_origin_work(
+    row: OperatorSequenceRow | None, logical_node: LogicalOpNode | None = None,
+) -> ResourceWorkTerms | None:
     if isinstance(row, OriginStepRow):
-        return row.evaluated_kernel.issued_work.value_or(row.physical_kernel.declared_work)
-    if row is not None and row.op_spec.present:
-        return _slot_value(row.op_spec.value.execution.lowering.resource_work)
-    return None
+        return row.evaluated_kernel.issued_work.value_or(ResourceWorkTerms())
+    if logical_node is not None:
+        return _slot_value(logical_node.execution.lowering.resource_work)
+    lifted = _lift_origin_spec(row)
+    return _slot_value(lifted.execution.lowering.resource_work) if lifted is not None else None
 
 
 def _occurrence_work(
     rows: Sequence[OperatorExportRow], step: StepEvaluation,
+    logical_by_occ: Mapping[OpOccurrence, LogicalOpNode] | None = None,
 ) -> tuple[OccurrenceWork, ...]:
     by_occurrence = {op.occurrence: op for op in step.operators}
     work = []
     for row in rows:
         execution = by_occurrence[row.occurrence]
-        spec = _slot_value(row.op_spec)
-        token_work = spec.execution.token_work if spec is not None else None
-        issued = _issued_origin_work(execution)
+        node = (
+            logical_by_occ.get(row.occurrence) if logical_by_occ is not None
+            else _lift_origin_spec(row)
+        )
+        token_work = node.execution.token_work if node is not None else None
+        issued = _issued_origin_work(execution, node)
         work_bytes = (execution.evaluated_kernel.hbm_total_bytes
                       if isinstance(execution, OriginStepRow) else None)
         wave = _slot_value(execution.wave)
@@ -436,6 +468,7 @@ def _directed_links(
 def _occurrence_metrics(
     row: OperatorExportRow, graph_id: str, case: Case, supply_id: str,
     transport: _Transport | None, execution: OperatorSequenceRow | None,
+    logical_node: LogicalOpNode | None = None,
 ) -> OpEvalMetrics:
     occ = row.occurrence
     die = _resolve_die_for_occ(case, occ)
@@ -445,10 +478,10 @@ def _occurrence_metrics(
     owners = (str(die.rank),) if die is not None and occ.rank.present else ()
     lower = row.l_star_ns if owners and 0 < row.l_star_ns <= duration else None
     window = Interval(begin_ns=begin, end_ns=begin + duration)
-    spec = _slot_value(row.op_spec)
-    token_work = spec.execution.token_work if spec is not None else None
+    node = logical_node if logical_node is not None else _lift_origin_spec(row)
+    token_work = node.execution.token_work if node is not None else None
     useful_cube = token_work.logical_flops.value_or(row.flops) if token_work is not None else row.flops
-    issued = _issued_origin_work(execution)
+    issued = _issued_origin_work(execution, node)
     issued_cube = (
         sum(amount for _, amount in issued.aic_flops) if issued is not None
         else token_work.issued_flops.value_or(0.0) if token_work is not None else 0.0
@@ -544,14 +577,36 @@ def _evaluation_receipt(
     )
 
 
+def _project_feature_track_report(report: FeatureTrackReportSpec) -> JsonObject:
+    def _mechanism(entry: FeatureTrackMechanismEntry) -> JsonObject:
+        out = entry.canonical_fields(project_json)
+        out["id"] = entry.mechanism_id
+        return out
+
+    return {
+        "stack": report.stack,
+        "repository": report.repository,
+        "feature_track": report.feature_track,
+        "arch": report.arch,
+        "active_mechanisms": [_mechanism(entry) for entry in report.active_mechanisms],
+        "merged_mechanisms": [_mechanism(entry) for entry in report.merged_mechanisms],
+        "unmerged_pr_mechanisms": [_mechanism(entry) for entry in report.unmerged_pr_mechanisms],
+        "unimplemented_gaps": [entry.canonical_fields(project_json) for entry in report.unimplemented_gaps],
+        "explicit_included": list(report.explicit_included.value_or(())),
+        "explicit_excluded": list(report.explicit_excluded.value_or(())),
+    }
+
+
 def _resolve_case_stack_track(parsed: Case) -> str:
     """Project the resolved runtime stack track (including ``raw_eager=True``) onto canonical StackTrack."""
-    ep = _runtime_record(parsed, "execution_policy")
-    sp = _runtime_record(parsed, "single_spine")
+    rt = parsed.runtime
+    spine_track = rt.spine_contract.value.stack_track if rt.spine_contract.present else ""
+    exec_policy = rt.execution_overrides.execution_policy
+    policy_raw_eager = exec_policy.value.raw_eager.value_or(False) if exec_policy.present else False
     return str(
-        sp.get("stack_track")
-        or declared_field(parsed.runtime.metadata, "feature_track").value_or("")
-        or ("eager" if (bool(declared_field(parsed.runtime.metadata, "raw_eager").value_or(False)) or bool(ep.get("raw_eager"))) else "")
+        spine_track
+        or rt.stack_context.feature_track
+        or ("eager" if (rt.stack_context.raw_eager or policy_raw_eager) else "")
     ).strip()
 
 
@@ -612,12 +667,11 @@ def _describe_layer_plan(lp: LayerPlan) -> tuple[str, str]:
 
 
 def _origin_speculative_method(case: Case) -> str:
-    method = declared_field(case.runtime.metadata, "spec_method").value_or("")
-    mode = declared_field(case.runtime.metadata, "draft_mode").value_or("")
+    spec = case.runtime.speculative_input
     aliases = {"eagle": "eagle3", "ngram_gpu": "ngram", "verify": "dspark",
                "draft_verify": "dspark", "draft": "mtp", "mtp_dspark": "dspark"}
-    for value in (method, mode):
-        if isinstance(value, str) and (name := value.strip().lower()):
+    for value in (spec.spec_method, spec.draft_mode):
+        if value and (name := value.strip().lower()):
             return aliases.get(name) or name
     if case.model.auxiliary.present:
         aux = case.model.auxiliary.value
@@ -684,8 +738,8 @@ def _discover_model_archetypes(
     mtp_spec = _slot_value(aux.mtp) if aux is not None else None
     draft_layers = 0
     method = _origin_speculative_method(case)
-    mode = declared_field(case.runtime.metadata, "draft_mode").value_or("")
-    block = (mode in ("dspark", "verify", "draft_verify") if isinstance(mode, str) and mode
+    mode = case.runtime.speculative_input.draft_mode
+    block = (mode in ("dspark", "verify", "draft_verify") if mode
              else method in {"dspark", "dflash", "dflash2"})
     draft_label = _speculative_label("dspark" if block and method == "mtp" else method)
     d_spec = (dspark or mtp_spec) if block else mtp_spec
@@ -872,7 +926,7 @@ def _coupled_hbm_demands_ns(
         Fraction(hbm_write) * NS_PER_SECOND / Fraction(hbm_w_rate)
         if (hbm_write > 0.0 and hbm_w_rate > 0.0) else Fraction(0)
     )
-    alpha_frac = Fraction(alpha)
+    alpha_frac = Fraction(hbm_linear_alpha(alpha))
     coupled_r = t_r_frac + alpha_frac * t_w_frac
     coupled_w = t_w_frac + alpha_frac * t_r_frac
     return (
@@ -990,55 +1044,24 @@ def _classify_dominant_bound(
     return max(pairs, key=_bound_time)[0], eff
 
 
-def _range_obligation(declaration: RegionTensorObligation) -> TensorRangeObligation:
-    return TensorRangeObligation(
-        die=declaration.die,
-        allocation_id=declaration.allocation_id.value,
-        tensor_version=declaration.tensor_version,
-        ranges=tuple((item.start, item.stop) for item in declaration.ranges),
-        address_runs=tuple(AddressRun(run.base_byte, run.rows, run.row_bytes, run.stride_bytes)
-                           for run in declaration.address_runs),
-        initial_residency=declaration.initial_residency.value_or("hbm_cold"),
-        required_final_visibility=declaration.required_final_visibility.value_or("device"),
-    )
-
-
 def _extract_spec_directional_hbm(
-    spec: OpSpec | None,
-) -> tuple[tuple[TensorRangeObligation, ...], tuple[TensorRangeObligation, ...]]:
-    if spec is None or not isinstance(spec.execution.memory, ReplayMemoryContract):
+    node: LogicalOpNode | None,
+) -> tuple[tuple[RegionTensorObligation, ...], tuple[RegionTensorObligation, ...]]:
+    if node is None or not isinstance(node.execution.memory, ReplayMemoryContract):
         return (), ()
-    memory = spec.execution.memory
-    return (tuple(map(_range_obligation, memory.reads)), tuple(map(_range_obligation, memory.writes)))
+    memory = node.execution.memory
+    return memory.reads, memory.writes
 
 
 def _union_directional_hbm_by_die(
-    read_obs: Sequence[TensorRangeObligation],
-    write_obs: Sequence[TensorRangeObligation],
+    read_obs: Sequence[RegionTensorObligation],
+    write_obs: Sequence[RegionTensorObligation],
     access_records: Sequence[DirectionalAccessRecord] = (),
     *,
     sector_bytes: int = DEFAULT_SECTOR_BYTES,
     compose_visibility: bool = False,
 ) -> dict[int, tuple[int, int]]:
     """Exact per-die directional sector-interval union (``2x same 128B = 128B`` vs ``2x disjoint = 256B``)."""
-    eff_reads: Sequence[TensorRangeObligation] = read_obs
-    eff_writes: Sequence[TensorRangeObligation] = write_obs
-    if compose_visibility and (read_obs or write_obs):
-        summary = FusedRegionSummary(
-            tier="K1",
-            region_id="export_step_hbm",
-            op_ids=(),
-            semantic_work=(),
-            issued_cube_flops_by_dtype=(),
-            vector_ops_by_pipe=(),
-            comm_wire_bytes_by_link=(),
-            stars_launch_count=0,
-            aicpu_metadata_ms=Fraction(),
-            sram_peaks_bytes=(),
-            spec=EMPTY_SLOT,
-        ).with_obligations(tuple(read_obs), tuple(write_obs))
-        eff_reads, eff_writes = compose_step_obligations((summary,))
-
     read_cov: dict[tuple[int, str, int], SectorCoverage] = {}
     write_cov: dict[tuple[int, str, int], SectorCoverage] = {}
 
@@ -1048,12 +1071,21 @@ def _union_directional_hbm_by_die(
         prev = bucket.get(key)
         bucket[key] = cov if prev is None else prev.union(cov)
 
-    for ob in eff_reads:
-        key = (int(ob.die), str(ob.allocation_id), int(ob.tensor_version))
-        _merge(read_cov, key, _coverage_from_geometry(ob.ranges, ob.address_runs, (), sector_bytes))
-    for ob in eff_writes:
-        key = (int(ob.die), str(ob.allocation_id), int(ob.tensor_version))
-        _merge(write_cov, key, _coverage_from_geometry(ob.ranges, ob.address_runs, (), sector_bytes))
+    for entries, bucket in ((read_obs, read_cov), (write_obs, write_cov)):
+        for ob in entries:
+            if compose_visibility:
+                if bucket is read_cov and ob.initial_residency.value_or("hbm_cold") != "hbm_cold":
+                    continue
+                if bucket is write_cov and ob.required_final_visibility.value_or("device") not in {"device", "host"}:
+                    continue
+            identity = (ob.die, ob.allocation_id.value, ob.tensor_version)
+            ranges = tuple((item.start, item.stop) for item in ob.ranges)
+            runs = tuple(
+                AddressRun(run.base_byte, run.rows, run.row_bytes, run.stride_bytes) for run in ob.address_runs
+            )
+            if not ranges and not runs:
+                raise ModelingError("tensor_range_obligation_invalid")
+            _merge(bucket, identity, _coverage_from_geometry(ranges, runs, (), sector_bytes))
 
     for record in access_records:
         coverage = record.coverage_at_sector(Slot.of(sector_bytes))
@@ -1068,31 +1100,26 @@ def _union_directional_hbm_by_die(
 
 
 def _extract_op_host_transfer_bytes(
-    spec: OpSpec | None,
-    work_items: Sequence[WorkItem] = (),
+    node: LogicalOpNode | None, work_items: Sequence[WorkItem] = (),
 ) -> tuple[float, float]:
     """Extract per-op ``(h2d_bytes, d2h_bytes)`` for ``HostStaging`` and KV offload ops."""
-    h2d = 0.0
-    d2h = 0.0
-    if spec is not None:
-        work = spec.execution.lowering.resource_work
-        if work.present:
-            for term in work.value.extended:
+    h2d = d2h = 0.0
+    if node is not None:
+        if node.execution.lowering.resource_work.present:
+            for term in node.execution.lowering.resource_work.value.extended:
                 if term.pipe == "h2d_dma":
                     h2d = max(h2d, term.amount)
                 elif term.pipe == "d2h_dma":
                     d2h = max(d2h, term.amount)
-        call = spec.execution.memory.memfabric_call
-        if call.present:
-            direction = call.value.direction.value_or("read")
-            payload = call.value.payload_bytes.value_or(0.0)
+        if node.execution.memory.memfabric_call.present:
+            call = node.execution.memory.memfabric_call.value
+            direction, payload = call.direction.value_or("read"), call.payload_bytes.value_or(0.0)
             if direction == "h2d":
                 h2d = max(h2d, payload)
             elif direction == "d2h":
                 d2h = max(d2h, payload)
     for item in work_items:
-        res = str(item.resource or "").strip().lower()
-        amt = float(item.amount or 0.0)
+        res, amt = str(item.resource or "").strip().lower(), float(item.amount or 0.0)
         if amt <= 0.0:
             continue
         if res == "h2d" or res.startswith(_HOST_SOLO_H2D_PREFIX):
@@ -1118,8 +1145,8 @@ def _resolve_die_for_occ(case: Case | None, occ: OpOccurrence) -> Device | None:
 
 
 def _resolve_hbm_direction(
-    spec: OpSpec | None, total: float, work_read: float, work_write: float,
-    read_obs: Sequence[TensorRangeObligation], write_obs: Sequence[TensorRangeObligation],
+    total: float, mte2: float, mte3: float, work_read: float, work_write: float,
+    read_obs: Sequence[RegionTensorObligation], write_obs: Sequence[RegionTensorObligation],
 ) -> tuple[float, float, float]:
     if read_obs or write_obs:
         per_die = _union_directional_hbm_by_die(read_obs, write_obs)
@@ -1128,29 +1155,27 @@ def _resolve_hbm_direction(
         return read, write, read + write
     if work_read > 0 or work_write > 0:
         return work_read, work_write, work_read + work_write
-    if spec is not None and (copies := spec.mte2_bytes + spec.mte3_bytes) > 0:
-        read = total * spec.mte2_bytes / copies
+    if (copies := mte2 + mte3) > 0:
+        read = total * mte2 / copies
         return read, total - read, total
     return total, 0.0, total
 
 
 def _hbm_read_write_l2(
-    spec: OpSpec | None,
+    node: LogicalOpNode | None,
     *,
     work_items: Sequence[WorkItem] = (),
 ) -> tuple[float, float, float, float, float, float, float]:
-    resource_work = _slot_value(spec.execution.lowering.resource_work) if spec is not None else None
-    mte2 = spec.mte2_bytes if spec is not None else 0.0
-    if resource_work is not None:
-        mte2 += resource_work.mte2_aic_bytes + resource_work.mte2_aiv_bytes
-    mte3 = spec.mte3_bytes if spec is not None else 0.0
-    fixpipe = spec.quant.fixpipe_bytes.value_or(0.0) if spec is not None else 0.0
-    if resource_work is not None:
-        fixpipe += resource_work.fixpipe_bytes
-    hbm_total = spec.hbm_bytes if spec is not None else 0.0
+    resource_work = _slot_value(node.execution.lowering.resource_work) if node is not None else None
+    mte2 = (resource_work.mte2_aic_bytes + resource_work.mte2_aiv_bytes) if resource_work is not None else 0.0
+    mte3 = resource_work.mte3_bytes if resource_work is not None else 0.0
+    fixpipe = (node.quant.fixpipe_bytes.value_or(0.0) if node is not None else 0.0) + (
+        resource_work.fixpipe_bytes if resource_work is not None else 0.0
+    )
+    hbm_total = node.execution.memory.cert_hbm_bytes.value_or(0.0) if node is not None else 0.0
     copy_total = mte2 + mte3 + fixpipe
 
-    read_obs, write_obs = _extract_spec_directional_hbm(spec)
+    read_obs, write_obs = _extract_spec_directional_hbm(node)
     dir_work_r = resource_work.hbm_read_bytes if resource_work is not None else 0.0
     dir_work_w = resource_work.hbm_write_bytes if resource_work is not None else 0.0
     observed_l2_bytes = {item.resource: item.amount for item in work_items if item.resource in {"l2_hit", "l2_miss"}}
@@ -1165,7 +1190,7 @@ def _hbm_read_write_l2(
             dir_work_w += amt
 
     hbm_read, hbm_write, hbm_total = _resolve_hbm_direction(
-        spec, hbm_total, dir_work_r, dir_work_w, read_obs, write_obs,
+        hbm_total, mte2, mte3, dir_work_r, dir_work_w, read_obs, write_obs,
     )
 
     l2_total = sum(observed_l2_bytes.values())
@@ -1231,14 +1256,14 @@ def _apply_step_directional_hbm_unions(
     peaks_by_stage: Mapping[int, _StagePeaks] | None,
 ) -> None:
     """Replace per-die additive HBM sums with exact directional interval-union compulsory cuts."""
-    by_stage_reads: dict[tuple[int, int], list[TensorRangeObligation]] = defaultdict(list)
-    by_stage_writes: dict[tuple[int, int], list[TensorRangeObligation]] = defaultdict(list)
+    by_stage_reads: dict[tuple[int, int], list[RegionTensorObligation]] = defaultdict(list)
+    by_stage_writes: dict[tuple[int, int], list[RegionTensorObligation]] = defaultdict(list)
     by_stage_deduct: dict[tuple[int, int], dict[tuple[int, int, int | None], list[int]]] = defaultdict(dict)
 
     for row, dem in zip(op_rows, per_op_demands_ns, strict=True):
         occ = row.occurrence
         stage_key = (int(occ.replica), int(occ.stage))
-        r_obs, w_obs = _extract_spec_directional_hbm(_slot_value(row.op_spec))
+        r_obs, w_obs = _extract_spec_directional_hbm(_lift_origin_spec(row))
         if r_obs or w_obs:
             by_stage_reads[stage_key].extend(r_obs)
             by_stage_writes[stage_key].extend(w_obs)
@@ -1399,7 +1424,7 @@ def _project_replay_step_bounds(
 
 def _assign_op_archetype(
     op_id: str,
-    spec: OpSpec | None,
+    node: LogicalOpNode | None,
     archetypes_by_id: Mapping[str, LayerArchetypeSpec],
     target_arch_by_rep_layer: Mapping[int, LayerArchetypeSpec],
     *,
@@ -1410,7 +1435,7 @@ def _assign_op_archetype(
     if occurrence is not None and occurrence in tail_closure:
         return archetypes_by_id["target_tail"]
     oid = str(op_id)
-    layer_idx = extract_layer_index(oid, spec.layer if spec is not None else None)
+    layer_idx = extract_layer_index(oid, node.layer_idx if node is not None else None)
     if layer_idx is None and absorbed_source_ops:
         for src in absorbed_source_ops:
             src_str = str(src or "")
@@ -1610,29 +1635,20 @@ def _collapse_micro_split_ops(
             dem_max = max((int(v) for v in dem.values()), default=0)
             first_ls_ns = dem_max if dem_max > 0 else op_lstar_int_ns(row, row_rep)
             out_rows.append(replace(
-                row,
-                occurrence=collapsed_occ,
-                op_id=collapsed_id,
+                row, occurrence=collapsed_occ, op_id=collapsed_id,
                 layer=EMPTY_SLOT if is_recover_ssm else row.layer,
-                dur_ns=first_dur_ns,
-                exposed_ns=first_exp_ns,
-                l_star_ns=first_ls_ns,
-                flops=row.flops * first_scale,
-                vector_ops=row.vector_ops * first_scale,
-                hbm_read_bytes=row.hbm_read_bytes * first_scale,
-                hbm_write_bytes=row.hbm_write_bytes * first_scale,
-                hbm_total_bytes=row.hbm_total_bytes * first_scale,
-                mte2_bytes=row.mte2_bytes * first_scale,
-                mte3_bytes=row.mte3_bytes * first_scale,
-                fixpipe_bytes=row.fixpipe_bytes * first_scale,
+                dur_ns=first_dur_ns, exposed_ns=first_exp_ns, l_star_ns=first_ls_ns,
+                flops=row.flops * first_scale, vector_ops=row.vector_ops * first_scale,
+                hbm_read_bytes=row.hbm_read_bytes * first_scale, hbm_write_bytes=row.hbm_write_bytes * first_scale,
+                hbm_total_bytes=row.hbm_total_bytes * first_scale, mte2_bytes=row.mte2_bytes * first_scale,
+                mte3_bytes=row.mte3_bytes * first_scale, fixpipe_bytes=row.fixpipe_bytes * first_scale,
                 link_bytes=row.link_bytes * first_scale,
             ))
             out_demands.append(dem)
             continue
         group_counts[key] += row_rep
         group_members[key].append(occ)
-        base = out_rows[prev_idx]
-        b_dem = out_demands[prev_idx]
+        base, b_dem = out_rows[prev_idx], out_demands[prev_idx]
         base_rep = max(1, int(base.repeat_count))
         work_scale = float(row_rep) if is_recover_ssm else (float(row_rep) / float(base_rep))
         merged_dem = {name: int(b_dem.get(name, 0)) + int(dem.get(name, 0)) for name in CERT_RESOURCE_NAMES}
@@ -1648,15 +1664,11 @@ def _collapse_micro_split_ops(
             base.cube_peak_flops_per_s,
         )
         out_rows[prev_idx] = replace(
-            base,
-            start_us=min(base.start_us, row.start_us), end_us=max(base.end_us, row.end_us),
-            dur_us=new_dur, exposed_dur_us=new_exposed,
-            dur_ns=new_dur_ns, exposed_ns=new_exposed_ns, l_star_ns=new_l_star_ns,
-            host_bubble_ns=base.host_bubble_ns + row.host_bubble_ns,
-            is_overlapped=(new_exposed_ns == 0 and new_dur_ns > 0),
-            flops=base.flops + row.flops * work_scale,
-            cube_peak_flops_per_s=merged_cube_peak,
-            vector_ops=base.vector_ops + row.vector_ops * work_scale,
+            base, start_us=min(base.start_us, row.start_us), end_us=max(base.end_us, row.end_us),
+            dur_us=new_dur, exposed_dur_us=new_exposed, dur_ns=new_dur_ns, exposed_ns=new_exposed_ns,
+            l_star_ns=new_l_star_ns, host_bubble_ns=base.host_bubble_ns + row.host_bubble_ns,
+            is_overlapped=(new_exposed_ns == 0 and new_dur_ns > 0), cube_peak_flops_per_s=merged_cube_peak,
+            flops=base.flops + row.flops * work_scale, vector_ops=base.vector_ops + row.vector_ops * work_scale,
             hbm_read_bytes=base.hbm_read_bytes + row.hbm_read_bytes * work_scale,
             hbm_write_bytes=base.hbm_write_bytes + row.hbm_write_bytes * work_scale,
             hbm_total_bytes=base.hbm_total_bytes + row.hbm_total_bytes * work_scale,
@@ -1665,7 +1677,7 @@ def _collapse_micro_split_ops(
             fixpipe_bytes=base.fixpipe_bytes + row.fixpipe_bytes * work_scale,
             link_bytes=base.link_bytes + row.link_bytes * work_scale,
             l_star_lean_us=new_l_star, gap_us=new_dur - new_l_star,
-            gap_ratio=(Metric.unobserved() if (raw_gap_ratio := new_dur / new_l_star) is None else Metric.present(raw_gap_ratio)) if new_l_star > 0.0 else (Metric.unobserved()),
+            gap_ratio=Metric.present(new_dur / new_l_star) if new_l_star > 0.0 else Metric.unobserved(),
         )
         out_demands[prev_idx] = merged_dem
     if renamed_occ:
@@ -1679,47 +1691,37 @@ def _collapse_micro_split_ops(
                 per_call_exp = float(row_cur.exposed_ns) / (float(cnt) * NS_PER_US) if row_cur.exposed_ns > 0 else row_cur.exposed_dur_us * inv
                 per_call_lstar = float(row_cur.l_star_ns) / (float(cnt) * NS_PER_US) if row_cur.l_star_ns > 0 else float(max((int(v) for v in per_call_dem.values()), default=0)) / NS_PER_US
                 fully_hidden = int(row_cur.exposed_ns) == 0 and int(row_cur.dur_ns) > 0
-                eff = (
-                    min(1.0, per_call_lstar / per_call_dur)
-                    if (per_call_dur > 0.0 and per_call_lstar > 0.0) else None
-                )
+                eff = min(1.0, per_call_lstar / per_call_dur) if (per_call_dur > 0.0 and per_call_lstar > 0.0) else None
                 clean_role = _RECOVER_SSM_ROLE_CLEAN_RE.sub("", row_cur.logical_role or "").strip()
                 out_demands[pos] = per_call_dem
                 out_rows[pos] = replace(
-                    row_cur,
-                    repeat_count=cnt,
-                    end_us=row_cur.start_us + per_call_dur,
-                    dur_us=per_call_dur,
-                    exposed_dur_us=0.0 if fully_hidden else per_call_exp,
-                    is_overlapped=fully_hidden,
-                    flops=row_cur.flops * inv,
-                    vector_ops=row_cur.vector_ops * inv,
-                    hbm_read_bytes=row_cur.hbm_read_bytes * inv,
-                    hbm_write_bytes=row_cur.hbm_write_bytes * inv,
-                    hbm_total_bytes=row_cur.hbm_total_bytes * inv,
-                    mte2_bytes=row_cur.mte2_bytes * inv,
-                    mte3_bytes=row_cur.mte3_bytes * inv,
-                    fixpipe_bytes=row_cur.fixpipe_bytes * inv,
-                    link_bytes=row_cur.link_bytes * inv,
-                    l_star_lean_us=per_call_lstar,
+                    row_cur, repeat_count=cnt, end_us=row_cur.start_us + per_call_dur, dur_us=per_call_dur,
+                    exposed_dur_us=0.0 if fully_hidden else per_call_exp, is_overlapped=fully_hidden,
+                    flops=row_cur.flops * inv, vector_ops=row_cur.vector_ops * inv,
+                    hbm_read_bytes=row_cur.hbm_read_bytes * inv, hbm_write_bytes=row_cur.hbm_write_bytes * inv,
+                    hbm_total_bytes=row_cur.hbm_total_bytes * inv, mte2_bytes=row_cur.mte2_bytes * inv,
+                    mte3_bytes=row_cur.mte3_bytes * inv, fixpipe_bytes=row_cur.fixpipe_bytes * inv,
+                    link_bytes=row_cur.link_bytes * inv, l_star_lean_us=per_call_lstar,
                     gap_us=0.0 if fully_hidden else max(0.0, per_call_dur - per_call_lstar),
-                    gap_ratio=(Metric.unobserved()) if fully_hidden else ((Metric.unobserved() if (raw_gap_ratio := per_call_dur / per_call_lstar) is None else Metric.present(raw_gap_ratio)) if per_call_lstar > 0.0 else (Metric.unobserved())),
-                    roofline_efficiency=Metric.unobserved() if eff is None else Metric.present(eff),
-                    ascend_kernel=_RECOVER_SSM_KERNEL_NAME,
+                    gap_ratio=Metric.present(per_call_dur / per_call_lstar) if (not fully_hidden and per_call_lstar > 0.0) else Metric.unobserved(),
+                    roofline_efficiency=_numeric_metric(eff), ascend_kernel=_RECOVER_SSM_KERNEL_NAME,
                     logical_role=clean_role or row_cur.logical_role,
                 )
         out_rows = _contract_collapsed_dag_preds(rows, out_rows, group_members, group_collapsed_occ, renamed_occ)
     return out_rows, out_demands
 
 
-def _resolved_execution_dtype(spec: OpSpec | None) -> str:
-    """Read resolved execution Cube/compute precision from a prepared ``OpSpec``."""
-    if spec is None:
-        return ""
-    exec_dt = spec.quant.execution_compute_format.text_or("").strip()
-    if exec_dt:
+def _resolved_execution_dtype(
+    node: LogicalOpNode | None, physical: PhysicalKernelOp | None = None, *, has_explicit_dtype: bool = True,
+) -> str:
+    """Read resolved execution Cube/compute precision from a pure SSA or physical node."""
+    if node is not None and (exec_dt := node.quant.execution_compute_format.text_or("").strip()):
         return exec_dt
-    return str(spec.dtype or "").strip()
+    if physical is not None and physical.outputs:
+        return physical.outputs[0].dtype.value
+    if node is not None and has_explicit_dtype and node.logical_outputs:
+        return node_primary_dtype(node).value
+    return ""
 
 
 class _OperatorLabel(TypedDict):
@@ -1732,7 +1734,8 @@ class _RawRecord(_OperatorLabel):
     ordinal: int
     topology: OccurrenceTopology
     occurrence: OpOccurrence
-    spec: OpSpec | None
+    logical_node: LogicalOpNode | None
+    source_row: OperatorSequenceRow
     kernel_binding: KernelBinding | None
     precision_abi: TensorPrecisionABI | None
     stream: StreamId
@@ -1944,19 +1947,22 @@ def _origin_replay_clocks(step: OriginStepEvaluation) -> OriginReplayClocks:
 
 def _timeline_to_raw_records(
     timeline: Sequence[OperatorSequenceRow], *, case: Case,
-    op_spec_by_occ: Mapping[OpOccurrence, OpSpec],
+    logical_by_occ: Mapping[OpOccurrence, LogicalOpNode],
     step_transport_obligations: _Transport | None = None,
 ) -> list[_RawRecord]:
     step_obs = step_transport_obligations if isinstance(step_transport_obligations, Mapping) else {}
     records: list[_RawRecord] = []
     for row in timeline:
         occ = row.occurrence
-        spec = _slot_value(row.op_spec) or op_spec_by_occ.get(occ)
+        node = logical_by_occ.get(occ)
+        if node is None:
+            node = _lift_origin_spec(row)
+        origin_row = row if isinstance(row, OriginStepRow) else None
+        physical = origin_row.physical_kernel if origin_row is not None else None
         kb = _slot_value(row.kernel_binding)
         prec_abi = _slot_value(row.precision_abi)
-        if prec_abi is None and spec is not None:
-            prec_abi = _slot_value(spec.precision_abi)
-        recipe = str(row.recipe or (spec.recipe if spec is not None else ""))
+        impl_label = _node_impl_label(node, physical) or str(row.implementation or "")
+        recipe = impl_label or row.recipe
         row_obs = _slot_value(row.transport_obligations)
         if row_obs is None and step_obs:
             row_obs = _lookup_transport(step_obs, occ)
@@ -1966,24 +1972,28 @@ def _timeline_to_raw_records(
         end_us = max(0.0, (end_ms or start_ms) * US_PER_MS)
         records.append({
             "ordinal": row.ordinal,
-            "topology": _occurrence_topology(row, EMPTY_SLOT if spec is None else Slot.of(spec), start_us, end_us),
+            "topology": _occurrence_topology(row, EMPTY_SLOT if node is None else Slot.of(node), start_us, end_us),
             "occurrence": occ,
             "op_id": occ.op_id,
-            "spec": spec,
+            "logical_node": node,
+            "source_row": row,
             "kernel_binding": kb,
             "precision_abi": prec_abi,
             "family": row.family,
             "recipe": recipe,
             "stream": row.stream,
             "shape": row.shape,
-            "dtype": _resolved_execution_dtype(spec) or row.dtype or case.model.compute_dtype or "",
+            "dtype": (
+                _resolved_execution_dtype(node, physical)
+                or row.dtype or case.model.compute_dtype or ""
+            ),
             "predecessors": row.predecessors,
             "work": tuple(row.work or ()),
             "implementation": str(row.implementation or ""),
             "transport_obligations": row_obs,
             "reshard_action": _slot_value(row.reshard_action),
             "transport_bound_ms": row.transport_bound_ms.value if row.transport_bound_ms.status == "present" else None,
-            "origin_row": row if isinstance(row, OriginStepRow) else None,
+            "origin_row": origin_row,
             "start_us": start_us,
             "end_us": end_us,
         })
@@ -1991,18 +2001,22 @@ def _timeline_to_raw_records(
 
 
 def _occurrence_topology(
-    row: OperatorSequenceRow, spec: Slot[OpSpec], start_us: float, end_us: float,
+    row: OperatorSequenceRow, node: Slot[LogicalOpNode], start_us: float, end_us: float,
 ) -> OccurrenceTopology:
     occurrence = row.occurrence
     op_id = occurrence.op_id
     family = row.family.strip().lower()
-    capture = spec.value.capture if spec.present else EMPTY_SLOT
+    capture = node.value.capture if node.present else EMPTY_SLOT
     draft = op_id.startswith("draft") or (capture.present and capture.value.producer_scope == "draft")
     commit = family == "recover_ssm_commit"
+    if node.present:
+        deps = tuple(dict.fromkeys((*node.value.data_deps, *node.value.control_deps), True))
+    elif isinstance(row, OriginStepRow):
+        deps = tuple(dict.fromkeys((*row.physical_kernel.data_deps, *row.physical_kernel.control_deps), True))
+    else:
+        deps = ()
     return OccurrenceTopology(
-        occurrence, op_id, family, row.predecessors,
-        tuple(str(dep) for dep in spec.value.deps) if spec.present else (),
-        start_us, end_us, draft, commit,
+        occurrence, op_id, family, row.predecessors, deps, start_us, end_us, draft, commit,
     )
 
 
@@ -2260,58 +2274,44 @@ def _extract_per_layer_timings(
             op_exp_map[micro_site] = float(m_exp_ns) / denom_us
             op_dur_ns_map[micro_site] = m_dur_ns
             op_exp_ns_map[micro_site] = m_exp_ns
+            weighted_items = [(mr, float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items]
             op_work_map[micro_site] = (
-                sum(float(mr.flops) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.vector_ops) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.hbm_read_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.hbm_write_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.hbm_total_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.mte2_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.mte3_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.fixpipe_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
-                sum(float(mr.link_bytes) * (float(max(1, int(mr.repeat_count))) if is_recover_tail else 1.0) for mr, _, _, _, _ in m_items) * w_inv,
+                sum(float(mr.flops) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.vector_ops) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.hbm_read_bytes) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.hbm_write_bytes) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.hbm_total_bytes) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.mte2_bytes) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.mte3_bytes) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.fixpipe_bytes) * w for mr, w in weighted_items) * w_inv,
+                sum(float(mr.link_bytes) * w for mr, w in weighted_items) * w_inv,
                 m_cube_pk,
             )
             fully_hidden = m_dur_ns > 0 and m_exp_ns == 0
-            if fully_hidden:
-                m_ls_ns: int | None = 0
-            elif has_demands:
-                m_ls_ns = int(max(
-                    (
-                        sum(int(m_dem.get(name, 0)) for _, _, _, _, m_dem in m_items if m_dem is not None)
-                        for name in CERT_RESOURCE_NAMES
-                    ),
+            m_ls_ns: int | None = (
+                0 if fully_hidden else int(max(
+                    (sum(int(m_dem.get(name, 0)) for _, _, _, _, m_dem in m_items if m_dem is not None) for name in CERT_RESOURCE_NAMES),
                     default=0,
-                ))
-            else:
-                m_ls_ns = m_items[0][3] if len(m_items) == 1 else None
+                )) if has_demands else (m_items[0][3] if len(m_items) == 1 else None)
+            )
             if m_ls_ns is not None:
-                op_lstar_map[micro_site] = float(m_ls_ns) / denom_us
+                micro_lstar = op_lstar_map[micro_site] = float(m_ls_ns) / denom_us
                 op_lstar_ns_map[micro_site] = m_ls_ns
-                micro_lstar = op_lstar_map[micro_site]
                 micro_duration = op_map[micro_site][1]
                 owner = m_items[0][0]
                 op_bound_map[micro_site] = OccurrenceBound(
                     micro_lstar, 0.0 if fully_hidden else max(0.0, micro_duration - micro_lstar),
-                    (Metric.unobserved() if (raw_gap_ratio := micro_duration / micro_lstar) is None else Metric.present(raw_gap_ratio)) if micro_lstar else (Metric.unobserved()),
+                    Metric.present(micro_duration / micro_lstar) if micro_lstar else Metric.unobserved(),
                     owner.dominant_bound, owner.bound_display,
                 )
             else:
                 op_lstar_map.pop(micro_site, None)
                 op_lstar_ns_map.pop(micro_site, None)
         out[key] = {
-            "start_us": min_s,
-            "end_us": max_e,
-            "span_us": max(0.0, max_e - min_s),
-            "ops": op_map,
-            "trace_sites": trace_sites,
-            "ops_exposed": op_exp_map,
-            "ops_lstar": op_lstar_map,
-            "ops_dur_ns": op_dur_ns_map,
-            "ops_exposed_ns": op_exp_ns_map,
-            "ops_lstar_ns": op_lstar_ns_map,
-            "ops_work": op_work_map,
-            "ops_bound": op_bound_map,
+            "start_us": min_s, "end_us": max_e, "span_us": max(0.0, max_e - min_s),
+            "ops": op_map, "trace_sites": trace_sites, "ops_exposed": op_exp_map,
+            "ops_lstar": op_lstar_map, "ops_dur_ns": op_dur_ns_map, "ops_exposed_ns": op_exp_ns_map,
+            "ops_lstar_ns": op_lstar_ns_map, "ops_work": op_work_map, "ops_bound": op_bound_map,
             "residual_block_size": block_by_layer.get(key[1], 0) if key[0] == "target" else 0,
         }
     return out
@@ -2381,32 +2381,25 @@ def _aggregate_bundle_cohort_rows(
             [(float(m[0].flops) * float(max(1, int(m[0].repeat_count))), float(m[0].cube_peak_flops_per_s)) for m in members],
             rep.cube_peak_flops_per_s,
         )
+        mw = [(m[0], float(max(1, int(m[0].repeat_count)))) for m in members]
         folded_rows.append(replace(
-            rep,
-            ordinal=len(folded_rows),
-            repeat_count=cnt,
-            dur_us=avg_dur_us,
-            exposed_dur_us=0.0 if fully_hidden else avg_exp_us,
-            dur_ns=tot_dur_ns,
-            exposed_ns=tot_exp_ns,
+            rep, ordinal=len(folded_rows), repeat_count=cnt, dur_us=avg_dur_us,
+            exposed_dur_us=0.0 if fully_hidden else avg_exp_us, dur_ns=tot_dur_ns, exposed_ns=tot_exp_ns,
             host_bubble_ns=sum(row.host_bubble_ns for row, _ in members),
-            l_star_ns=tot_lstar_ns,
-            l_star_lean_us=avg_lstar_us,
+            l_star_ns=tot_lstar_ns, l_star_lean_us=avg_lstar_us,
             gap_us=0.0 if fully_hidden else max(0.0, avg_dur_us - avg_lstar_us),
             gap_ratio=Metric.present(avg_dur_us / avg_lstar_us) if not fully_hidden and avg_lstar_us > 0.0 else Metric.not_applicable(),
             roofline_efficiency=Metric.present(eff) if eff is not None else Metric.not_applicable(),
-            is_overlapped=fully_hidden,
-            flops=sum(float(m[0].flops) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            cube_peak_flops_per_s=agg_cube_peak,
-            vector_ops=sum(float(m[0].vector_ops) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            hbm_read_bytes=sum(float(m[0].hbm_read_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            hbm_write_bytes=sum(float(m[0].hbm_write_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            hbm_total_bytes=sum(float(m[0].hbm_total_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            mte2_bytes=sum(float(m[0].mte2_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            mte3_bytes=sum(float(m[0].mte3_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            fixpipe_bytes=sum(float(m[0].fixpipe_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            link_bytes=sum(float(m[0].link_bytes) * float(max(1, int(m[0].repeat_count))) for m in members) * inv,
-            logical_role=role_txt,
+            is_overlapped=fully_hidden, cube_peak_flops_per_s=agg_cube_peak, logical_role=role_txt,
+            flops=sum(float(r.flops) * w for r, w in mw) * inv,
+            vector_ops=sum(float(r.vector_ops) * w for r, w in mw) * inv,
+            hbm_read_bytes=sum(float(r.hbm_read_bytes) * w for r, w in mw) * inv,
+            hbm_write_bytes=sum(float(r.hbm_write_bytes) * w for r, w in mw) * inv,
+            hbm_total_bytes=sum(float(r.hbm_total_bytes) * w for r, w in mw) * inv,
+            mte2_bytes=sum(float(r.mte2_bytes) * w for r, w in mw) * inv,
+            mte3_bytes=sum(float(r.mte3_bytes) * w for r, w in mw) * inv,
+            fixpipe_bytes=sum(float(r.fixpipe_bytes) * w for r, w in mw) * inv,
+            link_bytes=sum(float(r.link_bytes) * w for r, w in mw) * inv,
         ))
         folded_demands.append(sum_dem)
         arch_exposed_ns[arch_id] += tot_exp_ns
@@ -2664,7 +2657,7 @@ def _extract_work_items(
 
 def _inherit_fused_submodule(
     absorbed: Sequence[str],
-    op_spec_by_key: Mapping[tuple[int, str], OpSpec],
+    logical_by_key: Mapping[tuple[int, str], LogicalOpNode],
     struct_by_occ: _Structure,
     lp: LayerPlan | None,
     arch_scope: str,
@@ -2675,12 +2668,12 @@ def _inherit_fused_submodule(
     """Resolve fused op submodule read-only from its absorbed source operators."""
     fallback = ""
     for src in absorbed:
-        s_spec = op_spec_by_key.get((int(replica), src))
+        s_ir = logical_by_key.get((int(replica), src))
         s_node = struct_by_occ.get((int(replica), int(stage), src))
         s_rec: _OperatorLabel = {
             "op_id": src,
-            "family": s_spec.family if s_spec is not None else "",
-            "recipe": s_spec.recipe if s_spec is not None else "",
+            "family": s_ir.semantic_kind if s_ir is not None else "",
+            "recipe": _node_impl_label(s_ir),
         }
         cand = _resolve_op_submodule(s_rec, s_node, lp, arch_scope)
         if not fallback:
@@ -2702,27 +2695,27 @@ def _pipeline_map_from_eval(step_eval: StepEvaluation | None) -> dict[OpOccurren
 
 def _resolve_replay_work_metrics(
     rec: _RawRecord,
-    spec: OpSpec | None,
+    node: LogicalOpNode | None,
 ) -> tuple[float, Sequence[tuple[str, float]], float, float, float, float, float, float, float, float, float, float, float]:
     """Retain occurrence work independently of the directional HBM receipt."""
     work_items = rec["work"]
-    flops = float((spec.flops if spec is not None else 0.0) or 0.0)
-    matrix_flops: tuple[tuple[str, float], ...] = _normalize_matrix_flops(
-        tuple((item.dtype.value, item.flops) for item in spec.matrix_flops_typed) if spec is not None else None
+    rw = _slot_value(node.execution.lowering.resource_work) if node is not None else None
+    matrix_flops: tuple[tuple[str, float], ...] = (
+        _normalize_matrix_flops(rw.aic_flops) if rw is not None and rw.aic_flops else ()
     )
-    vec_ops = float((spec.vector_ops if spec is not None else 0.0) or 0.0)
-    link_bytes = float((spec.link_bytes if spec is not None else 0.0) or 0.0)
-    hbm_r, hbm_w, hbm_tot, mte2, mte3, fixpipe, l2_hit = _hbm_read_write_l2(spec, work_items=work_items)
-    h2d_bytes, d2h_bytes = _extract_op_host_transfer_bytes(spec, work_items=work_items)
+    flops = float(sum(amount for _, amount in matrix_flops))
+    vec_ops = float(rw.total_aiv_ops) if rw is not None else 0.0
+    link_bytes = float(
+        (node.sharding.wire_bytes.value_or(0.0) if node is not None else 0.0)
+        or (rw.hccl_bytes if rw is not None else 0.0)
+    )
+    hbm_r, hbm_w, hbm_tot, mte2, mte3, fixpipe, l2_hit = _hbm_read_write_l2(node, work_items=work_items)
+    h2d_bytes, d2h_bytes = _extract_op_host_transfer_bytes(node, work_items=work_items)
     use_fallback = (
-        spec is None
+        node is None
         or (
-            flops == 0.0
-            and vec_ops == 0.0
-            and hbm_tot == 0.0
-            and link_bytes == 0.0
-            and h2d_bytes == 0.0
-            and d2h_bytes == 0.0
+            flops == 0.0 and vec_ops == 0.0 and hbm_tot == 0.0
+            and link_bytes == 0.0 and h2d_bytes == 0.0 and d2h_bytes == 0.0
         )
     )
     if use_fallback:
@@ -2770,20 +2763,17 @@ def _resolve_row_fusion_binding(
     rec: _RawRecord,
     desc: AscendKernelDescriptor,
     pipe: FusedPipelineDescriptor | None,
-    spec: OpSpec | None,
+    node: LogicalOpNode | None,
     absorbed: Sequence[str],
 ) -> tuple[str, str, str, bool, str, bool, str]:
     """Project read-only binding state and kernel identity for fused rewrite pipelines."""
     pipe_impl = str(pipe.implementation or "") if pipe is not None else ""
-    is_unbound_fused = bool(
-        pipe_impl.startswith(_REWRITE_FORMULA_PREFIX)
-
-    )
+    is_unbound_fused = bool(pipe_impl.startswith(_REWRITE_FORMULA_PREFIX))
     is_unbound_ext = bool(
-        spec is not None and spec.source_boundary == "call" and desc.needs_new_kernel
+        node is not None and node.source_boundary == "call" and desc.needs_new_kernel
         and not desc.is_shipping_abi
     )
-    binding: Slot[str] = spec.execution.lowering.binding_state if spec is not None else EMPTY_SLOT
+    binding: Slot[str] = node.execution.lowering.binding_state if node is not None else EMPTY_SLOT
     binding_state = binding.value_or("")
     op_binding = binding_state or (
         BINDING_STATE_UNBOUND_FORMULA if (is_unbound_fused or is_unbound_ext) else BINDING_STATE_BOUND
@@ -2930,7 +2920,8 @@ class _OperatorRowExtras(TypedDict, total=False):
     opt_pillar: str
     kernel_binding: Slot[KernelBinding]
     precision_abi: Slot[TensorPrecisionABI]
-    op_spec: Slot[OpSpec]
+    logical_op: Slot[LogicalOpNode]
+    physical_kernel: Slot[PhysicalKernelOp]
     h2d_bytes: float
     d2h_bytes: float
     host_node_id: int
@@ -2981,7 +2972,7 @@ def _build_prelim_operator_rows(
     subgraph_by_occ: _Structure,
     tail_closure: frozenset[OpOccurrence] = frozenset(),
     pipeline_by_occ: Mapping[OpOccurrence, FusedPipelineDescriptor],
-    op_spec_by_key: Mapping[tuple[int, str], OpSpec],
+    logical_by_key: Mapping[tuple[int, str], LogicalOpNode],
 ) -> tuple[list[OperatorExportRow], list[dict[str, int]], dict[int, _StagePeaks]]:
     """[Cohesive-Pipeline] Assemble unfolded per-op export rows, physical work, and resource demand vectors."""
     archetypes_by_id = {a.archetype_id: a for a in archetypes}
@@ -2998,25 +2989,27 @@ def _build_prelim_operator_rows(
         peaks: _StagePeaks | None = None
         op_demand: dict[str, int] | None = None
         occ: OpOccurrence = rec["occurrence"]
-        spec: OpSpec | None = rec["spec"]
+        node: LogicalOpNode | None = rec["logical_node"]
+        physical = origin_row.physical_kernel if origin_row is not None else None
+        export_op: LogicalOpNode | PhysicalKernelOp | None = node if node is not None else physical
         pipe = pipe_map.get(occ)
-        sharding = spec.sharding if spec is not None else None
+        sharding = node.sharding if node is not None else None
         pipe_sources = pipe.absorbed_source_op_ids if pipe is not None else ()
-        declared_sources = spec.contraction_source_ids if spec is not None else ()
+        declared_sources = _node_contraction_source_ids(node) if node is not None else ()
         absorbed = tuple({str(source): None for source in (*pipe_sources, *declared_sources)})
         arch = _assign_op_archetype(
-            rec["op_id"], spec, archetypes_by_id, target_arch_by_rep_layer,
+            rec["op_id"], node, archetypes_by_id, target_arch_by_rep_layer,
             occurrence=occ, tail_closure=tail_closure, absorbed_source_ops=absorbed,
         )
         lp = rep_lp_by_idx.get(arch.rep_layer_index.value) if arch.scope == "target" and arch.rep_layer_index.present else None
         occ_key = (int(occ.replica), int(occ.stage), rec["op_id"])
         s_node = struct_by_occ.get(occ_key)
         sg_info = subgraph_by_occ.get(occ_key)
-        layer_idx = extract_layer_index(rec["op_id"], spec.layer if spec is not None else None)
+        layer_idx = extract_layer_index(rec["op_id"], node.layer_idx if node is not None else None)
         if layer_idx is None and absorbed:
             for src in absorbed:
-                src_spec = op_spec_by_key.get((int(occ.replica), src))
-                layer_idx = extract_layer_index(src, src_spec.layer if src_spec is not None else None)
+                src_node = logical_by_key.get((int(occ.replica), src))
+                layer_idx = extract_layer_index(src, src_node.layer_idx if src_node is not None else None)
                 if layer_idx is not None:
                     break
         layer_label = (
@@ -3025,10 +3018,10 @@ def _build_prelim_operator_rows(
         )
         submodule = (
             _inherit_fused_submodule(
-                absorbed, op_spec_by_key, struct_by_occ, lp, arch.scope,
+                absorbed, logical_by_key, struct_by_occ, lp, arch.scope,
                 replica=int(occ.replica), stage=int(occ.stage),
             )
-            if (spec is None and absorbed)
+            if (node is None and absorbed)
             else _resolve_op_submodule(rec, s_node, lp, arch.scope)
         )
         stream_idx = classify_stream_index(rec["stream"], rec["family"], rec["op_id"])
@@ -3053,7 +3046,7 @@ def _build_prelim_operator_rows(
             (
                 flops, matrix_flops, vec_ops, link_bytes, hbm_r, hbm_w, hbm_tot,
                 mte2, mte3, fixpipe, l2_hit, h2d_bytes, d2h_bytes,
-            ) = _resolve_replay_work_metrics(rec, spec)
+            ) = _resolve_replay_work_metrics(rec, node)
             op_demand, cube_peak = _replay_resource_demands_ns(
                 flops=flops, vector_ops=vec_ops, hbm_read=hbm_r, hbm_write=hbm_w,
                 link_bytes=link_bytes, dtype=rec["dtype"], peaks=peaks, matrix_flops=matrix_flops,
@@ -3076,8 +3069,7 @@ def _build_prelim_operator_rows(
             if origin_row is None:
                 raise ModelingError(f"origin_kernel_receipt_required:{occ}")
             evaluated = origin_row.evaluated_kernel
-            physical = origin_row.physical_kernel
-            issued = evaluated.issued_work.value_or(physical.declared_work)
+            issued = evaluated.issued_work.value_or(ResourceWorkTerms())
             start_ns = evaluated.start_ns if evaluated.end_ns else round(evaluated.start_us * NS_PER_US)
             end_ns = evaluated.end_ns if evaluated.end_ns else round((evaluated.start_us + evaluated.duration_us) * NS_PER_US)
             row_dur_ns = end_ns - start_ns
@@ -3105,11 +3097,12 @@ def _build_prelim_operator_rows(
             h2d_phys_bps = host_channel.value.physical_peak_gbps * BYTES_PER_GB if host_channel.found else 0.0
             h2d_rate_source = host_channel.value.bw_provenance if host_channel.found else ""
         desc = resolve_ascend_kernel_identity(
-            rec["op_id"], spec, rec["family"], rec["recipe"], rec["shape"], rec["dtype"],
+            rec["op_id"], export_op, rec["family"], rec["recipe"], rec["shape"], rec["dtype"],
             eff_case, lp, sources_by_occ.get(occ, ()),
             struct_node=s_node, subgraph_info=sg_info,
-            native_binding=_native_binding_from_pipeline(pipe) if spec is None else None,
+            native_binding=_native_binding_from_pipeline(pipe) if export_op is None else None,
             kernel_binding=rec.get("kernel_binding"),
+            precision_abi=rec.get("precision_abi"),
         )
         sem_atoms = extract_semantic_atoms(
             rec["op_id"], rec["family"], rec["recipe"], absorbed, sharding=sharding,
@@ -3127,30 +3120,27 @@ def _build_prelim_operator_rows(
             if r_axis and r_kind and r_kind != "none":
                 comm_dom = f"{r_axis.upper()} ({r_kind})"
         op_binding, ascend_kernel, kernel_status, needs_new_kernel, new_kernel_spec, is_shipping_abi, opt_pillar = (
-            _resolve_row_fusion_binding(rec, desc, pipe, spec, absorbed)
+            _resolve_row_fusion_binding(rec, desc, pipe, node, absorbed)
         )
         row_extras: _OperatorRowExtras = {
-            "is_shipping_abi": is_shipping_abi,
-            "dur_ns": row_dur_ns,
-            "exposed_ns": exposed_ns,
-            "l_star_ns": row_l_star_ns,
-            "opt_pillar": opt_pillar,
-            "kernel_binding": Slot.of(raw_kernel_binding) if (raw_kernel_binding := rec.get("kernel_binding")) is not None else EMPTY_SLOT,
-            "precision_abi": Slot.of(raw_precision_abi) if (raw_precision_abi := rec.get("precision_abi")) is not None else EMPTY_SLOT,
-            "op_spec": Slot.of(spec) if spec is not None else EMPTY_SLOT,
-            "h2d_bytes": h2d_bytes,
-            "d2h_bytes": d2h_bytes,
-            "host_node_id": host_node_id,
-            "host_root_complex_id": host_rc_id,
+            "is_shipping_abi": is_shipping_abi, "dur_ns": row_dur_ns, "exposed_ns": exposed_ns,
+            "l_star_ns": row_l_star_ns, "opt_pillar": opt_pillar,
+            "kernel_binding": _opt_slot(rec.get("kernel_binding")),
+            "precision_abi": _opt_slot(rec.get("precision_abi")),
+            "logical_op": _opt_slot(node),
+            "physical_kernel": _opt_slot(physical),
+            "h2d_bytes": h2d_bytes, "d2h_bytes": d2h_bytes,
+            "host_node_id": host_node_id, "host_root_complex_id": host_rc_id,
             "h2d_service_bw_gbps": Metric.present(float(h2d_svc_bps) / BYTES_PER_GB) if h2d_svc_bps else Metric.unobserved(),
             "h2d_physical_ceiling_gbps": Metric.present(h2d_phys_bps / BYTES_PER_GB) if h2d_phys_bps > 0.0 else Metric.unobserved(),
             "h2d_rate_source": h2d_rate_source,
         }
         if origin_row is not None:
             evaluated = origin_row.evaluated_kernel
-            invocation = _slot_value(evaluated.abi_invocation)
-            segment = _slot_value(evaluated.capture_segment_key)
-            lineage = _slot_value(evaluated.capture_lineage)
+            invocation, segment, lineage = (
+                _slot_value(evaluated.abi_invocation), _slot_value(evaluated.capture_segment_key),
+                _slot_value(evaluated.capture_lineage),
+            )
             row_extras.update({
                 "core_type": evaluated.core_type,
                 "capture_mode": lineage.capture.effective_capture_mode if lineage else origin_row.physical_kernel.capture_mode,
@@ -3160,50 +3150,36 @@ def _build_prelim_operator_rows(
                 "abi_signature_digest": invocation.signature_digest() if invocation else "",
                 "microarch": Slot.of(_project_kernel_microarch(origin_row)),
                 "pipeline_schedule": evaluated.pipeline_schedule,
-                "host_submit_ns": evaluated.host_submit_ns,
-                "descriptor_issue_ns": evaluated.descriptor_issue_ns,
-                "mfu_pct": Metric.present(evaluated.mfu * _PERCENT),
-                "vec_mfu_pct": Metric.present(evaluated.vec_mfu * _PERCENT),
-                "mbu_pct": Metric.present(evaluated.mbu * _PERCENT),
-                "read_mbu_pct": Metric.present(evaluated.read_mbu * _PERCENT),
-                "write_mbu_pct": Metric.present(evaluated.write_mbu * _PERCENT),
-                "link_util_pct": Metric.present(evaluated.link_util * _PERCENT),
+                "host_submit_ns": evaluated.host_submit_ns, "descriptor_issue_ns": evaluated.descriptor_issue_ns,
+                "mfu_pct": Metric.present(evaluated.mfu * _PERCENT), "vec_mfu_pct": Metric.present(evaluated.vec_mfu * _PERCENT),
+                "mbu_pct": Metric.present(evaluated.mbu * _PERCENT), "read_mbu_pct": Metric.present(evaluated.read_mbu * _PERCENT),
+                "write_mbu_pct": Metric.present(evaluated.write_mbu * _PERCENT), "link_util_pct": Metric.present(evaluated.link_util * _PERCENT),
                 "host_dma_util_pct": Metric.present(evaluated.host_dma_util * _PERCENT),
                 "subgraph_region": str(sg_info["subgraph_id"]) if sg_info is not None and "subgraph_id" in sg_info else "",
             })
             if evaluated.pipeline_schedule.present:
-                schedule = evaluated.pipeline_schedule.value
+                sc = evaluated.pipeline_schedule.value
                 row_extras.update({
-                    "sim_aic_mac_ratio": Metric.present(schedule.aic_mac_ratio),
-                    "sim_aic_mte1_ratio": Metric.present(schedule.aic_mte1_ratio),
-                    "sim_aic_mte2_active_ratio": Metric.present(schedule.aic_mte2_ratio),
-                    "sim_aic_fixpipe_ratio": Metric.present(schedule.aic_fixpipe_ratio),
-                    "sim_aic_scalar_ratio": Metric.present(schedule.aic_scalar_ratio),
-                    "sim_aiv_vec_ratio": Metric.present(schedule.aiv_vec_ratio),
-                    "sim_aiv_mte2_active_ratio": Metric.present(schedule.aiv_mte2_ratio),
-                    "sim_aiv_mte3_ratio": Metric.present(schedule.aiv_mte3_ratio),
-                    "flag_wait_ratio": Metric.present(schedule.flag_wait_ratio),
-                    "cv_sync_wait_ratio": Metric.present(schedule.cv_sync_wait_ratio),
+                    "sim_aic_mac_ratio": Metric.present(sc.aic_mac_ratio), "sim_aic_mte1_ratio": Metric.present(sc.aic_mte1_ratio),
+                    "sim_aic_mte2_active_ratio": Metric.present(sc.aic_mte2_ratio), "sim_aic_fixpipe_ratio": Metric.present(sc.aic_fixpipe_ratio),
+                    "sim_aic_scalar_ratio": Metric.present(sc.aic_scalar_ratio), "sim_aiv_vec_ratio": Metric.present(sc.aiv_vec_ratio),
+                    "sim_aiv_mte2_active_ratio": Metric.present(sc.aiv_mte2_ratio), "sim_aiv_mte3_ratio": Metric.present(sc.aiv_mte3_ratio),
+                    "flag_wait_ratio": Metric.present(sc.flag_wait_ratio), "cv_sync_wait_ratio": Metric.present(sc.cv_sync_wait_ratio),
                 })
         elif peaks is not None and op_demand is not None:
             # Replay rows carry evaluated work and timestamps even when they
             # have no leaf program or launch geometry.
-            duration_s = dur_us / US_PER_SECOND
-            vector_peak = peaks["vector_peak_ops_per_s"]
+            duration_s, vector_peak = dur_us / US_PER_SECOND, peaks["vector_peak_ops_per_s"]
             read_s = hbm_r / peaks["hbm_read_bytes_per_s"] if hbm_r else 0.0
             write_s = hbm_w / peaks["hbm_write_bytes_per_s"] if hbm_w else 0.0
             bus_s = max(read_s, write_s) + peaks.get("hbm_rw_alpha", 0.0) * min(read_s, write_s)
             row_extras.update({
                 "microarch": Slot.of(KernelMicroarchTelemetry(
-                    split_k=0, db_depth=0, aic_aiv_path="",
-                    gap_attribution_us=max(0.0, dur_us - l_star_us),
+                    split_k=0, db_depth=0, aic_aiv_path="", gap_attribution_us=max(0.0, dur_us - l_star_us),
                     achieved_tflops=flops / (duration_s * _FLOPS_PER_TERAFLOP) if duration_s else 0.0,
                     achieved_bw_gbps=(link_bytes or hbm_tot) / (duration_s * BYTES_PER_GB) if duration_s else 0.0,
-                    arithmetic_intensity=flops / hbm_tot if hbm_tot else 0.0,
-                    roofline_ceiling_us=l_star_us,
-                    l2_traffic_bytes=round(sum(
-                        item.amount for item in rec["work"] if item.resource in {"l2_hit", "l2_miss"}
-                    )),
+                    arithmetic_intensity=flops / hbm_tot if hbm_tot else 0.0, roofline_ceiling_us=l_star_us,
+                    l2_traffic_bytes=round(sum(item.amount for item in rec["work"] if item.resource in {"l2_hit", "l2_miss"})),
                 )),
                 "mfu_pct": Metric.present(flops / (cube_peak * duration_s) * _PERCENT) if cube_peak and duration_s else Metric.not_applicable(),
                 "vec_mfu_pct": Metric.present(vec_ops / (vector_peak * duration_s) * _PERCENT) if vector_peak and duration_s else Metric.not_applicable(),
@@ -3213,62 +3189,27 @@ def _build_prelim_operator_rows(
                 "link_util_pct": Metric.present(op_demand[CERT_FABRIC_RESOURCE_NAME] / row_dur_ns * _PERCENT) if row_dur_ns else Metric.not_applicable(),
             })
         row_fields: _OperatorRowFields = {
-            "ordinal": len(prelim_rows),
-            "occurrence": occ,
-            "op_id": rec["op_id"],
-            "layer": EMPTY_SLOT if layer_idx is None else Slot.of(layer_idx),
-            "layer_label": layer_label,
-            "submodule": submodule,
-            "family": rec["family"],
-            "recipe": rec["recipe"],
-            "implementation": ascend_kernel,
-            "stream": rec["stream"],
-            "stream_index": stream_idx,
+            "ordinal": len(prelim_rows), "occurrence": occ, "op_id": rec["op_id"],
+            "layer": _opt_slot(layer_idx), "layer_label": layer_label, "submodule": submodule,
+            "family": rec["family"], "recipe": rec["recipe"], "implementation": ascend_kernel,
+            "stream": rec["stream"], "stream_index": stream_idx,
             "task_type": classify_task_type(rec["family"], flops, vec_ops, link_bytes),
-            "shape": rec["shape"],
-            "dtype": rec["dtype"],
-            "predecessors": rec["predecessors"],
-            "start_us": start_ns / NS_PER_US,
-            "end_us": end_ns / NS_PER_US,
-            "dur_us": dur_us,
-            "start_ns": start_ns,
-            "end_ns": end_ns,
-            "flops": flops,
-            "vector_ops": vec_ops,
-            "hbm_read_bytes": hbm_r,
-            "hbm_write_bytes": hbm_w,
-            "hbm_total_bytes": hbm_tot,
-            "mte2_bytes": mte2,
-            "mte3_bytes": mte3,
-            "fixpipe_bytes": fixpipe,
-            "link_bytes": link_bytes,
-            "l2_hit_pct": l2_hit,
-            "dominant_bound": dom_bound,
-            "l_star_lean_us": l_star_us,
-            "gap_us": gap_us,
-            "gap_ratio": gap_ratio,
-            "gap_radar_rank": 0,
-            "roofline_efficiency": roofline,
-            "absorbed_source_ops": absorbed,
-            "archetype_id": arch.archetype_id,
-            "archetype_title": layer_label,
-            "model_scope": arch.scope,
-            "repeat_count": 1,
-            "logical_role": desc.logical_role,
-            "ascend_kernel": ascend_kernel,
-            "kernel_backend": desc.kernel_backend,
-            "kernel_status": kernel_status,
-            "source_ref": desc.source_ref,
-            "tensor_contract": desc.tensor_contract,
-            "exposed_dur_us": exposed_us,
-            "cube_peak_flops_per_s": cube_peak,
+            "shape": rec["shape"], "dtype": rec["dtype"], "predecessors": rec["predecessors"],
+            "start_us": start_ns / NS_PER_US, "end_us": end_ns / NS_PER_US, "dur_us": dur_us,
+            "start_ns": start_ns, "end_ns": end_ns, "flops": flops, "vector_ops": vec_ops,
+            "hbm_read_bytes": hbm_r, "hbm_write_bytes": hbm_w, "hbm_total_bytes": hbm_tot,
+            "mte2_bytes": mte2, "mte3_bytes": mte3, "fixpipe_bytes": fixpipe, "link_bytes": link_bytes,
+            "l2_hit_pct": l2_hit, "dominant_bound": dom_bound, "l_star_lean_us": l_star_us,
+            "gap_us": gap_us, "gap_ratio": gap_ratio, "gap_radar_rank": 0, "roofline_efficiency": roofline,
+            "absorbed_source_ops": absorbed, "archetype_id": arch.archetype_id, "archetype_title": layer_label,
+            "model_scope": arch.scope, "repeat_count": 1, "logical_role": desc.logical_role,
+            "ascend_kernel": ascend_kernel, "kernel_backend": desc.kernel_backend, "kernel_status": kernel_status,
+            "source_ref": desc.source_ref, "tensor_contract": desc.tensor_contract,
+            "exposed_dur_us": exposed_us, "cube_peak_flops_per_s": cube_peak,
             "bound_display": BOUND_DISPLAY_LABELS.get(dom_bound, dom_bound),
-            "needs_new_kernel": needs_new_kernel,
-            "new_kernel_spec": new_kernel_spec,
-            "canonical_op_key": desc.canonical_op_key,
-            "semantic_atoms": sem_atoms,
-            "comm_domain_tag": comm_dom,
-            "binding_state": op_binding,
+            "needs_new_kernel": needs_new_kernel, "new_kernel_spec": new_kernel_spec,
+            "canonical_op_key": desc.canonical_op_key, "semantic_atoms": sem_atoms,
+            "comm_domain_tag": comm_dom, "binding_state": op_binding,
         }
         if origin_row is not None:
             base_row: OperatorExportRow = OriginOperatorExportRow(
@@ -3284,12 +3225,11 @@ def _build_prelim_operator_rows(
 
 
 def _resolve_deployment_mode(parsed: Case, phase: str) -> str:
-    spine = _runtime_record(parsed, "single_spine")
+    del phase
+    spine_mode = parsed.runtime.spine_contract.value.deployment_mode if parsed.runtime.spine_contract.present else ""
     explicit = str(
-        declared_field(parsed.runtime.metadata, "deployment_mode").value_or("")
-        or spine.get("deployment_mode")
-        or declared_field(parsed.runtime.metadata, "deployment_role").value_or("")
-        or declared_field(parsed.runtime.metadata, "deployment").value_or("")
+        spine_mode
+        or parsed.runtime.stack_context.deployment_role
         or ""
     ).strip()
     if explicit:
@@ -3302,7 +3242,7 @@ def _resolve_deployment_mode(parsed: Case, phase: str) -> str:
     if p.pcp > 1 and p.cp > 1:
         return f"{DEPLOYMENT_MODE_LABELS['colocated']} (PCP+DCP)"
     prefix_mode = str(parsed.runtime.prefix_cache_mode or "private").strip().lower()
-    if prefix_mode in {"shared", "pooled"} or bool(declared_field(parsed.runtime.metadata, "kv_pooled").value_or(False)):
+    if prefix_mode in {"shared", "pooled"}:
         return DEPLOYMENT_MODE_LABELS["pd_pooled"]
     return DEPLOYMENT_MODE_LABELS["pd_unpooled"]
 
@@ -3358,11 +3298,15 @@ def _extract_scenario_meta(
     parsed: Case, step_req: StepRequest, final_rows: Sequence[OperatorExportRow],
     *, speculative_method: str,
 ) -> _Scenario:
-    topology_preset = str(declared_field(parsed.machine.topology_options, "topology_preset").value_or(""))
+    topology_preset = next(
+        (str(val) for key, val in reversed(parsed.machine.topology_options) if key == "topology_preset"),
+        "",
+    )
     reqs = parsed.workload.requests
     prompt_toks = int(reqs[0].prompt_tokens) if reqs else int(step_req.context or DEFAULT_SCENARIO_PROMPT_TOKENS)
     output_toks = int(reqs[0].output_tokens) if reqs else int(DEFAULT_SCENARIO_OUTPUT_TOKENS)
-    spec_tokens = _count(declared_field(parsed.runtime.metadata, "draft_proposal_tokens").value_or(0), "draft_proposal_tokens")
+    raw_proposals = parsed.runtime.speculative_input.draft_proposal_tokens
+    spec_tokens = _count(raw_proposals if isinstance(raw_proposals, int) else 0, "draft_proposal_tokens")
     # Only a decode query width implies draft proposals; a prefill prompt width never does.
     inferred = max(0, int(step_req.tokens) - 1) if step_req.phase == "decode" else 0
     proposals = spec_tokens if spec_tokens > 0 else inferred
@@ -3387,9 +3331,10 @@ def _extract_scenario_meta(
         avg_accepted = float(max(1, step_req.tokens))
     spec_method = _speculative_label(speculative_method) if proposals > 0 else "None"
 
-    exec_pol = _runtime_record(parsed, "execution_policy")
-    sp_enabled = bool(exec_pol.get("sp", False)) or any(
-        "sp_gather" in r.op_id or "sp_shard" in r.op_id for r in final_rows
+    exec_pol = parsed.runtime.execution_overrides.execution_policy
+    sp_enabled = (
+        (exec_pol.present and exec_pol.value.sp.value_or(False))
+        or any("sp_gather" in r.op_id or "sp_shard" in r.op_id for r in final_rows)
     )
     raw_tpot = _slot_value(parsed.slo.tpot_ms)
     tpot_slo = float(raw_tpot) if raw_tpot is not None else None
@@ -3592,8 +3537,9 @@ def _apply_display_dtypes(
     eff_case: Case,
     archetypes: Sequence[LayerArchetypeSpec],
     rep_lp_by_idx: Mapping[int, LayerPlan],
-    op_spec_by_occ: Mapping[OpOccurrence, OpSpec],
-    op_spec_by_key: Mapping[tuple[int, str], OpSpec],
+    logical_by_occ: Mapping[OpOccurrence, LogicalOpNode],
+    physical_by_occ: Mapping[OpOccurrence, PhysicalKernelOp],
+    logical_by_key: Mapping[tuple[int, str], LogicalOpNode],
 ) -> list[OperatorExportRow]:
     """Surface precision ABI display tags (e.g. ``mxfp4``) after Engine & target synthesis."""
     arch_by_id = {a.archetype_id: a for a in archetypes}
@@ -3605,12 +3551,18 @@ def _apply_display_dtypes(
             if (arch is not None and arch.scope == "target" and arch.rep_layer_index.present)
             else None
         )
-        spec = row.op_spec.value if row.op_spec.present else op_spec_by_occ.get(row.occurrence)
+        export_op: LogicalOpNode | PhysicalKernelOp | None = (
+            row.logical_op.value if row.logical_op.present
+            else row.physical_kernel.value if row.physical_kernel.present
+            else logical_by_occ.get(row.occurrence) or physical_by_occ.get(row.occurrence)
+        )
+        impl_label = _node_impl_label(logical_by_occ.get(row.occurrence), physical_by_occ.get(row.occurrence))
         disp_dt = resolve_operator_display_dtype(
-            row.op_id, spec, row.family, row.recipe, row.dtype, eff_case, lp,
+            row.op_id, export_op, row.family, impl_label or row.recipe, row.dtype, eff_case, lp,
             absorbed_source_ops=row.absorbed_source_ops,
-            op_spec_by_key=op_spec_by_key,
+            op_spec_by_key=logical_by_key,
             replica=int(row.occurrence.replica),
+            precision_abi=_slot_value(row.precision_abi),
         )
         out.append(replace(row, dtype=disp_dt) if disp_dt != row.dtype else row)
     return out
@@ -3623,7 +3575,8 @@ def _resolve_bundle_step_context(
     step_eval: StepEvaluation | None,
 ) -> tuple[Case, str, StepRequest, int, int, bool]:
     parsed = case if isinstance(case, Case) else parse_case(dict(case))
-    spec_tokens = _count(declared_field(parsed.runtime.metadata, "draft_proposal_tokens").value_or(0), "draft_proposal_tokens")
+    raw_proposals = parsed.runtime.speculative_input.draft_proposal_tokens
+    spec_tokens = _count(raw_proposals if isinstance(raw_proposals, int) else 0, "draft_proposal_tokens")
     track_name = _resolve_case_stack_track(parsed)
     if step_eval is not None:
         if request is not None and request != step_eval.request:
@@ -3681,7 +3634,6 @@ def finalize_evaluation(
     struct_by_occ: _Structure | None = None,
     subgraph_by_occ: _Structure | None = None,
     fold_archetypes: bool = False,
-    five_level_ladder: FiveLevelLadderMetrics | None = None,
 ) -> OriginReceipt:
     """[Cohesive-Pipeline] Finalize one evaluated step before report projection."""
     stage_waterfall: tuple[JsonObject, ...] = ()
@@ -3736,25 +3688,17 @@ def finalize_evaluation(
         origin is None and fold_archetypes and observations_path is None
         and (len(rep_lp_by_idx) < len(eff_case.model.layer_plans) or total_draft_layers > 1)
     )
-    op_spec_by_occ = {
-        row.occurrence: row.op_spec.value
-        for row in eff_eval.operators
-        if row.op_spec.present
+    logical_by_occ = {
+        row.occurrence: lifted for row in eff_eval.operators if (lifted := _lift_origin_spec(row)) is not None
     }
-    op_spec_by_key: dict[tuple[int, str], OpSpec] = {
-        (int(occ.replica), occ.op_id): spec
-        for occ, spec in op_spec_by_occ.items()
-    }
+    logical_by_key = {(int(occ.replica), occ.op_id): node for occ, node in logical_by_occ.items()}
+    physical_by_occ = {row.occurrence: row.physical_kernel for row in timeline if isinstance(row, OriginStepRow)}
     sources_by_occ: dict[OpOccurrence, Sequence[SourceRef]] = {
-        row.occurrence: row.sources
-        for row in eff_eval.operators
-        if row.sources
+        row.occurrence: row.sources for row in eff_eval.operators if row.sources
     }
-    rebound_primitive_table = (
-        primitive_table if primitive_table is not None else _slot_value(eff_eval.primitive_table)
-    )
+    rebound_primitive_table = primitive_table if primitive_table is not None else _slot_value(eff_eval.primitive_table)
     raw_records = _timeline_to_raw_records(
-        timeline, case=eff_case, op_spec_by_occ=op_spec_by_occ,
+        timeline, case=eff_case, logical_by_occ=logical_by_occ,
         step_transport_obligations=eff_eval.transport_obligations,
     )
     filtered_records, tail_closure = _prepare_bundle_records(
@@ -3764,57 +3708,35 @@ def finalize_evaluation(
         filtered_records, eff_case=eff_case, origin=origin, archetypes=archetypes, rep_lp_by_idx=rep_lp_by_idx,
         use_archetype_dedup=use_archetype_dedup, sources_by_occ=sources_by_occ,
         struct_by_occ=(struct_by_occ or {}), subgraph_by_occ=(subgraph_by_occ or {}),
-        tail_closure=tail_closure,
-        pipeline_by_occ=_pipeline_map_from_eval(eff_eval),
-        op_spec_by_key=op_spec_by_key,
+        tail_closure=tail_closure, pipeline_by_occ=_pipeline_map_from_eval(eff_eval), logical_by_key=logical_by_key,
     )
     if origin is None:
-        prelim_rows, archetypes, unfolded_span_ns, unfolded_idle_ns = _attribute_full_bundle_stream0(
-            prelim_rows, archetypes,
-        )
+        prelim_rows, archetypes, unfolded_span_ns, unfolded_idle_ns = _attribute_full_bundle_stream0(prelim_rows, archetypes)
     else:
-        prelim_rows, archetypes, unfolded_span_ns, unfolded_idle_ns = _project_origin_exposure(
-            prelim_rows, archetypes, origin,
-        )
+        prelim_rows, archetypes, unfolded_span_ns, unfolded_idle_ns = _project_origin_exposure(prelim_rows, archetypes, origin)
     if origin is not None:
         summary = origin.summary
         step_l_star_ns = round(summary.l_star_step_us * NS_PER_US)
         step_cert_valid = step_l_star_ns <= unfolded_span_ns
         step_tight_res = tuple(
-            name for name, bound in (
-                ("resource_cut", summary.l_star_resource_cut_us),
-                ("critical_path", summary.l_star_critical_path_us),
-            )
+            name for name, bound in (("resource_cut", summary.l_star_resource_cut_us), ("critical_path", summary.l_star_critical_path_us))
             if step_l_star_ns > 0 and round(bound * NS_PER_US) == step_l_star_ns
         )
     elif final_stage is not None:
-        prelim_rows, archetypes, unfolded_span_ns, unfolded_idle_ns = _apply_stage_exposed_ns(
-            prelim_rows, archetypes, final_stage,
-        )
+        prelim_rows, archetypes, unfolded_span_ns, unfolded_idle_ns = _apply_stage_exposed_ns(prelim_rows, archetypes, final_stage)
         step_l_star_ns, step_cert_valid, step_tight_res = _project_replay_step_bounds(
-            prelim_rows,
-            demands_ns,
-            step_eval=eff_eval,
-            step_span_ns=unfolded_span_ns,
-            evaluated_l_star_ns=int(final_stage.l_star_ns),
-            evaluated_cert_valid=bool(final_stage.l_star_valid),
-            case=eff_case,
-            peaks_by_stage=peaks_by_stage,
+            prelim_rows, demands_ns, step_eval=eff_eval, step_span_ns=unfolded_span_ns,
+            evaluated_l_star_ns=int(final_stage.l_star_ns), evaluated_cert_valid=bool(final_stage.l_star_valid),
+            case=eff_case, peaks_by_stage=peaks_by_stage,
         )
     else:
         full_span_ms = float(eff_eval.span_ms)
-        if full_span_ms > 0.0:
-            eval_span_ns = max(0, int(round(full_span_ms * NS_PER_MS)))
-            if eval_span_ns > unfolded_span_ns:
-                unfolded_idle_ns += eval_span_ns - unfolded_span_ns
-                unfolded_span_ns = eval_span_ns
+        if full_span_ms > 0.0 and (eval_span_ns := max(0, int(round(full_span_ms * NS_PER_MS)))) > unfolded_span_ns:
+            unfolded_idle_ns += eval_span_ns - unfolded_span_ns
+            unfolded_span_ns = eval_span_ns
         step_l_star_ns, step_cert_valid, step_tight_res = _project_replay_step_bounds(
-            prelim_rows,
-            demands_ns,
-            step_eval=eff_eval,
-            step_span_ns=unfolded_span_ns,
-            case=eff_case,
-            peaks_by_stage=peaks_by_stage,
+            prelim_rows, demands_ns, step_eval=eff_eval, step_span_ns=unfolded_span_ns,
+            case=eff_case, peaks_by_stage=peaks_by_stage,
         )
 
     eff_edit_receipts = applied_edit_receipts
@@ -3843,8 +3765,8 @@ def finalize_evaluation(
 
     prelim_rows = _apply_display_dtypes(
         prelim_rows, eff_case=eff_case, archetypes=archetypes,
-        rep_lp_by_idx=rep_lp_by_idx, op_spec_by_occ=op_spec_by_occ,
-        op_spec_by_key=op_spec_by_key,
+        rep_lp_by_idx=rep_lp_by_idx, logical_by_occ=logical_by_occ,
+        physical_by_occ=physical_by_occ, logical_by_key=logical_by_key,
     )
     if origin is None:
         prelim_rows, _ = _collapse_micro_split_ops(prelim_rows, demands_ns)
@@ -3857,44 +3779,31 @@ def finalize_evaluation(
     resident_memory = _slot_value(final_stage.memory_receipt) if final_stage is not None and _slot_value(final_stage.step_eval) is eff_eval else None
     bundle = _assemble_export_bundle(
         parsed=parsed, eff_case=eff_case, step_req=step_req, step_eval=eff_eval,
-        seq_count=seq_count, cluster_conc=cluster_conc,
-        graph_id=eff_eval.graph_id, pipelines=eff_eval.pipelines, final_rows=final_rows,
-        rank_order=rank_order, reconcile_summary=reconcile_summary,
-        archetypes=archetypes, full_schedule=full_schedule,
+        seq_count=seq_count, cluster_conc=cluster_conc, graph_id=eff_eval.graph_id,
+        pipelines=eff_eval.pipelines, final_rows=final_rows, rank_order=rank_order,
+        reconcile_summary=reconcile_summary, archetypes=archetypes, full_schedule=full_schedule,
         total_target_layers=total_target_layers, total_draft_layers=total_draft_layers,
         use_archetype_dedup=use_archetype_dedup,
         target_envelope_applied=bool(target_envelope_applied or engine_step_receipt is not None),
         peaks_by_stage=peaks_by_stage, weight_quant=weight_quant, cache_dtype=cache_dtype,
         engram_host_offload=engram_host_offload, include_vision_tower=include_vision_tower,
-        apply_preset_to_ignored=apply_preset_to_ignored, top_k_radar=top_k_radar,
-        audit_triggers=(),
+        apply_preset_to_ignored=apply_preset_to_ignored, top_k_radar=top_k_radar, audit_triggers=(),
         rewrite_plan_sha256=eff_plan_digest, rewrite_verification_passed=eff_plan_verified,
-        allow_unbound_formula=allow_unbound_formula,
-        handoff_tpot_ms=handoff_tpot_ms,
-        deployment_total_dies=deployment_total_dies,
-        pd_pool_summary=pd_pool_summary,
-        rebound_primitive_table=rebound_primitive_table,
-        applied_edit_receipts=eff_edit_receipts,
-        stream_core_budget_summary="",
-        moe_route_summary={},
-        serve_script_supplied=bool(serve_script_supplied),
-        per_layer_timings=per_layer_timings,
-        co_design_opportunities=tuple(co_design_opportunities),
-        stage_waterfall=stage_waterfall,
-        unfolded_step_span_ns=unfolded_span_ns,
-        unfolded_idle_ns=unfolded_idle_ns,
-        unfolded_l_star_ns=step_l_star_ns,
-        unfolded_cert_valid=step_cert_valid,
-        unfolded_tight_res=step_tight_res,
-        engine_step_receipt=engine_step_receipt,
-        dual_track_bounds=eff_dual_track,
-        reverted_to_native_baseline=eff_reverted,
-        va_serving_rules_summary=va_serving_rules_summary,
-        resident_memory=resident_memory, origin=origin, five_level_ladder=five_level_ladder,
+        allow_unbound_formula=allow_unbound_formula, handoff_tpot_ms=handoff_tpot_ms,
+        deployment_total_dies=deployment_total_dies, pd_pool_summary=pd_pool_summary,
+        rebound_primitive_table=rebound_primitive_table, applied_edit_receipts=eff_edit_receipts,
+        stream_core_budget_summary="", moe_route_summary={}, serve_script_supplied=bool(serve_script_supplied),
+        per_layer_timings=per_layer_timings, co_design_opportunities=tuple(co_design_opportunities),
+        stage_waterfall=stage_waterfall, unfolded_step_span_ns=unfolded_span_ns,
+        unfolded_idle_ns=unfolded_idle_ns, unfolded_l_star_ns=step_l_star_ns,
+        unfolded_cert_valid=step_cert_valid, unfolded_tight_res=step_tight_res,
+        engine_step_receipt=engine_step_receipt, dual_track_bounds=eff_dual_track,
+        reverted_to_native_baseline=eff_reverted, va_serving_rules_summary=va_serving_rules_summary,
+        resident_memory=resident_memory, origin=origin,
     )
     return OriginReceipt(
-        EMPTY_SLOT if (raw_evaluation := _evaluation_receipt(bundle, unfolded_rows, eff_eval, eff_case, final_stage)) is None else Slot.of(raw_evaluation),
-        bundle, Slot.of(resident_memory) if resident_memory is not None else EMPTY_SLOT, _occurrence_work(unfolded_rows, eff_eval),
+        _opt_slot(_evaluation_receipt(bundle, unfolded_rows, eff_eval, eff_case, final_stage)),
+        bundle, _opt_slot(resident_memory), _occurrence_work(unfolded_rows, eff_eval, logical_by_occ),
     )
 
 
@@ -4028,7 +3937,14 @@ def _build_bundle_memory_and_sla(
             apply_preset_to_ignored=apply_preset_to_ignored,
         )
     eff_handoff = (
-        max(0.0, _number(handoff_tpot_ms if handoff_tpot_ms is not None else declared_field(parsed.runtime.metadata, "handoff_tpot_ms").value_or(0.0), "handoff_tpot_ms"))
+        max(
+            0.0,
+            _number(
+                handoff_tpot_ms if handoff_tpot_ms is not None
+                else parsed.runtime.execution_overrides.handoff_tpot_ms.value_or(0.0),
+                "handoff_tpot_ms",
+            ),
+        )
         if step_req.phase == "decode" else 0.0
     )
     avg_acc_val = float(scen["avg_accepted_tokens"])
@@ -4088,7 +4004,10 @@ def _build_effective_config_dict(
         "pcp": int(p.pcp),
         "graph_capture_mode": graph_capture_mode,
         "feature_track": track_name,
-        "feature_track_report": project_json(deepcopy(declared_field(parsed.runtime.metadata, "feature_track_report").value_or({}))),
+        "feature_track_report": (
+            _project_feature_track_report(parsed.runtime.stack_context.feature_track_report.value)
+            if parsed.runtime.stack_context.feature_track_report.present else {}
+        ),
         "weight_quant": str(mem_ledger.weight_quant or ""),
         "cache_dtype": str(mem_ledger.cache_dtype or ""),
         "spec_method": str(scen.get("spec_method", "None")),
@@ -4096,10 +4015,7 @@ def _build_effective_config_dict(
         "multistream_overlap_shared_expert": bool(
             moe_route_summary.get("multistream_overlap_shared_expert")
             if moe_route_summary
-            else (
-                declared_field(parsed.runtime.metadata, "multistream_overlap_shared_expert").value_or(False)
-                or bool(parsed.runtime.multistream_overlap_shared_expert)
-            )
+            else parsed.runtime.multistream_overlap_shared_expert
         ),
         "enable_fused_mc2": _count(moe_route_summary.get("enable_fused_mc2") or 0, "enable_fused_mc2"),
         "moe_route": project_json(moe_route_summary),
@@ -4470,7 +4386,7 @@ def _model_hbm_service(
         raise ModelingError("model_hbm_directional_rates_required")
     read_s = (traffic.active_weight_bytes + traffic.kv_read_bytes) / read_rate
     write_s = traffic.kv_write_bytes / write_rate
-    bus_s = max(read_s + alpha * write_s, write_s + alpha * read_s)
+    bus_s = hbm_service_time(read_s, write_s, alpha)
     return bus_s, traffic.total_bytes / bus_s if bus_s else read_rate
 
 
@@ -4540,8 +4456,8 @@ def _seal_step_kpis(
     traffic = seal_model_traffic(
         (int(row.occurrence.rank.value) if row.occurrence.rank.present
          else int(placement.stage_ranks(row.occurrence.replica, row.occurrence.stage)[0]),
-         row.op_spec.value, row.repeat_count)
-        for row in rows if row.op_spec.present
+         row.logical_op.value if row.logical_op.present else row.physical_kernel.value, row.repeat_count)
+        for row in rows if row.logical_op.present or row.physical_kernel.present
     )
     model_bus_s, traffic_peak = _model_hbm_service(traffic, origin, case)
     model_mbu = model_bus_s * NS_PER_SECOND * _PERCENT / span_ns if traffic_peak > 0 and span_ns > 0 else None
@@ -4628,7 +4544,6 @@ def _assemble_export_bundle(
     va_serving_rules_summary: WireMap | None = None,
     resident_memory: ResidentMemoryReceipt | None = None,
     origin: EvaluatedOriginReceipt | None = None,
-    five_level_ladder: FiveLevelLadderMetrics | None = None,
 ) -> ExportBundle:
     """[Cohesive-Pipeline] Materialize step accounting, scenario identity and historical report values."""
     del unfolded_idle_ns
@@ -4698,14 +4613,15 @@ def _assemble_export_bundle(
     )
     if pd_pool_summary is not None:
         eff_pd_pool: WireMap | None = dict(pd_pool_summary)
+    elif parsed.runtime.execution_overrides.pd_pool_summary.present:
+        eff_pd_pool = parsed.runtime.execution_overrides.pd_pool_summary.value.canonical_fields(project_json)
     else:
-        raw_pd_pool = _slot_value(declared_field(parsed.runtime.metadata, "pd_pool_summary"))
-        eff_pd_pool = raw_pd_pool if isinstance(raw_pd_pool, Mapping) else None
+        eff_pd_pool = None
     if eff_pd_pool:
         scen["deployment_mode"] = DEPLOYMENT_MODE_LABELS["pd_disaggregated"]
     raw_dep_dies = (
         deployment_total_dies if deployment_total_dies is not None
-        else (eff_pd_pool.get("used_dies") if eff_pd_pool else _slot_value(declared_field(parsed.runtime.metadata, "deployment_total_dies")))
+        else (eff_pd_pool.get("used_dies") if eff_pd_pool else None)
     )
     eff_dep_dies = max(0, _count(raw_dep_dies or 0, "deployment_total_dies"))
     graph_mode = (origin.step_capture_summary.value.capture_mode if origin and origin.step_capture_summary.present
@@ -4785,57 +4701,48 @@ def _assemble_export_bundle(
         if isinstance(stack, _LabeledStack):
             stack_label = stack.stack_label
     bundle = OriginExportBundle(
-        schema=EXPORT_BUNDLE_V3_SCHEMA, kpi_receipt=EMPTY_SLOT if kpis is None else Slot.of(kpis), five_level_ladder=EMPTY_SLOT if five_level_ladder is None else Slot.of(five_level_ladder),
-        origin_receipt_sha256=origin_sha,
-        evaluated_origins=(origin,) if origin is not None else (),
+        schema=EXPORT_BUNDLE_V3_SCHEMA, kpi_receipt=Slot.of(kpis),
+        origin_receipt_sha256=origin_sha, evaluated_origins=(origin,) if origin is not None else (),
         replay_clocks=_origin_replay_clocks(step_eval) if isinstance(step_eval, OriginStepEvaluation) else None,
         subgraph_conservation=origin.subgraph_conservation if origin is not None else EMPTY_SLOT,
-        winner_origin_sha256=origin_sha,
-        resolved_deployment_sha256=origin.resolved_deployment_sha256 if origin else "",
+        winner_origin_sha256=origin_sha, resolved_deployment_sha256=origin.resolved_deployment_sha256 if origin else "",
         workload_binding_sha256=origin.workload_binding_sha256 if origin else "",
         stream_sync_edges=origin.stream_sync_edges if origin else (),
         layer_deltas=origin.layer_occurrence_deltas if origin else (),
-        step_capture_summary=(EMPTY_SLOT if (raw_step_capture_summary := _slot_value(origin.step_capture_summary)) is None else Slot.of(raw_step_capture_summary)) if origin else (EMPTY_SLOT),
-        feature_receipt=(EMPTY_SLOT if (raw_feature_receipt := _slot_value(origin.feature_receipt)) is None else Slot.of(raw_feature_receipt)) if origin else (EMPTY_SLOT),
+        step_capture_summary=origin.step_capture_summary if origin else EMPTY_SLOT,
+        feature_receipt=origin.feature_receipt if origin else EMPTY_SLOT,
         per_die_metrics=origin.summary.per_die if origin else (),
-        non_kernel_ledger=(EMPTY_SLOT if (raw_non_kernel_ledger := _slot_value(origin.non_kernel_ledger)) is None else Slot.of(raw_non_kernel_ledger)) if origin else (EMPTY_SLOT),
-        accuracy_verdict=(EMPTY_SLOT if (raw_accuracy_verdict := _slot_value(origin.accuracy_verdict)) is None else Slot.of(raw_accuracy_verdict)) if origin else (EMPTY_SLOT),
+        non_kernel_ledger=origin.non_kernel_ledger if origin else EMPTY_SLOT,
+        accuracy_verdict=origin.accuracy_verdict if origin else EMPTY_SLOT,
         resident_memory_ledger=_slot_value(origin.memory.ledger) if origin else None,
-        representative_detail_ref=EMPTY_SLOT if representative is None else Slot.of(representative), stack_label=stack_label,
-        model_name=str(parsed.model.name),
-        hardware_sku=str(parsed.machine.sku or parsed.machine.name),
+        representative_detail_ref=_opt_slot(representative), stack_label=stack_label,
+        model_name=str(parsed.model.name), hardware_sku=str(parsed.machine.sku or parsed.machine.name),
         phase=step_req.phase, scope=step_req.scope, graph_id=graph_id,
         tokens_per_seq=int(step_req.tokens), context_tokens=int(step_req.context), sequences=seq_count,
-        step_span_us=step_span_us, operator_sum_us=op_sum_us,
-        step_l_star_lean_us=step_l_star_us, step_certificate_valid=cert_valid,
-        step_tight_resources=tight_res,
+        step_span_us=step_span_us, operator_sum_us=op_sum_us, step_l_star_lean_us=step_l_star_us,
+        step_certificate_valid=cert_valid, step_tight_resources=tight_res,
         throughput_tokens_per_s=tps, throughput_per_die_tokens_per_s=tps_per_die,
-        network_cube_mfu=cube_mfu, network_vec_mfu=vec_mfu,
-        network_mbu=hbm_mbu, network_link_util=link_util, network_roofline_efficiency=net_roof,
+        network_cube_mfu=cube_mfu, network_vec_mfu=vec_mfu, network_mbu=hbm_mbu,
+        network_link_util=link_util, network_roofline_efficiency=net_roof,
         exposed_breakdown_us=exposed_us, bottleneck_mix=b_mix, hardware_peaks=hw_peaks_summary,
-        operators=final_rows, pipelines=pipelines, gap_radar=gap_radar,
-        memory_ledger=mem_ledger, reconciliation=EMPTY_SLOT if reconcile_summary is None else Slot.of(reconcile_summary),
+        operators=final_rows, pipelines=pipelines, gap_radar=gap_radar, memory_ledger=mem_ledger,
+        reconciliation=_opt_slot(reconcile_summary),
         archetypes=tuple(a for a in archetypes if a.archetype_id in active_ids),
-        full_trace_schedule=filtered_schedule,
-        total_target_layers=total_target_layers, total_draft_layers=total_draft_layers,
-        graph_capture_mode=graph_mode,
-        feature_track=track_name, hardware_die_summary=die_summary,
-        target_envelope_applied=target_envelope_applied,
-        n_tok_per_die=n_tok_per_die, us_per_tok_die=us_per_tok_die,
-        sla_regime=sla_regime, sla_slack_ms=sla_slack,
-        semantic_audit_triggers=audit_triggers,
-        macro_wall_trigger=EMPTY_SLOT if macro_wall is None else Slot.of(macro_wall), rewrite_plan_sha256=rewrite_plan_sha256,
+        full_trace_schedule=filtered_schedule, total_target_layers=total_target_layers,
+        total_draft_layers=total_draft_layers, graph_capture_mode=graph_mode, feature_track=track_name,
+        hardware_die_summary=die_summary, target_envelope_applied=target_envelope_applied,
+        n_tok_per_die=n_tok_per_die, us_per_tok_die=us_per_tok_die, sla_regime=sla_regime,
+        sla_slack_ms=sla_slack, semantic_audit_triggers=audit_triggers,
+        macro_wall_trigger=_opt_slot(macro_wall), rewrite_plan_sha256=rewrite_plan_sha256,
         rewrite_verification_passed=rewrite_verification_passed,
-        recommended_checkpoint=EMPTY_SLOT if ckpt_summary is None else Slot.of(ckpt_summary), va_serving_rules_summary=Slot.of(_json_fields(va_summary)),
-        analysis_mode=bundle_mode, binding_state=bundle_binding,
-        has_unbound_formula_ops=has_unbound, handoff_tpot_ms=eff_handoff,
-        cluster_concurrency=eff_cluster_conc, deployment_total_dies=eff_dep_dies,
-        pd_pool_summary=EMPTY_SLOT if eff_pd_pool is None else Slot.of(_json_fields(eff_pd_pool)), calibration_basis=EMPTY_SLOT,
-        dual_track_bounds=EMPTY_SLOT if dual_track_bounds is None else Slot.of(dual_track_bounds),
+        recommended_checkpoint=_opt_slot(ckpt_summary), va_serving_rules_summary=Slot.of(_json_fields(va_summary)),
+        analysis_mode=bundle_mode, binding_state=bundle_binding, has_unbound_formula_ops=has_unbound,
+        handoff_tpot_ms=eff_handoff, cluster_concurrency=eff_cluster_conc, deployment_total_dies=eff_dep_dies,
+        pd_pool_summary=_opt_slot(_json_fields(eff_pd_pool) if eff_pd_pool is not None else None),
+        calibration_basis=EMPTY_SLOT, dual_track_bounds=_opt_slot(dual_track_bounds),
         topology_preset=scen["topology_preset"], deployment_mode=scen["deployment_mode"],
         prompt_tokens=scen["prompt_tokens"], output_tokens=scen["output_tokens"],
-        tpot_slo_ms=Slot.of(tpot_target) if (tpot_target := scen["tpot_slo_ms"]) is not None else EMPTY_SLOT,
-        ttft_slo_ms=Slot.of(ttft_target) if (ttft_target := scen["ttft_slo_ms"]) is not None else EMPTY_SLOT,
+        tpot_slo_ms=_opt_slot(scen["tpot_slo_ms"]), ttft_slo_ms=_opt_slot(scen["ttft_slo_ms"]),
         spec_method=scen["spec_method"], spec_proposals=scen["spec_proposals"],
         avg_accepted_tokens=scen["avg_accepted_tokens"], sequence_parallel=scen["sequence_parallel"],
     )

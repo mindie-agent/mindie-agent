@@ -62,6 +62,8 @@ from .advisor_rules_scanners import (
 )
 from .anomaly_discovery import KernelEvent
 
+_DEFAULT_INTER_KERNEL_GAP_MS = 5.0
+
 
 def _merge_intervals(spans: Sequence[tuple[int, int]]) -> tuple[list[int], list[int]]:
     if not spans:
@@ -121,7 +123,12 @@ def scan_aicpu_fallbacks(
     cast_storm_min_count: int = 4, cast_storm_share_threshold: float = 0.15,
 ) -> dict[str, Any]:
     """Detect AICPU fallback operators, float64 dtype fallbacks, and Cast/TransData storms."""
-    kernels = _coerce_kernels(observations, events)
+    return _scan_aicpu(_coerce_kernels(observations, events), cast_storm_min_count, cast_storm_share_threshold)
+
+
+def _scan_aicpu(
+    kernels: Sequence[_AdvisorKernel], cast_storm_min_count: int, cast_storm_share_threshold: float,
+) -> dict[str, Any]:
     if not kernels:
         return {"status": "not_applicable", "aicpu_event_count": 0, "aicpu_total_ms": 0.0,
                 "hccl_schedule_aicpu_count": 0, "hccl_schedule_aicpu_ms": 0.0,
@@ -279,10 +286,15 @@ def scan_alignment_and_mte_contention(
     mte2_contention_threshold: float | None = None,
     config: AdvisorConfig = DEFAULT_ADVISOR_CONFIG,
 ) -> dict[str, Any]:
+    """Detect 32B/512B byte & Cube/FA shape alignment violations and multi-stream MTE contention."""
+    return _scan_alignment(_coerce_kernels(observations, events), config, mte2_contention_threshold)
+
+
+def _scan_alignment(
+    kernels: Sequence[_AdvisorKernel], config: AdvisorConfig, mte2_contention_threshold: float | None = None,
+) -> dict[str, Any]:
     if mte2_contention_threshold is None:
         mte2_contention_threshold = config.mte2_contention_ratio
-    """Detect 32B/512B byte & Cube/FA shape alignment violations and multi-stream MTE contention."""
-    kernels = _coerce_kernels(observations, events)
     if not kernels:
         return {
             "status": "not_applicable", "alignment_violation_count": 0, "alignment_violations": [],
@@ -379,7 +391,9 @@ def scan_alignment_and_mte_contention(
     for (rank_id, step), group in sorted(by_rank_step.items(), key=lambda x: (x[0][0], x[0][1] or -1)):
         ordered = sorted(group, key=lambda x: (x.start_ns, x.end_ns))
         for i, a in enumerate(ordered):
-            for b in ordered[i + 1 :]:
+            # Most streams have no overlap. Do not copy the whole suffix just to check its first start.
+            for j in range(i + 1, len(ordered)):
+                b = ordered[j]
                 if b.start_ns >= a.end_ns:
                     break
                 if a.stream_id is None or b.stream_id is None or a.stream_id == b.stream_id:
@@ -436,12 +450,20 @@ def scan_host_sync_and_gc_freezes(
     sync_co_occurrence_threshold: float | None = None,
     config: AdvisorConfig = DEFAULT_ADVISOR_CONFIG,
 ) -> dict[str, Any]:
+    """Distinguish forced host stream syncs (.item()/aclrtSynchronizeStream) and Python GC freezes."""
+    return _scan_host_sync(
+        _coerce_kernels(observations, events), host_events, config, gc_gap_threshold_ms, sync_co_occurrence_threshold,
+    )
+
+
+def _scan_host_sync(
+    kernels: Sequence[_AdvisorKernel], host_events: Sequence[Mapping[str, Any]] | None,
+    config: AdvisorConfig, gc_gap_threshold_ms: float | None, sync_co_occurrence_threshold: float | None = None,
+) -> dict[str, Any]:
     if gc_gap_threshold_ms is None:
         gc_gap_threshold_ms = config.gc_gap_us / 1000.0
     if sync_co_occurrence_threshold is None:
         sync_co_occurrence_threshold = config.sync_co_occurrence_ratio
-    """Distinguish forced host stream syncs (.item()/aclrtSynchronizeStream) and Python GC freezes."""
-    kernels = _coerce_kernels(observations, events)
     host_rows: list[dict[str, Any]] = []
     for h in host_events or []:
         if not isinstance(h, Mapping):
@@ -583,10 +605,16 @@ def scan_host_sync_and_gc_freezes(
 def scan_fusible_operator_sequences(
     observations: Sequence[Observation] | None = None, *,
     events: Sequence[Event | KernelEvent | Mapping[str, Any]] | None = None,
-    custom_rules: Sequence[FusionPatternRule] | None = None, max_inter_kernel_gap_ms: float = 5.0,
+    custom_rules: Sequence[FusionPatternRule] | None = None, max_inter_kernel_gap_ms: float = _DEFAULT_INTER_KERNEL_GAP_MS,
 ) -> dict[str, Any]:
     """Scan ordered per-stream kernel timelines for fusible operator chains and estimate savings."""
-    kernels = _coerce_kernels(observations, events)
+    return _scan_fusion(_coerce_kernels(observations, events), custom_rules, max_inter_kernel_gap_ms)
+
+
+def _scan_fusion(
+    kernels: Sequence[_AdvisorKernel], custom_rules: Sequence[FusionPatternRule] | None = None,
+    max_inter_kernel_gap_ms: float = _DEFAULT_INTER_KERNEL_GAP_MS,
+) -> dict[str, Any]:
     if not kernels:
         return {"status": "not_applicable", "total_matched_sequences": 0, "total_estimated_savings_ms": 0.0, "candidates": [], "findings": []}
 
@@ -678,21 +706,12 @@ def evaluate_advisor_rules(
     config: AdvisorConfig = DEFAULT_ADVISOR_CONFIG,
 ) -> dict[str, Any]:
     """Run all four Ascend Advisor scanners and return a consolidated C7 fragment."""
-    aicpu = scan_aicpu_fallbacks(
-        observations,
-        events=events,
-        cast_storm_min_count=config.cast_storm_min_count,
-        cast_storm_share_threshold=config.cast_storm_share_ratio,
-    )
-    alignment = scan_alignment_and_mte_contention(observations, events=events, config=config)
-    host_sync = scan_host_sync_and_gc_freezes(
-        observations,
-        events=events,
-        host_events=host_events,
-        gc_gap_threshold_ms=gc_gap_threshold_ms,
-        config=config,
-    )
-    fusion = scan_fusible_operator_sequences(observations, events=events)
+    # Normalize once per report. All four scanners read the same immutable event descriptions.
+    kernels = _coerce_kernels(observations, events)
+    aicpu = _scan_aicpu(kernels, config.cast_storm_min_count, config.cast_storm_share_ratio)
+    alignment = _scan_alignment(kernels, config)
+    host_sync = _scan_host_sync(kernels, host_events, config, gc_gap_threshold_ms)
+    fusion = _scan_fusion(kernels)
     for bucket, key, metric, default_hint in (
         (aicpu, "matches", "total_duration_ms", "Replace the fallback or conversion kernel."),
         (alignment, "alignment_violations", "duration_ms", "Pad tensors to the required alignment."),

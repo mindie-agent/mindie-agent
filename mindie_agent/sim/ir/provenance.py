@@ -14,11 +14,20 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .bindings import CanonicalBytesEncoder, CanonicalValueEncoder, _cache_canonical_defaults
+from .total_values import JsonObject
+
 
 @dataclass(frozen=True, slots=True)
 class ProvenanceRecord:
     label: str
     text: str
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"label": encode(self.label), "text": encode(self.text)}
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.label), wire(self.text))
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,8 +50,15 @@ class OpaqueProvenance:
     def merged(self, other: OpaqueProvenance) -> OpaqueProvenance:
         return OpaqueProvenance((*self._entries, *other._entries))
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {"_entries": encode(self._entries)}
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self._entries),)
+
 
 EMPTY_PROVENANCE = OpaqueProvenance()
+_cache_canonical_defaults(EMPTY_PROVENANCE)
 
 
 def export_provenance_records(prov: OpaqueProvenance) -> tuple[ProvenanceRecord, ...]:

@@ -28,6 +28,7 @@ from mindie_agent.sim.ir.comm_group_algebra import (
 )
 from mindie_agent.sim.ir.leaf_specs import AicpuCommKernelSpec, CollectiveKernelSpec
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.sparse_offload_builders import (
     OFFLOAD_COLD_FIRST_DECODE,
@@ -417,10 +418,23 @@ def compare_pair_metrics(left: PairMetrics, right: PairMetrics) -> PairResult:
 
 def evaluate_pair_arm(config: Config, *, poisoned: bool) -> OriginStepEvaluation:
     case, request = config.compose(shared_expert_overlap=False)
-    if poisoned:
-        metadata = dict(case.runtime.metadata)
-        metadata.update(overlap_shared_expert=True, enable_shared_expert_overlap=True)
-        case = replace(case, runtime=replace(case.runtime, metadata=tuple(metadata.items())))
+    if poisoned and case.runtime.spine_contract.present:
+        receipt = case.runtime.spine_contract.value
+        poisoned_notes = OpaqueProvenance.from_pairs((
+            ("overlap_shared_expert", "True"),
+            ("enable_shared_expert_overlap", "True"),
+        ))
+        requested = replace(
+            receipt.requested_options,
+            unmapped_legacy_notes=receipt.requested_options.unmapped_legacy_notes.merged(poisoned_notes),
+        )
+        case = replace(
+            case,
+            runtime=replace(
+                case.runtime,
+                spine_contract=Slot.of(replace(receipt, requested_options=requested)),
+            ),
+        )
     step = evaluate_step(case, request)
     if not isinstance(step, OriginStepEvaluation):
         raise ModelingError("pair_requires_origin_step")

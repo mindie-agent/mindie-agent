@@ -30,6 +30,18 @@ _FLOAT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _INT_RE = re.compile(r"^\d+$")
 
 
+def parse_npu_smi_driver_version(text: str) -> str | None:
+    """Return the running driver from a single banner, independently of the utility version."""
+    lines = (line.strip(" |\t") for line in text.splitlines())
+    banners = [line for line in lines if re.match(r"npu-smi\s", line, re.I)]
+    if len(banners) != 1:
+        return None
+    if re.fullmatch(r"npu-smi\s+[^\s|]+\s+Version:\s*[^\s|]+", banners[0], re.I) is None:
+        return None
+    release = banners[0].rsplit(maxsplit=1)[-1]
+    return None if release.casefold() in {"unknown", "n/a", "-"} else release
+
+
 def _split_metric_header(c: str) -> list[str]:
     s = c.strip().lower()
     return [t for t in _METRIC_HDR_RE.split(s) if t] if s else []

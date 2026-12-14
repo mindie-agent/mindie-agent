@@ -455,6 +455,8 @@ def resolve_cache_state_abi(
     baseline = curated.value.quant if curated.present else model.quant.value
     if feature_plan.present:
         features = feature_plan.value
+        if features.role == "pd_disaggregated":
+            raise ModelingError("step_concrete_deployment_role_required")
         role = features.role
         spec = features.speculative
         mamba_cache_dtype = spec.mamba_cache_dtype

@@ -87,8 +87,11 @@ def test_csv_auto_step_counts_shared_scan_once_and_flags_rank_fallback(tmp_path)
     report = analyze_profile(tmp_path, auto_step=True, source="csv")
     assert report["step_count"] == 4
     assert report["degraded"] is True
-    fallback, = report["degradation_reasons"]
-    assert (fallback["code"], fallback["scope"]) == ("auto_step_full_range_fallback", "rank_1")
+    unscoped, = report["degradation_reasons"]
+    assert (unscoped["code"], unscoped["scope"]) == ("auto_step_unscoped_full_range", "rank_1")
+    assert report["window_provenance"]["missing_forward_ranks"] == ["rank_1"]
+    from mindie_agent.contracts.trace_structure import ProfileWindow
+    assert ProfileWindow.from_summary(report).unscoped_rank_count == 1
     scan, = [source for source in report["source_identity"]["sources"] if source["rank_id"] == "rank_0"]
     reads = [row for row in report["source_identity"]["query_timings"]
              if row["rank_id"] == "rank_0" and row["phase"] == "read"]
@@ -407,3 +410,35 @@ def test_accounting_and_active_report_use_canonical_uncovered_time(tmp_path):
     summary = aggregate_observations([obs])
     assert summary["device_uncovered_ms_p50"] == 0.001
     assert "host_gap_ms_p50" not in summary
+
+
+def test_auto_step_without_any_window_marks_the_report_and_receipt_degraded(tmp_path, capsys):
+    from mindie_agent.profiler.__main__ import main
+
+    path = tmp_path / "kernel_details.csv"
+    path.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us)\n"
+        "Add,Add,AI_CORE,10,2\n"
+        "RmsNorm,RmsNorm,AI_CORE,13,2\n",
+        encoding="utf-8",
+    )
+    args = ["analyze", "--root", str(path), "--source", "csv", "--auto-step"]
+    assert main(args) == 0
+    rollup = json.loads(capsys.readouterr().out)
+    assert rollup["window_count"] == rollup["step_count"] == 0
+    assert rollup["degraded"] is True
+    assert [row["code"] for row in rollup["degraded_reasons"]] == ["no_complete_layer"]
+
+    output = tmp_path / "report.json"
+    assert main([*args, "--output", str(output)]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["degraded"] is True
+    assert receipt["unsliceable_reason"] == "no_complete_layer"
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["degraded"] is True
+    assert [row["code"] for row in report["degradation_reasons"]] == ["no_complete_layer"]
+
+    # The same events are valid when the caller explicitly asks for a whole capture.
+    full = analyze_profile(path, full_range=True, source="csv")
+    assert full["degraded"] is False
+    assert full["window_accounting"][0]["event_count"] == 2

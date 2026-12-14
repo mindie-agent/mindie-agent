@@ -52,177 +52,103 @@ import re
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from dataclasses import replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, TypeAlias, TypeGuard
 
 from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
 from mindie_agent.sim.ir.bindings import canonical_json_value
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
     EMPTY_OP_SHARDING_CONTRACT,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PhysicalCaptureDeclaration,
 )
-from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
+from mindie_agent.sim.ir.op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES
+from mindie_agent.sim.ir.op_execution_contracts import (
+    EMPTY_OP_EXECUTION_CONTRACT,
+    OpExecutionContract,
+)
+from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.operators import OpSpec
 
-#: Version tag of the physical identity projection.
+#: Version tags of the physical identity projection.
 IDENTITY_VERSION = "physical-key/4"
+LOGICAL_IDENTITY_VERSION = "physical-key/ssa-1"
+KERNEL_IDENTITY_VERSION = "physical-key/phys-1"
 #: Canonical stage-level prologue segment for hoisted cross-layer loop-invariant ops
 #: (``s<stage>.pre_forward.<name>``, intentionally omitting ``.l<layer>.``).
 HOISTED_PROLOGUE_PREFIX = "pre_forward."
 
 #: Metadata keys whose values name other occurrences and must be normalized.
 REFERENCE_KEYS = frozenset({
-    "absorbed_source_ops",
-    "activation_input_segments",
-    "activation_payload_producer",
-    "activation_residual_inputs",
-    "activation_residual_outputs",
-    "audit_trail",
-    "binding_name",
-    "collective_id",
-    "composite_shared_subgraphs",
-    "device_kernel_group",
-    "folded_subgraph_key",
-    "fused_from",
-    "fused_members",
-    "fused_origin_scopes",
-    "fusion_boundary",
-    "fusion_external_outputs",
-    "fusion_group_key",
-    "fusion_semantic_ids",
-    "gdn_state_contract",
-    "gdn_state_effects",
-    "input_conversion_subgraphs",
-    "input_ports",
-    "input_state_version",
-    "inverse_index_producer",
-    "kda_recurrent_params",
-    "output_port_aliases",
-    "output_state_version",
-    "primary_anchor_id",
-    "recover_ssm_geometry",
-    "prefix_cache_reads",
-    "kda_state_contract",
-    "kda_state_effects",
-    "memory_accesses",
-    "moe_init_routing",
-    "packed_parent",
-    "payload_producer",
-    "quantizer_op",
-    "receive_allocation",
-    "request_input_state_versions",
-    "request_output_state_versions",
-    "reverse_of_collective",
-    "semantic_metadata",
-    "storage",
-    "synchronization_boundary",
-    "typed_outputs",
+    "absorbed_source_ops", "activation_input_segments", "activation_payload_producer",
+    "activation_residual_inputs", "activation_residual_outputs", "audit_trail", "binding_name",
+    "collective_id", "composite_shared_subgraphs", "device_kernel_group", "folded_subgraph_key",
+    "fused_from", "fused_members", "fused_origin_scopes", "fusion_boundary",
+    "fusion_external_outputs", "fusion_group_key", "fusion_semantic_ids", "gdn_state_contract",
+    "gdn_state_effects", "input_conversion_subgraphs", "input_ports", "input_state_version",
+    "inverse_index_producer", "kda_recurrent_params", "output_port_aliases", "output_state_version",
+    "primary_anchor_id", "recover_ssm_geometry", "prefix_cache_reads", "kda_state_contract",
+    "kda_state_effects", "memory_accesses", "moe_init_routing", "packed_parent",
+    "payload_producer", "quantizer_op", "receive_allocation", "request_input_state_versions",
+    "request_output_state_versions", "reverse_of_collective", "semantic_metadata", "storage",
+    "synchronization_boundary", "typed_outputs",
 })
-
-#: Prefix families that describe occurrence ownership or state effects.
 REFERENCE_PREFIXES = ("state_", "attn_res_", "structure_subgraph")
-
-#: Suffix families whose value names the producer occurrence.
 REFERENCE_SUFFIXES = ("_producer", "_consumer", "_parent")
-
-#: Instance pairing ids: they name one collective or bank-slot provenance occurrence, not its work.
 PAIRING_ONLY_KEYS = frozenset({
-    "collective_id",
-    "reverse_of_collective",
-    "attn_res_bank_ids",
-    "attn_res_bank_rows",
+    "collective_id", "reverse_of_collective", "attn_res_bank_ids", "attn_res_bank_rows",
 })
-
-#: Metadata leaves carrying an absolute stage/layer pair to be made relative.
 STATE_ACCESS_KEY = "state_accesses"
 STATE_STAGE_FIELD = "stage"
 STATE_LAYER_FIELD = "layer"
-
-#: Reference mappings store absolute non-negative layer/stage anchors (for
-#: example ``fused_origin_scopes`` as ``("layer", 15)``).  They are made
-#: relative to the owning occurrence so corresponding operators in different
-#: layers compare equal instead of producing one recipe per layer.
 NONNEGATIVE_ANCHOR_FLOOR = 0
-
-_STAGE_GROUP = 2
-_LAYER_GROUP = 3
-_LAYER_REFERENCE_GROUP = 2
-_STATE_FAMILY_GROUP = 1
-_CONTEXT_KV_GROUP = 2
-_STATE_LAYER_TOKEN_GROUP = 1
-_OCCURRENCE = re.compile(
-    r"(?<![\w.])(?P<draft>draft(?:\d+|_prefill)\.)?s(\d+)\.l(\d+)(?=\.|$)")
+_OCCURRENCE = re.compile(r"(?<![\w.])(?P<draft>draft(?:\d+|_prefill)\.)?s(\d+)\.l(\d+)(?=\.|$)")
 _LAYER_REFERENCE = re.compile(r"(?<![\w.])(kda|gdn)\.layer\[(\d+)\]")
-#: Draft/shared context-KV plane names carry the layer whose cache they alias.
-#: They are occurrence-relative like ``s<stage>.l<layer>`` but their ordinal is
-#: a bare ``context_kv<layer>`` token, so they need their own rewriting rule
-#: (``_OCCURRENCE``'s capture groups stay untouched).
-_CONTEXT_KV_OCCURRENCE = re.compile(
-    r"(?<![\w])(?P<draft>draft(?:\d+|_prefill)\.)?context_kv(\d+)(?=\.|$)")
+_CONTEXT_KV_OCCURRENCE = re.compile(r"(?<![\w])(?P<draft>draft(?:\d+|_prefill)\.)?context_kv(\d+)(?=\.|$)")
 _STATE_LAYER_TOKEN = re.compile(r"(?<![\w.])layer(\d+)(?=:|$)")
-
-#: Identity field order.  A stable declaration, not a per-call inspection.
-IDENTITY_FIELDS = (
-    "family", "phase", "semantic_shape", "local_shape", "padded_shape",
-    "launch_shape", "flops", "hbm_bytes", "mte2_bytes", "mte3_bytes",
-    "vector_ops", "link_bytes", "link_scope", "recipe", "coverage", "dtype",
-    "layout",
-)
-_SCALAR_WORK_FIELDS = frozenset({
-    "flops", "hbm_bytes", "mte2_bytes", "mte3_bytes", "vector_ops", "link_bytes",
-})
-OPTIONAL_IDENTITY_FIELDS = ("returns", "source_boundary")
-OPTIONAL_STRUCTURED_IDENTITY_FIELDS = (
-    "precision_abi", "kernel_binding", "owner_schedule",
-)
 ASCII = "utf-8"
 
 
 def is_reference_key(key: str) -> bool:
     """True when this metadata key's value names other graph occurrences."""
-    if key in REFERENCE_KEYS:
-        return True
-    if key.startswith(REFERENCE_PREFIXES):
-        return True
-    return key.endswith(REFERENCE_SUFFIXES)
+    return key in REFERENCE_KEYS or key.startswith(REFERENCE_PREFIXES) or key.endswith(REFERENCE_SUFFIXES)
 
 
 _REF_CACHE_MAXSIZE = 4096
-
-
 _ReferenceNormalizer: TypeAlias = Callable[[str, int, int], str]
-_reference_cache: Callable[[_ReferenceNormalizer], _ReferenceNormalizer] = lru_cache(
-    maxsize=_REF_CACHE_MAXSIZE,
-)
+_reference_cache: Callable[[_ReferenceNormalizer], _ReferenceNormalizer] = lru_cache(maxsize=_REF_CACHE_MAXSIZE)
 
 
 @_reference_cache
 def _normalize_reference_cached(value: str, stage: int, layer: int) -> str:
-    renamed = value
-    if ".l" in renamed:
-        def occurrence(m: re.Match[str]) -> str:
-            return (f"{m.group('draft') or ''}s{int(m.group(_STAGE_GROUP)) - stage}"
-                    f".l{int(m.group(_LAYER_GROUP)) - layer}")
+    def _occ(m: re.Match[str]) -> str:
+        draft, stage_s, layer_s = m.groups("")
+        return f"{draft}s{int(stage_s) - stage}.l{int(layer_s) - layer}"
 
-        renamed = _OCCURRENCE.sub(occurrence, renamed)
+    def _lay(m: re.Match[str]) -> str:
+        fam, layer_s = m.groups("")
+        return f"{fam}.layer[{int(layer_s) - layer}]"
+
+    def _ctx(m: re.Match[str]) -> str:
+        draft, layer_s = m.groups("")
+        return f"{draft}context_kv{int(layer_s) - layer}"
+
+    def _tok(m: re.Match[str]) -> str:
+        (layer_s,) = m.groups("")
+        return f"layer{int(layer_s) - layer}"
+
+    renamed = _OCCURRENCE.sub(_occ, value) if ".l" in value else value
     if ".layer[" in renamed:
-        def layer_reference(m: re.Match[str]) -> str:
-            return (f"{m.group(_STATE_FAMILY_GROUP)}.layer["
-                    f"{int(m.group(_LAYER_REFERENCE_GROUP)) - layer}]")
-
-        renamed = _LAYER_REFERENCE.sub(layer_reference, renamed)
+        renamed = _LAYER_REFERENCE.sub(_lay, renamed)
     if "context_kv" in renamed:
-        def context_kv(m: re.Match[str]) -> str:
-            return (f"{m.group('draft') or ''}context_kv"
-                    f"{int(m.group(_CONTEXT_KV_GROUP)) - layer}")
-
-        renamed = _CONTEXT_KV_OCCURRENCE.sub(context_kv, renamed)
+        renamed = _CONTEXT_KV_OCCURRENCE.sub(_ctx, renamed)
     if "layer" in renamed:
-        def layer_token(m: re.Match[str]) -> str:
-            return f"layer{int(m.group(_STATE_LAYER_TOKEN_GROUP)) - layer}"
-
-        renamed = _STATE_LAYER_TOKEN.sub(layer_token, renamed)
+        renamed = _STATE_LAYER_TOKEN.sub(_tok, renamed)
     return renamed
 
 
@@ -239,11 +165,6 @@ _GraphValue: TypeAlias = (
 _MetadataInput: TypeAlias = Mapping[str, _GraphValue] | Iterable[tuple[str, _GraphValue]] | None
 _PhysicalKey: TypeAlias = tuple[Hashable, ...]
 _ABSENT_SLOT_KEY = (("$slot", False),)
-
-
-@runtime_checkable
-class _StructuredIdentity(Protocol):
-    def to_dict(self) -> Mapping[str, _GraphValue]: ...
 
 
 def _identity_field_name(item: tuple[str, Hashable]) -> str:
@@ -284,53 +205,36 @@ def normalize_graph_value(value: _GraphValue, stage: int, layer: int) -> Hashabl
         if ".l" not in value and "layer" not in value and "context_kv" not in value:
             return value
         return _normalize_reference_cached(value, stage, layer)
-    if type(value) is int or type(value) is float or type(value) is bool or value is None:
-        return value
     kind: type = type(value)
-    if kind is tuple or kind is list:
+    if kind in (int, float, bool) or value is None:
+        return value
+    if kind is tuple or kind is list or _graph_sequence(value):
         if TYPE_CHECKING:
             assert _graph_sequence(value)
-        sequence: Sequence[_GraphValue] = value
-        if len(sequence) == 2:
-            return (normalize_graph_value(sequence[0], stage, layer),
-                    normalize_graph_value(sequence[1], stage, layer))
-        return tuple(normalize_graph_value(item, stage, layer) for item in sequence)
-    if kind is dict:
+        if len(value) == 2:
+            return (normalize_graph_value(value[0], stage, layer),
+                    normalize_graph_value(value[1], stage, layer))
+        return tuple(normalize_graph_value(item, stage, layer) for item in value)
+    if kind is dict or _graph_mapping(value):
         if TYPE_CHECKING:
             assert _graph_mapping(value)
         if not value:
             return ()
-        if len(value) == 1:
+        if kind is dict and len(value) == 1:
             if value.get("$slot") is False:
                 return _ABSENT_SLOT_KEY
             key, item = next(iter(value.items()))
             return (_normalize_mapping_entry(key, item, stage, layer),)
-        pairs: Iterable[tuple[str, _GraphValue]] = value.items()
         return tuple(sorted(
-            (_normalize_mapping_entry(key, item, stage, layer)
-             for key, item in pairs),
-            key=_identity_field_name))
-    if kind is set or kind is frozenset:
+            (_normalize_mapping_entry(key, item, stage, layer) for key, item in value.items()),
+            key=_identity_field_name,
+        ))
+    if kind is set or kind is frozenset or _graph_set(value):
         if TYPE_CHECKING:
             assert _graph_set(value)
-        members: Set[_GraphValue] = value
-        return frozenset(normalize_graph_value(item, stage, layer)
-                         for item in members)
+        return frozenset(normalize_graph_value(item, stage, layer) for item in value)
     if isinstance(value, str):
         return normalize_reference(value, stage, layer)
-    if _graph_mapping(value):
-        mapping_pairs: Iterable[tuple[str, _GraphValue]] = value.items()
-        return tuple(sorted(
-            (_normalize_mapping_entry(key, item, stage, layer)
-             for key, item in mapping_pairs),
-            key=_identity_field_name))
-    if _graph_sequence(value):
-        items: Sequence[_GraphValue] = value
-        return tuple(normalize_graph_value(item, stage, layer) for item in items)
-    if _graph_set(value):
-        elements: Set[_GraphValue] = value
-        return frozenset(normalize_graph_value(item, stage, layer)
-                         for item in elements)
     if isinstance(value, Hashable):
         return value
     raise TypeError(f"graph_value_not_hashable:{type(value).__name__}")
@@ -393,38 +297,26 @@ def _normalized_metadata(declarations: _MetadataInput, stage: int, layer: int) -
 
 def _hashable(value: _GraphValue) -> Hashable:
     """Non-reference leaf projection; preserves value, only makes it hashable."""
-    if type(value) is str or type(value) is int or type(value) is float or type(value) is bool or value is None:
-        return value
     kind: type = type(value)
-    if kind is tuple or kind is list:
+    if kind in (str, int, float, bool) or value is None:
+        return value
+    if kind is tuple or kind is list or _graph_sequence(value):
         if TYPE_CHECKING:
             assert _graph_sequence(value)
-        sequence: Sequence[_GraphValue] = value
-        return tuple(_hashable(item) for item in sequence)
-    if kind is dict:
+        return tuple(_hashable(item) for item in value)
+    if kind is dict or _graph_mapping(value):
         if TYPE_CHECKING:
             assert _graph_mapping(value)
         if not value:
             return ()
-        pairs: Iterable[tuple[str, _GraphValue]] = value.items()
-        return tuple(sorted(((key if type(key) is str else str(key), _hashable(item))
-                             for key, item in pairs),
-                            key=_identity_field_name))
-    if kind is set or kind is frozenset:
+        return tuple(sorted(
+            ((key if type(key) is str else str(key), _hashable(item)) for key, item in value.items()),
+            key=_identity_field_name,
+        ))
+    if kind is set or kind is frozenset or _graph_set(value):
         if TYPE_CHECKING:
             assert _graph_set(value)
-        members: Set[_GraphValue] = value
-        return frozenset(_hashable(item) for item in members)
-    if _graph_mapping(value):
-        return tuple(sorted(((str(key), _hashable(item))
-                             for key, item in value.items()),
-                            key=_identity_field_name))
-    if _graph_sequence(value):
-        items: Sequence[_GraphValue] = value
-        return tuple(_hashable(item) for item in items)
-    if _graph_set(value):
-        elements: Set[_GraphValue] = value
-        return frozenset(_hashable(item) for item in elements)
+        return frozenset(_hashable(item) for item in value)
     if isinstance(value, Hashable):
         return value
     raise TypeError(f"graph_value_not_hashable:{type(value).__name__}")
@@ -455,117 +347,157 @@ def _canonical_scalar(value: float) -> float:
 
 
 _PHYSICAL_KEY_MEMO_LIMIT = 512
+_ProgramOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+_CACHEABLE_OP_TYPES = (LogicalOpNode, PhysicalKernelOp)
 
 
-def operator_contract_key(op: OpSpec) -> _PhysicalKey:
-    """Occurrence-relative identity of the typed operator contracts."""
-    if type(op) is OpSpec:
-        return _cached_operator_contract_key(IdentityKey(op))
-    return _operator_contract_key(op)
-
-
-@_bounded_lru_cache(maxsize=_PHYSICAL_KEY_MEMO_LIMIT)
-def _cached_operator_contract_key(op: IdentityKey[OpSpec]) -> _PhysicalKey:
-    return _operator_contract_key(op.value)
-
-
-def _operator_contract_key(op: OpSpec) -> _PhysicalKey:
-    capture = op.capture
-    sharding = op.sharding
+def _contract_key_from_parts(
+    stage: int,
+    layer: int,
+    semantics: Slot[OpAlgebraicSemantics],
+    ports: OpPortContract,
+    quant: OpQuantContract,
+    sharding: OpShardingContract,
+    execution: OpExecutionContract,
+    capture: Slot[PhysicalCaptureDeclaration],
+) -> _PhysicalKey:
     if sharding.collective_id.present or sharding.reverse_of_collective.present:
         sharding = replace(sharding, collective_id=EMPTY_SLOT, reverse_of_collective=EMPTY_SLOT)
     sections = (
-        ("semantics", op.semantics, EMPTY_SLOT),
-        ("ports", op.ports, EMPTY_OP_PORT_CONTRACT),
-        ("quant", op.quant, EMPTY_OP_QUANT_CONTRACT),
+        ("semantics", semantics, EMPTY_SLOT),
+        ("ports", ports, EMPTY_OP_PORT_CONTRACT),
+        ("quant", quant, EMPTY_OP_QUANT_CONTRACT),
         ("sharding", sharding, EMPTY_OP_SHARDING_CONTRACT),
-        ("execution", op.execution, EMPTY_OP_EXECUTION_CONTRACT),
+        ("execution", execution, EMPTY_OP_EXECUTION_CONTRACT),
     )
     key = [
-        (name, normalize_graph_value(canonical_json_value(value), op.stage, op.layer))
+        (name, normalize_graph_value(canonical_json_value(value), stage, layer))
         for name, value, empty in sections if value != empty
     ]
     if capture.present:
         declaration = capture.value
         if declaration.layer.present:
-            declaration = replace(declaration, layer=Slot.of(declaration.layer.value - op.layer))
-        key.append(("capture", normalize_graph_value(canonical_json_value(declaration), op.stage, op.layer)))
+            declaration = replace(declaration, layer=Slot.of(declaration.layer.value - layer))
+        key.append(("capture", normalize_graph_value(canonical_json_value(declaration), stage, layer)))
     return tuple(key)
 
 
-def physical_key(op: OpSpec) -> tuple[Hashable, ...]:
-    """Typed immutable physical identity of one operator occurrence.
+def _kernel_contract_key(op: PhysicalKernelOp) -> _PhysicalKey:
+    stage = op.occurrence_key[1]
+    sections = (
+        ("semantics", op.semantics, EMPTY_SLOT),
+        ("logical_attrs", op.logical_attrs, EMPTY_LOGICAL_OP_ATTRIBUTES),
+        ("hccl_group", op.hccl_group, EMPTY_SLOT),
+        ("stream_overlap", op.stream_overlap, EMPTY_SLOT),
+        ("capture_eligibility", op.capture_eligibility, EMPTY_SLOT),
+        ("fused_expert_geometry", op.fused_expert_geometry, EMPTY_SLOT),
+        ("floating_transpose_precision", op.floating_transpose_precision, EMPTY_SLOT),
+    )
+    return tuple(
+        (name, normalize_graph_value(canonical_json_value(value), stage, 0))
+        for name, value, empty in sections if value != empty
+    )
 
-    ``OpSpec`` is frozen: its declared work and implementation cannot change
-    for the lifetime of the instance. A bounded identity memo retains the
-    instance alongside its key to prevent hits after object ID reuse.
-    """
-    if type(op) is OpSpec:
+
+def operator_contract_key(op: _ProgramOp) -> _PhysicalKey:
+    """Occurrence-relative identity of the typed operator contracts."""
+    if type(op) in _CACHEABLE_OP_TYPES:
+        return _cached_operator_contract_key(IdentityKey(op))
+    return _operator_contract_key(op)
+
+
+@_bounded_lru_cache(maxsize=_PHYSICAL_KEY_MEMO_LIMIT)
+def _cached_operator_contract_key(op: IdentityKey[_ProgramOp]) -> _PhysicalKey:
+    return _operator_contract_key(op.value)
+
+
+def _operator_contract_key(op: _ProgramOp) -> _PhysicalKey:
+    if isinstance(op, PhysicalKernelOp):
+        return _kernel_contract_key(op)
+    return _contract_key_from_parts(
+        op.stage, op.layer_idx, op.semantics, op.ports, op.quant, op.sharding, op.execution, op.capture,
+    )
+
+
+def physical_key(op: _ProgramOp) -> tuple[Hashable, ...]:
+    """Typed immutable physical identity of one operator occurrence."""
+    if type(op) in _CACHEABLE_OP_TYPES:
         return _cached_physical_key(IdentityKey(op))
     return _physical_key(op)
 
 
 @_bounded_lru_cache(maxsize=_PHYSICAL_KEY_MEMO_LIMIT)
-def _cached_physical_key(op: IdentityKey[OpSpec]) -> _PhysicalKey:
+def _cached_physical_key(op: IdentityKey[_ProgramOp]) -> _PhysicalKey:
     return _physical_key(op.value)
 
 
-def _physical_key(op: OpSpec) -> _PhysicalKey:
+def _logical_physical_key(node: LogicalOpNode) -> _PhysicalKey:
     key: list[Hashable] = [
-        IDENTITY_VERSION,
-        op.family, op.phase, op.semantic_shape, op.local_shape, op.padded_shape,
-        op.launch_shape, _canonical_scalar(op.flops), _canonical_scalar(op.hbm_bytes),
-        _canonical_scalar(op.mte2_bytes), _canonical_scalar(op.mte3_bytes),
-        _canonical_scalar(op.vector_ops), _canonical_scalar(op.link_bytes),
-        op.link_scope, op.recipe, op.coverage, op.dtype, op.layout,
+        LOGICAL_IDENTITY_VERSION, node.semantic_kind, node.role, node.quant_role,
+        tuple((s.name, s.shape, s.dtype.value, s.logical_bytes) for s in node.logical_inputs),
+        tuple((s.name, s.shape, s.dtype.value, s.logical_bytes) for s in node.logical_outputs),
     ]
-    for field, value in (("returns", op.returns), ("source_boundary", op.source_boundary)):
-        if value:
-            key.append((field, value))
-    matrix = tuple((row.dtype.value, row.flops) for row in op.matrix_flops_typed) or op.matrix_flops
-    if matrix:
-        key.append(("matrix_flops", tuple(sorted(
-            (str(name), _canonical_scalar(value))
-            for name, value in matrix))))
-    precisions = tuple((row.port.value, row.dtype.value) for row in op.port_precision_reqs)
-    if precisions:
-        key.append(("logical_precision_reqs", tuple(sorted(
-            (str(name), str(value)) for name, value in precisions))))
-    for field, structured in (
-        ("precision_abi", op.precision_abi),
-        ("kernel_binding", op.kernel_binding),
-        ("owner_schedule", op.owner_schedule),
-    ):
-        if structured.present:
-            record = structured.value
-            payload = record.to_dict() if isinstance(record, _StructuredIdentity) else canonical_json_value(record)
-            key.append((field, _hashable(payload)))
-    key.extend(operator_contract_key(op))
+    if node.source_boundary:
+        key.append(("source_boundary", node.source_boundary))
+    if node.is_component_exit:
+        key.append(("is_component_exit", True))
+    if node.published_call_output_port.present:
+        key.append(("published_call_output_port", node.published_call_output_port.value))
+    if node.logical_attrs != EMPTY_LOGICAL_OP_ATTRIBUTES:
+        key.append(("logical_attrs", normalize_graph_value(canonical_json_value(node.logical_attrs), node.stage, node.layer_idx)))
+    if node.speculative_role.present:
+        key.append(("speculative_role", node.speculative_role.value))
+    if node.kv_pointwise_kind.present:
+        key.append(("kv_pointwise_kind", node.kv_pointwise_kind.value))
+    if node.contraction_members:
+        key.append(("contraction_members", tuple(_logical_physical_key(m) for m in node.contraction_members)))
+    key.extend(_operator_contract_key(node))
     return tuple(key)
 
+
+def _kernel_physical_key(op: PhysicalKernelOp) -> _PhysicalKey:
+    stage = op.occurrence_key[1]
+    key: list[Hashable] = [
+        KERNEL_IDENTITY_VERSION, op.family, _hashable(canonical_json_value(op.abi_binding)),
+        tuple((t.name, t.logical_shape, t.physical_shape, t.storage_format, t.dtype.value,
+               t.payload_bytes, t.physical_bytes, t.scale_bytes) for t in op.inputs),
+        tuple((t.name, t.logical_shape, t.physical_shape, t.storage_format, t.dtype.value,
+               t.payload_bytes, t.physical_bytes, t.scale_bytes) for t in op.outputs),
+        normalize_graph_value(canonical_json_value(op.spec), stage, 0),
+        op.workspace_bytes, op.capture_mode, op.implicit_weight_scale_bytes,
+        op.fused_expert_compute_dtypes, _canonical_scalar(op.matrix_epilogue_ops_per_element),
+    ]
+    if op.input_ports:
+        key.append(("input_ports", normalize_graph_value(canonical_json_value(op.input_ports), stage, 0)))
+    if op.output_ports:
+        key.append(("output_ports", normalize_graph_value(canonical_json_value(op.output_ports), stage, 0)))
+    if op.region_members:
+        key.append(("region_members", tuple(_kernel_physical_key(m) for m in op.region_members)))
+    key.extend(_kernel_contract_key(op))
+    return tuple(key)
+
+
+def _physical_key(op: _ProgramOp) -> _PhysicalKey:
+    return _logical_physical_key(op) if isinstance(op, LogicalOpNode) else _kernel_physical_key(op)
+
+
 def canonical_json(key: _GraphValue) -> str:
-    return json.dumps(key, sort_keys=True, separators=(",", ":"), default=repr,
-                      ensure_ascii=False, allow_nan=False)
+    return json.dumps(key, sort_keys=True, separators=(",", ":"), default=repr, ensure_ascii=False, allow_nan=False)
 
 
 _SIGNATURE_MEMO_LIMIT = 512
 
 
-def physical_signature(op: OpSpec) -> str:
-    """Deterministic serialization of the physical key.
-
-    The bounded identity memo retains each occurrence alongside its signature.
-    """
-    if type(op) is OpSpec:
-        return _cached_signature(IdentityKey(op))
-    return canonical_json(physical_key(op))
+def physical_signature(op: _ProgramOp) -> str:
+    """Deterministic serialization of the physical key."""
+    return _cached_signature(IdentityKey(op)) if type(op) in _CACHEABLE_OP_TYPES else canonical_json(physical_key(op))
 
 
 @_bounded_lru_cache(maxsize=_SIGNATURE_MEMO_LIMIT)
-def _cached_signature(op: IdentityKey[OpSpec]) -> str:
+def _cached_signature(op: IdentityKey[_ProgramOp]) -> str:
     return canonical_json(_cached_physical_key(op))
 
 
-def physical_id(op: OpSpec) -> str:
+def physical_id(op: _ProgramOp) -> str:
     """Stable digest of the serialized physical key."""
     return hashlib.sha256(physical_signature(op).encode(ASCII)).hexdigest()

@@ -54,6 +54,7 @@ from .memory_physics import (
     CACHE_POLICY_LAST_USE,
     CACHE_POLICY_NORMAL,
     CACHE_POLICY_PERSISTENT,
+    CACHE_POLICY_STREAMING,
     DEFAULT_L2_GRANULE_BYTES,
     VALID_CACHE_POLICIES,
     AddressRunPlan,
@@ -100,7 +101,7 @@ RawDieL2Bytes = NewType("RawDieL2Bytes", int)
 UsableL2Bytes = NewType("UsableL2Bytes", int)
 
 
-_LEGACY_CACHE_POLICIES = frozenset({CACHE_POLICY_NORMAL, CACHE_POLICY_DISABLE})
+_LEGACY_CACHE_POLICIES = frozenset({CACHE_POLICY_NORMAL, CACHE_POLICY_DISABLE, CACHE_POLICY_STREAMING})
 
 
 def cache_policy_for_arch(arch_id: str, policy: CachePolicy) -> CachePolicy:
@@ -109,13 +110,18 @@ def cache_policy_for_arch(arch_id: str, policy: CachePolicy) -> CachePolicy:
         "2201": _LEGACY_CACHE_POLICIES, "3510": VALID_CACHE_POLICIES,
     }
     arch = str(arch_id).lower().removeprefix("npu_arch_").removeprefix("dav_")
-    if policy not in policies.get(arch, (CACHE_POLICY_NORMAL,)):
+    if arch in policies:
+        permitted = policies[arch]
+    else:
+        # Custom ISAs can express temporal intent, never a hardware-specific bypass.
+        permitted = frozenset({CACHE_POLICY_NORMAL, CACHE_POLICY_STREAMING})
+    if policy not in permitted:
         raise ModelingError(f"cache_policy_unsupported:{arch_id}:{policy}")
     return policy
 
 
 def _p05_knee(ws_sweep: Mapping[int | str, float], capacity: int) -> tuple[tuple[float, float], ...]:
-    """Recover a hit fraction from warm/cold read service times on the spill limb."""
+    """Recover the spill limb against physical capacity, before reservations or sharing."""
     rates = sorted(
         (int(size[:-len("MiB")]) * _MEBIBYTE if isinstance(size, str) and size.endswith("MiB")
          else int(size), float(rate))
@@ -135,7 +141,7 @@ def _p05_knee(ws_sweep: Mapping[int | str, float], capacity: int) -> tuple[tuple
     points = [(1.0, 1.0)]
     fraction = 1.0
     for size, rate in spill:
-        fraction = min(fraction, (1 / cold - 1 / rate) / (1 / cold - 1 / warm))
+        fraction = min(fraction, capacity / size, (1 / cold - 1 / rate) / (1 / cold - 1 / warm))
         points.append((size / capacity, fraction))
     return tuple(points)
 
@@ -602,6 +608,7 @@ class AdmissionMemoryView:
         l2_capacity_by_die: Mapping[int, int],
         *,
         l2_buffer_units_by_die: Mapping[int, int] = MappingProxyType({}),
+        raw_l2_bytes_by_die: Mapping[int, int] = MappingProxyType({}),
         granule_bytes: Slot[int] = EMPTY_SLOT,
         memory_access: Slot[MemoryAccessSpec] = EMPTY_SLOT,
         memory_access_by_die: Mapping[int, Slot[MemoryAccessSpec]] = MappingProxyType({}),
@@ -636,6 +643,7 @@ class AdmissionMemoryView:
         self._knee_curves_by_die: dict[int, tuple[tuple[float, float], ...]] = {}
         self._granule_by_die: dict[int, int] = {}
         self._l2_capacity: dict[int, int] = {}
+        self._raw_l2_bytes: dict[int, int] = {}
         self._reserved: dict[int, dict[str, int]] = {}
         self._active_streams: dict[int, set[str]] = {}
         self._active_keys: dict[int, set[ReuseKey]] = {}
@@ -658,10 +666,16 @@ class AdmissionMemoryView:
                 (access.value.l2_sector_bytes if access.present else DEFAULT_L2_GRANULE_BYTES)
                 if not granule_bytes.present else granule_bytes.value
             )
+            if raw_l2_bytes_by_die and die not in raw_l2_bytes_by_die:
+                raise ModelingError(f"raw_l2_capacity_missing:{die}")
+            raw = raw_l2_bytes_by_die[die] if raw_l2_bytes_by_die else cap
+            if type(raw) is not int or raw < 0:
+                raise ModelingError(f"raw_l2_capacity_invalid:{die}:{raw!r}")
             self._knee_curves_by_die[die] = (
-                curve or _p05_knee(ws_sweep_by_die.get(die, ws_sweep), cap) or fallback_curve
+                curve or _p05_knee(ws_sweep_by_die.get(die, ws_sweep), raw) or fallback_curve
             )
-            self._l2_capacity[die] = cap
+            self._raw_l2_bytes[die] = raw
+            self._l2_capacity[die] = min(raw, cap)
             self._reserved[die] = {}
             self._active_streams[die] = set()
             self._active_keys[die] = set()
@@ -963,27 +977,31 @@ class AdmissionMemoryView:
         return cap if not reserved else max(0, cap - sum(reserved.values()))
 
     def effective_l2_bytes(self, die: int) -> int:
-        """Return per-stream capacity in strict mode and the shared budget in smooth mode."""
+        """Divide the live budget among concurrent streams, including P05 sweeps."""
         avail = self.available_l2_bytes(die)
-        n_active = 1 if self._knee_curves_by_die[die] else max(1, self.active_stream_count(die))
+        n_active = max(1, self.active_stream_count(die))
         granule = self._granule_by_die[die]
         return granule * (avail // (granule * n_active))
 
     def _hit_fraction(self, working_set: int, capacity: int, *, die: int) -> float:
+        capacity = min(capacity, self._l2_capacity[die])
         if capacity <= 0:
             return 0.0
         curve = self._knee_curves_by_die.get(die, ())
         if not curve:
             return float(working_set <= capacity)
-        pressure = working_set / capacity
+        # P05 is sampled against the raw die capacity. The effective fraction
+        # bounds resident bytes independently, including between sweep points.
+        ceiling = min(1.0, capacity / max(working_set, 1))
+        pressure = working_set * self._l2_capacity[die] / (capacity * self._raw_l2_bytes[die])
         x0, y0 = curve[0]
         if pressure <= x0:
-            return y0
+            return min(ceiling, y0)
         for x1, y1 in curve[1:]:
             if pressure <= x1:
-                return y0 + (y1 - y0) * (pressure - x0) / (x1 - x0)
+                return min(ceiling, y0 + (y1 - y0) * (pressure - x0) / (x1 - x0))
             x0, y0 = x1, y1
-        return y0
+        return min(ceiling, y0)
 
     def _settle_eviction(self, entry: _ResidentL2Entry) -> None:
         if entry.dirty and entry.has_future_reader:
@@ -1004,6 +1022,23 @@ class AdmissionMemoryView:
             entry.dirty_ranges = ()
             entry.dirty_coverage = SectorCoverage()
         self._mark_evicted(entry)
+
+    def _apply_fill_pressure(self, die: int, unique_bytes: int) -> None:
+        """Even a non-reusable sequential scan displaces older cache lines."""
+        available = self.available_l2_bytes(die)
+        remaining = max(0, available - unique_bytes)
+        live = self._live_resident[die]
+        resident = sum(min(entry.working_set_bytes, available) for entry in live.values())
+        if resident <= remaining:
+            return
+        def priority(entry: _ResidentL2Entry) -> int:
+            return _CACHE_EVICTION_ORDER[entry.cache_policy]
+
+        for entry in sorted(live.values(), key=priority):
+            resident -= min(entry.working_set_bytes, available)
+            self._settle_eviction(entry)
+            if resident <= remaining:
+                break
 
     def _mark_evicted(self, entry: _ResidentL2Entry) -> None:
         entry.evicted = True
@@ -1087,10 +1122,7 @@ class AdmissionMemoryView:
 
     def _evict_over_capacity(self, die: int, *, protect_key: Slot[ReuseKey] = EMPTY_SLOT) -> None:
         avail = self.available_l2_bytes(die)
-        n_active = 1 if self._knee_curves_by_die[die] else max(1, self.active_stream_count(die))
-        granule = self._granule_by_die[die]
-        eff = granule * (avail // (granule * n_active))
-        self._evict_over_capacity_known(die, eff, avail, protect_key=protect_key)
+        self._evict_over_capacity_known(die, self.effective_l2_bytes(die), avail, protect_key=protect_key)
 
     def _cached_rect_ledger(
         self, logical: int, aligned: int, service: float, hit: int, miss: int, sectors: int,
@@ -1110,7 +1142,9 @@ class AdmissionMemoryView:
 
     def _activate_key(self, key: ReuseKey) -> None:
         keys = self._active_keys[key.die]
-        if key not in keys:
+        # Explicit kernel lifetimes already count the issuing stream. Reuse
+        # keys retain the allocation identity even across producer/consumer streams.
+        if key not in keys and not self._active_streams[key.die]:
             keys.add(key)
             self._active_stream_counts.pop(key.die, None)
             self._evict_over_capacity(key.die)
@@ -1264,7 +1298,7 @@ class AdmissionMemoryView:
         return hit, aligned_bytes - hit
 
     def _preview_effective_l2(self, key: ReuseKey) -> int:
-        if self._knee_curves_by_die[key.die]:
+        if self._active_streams[key.die]:
             return self.effective_l2_bytes(key.die)
         streams = set(self._active_streams.get(key.die, ()))
         streams.update(k.reuse_stream for k in self._active_keys.get(key.die, ()))
@@ -2310,27 +2344,33 @@ class AdmissionMemoryView:
         self._last_prior_coverage = SectorCoverage()
         return Slot.of((lg, retained))
 
+    def admit_footprint(self, pattern: MemoryAccessPattern) -> None:
+        """Publish unique delivered lines without recording another directional transfer."""
+        self._admit_access_with_prior(pattern, pattern.runs.aligned_copy_bytes(), footprint_only=True)
+
     def _admit_access_with_prior(
-        self, pattern: MemoryAccessPattern, aligned_bytes: int,
+        self, pattern: MemoryAccessPattern, aligned_bytes: int, *, footprint_only: bool = False,
     ) -> tuple[int, int, SectorCoverage]:
         """Single-pass admission returning ``(hit, miss, prior_resident_coverage)``."""
         reuse = self._key(pattern, aligned_bytes)
         key = reuse.value if reuse.present else None
         if key is None:
             miss_unkeyed = max(0, aligned_bytes)
-            if miss_unkeyed > 0:
+            if miss_unkeyed > 0 and not footprint_only:
                 plan = _access_plan(pattern.runs, self.memory_access_for(pattern.die))
                 self._record_admitted_hbm(
                     pattern, SectorCoverage(), plan.sector_coverage(), 0, miss_unkeyed,
                 )
             return 0, miss_unkeyed, SectorCoverage()
-        self._activate_key(key)
+        streaming = pattern.cache_policy == CACHE_POLICY_STREAMING
+        if not streaming:
+            self._activate_key(key)
         eff = self.effective_l2_bytes(key.die)
-        if pattern.direction == "read":
+        if not streaming and pattern.direction == "read":
             fast = self._admit_strided_band_read(pattern, aligned_bytes, key, eff)
             if fast.present:
                 hit, miss, prior = fast.value
-                if miss > 0:
+                if miss > 0 and not footprint_only:
                     cov_f, _ = self._geometry(pattern, aligned_bytes)
                     self._record_admitted_hbm(pattern, prior, cov_f, hit, miss)
                 return fast.value
@@ -2348,9 +2388,15 @@ class AdmissionMemoryView:
             else SectorCoverage()
         )
         self._last_prior_coverage = prior_out
-        if miss > 0:
+        if miss > 0 and not footprint_only:
             self._record_admitted_hbm(pattern, prior_out, coverage, hit, miss)
         read = pattern.direction == "read"
+        if streaming:
+            # A streaming fetch performs tag lookup but allocates no new
+            # lines. In particular it must not evict an unrelated dirty line.
+            if hit and existing is not None:
+                self._touch_resident(existing)
+            return hit, miss, prior_out
         legacy_last = not self.arch_id.present and pattern.cache_policy == CACHE_POLICY_LAST_USE
         if read and legacy_last and existing is not None and eff > 0 and working_set <= eff:
             if not existing.dirty:
@@ -2378,6 +2424,8 @@ class AdmissionMemoryView:
         if legacy_last or not (self._hit_fraction(working_set, eff, die=key.die) if read else working_set <= eff):
             if previous is not None and not previous.evicted:
                 self._settle_eviction(previous)
+            if not legacy_last:
+                self._apply_fill_pressure(key.die, self._footprint(coverage, self._granule_by_die[key.die]))
             return hit, miss, prior_out
         dirty_cov = coverage if dirty else SectorCoverage()
         resident_span = _cov_bytes(coverage)

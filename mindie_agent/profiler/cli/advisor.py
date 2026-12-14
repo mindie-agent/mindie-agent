@@ -267,8 +267,17 @@ def doctor_main(
 def emit_advice(report: Mapping[str, Any], output: str | None, *, stdout: Any = None) -> int:
     """Publish the rules evaluated by the profiler analysis pipeline."""
     from .main import emit_report
+    from .workflow_analysis import advisor_preview
 
-    return emit_report(report["advisor_rules"], output, stdout=stdout)
+    rules = report["advisor_rules"]
+    summary = {"output": output, "findings_count": len(rules["findings"]), "suggestions": advisor_preview(report)}
+    skipped = [item for item in report["limitations"] if item.get("code") == "db_pmu_skipped"]
+    if skipped:
+        rules = {**rules, "limitations": skipped}
+        summary["db_pmu_skipped"] = True
+    if "decode" in report:
+        summary["decode"] = report["decode"]
+    return emit_report(rules, output, summary=summary, stdout=stdout)
 
 
 __all__ = [

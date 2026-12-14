@@ -32,6 +32,6 @@ def test_pre_expansion_speculative_commit_uses_verified_window():
 
 def test_speculative_method_at_case_ingress():
     policy = SpeculativeWorkloadPolicy.create("future_arch_mtp", 1)
-    runtime = Software.from_mapping({"metadata": {"spec_method": "qwen3_5_mtp"}})
+    runtime = Software.from_mapping({"speculative_input": {"spec_method": "qwen3_5_mtp"}})
     assert policy.to_dict()["spec_method"] == "mtp"
-    assert dict(runtime.metadata)["spec_method"] == "mtp"
+    assert runtime.speculative_input.spec_method == "mtp"

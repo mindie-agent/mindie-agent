@@ -49,7 +49,6 @@ from mindie_agent.core.platform import (
     strip_extended_path_prefix,
     to_win_extended_path,
 )
-from mindie_agent.core.process import ProcessSpec, run_owned
 
 __all__ = [
     "BoundedReadResult",
@@ -680,6 +679,9 @@ def source_fingerprint(
     deadline: Deadline | None = None,
 ) -> SourceFingerprint:
     """Collect an honest git + native-library SHA-256 fingerprint without fabricating zeros."""
+    # Bounded checkpoint reads run in a stdlib-only worker with no Git runner.
+    from mindie_agent.core.process import ProcessSpec, run_owned
+
     repo_path = Path(repo_dir)
     budget = deadline if deadline is not None else Deadline.from_timeout(15.0)
     reasons: list[str] = []

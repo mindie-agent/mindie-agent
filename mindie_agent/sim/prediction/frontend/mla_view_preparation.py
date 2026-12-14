@@ -31,7 +31,6 @@ from mindie_agent.sim.prediction.frontend.mla_attention_contracts import (
     DEFAULT_QUERY_TILE,
 )
 from mindie_agent.sim.prediction.frontend.software_bindings import select
-from mindie_agent.sim.schema.json_codec import declared_field
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -111,7 +110,6 @@ def _resolve_mla_dcp_flags(
                      or plan.topk_owner_layer_id >= 0
                      or plan.index_k_owner_layer_id >= 0)
     sharded_indexer = dcp_indexer_sharded(model, Slot.of(runtime) if runtime is not None else EMPTY_SLOT) and layer_dcp > 1
-    entries = runtime.metadata if runtime is not None else ()
     has_local_prefill = any(view.phase == "prefill" for view in views)
     # Inspect the UNFILTERED cohort views (resolve_dcp_cohort_decode strips prefill views).
     has_cohort_prefill = any(
@@ -121,12 +119,7 @@ def _resolve_mla_dcp_flags(
     ) or any(view.phase == "prefill" for view in (cohort_dec_views or ()))
     # Upstream sfa_cp.py:629: cohort-wide prefill presence forces decode-only peers
     # onto the same replicated-indexer KV-gather collective path.
-    has_prefill = bool(
-        has_local_prefill
-        or has_cohort_prefill
-        or declared_field(entries, "pcp_has_global_prefill").value_or(False)
-        or declared_field(entries, "dcp_has_global_prefill").value_or(False)
-    )
+    has_prefill = bool(has_local_prefill or has_cohort_prefill)
     sfa_replicated_prefill_path = bool(
         layer_dcp > 1 and is_sparse and not sharded_indexer and has_prefill
     )
@@ -140,7 +133,7 @@ def _resolve_mla_dcp_flags(
                        or sharded_indexer
                        or (dp_width > 1 and bool(cohort_dec_views))))
     execution_flags = execution(model)
-    paired = declared_field(model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+    paired = model.cache_policy.cache_allocator == "paired_sfa"
     paired_sfa_mode = paired and not any(view.phase != "decode" for view in views)
     q_replicate = dcp_q_replicate_enabled(
         Slot.of(runtime) if runtime is not None else EMPTY_SLOT, pcp_factor=pcp_factor, dp_width=dp_width, sparse=is_sparse)

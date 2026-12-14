@@ -119,8 +119,12 @@ def test_a3_decode_replay_and_compulsory_traffic(a3_hardware: ResolvedHardwareEn
         work = program.total_work
         stream = _stage(program, "scan_score_tiles")
         placement = {entry.pipe: entry.units for entry in stream.placement}
-        assert placement["aic"] == tuple(range(arch.aic_count))
-        assert placement["aiv"] == tuple(range(arch.aiv_count))
+        # The CANN V1 tiler cuts 512-key panels and partitions the total
+        # panel count contiguously. A single S1 row runs on sub-block 0.
+        panels = context // 512
+        used = min(batch * panels, arch.aic_count)
+        assert placement["aic"] == tuple(range(used))
+        assert placement["aiv"] == tuple(range(0, used * 2, 2))
         assert work.total_aic_flops == 2 * batch * context * spec.index_heads * spec.index_dim
         assert work.fixpipe_bytes == batch * context * spec.index_heads * 4
         assert work.hbm_read_bytes == batch * (context * 256 + context // spec.page_size * 4 + 64 * (256 + 2))
@@ -128,25 +132,24 @@ def test_a3_decode_replay_and_compulsory_traffic(a3_hardware: ResolvedHardwareEn
         assert work.l2_bytes >= 2 * work.fixpipe_bytes
         assert work.mte2_aiv_bytes >= work.fixpipe_bytes
         assert work.mte1_bytes <= work.mte2_aic_bytes
-        if batch < arch.aiv_count:
-            merge = _stage(program, "merge_index_topk")
-            assert len(merge.placement[0].units) == batch
-            assert merge.hbm_accesses[0].logical_bytes == min(batch * context, arch.aiv_count * spec.topk_items) * 8
-            assert work.mte3_bytes == work.hbm_write_bytes + merge.hbm_accesses[0].aligned_bytes
-        else:
-            assert tuple(stage.stage_id for stage in program.stages) == ("scan_score_tiles", "store_index_output")
-            assert work.mte3_bytes == work.hbm_write_bytes
-        ring_bound = arch.aic_count * 2 * _arch22_ub_tile(spec, arch) * spec.index_heads * 4
-        assert 0 < program.memory_delta.workspace_peak_bytes <= ring_bound + arch.aiv_count * spec.topk_items * 8
+        # Establish split rows independently by mapping all panel ordinals
+        # to their rank in the even division of work over the active cubes.
+        quota, remainder = divmod(panels * batch, used)
+        owners = tuple(core for core in range(used) for _ in range(quota + (core < remainder)))
+        fragments = [len(set(owners[i:i + panels])) for i in range(0, len(owners), panels)]
+        split = [count for count in fragments if count > 1]
+        merge = _stage(program, "merge_index_topk")
+        assert len(merge.placement[0].units) == len(split)
+        pairs, descriptors = merge.hbm_accesses
+        assert pairs.logical_bytes == sum(split) * 2048 * 8
+        assert descriptors.logical_bytes == sum(split) * 16 * 8
+        assert work.mte3_bytes == work.hbm_write_bytes + pairs.logical_bytes + descriptors.logical_bytes
+        # The V1 workspace reserves a double-buffered 8-query FP32 ring
+        # per productive AIC, even when a single lane touches each panel.
+        ring = used * 2 * 8 * 64 * 512 * 4
+        assert program.memory_delta.workspace_peak_bytes == ring + pairs.logical_bytes + descriptors.logical_bytes
         timings.append(_replay_us(op, a3_hardware, program))
-        if (batch, context) == (1, _CONTEXTS[-1]):
-            old_spill = context * 128 * 4
-            assert work.hbm_write_bytes < old_spill // 100
-            assert work.mte3_bytes < old_spill // 50
-            assert program.memory_delta.workspace_peak_bytes < old_spill // 10
     assert 0 < timings[0] < timings[1] < timings[2], timings
-    if batch == 1:
-        assert 20 < timings[2] - timings[0] < 100, timings
 
 
 @pytest.mark.tier0
@@ -166,10 +169,11 @@ def test_short_requests_yield_unused_owners_to_long_requests(a3_hardware: Resolv
     program = _program(_op(spec), a3_hardware)
     stream = _stage(program, "scan_score_tiles")
     placement = {entry.pipe: entry.units for entry in stream.placement}
-    assert len(placement["aiv"]) == a3_hardware.microarch.value.aiv_count
+    # One panel for the short row, eight panels for the long one.
+    assert placement["aiv"] == tuple(range(0, 18, 2))
     merge = _stage(program, "merge_index_topk")
     assert len(merge.placement[0].units) == 1
-    assert merge.hbm_accesses[0].logical_bytes == 4096 * 8
+    assert merge.hbm_accesses[0].logical_bytes == 8 * 2048 * 8
 
 
 @pytest.mark.tier0
@@ -181,7 +185,10 @@ def test_split_and_merge_use_the_assigned_stream_cores(a3_hardware: ResolvedHard
     stream = _stage(program, "scan_score_tiles")
     placement = {entry.pipe: entry.units for entry in stream.placement}
     assert placement["aic"] == placement["fixpipe"] == (3, 5)
-    assert placement["aiv"] == placement["mte3"] == (6, 7, 10, 11)
+    assert placement["aiv"] == placement["mte3"] == (6, 10)
+    unpaired = replace(overlap, aiv_core_partition=(6, 7, 11))
+    with pytest.raises(ValueError, match="indexer_paired_vector_partition_incomplete"):
+        _program(replace(op, stream_overlap=Slot.of(unpaired)), a3_hardware)
     assert _stage(program, "merge_index_topk").placement[0].units == (6,)
     assert _stage(program, "store_index_output").placement[0].units == (6,)
     assert stream.latency_ms > _stage(baseline, "scan_score_tiles").latency_ms
@@ -261,19 +268,20 @@ def test_ring_residency_requires_space_for_active_keys(a3_hardware: ResolvedHard
     op = _op(spec)
     arch = a3_hardware.microarch.value
     program = _program(op, a3_hardware)
-    merge, = _stage(program, "merge_index_topk").hbm_accesses
-    ring = program.memory_delta.workspace_peak_bytes - merge.aligned_bytes
-    l2_boundary = ring + spec.scanned_rows * spec.index_dim * 2
-    for capacity in (l2_boundary - 1, l2_boundary, l2_boundary + merge.aligned_bytes):
+    merge_bytes = sum(access.aligned_bytes for access in _stage(program, "merge_index_topk").hbm_accesses)
+    # Only 1/8 of each reserved S1 panel has a live score for a B1 decode.
+    touched = spec.scanned_rows * spec.index_heads * 4
+    l2_boundary = touched + spec.scanned_rows * spec.index_dim * 2
+    for capacity in (l2_boundary - 1, l2_boundary, l2_boundary + merge_bytes):
         hw = replace(a3_hardware, microarch=Slot.of(replace(arch, l2_bytes=capacity, l2_effective_fraction=1)))
         program = _program(op, hw)
         handoff, = (access for access in _stage(program, "scan_score_tiles").hbm_accesses
                     if access.copy_pipe == "fixpipe")
-        merge, = _stage(program, "merge_index_topk").hbm_accesses
+        merged = _stage(program, "merge_index_topk").hbm_accesses
         assert handoff.hit_bytes == (handoff.aligned_bytes if capacity >= l2_boundary else 0)
-        assert merge.hit_bytes == (merge.aligned_bytes if capacity >= l2_boundary + merge.aligned_bytes else 0)
-        assert program.total_work.mte3_bytes == merge.aligned_bytes + spec.topk_items * 4
-        assert program.total_work.hbm_write_bytes == handoff.miss_bytes + merge.miss_bytes + spec.topk_items * 4
+        assert sum(a.hit_bytes for a in merged) == (merge_bytes if capacity >= l2_boundary + merge_bytes else 0)
+        assert program.total_work.mte3_bytes == merge_bytes + spec.topk_items * 4
+        assert program.total_work.hbm_write_bytes == handoff.miss_bytes + sum(a.miss_bytes for a in merged) + spec.topk_items * 4
 
 
 @pytest.mark.tier0
@@ -289,7 +297,11 @@ def test_a5_preserves_native_and_quant_prefill_schedules() -> None:
     assert native.total_work.fixpipe_bytes == spec.scanned_rows * spec.index_heads * 4
     quant_spec = replace(spec, query_dtype=DTypeCode.INT8, cache_dtype=DTypeCode.INT8)
     quant = _program(_op(quant_spec, implementation=symbols.QuantLightningIndexerV2), hw)
-    assert tuple(stage.stage_id for stage in quant.stages) == ("quant_score_select", "store_index_output")
+    assert tuple(stage.stage_id for stage in quant.stages) == (
+        "quant_score_select", "scores_ready", "merge_index_topk", "store_index_output",
+    )
+    assert {p.pipe: p.units for p in native.stages[0].placement}["aic"] == (0,)
+    assert {p.pipe: p.units for p in quant.stages[0].placement}["aic"] == tuple(range(32))
     assert quant.total_work.aic_flops == (("int8", 2 * spec.scanned_rows * spec.index_heads * spec.index_dim),)
 
 

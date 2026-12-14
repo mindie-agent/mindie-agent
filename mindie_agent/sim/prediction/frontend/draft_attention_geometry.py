@@ -14,9 +14,6 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
-from mindie_agent.sim.schema.json_wire import wire_integer
-
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -29,18 +26,19 @@ def _draft_kv_cap(
     plan: LayerPlan, model: ModelSpec | None, runtime: Software | None, mode: str,
 ) -> int:
     """Explicit draft KV length cap (never reads target max_position_embeddings)."""
+    del model
     if mode not in {"draft", "draft_prefill"} and plan.scope not in DRAFT_SCOPES:
         return 0
-    runtime_fields: tuple[tuple[str, JsonValue], ...] = runtime.metadata if runtime is not None else ()
-    model_fields: tuple[tuple[str, JsonValue], ...] = model.metadata if model is not None else ()
-    caps = (
-        next((value for name, value in reversed(fields) if name == "draft_max_model_len"), JsonNull.NULL)
-        for fields in (runtime_fields, model_fields)
-    )
-    candidates = [wire_integer(cap, "draft_context_cap_invalid:draft_max_model_len")
-                  for cap in caps if cap is not JsonNull.NULL and cap]
-    positive = [val for val in candidates if val > 0]
-    return min(positive) if positive else 0
+    if runtime is None:
+        return 0
+    candidates: list[int] = []
+    if runtime.speculative_input.draft_max_model_len > 0:
+        candidates.append(runtime.speculative_input.draft_max_model_len)
+    if runtime.spine_contract.present:
+        req_cap = runtime.spine_contract.value.requested_options.draft_max_model_len
+        if req_cap.present and req_cap.value > 0:
+            candidates.append(req_cap.value)
+    return min(candidates) if candidates else 0
 
 
 def _cap_draft_views(views: tuple[RequestView, ...], cap: int) -> tuple[RequestView, ...]:

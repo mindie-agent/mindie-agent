@@ -40,10 +40,10 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
     from mindie_agent.sim.prediction.structure_graph import _LegacyRecord, _LegacyValue
-    from mindie_agent.sim.prediction.structure_inputs import StructureOptions
     from mindie_agent.sim.schema.case import Case
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.structure.physical import _IndexValue
+
+    from .api_support import _StructureInputs
 
 
 class _GeometryOptions(TypedDict, total=False):
@@ -65,6 +65,7 @@ class _StructureGeometry(_GeometryOptions):
 
 
 class _StructureArgs(argparse.Namespace):
+    admission_mode: SimulationAdmissionMode
     case: Path
     phase: Phase
     tokens: int
@@ -96,8 +97,9 @@ def export_structure(
     """Export the first independent DP cohort as the mindie-model-structure/1 wire.
 
     The typed SDK projects mindie-sim.canonical-structure/1 from the same untimed compilation.
-    ``case`` is the same complete declared case accepted by ``target_graphs``.
-    The optional source is caller provenance and does not change ``graph_id``.
+    ``case`` is the same complete declared case accepted by ``target_graphs_logical``.
+    The optional source carries caller provenance and the compiler admission decision.
+    It does not change ``graph_id``.
     Nodes describe declared work; a profiler must separately bind observed events.
     ``replicas`` projects serialization only, after the complete cohort frontend
     has bound peer traffic. It never changes the case or the cost-model workload.
@@ -117,7 +119,7 @@ def _compile_structure_inputs(
     expand_calls: bool = True, apply_body_defaults: bool = True, replicas: Sequence[int] | None = None,
     draft_prepare: bool = False, media_tokens_per_sequence: int | None = None,
     admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
-) -> tuple[Mapping[int, Sequence[OpSpec]], StructureOptions]:
+) -> _StructureInputs:
     if not apply_body_defaults and scope == "body":
         raise ModelingError("canonical_structure_body_default_override_unavailable")
     if not isinstance(draft_prepare, bool):
@@ -127,7 +129,11 @@ def _compile_structure_inputs(
     spine, _, _, plan = compile_origin_step(parse_case(case), step)
     source_record: Slot[FrozenJsonMapping] = EMPTY_SLOT
     if source is not None:
-        frozen_source = freeze_json(project_json(source))
+        envelope = plan.execution_envelope.value
+        frozen_source = freeze_json(project_json({
+            **source, "admission_mode": envelope.admission_mode.value,
+            "provenance_tier": envelope.provenance_tier.value,
+        }))
         if not isinstance(frozen_source, FrozenJsonMapping):
             raise ModelingError("structure_source_must_be_mapping")
         source_record = Slot.of(frozen_source)
@@ -138,8 +144,17 @@ def _compile_structure_inputs(
     return model_structure_inputs(spine.case, plan, request)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export the canonical model structure graph")
+def structure_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    """Share one CLI contract between execution and schema discovery."""
+    parser = argparse.ArgumentParser(
+        prog=prog, description="Export shared model and operator structure without executing a cost model.",
+    )
+    parser.add_argument(
+        "--admission-mode", type=SimulationAdmissionMode,
+        choices=(SimulationAdmissionMode.CERTIFIED_SHIPPING, SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE),
+        default=SimulationAdmissionMode.CERTIFIED_SHIPPING,
+        help="require sealed shipping evidence or explicitly request an uncertified structural probe",
+    )
     parser.add_argument("case", type=Path)
     phase_choices: tuple[Phase, ...] = get_args(Phase)
     parser.add_argument("--phase", required=True, choices=phase_choices)
@@ -155,6 +170,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-body-defaults", dest="apply_body_defaults", action="store_false")
     parser.add_argument("--no-expand-calls", dest="expand_calls", action="store_false")
     parser.add_argument("--output", type=Path)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = structure_parser()
     args = _StructureArgs()
     parser.parse_args(argv, namespace=args)
     with args.case.open("rb") as handle:
@@ -168,6 +188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         media_tokens_per_sequence=args.media_tokens_per_sequence,
         expand_calls=args.expand_calls, apply_body_defaults=args.apply_body_defaults,
         replicas=args.replicas, draft_prepare=args.draft_prepare,
+        admission_mode=args.admission_mode,
         source={"kind": "case_file", "sha256": sha256(content).hexdigest()},
     )
     text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"

@@ -11,20 +11,21 @@
 """Emit index pooling and selection calls."""
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import pairwise
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard
+from typing import TYPE_CHECKING
 
 from mindie_agent.sim.catalog.cache import index_row_bytes
 from mindie_agent.sim.catalog.index_pool import PoolSelection, pool_selection
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
-from mindie_agent.sim.ir.conservation import DSA_INDEX_CARRY
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId
 from mindie_agent.sim.ir.leaf_specs import CompressionPoolParams
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
     CacheRepresentation,
     ControlEdgeRecord,
@@ -36,6 +37,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     IntSpan,
     MemoryAccessDeclaration,
+    NativeCallDeclaration,
     RequestTokenCount,
     TensorGeometry,
 )
@@ -52,157 +54,65 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.index_representation import (
-    index_plane_store,
-    index_representation,
+    index_plane_store_logical,
+    index_representation_logical,
 )
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import index_layer_norm
+from mindie_agent.sim.prediction.frontend.mla_compression_builders import (
+    resolve_quant_matmul_contracts_logical,
+)
+from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import (
+    index_layer_norm_logical,
+)
+from mindie_agent.sim.prediction.fusion_regions import node_primary_shape
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
+from mindie_agent.sim.schema.json_codec import freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
-    from mindie_agent.sim.prediction.runtime.l2_residency import UsableL2Bytes
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
-    from mindie_agent.sim.schema.stack import StackValue
     from mindie_agent.sim.schema.workload import RequestView
 
-    class _PoolBuilder(Protocol):
-        model: ModelSpec
-        plan: LayerPlan
-        prefix: str
-        common: BuilderCoordinates
-        placement: BuilderCoordinates
-        effective_l2_bytes: float
 
-        @property
-        def quant(self) -> QuantSpec: ...
-        ops: list[OpSpec]
-
-        def add(self, op: OpSpec, /) -> str: ...
-
-        def work(
-            self, name: str, deps: Iterable[str], shape: tuple[int, ...], /, *,
-            flops: float = ..., matrix_flops: tuple[tuple[str, float], ...] = ...,
-            vector: float = ..., read: float = ..., write: float = ...,
-            hbm_read: float | None = ..., family: str = ..., dtype: str | None = ...,
-            recipe: str | None = ..., execution: OpExecutionContract = ..., ports: OpPortContract = ...,
-        ) -> str: ...
-
-        def matrix(
-            self, name: str, deps: Iterable[str], m: int, n: int, k: int, /, *,
-            category: str = ..., activation_dtype: str = ..., output_dtype: str = ...,
-            ports: OpPortContract = ..., execution: OpExecutionContract = ..., weight_bytes_override: Slot[float] = ...,
-            weight_count: int = ..., family: str = ...,
-        ) -> str: ...
-
-        def vector(
-            self, name: str, deps: Iterable[str], elements: int, operations: float, /, *,
-            family: str = ..., dtype: str = ..., shape: Slot[tuple[int, ...]] = ...,
-            vector_ops_override: Slot[float] = ..., read_bytes_override: Slot[float] = ...,
-            write_bytes_override: Slot[float] = ..., execution: OpExecutionContract = ..., quant_contract: OpQuantContract = ...,
-            returns: tuple[str, ...] = ...,
-        ) -> str: ...
-
-        def store(
-            self, name: str, deps: Iterable[str], rows: int, row_bytes: float, dtype: str, /, *,
-            cache_kind: op_enums.CacheKind,
-        ) -> str: ...
-
-    _RingSpans: TypeAlias = tuple[tuple[int, int], ...]
-
-    class _TailAccess(TypedDict):
-        occurrence: str
-        producer: str
-        request: str
-        stage: int
-        layer: int
-        direction: str
-        position: str
-        output: str
-        storage: str
-        state_version: int | None
-        span: _RingSpans
-        rank: int | None
-        scope: str
-        bytes: float
-        source: str
-        reader: str | int
-        grant: str
-        last_use: str | int
-
-    _StateValue: TypeAlias = str | int
-    _StateValues: TypeAlias = Mapping[str, _StateValue | None] | Iterable[_StateValue | None]
-
-class _IndexRepresentationContext:
-    """Expose the phase field and the existing emission methods to index packing."""
-
-    def __init__(self, builder: _PoolBuilder) -> None:
-        self.model = builder.model
-        self.plan = builder.plan
-        self.common = {"phase": builder.placement["phase"]}
-        self.ops = builder.ops
-        self.matrix = builder.matrix
-        self.vector = builder.vector
-
-
-def _represent_index(
-    builder: _PoolBuilder, name: str, value: str, rows: int, width: int, *,
-    quant: QuantSpec | None, model: ModelSpec, rotate_basis: bool,
-) -> str:
-    return index_representation(_IndexRepresentationContext(builder), name, value, rows, width,
-                                quant=quant, model=model, rotate_basis=rotate_basis)
-
-_CALLER_ASCEND_CALLER_UPSTREAM = SourceRef('vllm-project/vllm-ascend', '', '', '')
-
-_CALLER_ATTENTION_INDEXER_KPOOL_PY = SourceRef('', '', 'vllm_ascend/attention/indexer_kpool.py', '')
-
-_CALLER_MODELS_GLM5NEXT_ATTENTION_PY = SourceRef('', '', 'vllm_ascend/models/glm5next/attention.py', '')
-
-_CALLER_MODELS_GLM5NEXT_SPARSE_ATTN_INDEXER_KPOOL_PY = SourceRef('', '', 'vllm_ascend/models/glm5next/sparse_attn_indexer_kpool.py', '')
-
-_CALLER_OPS_TRITON_GLM5_NEXT_KPOOL_TAIL_COMPRESS_PY = SourceRef('', '', 'vllm_ascend/ops/triton/glm5_next_kpool_tail_compress.py', '')
-
-_CALLER_OPS_TRITON_GLM5_NEXT_LIGHTNING_INDEXER_PY = SourceRef('', '', 'vllm_ascend/ops/triton/glm5_next_lightning_indexer.py', '')
-
-
-FP32_ELEMENT_BYTES = 4
-
+_CALLER_ASCEND_CALLER_UPSTREAM = SourceRef("vllm-project/vllm-ascend", "", "", "")
+_CALLER_ATTENTION_INDEXER_KPOOL_PY = SourceRef("", "", "vllm_ascend/attention/indexer_kpool.py", "")
+_CALLER_MODELS_GLM5NEXT_ATTENTION_PY = SourceRef("", "", "vllm_ascend/models/glm5next/attention.py", "")
+_CALLER_MODELS_GLM5NEXT_SPARSE_ATTN_INDEXER_KPOOL_PY = SourceRef("", "", "vllm_ascend/models/glm5next/sparse_attn_indexer_kpool.py", "")
+_CALLER_OPS_TRITON_GLM5_NEXT_KPOOL_TAIL_COMPRESS_PY = SourceRef("", "", "vllm_ascend/ops/triton/glm5_next_kpool_tail_compress.py", "")
+_CALLER_OPS_TRITON_GLM5_NEXT_LIGHTNING_INDEXER_PY = SourceRef("", "", "vllm_ascend/ops/triton/glm5_next_lightning_indexer.py", "")
 
 POOL_ROW_PAIR_BYTES = 8
+_TAIL_PLANES = 2
+_TAIL_RANK = 3
 
 
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case (
+            "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode"
+            | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
-FLOPS_PER_FMA = 2
-
-
-PER_HEAD_SCORE_REDUCE_OPS = 3
-
-
-FP32_BYTES = int(dtype_bytes("fp32"))
-
-
-INT32_BYTES = int(dtype_bytes("int32"))
-
-
-def _op_dtype(b: _PoolBuilder, op_id: str, fallback: str) -> str:
-    op = next((item for item in reversed(b.ops) if item.op_id == op_id), None)
-    if op is None:
+def _node_dtype(nodes: Sequence[LogicalOpNode], op_id: str, fallback: str) -> str:
+    node = next((item for item in reversed(nodes) if item.op_id == op_id), None)
+    if node is None:
         return fallback
-    return op.quant.output_format.text_or("") or op.dtype or fallback
-
-
-def _op_row_bytes(b: _PoolBuilder, op_id: str, width: int, elem_bytes: float) -> float:
-    op = next((item for item in reversed(b.ops) if item.op_id == op_id), None)
-    if op is not None:
-        return op.execution.memory.physical_row_bytes.value_or(float(width) * elem_bytes)
-    return float(width) * elem_bytes
+    return node.quant.output_format.text_or("") or (
+        node.logical_outputs[0].dtype.value if node.logical_outputs else fallback
+    )
 
 
 SOURCE: Mapping[str, str | tuple[str, ...]] = MappingProxyType({
@@ -222,49 +132,8 @@ _POOL_SOURCE = DeclarationSource(
     repository=_CALLER_ASCEND_CALLER_UPSTREAM.repository, revision="8c30e4f491f73cba737a1dacc522894e437cdf3d",
     path=_CALLER_ATTENTION_INDEXER_KPOOL_PY.relative_path,
 )
-
-
 ROW_SHARD_OPTION = "keypool_row_shard_tp"
-
-
 ROW_SHARD_ALIAS = "row_shard_tp"
-
-
-def _row_shard_value(source: Mapping[str, StackValue] | None) -> StackValue | None:
-    if source is None:
-        return None
-    value = source.get(ROW_SHARD_OPTION)
-    return source.get(ROW_SHARD_ALIAS) if value is None else value
-
-
-def row_shard_tp(
-    *, options: Mapping[str, StackValue] | None = None, runtime: Software | None = None,
-) -> int:
-    """Local-TP width that owns `AscendIndexerKPoolRowShard`, or `1`.
-
-    The caller option wins; otherwise the declared local dense-projection width
-    of this rank's `o_proj` / `linear_proj` owns the shard. A width of one keeps
-    the replicated query plane, so both modes stay selectable.
-    """
-    explicit = _row_shard_value(options)
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 1:
-            raise ModelingError("index_pool_row_shard_tp_invalid")
-        return explicit
-    entries = runtime.metadata if runtime is not None else ()
-    width = declared_field(entries, ROW_SHARD_OPTION)
-    if not width.present:
-        width = declared_field(entries, ROW_SHARD_ALIAS)
-    if width.present:
-        declared = width.value
-        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 1:
-            raise ModelingError("index_pool_row_shard_tp_invalid")
-        return declared
-    parallel = (runtime.parallel if runtime is not None else None)
-    if parallel is None:
-        return 1
-    plan = parallel.linear_sharding
-    return max(plan.width("attention_output"), plan.width("linear_attention"))
 
 
 def row_slice(views: Iterable[RequestView], start: int, stop: int) -> tuple[RequestView, ...]:
@@ -284,16 +153,17 @@ def row_slice(views: Iterable[RequestView], start: int, stop: int) -> tuple[Requ
                     if b > a:
                         ranges.append((left + a - offset, left + b - offset))
                     offset += size
-                result.append(replace(view, q_len=hi-lo, query_ranges=tuple(ranges),
-                                      global_q_len=view.global_q_len or view.q_len))
+                result.append(replace(
+                    view, q_len=hi - lo, query_ranges=tuple(ranges),
+                    global_q_len=view.global_q_len or view.q_len,
+                ))
             else:
                 shift = lo - pos
                 new_context = view.context + shift
                 new_q_len = hi - lo
                 new_global_q = max(new_q_len, view.kv_len - new_context)
                 result.append(replace(
-                    view, q_len=new_q_len, context=new_context,
-                    global_q_len=new_global_q,
+                    view, q_len=new_q_len, context=new_context, global_q_len=new_global_q,
                     prefix_tokens=min(view.prefix_tokens, view.context),
                 ))
         pos = end
@@ -301,8 +171,6 @@ def row_slice(views: Iterable[RequestView], start: int, stop: int) -> tuple[Requ
 
 
 MIN_SHARD_ROWS_PER_RANK = 1024
-
-
 MIN_SHARD_SCORE_PAIRS = 16_777_216
 
 
@@ -317,8 +185,7 @@ def native_shard_sizes(views: Sequence[RequestView], pool: int, width: int) -> t
     ends, costs = [0], [0]
     for v in views:
         ends.append(ends[-1] + v.q_len)
-        costs.append(costs[-1] + completed_prefix(v.context + v.q_len, pool)
-                     - completed_prefix(v.context, pool))
+        costs.append(costs[-1] + completed_prefix(v.context + v.q_len, pool) - completed_prefix(v.context, pool))
     if costs[-1] < MIN_SHARD_SCORE_PAIRS:
         return (rows,)
 
@@ -330,9 +197,9 @@ def native_shard_sizes(views: Sequence[RequestView], pool: int, width: int) -> t
     cuts = [0]
     for rank in range(1, width):
         cut = bisect_left(range(rows), rank * costs[-1] // width, key=cumulative)
-        cuts.append(min(rows - (width-rank), max(cuts[-1] + 1, cut)))
+        cuts.append(min(rows - (width - rank), max(cuts[-1] + 1, cut)))
     cuts.append(rows)
-    return tuple(b-a for a, b in pairwise(cuts))
+    return tuple(b - a for a, b in pairwise(cuts))
 
 
 def _selection_for(view: RequestView, plan: LayerPlan) -> PoolSelection:
@@ -341,12 +208,17 @@ def _selection_for(view: RequestView, plan: LayerPlan) -> PoolSelection:
     noncausal = bool(plan.noncausal_attention)
     ranges = view.query_ranges or ()
     if not ranges:
-        return pool_selection(view.q_len, view.context, plan.index_topk, plan.index_kpool,
-                              always_select_tail=tail, noncausal=noncausal, kv_len=Slot.of(view.kv_len))
-    parts = [pool_selection(end - start, view.context + start, plan.index_topk, plan.index_kpool,
-                            always_select_tail=tail, noncausal=noncausal, kv_len=Slot.of(view.kv_len))
-             for start, end in ranges]
-    # The request-owned tail ring stays one pool, not one tail per span.
+        return pool_selection(
+            view.q_len, view.context, plan.index_topk, plan.index_kpool,
+            always_select_tail=tail, noncausal=noncausal, kv_len=Slot.of(view.kv_len),
+        )
+    parts = [
+        pool_selection(
+            end - start, view.context + start, plan.index_topk, plan.index_kpool,
+            always_select_tail=tail, noncausal=noncausal, kv_len=Slot.of(view.kv_len),
+        )
+        for start, end in ranges
+    ]
     retained = min(sum(end - start for start, end in ranges), plan.index_kpool)
     return PoolSelection(
         sum(part.scanned_pools for part in parts),
@@ -355,41 +227,12 @@ def _selection_for(view: RequestView, plan: LayerPlan) -> PoolSelection:
         sum(part.causal_tail_tokens for part in parts),
         sum(part.completed_pools for part in parts),
         sum(part.historical_pool_rows for part in parts),
-        retained)
+        retained,
+    )
 
 
 def _geometry(views: Iterable[RequestView], plan: LayerPlan) -> tuple[PoolSelection, ...]:
     return tuple(_selection_for(view, plan) for view in views)
-
-
-def _visited_pool_rows(
-    views: Iterable[RequestView], plan: LayerPlan, *, runtime: Software | None = None,
-) -> int:
-    """Count visited private rows and the union of shared prefix rows."""
-    from mindie_agent.sim.schema.runtime_features import canonical_prefix_cache_key
-
-    pool = max(1, int(plan.index_kpool))
-    shared = ((runtime.prefix_cache_mode if runtime is not None else "private") == "shared"
-              and (runtime.prefix_read_mode if runtime is not None else "auto") != "per_sequence")
-    groups: dict[str, int]
-    groups, private_rows = {}, 0
-    for view in views:
-        if int(view.q_len) <= 0:
-            continue
-        ranges = tuple((start, end) for start, end in
-                       (view.query_ranges or ()) if end > start)
-        last = max((end for _, end in ranges), default=int(view.q_len))
-        extent = (view.kv_len if plan.noncausal_attention
-                  else int(view.context) + last)
-        rows = max(0, int(extent) // pool)
-        prefix = max(0, int(view.prefix_tokens or 0))
-        shared_rows = min(rows, prefix // pool) if shared else 0
-        private_rows += rows - shared_rows
-        if shared_rows:
-            key = canonical_prefix_cache_key(
-                "shared", view.prefix_cache_key)
-            groups[key] = max(groups.get(key, 0), shared_rows)
-    return private_rows + sum(groups.values())
 
 
 def _causal_token_pairs(views: Iterable[RequestView], *, noncausal: bool = False) -> int:
@@ -401,184 +244,60 @@ def _causal_token_pairs(views: Iterable[RequestView], *, noncausal: bool = False
             q_cnt = sum(end - start for start, end in ranges if end > start) if ranges else view.q_len
             total += q_cnt * view.kv_len
         elif ranges:
-            total += sum((end - start) * (view.context + start)
-                         + (end - start) * (end - start + 1) // 2
-                         for start, end in ranges)
+            total += sum(
+                (end - start) * (view.context + start) + (end - start) * (end - start + 1) // 2
+                for start, end in ranges
+            )
         else:
             query = view.q_len
             total += query * view.context + query * (query + 1) // 2
     return total
 
 
-def _ring_span(start: int, rows: int, pool: int) -> _RingSpans:
-    """Contiguous/wrapped slot intervals actually touched by a tail write."""
-    if rows <= 0:
-        return ()
-    if rows >= pool:
-        return ((0, int(pool)),)
-    start = int(start) % int(pool)
-    stop = start + int(rows)
-    if stop <= pool:
-        return ((start, stop),)
-    return ((start, int(pool)), (0, stop - int(pool)))
-
-
-def _union_ring_spans(pieces: Iterable[tuple[int, int]], pool: int) -> _RingSpans:
-    """Union of physical ring intervals from every query range of one request."""
-    pool = int(pool)
-    intervals = []
-    for start, end in pieces:
-        start, end = max(0, int(start)), min(pool, int(end))
-        if end > start:
-            intervals.append((start, end))
-    if not intervals:
-        return ()
-    intervals.sort()
-    merged = [list(intervals[0])]
-    for start, end in intervals[1:]:
-        if start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return tuple((start, end) for start, end in merged)
-
-
-def _state_dict(mapping: _StateValues) -> TypeGuard[Mapping[str, _StateValue | None]]:
-    return isinstance(mapping, dict)
-
-
-def _lookup(
-    mapping: _StateValues | None, request: str, index: int,
-) -> _StateValue | None:
-    if mapping is None:
-        return None
-    if _state_dict(mapping):
-        value = mapping.get(str(request))
-        return mapping.get(request) if value is None else value
-    values = tuple(mapping)
-    return values[index] if index < len(values) else None
-
-
-def _state_int(value: int | str | None) -> int | None:
-    return None if value is None else int(value)
-
-
-def _tail_state_accesses(
+def _tail_memory_accesses_logical(
     views: Iterable[RequestView], geometry: Iterable[PoolSelection], plan: LayerPlan,
-    width: int, tail: str, versions: _StateValues | None = None,
-    *, tail_op: OpSpec | None = None, owners: _StateValues | None = None,
-    occurrences: _StateValues | None = None,
-    grants: _StateValues | None = None, readers: _StateValues | None = None,
-    last_uses: _StateValues | None = None, storage_prefix: str | None = None,
-) -> list[_TailAccess]:
-    """Per-request state access from the actual typed K/gate tail output.
-
-    ``tail_op`` is the real ``index_pool_tail_store`` occurrence.  Its typed
-    ``(retained, 2, width)`` output fixes the physical row count and width; the
-    per-request ring interval is the union over *all* ``query_ranges`` physical
-    write slots, including wrap and disjoint ranges.  Persistent storage is
-    derived from the stable builder prefix, not from this call's occurrence;
-    the occurrence/version/grant identifies the materialization.
-    """
+    width: int, *, tail_node: LogicalOpNode, storage_prefix: str = "",
+) -> tuple[MemoryAccessDeclaration, ...]:
+    """Derive typed per-request tail ring ``MemoryAccessDeclaration``s from ``tail_node``."""
     pool = int(plan.index_kpool)
-    if tail_op is None:
-        raise AttributeError("'NoneType' object has no attribute 'op_id'")
-    tail_id = str(tail_op.op_id)
-    typed_rows = typed_width = None
-    shape = tuple(tail_op.local_shape or ())
-    if len(shape) == 3:
+    typed_rows: int | None = None
+    typed_width: int | None = None
+    shape = node_primary_shape(tail_node)
+    if len(shape) == _TAIL_RANK:
         typed_rows, planes, typed_width = int(shape[0]), int(shape[1]), int(shape[2])
-        if planes != 2:
+        if planes != _TAIL_PLANES:
             raise ModelingError("index_pool_tail_typed_planes_invalid")
     state_owner = storage_prefix or "index_pool_tail"
-    if typed_width is not None:
-        width = int(typed_width)
-    accesses: list[_TailAccess] = []
-    for index, (view, g) in enumerate(zip(views, geometry, strict=True)):
+    eff_width = int(typed_width) if typed_width is not None else width
+    accesses: list[MemoryAccessDeclaration] = []
+    for view, g in zip(views, geometry, strict=True):
         rows = min(int(g.retained_tail_rows), pool)
         if rows <= 0:
             continue
         if typed_rows is not None and rows > typed_rows:
             raise ModelingError("index_pool_tail_typed_rows_smaller_than_retained")
-        ranges = tuple(view.query_ranges or ())
-        if not ranges:
-            ranges = ((0, int(view.q_len)),)
-        span: _RingSpans
-        if rows >= pool:
-            # A full-ring overwrite touches every physical slot regardless of
-            # how the logical query ranges are partitioned.
-            span = ((0, int(pool)),)
-        else:
-            pieces: list[tuple[int, int]] = []
-            remaining = rows
-            for start, end in ranges:
-                if remaining <= 0:
-                    break
-                take = min(max(0, int(end) - int(start)), remaining)
-                if not take:
-                    continue
-                ring_start = (int(view.context) + int(start)) % pool
-                pieces.extend(_ring_span(ring_start, take, pool))
-                remaining -= take
-            if remaining:
-                # The retained ring can be longer than the declared query
-                # ranges only when it already wraps the whole pool.
-                last = int(ranges[-1][1])
-                pieces.extend(_ring_span((int(view.context) + last) % pool,
-                                         remaining, pool))
-            span = _union_ring_spans(pieces, pool)
-        declared_version: int | str | None = _lookup(versions, view.request_id, index)
-        version = _state_int(view.state_version if declared_version is None else declared_version)
-        owner: int | str | None = _lookup(owners, view.request_id, index)
-        owner = _state_int(owner)
         storage = f"index_pool_tail:{state_owner}:{view.request_id}"
-        grant: str | int | None = _lookup(grants, view.request_id, index)
-        if grant is None:
-            grant = storage
-        occurrence_token: str | int | None = _lookup(occurrences, view.request_id, index)
-        if occurrence_token is None:
-            if version is not None:
-                token = f"v{version}"
-            else:
-                token = "s" + "_".join(f"{start}-{end}" for start, end in span)
-            occurrence = f"{tail_id}:{view.request_id}:{token}"
-        else:
-            occurrence = f"{tail_id}:{occurrence_token}"
-        reader = _lookup(readers, view.request_id, index) or ""
-        last_use = _lookup(last_uses, view.request_id, index) or ""
-        accesses.append({
-            "occurrence": occurrence, "producer": tail_id,
-            "request": str(view.request_id),
-            "stage": 0, "layer": 0,
-            "direction": "write", "position": "tail",
-            "output": "index_pool_tail",
-            "storage": storage,
-            "state_version": version,
-            "span": span,
-            "rank": owner,
-            "scope": "target",
-            "bytes": float(rows * width * POOL_ROW_PAIR_BYTES),
-            "source": tail_id,
-            "reader": reader,
-            "grant": str(grant),
-            "last_use": last_use,
-        })
-    return accesses
+        accesses.append(MemoryAccessDeclaration(storage, "write", float(rows * eff_width * POOL_ROW_PAIR_BYTES)))
+    return tuple(accesses)
 
 
-def _packed_cache_views(
-    b: _PoolBuilder, values: str, quant: QuantSpec, width: int, completed: int,
+def _packed_cache_views_logical(
+    nodes: Sequence[LogicalOpNode], values: str, quant: QuantSpec, width: int, completed: int,
 ) -> tuple[CacheRepresentation, tuple[TensorGeometry, ...]]:
-    value = next((op for op in b.ops if op.op_id == values), None)
+    value = next((node for node in nodes if node.op_id == values), None)
     precision = value.quant if value is not None else EMPTY_OP_QUANT_CONTRACT
     scale_count = precision.scale_count.value_or(0)
     output = value.ports.tensor_outputs[0] if value is not None and value.ports.tensor_outputs else None
-    dtype = DTypeCode(output.dtype.text_or(quant.index_dtype) if output is not None
-                      else precision.output_format.text_or(quant.index_dtype))
+    dtype = DTypeCode(
+        output.dtype.text_or(quant.index_dtype) if output is not None
+        else precision.output_format.text_or(quant.index_dtype)
+    )
     scale = precision.scale_format.value_or("none")
     payload_bytes = width * dtype_bytes(dtype.value)
-    row_bytes = int(value.execution.memory.physical_row_bytes.value_or(payload_bytes)
-                    if value is not None else payload_bytes)
+    row_bytes = int(
+        value.execution.memory.physical_row_bytes.value_or(payload_bytes)
+        if value is not None else payload_bytes
+    )
     scale_dtype = Slot.of(DTypeCode(scale)) if scale_count and scale not in {"", "none"} else EMPTY_SLOT
     cache = CacheRepresentation(
         "index_pool", dtype, scale_dtype=scale_dtype, suffix_elements=Slot.of(scale_count),
@@ -588,7 +307,7 @@ def _packed_cache_views(
     inputs = [TensorGeometry(
         PortName("index_k"), dtype=Slot.of(dtype), shape=Slot.of((completed, width)),
         producer=Slot.of(NodeId(values)),
-        producer_port=Slot.of(PortName("payload" if value is not None and value.family == "quantize" else "output")),
+        producer_port=Slot.of(PortName("payload" if value is not None and value.semantic_kind == "quantize" else "output")),
     )]
     if scale_dtype.present:
         scale_shape = precision.native_scale_shape.value_or(precision.scale_shape.value_or(()))
@@ -599,138 +318,210 @@ def _packed_cache_views(
     return cache, tuple(inputs)
 
 
-def producer(
-    b: _PoolBuilder, *, source: str, views: Sequence[RequestView], plan: LayerPlan,
-    model: ModelSpec, quant: QuantSpec, padded_tokens: int,
-    state_versions: _StateValues | None = None,
-    state_owners: _StateValues | None = None,
-    state_occurrences: _StateValues | None = None,
-    state_grants: _StateValues | None = None,
-    state_readers: _StateValues | None = None,
-    state_last_uses: _StateValues | None = None,
-) -> tuple[str, str | None]:
-    """Complete pools before overwriting the bounded request-owned tail ring."""
+def _merge_matmul_exec(base: OpExecutionContract, extra: OpExecutionContract) -> OpExecutionContract:
+    return replace(
+        base,
+        attention=extra.attention,
+        lowering=replace(base.lowering, native_source=extra.lowering.native_source),
+    )
+
+
+def _emit_matmul_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], role: LogicalRole,
+    source: str, m: int, n: int, k: int, name: str, category: str, matmul_quant: QuantSpec,
+    common: OpExecutionContract, ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
+) -> LogicalOpNode:
+    act, w, out, comp, qc, ex = resolve_quant_matmul_contracts_logical(matmul_quant, category, m, n, k)
+    ssa = LogicalGraphBuilder(prefix=prefix, layer_idx=layer, role=role, stage=stage, requests=requests)
+    ssa.matmul(
+        ssa.input("x", (m, k), act, producer=NodeId(source)), weight_shape=(n, k), transpose_b=True,
+        output_dtype=Slot.of(out), weight_dtype=Slot.of(w), compute_dtype=Slot.of(comp), name=name,
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return replace(node, data_deps=(source,), ports=ports, quant=qc, execution=_merge_matmul_exec(ex, common))
+
+
+def _emit_vec_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], role: LogicalRole,
+    inputs: tuple[tuple[str, tuple[int, ...], DTypeCode, str], ...],
+    family: str, out_dt: DTypeCode, name: str, out_port: tuple[str, tuple[int, ...]] | None = None,
+    extra_deps: tuple[str, ...] = (),
+) -> LogicalOpNode:
+    ssa = LogicalGraphBuilder(prefix=prefix, layer_idx=layer, role=role, stage=stage, requests=requests)
+    args = tuple((PortName(p), ssa.input(p, sh, dt, producer=NodeId(src))) for p, sh, dt, src in inputs)
+    nc = (
+        Slot.of(NativeCallDeclaration(outputs=(TensorGeometry(PortName(out_port[0]), Slot.of(out_dt), Slot.of(out_port[1])),)))
+        if out_port is not None else EMPTY_SLOT
+    )
+    ssa.native_vector(args, family=OpFamilyId(family), output_dtype=Slot.of(out_dt), native_call=nc, extra_deps=tuple(NodeId(d) for d in extra_deps), name=name)
+    (node,) = ssa.emit_logical_nodes()
+    return node
+
+
+def producer_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    source: str, views: Sequence[RequestView], plan: LayerPlan, model: ModelSpec,
+    quant: QuantSpec, matmul_quant: QuantSpec, padded_tokens: int,
+) -> tuple[tuple[LogicalOpNode, ...], str, str | None, str, tuple[str, ...]]:
+    """Emit pure SSA KeyPool producer ``LogicalOpNode``s."""
     if (not plan.index_kpool_compress or plan.index_kpool <= 1
             or plan.index_input != "hidden" or plan.compress_ratio or plan.qk_rope_head_dim):
         raise ModelingError("index_pool_requires_hidden_nope_and_independent_token_kv")
-    valid = sum(v.q_len for v in views)
-    count, width, pool = padded_tokens, plan.index_dim, plan.index_kpool
+    valid, count, width, pool = sum(v.q_len for v in views), padded_tokens, plan.index_dim, plan.index_kpool
     geometry = _geometry(views, plan)
-    completed = sum(g.completed_pools for g in geometry)
-    retained = sum(g.retained_tail_rows for g in geometry)
-    start = len(b.ops)
+    completed, retained = sum(g.completed_pools for g in geometry), sum(g.retained_tail_rows for g in geometry)
+    role, act_dt = _logical_role(phase), parse_dtype_code(canonical_format(model.activation_dtype))
+    emitted_all: list[LogicalOpNode] = []
     hidden = source
     if model.activation_dtype != "fp32":
-        hidden = b.vector(
-            "index_pool_hidden_fp32", (source,), count * model.hidden_size, 1,
-            family="cast", dtype="fp32", shape=Slot.of((count, model.hidden_size)),
-            read_bytes_override=Slot.of(count * model.hidden_size * dtype_bytes(model.activation_dtype)),
-            write_bytes_override=Slot.of(count * model.hidden_size * FP32_ELEMENT_BYTES),
-            quant_contract=OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(model.activation_dtype)), output_format=Slot.of("fp32")))
-    fused_weights = (b.quant.for_category("indexer.pool_projection")
-                     == b.quant.for_category("indexer.weights"))
+        h_node = _emit_vec_logical(
+            prefix=prefix, stage=stage, layer=layer, requests=requests, role=role,
+            inputs=(("x", (count, model.hidden_size), act_dt, source),), family="cast", out_dt=DTypeCode.FP32,
+            name="index_pool_hidden_fp32",
+        )
+        emitted_all.append(replace(
+            h_node, data_deps=(source,), ports=EMPTY_OP_PORT_CONTRACT,
+            quant=OpQuantContract(
+                input_format=Slot.of(op_enums.parse_numeric_format(model.activation_dtype)),
+                output_format=Slot.of(DTypeCode.FP32),
+            ),
+            execution=OpExecutionContract(lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId("cast")))),
+        ))
+        hidden = h_node.op_id
+    fused_weights = matmul_quant.for_category("indexer.pool_projection") == matmul_quant.for_category("indexer.weights")
     rows = IntSpan(0, count)
     slices: tuple[PackedProjectionSlice, ...] = (PackedProjectionSlice(PortName("index_k"), rows, IntSpan(0, width)),)
     if fused_weights:
         slices += (PackedProjectionSlice(PortName("index_weights"), rows, IntSpan(width, width + plan.index_heads)),)
     common = OpExecutionContract(
         lowering=OpLoweringContract(native_source=Slot.of(_POOL_SOURCE)),
-        attention=OpAttentionContract(compress_ratio=Slot.of(pool), query_rows=Slot.of(valid),
-                                      physical_query_rows=Slot.of(count)),
+        attention=OpAttentionContract(compress_ratio=Slot.of(pool), query_rows=Slot.of(valid), physical_query_rows=Slot.of(count)),
     )
-    key = b.matrix(
-        "index_k_weights" if fused_weights else "index_k", (hidden,), count,
-        width + (plan.index_heads if fused_weights else 0), model.hidden_size, category="indexer.pool_projection",
-        ports=OpPortContract(packed_projection_slices=slices), execution=common,
+    key_node = _emit_matmul_logical(
+        prefix=prefix, stage=stage, layer=layer, requests=requests, role=role, source=hidden,
+        m=count, n=width + (plan.index_heads if fused_weights else 0), k=model.hidden_size,
+        name="index_k_weights" if fused_weights else "index_k", category="indexer.pool_projection",
+        matmul_quant=matmul_quant, common=common, ports=OpPortContract(packed_projection_slices=slices),
     )
-    normalized = index_layer_norm(
-        b, source=key, rows=count, width=width, input_dtype="fp32", output_dtype="fp32",
+    emitted_all.append(key_node)
+    key = key_node.op_id
+    (norm_node,) = index_layer_norm_logical(
+        prefix=prefix, model=model, stage=stage, layer=layer, requests=requests, phase=phase,
+        source=key, rows=count, width=width, input_dtype="fp32", output_dtype="fp32",
     )
-    gates = b.matrix("index_pool_gate", (hidden,), count, width, model.hidden_size,
-                     category="indexer.pool_gate", execution=common)
+    emitted_all.append(norm_node)
+    normalized = norm_node.op_id
+    gate_node = _emit_matmul_logical(
+        prefix=prefix, stage=stage, layer=layer, requests=requests, role=role, source=hidden,
+        m=count, n=width, k=model.hidden_size, name="index_pool_gate", category="indexer.pool_gate",
+        matmul_quant=matmul_quant, common=common,
+    )
+    emitted_all.append(gate_node)
+    gates = gate_node.op_id
     pool_geometry = CompressionPoolParams(completed, pool, width, index_pool=True)
-    pooled = b.work(
-        "index_pool_compress", (normalized, gates), (completed, pool, width),
-        vector=pool_geometry.arithmetic(),
-        read=completed * pool * width * POOL_ROW_PAIR_BYTES + (pool * width * FP32_ELEMENT_BYTES if completed else 0),
-        write=completed * width * dtype_bytes(model.activation_dtype),
-        family="index_pool", dtype="fp32", execution=replace(
-            common, kernels=Slot.of(KernelExecutionDeclarations(compression_pool=Slot.of(pool_geometry))),
+    pooled_node = replace(
+        _emit_vec_logical(
+            prefix=prefix, stage=stage, layer=layer, requests=requests, role=role,
+            inputs=(("norm", (count, width), DTypeCode.FP32, normalized), ("gates", (count, width), DTypeCode.FP32, gates)),
+            family="index_pool", out_dt=DTypeCode.FP32, name="index_pool_compress", out_port=("output", (completed, pool, width)),
         ),
-        ports=OpPortContract(tensor_outputs=(TensorGeometry(
-            PortName("output"), dtype=Slot.of(DTypeCode(model.activation_dtype)), shape=Slot.of((completed, width)),
-        ),)),
+        data_deps=(normalized, gates),
+        execution=replace(common, kernels=Slot.of(KernelExecutionDeclarations(compression_pool=Slot.of(pool_geometry)))),
+        ports=OpPortContract(tensor_outputs=(TensorGeometry(PortName("output"), dtype=Slot.of(DTypeCode(model.activation_dtype)), shape=Slot.of((completed, width))),)),
     )
-    tail = b.work(
-        "index_pool_tail_store", (pooled, normalized, gates), (retained, 2, width),
-        read=retained * width * POOL_ROW_PAIR_BYTES, write=retained * width * POOL_ROW_PAIR_BYTES,
-        family="cache_store", dtype="fp32",
-        execution=replace(common, attention=replace(
-            common.attention, cache_kind=Slot.of("index_pool_tail"), tail_rows=Slot.of(retained),
-            cache_visible=Slot.of(True),
-        )),
-        ports=OpPortContract(primary_output=Slot.of(PortName("index_pool_tail"))),
-    ) if retained else pooled
-    # Per-request tail ring facts from the actual views/pool geometry.  The
-    # aggregate retained count alone loses multiplicity; SERVICE-CORE can
-    # consume this ordered set directly without rebuilding a token total.
-    tail_accesses = _tail_state_accesses(
-        views, geometry, plan, width, tail, versions=state_versions,
-        tail_op=b.ops[-1], owners=state_owners,
-        occurrences=state_occurrences, grants=state_grants,
-        readers=state_readers, last_uses=state_last_uses,
-        storage_prefix=b.prefix)
+    emitted_all.append(pooled_node)
+    pooled = pooled_node.op_id
     if retained:
-        tail_op = b.ops[-1]
-        b.ops[-1] = tail_op.with_execution(replace(tail_op.execution, memory=OpMemoryContract(
-            memory_accesses=tuple(MemoryAccessDeclaration(item["storage"], "write", item["bytes"])
-                                  for item in tail_accesses),
-        )))
-    values = _represent_index(
-        b, "index_key", pooled, completed, width, quant=quant, model=model, rotate_basis=False,
+        tail_raw = _emit_vec_logical(
+            prefix=prefix, stage=stage, layer=layer, requests=requests, role=role,
+            inputs=(("pooled", (completed, width), DTypeCode.FP32, pooled),), family="cache_store",
+            out_dt=DTypeCode.FP32, name="index_pool_tail_store",
+            out_port=("index_pool_tail", (retained, _TAIL_PLANES, width)), extra_deps=(normalized, gates),
+        )
+        tail_accesses = _tail_memory_accesses_logical(views, geometry, plan, width, tail_node=tail_raw, storage_prefix=prefix)
+        tail_node = replace(
+            tail_raw, data_deps=(pooled, normalized, gates), ports=OpPortContract(primary_output=Slot.of(PortName("index_pool_tail"))),
+            execution=replace(
+                common,
+                attention=replace(common.attention, cache_kind=Slot.of("index_pool_tail"), tail_rows=Slot.of(retained), cache_visible=Slot.of(True)),
+                memory=OpMemoryContract(memory_accesses=tail_accesses),
+            ),
+        )
+        emitted_all.append(tail_node)
+        tail = tail_node.op_id
+    else:
+        tail = pooled
+    repr_nodes, values = index_representation_logical(
+        prefix=prefix, stage=stage, layer=layer, requests=requests, phase=phase, name="index_key", value=pooled,
+        rows=completed, width=width, quant=quant, model=model, plan=plan, rotate_basis=False, producer_node=pooled_node, matmul_quant=matmul_quant,
     )
-    cache, inputs = _packed_cache_views(b, values, quant, width, completed)
+    emitted_all.extend(repr_nodes)
+    cache, inputs = _packed_cache_views_logical(emitted_all, values, quant, width, completed)
     if completed:
         control = tail if retained else ""
-        if len(inputs) == 2:
+        if len(inputs) == _TAIL_PLANES:
             scales = inputs[1]
-            control = index_plane_store(
-                b, name="index_scale_store", payload=scales, cache=CacheRepresentation("index_pool_scale", scales.dtype.value),
-                kind="index_scale_store", control=control,
+            (scale_store,) = index_plane_store_logical(
+                prefix=prefix, stage=stage, layer=layer, requests=requests, phase=phase, name="index_scale_store",
+                payload=scales, cache=CacheRepresentation("index_pool_scale", scales.dtype.value), kind="index_scale_store", control=control,
             )
-        stored = index_plane_store(
-            b, name="index_store", payload=inputs[0], cache=cache, kind="index_store", control=control,
+            emitted_all.append(scale_store)
+            control = scale_store.op_id
+        (idx_store,) = index_plane_store_logical(
+            prefix=prefix, stage=stage, layer=layer, requests=requests, phase=phase, name="index_store",
+            payload=inputs[0], cache=cache, kind="index_store", control=control,
         )
+        emitted_all.append(idx_store)
+        stored = idx_store.op_id
     else:
-        stored = b.work(
-            "index_store", (tail,), (0, width), family="view", dtype=cache.dtype.value, recipe=DSA_INDEX_CARRY,
+        carry_node = replace(
+            _emit_vec_logical(
+                prefix=prefix, stage=stage, layer=layer, requests=requests, role=role, inputs=(),
+                family="view", out_dt=cache.dtype, name="index_store", out_port=("output", (0, width)), extra_deps=(tail,),
+            ),
+            data_deps=(tail,), control_deps=(tail,),
             ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId(tail)),)), materialized=Slot.of(False)),
             execution=OpExecutionContract(
                 attention=OpAttentionContract(cache_kind=Slot.of("index_store"), valid_store_rows=Slot.of(0)),
-                lowering=OpLoweringContract(launch_count=Slot.of(0))),
+                lowering=OpLoweringContract(launch_count=Slot.of(0)),
+            ),
         )
-    members = tuple(op.op_id for op in b.ops[start:])
+        emitted_all.append(carry_node)
+        stored = carry_node.op_id
+    entries = (hidden,) if hidden != source else (key, gates)
+    return tuple(emitted_all), stored, (key if fused_weights else None), cache.dtype.value, entries
+
+
+def declare_producer_group_logical(
+    nodes: list[LogicalOpNode], *, prefix: str, emitted: Sequence[LogicalOpNode],
+    entries: Sequence[str], anchor: str, views: Sequence[RequestView], plan: LayerPlan,
+    model: ModelSpec, padded_tokens: int, cache_dtype: str,
+) -> None:
+    """Attach the analytical ``key_pool`` subgraph declaration onto pure SSA nodes."""
+    geometry = _geometry(views, plan)
     declare_group(
-        b.ops, key=b.prefix + ".key_pool", role="key_pool", family="pooled_indexer",
-        members=members, entries=(hidden,) if hidden != source else (key, gates), anchor=stored,
-        view={"tokens": count, "valid_tokens": valid,
-              "hidden": model.hidden_size, "width": width, "pool_size": pool,
-              "completed_pools": completed, "tail_rows": retained,
-              "cache_dtype": cache.dtype.value, "state_dtype": "fp32"},
+        nodes, key=prefix + ".key_pool", role="key_pool", family="pooled_indexer",
+        members=tuple(n.op_id for n in emitted), entries=entries, anchor=anchor,
+        view={"tokens": padded_tokens, "valid_tokens": sum(v.q_len for v in views),
+              "hidden": model.hidden_size, "width": plan.index_dim, "pool_size": plan.index_kpool,
+              "completed_pools": sum(g.completed_pools for g in geometry),
+              "tail_rows": sum(g.retained_tail_rows for g in geometry),
+              "cache_dtype": cache_dtype, "state_dtype": "fp32"},
         implementation={"native_kind": "KeyPool", "conditions": {
             "scope": "analytical_projection_norm_gate_pool_cache_phases",
             "native_dispatch_and_fusion_not_selected": True}},
-        source=freeze_json(project_json(SOURCE)), coverage={"kind": "analytic_phase_decomposition"})
-    return stored, key if fused_weights else None
+        source=freeze_json(project_json(SOURCE)), coverage={"kind": "analytic_phase_decomposition"},
+    )
 
 
-def selection(
-    b: _PoolBuilder, *, query: str, weights: str, cache: str,
-    views: Sequence[RequestView], plan: LayerPlan, quant: QuantSpec, padded_tokens: int,
-    score_mode: str = "linear_weighted_query", score_implementation: str = "declared",
-    l2_bytes: UsableL2Bytes | float | None = None, runtime: Software | None = None,
-) -> str:
-    """Use source linear scoring; per-head MMA is an explicit alternative."""
+def selection_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    query: str, weights: str, cache: str, prior_nodes: Sequence[LogicalOpNode],
+    views: Sequence[RequestView], plan: LayerPlan, model: ModelSpec, quant: QuantSpec,
+    padded_tokens: int, score_mode: str = "linear_weighted_query",
+    score_implementation: str = "declared", runtime: Software | None = None,
+) -> tuple[tuple[LogicalOpNode, ...], str, tuple[str, ...]]:
+    """Emit pure SSA analytical KeyPool selection ``LogicalOpNode``s."""
     if score_mode not in {"per_head_relu", "linear_weighted_query"}:
         raise ModelingError("index_pool_unknown_score_mode")
     if score_implementation not in {"declared", "per_head_mma", "weighted_query"}:
@@ -738,23 +529,10 @@ def selection(
     geometry = _geometry(views, plan)
     valid = sum(v.q_len for v in views)
     tokens, heads, width = padded_tokens, plan.index_heads, plan.index_dim
-    scanned = sum(g.scanned_pools for g in geometry)
-    selected = sum(g.selected_pools for g in geometry)
     valid_indices = sum(g.selected_tokens for g in geometry)
     pool_topk = plan.index_topk // plan.index_kpool
     output_width = plan.index_topk + (plan.index_kpool - 1 if plan.index_kpool_always_select_tail else 0)
-    row_bytes = float(index_row_bytes(b.model, width))
-    unique_pool_rows = _visited_pool_rows(views, plan, runtime=runtime)
-    l2_bounded_pool_read = float(unique_pool_rows) * row_bytes
-    if l2_bytes is not None:
-        cap = max(0.0, float(l2_bytes))
-        if cap <= 0.0:
-            l2_bounded_pool_read = float(scanned) * row_bytes
-        elif l2_bounded_pool_read > cap:
-            spill = max(0.0, 1.0 - cap / l2_bounded_pool_read)
-            l2_bounded_pool_read += (
-                max(0.0, float(scanned) * row_bytes - l2_bounded_pool_read)
-                * spill)
+    row_bytes = float(index_row_bytes(model, width))
     common = OpExecutionContract(
         attention=OpAttentionContract(
             compress_ratio=Slot.of(plan.index_kpool), query_rows=Slot.of(valid), physical_query_rows=Slot.of(tokens),
@@ -762,7 +540,10 @@ def selection(
             sel_topk=Slot.of(plan.index_topk),
         ),
         lowering=OpLoweringContract(native_source=Slot.of(_POOL_SOURCE)),
-        kernels=Slot.of(KernelExecutionDeclarations(score_dtype=Slot.of("fp32"), indexer_kind=Slot.of(op_enums.parse_index_kind(score_mode)))),
+        kernels=Slot.of(KernelExecutionDeclarations(
+            score_dtype=Slot.of(DTypeCode.FP32),
+            indexer_kind=Slot.of(op_enums.parse_index_kind(score_mode)),
+        )),
         memory=OpMemoryContract(physical_row_bytes=Slot.of(row_bytes)),
         token_work=OpTokenWorkContract(
             selected_token_rows=Slot.of(float(valid_indices)),
@@ -773,104 +554,83 @@ def selection(
             ),
         ),
     )
-    query_dtype = _op_dtype(b, query, quant.index_dtype)
-    weights_dtype = _op_dtype(b, weights, quant.index_dtype)
-    query_elem_b = dtype_bytes(query_dtype)
-    weights_elem_b = dtype_bytes(weights_dtype)
-    score_dtype = "fp32"
-    score_elem_b = dtype_bytes(score_dtype)
-    members: list[str]
-    entries: list[str]
-    members, entries = [], []
-    runtime_entries = runtime.metadata if runtime is not None else ()
-    policy = declared_field(runtime_entries, "execution_policy").value_or({})
-    raw_eager = bool(declared_field(runtime_entries, "raw_eager").value_or(False) or (isinstance(policy, Mapping) and policy.get("raw_eager")))
-    materialized_scores = False
+    query_dtype = _node_dtype(prior_nodes, query, quant.index_dtype)
+    weights_dtype = _node_dtype(prior_nodes, weights, quant.index_dtype)
+    q_dt = parse_dtype_code(canonical_format(query_dtype))
+    w_dt = parse_dtype_code(canonical_format(weights_dtype))
+    exec_policy = runtime.execution_overrides.execution_policy if runtime is not None else EMPTY_SLOT
+    raw_eager = bool(
+        (runtime.stack_context.raw_eager if runtime is not None else False)
+        or (exec_policy.present and exec_policy.value.raw_eager.value_or(False))
+    )
+    ssa = LogicalGraphBuilder(prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests)
+    patches: dict[str, tuple[tuple[str, ...], OpPortContract, OpQuantContract, OpExecutionContract]] = {}
+    entries: list[str] = []
     if score_mode == "linear_weighted_query":
-        query_f32 = b.vector(
-            "index_pool_query_fp32", (query,), tokens * heads * width, 1,
-            family="cast", dtype="fp32", shape=Slot.of((tokens, heads, width)),
-            read_bytes_override=Slot.of(tokens * heads * width * query_elem_b),
-            write_bytes_override=Slot.of(tokens * heads * width * FP32_BYTES), execution=common)
-        weights_f32 = b.vector(
-            "index_pool_weights_fp32", (weights,), tokens * heads, 1,
-            family="cast", dtype="fp32", shape=Slot.of((tokens, heads)),
-            read_bytes_override=Slot.of(tokens * heads * weights_elem_b),
-            write_bytes_override=Slot.of(tokens * heads * FP32_BYTES), execution=common)
-        weighted = b.work(
-            "index_pool_weighted_query", (query_f32, weights_f32), (tokens, width),
-            vector=tokens * heads * width * FLOPS_PER_FMA,
-            read=tokens * heads * (width + 1) * FP32_BYTES,
-            write=tokens * width * FP32_BYTES, family="indexer", dtype="fp32",
-            execution=common)
-        members.extend((query_f32, weights_f32, weighted))
-        entries.extend((query_f32, weights_f32))
-        # Non-eager scoring and online TopK retain their tile in UB.
-        # Raw eager execution materializes the FP32 scores between calls.
-        materialized_scores = raw_eager
-        scores = b.work(
-            "index_pool_scores", (weighted, cache), (tokens, width),
-            flops=0.0,
-            matrix_flops=(),
-            vector=FLOPS_PER_FMA * scanned * width,
-            read=float(scanned) * row_bytes + tokens * width * FP32_BYTES,
-            hbm_read=l2_bounded_pool_read + tokens * width * FP32_BYTES,
-            write=scanned * score_elem_b if materialized_scores else 0.0,
-            family="indexer", dtype=score_dtype,
-            execution=common, ports=OpPortContract(materialized=Slot.of(materialized_scores)))
-        entries.append(scores)
+        (qf32_v,) = ssa.native_vector(((PortName("x"), ssa.input("x", (tokens, heads, width), q_dt, producer=NodeId(query))),), family=OpFamilyId("cast"), output_dtype=Slot.of(DTypeCode.FP32), name="index_pool_query_fp32")
+        (wf32_v,) = ssa.native_vector(((PortName("x"), ssa.input("x", (tokens, heads), w_dt, producer=NodeId(weights))),), family=OpFamilyId("cast"), output_dtype=Slot.of(DTypeCode.FP32), name="index_pool_weights_fp32")
+        (weighted_v,) = ssa.native_vector(
+            ((PortName("q"), qf32_v), (PortName("w"), wf32_v)), family=OpFamilyId("indexer"), output_dtype=Slot.of(DTypeCode.FP32),
+            native_call=Slot.of(NativeCallDeclaration(outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.FP32), Slot.of((tokens, width))),))),
+            name="index_pool_weighted_query",
+        )
+        (scores_v,) = ssa.native_vector(((PortName("q"), weighted_v),), family=OpFamilyId("indexer"), output_dtype=Slot.of(DTypeCode.FP32), extra_deps=(NodeId(cache),), name="index_pool_scores")
+        cast_exec = replace(common, lowering=replace(common.lowering, semantic_family=Slot.of(OpFamilyId("cast"))))
+        patches[qf32_v.producer] = (
+            (query,), EMPTY_OP_PORT_CONTRACT,
+            OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(query_dtype)), output_format=Slot.of(DTypeCode.FP32)),
+            cast_exec,
+        )
+        patches[wf32_v.producer] = (
+            (weights,), EMPTY_OP_PORT_CONTRACT,
+            OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(weights_dtype)), output_format=Slot.of(DTypeCode.FP32)),
+            cast_exec,
+        )
+        patches[weighted_v.producer] = ((qf32_v.producer, wf32_v.producer), EMPTY_OP_PORT_CONTRACT, EMPTY_OP_QUANT_CONTRACT, common)
+        patches[scores_v.producer] = ((weighted_v.producer, cache), OpPortContract(materialized=Slot.of(raw_eager)), EMPTY_OP_QUANT_CONTRACT, common)
+        entries.extend((qf32_v.producer, wf32_v.producer, scores_v.producer))
     else:
-        score_flops = float(FLOPS_PER_FMA * scanned * heads * width)
-        matrix = ((query_dtype, score_flops),) if score_flops else ()
-        materialized_scores = raw_eager and score_implementation != "per_head_mma"
-        query_row_b = _op_row_bytes(b, query, width, query_elem_b)
-        qw_bytes = tokens * heads * (query_row_b + weights_elem_b)
-        scores = b.work(
-            "index_pool_scores", (query, weights, cache), (tokens, heads, width),
-            flops=score_flops, matrix_flops=matrix,
-            vector=scanned * max(1, PER_HEAD_SCORE_REDUCE_OPS * heads - 1),
-            read=float(scanned) * row_bytes + qw_bytes,
-            hbm_read=l2_bounded_pool_read + qw_bytes,
-            write=scanned * score_elem_b if materialized_scores else 0.0,
-            family="indexer", dtype=query_dtype,
-            execution=common, ports=OpPortContract(materialized=Slot.of(materialized_scores)))
-        entries.append(scores)
-    members.append(scores)
-    topk_score_read = scanned * score_elem_b if materialized_scores else 0.0
-    topk = b.work(
-        "index_pool_topk", (scores,), (tokens, pool_topk),
-        vector=scanned * math.log2(max(2, pool_topk)),
-        read=topk_score_read,
-        write=tokens * pool_topk * INT32_BYTES if raw_eager else 0.0,
-        family="topk", dtype=score_dtype, execution=common,
-        ports=OpPortContract(tensor_outputs=(TensorGeometry(
-            PortName("output"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((tokens, pool_topk)),
-        ),)),
+        materialized = raw_eager and score_implementation != "per_head_mma"
+        (scores_v,) = ssa.native_vector(((PortName("q"), ssa.input("q", (tokens, heads, width), q_dt, producer=NodeId(query))),), family=OpFamilyId("indexer"), output_dtype=Slot.of(q_dt), extra_deps=(NodeId(weights), NodeId(cache)), name="index_pool_scores")
+        patches[scores_v.producer] = ((query, weights, cache), OpPortContract(materialized=Slot.of(materialized)), EMPTY_OP_QUANT_CONTRACT, common)
+        entries.append(scores_v.producer)
+    (topk_v,) = ssa.native_vector(
+        ((PortName("scores"), scores_v),), family=OpFamilyId("topk"), output_dtype=Slot.of(DTypeCode.FP32),
+        native_call=Slot.of(NativeCallDeclaration(outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.FP32), Slot.of((tokens, pool_topk))),))),
+        name="index_pool_topk",
     )
+    patches[topk_v.producer] = ((scores_v.producer,), OpPortContract(tensor_outputs=(TensorGeometry(PortName("output"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((tokens, pool_topk))),)), EMPTY_OP_QUANT_CONTRACT, common)
     tail_rows = sum(g.causal_tail_tokens for g in geometry)
-    has_output = (selected > 0 or tail_rows > 0) and tokens > 0
-    packed = b.work(
-        "index_topk", (topk,), (tokens, output_width),
-        vector=selected * plan.index_kpool * 2 + (tokens * output_width if has_output else 0),
-        read=tokens * pool_topk * INT32_BYTES if (raw_eager and selected > 0 and tokens > 0) else 0,
-        write=tokens * output_width * INT32_BYTES if has_output else 0,
-        family="topk", dtype="int32",
-        execution=replace(
-            common, operands=Slot.of(OperandExecutionDeclaration(selection_capacity=Slot.of(output_width))),
-            attention=replace(common.attention, tail_rows=Slot.of(tail_rows)),
-        ),
+    (packed_v,) = ssa.native_vector(
+        ((PortName("topk"), topk_v),), family=OpFamilyId("topk"), output_dtype=Slot.of(DTypeCode.INT32),
+        native_call=Slot.of(NativeCallDeclaration(outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.INT32), Slot.of((tokens, output_width))),))),
+        name="index_topk",
     )
-    members.extend((topk, packed))
+    patches[packed_v.producer] = ((topk_v.producer,), EMPTY_OP_PORT_CONTRACT, EMPTY_OP_QUANT_CONTRACT, replace(common, operands=Slot.of(OperandExecutionDeclaration(selection_capacity=Slot.of(output_width))), attention=replace(common.attention, tail_rows=Slot.of(tail_rows))))
+    emitted = tuple(replace(n, data_deps=patches[n.op_id][0], ports=patches[n.op_id][1], quant=patches[n.op_id][2], execution=patches[n.op_id][3]) for n in ssa.emit_logical_nodes())
+    return emitted, packed_v.producer, tuple(entries)
+
+
+def declare_selection_group_logical(
+    nodes: list[LogicalOpNode], *, prefix: str, emitted: Sequence[LogicalOpNode],
+    entries: Sequence[str], anchor: str, views: Sequence[RequestView], plan: LayerPlan,
+    quant: QuantSpec, padded_tokens: int, score_mode: str = "linear_weighted_query",
+) -> None:
+    """Attach the analytical ``pool_key_indexer`` subgraph declaration onto pure SSA nodes."""
+    geometry = _geometry(views, plan)
+    valid = sum(v.q_len for v in views)
+    scanned = sum(g.scanned_pools for g in geometry)
+    pool_topk = plan.index_topk // plan.index_kpool
+    output_width = plan.index_topk + (plan.index_kpool - 1 if plan.index_kpool_always_select_tail else 0)
     declare_group(
-        b.ops, key=b.prefix + ".pool_key_indexer", role="pool_key_indexer", family="pooled_indexer",
-        members=tuple(members), entries=tuple(entries), anchor=packed,
-        view={"tokens": tokens, "valid_tokens": valid,
-              "heads": heads, "width": width, "pool_size": plan.index_kpool,
-              "pool_topk": pool_topk, "output_width": output_width,
-              "query_dtype": quant.index_dtype, "cache_dtype": quant.index_dtype,
-              "score_mode": score_mode, "scanned_pools": scanned},
+        nodes, key=prefix + ".pool_key_indexer", role="pool_key_indexer", family="pooled_indexer",
+        members=tuple(n.op_id for n in emitted), entries=entries, anchor=anchor,
+        view={"tokens": padded_tokens, "valid_tokens": valid, "heads": plan.index_heads,
+              "width": plan.index_dim, "pool_size": plan.index_kpool, "pool_topk": pool_topk,
+              "output_width": output_width, "query_dtype": quant.index_dtype,
+              "cache_dtype": quant.index_dtype, "score_mode": score_mode, "scanned_pools": scanned},
         implementation={"native_kind": "PoolKeyIndexer", "conditions": {
             "scope": "analytical_score_topk_expand_phases", "score_mode": score_mode,
             "captured_native_algebra_and_owner_schedule": "not_established"}},
-        source=freeze_json(project_json(SOURCE)), coverage={"kind": "analytic_phase_decomposition"})
-    return packed
+        source=freeze_json(project_json(SOURCE)), coverage={"kind": "analytic_phase_decomposition"},
+    )

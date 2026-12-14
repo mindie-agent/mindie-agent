@@ -24,6 +24,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     DTypePeakEntry,
+    PortName,
     ResolvedAbiCapability,
     ResolvedHardwareEnv,
     ResourceKey,
@@ -41,14 +42,18 @@ from mindie_agent.sim.ir.leaf_specs import (
     PagedAttentionParams,
     RecurrentKernelSpec,
 )
-from mindie_agent.sim.ir.op_contracts import OpQuantContract
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_enums import KernelFamily
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.sim.prediction import feedforward
 from mindie_agent.sim.prediction.frontend.moe_fusion_declarations import (
-    _probe_grouped_moe_fusion_status,
+    _probe_grouped_moe_fusion_status_logical,
 )
+from mindie_agent.sim.prediction.frontend.moe_native_calls import _LogicalDispatchPortView
 from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
     build_mqsmla_abi_query,
     verify_mqsmla_abi,
@@ -64,9 +69,8 @@ from mindie_agent.sim.prediction.operators.rotary import ROTARY_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.triton import TritonKernel
 from mindie_agent.sim.prediction.operators.triton.profiles import triton_program_for_op
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.case import RuntimeStackContext, Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.physical_mechanisms import DAV_2201_PRESET
 from mindie_agent.sim.schema.scenario import resolve_layer_geometry
@@ -108,22 +112,28 @@ def hardware(extension_catalog: AbiCatalogSnapshot) -> tuple[ResolvedHardwareEnv
 @pytest.mark.parametrize(("model_key", "ffn"), (("qwen3-32b", "dense"), ("kimi-k3.1", "moe")))
 def test_ordinary_ffn_routes_and_grounds_activation(extension_catalog, model_key, ffn):
     assert _ARCH in registered_soc_archs()
-    runtime = Software(metadata=(("arch_family", f" {_ARCH.lower()} "),))
+    runtime = Software(stack_context=RuntimeStackContext(target_arch=f" {_ARCH.lower()} "))
     model = load_model(model_key)
     plan = next(layer for layer in model.layer_plans if layer.ffn == ffn)
-    lower = feedforward.dense if ffn == "dense" else feedforward.alltoall
+    lower = feedforward.dense_logical if ffn == "dense" else feedforward.alltoall_logical
     kwargs = dict(prefix="ffn", deps="input", stage=0, requests=("r0",), tokens=2, model=model,
                   parallel=ParallelSpec(), mode="decode")
     swiglu = replace(plan, ffn_activation="silu", swiglu_limit=0.0)
-    expected, tail = lower(plan=swiglu, runtime=replace(runtime, metadata=(("arch_family", "A5"),)), **kwargs)
+    expected, tail = lower(
+        plan=swiglu, runtime=replace(runtime, stack_context=RuntimeStackContext(target_arch="A5")), **kwargs,
+    )
     actual, actual_tail = lower(plan=swiglu, runtime=runtime, **kwargs)
     assert actual_tail == tail
-    assert [(op.op_id, op.flops, op.hbm_bytes, op.vector_ops) for op in actual] == [
-        (op.op_id, op.flops, op.hbm_bytes, op.vector_ops) for op in expected
+    assert [(node.op_id, node.execution.lowering.resource_work) for node in actual] == [
+        (node.op_id, node.execution.lowering.resource_work) for node in expected
     ]
     assert tail == expected[-1].op_id
     with pytest.raises(ModelingError, match="unsupported_activation_abi_arch"):
-        lower(plan=swiglu, runtime=replace(runtime, metadata=(("arch_family", "unregistered-arch"),)), **kwargs)
+        lower(
+            plan=swiglu,
+            runtime=replace(runtime, stack_context=RuntimeStackContext(target_arch="unregistered-arch")),
+            **kwargs,
+        )
 
     ops, _ = lower(plan=replace(swiglu, swiglu_limit=7.0), runtime=runtime, **kwargs)
     clipped = [op for op in ops if op.execution.lowering.aclnn_symbol == Slot.of(SymbolName(symbols.ClippedSwiglu))]
@@ -136,10 +146,22 @@ def test_ordinary_ffn_routes_and_grounds_activation(extension_catalog, model_key
     assert symbols.ClippedSwiglu in snapshot.available_symbols
 
 
-def _logical(op_id: str, family: str, shape: tuple[int, ...]) -> OpSpec:
-    return OpSpec(
-        op_id=op_id, family=family, phase="decode", stage=0, layer=0, requests=(), dtype="bf16",
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
+def _logical(op_id: str, family: KernelFamily, shape: tuple[int, ...]) -> LogicalOpNode:
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 2 * (shape[0] * shape[-1] if len(shape) >= 2 else shape[0]))
+    return LogicalOpNode(
+        op_id=op_id,
+        semantic_kind=family,
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role=family,
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(port=PortName("x"), dtype=Slot.of(DTypeCode.BF16), shape=Slot.of(shape)),),
+            output_shape=Slot.of(shape),
+        ),
     )
 
 
@@ -147,7 +169,10 @@ def test_native_dispatch_ports_use_extension_architecture(extension_catalog):
     model = load_model("kimi-k3.1")
     layer = next(layer for layer in model.layer_plans if layer.ffn == "moe")
     geom = resolve_layer_geometry(model, ParallelSpec(), layer.index)
-    op = _logical("dispatch", "moe_dispatch", (2, geom.hidden_size))
+    node = _logical("dispatch", "moe_dispatch", (2, geom.hidden_size))
+    op = _LogicalDispatchPortView(
+        op_id=node.op_id, dtype="bf16", ports=node.ports, precision_abi=EMPTY_SLOT, quant=node.quant, execution=node.execution,
+    )
     projected = project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch=extension_catalog.device_arch)
     assert projected == project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="A5")
     assert projected[0][0].shape == (2, geom.hidden_size)
@@ -156,14 +181,14 @@ def test_native_dispatch_ports_use_extension_architecture(extension_catalog):
 
 
 def test_grouped_moe_probe_reaches_extension_catalog(extension_catalog):
-    runtime = Software(metadata=(("arch_family", _ARCH.lower()),))
+    runtime = Software(stack_context=RuntimeStackContext(target_arch=_ARCH.lower()))
     gate = _logical("expert_gate", "grouped_gemm", (16, 512))
-    activation = replace(gate, op_id="expert_act", family="swiglu")
+    activation = replace(gate, op_id="expert_act", semantic_kind="swiglu", quant_role="swiglu")
     quant = OpQuantContract(
-        activation_format=Slot.of(DTypeCode.FP8_E4M3), weight_format=Slot.of("fp8_e4m3"),
-        activation_scale_format=Slot.of("fp8_e8m0"), activation_group_size=Slot.of(32),
+        activation_format=Slot.of(DTypeCode.FP8_E4M3), weight_format=Slot.of(DTypeCode.FP8_E4M3),
+        activation_scale_format=Slot.of(DTypeCode.FP8_E8M0), activation_group_size=Slot.of(32),
     )
-    status, evidence = _probe_grouped_moe_fusion_status(
+    status, evidence = _probe_grouped_moe_fusion_status_logical(
         runtime=runtime, activation=activation, gate=gate, gate_quant=quant, down_quant=quant, latent=512,
         expert_width=256, local_experts=1, situ_mx_domain=False, abi_registry=resolve_abi_registry(),
     )
@@ -209,10 +234,10 @@ def _physical(
     ),
     (
         MLA_PROLOG_LEAF,
-        _physical("mla_prolog", "ascend_mla_prolog_v3", symbols.MlaPrologV3WeightNz,
+        _physical("mla_prolog", "ascend_mla_prolog_v4", symbols.MlaPrologV4WeightNz,
                   AttentionKernelSpec(variant="mla_prolog", num_q_heads=8, sequences=((1, 129),),
                                       prolog=Slot.of(MlaPrologParams(7168, 1536, 512, 128, 64)))),
-        "",
+        "mla_prolog_abi_unsupported_on_arch",
     ),
     (
         MX_QUANT_MATRIX_DESCRIPTOR,
@@ -242,6 +267,20 @@ def test_native_leaves_inherit_datapath_physics(hardware, descriptor, op, incomp
             kernel.build_program(op, incompatible)
     else:
         assert kernel.build_program(op, incompatible) != expected
+
+
+def test_native_v3_bf16_projections_keep_same_geometry_on_equal_resources(hardware):
+    # Arch22/35 kernel_mla_prolog_split_n_* share the four BF16 base tiles
+    # for this shape. Switching only the ABI preset retains all hardware rates.
+    legacy, extension = hardware
+    op = _physical("mla_prolog", "ascend_mla_prolog_v3", symbols.MlaPrologV3WeightNz,
+                   AttentionKernelSpec(variant="mla_prolog", num_q_heads=8, sequences=((1, 129),),
+                                       prolog=Slot.of(MlaPrologParams(7168, 1536, 512, 128, 64))))
+    kernel = MLA_PROLOG_LEAF.kernel
+    expected = kernel.build_program(op, legacy)
+    assert expected.total_work.total_aic_flops > 0
+    assert kernel.build_program(op, extension) == expected
+    assert kernel.build_program(op, replace(extension, arch_preset=DAV_2201_PRESET)) == expected
 
 
 def test_diffusion_fusion_prices_extension_vector_precision(hardware):

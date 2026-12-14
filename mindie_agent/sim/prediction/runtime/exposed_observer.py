@@ -33,11 +33,10 @@
 from __future__ import annotations
 
 import heapq
-import re
 from collections import Counter, defaultdict
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from collections.abc import Hashable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -50,7 +49,6 @@ if TYPE_CHECKING:
 from .contracts import EngineObserver
 from .exposed_clocks import (
     ROLE_COMMUNICATION,
-    ROLE_CONTROL,
     ROLE_COUPLED,
     ROLE_CUBE,
     ROLE_MEMORY,
@@ -79,7 +77,6 @@ SECONDARY_MASKER_SHARE = 0.35
 MAX_MASKED_LABEL_LEN = 96
 NS_PER_MS = 1_000_000
 NS_PER_US = 1000.0
-_COLLECTIVE_TASK_IDX_RE = re.compile(r"^c:(\d+):")
 
 
 class ServiceGrantObserver(EngineObserver):
@@ -131,9 +128,9 @@ class ServiceGrantObserver(EngineObserver):
         if idx is None:
             idx = (self.current_node_idx.value if self.current_node_idx.present else None)
         if idx is None and name:
-            match = _COLLECTIVE_TASK_IDX_RE.match(str(name))
-            if match is not None:
-                idx = int(match.group(1))
+            parts = str(name).split(":", 2)
+            if len(parts) == 3 and parts[0] == "c" and parts[1].isascii() and parts[1].isdigit():
+                idx = int(parts[1])
         if idx is not None:
             self.task_to_node[int(task_id)] = idx
 
@@ -240,7 +237,7 @@ class ServiceGrantObserver(EngineObserver):
             cuts_set.add(t1_r)
         cuts = sorted(cuts_set)
         scale = float(count)
-        for u_lo, u_hi in zip(cuts, cuts[1:]):
+        for u_lo, u_hi in zip(cuts, cuts[1:], strict=False):
             seg = u_hi - u_lo
             if seg <= 0.0:
                 continue
@@ -565,7 +562,7 @@ def attribute_stream0_intervals(
     live_grants_by_res: dict[_ResourceOwner, dict[int, tuple[str, Fraction]]] = defaultdict(dict)
     live_res_by_oid: dict[str, Counter[_ResourceOwner]] = defaultdict(Counter)
 
-    for lo, hi in zip(cuts, cuts[1:]):
+    for lo, hi in zip(cuts, cuts[1:], strict=False):
         dt = hi - lo
         if dt <= 0:
             continue
@@ -648,8 +645,18 @@ def attribute_stream0_intervals(
 
 def _short_exposed_label(node: OperatorExportRow) -> str:
     fam = node.family.lower()
-    rec = node.recipe.lower()
-    if fam in {"grouped_moe", "mc2", "fused_moe_mc2", "moe"} or "megamoe" in rec or "dispatch_ffn_combine" in rec:
+    impl = (node.implementation or node.ascend_kernel).lower()
+    logical = node.logical_op.value if node.logical_op.present else None
+    is_megamoe = logical is not None and (
+        logical.semantic_kind in {"megamoe", "moe_ffn"}
+        or logical.execution.moe.megamoe_geometry.present
+    )
+    if (
+        fam in {"grouped_moe", "mc2", "fused_moe_mc2", "moe", "megamoe", "moe_ffn"}
+        or is_megamoe
+        or "megamoe" in impl
+        or "dispatch_ffn_combine" in impl
+    ):
         return "MoE Routed GMM / MegaMoE"
     if fam in {"allgather", "all_gather"}:
         return "Collective AllGather"

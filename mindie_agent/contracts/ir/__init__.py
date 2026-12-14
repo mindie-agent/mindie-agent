@@ -73,7 +73,6 @@ from .spine import NativeGeometry as NativeGeometry
 from .spine import NodeGroupBinding as NodeGroupBinding
 from .spine import OpEvalMetrics as OpEvalMetrics
 from .spine import OpMeasurement as OpMeasurement
-from .spine import OpSpec as OpSpec
 from .spine import ParallelSpec as ParallelSpec
 from .spine import PeerBytes as PeerBytes
 from .spine import Phase as Phase
@@ -89,6 +88,7 @@ from .spine import SealedBenchCase as SealedBenchCase
 from .spine import ServiceMetrics as ServiceMetrics
 from .spine import Split as Split
 from .spine import SubgraphEdge as SubgraphEdge
+from .spine import SubgraphOpNode as SubgraphOpNode
 from .spine import SubgraphSpec as SubgraphSpec
 from .spine import TensorDesc as TensorDesc
 from .spine import TensorSlot as TensorSlot

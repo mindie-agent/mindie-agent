@@ -46,8 +46,9 @@ import time
 import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -1453,6 +1454,18 @@ RepairFn = Callable[[TargetSpec, AuthProfile, Deadline], bool]
 ContainerInspectFn = Callable[[TargetSpec], tuple[str, bool]]
 
 
+def _close_abandoned_connection(future: Future[RpcConnection]) -> None:
+    if not future.cancelled() and future.exception() is None:
+        future.result().close()
+
+
+def _pool_closed_error() -> RemoteError:
+    return RemoteError(
+        "rpc_pool_closed", "RPC pool closed during connection setup",
+        submission_state=SubmissionState.NOT_SENT,
+    )
+
+
 class RpcConnectionPool:
     """Shared 32-slot persistent RpcConnection pool with pure pool_key and container pinning."""
 
@@ -1478,6 +1491,7 @@ class RpcConnectionPool:
         self._conns: dict[RpcPoolKey, RpcConnection] = {}
         self._connecting_slots = 0
         self._use_seq = 0
+        self._owners: ThreadPoolExecutor | None = None
 
     def _resolve_auth_and_hash(self, target: TargetSpec) -> tuple[AuthProfile | None, str]:
         profile = load_auth_profile_for_target(target)
@@ -1658,6 +1672,7 @@ class RpcConnectionPool:
         profile: AuthProfile | None,
         auth_identity_hash: str,
         deadline: Deadline,
+        owners: ThreadPoolExecutor | None,
     ) -> RpcConnection:
         """Hot-path direct connect (0 pre-probe) with 16-state 3-tuple not_sent lazy repair."""
         connector = self._connector or self._default_connect
@@ -1667,7 +1682,32 @@ class RpcConnectionPool:
         repair_attempt = 0
 
         while True:
-            conn = connector(target, profile, auth_identity_hash, deadline)
+            if owners is None:
+                conn = connector(target, profile, auth_identity_hash, deadline)
+            else:
+                # Linux PR_SET_PDEATHSIG follows the spawning *thread*. A short-lived
+                # MCP caller must not own an SSH child reused by other callers.
+                with self._cond:
+                    if owners is not self._owners:
+                        raise _pool_closed_error()
+                    future = owners.submit(
+                        copy_context().run, connector, target, profile, auth_identity_hash, deadline,
+                    )
+                try:
+                    conn = future.result(timeout=deadline.remaining_s())
+                except CancelledError as exc:
+                    if future.cancelled():
+                        raise _pool_closed_error() from exc
+                    raise
+                except BaseException:
+                    if not future.cancel():
+                        future.add_done_callback(_close_abandoned_connection)
+                    raise
+                with self._cond:
+                    retired = owners is not self._owners
+                if retired:
+                    conn.close()
+                    raise _pool_closed_error()
             try:
                 conn.wait_ready(deadline)
                 return conn
@@ -1677,6 +1717,9 @@ class RpcConnectionPool:
                 ready_received = conn.ready_received
                 stderr_text = conn.stderr_text()
                 conn.close()
+                with self._cond:
+                    if owners is not self._owners:
+                        raise _pool_closed_error() from exc
 
                 # Container vanished before ready -> evict cache & raise ContainerPinnedError (0 silent retry!)
                 if target.container_mode is ContainerMode.DOCKER_EXEC and is_container_vanished_error(
@@ -1762,14 +1805,9 @@ class RpcConnectionPool:
                     details={"exit_code": exit_code, "reason": decision.reason},
                 ) from exc
 
-    def acquire(
-        self,
-        target: TargetSpec,
-        *,
-        deadline: Deadline | None = None,
-    ) -> RpcConnection:
-        """Acquire or open a pooled RpcConnection using pure pool_key (excluding repair_allowed)."""
-        budget = deadline if deadline is not None else Deadline.from_timeout(30.0)
+    def _resolve_connection_target(
+        self, target: TargetSpec, budget: Deadline,
+    ) -> tuple[TargetSpec, AuthProfile | None, str]:
         if target.source != "ssh_config":
             target = with_ssh_route(target, deadline=budget)
         profile, auth_identity_hash = self._resolve_auth_and_hash(target)
@@ -1783,10 +1821,28 @@ class RpcConnectionPool:
             )
             cid = self.container_cache.resolve_pinned_id(target, auth_identity_hash, inspector)
             effective_target = replace(target, container_id=cid)
+        return effective_target, profile, auth_identity_hash
 
+    def pin_stream_target(self, target: TargetSpec, *, deadline: Deadline) -> TargetSpec:
+        """Use the same immutable container ID for the manifest, RPC reads and streaming transport."""
+        if target.container_mode is not ContainerMode.DOCKER_EXEC or target.container_id is not None:
+            return target
+        effective, _, _ = self._resolve_connection_target(target, deadline)
+        return effective
+
+    def acquire(
+        self,
+        target: TargetSpec,
+        *,
+        deadline: Deadline | None = None,
+    ) -> RpcConnection:
+        """Acquire or open a pooled RpcConnection using pure pool_key (excluding repair_allowed)."""
+        budget = deadline if deadline is not None else Deadline.from_timeout(30.0)
+        effective_target, profile, auth_identity_hash = self._resolve_connection_target(target, budget)
         key = effective_target.pool_key(auth_identity_hash)
         to_close: list[RpcConnection] = []
         chosen_existing: RpcConnection | None = None
+        reserved = False
 
         with self._cond:
             while True:
@@ -1804,48 +1860,58 @@ class RpcConnectionPool:
                     to_close.append(existing)
 
                 if len(self._conns) + self._connecting_slots < self._max_slots:
-                    self._connecting_slots += 1
+                    reserved = True
                     break
                 lru_evicted = self._evict_one_lru_idle_locked()
                 if lru_evicted is not None:
                     to_close.append(lru_evicted)
-                    self._connecting_slots += 1
+                    reserved = True
                     break
 
                 rem = budget.remaining_s()
                 if rem <= 0.0:
                     break
                 self._cond.wait(timeout=rem)
+            if reserved:
+                if sys.platform == "linux" and self._owners is None:
+                    self._owners = ThreadPoolExecutor(max_workers=self._max_slots, thread_name_prefix="mindie-rpc-owner")
+                self._connecting_slots += 1
+            owners = self._owners
 
-        for stale in to_close:
-            stale.close()
-
-        if chosen_existing is not None:
-            return chosen_existing
-        if budget.remaining_s() <= 0.0:
-            raise RemoteError(
-                "rpc_pool_exhausted",
-                f"All {self._max_slots} RpcConnection pool slots are busy",
-                submission_state=SubmissionState.NOT_SENT,
-            )
-
-        # Connect outside pool lock so parallel hosts don't serialize on handshakes
         try:
-            conn = self._connect_with_lazy_repair(effective_target, profile, auth_identity_hash, budget)
+            for stale in to_close:
+                stale.close()
+
+            if chosen_existing is not None:
+                return chosen_existing
+            if not reserved or budget.remaining_s() <= 0.0:
+                raise RemoteError(
+                    "rpc_pool_exhausted",
+                    f"All {self._max_slots} RpcConnection pool slots are busy",
+                    submission_state=SubmissionState.NOT_SENT,
+                )
+
+            # Connect outside pool lock so parallel hosts don't serialize on handshakes
+            conn = self._connect_with_lazy_repair(effective_target, profile, auth_identity_hash, budget, owners)
         except BaseException:
             with self._cond:
-                self._connecting_slots = max(0, self._connecting_slots - 1)
-                self._cond.notify_all()
+                if reserved and owners is self._owners:
+                    self._connecting_slots -= 1
+                    self._cond.notify_all()
             raise
         discard_conn: RpcConnection | None = None
-        result_conn: RpcConnection
+        result_conn: RpcConnection | None
         with self._cond:
-            self._connecting_slots = max(0, self._connecting_slots - 1)
+            if owners is self._owners:
+                self._connecting_slots -= 1
             self._use_seq += 1
             conn.use_order = self._use_seq
             conn.last_used_mono = time.monotonic()
             old = self._conns.get(key)
-            if old is not None and old.is_alive:
+            if owners is not self._owners:
+                discard_conn = conn
+                result_conn = None
+            elif old is not None and old.is_alive:
                 discard_conn = conn
                 old.use_order = self._use_seq
                 old.last_used_mono = time.monotonic()
@@ -1856,6 +1922,8 @@ class RpcConnectionPool:
             self._cond.notify_all()
         if discard_conn is not None:
             discard_conn.close()
+        if result_conn is None:
+            raise _pool_closed_error()
         return result_conn
 
     def evict_target(self, target: TargetSpec, auth_identity_hash: str | None = None) -> None:
@@ -1965,9 +2033,16 @@ class RpcConnectionPool:
         with self._cond:
             conns = list(self._conns.values())
             self._conns.clear()
+            owners, self._owners = self._owners, None
+            if owners is not None:
+                self._connecting_slots = 0
             self._cond.notify_all()
-        for conn in conns:
-            conn.close()
+        try:
+            for conn in conns:
+                conn.close()
+        finally:
+            if owners is not None:
+                owners.shutdown(wait=False, cancel_futures=True)
 
 
 def get_rpc_pool() -> RpcConnectionPool:

@@ -104,6 +104,9 @@ class _CompiledSubmission(Protocol):
 
 
 def _compiled_cache(engine: ProgramRuntime) -> _CompiledCache | None:
+    # Flattening discards typed stage origins and merges root delays into release times.
+    if isinstance(engine, Engine) and engine.recording_execution:
+        return None
     # The runtime's cache is shared by kernel, parallel, and floor plans.
     if TYPE_CHECKING:
         assert isinstance(engine, _CompiledCacheOwner)

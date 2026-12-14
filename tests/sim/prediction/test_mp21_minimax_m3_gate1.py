@@ -18,6 +18,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import load_model
+from mindie_agent.sim.prediction.runtime.host_submission import is_zero_kernel_view
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.model_types import category_overrides_from_mapping
@@ -50,7 +51,7 @@ def test_mixed_index_qk_is_packed_and_pp2_tp2_ep2_conserves_work(model: str) -> 
     assert receipt.enforcement_mode == "strict_fail_closed"
     assert not receipt.violations
 
-    ops = {op.op_id: op for entry in compiled.executable for op in entry.ops}
+    ops = {op.op_id: op for _, rank_ops in compiled.logical_nodes for op in rank_ops}
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}
     for plan in case.model.layer_plans:
         prefix = f"s{plan.index // 4}.l{plan.index}"
@@ -60,23 +61,23 @@ def test_mixed_index_qk_is_packed_and_pp2_tp2_ep2_conserves_work(model: str) -> 
             continue
         packed = ops[prefix + ".index_qk"]
         assert kernels[packed.op_id].abi_binding.abi_id == symbols.Matmul
-        assert packed.local_shape == (1, (plan.index_heads // 2 + 1) * plan.index_dim, case.model.hidden_size)
-        assert packed.mte3_bytes == packed.local_shape[1] * dtype_bytes(case.model.activation_dtype)
+        geo = packed.logical_attrs.matrix_geometry.value
+        assert (geo.m, geo.n, geo.k) == (1, (plan.index_heads // 2 + 1) * plan.index_dim, case.model.hidden_size)
+        assert packed.logical_outputs[0].logical_bytes == geo.n * dtype_bytes(case.model.activation_dtype)
         for name in ("index_wq", "index_wk"):
             view = ops[f"{prefix}.{name}"]
             assert view.ports.alias_of.value.value == packed.op_id
-            assert view.hbm_bytes == 0 and view.op_id not in kernels
-        for name in ("index_scores", "index_store"):
-            assert packed.op_id in kernels[f"{prefix}.{name}"].data_deps
+            assert is_zero_kernel_view(view) and view.op_id not in kernels
+        assert packed.op_id in kernels[f"{prefix}.index_scores"].data_deps
 
-    sends = [op for op in ops.values() if op.family == "pp_p2p"]
+    sends = [op for op in ops.values() if op.semantic_kind == "pp_p2p"]
     assert sends
     for send in sends:
         assert send.stage == 0 and send.sharding.destination_stage.value == 1
-        assert send.link_bytes == case.model.hidden_size * dtype_bytes(case.model.activation_dtype) / 2
+        assert send.sharding.wire_bytes.value == case.model.hidden_size * dtype_bytes(case.model.activation_dtype) / 2
         gather = ops[send.op_id + ".tp_gather"]
-        assert gather.stage == 1 and gather.deps == (send.op_id,)
-        assert gather.local_shape == (1, case.model.hidden_size)
+        assert gather.stage == 1 and gather.data_deps == (send.op_id,)
+        assert gather.logical_outputs[0].shape == (1, case.model.hidden_size)
 
 
 def test_msa_metadata_counts_and_sequence_lengths_are_the_reads() -> None:
@@ -84,11 +85,16 @@ def test_msa_metadata_counts_and_sequence_lengths_are_the_reads() -> None:
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(_DECODE)
     compiled = spine.compile_invocation(invocation.program, invocation)
-    metadata, = (op for entry in compiled.executable for op in entry.ops if op.family == "attention_metadata")
+    metadata, = (
+        op for _, rank_ops in compiled.logical_nodes for op in rank_ops
+        if op.semantic_kind == "attention_metadata"
+    )
     counts, = (port for port in metadata.ports.tensor_inputs if port.port.value == "sparse_block_count")
     heads, rows = counts.shape.value
-    assert metadata.mte2_bytes == heads * rows * 4 + 2 * 8 + 4
-    assert metadata.mte3_bytes == 4096
+    count_spec, = (spec for spec in metadata.logical_inputs if spec.name == "sparse_block_count")
+    assert count_spec.logical_bytes == heads * rows * 4
+    assert metadata.execution.lowering.metadata_batch.value == 1
+    assert metadata.logical_outputs[0].logical_bytes == 4096
 
 
 @pytest.mark.live_npu

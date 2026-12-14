@@ -26,7 +26,7 @@ from mindie_agent.profiler.sources.comm_normalize import (
     classify_comm_event_role,
     parse_hccl_wrapper_identity,
 )
-from mindie_agent.profiler.sources.events import Event
+from mindie_agent.profiler.sources.events import Event, structure_event
 
 EVENT_BLOCKS: tuple[str, ...] = (
     "Attention",
@@ -319,7 +319,10 @@ def classify_ordered(events: Iterable[Event]) -> Iterator[Event]:
         event.is_hccl_aicpu_shadow = result.is_hccl_aicpu_shadow
         event.in_ffn_pattern = False
         pending.append(event)
-        if event.is_comm:
+        # An embedding can be a Gather classified as Copy_Layout. Treat it
+        # as a boundary so the next attention never claims the previous LM head.
+        if event.is_comm or (event.block == "Copy_Layout" and compute_pending
+                             and structure_event(event, 0, block=event.block).role == "embedding"):
             compute_pending.clear()
             while pending:
                 yield _finalize_pending(pending.popleft())

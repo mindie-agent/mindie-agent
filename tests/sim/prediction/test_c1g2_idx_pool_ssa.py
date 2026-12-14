@@ -19,41 +19,45 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.catalog import load_model
-from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
-from mindie_agent.sim.hub.lowering import _compile_rank, _rank_inputs, logical_nodes
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.conservation import (
+    PublishedExitObligation,
+    StepBoundary,
+    derive_source_obligation_ledger,
+)
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, VectorNormKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics, VectorSemantics
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.prediction.frontend.indexer_call_contracts import (
     MSA_ABI,
     MSA_RETURN_INDICES_VALUES,
     MSA_V2_ABI,
     SparseIndexerContract,
-    make_op,
+    make_op_logical,
 )
+from mindie_agent.sim.prediction.frontend.mla_head_builders import LogicalMlaBuilder
 from mindie_agent.sim.prediction.frontend.mla_indexer_geometry import index_arithmetic_dtype
-from mindie_agent.sim.prediction.frontend.mla_indexer_selection import semantic_index_selection
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder
+from mindie_agent.sim.prediction.frontend.mla_indexer_selection import (
+    build_semantic_index_selection_logical,
+)
 from mindie_agent.sim.prediction.frontend.native_index_pool_builders import (
     _logical_role,
+    _producer_logical,
+    _selection_logical,
     prepare_model,
-    producer,
-    selection,
 )
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.case import RuntimeStackContext, Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model_types import LayerSequence, QuantSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import StackValue
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 
 pytestmark = pytest.mark.tier0
@@ -105,39 +109,39 @@ def test_native_keypool_ops_retire_legacy_output_shape_and_preserve_typed_ports(
     invocation = spine.resolve_invocation(
         StepRequest("decode", 1, _DECODE_CONTEXT, _DECODE_BATCH, scope="model", admission_mode=_PROBE),
     )
-    ops_by_suffix = {
-        op.op_id.rsplit(".", 1)[-1]: op
-        for op in invocation.graphs[0]
-        if op.op_id.startswith("s0.l3.")
+    nodes_by_suffix = {
+        node.op_id.rsplit(".", 1)[-1]: node
+        for node in invocation.logical_graph.nodes_by_rank[0][1]
+        if node.op_id.startswith("s0.l3.")
     }
 
-    gather = ops_by_suffix["cann_keypool_state_gather"]
+    gather = nodes_by_suffix["cann_keypool_state_gather"]
     assert not gather.ports.output_shape.present
     assert tuple(port.port.value for port in gather.ports.tensor_inputs) == ("self", "index")
     assert tuple(port.port.value for port in gather.ports.tensor_outputs) == ("out",)
     assert gather.semantics.present and isinstance(gather.semantics.value, VectorSemantics)
-    gather_vals = produced_values(gather)
+    gather_vals = produced_values_logical(gather)
     assert len(gather_vals) == 1 and gather_vals[0]["dtype"] == "fp32"
 
-    key_pool = ops_by_suffix["cann_key_pool"]
+    key_pool = nodes_by_suffix["cann_key_pool"]
     assert not key_pool.ports.output_shape.present
     assert tuple(port.port.value for port in key_pool.ports.tensor_outputs) == ("output",)
-    assert len(key_pool.local_shape) == 3
-    key_pool_vals = produced_values(key_pool)
+    assert len(key_pool.logical_outputs[0].shape) == 2
+    key_pool_vals = produced_values_logical(key_pool)
     assert len(key_pool_vals) == 1 and key_pool_vals[0]["dtype"] == "bf16"
 
-    prep = ops_by_suffix["cann_keypool_nonempty_inputs"]
+    prep = nodes_by_suffix["cann_keypool_nonempty_inputs"]
     assert not prep.ports.output_shape.present
     assert tuple(port.port.value for port in prep.ports.tensor_outputs) == ("output", "nonempty_indices")
     assert prep.semantics.present and isinstance(prep.semantics.value, VectorSemantics)
 
-    scorer = ops_by_suffix["cann_pool_key_indexer"]
+    scorer = nodes_by_suffix["cann_pool_key_indexer"]
     assert not scorer.ports.output_shape.present
     assert tuple(port.port.value for port in scorer.ports.tensor_outputs) == ("output",)
-    scorer_vals = produced_values(scorer)
+    scorer_vals = produced_values_logical(scorer)
     assert len(scorer_vals) == 1 and scorer_vals[0]["dtype"] == "int32"
 
-    packed = ops_by_suffix["index_topk"]
+    packed = nodes_by_suffix["index_topk"]
     assert not packed.ports.output_shape.present
     assert tuple(port.port.value for port in packed.ports.tensor_outputs) == ("token_indices",)
     assert packed.semantics.present and isinstance(packed.semantics.value, VectorSemantics)
@@ -161,44 +165,56 @@ def test_native_keypool_rollback_cast_and_row_shard_allgather_use_ssa_builder() 
         RequestView("r1", _ROLLBACK_Q_LEN, _ROLLBACK_CONTEXT, True, "decode"),
     )
     padded_tokens = sum(view.q_len for view in views)
-    builder = _MlaBuilder("s0.l3", plan, 0, views, prepared_model, "decode")
-    hidden = builder.work("norm1", (), (padded_tokens, prepared_model.hidden_size), dtype="bf16")
-    query = builder.work("index_q", (hidden,), (padded_tokens, plan.index_heads, plan.index_dim), dtype="bf16")
-    weights = builder.work("index_weights", (hidden,), (padded_tokens, plan.index_heads), dtype="bf16")
-
-    cache_id, _ = producer(
-        builder, source=hidden, views=views, plan=plan, model=prepared_model,
-        quant=quant, padded_tokens=padded_tokens,
+    builder = LogicalMlaBuilder("s0.l3", plan, 0, views, prepared_model, "decode")
+    hidden_id = builder.vector(
+        "norm1", (), padded_tokens * prepared_model.hidden_size, 0.0,
+        shape=Slot.of((padded_tokens, prepared_model.hidden_size)),
     )
-    cast_op = next(op for op in builder.ops if op.recipe == "cann_keypool_rollback_gate_fp32")
+    query_id = builder.vector(
+        "index_q", (hidden_id,), padded_tokens * plan.index_heads * plan.index_dim, 0.0,
+        shape=Slot.of((padded_tokens, plan.index_heads, plan.index_dim)),
+    )
+    weights_id = builder.vector(
+        "index_weights", (hidden_id,), padded_tokens * plan.index_heads, 0.0,
+        shape=Slot.of((padded_tokens, plan.index_heads)),
+    )
+
+    prod_nodes, cache_id, *_ = _producer_logical(
+        prefix=builder.prefix, common=builder.common, model=prepared_model, builder_quant=builder.quant,
+        source=hidden_id, views=views, plan=plan, quant=quant, padded_tokens=padded_tokens,
+    )
+    cast_node = next(node for node in prod_nodes if node.op_id.endswith(".cann_keypool_rollback_gate_fp32"))
     rows = len(views) * _ROLLBACK_Q_LEN
     width = plan.index_dim
-    assert cast_op.family == "cast"
-    assert cast_op.dtype == "fp32"
-    assert cast_op.local_shape == (rows, width)
-    assert cast_op.mte2_bytes == float(rows * width * _BF16_BYTES)
-    assert cast_op.mte3_bytes == float(rows * width * _FP32_BYTES)
-    assert cast_op.hbm_bytes == float(rows * width * (_BF16_BYTES + _FP32_BYTES))
-    assert cast_op.vector_ops == float(rows * width)
-    assert cast_op.semantics.present and isinstance(cast_op.semantics.value, VectorSemantics)
-    assert tuple(port.port.value for port in cast_op.ports.tensor_inputs) == ("x",)
-    assert tuple(port.port.value for port in cast_op.ports.tensor_outputs) == ("output",)
+    assert cast_node.semantic_kind == "cast"
+    assert cast_node.logical_inputs[0].dtype == DTypeCode.BF16
+    assert cast_node.logical_outputs[0].dtype == DTypeCode.FP32
+    assert cast_node.logical_outputs[0].shape == (rows, width)
+    assert cast_node.logical_inputs[0].logical_bytes == rows * width * _BF16_BYTES
+    assert cast_node.logical_outputs[0].logical_bytes == rows * width * _FP32_BYTES
+    assert cast_node.semantics.present and isinstance(cast_node.semantics.value, VectorSemantics)
+    assert len(cast_node.semantics.value.terms) == 1
+    assert tuple(port.port.value for port in cast_node.ports.tensor_inputs) == ("x",)
+    assert tuple(port.port.value for port in cast_node.ports.tensor_outputs) == ("output",)
 
-    selection(
-        builder, query=query, weights=weights, cache=cache_id, views=views,
+    sel_nodes, *_ = _selection_logical(
+        prefix=builder.prefix, common=builder.common, model=prepared_model, builder_quant=builder.quant,
+        query=query_id, weights=weights_id, cache=cache_id, views=views,
         plan=plan, quant=quant, padded_tokens=padded_tokens,
         runtime=runtime, shard_sizes=(_SHARD_ROWS, _SHARD_ROWS),
-        physical_rank=0, return_value=True,
+        physical_rank=0, options={"return_value": True},
     )
-    scorer = next(op for op in builder.ops if op.recipe == "cann_pool_key_indexer")
+    scorer = next(node for node in sel_nodes if node.op_id.endswith(".cann_pool_key_indexer"))
     assert not scorer.ports.output_shape.present
     assert tuple(port.port.value for port in scorer.ports.tensor_outputs) == ("output", "sparse_values")
 
-    wire = next(op for op in builder.ops if op.op_id.endswith(".index_kpool_row_shard_gather"))
+    wire = next(node for node in sel_nodes if node.op_id.endswith(".index_kpool_row_shard_gather"))
     output_width = plan.index_topk + (plan.index_kpool - 1)
-    assert wire.family == "allgather"
-    assert wire.local_shape == (_ROW_SHARD_TP * _SHARD_ROWS, output_width)
-    assert wire.link_bytes == float(_SHARD_ROWS * output_width * _INT32_BYTES)
+    assert wire.semantic_kind == "allgather"
+    assert wire.logical_outputs[0].dtype == DTypeCode.INT32
+    assert wire.logical_outputs[0].shape == (_ROW_SHARD_TP * _SHARD_ROWS, output_width)
+    assert wire.logical_outputs[0].logical_bytes == _ROW_SHARD_TP * _SHARD_ROWS * output_width * _INT32_BYTES
+    assert wire.logical_inputs[0].logical_bytes == _SHARD_ROWS * output_width * _INT32_BYTES
     assert wire.semantics.present and isinstance(wire.semantics.value, CollectiveSemantics)
     assert wire.semantics.value.collective_kind == "allgather"
     assert wire.semantics.value.comm_domain == "tp"
@@ -206,30 +222,49 @@ def test_native_keypool_rollback_cast_and_row_shard_allgather_use_ssa_builder() 
     assert wire.sharding.comm_group_size == Slot.of(_ROW_SHARD_TP)
     assert wire.sharding.assembled_shape == Slot.of((_ROW_SHARD_TP * _SHARD_ROWS, output_width))
 
-    # Verify both SSA ops lower cleanly through CanonicalOriginSpine and validate executable ABIs.
+    # Verify both pure SSA nodes lower cleanly through compile_logical_program and validate executable ABIs.
     case = compose_case("glm-5.3-flash", _A3, options={
         "layers": _LAYERS_4, "tp": _TP_2, "ep": _EP_2, "dp": 1,
         "quant": "w8a8", "kv_cache_dtype": "bf16", "sp": False,
         "graph_capture_mode": "none", "admission_mode": _PROBE,
     })
     spine = CanonicalOriginSpine(case)
-    req = StepRequest("decode", 1, _DECODE_CONTEXT, _DECODE_BATCH, scope="model", admission_mode=_PROBE)
+    req = StepRequest("decode", 1, _DECODE_CONTEXT, _DECODE_BATCH, scope="subgraph", admission_mode=_PROBE)
     env = spine.resolve_environment(req)
-    inv = spine.resolve_invocation(req, environment=env)
-    standalone_cast = replace(cast_op, deps=())
-    standalone_wire = replace(wire, deps=())
-    pair = (standalone_cast, standalone_wire)
-    nodes = tuple(logical_nodes(pair, "decode", inv.logical_graph.checkpoint_quant.cache_state_abi))
-    entry = RankOps(0, pair)
-    topo = Topology(inv.base.case.machine, inv.base.case.runtime.parallel)
-    compiled = _compile_rank(
-        entry, nodes, env.hardware, env.stack_policy, env.abi_snapshot,
-        DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry),
-        inv.logical_graph, topo, Slot.of(env.feature_plan), inv.base.case,
-        inv.graphs.request_views[0], prepared=_rank_inputs(entry), prepared_replica=0,
+    standalone_cast = replace(
+        cast_node, data_deps=(), control_deps=(), input_producers=(), is_component_exit=True,
     )
-    compiled_by_id = {kernel.occurrence_key[-1]: kernel for kernel in compiled}
-    cast_kernel = compiled_by_id[cast_op.op_id]
+    standalone_wire = replace(
+        wire, data_deps=(), control_deps=(), input_producers=(), is_component_exit=True,
+    )
+    cast_out = standalone_cast.logical_outputs[0]
+    wire_out = standalone_wire.logical_outputs[0]
+    ledger = replace(
+        derive_source_obligation_ledger(
+            case.model.name, StepBoundary("decode", 1, _DECODE_CONTEXT, _DECODE_BATCH, "subgraph"), (),
+        ),
+        published_exits=(
+            PublishedExitObligation(
+                NodeId("replica0.cast.exit"), PortName(cast_out.name), cast_out.dtype, cast_out.shape,
+            ),
+            PublishedExitObligation(
+                NodeId("replica0.wire.exit"), PortName(wire_out.name), wire_out.dtype, wire_out.shape,
+            ),
+        ),
+    )
+    verified = spine.admit_logical_nodes(
+        req,
+        ((0, (standalone_cast, standalone_wire)),),
+        environment=env,
+        ledger=Slot.of(ledger),
+        published_outputs=(
+            ((0, standalone_cast.op_id), cast_out.name, "replica0.cast.exit", cast_out.name, cast_out.shape),
+            ((0, standalone_wire.op_id), wire_out.name, "replica0.wire.exit", wire_out.name, wire_out.shape),
+        ),
+    )
+    compiled_plan = spine.compile_logical_program(verified, environment=env, request=req)
+    compiled_by_id = {kernel.occurrence_key[-1]: kernel for kernel in compiled_plan.kernels_by_rank[0][1]}
+    cast_kernel = compiled_by_id[cast_node.op_id]
     assert cast_kernel.abi_binding.aclnn_symbol == symbols.Cast
     assert isinstance(cast_kernel.spec, VectorNormKernelSpec)
     assert cast_kernel.spec.variant == "ssa"
@@ -246,7 +281,7 @@ def test_native_keypool_rollback_cast_and_row_shard_allgather_use_ssa_builder() 
 
 
 def test_indexer_call_contracts_msa_migrates_output_layout_and_honestly_retains_opspec() -> None:
-    v1_unaligned = make_op(
+    (v1_unaligned,) = make_op_logical(
         SparseIndexerContract(
             query_tokens=_MSA_QUERY_TOKENS, scanned_rows=_MSA_UNALIGNED_ROWS,
             index_heads=_INDEX_HEADS, index_dim=_INDEX_DIM, block_size=1,
@@ -261,17 +296,17 @@ def test_indexer_call_contracts_msa_migrates_output_layout_and_honestly_retains_
     assert v1_unaligned.ports.output_layout.value == TensorLayoutDeclaration(
         shape=Slot.of(expected_padded), storage_shape=Slot.of(expected_padded),
     )
-    # Path B honest retention: heterogeneous logical vs 16-aligned padded score stride.
-    assert v1_unaligned.semantic_shape == v1_unaligned.local_shape == expected_logical
-    assert v1_unaligned.padded_shape == v1_unaligned.launch_shape == expected_padded
-    v1_vals = produced_values(v1_unaligned)
+    assert v1_unaligned.logical_outputs[0].shape == expected_logical
+    v1_vals = produced_values_logical(v1_unaligned)
     assert len(v1_vals) == 1
     assert v1_vals[0]["dtype"] == "fp32"
     assert tuple(v1_vals[0]["logical_shape"]) == expected_padded
     assert tuple(v1_vals[0]["storage_shape"]) == expected_padded
     assert v1_vals[0]["write_bytes"] == float(_INDEX_HEADS * _MSA_QUERY_TOKENS * _MSA_ALIGNED_STRIDE * _FP32_BYTES)
+    assert v1_vals[0]["declared_bytes"] == float(_INDEX_HEADS * _MSA_QUERY_TOKENS * _MSA_UNALIGNED_ROWS * _FP32_BYTES)
+    assert v1_vals[0]["storage_bytes"] == float(_INDEX_HEADS * _MSA_QUERY_TOKENS * _MSA_ALIGNED_STRIDE * _FP32_BYTES)
 
-    v2_indices = make_op(
+    (v2_indices,) = make_op_logical(
         SparseIndexerContract(
             query_tokens=_MSA_QUERY_TOKENS, scanned_rows=_MSA_SCANNED_ROWS,
             index_heads=_INDEX_HEADS, index_dim=_INDEX_DIM, topk_items=_MSA_TOPK,
@@ -284,13 +319,13 @@ def test_indexer_call_contracts_msa_migrates_output_layout_and_honestly_retains_
     idx_shape = (_INDEX_HEADS, _MSA_QUERY_TOKENS, _MSA_TOPK)
     assert v2_indices.ports.output_layout.value.shape == Slot.of(idx_shape)
     assert v2_indices.ports.output_layout.value.storage_shape == Slot.of(idx_shape)
-    v2_idx_vals = produced_values(v2_indices)
+    v2_idx_vals = produced_values_logical(v2_indices)
     assert len(v2_idx_vals) == 1
     assert v2_idx_vals[0]["dtype"] == "int32"
     assert tuple(v2_idx_vals[0]["logical_shape"]) == idx_shape
     assert tuple(v2_idx_vals[0]["storage_shape"]) == idx_shape
 
-    v2_values = make_op(
+    (v2_values,) = make_op_logical(
         SparseIndexerContract(
             query_tokens=_MSA_QUERY_TOKENS, scanned_rows=_MSA_SCANNED_ROWS,
             index_heads=_INDEX_HEADS, index_dim=_INDEX_DIM, topk_items=_MSA_TOPK,
@@ -302,7 +337,7 @@ def test_indexer_call_contracts_msa_migrates_output_layout_and_honestly_retains_
     assert v2_values.ports.output_layout.present
     assert len(v2_values.ports.tensor_outputs) == 1
     assert v2_values.ports.tensor_outputs[0].layout == v2_values.ports.output_layout
-    v2_val_out = produced_values(v2_values)
+    v2_val_out = produced_values_logical(v2_values)
     assert len(v2_val_out) == 1
     assert (v2_val_out[0]["output"], v2_val_out[0]["dtype"]) == ("values", "fp32")
     assert tuple(v2_val_out[0]["logical_shape"]) == idx_shape
@@ -311,7 +346,7 @@ def test_indexer_call_contracts_msa_migrates_output_layout_and_honestly_retains_
 
 def _run_sharded_selection(
     *, index_dtype: str, index_scale: str, folded_candidates: bool = False,
-) -> OpSpec:
+) -> LogicalOpNode:
     base = load_model("deepseek-v3.2")
     quant = QuantSpec(
         "W8A8", weight_format="int8", activation_format="int8", expert_weight_format="int8",
@@ -322,22 +357,43 @@ def _run_sharded_selection(
     )
     plan = model.layer_plans[0]
     dtype = index_arithmetic_dtype(model, quant, plan=plan, phase="decode")
+    dtype_code = DTypeCode(dtype)
+    elem_bytes = 1 if dtype == "int8" else _BF16_BYTES
     views = (RequestView("req0", 1, _INDEX_DIM, True, "decode"),)
-    builder = _MlaBuilder("s0.l0", plan, 0, views, model, "decode")
     query_shape = (1, plan.index_heads, plan.index_dim)
     query_ports = OpPortContract(tensor_outputs=(
-        TensorGeometry(PortName("payload"), Slot.of(DTypeCode(dtype)), Slot.of(query_shape)),
+        TensorGeometry(PortName("payload"), Slot.of(dtype_code), Slot.of(query_shape)),
     ))
-    query = builder.work("index_query", (), query_shape, dtype=dtype, ports=query_ports)
-    weights = builder.work("index_weights", (), (1, plan.index_heads), dtype="bf16")
-    key = builder.work("index_store", (), (1, plan.index_dim), dtype=dtype)
-    op_id = semantic_index_selection(
-        builder, deps=(query, weights, key), views=views, plan=plan, model=model, quant=quant,
-        parallel=ParallelSpec(), shard=1, prefix=builder.prefix, padded_tokens=1,
-        runtime=Software(metadata=(("arch_family", "A5"),)),
+    query = LogicalOpNode(
+        op_id="s0.l0.index_query", semantic_kind="vector", layer_idx=plan.index, role="decode",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("payload", query_shape, dtype_code, plan.index_heads * plan.index_dim * elem_bytes),),
+        data_deps=(), control_deps=(), quant_role="vector", ports=query_ports,
+        stage=0, requests=("req0",),
+    )
+    weights = LogicalOpNode(
+        op_id="s0.l0.index_weights", semantic_kind="vector", layer_idx=plan.index, role="decode",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (1, plan.index_heads), DTypeCode.BF16, plan.index_heads * _BF16_BYTES),),
+        data_deps=(), control_deps=(), quant_role="vector",
+        stage=0, requests=("req0",),
+    )
+    key = LogicalOpNode(
+        op_id="s0.l0.index_store", semantic_kind="vector", layer_idx=plan.index, role="decode",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (1, plan.index_dim), dtype_code, plan.index_dim * elem_bytes),),
+        data_deps=(), control_deps=(), quant_role="vector",
+        stage=0, requests=("req0",),
+    )
+    emitted, _, op_id, _ = build_semantic_index_selection_logical(
+        (query, weights, key),
+        prefix="s0.l0", stage=0, layer=plan.index, requests=("req0",), phase="decode",
+        deps=(query.op_id, weights.op_id, key.op_id), views=views, plan=plan, model=model, quant=quant,
+        parallel=ParallelSpec(), shard=1,
+        runtime=Software(stack_context=RuntimeStackContext(target_arch="A5")),
         score_rows=float(views[0].kv_len), folded_candidates=folded_candidates,
     )
-    return next(op for op in builder.ops if op.op_id == op_id)
+    return next(node for node in emitted if node.op_id == op_id)
 
 
 @pytest.mark.parametrize(("index_dtype", "index_scale", "folded", "expected_score_dtype"), [
@@ -356,7 +412,7 @@ def test_mla_indexer_selection_retires_legacy_output_shape(
     assert tuple(port.port.value for port in op.ports.tensor_outputs) == (
         "sparse_indices", "candidate_scores",
     )
-    values = produced_values(op)
+    values = produced_values_logical(op)
     assert len(values) == 2
     assert (values[0]["output"], values[0]["dtype"]) == ("sparse_indices", "int32")
     assert (values[1]["output"], values[1]["dtype"]) == ("candidate_scores", expected_score_dtype)
@@ -374,14 +430,14 @@ def test_live_kimi_k31_dcp2_sharded_indexer_has_no_legacy_output_shape(index_dty
     invocation = spine.resolve_invocation(
         StepRequest("decode", 1, _KIMI_CONTEXT, _KIMI_BATCH, scope="model", admission_mode=_PROBE),
     )
-    indexer_ops = [
-        op for op in invocation.graphs[0]
-        if op.op_id.endswith((".index_lightning", ".index_quant_lightning"))
+    indexer_nodes = [
+        node for node in invocation.logical_graph.nodes_by_rank[0][1]
+        if node.op_id.endswith((".index_lightning", ".index_quant_lightning"))
     ]
-    assert indexer_ops
-    for op in indexer_ops:
-        assert not op.ports.output_shape.present
-        assert tuple(port.port.value for port in op.ports.tensor_outputs) == (
+    assert indexer_nodes
+    for node in indexer_nodes:
+        assert not node.ports.output_shape.present
+        assert tuple(port.port.value for port in node.ports.tensor_outputs) == (
             "sparse_indices", "candidate_scores",
         )
     plan = spine.compile_physical_plan(invocation.program, invocation)

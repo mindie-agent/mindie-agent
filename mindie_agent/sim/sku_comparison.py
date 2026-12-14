@@ -42,6 +42,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.sim.hardware_derivation import EfficiencyCurve
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
@@ -77,7 +78,7 @@ from .schema.common import ModelingError, SimulationDeadlineExceeded
 from .schema.datapath import datapath_for_die
 from .schema.model import RequestSpec
 from .schema.parallel import GlobalRank
-from .schema.step import NS_PER_SECOND, Phase, RankOps, Scope, StepRequest
+from .schema.step import NS_PER_SECOND, Phase, Scope, StepRequest
 from .sweep.mapreduce import (
     SMALL_RAM_HOST_GIB,
     BoundedMapPool,
@@ -349,12 +350,16 @@ def _summary_metrics(origin: EvaluatedOriginReceipt) -> dict[str, JsonTree]:
     }
 
 
-def _model_mbu_pct(case: Case, executable: tuple[RankOps, ...], origin: EvaluatedOriginReceipt) -> float | None:
-    specs = {(entry.replica, op.op_id): op for entry in executable for op in entry.ops}
+def _model_mbu_pct(
+    case: Case,
+    logical_nodes: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...],
+    origin: EvaluatedOriginReceipt,
+) -> float | None:
+    nodes_by_site = {(replica, node.op_id): node for replica, nodes in logical_nodes for node in nodes}
     traffic = seal_model_traffic(
-        (rank, specs[replica, op_id], 1)
+        (rank, nodes_by_site[replica, op_id], 1)
         for replica, _, rank, op_id in (kernel.occurrence_key for kernel in origin.kernels)
-        if (replica, op_id) in specs
+        if (replica, op_id) in nodes_by_site
     )
     placement = case.machine.validate_placement(case.runtime.parallel)
     peak = sum(datapath_for_die(placement.die_for_rank(GlobalRank(rank))).require_hbm_read_bytes_per_s()
@@ -452,7 +457,7 @@ def _evaluate_sku(payload: _SkuWork) -> _SkuRow:
         "num_devices": num_dies,
         "parallel": plain_json_object(parsed.runtime.parallel.to_dict()),
         "geometry": dict(geometry),
-        "metrics": {**_summary_metrics(origin), "model_mbu_pct": _model_mbu_pct(compiled.case, compiled.executable, origin)},
+        "metrics": {**_summary_metrics(origin), "model_mbu_pct": _model_mbu_pct(compiled.case, compiled.logical_nodes, origin)},
         "origin_sha256": origin.receipt_sha256,
         "fits_hbm": origin.memory.fits_hbm,
         "runtime_profile": _runtime_profile(case_dict),

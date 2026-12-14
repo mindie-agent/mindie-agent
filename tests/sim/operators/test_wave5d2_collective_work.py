@@ -11,6 +11,7 @@
 """Wave 5D2 regressions for collective supply, arrival waits, and packed traffic."""
 
 from dataclasses import replace
+from math import ceil
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
@@ -50,7 +51,11 @@ def test_ccu_allreduce_from_vector_norm_spec_has_no_aiv_floor():
         _standalone(hw, "allreduce", "HcclAllReduce", spec, ranks=2), DefaultLeafFamilyRegistry(),
     )
     leaf = CollectiveLeaf().build_program(op, hw)
-    assert leaf.total_work.total_aiv_ops == 16
+    # Each rank owns half of the 32-element reduction. CCU accounts for
+    # that arithmetic independently of AIV work and vector throughput.
+    assert sum(term.amount * runs for stage, runs in leaf.stage_runs() for term in stage.deliveries
+               if term.counter_id == "hccl_reduce_elements") == spec.width // 2
+    assert leaf.total_work.total_aiv_ops == 0
     assert all(stage.work.total_aiv_ops == 0 for stage, _ in leaf.stage_runs())
     row = _check_single_kernel_step(hw, op)
     assert row.vec_mfu == 0
@@ -85,8 +90,10 @@ def test_complete_communicator_waits_for_residual_declared_skew(kind, symbol, ar
     observed = replay(1_000_000, arrival_ms)
     baseline = replay(0, 1.0)
     assert [row.l_star_us for row in observed] == [row.l_star_us for row in baseline]
+    envelope = hw.dispatch_envelope.value
+    launch_skew_tol_ns = ceil((envelope.stream_event_ms + envelope.graph_task_issue_ms) * 1e6) + 50
     assert [row.end_ns for row in observed] == pytest.approx(
-        [row.end_ns for row in baseline], abs=1_000 if arrival_ms < 1.0 else 0,
+        [row.end_ns for row in baseline], abs=launch_skew_tol_ns if arrival_ms < 1.0 else 0,
     )
 
 

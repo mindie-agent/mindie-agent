@@ -26,9 +26,8 @@ from mindie_agent.sim.catalog.npu_checkpoints import classify_weight_tensor_quan
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.frontend.moe_transport_config import _transport_format
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
-from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
+from mindie_agent.sim.primitives import load_tilelang_calibration
 from mindie_agent.sim.schema.datapath import datapath_for_die
-from mindie_agent.sim.templates.fuse_region import resolve_tilelang_profile
 
 DT = "Ascend950DT_9582"
 M3 = "minimax-m3"
@@ -117,11 +116,9 @@ def test_a7_sku_quantization_and_cann_abi():
             )
             assert gmm.quant.activation_scale_bytes.value > 0 and not gmm.execution.matrix.value.mx_quant.value.dequant_before_compute, checkpoint
     dt = sim.parse_case(_case()).machine.dies[0]
-    tilelang, overlay_slot = resolve_tilelang_profile(datapath_for_die(dt), calibration_source=SEALED_TILELANG_CALIBRATION, backend="tilelang_simd", blockscaled=True)
-    assert overlay_slot.present
-    overlay = overlay_slot.value
-    assert overlay.observed_silicon == DT, "Ascend950DT_tilelang lost its DT calibration"
-    assert tilelang.api_tier == "tilelang_simd" and tilelang.ub_ceiling_bytes > 0, "TileLang lowering profile"
+    overlay = load_tilelang_calibration(datapath_for_die(dt).arch_id)
+    assert overlay.observed_silicon == dt.sku
+    assert 0 < overlay.ub_ceiling_bytes(uses_simt=False) <= dict(dt.buffers)["ub"]
     assert 0 < overlay.cube_attainment("mxfp8", blockscaled=True) <= 1, "invalid TileLang MXFP8 attainment"
     assert 0 < overlay.cube_attainment("fp8_e4m3") <= 1, "invalid TileLang FP8 attainment"
 

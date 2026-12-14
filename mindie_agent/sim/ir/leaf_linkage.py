@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from math import gcd, isfinite
-from typing import Literal
+from typing import Literal, get_args
 
 from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.ir.bindings import (
@@ -40,12 +40,14 @@ StorageFormat = Literal[
     "ND",
     "NZ",
     "FRACTAL_NZ",
+    "FRACTAL_NZ_C0_32",
     "INT4PACK",
     "BNSD",
     "BSND",
     "TND",
     "PA_BSND",
     "PA_BBND",
+    "PA_BNBD",
     "PA_NZ",
     "PACKED_LATENT",
     "TURBOQUANT_V4",
@@ -55,6 +57,7 @@ StorageFormat = Literal[
     "MXFP4",
     "N2TGD",
 ]
+STORAGE_FORMATS: tuple[StorageFormat, ...] = get_args(StorageFormat)
 
 ScalePlaneKind = Literal[
     "none",

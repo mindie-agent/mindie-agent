@@ -197,12 +197,19 @@ def _phase_a_bundle(path: Path, driver: str) -> Path:
 
 
 @pytest.mark.parametrize("driver", ["26.1.1", "V100R001C10SPC009B220"])
-def test_s8_02_calibration_quarantine_at_workflow_boundaries(tmp_path, driver):
-    path = _phase_a_bundle(tmp_path / "calibrations" / "tainted" / "calibration_bundle.v1.json", driver)
+def test_s8_02_sealed_driver_identity_at_workflow_boundaries(tmp_path, driver):
+    path = _phase_a_bundle(tmp_path / "calibrations" / "capture" / "calibration_bundle.v1.json", driver)
+    assert calibrate_stack.discover_calibration_bundle(_A3, data_home=tmp_path) == path
+    digest = calibrate_stack.load_calibration_bundle(path).bundle_sha256
+    overlay = model_ceiling.validate_calibration_overlay(path, skus=(_A3,))
+    assert overlay[_A3]["bundle_sha256"] == digest
+    manifest = json.loads(path.read_text())
+    manifest["target_stack"]["driver_version"] = "different"
+    path.write_text(json.dumps(manifest))
     assert calibrate_stack.discover_calibration_bundle(_A3, data_home=tmp_path) is None
-    with pytest.raises(calibrate_stack.CalibrationBundleIntegrityError, match=r"\+284 us"):
+    with pytest.raises(calibrate_stack.CalibrationBundleIntegrityError, match="sha256_mismatch"):
         model_ceiling.validate_calibration_overlay(path, skus=(_A3,))
-    with pytest.raises(calibrate_stack.CalibrationBundleIntegrityError, match=r"\+284 us"):
+    with pytest.raises(calibrate_stack.CalibrationBundleIntegrityError, match="sha256_mismatch"):
         calibrate_stack.load_calibration_bundle(path)
 
 

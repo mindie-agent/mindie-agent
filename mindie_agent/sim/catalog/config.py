@@ -29,9 +29,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TypeAlias, TypeVar
+from typing import TypeAlias
 
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.feature_plan import ModelCoverageKind
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
@@ -45,39 +46,24 @@ from mindie_agent.sim.schema.json_wire import (
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import AuxiliarySpec
 
-T = TypeVar("T")
 ImmutableConfigValue: TypeAlias = (
     JsonNull | bool | int | float | str
     | tuple["ImmutableConfigValue", ...] | dict[str, "ImmutableConfigValue"]
 )
 
 
-def entry_value(entries: Sequence[tuple[str, T]], key: str) -> Slot[T]:
-    """Read a declaration with the same last-entry precedence as the wire map."""
-    for name, value in reversed(entries):
-        if name == key:
-            return EMPTY_SLOT if value is None or value is JsonNull.NULL else Slot.of(value)
-    return EMPTY_SLOT
-
-
-def replace_declarations(
-    entries: tuple[tuple[str, JsonValue], ...], updates: Mapping[str, JsonValue],
+def update_catalog_facts(
+    facts: tuple[tuple[str, JsonValue], ...], updates: Mapping[str, JsonValue],
 ) -> tuple[tuple[str, JsonValue], ...]:
-    """Replace individual declarations while retaining their original order."""
+    """Update ``ModelSpec.catalog_facts`` pairs in place while preserving original key order."""
     remaining = dict(updates)
     result: list[tuple[str, JsonValue]] = []
-    for key, value in entries:
+    for key, value in facts:
         if key not in updates:
             result.append((key, value))
         elif key in remaining:
             result.append((key, remaining.pop(key)))
     return (*result, *remaining.items())
-
-
-def sorted_declarations(entries: Sequence[tuple[str, T]]) -> tuple[tuple[str, T], ...]:
-    """Canonicalize declaration order with last-entry precedence."""
-    fields = dict(entries)
-    return tuple((key, fields[key]) for key in sorted(fields))
 
 
 def config_mapping(value: JsonValue) -> Mapping[str, JsonValue]:
@@ -269,35 +255,43 @@ VISION_BACKBONE_ONLY_GAP = "vision_encoder_and_projector:language_backbone_only"
 
 
 def _with_language_model_scope(model: ModelSpec, language_model_only: bool) -> ModelSpec:
-    updates: JsonObject = {"language_model_only": language_model_only}
     if not language_model_only:
-        return replace(model, metadata=replace_declarations(model.metadata, updates))
-    vision_gaps = {
+        return replace(model, language_model_only=False)
+    vision_gaps = frozenset({
         VISION_BACKBONE_ONLY_GAP,
         "vision_window_attention:full_attention_proxy",
-    }
-    gap_fields = ("unmodeled_features", "degraded_submodules", "coverage_gaps")
-    removed_vision_gap = False
-    has_remaining_gaps = False
-    for field in gap_fields:
-        gaps = entry_value(model.metadata, field).value_or(JsonNull.NULL)
-        if isinstance(gaps, (list, tuple)):
-            kept = [gap for gap in wire_array(gaps, f"model_coverage_invalid:{field}")
-                    if not isinstance(gap, str) or gap not in vision_gaps]
-            removed_vision_gap |= len(kept) != len(gaps)
-            has_remaining_gaps |= bool(kept)
-            updates[field] = kept
-        elif not is_wire_null(gaps):
-            has_remaining_gaps |= bool(gaps)
+    })
+    cov = model.coverage
+    kept_unmodeled = tuple(gap for gap in cov.unmodeled_features if gap not in vision_gaps)
+    kept_degraded = tuple(gap for gap in cov.degraded_submodules if gap not in vision_gaps)
+    kept_gaps = tuple(gap for gap in cov.coverage_gaps if gap not in vision_gaps)
+    removed_vision_gap = (
+        len(kept_unmodeled) != len(cov.unmodeled_features)
+        or len(kept_degraded) != len(cov.degraded_submodules)
+        or len(kept_gaps) != len(cov.coverage_gaps)
+    )
+    has_remaining_gaps = bool(kept_unmodeled or kept_degraded or kept_gaps)
+    next_status: ModelCoverageKind = (
+        "complete" if (removed_vision_gap and not has_remaining_gaps and cov.status == "partial") else cov.status
+    )
     facts = model.catalog_facts
-    if (removed_vision_gap and not has_remaining_gaps
-            and entry_value(model.metadata, "model_coverage").value_or("unknown") == "partial"):
-        updates["model_coverage"] = "complete"
-        if entry_value(facts, "model_coverage").present:
-            facts = replace_declarations(facts, {"model_coverage": "complete"})
+    if next_status == "complete" and cov.status == "partial" and any(key == "model_coverage" for key, _ in facts):
+        facts = update_catalog_facts(facts, {"model_coverage": "complete"})
+    next_coverage = replace(
+        cov,
+        status=next_status,
+        unmodeled_features=kept_unmodeled,
+        degraded_submodules=kept_degraded,
+        coverage_gaps=kept_gaps,
+    )
     auxiliary = replace(model.auxiliary.value_or(AuxiliarySpec()), include_vision_weights=False)
-    return replace(model, metadata=replace_declarations(model.metadata, updates), catalog_facts=facts,
-                   auxiliary=Slot.of(auxiliary))
+    return replace(
+        model,
+        language_model_only=True,
+        coverage=next_coverage,
+        catalog_facts=facts,
+        auxiliary=Slot.of(auxiliary),
+    )
 
 
 def immutable_sequences(value: JsonValue) -> ImmutableConfigValue:

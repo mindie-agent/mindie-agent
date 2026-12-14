@@ -30,7 +30,7 @@ import json
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeVar
 
 from mindie_agent.sim.schema.defaults import (
     CONTEXT_MAX_TOKENS,
@@ -192,7 +192,6 @@ def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     p1a.add_argument("--upstream-abi-arch35", required=True)
     p1a.add_argument("--source-refs-json", required=True)
     p1a.add_argument("--target-root", default=".")
-    p1a.add_argument("--target-kind", choices=("operator_family", "template"), default="operator_family")
     p1a.add_argument("--profiler-builder", default="")
     p1a.add_argument("--tile-dim", type=int, default=DEFAULT_TILE_DIM)
     p1a.add_argument("--overwrite", action="store_true")
@@ -209,7 +208,6 @@ def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     p1b.add_argument("--profiler-family", default="")
     p1b.add_argument("--profiler-recipe", default="")
     p1b.add_argument("--profiler-impl", default="")
-    p1b.add_argument("--template-id", default="")
     p1b.add_argument("--no-require-sim-owner", dest="require_sim_owner", action="store_false")
     p1b.add_argument("--no-require-taxonomy", dest="require_taxonomy", action="store_false")
     p1b.add_argument("--no-require-profiler-builder", dest="require_profiler_builder", action="store_false")
@@ -280,7 +278,6 @@ def _configure_operator_stages(parser: argparse.ArgumentParser) -> None:
     pa.add_argument("--profiler-family", default="")
     pa.add_argument("--profiler-recipe", default="")
     pa.add_argument("--profiler-impl", default="")
-    pa.add_argument("--template-id", default="")
     pa.add_argument("--endpoint-alias", default="")
     pa.add_argument("--coordinator-bin", default="")
     pa.add_argument("--live-profiler", action="store_true")
@@ -530,9 +527,7 @@ class _OperatorStageArguments(Protocol):
     sku: str
     source_refs_json: str
     target: str
-    target_kind: Literal["operator_family", "template"]
     target_root: str
-    template_id: str
     threshold_pct: float
     tile_dim: int
     topk_threshold: int | None
@@ -555,7 +550,6 @@ def _run_operator_stage(args: _OperatorStageArguments) -> _DocumentDict:
             upstream_abi_arch35=args.upstream_abi_arch35,
             source_refs=refs,
             target_root=args.target_root,
-            target_kind=args.target_kind,
             profiler_builder=args.profiler_builder,
             tile_dim=args.tile_dim,
             overwrite=bool(args.overwrite),
@@ -571,7 +565,6 @@ def _run_operator_stage(args: _OperatorStageArguments) -> _DocumentDict:
             profiler_family=args.profiler_family,
             profiler_recipe=args.profiler_recipe,
             profiler_impl=args.profiler_impl,
-            template_id=args.template_id,
             require_sim_owner=bool(args.require_sim_owner),
             require_taxonomy=bool(args.require_taxonomy),
             require_profiler_builder=bool(args.require_profiler_builder),
@@ -644,7 +637,6 @@ def _run_operator_stage(args: _OperatorStageArguments) -> _DocumentDict:
             profiler_family=args.profiler_family,
             profiler_recipe=args.profiler_recipe,
             profiler_impl=args.profiler_impl,
-            template_id=args.template_id,
             require_sim_owner=bool(args.require_sim_owner),
             require_taxonomy=bool(args.require_taxonomy),
             require_profiler_builder=bool(args.require_profiler_builder),
@@ -663,15 +655,6 @@ def _run_operator_stage(args: _OperatorStageArguments) -> _DocumentDict:
     raise ValueError(f"unknown_operator_stage:{stage}")
 
 
-def _model_field(
-    fields: Sequence[tuple[str, _DocumentValue]], name: str, default: _DocumentValue = None,
-) -> _DocumentValue:
-    for key, value in reversed(fields):
-        if key == name:
-            return value
-    return default
-
-
 def _inspect_model_declaration(key: str) -> _DocumentDict:
     """Report the model's executable catalog components and known coverage gaps."""
     from mindie_agent.sim.model_catalog import load_model
@@ -684,16 +667,12 @@ def _inspect_model_declaration(key: str) -> _DocumentDict:
     vision = model.vision
     if vision.present:
         components.update(vision_encoder=True, vision_projector=True, media_token_geometry=True)
-    gaps = _model_field(model.metadata, "unmodeled_features", ())
-    if not isinstance(gaps, (Sequence, Mapping)):
-        raise TypeError(f"'{type(gaps).__name__}' object is not iterable")
+    gaps = model.coverage.unmodeled_features
     for gap in gaps:
-        if not isinstance(gap, str):
-            raise AttributeError(f"'{type(gap).__name__}' object has no attribute 'startswith'")
         if gap.startswith("vision_encoder_and_projector:"):
             components.update(vision_encoder=False, vision_projector=False, media_token_geometry=False)
             break
-    model_type = _model_field(model.metadata, "source_model_type", _model_field(model.catalog_facts, "model_type"))
+    model_type = model.source_model_type or model.fact_model_type or None
     result: _DocumentDict = {
         "stage": "model-intake", "ok": all(components.values()),
         "status": "partial" if gaps or not all(components.values()) else "pass",

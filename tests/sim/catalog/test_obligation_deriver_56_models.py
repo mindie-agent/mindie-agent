@@ -27,7 +27,6 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     read_safetensors_header,
 )
 from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.loading import CONFIG_DIR
 from mindie_agent.sim.catalog.obligation_deriver import (
@@ -79,7 +78,7 @@ def _assert_digest(ledger: SourceObligationLedger) -> None:
 
 
 def _assert_model(model: ModelSpec) -> None:
-    is_dit = entry_value(model.metadata, "dit_config").present
+    is_dit = model.lowering_hints.dit_config.present
     boundary = FullComponentStepBoundary(component="dit_backbone") if is_dit else _TARGET
     parallel = ParallelSpec()
     ledger = derive_source_ledger(model, model.quant.value, parallel, _DEFAULT_REQUEST, boundary)
@@ -96,8 +95,8 @@ def _assert_model(model: ModelSpec) -> None:
 
 
 def test_exact_catalog_inventory_counts() -> None:
-    assert len(set(BUILTIN_MODEL_KEYS)) == len(BUILTIN_MODEL_KEYS) == 61
-    assert len(set(CATALOG_MODEL_KEYS)) == len(CATALOG_MODEL_KEYS) == 57
+    assert len(set(BUILTIN_MODEL_KEYS)) == len(BUILTIN_MODEL_KEYS) == 64
+    assert len(set(CATALOG_MODEL_KEYS)) == len(CATALOG_MODEL_KEYS) == 60
     assert len(_CONFIG_FILES) == 51
     assert set(CATALOG_MODEL_KEYS) <= set(BUILTIN_MODEL_KEYS)
     models = tuple(load_model(key) for key in BUILTIN_MODEL_KEYS)
@@ -383,6 +382,11 @@ def test_resolved_quant_and_legacy_boundary_inputs() -> None:
     assert ledger.boundary == legacy
     assert any(b.consumer_layer_exec_idx == Slot.of(0) and b.source_kind == "weight_plane"
                and b.composed_bit_map.elem_bits == 32 for b in ledger.input_bindings)
+    legacy_unspecified = StepBoundary("decode", 1, 127, 1, "model")
+    assert derive_source_ledger(model, quant, legacy_unspecified, _DEFAULT_REQUEST, legacy_unspecified).boundary == legacy
+    mismatch = StepBoundary("decode", 2, 127, 1, "model", ("logits",))
+    with pytest.raises(ModelingError, match="source_step_boundary_geometry_mismatch"):
+        derive_source_ledger(model, quant, mismatch, _DEFAULT_REQUEST, mismatch)
 
 
 def test_transitive_ast_closure_excludes_frontend_imports() -> None:

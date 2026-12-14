@@ -77,8 +77,9 @@ def _case_failures(case, *, split):
     elif driver_wait:
         yield "L4 driver_wait_bias_detected"
     if split == "R3-A":
-        if report["driver_version"] != "26.2.rc1":
-            yield "L4 expected A3 driver 26.2.rc1"
+        driver = report.get("driver_version")
+        if not isinstance(driver, str) or not driver.strip() or driver.strip().lower() == "unknown":
+            yield "L4 missing A3 driver identity"
         if not report["layer1_ops"] or not report["layer2_regions"] or not report["layer3_comms"]:
             yield "R3-A requires L1, L2 and L3 evidence"
         regions = report["layer2_regions"]

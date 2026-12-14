@@ -22,6 +22,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeGuard, Unpack
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object
 
 from ...contracts.wire import ONE_LAYER_PROBE_SUMMARY_SCHEMA
@@ -369,10 +370,11 @@ def export_one_layer_probe_plan(
     from .structure import export_structure
 
     hw = require_hardware(sku, "export_one_layer_probe_plan")
+    probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = compose_case(
         _unwrap_model_input(model_spec_or_id), hw["sku"], layers=1, tp=1, dp=1, ep=1, pp=1,
         prompt_tokens=input_len, output_tokens=output_len, concurrency=batch_size,
-        topology_preset=hw["topology_preset"], runtime_stack=stack,
+        topology_preset=hw["topology_preset"], runtime_stack=stack, admission_mode=probe,
     )
     cases: list[_WorkflowRecord] = []
     geometries: tuple[tuple[Literal["prefill", "decode"], int, int, str], ...] = (
@@ -382,6 +384,7 @@ def export_one_layer_probe_plan(
     for phase, tokens, context, signature in geometries:
         structure = export_structure(
             normalize_json_object(case), phase=phase, tokens=tokens, context=context, sequences=batch_size, scope="model",
+            admission_mode=probe,
         )
         structure_fields = plain_json_object(normalize_json_object(structure))
         nodes, subgraphs = structure_fields["nodes"], structure_fields["subgraphs"]
@@ -400,7 +403,7 @@ def export_one_layer_probe_plan(
     return {
         "schema": ONE_LAYER_PROBE_PLAN_SCHEMA, "plan_id": f"one-layer-{model}-{hw['sku']}",
         "model": model, "sku": hw["sku"], "arch": hw["arch"], "topology_preset": hw["topology_preset"],
-        "stack": stack, "layers": 1, "timing_free": True, "cases": cases,
+        "stack": stack, "layers": 1, "timing_free": True, "admission_mode": probe.value, "cases": cases,
     }
 
 

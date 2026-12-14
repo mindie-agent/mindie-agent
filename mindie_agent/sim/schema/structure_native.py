@@ -739,8 +739,7 @@ def matrix_contract(op: StructureOperator) -> Slot[Contract]:
 def _has_w4a8_down_epilogue(op: StructureOperator) -> bool:
     phases = ("pre", "matrix", "post_dequant", "output")
     return (
-        op.recipe == "ascend_w4a8_msd_grouped_down"
-        and op.source_boundary == "kernel"
+        op.source_boundary == "kernel"
         and op.precision.compute_format == "int4"
         and bool(op.matrix.w4a8_msd_down)
         and tuple(wire_array(op.matrix.w4a8_msd_down_phases)) == phases
@@ -787,8 +786,10 @@ def matrix_comparison_scope(op: StructureOperator) -> WireFields:
     if wire_text(op.precision.weight_format) in {"int4", "w4a8"} and op.precision.activation_format == "int8":
         epilogue = ["packed_int4_output_rescale", "quantization_offset_correction"]
         if _has_w4a8_down_epilogue(op):
+            binding_impl = wire_text(wire_field(op.native.implementation_binding, "implementation"))
+            program_name = binding_impl if binding_impl else "ascend_w4a8_msd_grouped_down"
             scope["implemented_quantized_epilogue"] = {
-                "program": op.recipe, "work": epilogue,
+                "program": program_name, "work": epilogue,
                 "basis": "source_pre_matrix_post_dequant_output_ledger",
             }
             scope["source_program_limitations"] = list(wire_array(op.matrix.w4a8_msd_down_limitations))
@@ -944,7 +945,7 @@ def transpose_batchmatmul_contract(op: StructureOperator) -> Slot[Contract]:
 def gated_norm_contract(op: StructureOperator) -> Slot[Contract]:
     """RMS gated output with weight, no bias and one group per declared row."""
     shape = op.local_shape
-    if (op.recipe != "linear_output_norm_gate" or len(shape) != 2
+    if (len(shape) != 2
             or op.norm.norm_kind != "rmsnorm"
             or op.norm.norm_has_weight is not True
             or op.norm.norm_has_bias is not False
@@ -1035,13 +1036,15 @@ def _mqsmla_attention_contract(op: StructureOperator, view: AttentionTensorView)
 def attention_contract(op: StructureOperator) -> Slot[Contract]:
     """Source-declared dense or paged tensors, not the entire native ABI."""
     view = op.native.attention_tensor_view
-    if op.recipe in MQSMLA_RECIPES:
+    impl = wire_text(wire_field(op.native.implementation_binding, "implementation"))
+    native_kind = wire_text(op.native.native_kind)
+    if op.source_boundary == "kernel" and (impl in MQSMLA_RECIPES or native_kind in MQSMLA_NATIVE_KINDS):
         return _mqsmla_attention_contract(op, view)
-    if op.recipe == "sharedkv_scfa":
+    if impl == "sharedkv_scfa" or wire_field(op.native.sharedkv_attention_geometry, "branch") == "SCFA":
         return _scfa_attention_contract(op, view)
-    if op.recipe == "ascend_sparse_flash_attention_arch22":
+    if impl == "ascend_sparse_flash_attention_arch22":
         return _indexed_attention_contract(op, view)
-    if op.recipe in {"ascend_paged_mla_decode_arch35", "ascend_paged_mla_decode_arch22"}:
+    if impl in {"ascend_paged_mla_decode_arch35", "ascend_paged_mla_decode_arch22"}:
         return _paged_mla_attention_contract(op, view)
     if op.source_boundary:
         return EMPTY_SLOT
@@ -1078,11 +1081,11 @@ def _paged_mla_attention_contract(op: StructureOperator, view: AttentionTensorVi
     active = len(wire_array(wire_field(geometry, "contexts")))
     batch = wire_field(geometry, "native_query_capacity", active)
     heads, page = wire_field(geometry, "heads"), wire_field(geometry, "page_size")
-    key_tile = 512 if op.recipe == "ascend_paged_mla_decode_arch22" else 128
+    impl = wire_text(wire_field(op.native.implementation_binding, "implementation"))
+    key_tile = 512 if impl == "ascend_paged_mla_decode_arch22" else 128
     if (view.kind != "paged_latent"
             or op.source_boundary != "kernel"
-            or wire_field(op.native.implementation_binding, "implementation")
-            != op.recipe
+            or impl not in {"ascend_paged_mla_decode_arch35", "ascend_paged_mla_decode_arch22"}
             or active < 1 or not isinstance(batch, int) or batch < active
             or not isinstance(heads, int) or not 1 <= heads <= 64
             or not isinstance(page, int) or page < 1 or key_tile % page

@@ -24,9 +24,10 @@ from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord
 from mindie_agent.sim.ir.op_execution_contracts import OpTokenWorkContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.driver import Frontend
-from mindie_agent.sim.prediction.frontend.speculation import lower_draft_regions
-from mindie_agent.sim.prediction.transforms import activation_quantization
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.frontend.speculation import lower_draft_regions_logical
+from mindie_agent.sim.prediction.rewrite import RewritePipeline
+from mindie_agent.sim.prediction.transforms import activation_quantization_logical
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -71,24 +72,26 @@ def test_dsv41_dspark_fc1_emits_embedding_allreduce_and_conserves_sp_shard() -> 
     spine = CanonicalOriginSpine(case)
     request = StepRequest("decode", 1, _PROMPT_TOKENS, 1, scope="model", admission_mode=_PROBE)
     invocation = spine.resolve_invocation(request)
-    ops_by_id = {op.op_id: op for op in invocation.graphs[0]}
+    ops_by_id = {op.op_id: op for op in invocation.logical_graph.nodes_by_rank[0][1]}
     draft = case.model.auxiliary.value.dspark.value
 
     embedding = ops_by_id["draft0.embedding"]
     reduction = ops_by_id["draft0.embedding_allreduce"]
     shard = ops_by_id["draft0.sp_shard"]
-    assert (embedding.family, embedding.recipe) == ("embedding", "embedding")
-    assert embedding.deps == ("draft0.l2.context_kv_store",)
+    assert embedding.semantic_kind == "embedding"
+    assert embedding.data_deps == ()
+    assert embedding.control_deps == ("draft0.l2.context_kv_store",)
     assert embedding.ports.control_edges.present
     assert embedding.ports.control_edges.value == (
         ControlEdgeRecord(NodeId("draft0.l2.context_kv_store")),
     )
-    assert embedding.local_shape == (_DSPARK_PROPOSALS + 1, draft.hidden_size)
-    assert (reduction.family, reduction.recipe) == ("allreduce", "ring_allreduce")
-    assert reduction.deps == ("draft0.embedding",)
-    assert reduction.local_shape == embedding.local_shape
+    assert embedding.logical_outputs[0].shape == (_DSPARK_PROPOSALS + 1, draft.hidden_size)
+    assert reduction.semantic_kind == "allreduce"
+    assert ops_by_id["draft0.embedding.mask"].data_deps == ("draft0.embedding",)
+    assert reduction.data_deps == ("draft0.embedding.mask",)
+    assert reduction.logical_outputs[0].shape == embedding.logical_outputs[0].shape
     assert reduction.sharding.group_axis == Slot.of(AxisName("tp"))
-    assert "draft0.embedding_allreduce" in shard.deps
+    assert "draft0.embedding_allreduce" in shard.data_deps
 
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
@@ -96,6 +99,7 @@ def test_dsv41_dspark_fc1_emits_embedding_allreduce_and_conserves_sp_shard() -> 
     assert conservation.present and conservation.value.is_clean
     kernels_by_id = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
     assert kernels_by_id["draft0.embedding"].abi_binding.device_kernel_expansion == ("GatherV2",)
+    assert kernels_by_id["draft0.embedding.mask"].abi_binding.device_kernel_expansion == ("MaskedFill",)
     assert "hcom_allReduce_" in kernels_by_id["draft0.embedding_allreduce"].abi_binding.device_kernel_expansion
     assert isinstance(api.evaluate_step(case, request), OriginStepEvaluation)
 
@@ -109,12 +113,13 @@ def test_dsv41_dspark_tp1_emits_embedding_without_allreduce() -> None:
     spine = CanonicalOriginSpine(case)
     request = StepRequest("decode", 1, _PROMPT_TOKENS, 1, scope="model", admission_mode=_PROBE)
     invocation = spine.resolve_invocation(request)
-    ops_by_id = {op.op_id: op for op in invocation.graphs[0]}
+    ops_by_id = {op.op_id: op for op in invocation.logical_graph.nodes_by_rank[0][1]}
     draft = case.model.auxiliary.value.dspark.value
 
     embedding = ops_by_id["draft0.embedding"]
-    assert embedding.local_shape == (_DSPARK_PROPOSALS + 1, draft.hidden_size)
-    assert embedding.deps == ("draft0.l2.context_kv_store",)
+    assert embedding.logical_outputs[0].shape == (_DSPARK_PROPOSALS + 1, draft.hidden_size)
+    assert embedding.control_deps == ("draft0.l2.context_kv_store",)
+    assert "draft0.embedding.mask" not in ops_by_id
     assert "draft0.embedding_allreduce" not in ops_by_id
 
     plan = spine.compile_physical_plan(invocation.program, invocation)
@@ -133,8 +138,9 @@ def test_dsv41_dspark_idle_dp_rank_conserves_sp_shard_under_capture() -> None:
     spine = CanonicalOriginSpine(case)
     request = StepRequest("decode", 1, _PROMPT_TOKENS, 1, scope="model", admission_mode=_PROBE)
     invocation = spine.resolve_invocation(request)
+    nodes_by_replica = dict(invocation.logical_graph.nodes_by_rank)
     for replica in range(_DP_TWO_REPLICAS):
-        ids = {op.op_id for op in invocation.graphs[replica]}
+        ids = {op.op_id for op in nodes_by_replica[replica]}
         assert {"draft0.embedding", "draft0.embedding_allreduce", "draft0.sp_shard"} <= ids
 
     plan = spine.compile_physical_plan(invocation.program, invocation)
@@ -155,11 +161,11 @@ def test_dflash_and_external_dspark_preserve_single_embedding_contract() -> None
             mtp_proposal_tokens=_DSPARK_PROPOSALS, mtp_acceptance_length=_DSPARK_ACCEPTANCE,
             graph_capture_mode="none",
         )
-        regions = lower_draft_regions(
+        regions = lower_draft_regions_logical(
             Frontend(), dflash_case.model, dflash_case.runtime, (view,), "target_ready",
             machine=dflash_case.machine, replay_scope="none",
         )[0]
-        by_id = {op.op_id: op for region in regions for op in region.ops}
+        by_id = {op.op_id: op for region in regions for op in region.nodes}
         assert "draft0.embedding" in by_id and "draft0.query_embedding" not in by_id
         assert ("draft0.embedding_allreduce" in by_id) is (tp > 1)
 
@@ -173,7 +179,7 @@ def test_dflash_and_external_dspark_preserve_single_embedding_contract() -> None
     kimi_inv = kimi_spine.resolve_invocation(
         StepRequest("decode", 1, _PROMPT_TOKENS, 1, scope="model", admission_mode=_PROBE),
     )
-    kimi_ids = {op.op_id for op in kimi_inv.graphs[0]}
+    kimi_ids = {op.op_id for op in kimi_inv.logical_graph.nodes_by_rank[0][1]}
     assert "draft0.query_embedding" in kimi_ids and "draft0.embedding" not in kimi_ids
     kimi_plan = kimi_spine.compile_physical_plan(kimi_inv.program, kimi_inv)
     kimi_plan.validate_executable_abis()
@@ -196,7 +202,8 @@ def test_aclgraph_padded_shared_down_quantize_clamps_scales_and_resolves_abi(
     spine = CanonicalOriginSpine(case)
     request = StepRequest("decode", 1, _PROMPT_TOKENS, _ACTIVE_ROWS, scope="body", admission_mode=_PROBE)
     invocation = spine.resolve_invocation(request)
-    ops_by_id = {op.op_id: op for op in invocation.graphs[0]}
+    rewritten = RewritePipeline().apply_logical(invocation.base)
+    ops_by_id = {op.op_id: op for op in rewritten.executable_nodes[0][1]}
 
     gate_quant = ops_by_id["s0.l0.shared.gate_up.quantize"]
     gate_up = ops_by_id["s0.l0.shared.gate_up"]
@@ -205,12 +212,12 @@ def test_aclgraph_padded_shared_down_quantize_clamps_scales_and_resolves_abi(
     assert gate_quant.capture.value.graph_active_query_rows == Slot.of(_ACTIVE_ROWS)
     assert gate_quant.capture.value.graph_physical_query_rows == Slot.of(_PHYSICAL_BUCKET_ROWS)
 
-    quant_outputs = {item["output"]: item for item in produced_values(gate_quant)}
+    quant_outputs = {item["output"]: item for item in produced_values_logical(gate_quant)}
     assert tuple(quant_outputs["payload"]["logical_shape"]) == (_ACTIVE_ROWS, case.model.hidden_size)
     assert tuple(quant_outputs["payload"]["storage_shape"]) == (_PHYSICAL_BUCKET_ROWS, case.model.hidden_size)
     assert tuple(quant_outputs["activation_scales"]["logical_shape"]) == (_ACTIVE_ROWS,)
     assert tuple(quant_outputs["activation_scales"]["storage_shape"]) == (_PHYSICAL_BUCKET_ROWS,)
-    gate_outputs = {item["output"]: item for item in produced_values(gate_up)}
+    gate_outputs = {item["output"]: item for item in produced_values_logical(gate_up)}
     assert tuple(gate_outputs["output"]["logical_shape"]) == (_ACTIVE_ROWS, expected_gate_width)
 
     plan = spine.compile_physical_plan(invocation.program, invocation)
@@ -241,7 +248,7 @@ def test_activation_quantization_preserves_parent_expected_rows_contract() -> No
         RequestView.create(f"req{idx}", 1, _PROMPT_TOKENS, True, "decode")
         for idx in range(_ACTIVE_ROWS)
     )
-    body_ops, _ = Frontend().body(
+    body_ops, _ = Frontend().body_logical(
         case.model, case.runtime, views, ready="analysis_input", tokens=_ACTIVE_ROWS, mode="decode",
         machine=case.machine,
     )
@@ -254,7 +261,7 @@ def test_activation_quantization_preserves_parent_expected_rows_contract() -> No
             token_work=OpTokenWorkContract(expected_rows=Slot.of(_ROUTED_EXPECTED_ROWS)),
         ),
     )
-    transformed = activation_quantization(
+    transformed = activation_quantization_logical(
         (norm_op, shared_gate, routed_copy), case.model.activation_dtype,
     )
     by_id = {op.op_id: op for op in transformed}

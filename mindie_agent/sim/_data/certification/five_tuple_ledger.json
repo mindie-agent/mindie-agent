@@ -5,7 +5,7 @@
     {
       "status": "LOCKED",
       "family": "bailing-v3",
-      "model_checkpoint_fingerprint": "55b7e200aa400c9a83197aaa3fd622314ad2b5b01945d0ca36cb8c1633866591",
+      "model_checkpoint_fingerprint": "f321e8ad3483313161b99e9b491b66dfe8cde900822202f79d53219ab73838b5",
       "effective_quant_class": "bf16",
       "hw_sku": "Ascend910_9362",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -23,7 +23,7 @@
     {
       "status": "LOCKED",
       "family": "glm-5.3-flash",
-      "model_checkpoint_fingerprint": "d3ff56c060fc52913e18a111e5621b7569a557cc2db6d4eb4c25869f96262f48",
+      "model_checkpoint_fingerprint": "fc0e9c410bbeb37d6eeeecfcc1e6ac18f2c9cd601b18d4c6679d7ce5b0a8b717",
       "effective_quant_class": "bf16_glm",
       "hw_sku": "Ascend910_9382",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -41,7 +41,7 @@
     {
       "status": "LOCKED",
       "family": "qwen3.6-35b-a3b",
-      "model_checkpoint_fingerprint": "bc84ce5156f02175da86448287cb8a3188aaabf7c1346bc9ca9401637bda67eb",
+      "model_checkpoint_fingerprint": "8b92cbd34767c0ba2df533cfa9b7e2527ff4ec91153c6635ec7033860a21a808",
       "effective_quant_class": "bf16",
       "hw_sku": "Ascend950PR_9579",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -59,7 +59,7 @@
     {
       "status": "LOCKED",
       "family": "glm-4.6",
-      "model_checkpoint_fingerprint": "f44971d7c8ed06c00e6b3b6b40c3b8c00e9d95db41af203d28c59f18f10d7bb4",
+      "model_checkpoint_fingerprint": "f8e4faa4fe27f79848755c7b4cec82637a429543ef72dffa3aa11506a86b3546",
       "effective_quant_class": "bf16",
       "hw_sku": "Ascend910_9382",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -77,7 +77,7 @@
     {
       "status": "LOCKED",
       "family": "glm-4.7",
-      "model_checkpoint_fingerprint": "f44971d7c8ed06c00e6b3b6b40c3b8c00e9d95db41af203d28c59f18f10d7bb4",
+      "model_checkpoint_fingerprint": "f8e4faa4fe27f79848755c7b4cec82637a429543ef72dffa3aa11506a86b3546",
       "effective_quant_class": "w8a8+w8a8_dynamic",
       "hw_sku": "Ascend910_9382",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -95,7 +95,7 @@
     {
       "status": "LOCKED",
       "family": "qwen2.5-vl-72b",
-      "model_checkpoint_fingerprint": "3625fe8c7b161372161dc567e94557158093c7413440c55233d6a2b78fc46db7",
+      "model_checkpoint_fingerprint": "e8d39735a3edd3fcad5362009a0f9dbff991b3a56117110fd929e4b28fe17a8b",
       "effective_quant_class": "w8a8",
       "hw_sku": "Ascend910_9382",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -113,7 +113,7 @@
     {
       "status": "LOCKED",
       "family": "qwen3-0.6b",
-      "model_checkpoint_fingerprint": "83af5fd1959f68f0c22e9df9c6a1651c556bcf7e0fa47322c8167d715a48c1fd",
+      "model_checkpoint_fingerprint": "c5b9bdbe0c77be07142567a819d3ccef20b003bc4b82cb17614476758c7c9195",
       "effective_quant_class": "bf16",
       "hw_sku": "Ascend910_9382",
       "stack_pin_and_cann": "v0.34.0rc1@f76408ca+9.3.0.P257",
@@ -131,7 +131,7 @@
     {
       "status": "LOCKED",
       "family": "qwen4-35b-a3b",
-      "model_checkpoint_fingerprint": "9731651a80d4c9f2a1158859ad7de9f227ab76c5e0b24f251c31da3b38955f1a",
+      "model_checkpoint_fingerprint": "d21ac12ccd60a30e40a7a61c1fcf860332018160fb6fdedf1881659340725b47",
       "effective_quant_class": "w8a8_dynamic+w4a8_dynamic+index_bf16",
       "hw_sku": "Ascend910_9382",
       "stack_pin_and_cann": "qwen4-35b-a3b@cd01a021+9.3.0.P253",
@@ -149,7 +149,7 @@
     {
       "status": "LOCKED",
       "family": "qwen4-35b-a3b",
-      "model_checkpoint_fingerprint": "9731651a80d4c9f2a1158859ad7de9f227ab76c5e0b24f251c31da3b38955f1a",
+      "model_checkpoint_fingerprint": "d21ac12ccd60a30e40a7a61c1fcf860332018160fb6fdedf1881659340725b47",
       "effective_quant_class": "w8a8_mxfp8+w4a8_mxfp+index_bf16",
       "hw_sku": "Ascend950DT_9582",
       "stack_pin_and_cann": "qwen4-35b-a3b@cd01a021+9.3.0.P253",
@@ -165,5 +165,5 @@
       "lock_reason": "missing_scoped_clean_and_ood_calibration_evidence"
     }
   ],
-  "payload_sha256": "6f4336f92c66c8df7136003b3ab4d8cdb69bd7fc9b6f12ac232f1999791d9bed"
+  "payload_sha256": "ee6a91d36f908369b13abb50992c7171063e7682948d20afa84269dafc4448d8"
 }

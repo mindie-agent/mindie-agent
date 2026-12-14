@@ -770,7 +770,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
             AbiAttrTemplate("layout_kv", "str"),
             AbiAttrTemplate("return_softmax_lse", "bool"),
         ),
-        notes="vllm-ascend:csrc/torch_binding.cpp#L3441",
+        notes="vllm-ascend@a28bbccfd:csrc/torch_binding.cpp#L3446. LSE is empty when disabled at #L1404.",
     ),
     AbiSignatureTemplate(
         abi_id="dispatch_ffn_combine",
@@ -1146,7 +1146,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
             AbiAttrTemplate("has_cmp_kv", "bool"),
             AbiAttrTemplate("device", "str"),
         ),
-        notes="vllm-ascend:csrc/torch_binding.cpp#L3470",
+        notes="vllm-ascend@a28bbccfd:csrc/torch_binding.cpp#L3475. Returns 1024 int32 schedule words.",
     ),
     AbiSignatureTemplate(
         abi_id="_C_ascend.inplace_partial_rotary_mul",

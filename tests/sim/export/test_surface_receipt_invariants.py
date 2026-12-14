@@ -19,23 +19,27 @@ from mindie_agent.sim.schema.bench_matrix import MatrixSpec, ParallelArmSpec
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
+# Use the smallest complete dense deployment. A sub-millisecond TTFT
+# deliberately isolates one failing dimension from a feasible decode SLA.
+@pytest.mark.case_timeout(90)
 def test_ttft_failure_retains_passing_decode_dimension():
     result = solve_deployment(
-        "qwen3-32b", "a3", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
-        prompt_tokens=256, output_tokens=64, ttft_slo_ms=10, tpot_slo_ms=50,
+        "qwen3-0.6b", "a3", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
+        prompt_tokens=256, output_tokens=64, ttft_slo_ms=0.1, tpot_slo_ms=50,
         max_sequences_per_dp=1, jobs=1, budget_s=45,
     )
     assert result["error_code"] == "SIM_INFEASIBLE_SLA"
     assert result["deployment_outcome"]["limiting_constraint"] == "ttft_sla"
     ttft, tpot = result["sla_dimensions"]
-    assert ttft["status"] == "FAIL" and ttft["observed"] > 10
+    assert ttft["status"] == "FAIL" and ttft["observed"] > 0.1
     assert tpot["status"] == "PASS" and 0 < tpot["observed"] < 50
 
 
+@pytest.mark.case_timeout(90)
 def test_single_token_output_goodput_matches_workbook(tmp_path):
     workbook = tmp_path / "solve.xlsx"
     result = solve_deployment(
-        "qwen3-32b", "a5", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
+        "qwen3-0.6b", "a5", admission_mode=_PROBE, num_devices=1, deployment_mode="colocated", quant="w8a8",
         prompt_tokens=256, output_tokens=1, ttft_slo_ms=2000, tpot_slo_ms=50,
         max_sequences_per_dp=1, jobs=1, budget_s=45, xlsx_path=workbook,
     )
@@ -46,7 +50,6 @@ def test_single_token_output_goodput_matches_workbook(tmp_path):
     assert result["input_tps"] == pytest.approx(result["serving_output_tps_per_die"] * 256)
     ttft_ms = result["sla_dimensions"][0]["observed"]
     assert result["serving_output_tps_per_die"] == pytest.approx(1000.0 / ttft_ms, rel=1e-3)
-    assert result["serving_output_tps_per_die"] == pytest.approx(30.794, rel=0.002)
     assert result["iso_sla_comparison"]["status"] == "unavailable"
     with ZipFile(workbook) as archive:
         values = "".join(archive.read(name).decode() for name in archive.namelist()

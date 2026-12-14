@@ -782,10 +782,11 @@ def mega_moe_model_eligible(ctx: AscendConfigContext) -> bool:
         1024 <= width <= 8192 and width % 512 == 0
         and intermediate is not None and 256 <= intermediate <= 4096 and intermediate % 128 == 0
         and ep_world >= 2 and model.num_experts % ep_world == 0 and 1 <= model.top_k <= 16
-        and (model.quantization is None or model.quantization.lower() in {
-            "w8a8", "w4a8", "w8a8_dynamic", "w4a8_dynamic", "quanttype.w8a8", "quanttype.w4a8",
-            "w8a8_mxfp8", "mxfp8", "w8a8_mxfp", "quanttype.w8a8_mxfp8",
-        })
+        and (model.quantization is None
+             or "mxfp" in model.quantization.lower() or "mx_fp" in model.quantization.lower()
+             or model.quantization.lower() in {
+                 "w8a8", "w4a8", "w8a8_dynamic", "w4a8_dynamic", "quanttype.w8a8", "quanttype.w4a8",
+             })
     )
 
 

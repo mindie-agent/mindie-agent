@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 from pathlib import Path
+from string import Template
 
 import pytest
 from mindie_agent.core.outcome import Deadline, ExitCode
@@ -410,13 +412,155 @@ def test_generated_codex_skill_and_mcp_config_match_compiler_bytes() -> None:
 
 
 @pytest.mark.tier0
+@pytest.mark.parametrize("host", ALL_HOST_IDS)
+def test_routing_skill_requires_an_identified_remote_host(host: str) -> None:
+    skill, = (GENERATED_ROOT / host).rglob("skills/mindie-agent/SKILL.md")
+    guide = skill.read_text(encoding="utf-8")
+    assert "Use local tools for local files" in guide
+    assert "Never guess targets" in guide
+    assert "[user@]host:port[/container][:cwd]" in guide
+    assert "one pinned ref at a time" in guide
+    assert 'refs=["id@REV"]' in guide and "continuation_hint" in guide
+    assert 'intent="reference"' in guide
+    assert 'mode="explore"' in guide
+    assert 'intent="explore"' not in guide
+
+
+@pytest.mark.tier0
 def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None:
-    """P1-13: mindie-optimize SKILL.md passes --lease-file lease.json to profiler capture/pr-ab examples."""
+    """Parse the published commands and keep budget, lease and evidence handoffs consistent."""
+    from mindie_agent.coord.cli import build_coord_parser
+    from mindie_agent.exp.cli import build_parser as build_exp_parser
+    from mindie_agent.profiler.bench.campaign_runner import _run_plan_parser
+    from mindie_agent.profiler.cli.capture import _build_http_capture_parser, build_capture_parser
+    from mindie_agent.profiler.cli.compare import _parser as compare_parser
+    from mindie_agent.profiler.cli.kernels import _parser as kernels_parser
+    from mindie_agent.profiler.cli.main import (
+        _analyze_parser,
+        _correlate_parser,
+        _export_raw_parser,
+        _inventory_parser,
+        _sql_parser,
+    )
+
     src_skill = (REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md").read_text(encoding="utf-8")
+    assert "profiler bench pr-ab" not in src_skill and "pr-ab-submit.json" not in src_skill
+    assert "--pr-ab-file" in src_skill and "mindie-bench-pr-ab/1" in src_skill
     assert "mindie profiler capture --lease-file lease.json" in src_skill
-    assert "sim screen" not in src_skill and "pr-ab-submit.json" not in src_skill
-    assert '--lease-file lease.json --trial-cmd "<cmd>" --out /tmp/pr-ab-result.json' in src_skill
-    assert "--pr-ab-file /tmp/pr-ab-result.json" in src_skill
+    assert "MINDIE_TASK_TARGET" in src_skill and "repeated_sequences" in src_skill
+    assert "sim screen" not in src_skill
+    assert "Sim and Modeler" in src_skill
+    exp_parser = build_exp_parser()
+    coord_parser = build_coord_parser()
+    commands = set()
+    for command in src_skill.split("`")[1::2]:
+        if not command.startswith(("mindie ", "mindie-agent ")):
+            continue
+        argv = shlex.split(Template(command).safe_substitute(
+            slots=2, devices="2,3", seconds=600, runs=5, budget=6000, ratio=1.02,
+            attempt=1, begin_ns=5000, end_ns=8000,
+        ))
+        if argv[1] == "exp":
+            args = exp_parser.parse_args(argv[2:])
+            commands.add(f"task {args.action}" if args.subcommand == "task" else f"exp {args.subcommand}")
+            if args.subcommand == "init":
+                assert (args.min_speedup, args.metric_name, args.unit) == (1.02, "$metric", "$unit")
+            elif args.subcommand == "gate":
+                assert (args.slots, args.duration_seconds, args.exp_id) == (2, 600, "$exp_id")
+            elif args.subcommand == "record":
+                assert (args.evidence_file, args.exp_id) == ("$evidence", "$exp_id")
+            elif args.subcommand == "task" and args.action == "plan":
+                assert (args.top, args.baseline, args.config_key, args.enqueue) == (4, "$source_digest", "$key", False)
+                assert (args.target, args.from_analysis, args.profile) == ("$data_host", "$receipt", None)
+            elif args.subcommand == "task" and args.action == "next":
+                assert (args.max_active, args.plan) == (2, "$plan")
+        elif argv[1] == "lease":
+            args = coord_parser.parse_args(argv[1:])
+            commands.add(f"lease {args.action}")
+            if args.action == "run":
+                assert (args.count, args.timeout) == (2, 600)
+                assert args.devices == "2,3"
+                assert args.command == ["bash", "$launch", "$run_id"]
+        elif argv[1:4] == ["profiler", "bench", "run-plan"]:
+            args = _run_plan_parser().parse_args(argv[4:])
+            assert (args.plan, args.campaign_dir, args.dry_run) == ("$plan_file", "$store", True)
+            commands.add("profiler bench run-plan")
+        elif argv[1:3] == ["profiler", "analyze"]:
+            args = _analyze_parser().parse_args(argv[3:])
+            assert args.group_by == "kernel" and "--hash" in argv
+            assert (args.target, args.root, args.output) == ("$data_host", "$trace", "$report")
+            if args.decode_requests:
+                assert args.skip_db_pmu
+                assert args.decode_requests == "$timings" and not args.auto_step and not args.window
+                commands.add("profiler analyze decode")
+            elif args.auto_step:
+                assert not args.full_range and not args.window
+                commands.add("profiler analyze auto")
+            elif args.window:
+                assert not args.full_range and args.unit == "ns" and args.window == ["5000:8000"]
+                commands.add("profiler analyze window")
+            else:
+                assert args.full_range
+                commands.add("profiler analyze")
+        elif argv[1:3] == ["profiler", "advisor"]:
+            args = _analyze_parser(command="advisor").parse_args(argv[3:])
+            assert (args.target, args.root, args.output) == ("$data_host", "$trace", "$advice")
+            assert args.unit == "ns" and args.window == ["5000:8000"]
+            commands.add("profiler advisor")
+        elif argv[1:3] == ["profiler", "correlate"]:
+            args = _correlate_parser().parse_args(argv[3:])
+            assert (args.target, args.root, args.output) == ("$data_host", "$trace", "$calls")
+            assert args.unit == "ns" and args.window == "5000:8000" and args.kernel_name == "$kernel"
+            commands.add("profiler correlate")
+        elif argv[1:3] == ["profiler", "sql"]:
+            args = _sql_parser().parse_args(argv[3:])
+            assert (args.target, args.db, args.query, args.output) == ("$data_host", "$db", "$query", "$rows")
+            commands.add("profiler sql")
+        elif argv[1:3] == ["profiler", "export-raw"]:
+            args = _export_raw_parser().parse_args(argv[3:])
+            assert (args.target, args.root, args.db_only, args.cpu_only) == ("$cpu_host", "$raw", True, True)
+            commands.add("profiler export-raw")
+        elif argv[1:4] == ["profiler", "capture", "http"]:
+            args = _build_http_capture_parser().parse_args(argv[4:])
+            assert (args.endpoint, args.receipt) == ("$url", "$control")
+            assert args.max_iterations == (12 if args.action == "start" else None)
+            commands.add(f"capture {args.action}")
+        elif argv[1] == "profiler" and argv[2] in {"inventory", "kernels", "compare"}:
+            parser = {"inventory": _inventory_parser, "kernels": kernels_parser, "compare": compare_parser}[argv[2]]
+            args = parser().parse_args(argv[3:])
+            assert args.target == "$data_host"
+            if argv[2] == "compare":
+                assert args.output == "$comparison"
+                if args.request_kind:
+                    assert args.positional_reports == ["$log_a", "$log_b"] and args.request_kind == "$kind"
+                    commands.add("profiler compare client")
+                else:
+                    assert args.diff_mode == "strict"
+                    commands.add("profiler compare reports")
+            elif argv[2] == "inventory":
+                if args.request_kind:
+                    assert not args.phases and (args.root, args.request_kind) == ("$requests", "$kind")
+                    commands.add("profiler inventory client")
+                else:
+                    assert args.phases and args.root == "$trace" and args.decode_requests == "$timings"
+                    commands.add("profiler inventory phases")
+            else:
+                assert args.root == (["$trace"] if argv[2] == "kernels" else "$trace")
+            commands.add(f"profiler {argv[2]}")
+        else:
+            assert argv[1:3] == ["profiler", "capture"]
+            args = build_capture_parser().parse_args(argv[3:])
+            assert args.lease_file == "lease.json" and args.command == ["--", "$replay"]
+    assert {
+        "exp propose", "exp gate", "exp record", "exp verify", "exp status",
+        "task add", "task claim", "task renew", "task submit", "task recover", "task list", "task requeue",
+        "lease acquire", "lease run", "lease release", "task plan", "task next", "profiler analyze",
+        "profiler analyze window", "profiler analyze auto", "profiler inventory", "profiler kernels", "profiler compare",
+        "profiler analyze decode", "capture start", "capture stop", "profiler export-raw",
+        "profiler inventory client", "profiler inventory phases", "exp init",
+        "profiler compare client", "profiler compare reports",
+        "profiler advisor", "profiler correlate", "profiler sql", "profiler bench run-plan",
+    } <= commands
     # Ensure compiled copy across all 8 hosts stays in sync with source skill.
     for hid in ALL_HOST_IDS:
         matches = list((GENERATED_ROOT / hid).rglob("mindie-optimize/SKILL.md"))

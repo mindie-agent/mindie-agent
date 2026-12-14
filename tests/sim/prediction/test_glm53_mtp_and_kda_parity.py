@@ -134,6 +134,8 @@ def test_quant_policy_emits_glm53_draft_ports_with_bf16_eh_proj_and_indexer() ->
         assert all(method == "dense" for method in k31_draft_methods.values())
 
 
+# Compiles and evaluates 16L A5 MXFP8 MegaMoe3+MTP3+SP (~16s local / >30s under A3 farm concurrency).
+@pytest.mark.case_timeout(90)
 def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None:
     case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
@@ -158,7 +160,7 @@ def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
 
-    ops_by_id = {op.op_id: op for op in inv.graphs[0]}
+    ops_by_id = {op.op_id: op for op in inv.logical_graphs[0]}
     _, kernels = result.physical_plan.kernels_by_rank[0]
     by_name = {kernel.occurrence_key[-1]: kernel for kernel in kernels}
     _assert_no_elementwise_generic(kernels)
@@ -271,7 +273,7 @@ def test_glm53_a3_w8a8_mtp3_quantized_draft_and_non_recoverssm_kda_scatter_updat
     assert by_name["draft0.features"].abi_binding.aclnn_symbol == symbols.Matmul
 
     # Non-RecoverSSM speculative decode emits ScatterUpdate (aclnnInplaceIndexCopy) after every KDA RecurrentKda.
-    kda_writes = [op for op in inv.graphs[0] if op.op_id.endswith(".recurrent_write_output")]
+    kda_writes = [op for op in inv.logical_graphs[0] if op.op_id.endswith(".recurrent_write_output")]
     assert len(kda_writes) == _EXPECTED_TARGET_KDA_LAYERS_16
     sample = kda_writes[0]
     assert sample.execution.lowering.native_kind.value.value == "ScatterUpdate"
@@ -319,10 +321,16 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
     req_ag = StepRequest("decode", 1, _PROMPT_4K, _ALLGATHER_BATCH, scope="model", admission_mode=_PROBE)
     spine_ag = CanonicalOriginSpine(allgather_mxfp8)
     inv_ag = spine_ag.resolve_invocation(req_ag, environment=spine_ag.resolve_environment(req_ag))
-    scale_gather_mxfp8 = next(op for op in inv_ag.graphs[0] if op.op_id == "s0.l3.moe_scale_gather")
-    assert scale_gather_mxfp8.ports.input_shape.value == (_ALLGATHER_BATCH, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK)
-    assert scale_gather_mxfp8.ports.output_shape.value == (_ALLGATHER_LOCAL_ROWS, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK)
-    assert scale_gather_mxfp8.local_shape == (_ALLGATHER_LOCAL_ROWS, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK)
+    scale_gather_mxfp8 = next(op for op in inv_ag.logical_graphs[0] if op.op_id == "s0.l3.moe_scale_gather")
+    assert scale_gather_mxfp8.ports.tensor_inputs[0].shape.value == (
+        _ALLGATHER_BATCH, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK,
+    )
+    assert scale_gather_mxfp8.ports.tensor_outputs[0].shape.value == (
+        _ALLGATHER_LOCAL_ROWS, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK,
+    )
+    assert scale_gather_mxfp8.logical_outputs[0].shape == (
+        _ALLGATHER_LOCAL_ROWS, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK,
+    )
 
     case_w8a8 = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
@@ -338,11 +346,13 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
     allgather_w8a8 = replace(case_w8a8, runtime=replace(case_w8a8.runtime, moe_recipe="allgather"))
     spine_w8 = CanonicalOriginSpine(allgather_w8a8)
     inv_w8 = spine_w8.resolve_invocation(req_ag, environment=spine_w8.resolve_environment(req_ag))
-    scale_gather_w8a8 = next(op for op in inv_w8.graphs[0] if op.op_id == "s0.l3.moe_scale_gather")
-    assert scale_gather_w8a8.ports.input_shape.value == (_ALLGATHER_BATCH,)
-    assert scale_gather_w8a8.ports.output_shape.value == (_ALLGATHER_LOCAL_ROWS,)
+    scale_gather_w8a8 = next(op for op in inv_w8.logical_graphs[0] if op.op_id == "s0.l3.moe_scale_gather")
+    assert scale_gather_w8a8.ports.tensor_inputs[0].shape.value == (_ALLGATHER_BATCH,)
+    assert scale_gather_w8a8.ports.tensor_outputs[0].shape.value == (_ALLGATHER_LOCAL_ROWS,)
 
 
+# Compiles and evaluates 16L/8L A5 MXFP8 RecoverSSM+MTP/DSpark (~28s local / >30s under A3 farm concurrency).
+@pytest.mark.case_timeout(90)
 @pytest.mark.parametrize(
     ("model_id", "spec_method", "layers"),
     [
@@ -375,7 +385,7 @@ def test_recoverssm_verify_and_commit_launch_order_on_glm53_and_k31(
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
 
-    ops_by_id = {op.op_id: op for op in inv.graphs[0]}
+    ops_by_id = {op.op_id: op for op in inv.logical_graphs[0]}
     _, kernels = result.physical_plan.kernels_by_rank[0]
     by_name = {kernel.occurrence_key[-1]: kernel for kernel in kernels}
     names = [kernel.occurrence_key[-1] for kernel in kernels]

@@ -53,7 +53,7 @@ from ..compare.compare_evidence import auto_window_basis
 from ..sources.assets import MAX_JSON_INPUT_BYTES
 from ..sources.capture_bundle import read_capture_evidence
 from ..sources.events import ProfilerError, ProfilerUsageError
-from .main import write_json_report
+from .main import add_analysis_target, write_json_report
 
 
 def _json_object(path: str) -> dict:
@@ -72,11 +72,19 @@ def _json_object(path: str) -> dict:
 def _parser() -> argparse.ArgumentParser:
     parser = AgentArgumentParser(
         prog="mindie profiler compare",
-        description="Compare profiling summaries (mindie-profile-summary/1) or two roots with separate step and scene files.",
+        description="Compare profiling summaries, two profile roots or client request JSONL logs.",
         allow_abbrev=False,
     )
     parser.add_argument("positional_reports", nargs="*", metavar="REPORT",
-                        help="optional positional <baseline.json> <candidate.json>")
+                        help="reports or, with --request-kind, two JSONL files or directories containing requests.jsonl")
+    parser.add_argument("--request-kind", metavar="KIND",
+                        help="compare timed client requests by stable key and prompt hash, retaining output drift")
+    parser.add_argument("--guard-kind", metavar="KIND",
+                        help="separate untimed checks from both request logs")
+    parser.add_argument("--guard-logs", nargs=2, metavar=("BASE_JSONL", "CAND_JSONL"),
+                        help="read --guard-kind exclusively from two separate baseline and candidate logs")
+    parser.add_argument("--guard-reference", metavar="JSONL",
+                        help="labelled guard records with key, prompt_sha256 and answer")
     for side, short in (("baseline", "base"), ("candidate", "cand")):
         source = parser.add_mutually_exclusive_group(required=False)
         source.add_argument(
@@ -115,6 +123,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--diff-mode", choices=("strict", "quick"), default="strict",
                         help="quick mode permits missing binding and input-identity evidence")
     parser.add_argument("--output", help="atomically write comparison JSON")
+    add_analysis_target(parser)
     return parser
 
 
@@ -133,8 +142,12 @@ def _input_evidence(args: argparse.Namespace, side: str, report: dict) -> dict[s
 
     summary = vars(args)[f"{side}_summary"]
     root = vars(args)[f"{side}_root"]
-    identity = report.get("source_identity") if isinstance(report.get("source_identity"), dict) else {}
-    sources = identity.get("sources") if isinstance(identity.get("sources"), list) else []
+    identity = report.get("source_identity")
+    if not isinstance(identity, dict):
+        identity = {}
+    sources = identity.get("sources")
+    if not isinstance(sources, list):
+        sources = []
     return {
         "kind": "summary" if summary else "root",
         "summary": _file_ref(summary),
@@ -192,7 +205,7 @@ def _selected_scope(sources: Sequence[RankSource], tp: int | None, dp: int | Non
             replica = rank.replica if rank.replica is not None else 0
             replicas.setdefault(replica, []).append(rank.local_rank)
             rank_ids.setdefault(str(replica), []).append(rank.rank_id)
-    complete = bool(replicas) and sum(map(len, replicas.values())) == len(sources) and all(
+    complete = tp is not None and bool(replicas) and sum(map(len, replicas.values())) == len(sources) and all(
         sorted(members) == list(range(tp)) for members in replicas.values()
     )
     return {"complete_replicas": sorted(replicas) if complete else [],
@@ -283,10 +296,53 @@ def _read_side(args: argparse.Namespace, side: str) -> dict:
     return report
 
 
+def _compare_requests(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from ..compare.client_requests import compare_client_requests
+    from ..sources.request_timings import client_log_path
+
+    if len(args.positional_reports) != 2:
+        raise ProfilerUsageError("Supply two positional client JSONL files or directories containing requests.jsonl "
+                                 "with --request-kind")
+    request_options = {
+        "positional_reports", "request_kind", "guard_kind", "guard_logs", "guard_reference", "output", "target",
+    }
+    if any(value != parser.get_default(name) for name, value in vars(args).items() if name not in request_options):
+        raise ProfilerUsageError("Do not combine --request-kind with device profile comparison options")
+    if args.guard_reference is not None and args.guard_kind is None:
+        raise ProfilerUsageError("--guard-reference requires --guard-kind")
+    baseline, candidate = (client_log_path(path) for path in args.positional_reports)
+    reference = Path(args.guard_reference).expanduser() if args.guard_reference is not None else None
+    guards = None
+    if args.guard_logs is not None:
+        if args.guard_kind is None:
+            raise ProfilerUsageError("--guard-logs requires --guard-kind")
+        guards = (Path(args.guard_logs[0]).expanduser(), Path(args.guard_logs[1]).expanduser())
+        if len({path.resolve() for path in (baseline, candidate, *guards)}) != 4:
+            raise ProfilerUsageError("--guard-logs requires distinct baseline, candidate and guard logs")
+    if args.output and Path(args.output).expanduser().resolve() in {
+        path.resolve() for path in (baseline, candidate, reference, *(guards or ())) if path is not None
+    }:
+        raise ProfilerUsageError("Use an --output distinct from the logs and guard reference")
+    result = compare_client_requests(baseline, candidate, args.request_kind, args.guard_kind, reference, guards)
+    if args.output:
+        write_json_report(result, args.output)
+        emit_raw_json({"output": args.output, **{k: v for k, v in result.items() if k not in {"baseline", "candidate"}}})
+    else:
+        emit_raw_json(result, indent=2)
+    return int(ExitCode.OK if result["matched_load"] else ExitCode.DOMAIN_GATE_3)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
     positional = list(args.positional_reports or ())
     try:
+        if args.target != "local":
+            raise ProfilerUsageError("Use mindie-agent profiler compare to route to a data host")
+        if args.request_kind is not None:
+            return _compare_requests(parser, args)
+        if args.guard_kind is not None or args.guard_logs is not None or args.guard_reference is not None:
+            raise ProfilerUsageError("Use --guard-kind, --guard-logs and --guard-reference only with --request-kind")
         if len(positional) > 2:
             raise ProfilerUsageError("at most two positional reports are accepted")
         for side, value in zip(("baseline", "candidate")[:len(positional)], positional, strict=True):
@@ -350,6 +406,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             receipt = {"output": args.output, "status": result["status"]}
             if first_reason is not None:
                 receipt["first_reason"] = first_reason
+            observed = result["observed_quantities"]
+            if all(row["device_window_basis"] == "request_overlap" for row in observed.values()):
+                receipt["primary_interval_ms"] = {
+                    side: row["device_window_span_ms"] for side, row in observed.items()
+                }
             emit_raw_json(receipt)
         else:
             emit_raw_json(result, indent=2)

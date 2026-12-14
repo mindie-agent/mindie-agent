@@ -237,7 +237,7 @@ def test_step_conservation_at_half_nanosecond(symmetric_tp4):
     work = ResourceWorkTerms(aicpu_ms=0.0002295)
     matrix = next(kernel for _, kernels in step_plan.kernels_by_rank for kernel in kernels
                   if isinstance(kernel.spec, MatrixKernelSpec))
-    op = replace(matrix, spec=MatrixKernelSpec(), declared_work=work, capture_mode="eager",
+    op = replace(matrix, spec=MatrixKernelSpec(), capture_mode="eager",
                  data_deps=(), control_deps=(), input_ports=(), output_ports=())
     plan = _plan(step_plan.hardware_env, op)
     lower = _lower(work, "AICPU")

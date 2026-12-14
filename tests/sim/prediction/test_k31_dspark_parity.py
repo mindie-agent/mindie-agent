@@ -14,19 +14,23 @@ from __future__ import annotations
 
 import os
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import fields, replace
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.catalog.draft_geometry import native_draft_layer_plans
-from mindie_agent.sim.catalog.ops import gemm_op, vector_op
+from mindie_agent.sim.catalog.ops import _gemm_logical, _vector_logical
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.graph_rewrite import (
+    AffineLogicalRankRewrite,
+    prepare_affine_ports_logical,
+)
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, _speculative
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import SealedStackState
 from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR, SpeculativeExecutionPolicy
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import (
     ControlEdgeRecord,
     OpPortContract,
@@ -35,7 +39,9 @@ from mindie_agent.sim.ir.op_contracts import (
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.draft_builders import rewrite_mla_draft_body_prolog
+from mindie_agent.sim.prediction.frontend.draft_builders import (
+    rewrite_mla_draft_body_prolog_logical,
+)
 from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
     MARKOV_ARGMAX_ABI,
     MARKOV_ARGMAX_KERNEL,
@@ -43,15 +49,17 @@ from mindie_agent.sim.prediction.frontend.dspark_draft_builders import (
     MARKOV_MASKED_FILL_KERNEL,
     MARKOV_NE_ABI,
     MARKOV_NE_KERNEL,
-    build_markov_sampling_ops,
-    build_prolog_head_adjustment_ops,
+    build_markov_sampling_logical,
+    build_prolog_head_adjustment_logical,
     markov_sampling_abis_sealed,
 )
 from mindie_agent.sim.prediction.frontend.iteration import _configured_spec_k
+from mindie_agent.sim.prediction.values.typed import LoweringValue, produced_values_logical
+from mindie_agent.sim.prediction.values.uses import producer_input_values_logical
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model_types import DraftSpec
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from mindie_agent.sim.stacks.vllm_ascend.speculative import (
     attach_default_speculative_companion,
@@ -161,7 +169,7 @@ def test_spine_flat_slab_and_iteration_spec_k_use_typed_policies():
     base = _k31_case(_A5, quant="w4a8_mxfp", kv_cache_dtype="fp8_e4m3", enable_force_eplb=False)
     flat_runtime = replace(
         base.runtime,
-        metadata=replace_declarations(base.runtime.metadata, {"kv_pool_storage": "flat_slab"}),
+        execution_overrides=replace(base.runtime.execution_overrides, kv_pool_storage="flat_slab"),
     )
     flat_case = replace(base, runtime=flat_runtime)
     spine = CanonicalOriginSpine(flat_case)
@@ -370,15 +378,33 @@ def test_draft_geometry_does_not_copy_target_mla_output_gate_onto_dspark():
     assert all(plan.mla_output_gate for plan in mtp_plans)
 
 
+def _prepare_affine_logical(nodes: tuple[LogicalOpNode, ...]) -> AffineLogicalRankRewrite:
+    by_id = {node.op_id: node for node in nodes}
+    values = {node.op_id: produced_values_logical(node) for node in nodes}
+    edges = {
+        node.op_id: (tuple(d for d in node.data_deps if d not in node.control_deps), node.control_deps)
+        for node in nodes
+    }
+
+    def _bind(
+        node: LogicalOpNode,
+        deps: tuple[str, ...],
+        vals: Mapping[str, tuple[LoweringValue, ...]],
+        _by_id: Mapping[str, LogicalOpNode],
+    ) -> tuple[LoweringValue, ...]:
+        return producer_input_values_logical(replace(node, data_deps=deps), vals)
+
+    return prepare_affine_ports_logical(nodes, 0, by_id, values, edges, _bind, frozenset(), {})
+
+
 def test_markov_sampling_ops_emit_typed_vector_ssa_and_bind_masked_fill():
-    logits = vector_op(
+    logits = _vector_logical(
         op_id="draft0.markov_bias_0", deps=(), stage=0, layer=-1, requests=("req0",),
-        elements=_MARKOV_ROWS * _MARKOV_VOCAB, ops_per_element=1, dtype="bf16",
-        family="elementwise", phase="draft", recipe="markov_bias",
-        shape=Slot.of((_MARKOV_ROWS, _MARKOV_VOCAB)),
+        shape=(_MARKOV_ROWS, _MARKOV_VOCAB), dtype="bf16",
+        family="elementwise", phase="draft",
     )
-    ne_op, fill_op, argmax_op = build_markov_sampling_ops(
-        logits_op=logits, step_index=0, prefix="draft0.",
+    ne_op, fill_op, argmax_op = build_markov_sampling_logical(
+        logits_node=logits, step_index=0, prefix="draft0.",
         rows=_MARKOV_ROWS, vocab_size=_MARKOV_VOCAB, dtype="bf16",
         stage=0, requests=("req0",), phase="draft",
     )
@@ -438,38 +464,36 @@ def test_rewrite_mla_draft_body_prolog_preserves_scale_cache_controls_and_exits(
     common = {"stage": 0, "layer": 0, "requests": ("req0",), "phase": "draft"}
     prefix = "draft0.s0.l0"
 
-    ext_gate = vector_op(
-        op_id="draft0.ext_gate", deps=(), elements=rows * draft.hidden_size,
-        ops_per_element=0, dtype="bf16", family="elementwise", recipe="ext_gate",
-        shape=Slot.of((rows, draft.hidden_size)), stage=0, layer=-1, requests=("req0",), phase="draft",
+    ext_gate = _vector_logical(
+        op_id="draft0.ext_gate", deps=(), shape=(rows, draft.hidden_size),
+        dtype="bf16", family="elementwise", stage=0, layer=-1, requests=("req0",), phase="draft",
     )
-    norm1 = vector_op(
-        op_id=f"{prefix}.norm1", deps=(ext_gate.op_id,), elements=rows * draft.hidden_size,
-        ops_per_element=5, dtype="bf16", family="rmsnorm", recipe="rmsnorm",
-        shape=Slot.of((rows, draft.hidden_size)), **common,
+    norm1 = _vector_logical(
+        op_id=f"{prefix}.norm1", deps=(ext_gate.op_id,), shape=(rows, draft.hidden_size),
+        dtype="bf16", family="rmsnorm", **common,
     )
-    qkv_a = gemm_op(
+    qkv_a = _gemm_logical(
         op_id=f"{prefix}.qkv_a", deps=(norm1.op_id,), m=rows,
         n=plan.q_lora_rank + plan.kv_lora_rank + plan.qk_rope_head_dim, k=draft.hidden_size,
-        quant=draft_model.quant.value, category="mla", family="gemm", recipe="qkv_a",
+        quant=draft_model.quant.value, category="mla", family="gemm",
         ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId(ext_gate.op_id)),))),
         **common,
     )
-    q_absorb = gemm_op(
+    q_absorb = _gemm_logical(
         op_id=f"{prefix}.q_absorb", deps=(qkv_a.op_id,), m=rows,
         n=_LOCAL_HEADS_TP4 * plan.kv_lora_rank, k=plan.q_lora_rank,
-        quant=draft_model.quant.value, category="mla", family="gemm", recipe="q_absorb", **common,
+        quant=draft_model.quant.value, category="mla", family="gemm", **common,
     )
-    rotary = vector_op(
-        op_id=f"{prefix}.rotary", deps=(qkv_a.op_id,), elements=rows * _LOCAL_HEADS_TP4 * plan.qk_rope_head_dim,
-        ops_per_element=6, dtype="bf16", family="elementwise", recipe="rotary",
-        shape=Slot.of((rows, _LOCAL_HEADS_TP4, plan.qk_rope_head_dim)), **common,
+    rotary = _vector_logical(
+        op_id=f"{prefix}.rotary", deps=(qkv_a.op_id,),
+        shape=(rows, _LOCAL_HEADS_TP4, plan.qk_rope_head_dim),
+        dtype="bf16", family="elementwise", **common,
     )
     scale_geom = TensorGeometry(PortName("scale_cache"), Slot.of(DTypeCode.FP16), Slot.of((rows, 1)))
-    kv_store = vector_op(
-        op_id=f"{prefix}.kv_store", deps=(rotary.op_id,), elements=rows * (plan.kv_lora_rank + plan.qk_rope_head_dim),
-        ops_per_element=0, dtype="bf16", family="kv_compress_epilog", recipe="kv_store",
-        shape=Slot.of((rows, plan.kv_lora_rank + plan.qk_rope_head_dim)),
+    kv_store = _vector_logical(
+        op_id=f"{prefix}.kv_store", deps=(rotary.op_id,),
+        shape=(rows, plan.kv_lora_rank + plan.qk_rope_head_dim),
+        dtype="bf16", family="kv_compress_epilog",
         returns=("scale_cache",),
         ports=OpPortContract(
             tensor_outputs=(scale_geom,),
@@ -478,25 +502,22 @@ def test_rewrite_mla_draft_body_prolog_preserves_scale_cache_controls_and_exits(
         ),
         **common,
     )
-    attn = vector_op(
+    attn = _vector_logical(
         op_id=f"{prefix}.latent_attention0", deps=(q_absorb.op_id, rotary.op_id, kv_store.op_id),
-        elements=rows * _LOCAL_HEADS_TP4 * plan.kv_lora_rank, ops_per_element=1, dtype="bf16",
-        family="attention", recipe="latent_attention0",
-        shape=Slot.of((rows, _LOCAL_HEADS_TP4, plan.kv_lora_rank)),
+        shape=(rows, _LOCAL_HEADS_TP4, plan.kv_lora_rank), dtype="bf16", family="attention",
         ports=OpPortContract(
             input_bindings=Slot.of((PortBindingRecord(NodeId(kv_store.op_id), PortName("scale_cache")),)),
             control_edges=Slot.of((ControlEdgeRecord(NodeId(kv_store.op_id)),)),
         ),
         **common,
     )
-    observer = vector_op(
-        op_id=f"{prefix}.after_kv", deps=(attn.op_id,), elements=rows * draft.hidden_size,
-        ops_per_element=1, dtype="bf16", family="elementwise", recipe="after_kv",
-        shape=Slot.of((rows, draft.hidden_size)),
+    observer = _vector_logical(
+        op_id=f"{prefix}.after_kv", deps=(attn.op_id,), shape=(rows, draft.hidden_size),
+        dtype="bf16", family="elementwise",
         ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId(kv_store.op_id)),))),
         **common,
     )
-    rewritten = rewrite_mla_draft_body_prolog(
+    rewritten = rewrite_mla_draft_body_prolog_logical(
         (ext_gate, norm1, qkv_a, q_absorb, rotary, kv_store, attn, observer),
         model=draft_model, runtime=spine.case.runtime, mode="draft",
         machine=spine.case.machine, target_model=target,
@@ -505,7 +526,7 @@ def test_rewrite_mla_draft_body_prolog_preserves_scale_cache_controls_and_exits(
     prolog = by_id[f"{prefix}.mla_prolog_v3"]
     assert prolog.ports.published_call_output == Slot.of(PortName("kv_published"))
     assert prolog.ports.component_exit == Slot.of(True)
-    assert "scale_cache" in prolog.returns
+    assert any(out.name == "scale_cache" for out in prolog.logical_outputs)
     assert any(geom.port == PortName("scale_cache") for geom in prolog.ports.tensor_outputs)
     assert prolog.ports.control_edges == Slot.of((ControlEdgeRecord(NodeId(ext_gate.op_id)),))
 
@@ -528,21 +549,30 @@ def test_rewrite_mla_draft_body_prolog_preserves_scale_cache_controls_and_exits(
             ports=replace(
                 prolog.ports,
                 tensor_outputs=(
-                    TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((test_rows, plan.q_lora_rank + plan.kv_lora_rank + plan.qk_rope_head_dim))),
-                    TensorGeometry(PortName("query_out"), Slot.of(DTypeCode.BF16), Slot.of((test_rows, _PADDED_HEADS_TP4, _KV_LORA_RANK))),
-                    TensorGeometry(PortName("query_rope_out"), Slot.of(DTypeCode.BF16), Slot.of((test_rows, _PADDED_HEADS_TP4, _QK_ROPE_DIM))),
+                    TensorGeometry(
+                        PortName("output"), Slot.of(DTypeCode.BF16),
+                        Slot.of((test_rows, plan.q_lora_rank + plan.kv_lora_rank + plan.qk_rope_head_dim)),
+                    ),
+                    TensorGeometry(
+                        PortName("query_out"), Slot.of(DTypeCode.BF16),
+                        Slot.of((test_rows, _PADDED_HEADS_TP4, _KV_LORA_RANK)),
+                    ),
+                    TensorGeometry(
+                        PortName("query_rope_out"), Slot.of(DTypeCode.BF16),
+                        Slot.of((test_rows, _PADDED_HEADS_TP4, _QK_ROPE_DIM)),
+                    ),
                 ),
             ),
         )
-        head_ops, _, _ = build_prolog_head_adjustment_ops(
+        head_ops, _, _ = build_prolog_head_adjustment_logical(
             layer_prefix=prefix, prolog_id=src.op_id, rows=test_rows,
             prepared_heads=_PADDED_HEADS_TP4, local_heads=_LOCAL_HEADS_TP4,
             kv_lora_rank=_KV_LORA_RANK, qk_rope_head_dim=_QK_ROPE_DIM,
             dtype="bf16", staging_scatter=True, layer_common=common,
         )
-        assert all(op.family == "view" and op.ports.affine_realizations for op in head_ops)
-        prepared = _rank_inputs(RankOps(0, (src, *head_ops)))
-        slice_transfers = [t for t in prepared.affine.transfers.values() if t.kind == "Slice"]
+        assert all(op.semantic_kind == "view" and op.ports.affine_realizations for op in head_ops)
+        affine = _prepare_affine_logical((src, *head_ops))
+        slice_transfers = [t for t in affine.transfers.values() if t.kind == "Slice"]
         assert len(slice_transfers) == expected_slices
 
 

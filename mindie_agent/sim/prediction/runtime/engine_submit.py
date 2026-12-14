@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, runtime_checkable
 
+from mindie_agent.sim.ir.leaf_program import StageRole
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.device_input import MemoryAccessSpec
 
@@ -36,7 +37,7 @@ from ._engine_hbm_bus import (
     _task_needs_hbm_bus_split,
 )
 from .accel_runtime import NativeRuntime
-from .contracts import OccurrenceKey, _SubmitObservation
+from .contracts import EngineObserver, OccurrenceKey, _SubmitObservation
 from .engine_types import (
     _EMPTY_METADATA,
     Event,
@@ -52,6 +53,7 @@ from .engine_types import (
     _SubmissionOptions,
     _Task,
 )
+from .execution_trace import ExecutionRecorder
 from .l2_residency import (
     AdmissionMemoryView,
     _access_plan,
@@ -65,6 +67,7 @@ from .l2_residency import (
 from .memory_physics import (
     CACHE_POLICY_DISABLE,
     CACHE_POLICY_LAST_USE,
+    CACHE_POLICY_STREAMING,
     AddressRun,
     BoundAccess,
     BurstTurnRule,
@@ -194,6 +197,7 @@ class _SubmissionRuntime(NativeRuntime, _HbmTaskRuntime, ProgramRuntime, Protoco
 
 
 class _EngineSubmitMixin(RuntimeState):
+    _wave_recorder: Slot[EngineObserver]
     now: float
     uid: str
     _sequence: int
@@ -228,6 +232,9 @@ class _EngineSubmitMixin(RuntimeState):
         if TYPE_CHECKING:
             assert isinstance(self, _SubmissionRuntime)
         after = options.get("after", ())
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
+        if wave_rec is not None and isinstance(wave_rec, ExecutionRecorder) and not isinstance(after, Event):
+            after = tuple(after)
         release = options.get("release")
         owner = options.get("owner", "")
         on_complete = options.get("on_complete")
@@ -278,7 +285,6 @@ class _EngineSubmitMixin(RuntimeState):
         waiting_count = (1 if pending_one is not None
                          else (0 if pending is None else len(pending)))
         deliv_tuple = _coalesce_deliveries(deliveries) if deliveries else ()
-        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         task = _Task(
             event, prepared.demand.copy() if prepared.demand else {},
             prepared.demand,
@@ -340,6 +346,9 @@ class _EngineSubmitMixin(RuntimeState):
                 (pending_one.sequence,) if pending_one is not None
                 else (tuple(p.sequence for p in pending) if pending is not None else ())
             )
+            if isinstance(wave_rec, ExecutionRecorder):
+                origin = options.get("execution_origin") or StageRole.WORK
+                wave_rec.bind(task, after, origin)
             occurrence_details: _SubmitObservation = {
                 "aliases": (owner,) if owner else (),
                 "predecessors": preds,
@@ -532,6 +541,9 @@ class _EngineSubmitMixin(RuntimeState):
                 (pending_one.sequence,) if pending_one is not None
                 else (tuple(p.sequence for p in pending) if pending is not None else ())
             )
+            if isinstance(wave_rec, ExecutionRecorder):
+                wave_rec.bind(task, after, StageRole.LAUNCH)
+                wave_rec.start_boundary(launch, obs)
             wave_rec.on_submit(
                 seq_launch, name,
                 aliases=(owner,) if owner else (),
@@ -564,7 +576,10 @@ class _EngineSubmitMixin(RuntimeState):
         """Create an already-completed causal boundary at ``self.now``."""
         self._sequence += 1
         now = self.now
-        return Event(self._sequence, name, time=Slot.of(now), started=Slot.of(now), runtime_uid=self.uid)
+        event = Event(self._sequence, name, time=Slot.of(now), started=Slot.of(now), runtime_uid=self.uid)
+        if self._wave_recorder.present and isinstance(self._wave_recorder.value, ExecutionRecorder):
+            self._wave_recorder.value.publish(event)
+        return event
 
     def future(self, name: str) -> Event:
         """A completion handle for a lazily generated finite program."""
@@ -593,11 +608,14 @@ class _EngineSubmitMixin(RuntimeState):
         """
         if not isinstance(task, Event):
             raise ExecutionError("start_boundary_requires_event")
+        recorder = self._wave_recorder.value if self._wave_recorder.present else None
         label = name or task.name + ":started"
         if task.started is not None:
             self._sequence += 1
             event = Event(self._sequence, label, time=Slot.of(task.started),
                           started=Slot.of(task.started), runtime_uid=self.uid)
+            if isinstance(recorder, ExecutionRecorder):
+                recorder.start_boundary(task, event)
             return event
         t_obj = self._tasks.get(task.sequence)
         if t_obj is None:
@@ -606,6 +624,8 @@ class _EngineSubmitMixin(RuntimeState):
         event = Event(self._sequence, label, runtime_uid=self.uid)
         self._promises[event.sequence] = event
         self._start_waiters.setdefault(task.sequence, []).append(event)
+        if isinstance(recorder, ExecutionRecorder):
+            recorder.start_boundary(task, event)
         return event
 
     def resolve(self, event: Event) -> None:
@@ -613,6 +633,9 @@ class _EngineSubmitMixin(RuntimeState):
             assert isinstance(self, _SubmissionRuntime)
         del self._promises[event.sequence]
         event.time = self.now
+        recorder = self._wave_recorder.value if self._wave_recorder.present else None
+        if isinstance(recorder, ExecutionRecorder):
+            recorder.publish(event)
         ledger_state = self.state_ledger.value if self.state_ledger.present else None
         saved_waiters = (
             tuple(event._waiters)
@@ -626,7 +649,10 @@ class _EngineSubmitMixin(RuntimeState):
         if callbacks:
             event._callbacks = ()
             for callback in callbacks:
-                callback(event)
+                if isinstance(recorder, ExecutionRecorder):
+                    recorder.invoke(callback, event)
+                else:
+                    callback(event)
         if (ledger_state is not None
                 and (ledger_state._event_commits or ledger_state._causal_stack)):
             ledger_state._propagate_to_waiters(
@@ -649,7 +675,10 @@ class _EngineSubmitMixin(RuntimeState):
         if TYPE_CHECKING:
             assert isinstance(self, _SubmissionRuntime)
         if event.time is not None:
-            callback(event)
+            if self._wave_recorder.present and isinstance(self._wave_recorder.value, ExecutionRecorder):
+                self._wave_recorder.value.invoke(callback, event)
+            else:
+                callback(event)
             return
         task = self._tasks.get(event.sequence)
         if task is not None:
@@ -788,7 +817,8 @@ class _EngineSubmitMixin(RuntimeState):
 
             key = pat.reuse_key.value if pat.reuse_key.present else None
             identity = None
-            cacheable = key is not None and pat_aligned > 0 and pat.cache_policy != CACHE_POLICY_DISABLE
+            cacheable = (key is not None and pat_aligned > 0
+                         and pat.cache_policy not in (CACHE_POLICY_DISABLE, CACHE_POLICY_STREAMING))
             if key is not None and cacheable and key.die == pat.die and pat.direction == "read":
                 identity = memory_state, key.die, key.backing_allocation, key.tensor_version
             fills = self._inflight_l2_fills
@@ -1070,7 +1100,9 @@ def _rebind_access(
         l2_bytes_per_ms=l2, pipe_row_id=pipe_row, l2_row_id=l2_row, burst_rules=rules,
         nominal_pipe_bytes_per_ms=Slot.of(nominal), commit=commit,
     )
-    return replace(rebound, copy_units=bound.copy_units, caps=bound.caps) if bound.copy_units or bound.caps else rebound
+    return replace(
+        rebound, copy_units=bound.copy_units, caps=bound.caps, stage_limits=bound.stage_limits,
+    ) if bound.copy_units or bound.caps or bound.stage_limits else rebound
 
 
 def _writeback_service_bytes(cov: SectorCoverage, payload_amt: int, spec: Slot[MemoryAccessSpec], burst_rules: Sequence[BurstTurnRule]) -> float:

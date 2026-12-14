@@ -8,4 +8,4 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-'CI governance gates for `mindie_agent/sim/` (AG001..AG020, magic numbers, template provenance).'
+'CI governance gates for `mindie_agent/sim/` (AG001..AG020, magic numbers, operator provenance).'

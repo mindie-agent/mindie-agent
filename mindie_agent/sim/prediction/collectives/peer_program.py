@@ -15,9 +15,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias, TypedDict
 
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.band_plan import BandCollectivePlan
 from mindie_agent.sim.prediction.collectives.direct_peer import (
@@ -26,12 +26,15 @@ from mindie_agent.sim.prediction.collectives.direct_peer import (
     validate_direct_peer_options,
     validate_rail_id,
 )
-from mindie_agent.sim.prediction.collectives.protocol import MS_PER_S
+from mindie_agent.sim.prediction.collectives.protocol import MS_PER_S, _resolve_matched_hop_caps
 from mindie_agent.sim.prediction.collectives.ring_pairwise import (
+    _P2P_FAMILIES,
     CollectivePlanOptions,
     PairwiseCollective,
     PairwiseGroup,
     PairwisePlan,
+    _canonical_collective_family,
+    _CollectiveOp,
     _joint_complete,
     _ready_by_rank,
 )
@@ -49,14 +52,13 @@ from mindie_agent.sim.prediction.runtime.engine_types import (
 )
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
 
-from .plans import collective_family
 from .transport import (
     DEFAULT_MAX_PHYSICAL_CHUNKS,
     TransportOptions,
     _routing_topology,
 )
+from .waves import collective_family
 
 if TYPE_CHECKING:
     from ..engine import Engine
@@ -94,38 +96,26 @@ SOURCES: tuple[SourceRef, ...] = (
     ),
 )
 
-_P2P_FAMILIES = frozenset({
-    "p2p", "pp_p2p", "p2p_send_recv", "hcom_send", "hcom_send_", "hcom_receive_",
-    "hcom_recv_", "hcclsend", "hcclrecv", "hcclsendrecv",
-    "send_recv", "cache_transfer", "state_publish", "state_transfer",
-})
-_COLLECTIVE_ALIASES = MappingProxyType({
-    "all_reduce": "allreduce",
-    "hcclallreduce": "allreduce",
-    "all_gather": "allgather",
-    "hcclallgather": "allgather",
-    "reducescatter": "reduce_scatter",
-    "hcclreducescatter": "reduce_scatter",
-    "all_to_all": "alltoall",
-    "hcclalltoall": "alltoall",
-    "all_to_all_v": "alltoallv",
-    "hcclalltoallv": "alltoallv",
-})
-
-
-def _resolve_direct_peer_collective(op: OpSpec | None) -> str:
+def _resolve_direct_peer_collective(op: _CollectiveOp | None) -> str:
     """Resolve the direct-peer collective kind and its P2P aliases."""
-    if not isinstance(op, OpSpec):
+    if op is None:
         return "alltoall"
-    lowering = op.execution.lowering
-    native = lowering.native_kind
     family = collective_family(op).strip().lower()
-    if family in _P2P_FAMILIES or (native.present and native.value.value.strip().lower() in _P2P_FAMILIES):
+    if family in _P2P_FAMILIES:
         return "p2p"
-    symbol = lowering.aclnn_symbol
-    if symbol.present and symbol.value.value.strip().lower() in _P2P_FAMILIES:
+    if isinstance(op, PhysicalKernelOp):
+        abi = op.abi_binding
+        if abi.aclnn_symbol.strip().lower() in _P2P_FAMILIES or abi.implementation_id.strip().lower() in _P2P_FAMILIES:
+            return "p2p"
+        canonical = _canonical_collective_family(family)
+        return canonical if canonical else "alltoall"
+    lowering = op.execution.lowering
+    if lowering.native_kind.present and lowering.native_kind.value.value.strip().lower() in _P2P_FAMILIES:
         return "p2p"
-    return _COLLECTIVE_ALIASES.get(family, family or "alltoall")
+    if lowering.aclnn_symbol.present and lowering.aclnn_symbol.value.value.strip().lower() in _P2P_FAMILIES:
+        return "p2p"
+    canonical = _canonical_collective_family(family)
+    return canonical if canonical else "alltoall"
 
 def _resolve_hop_service_caps(
     topology: _CollectiveTopology,
@@ -140,7 +130,7 @@ def _resolve_hop_service_caps(
 ) -> list[dict[str, float]]:
     """Resolve per-hop service rate caps without mutating physical link ceilings."""
     if not hops:
-        return [{} for _ in hops]
+        return []
     route_entries = (
         topology.route(source, destination, rail_id=rail_id)
         if rail_id is not None else topology.route(source, destination)
@@ -150,24 +140,10 @@ def _resolve_hop_service_caps(
     for hop_index, hop in enumerate(hops):
         if hop_index >= len(route_entries):
             raise ModelingError(f"direct_peer_route_hop_missing:{source}:{destination}:{hop_index}")
-        link_name = route_entries[hop_index][0]
-        svc_rate, flow_cap = topology.matched_hop_service_rate_bytes_per_ms(
-            link_name,
-            collective=collective,
-            group=group_ranks,
-            algorithm=algorithm,
-            scope=scope,
-        )
-        eff_rate = float(svc_rate or 0.0)
-        if flow_cap is not None and float(flow_cap) > 0.0:
-            eff_rate = min(eff_rate, float(flow_cap)) if eff_rate > 0.0 else float(flow_cap)
-        hop_caps: dict[str, float] = {}
-        if eff_rate > 0.0:
-            for res_name in hop.demand:
-                if ":switch:" in str(res_name) or str(res_name).startswith("switch:"):
-                    continue
-                hop_caps[str(res_name)] = eff_rate
-        caps_list.append(hop_caps)
+        caps_list.append(_resolve_matched_hop_caps(
+            topology, hop.demand, route_entries[hop_index][0],
+            collective=collective, group_ranks=group_ranks, algorithm=algorithm, scope=scope,
+        ))
     return caps_list
 
 
@@ -422,7 +398,7 @@ class DirectPeerCollective(PairwiseCollective):
             check_max_inflight=True,
         )
 
-    def resolve_transport(self, op: OpSpec | None = None) -> TransportOptions:
+    def resolve_transport(self, op: _CollectiveOp | None = None) -> TransportOptions:
         return TransportOptions.from_mapping({
             "chunk_bytes": _nullable_json(self.chunk_bytes),
             "hop_startup_us": self.hop_startup_us,
@@ -465,47 +441,7 @@ class DirectPeerCollective(PairwiseCollective):
             minimum_ms=context.minimum_ms,
         )
 
-    @property
-    def plan_options(self) -> CollectivePlanOptions:
-        # The frozen wire options carry integer chunk sizes and finite limits.
-        # Fractional chunks and an unlimited bound use the resolved contract.
-        if self.max_physical_chunks is None or (
-            self.chunk_bytes is not None and self.chunk_bytes != int(self.chunk_bytes)
-        ):
-            return {"transport": self.resolve_transport()}
-        result: CollectivePlanOptions = {"max_inflight_per_rank": self.max_inflight_per_rank}
-        if self.chunk_bytes is not None:
-            result["chunk_bytes"] = int(self.chunk_bytes)
-        if self.hop_startup_us:
-            result["hop_startup_us"] = self.hop_startup_us
-        if self.receive_capacity_bytes_per_peer is not None:
-            result["receive_capacity_bytes_per_peer"] = (
-                self.receive_capacity_bytes_per_peer)
-        if self.receive_buffer_id is not None:
-            result["receive_buffer_id"] = self.receive_buffer_id
-        if self.rail_id is not None:
-            result["rail_id"] = self.rail_id
-        result["max_physical_chunks"] = self.max_physical_chunks
-        return result
-
-    def transport_unknowns(self) -> dict[str, str]:
-        unknowns = {}
-        if self.max_inflight_per_rank is None:
-            unknowns["finite_vendor_peer_window"] = (
-                "not_declared; topology-derived remote-peer bound used")
-        if self.chunk_bytes is None:
-            unknowns["transfer_chunk_bytes"] = (
-                "not_declared; one peer message per hop")
-        if not self.hop_startup_us:
-            unknowns["protocol_startup_us"] = (
-                "not_declared; no startup gate submitted")
-        if self.receive_capacity_bytes_per_peer is None:
-            unknowns["receive_capacity_bytes_per_peer"] = (
-                "not_declared; no finite receive credit")
-        return unknowns
-
-    def accounting_description(self, accounting: CommunicationWork) -> _DirectPeerAccounting:
-        report = accounting.to_dict()
+    def _optional_wire_fields(self) -> _DirectPeerAccountingOptions:
         options: _DirectPeerAccountingOptions = {}
         if self.chunk_bytes is not None:
             options["chunk_bytes"] = self.chunk_bytes
@@ -517,9 +453,49 @@ class DirectPeerCollective(PairwiseCollective):
             options["receive_buffer_id"] = self.receive_buffer_id
         if self.rail_id is not None:
             options["rail_id"] = self.rail_id
+        return options
+
+    @property
+    def plan_options(self) -> CollectivePlanOptions:
+        # The frozen wire options carry integer chunk sizes and finite limits.
+        # Fractional chunks and an unlimited bound use the resolved contract.
+        if self.max_physical_chunks is None or (
+            self.chunk_bytes is not None and self.chunk_bytes != int(self.chunk_bytes)
+        ):
+            return {"transport": self.resolve_transport()}
+        result: CollectivePlanOptions = {
+            "max_inflight_per_rank": self.max_inflight_per_rank,
+            "max_physical_chunks": self.max_physical_chunks,
+        }
+        if self.chunk_bytes is not None:
+            result["chunk_bytes"] = int(self.chunk_bytes)
+        if self.hop_startup_us:
+            result["hop_startup_us"] = self.hop_startup_us
+        if self.receive_capacity_bytes_per_peer is not None:
+            result["receive_capacity_bytes_per_peer"] = self.receive_capacity_bytes_per_peer
+        if self.receive_buffer_id is not None:
+            result["receive_buffer_id"] = self.receive_buffer_id
+        if self.rail_id is not None:
+            result["rail_id"] = self.rail_id
+        return result
+
+    def transport_unknowns(self) -> dict[str, str]:
+        unknowns = {}
+        if self.max_inflight_per_rank is None:
+            unknowns["finite_vendor_peer_window"] = "not_declared; topology-derived remote-peer bound used"
+        if self.chunk_bytes is None:
+            unknowns["transfer_chunk_bytes"] = "not_declared; one peer message per hop"
+        if not self.hop_startup_us:
+            unknowns["protocol_startup_us"] = "not_declared; no startup gate submitted"
+        if self.receive_capacity_bytes_per_peer is None:
+            unknowns["receive_capacity_bytes_per_peer"] = "not_declared; no finite receive credit"
+        return unknowns
+
+    def accounting_description(self, accounting: CommunicationWork) -> _DirectPeerAccounting:
+        report = accounting.to_dict()
         return {
             **report,
-            **options,
+            **self._optional_wire_fields(),
             "setup_ms": 0.0,
             "unused_serial_round_estimate_ms": report["setup_ms"],
             "latency_model": (

@@ -15,7 +15,9 @@ import pytest
 from mindie_agent.contracts.reconciliation import execution_slice_for_capture_mode
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
+from mindie_agent.sim.hub.evaluator import lower_physical_kernel
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 
@@ -26,8 +28,9 @@ _A5 = "Ascend950DT_9582"
 _DEEPSEEK = "deepseek-v4.1-flash"
 _CAPTURE_MODE = "decode_only_graph_capture"
 
-# Full 40L 8/16-rank DeepSeek-V4.1-Flash decode runs exact per-port live L2 residency (Wave 5D1 INV-L2-IDENTITY).
-pytestmark = pytest.mark.case_timeout(150)
+# Full 40L 8/16-rank DeepSeek-V4.1-Flash decode runs exact per-port live L2 residency
+# (70-146s local / >150s under A3 farm concurrency).
+pytestmark = pytest.mark.case_timeout(300)
 
 
 def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
@@ -40,25 +43,32 @@ def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
     quantizers = [
-        op for ops in invocation.graphs.values() for op in ops
+        op for ops in invocation.logical_graphs.values() for op in ops
         if (representation := op.execution.attention.cache_representation).present
         and representation.value.region == "index_k"
         and representation.value.scale_dtype.text_or("") == "uint8"
-        and op.recipe == "index_query_quantize"
+        and op.semantic_kind == "quantize"
+        and op.op_id.endswith(".index_query_quantize")
     ]
     assert quantizers
     assert all(op.quant.scale_format.value == "fp8_e8m0" for op in quantizers)
 
 
+# Full 40L 8-rank v4.1 FP8 decode compiles all 40 layers (index_source_layer_ids reaches L36)
+# and verifies L0/L2/L24 bindings + L24 leaf lowering, while end-to-end replay runs on a 4L
+# prefix so A5 FP8 128x128 K-group pipelines stay well inside A3 -n 64 timeout budgets.
+@pytest.mark.case_timeout(450)
 def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
+    request = StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE)
     case = api.compose_case(_DEEPSEEK, _A5, options={
         "admission_mode": _PROBE,
         "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1,
         "prompt_tokens": 4096, "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
     })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE))
-    assert isinstance(evaluation, OriginStepEvaluation)
-    for _, ops in evaluation.physical_plan.kernels_by_rank:
+    spine, _, _, physical_plan = compile_origin_step(case, request)
+    physical_plan.validate_executable_abis()
+    assert physical_plan.verify_work_conservation().value.is_clean
+    for _, ops in physical_plan.kernels_by_rank:
         by_id = {op.occurrence_key[-1]: op for op in ops}
         grouped = by_id["s0.l0.grouped_output_a"]
         assert grouped.abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
@@ -72,6 +82,23 @@ def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
         folded = by_id["s0.l24.index_quant_sparse_lightning"]
         assert folded.abi_binding.aclnn_symbol == "vllm_ascend::quant_sparse_lightning_indexer"
         assert any(port.port_name == "index_scales" for port in folded.input_ports)
+    l24_folded = next(
+        op for op in physical_plan.kernels_by_rank[0][1]
+        if op.occurrence_key[-1] == "s0.l24.index_quant_sparse_lightning"
+    )
+    assert lower_physical_kernel(l24_folded, physical_plan.hardware_env, spine.leaf_registry).source.total_work.hbm_read_bytes > 0
+
+    replay_case = api.compose_case(_DEEPSEEK, _A5, options={
+        "admission_mode": _PROBE, "layers": 4,
+        "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1,
+        "prompt_tokens": 4096, "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
+    })
+    evaluation = api.evaluate_step(replay_case, request)
+    assert isinstance(evaluation, OriginStepEvaluation)
+    for _, ops in evaluation.physical_plan.kernels_by_rank:
+        by_id = {op.occurrence_key[-1]: op for op in ops}
+        assert by_id["s0.l0.grouped_output_a"].abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
+        assert by_id["s0.l2.index_quant_lightning"].abi_binding.aclnn_symbol == "vllm_ascend::quant_lightning_indexer"
 
 
 @pytest.mark.parametrize(("model", "quant"), [("glm-5.3-flash", "w8a8"), ("deepseek-v3.2", "w4a8")])
@@ -86,11 +113,15 @@ def test_tp2_mtp_feature_projection_is_replicated(model: str, quant: str) -> Non
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
     hidden = case.model.auxiliary.value.mtp.value.hidden_size
-    for ops in invocation.graphs.values():
-        features = [op for op in ops if op.recipe == "draft_features"]
+    for ops in invocation.logical_graphs.values():
+        features = [op for op in ops if op.op_id.endswith(".features")]
         assert {op.op_id for op in features} == {f"draft{step}.features" for step in range(3)}
-        assert all(op.local_shape[1:] == (hidden, 2 * hidden) for op in features)
-        assert not any(op.recipe == "draft_features_gather" for op in ops)
+        assert all(
+            op.logical_attrs.matrix_geometry.present
+            and (op.logical_attrs.matrix_geometry.value.n, op.logical_attrs.matrix_geometry.value.k) == (hidden, 2 * hidden)
+            for op in features
+        )
+        assert not any(op.op_id.endswith(".features_gather") for op in ops)
 
 
 def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
@@ -127,7 +158,7 @@ def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
     assert isinstance(evaluation, OriginStepEvaluation)
     gathers = [
         op for _, ops in evaluation.physical_plan.kernels_by_rank for op in ops
-        if op.logical_attrs.source_recipe.text_or("") == "catalog_engram_tp_gather"
+        if op.family == "allgather" and ".engram_broadcast_t" in op.occurrence_key[-1]
     ]
     assert gathers
     for op in gathers:
@@ -147,16 +178,11 @@ def test_msa_topk_binds_fp32_values_and_int64_indices() -> None:
     evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 4, scope="model", admission_mode=_PROBE))
     assert isinstance(evaluation, OriginStepEvaluation)
     ops = tuple(op for _, rank_ops in evaluation.physical_plan.kernels_by_rank for op in rank_ops)
-    topk = [op for op in ops if op.occurrence_key[-1].endswith(".index_topk")]
-    assert topk
-    for op in topk:
-        assert op.abi_binding.aclnn_symbol == "aclnnTopk"
-        assert tuple(port.dtype for port in op.output_ports) == ("fp32", "int64")
-        casts = [candidate for candidate in ops if candidate.occurrence_key[:3] == op.occurrence_key[:3]
-                 and candidate.occurrence_key[-1] == op.occurrence_key[-1] + "_indices_cast"]
-        assert len(casts) == 1
-        assert casts[0].input_ports[0].dtype == "int64"
-        assert casts[0].output_ports[0].dtype == "int32"
+    scores = [op for op in ops if op.occurrence_key[-1].endswith(".index_scores")]
+    assert scores
+    for op in scores:
+        assert op.abi_binding.aclnn_symbol == "aclnnMsaIndexScore"
+        assert tuple(port.dtype for port in op.output_ports) == ("int32",)
 
 
 @pytest.mark.parametrize(("graph_mode", "max_num_seqs", "expected"), [

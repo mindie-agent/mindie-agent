@@ -14,6 +14,8 @@ inherits_from:
 - unit-ascend-hccl-notify-wait-timeout-and-hccn-link-triage-sop
 provenance:
   evidence_refs:
+  - https://www.hiascend.com/doc_center/source/zh/canncommercial/850/commlib/hixlug/llmcdv2_42_23.html
+  - https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC2/apiref/envvar/envref_07_0083.html
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/compilation/hccl_comm_group_construction_pitfalls.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/compilation/hccl_buffsize_too_small.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/compilation/moe_dispatch_combine_hccl_buffsize.md
@@ -24,7 +26,7 @@ provenance:
   source_digest: d6c40aa1ba022f59bcc69f94a43215e9f01f4bdb22fe4627a493db48c4376def
   source_locator: https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/compilation/hccl_comm_group_construction_pitfalls.md
   source_type: curated_repo
-revision: 4
+revision: 5
 schema: mindie-graded-unit/1
 status: active
 supersedes: []
@@ -68,10 +70,9 @@ triggers:
    - Audit total HBM footprint across TP + DP + EP + PP communicators before raising `HCCL_BUFFSIZE` (e.g., `512`–`768 MB` for wide EP):
      $$\text{Total HCCL HBM} \approx N_{\text{active\_comms}} \times 2 \times \text{HCCL\_BUFFSIZE}$$
 
-### Step 3: Tune RoCE RDMA Retransmission Budget for PD-Disaggregated KV Transfer
+### Step 3. Check the RoCE retry budget for PD KV transfer
 
-1. **Why PD KV-Cache Transfers Timeout Under Micro-Burst Congestion**:
-   - In Prefill-Decode (PD) disaggregated serving (`LLMDataDist` / `Mooncake` / `NIXL` over HCCL RoCE), concurrent multi-layer KV block pulls across P-instances and D-instances create RoCE PFC pause frames and transient packet drops.
-   - Hardware RoCE retransmission timeout per attempt is $4.096\,\mu\text{s} \times 2^{\text{HCCL\_RDMA\_TIMEOUT}}$, repeated `HCCL_RDMA_RETRY_CNT` times. If the budget is too small, RoCE tears down the QP with `link error / cqe error` during transient congestion.
-2. **Production PD RoCE Tuning**:
-   - Set `export HCCL_RDMA_TIMEOUT=20` ($\approx 4.29\text{ s}$ base backoff ceiling) and `export HCCL_RDMA_RETRY_CNT=7` across both Prefill and Decode nodes, and verify DSCP/PFC lossless queue priority (`HCCL_RDMA_TC` / `HCCL_RDMA_SL`) matches the ToR switch QoS profile.
+1. Confirm which transport handles the KV payload. Apply these settings only to a path that uses the HCCL RDMA controls. Check the supported ranges in the installed CANN release for the device.
+2. Let `t = HCCL_RDMA_TIMEOUT` and `r = HCCL_RDMA_RETRY_CNT`. The configured minimum interval is `4.096e-6 × 2^t` seconds. The nominal budget for the initial attempt and all retries is `(r + 1) × 4.096e-6 × 2^t` seconds. Actual timing depends on network conditions.
+3. For CANN 8.5 LLM-DataDist, derive `t = ceil(log2(T × 1e6 / ((r + 1) × 4.096)))` for a positive KV pull timeout `T` in seconds. With `T = 1` and `r = 7`, `t = 15` gives about 1.074 s across eight attempts. With `t = 20`, one interval alone is about 4.295 s.
+4. Compare the effective P and D settings, queue delays and link counters with the observed failure time. Match `HCCL_RDMA_TC` and `HCCL_RDMA_SL` to the fabric QoS policy. Test fault detection as well as transient congestion because larger retry budgets delay detection of persistent faults.

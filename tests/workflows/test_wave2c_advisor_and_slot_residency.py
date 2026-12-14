@@ -26,8 +26,8 @@ from mindie_agent.integrations.sim_adapter import (
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.optimization.codesign import _min_emitted_decode_tokens_per_seq
 from mindie_agent.sim.prediction.capacity import Memory
+from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
 from mindie_agent.sim.public.workflow_efficiency import (
@@ -145,12 +145,14 @@ def test_residency_resolves_catalog_mtp_acceptance_for_workspace() -> None:
     assert Memory(accepted).workspace_tokens == 2
 
 
-def test_codesign_uses_mtp_acceptance_for_decode_tpot() -> None:
+def test_decode_tpot_separates_verify_width_and_accepted_tokens() -> None:
     case = parse_case(compose_case(
         "deepseek-v3", "Ascend910_9392", layers=1, mtp_proposal_tokens=1, mtp_acceptance_length=1.5,
     ))
     unknown = replace(case, runtime=replace(case.runtime, mtp_acceptance_length=EMPTY_SLOT))
-    step = StepRequest("decode", tokens=2, context=64, scope="model")
-
-    assert _min_emitted_decode_tokens_per_seq(case, step) == 1.5
-    assert _min_emitted_decode_tokens_per_seq(unknown, step) == 1.0
+    assert _resolve_speculative_tokens(
+        case, output_budget=8, tokens_per_seq=2, emitted_tokens_per_seq=None,
+    ) == (2, 1.5)
+    assert _resolve_speculative_tokens(
+        unknown, output_budget=8, tokens_per_seq=2, emitted_tokens_per_seq=None,
+    ) == (2, None)

@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import csv
 import json
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from mindie_agent.cli.main import main
+from mindie_agent.core.sqlite import open_database
+from mindie_agent.profiler import inventory_phases
+from mindie_agent.profiler.sources.sources_db_schema import _PMU_BUDGET_MIN
 
 FIXTURES = Path(__file__).parent / "fixtures" / "trace_structure"
 
@@ -104,6 +108,88 @@ def test_ascend_speculative_auto_selects_backbone(capsys):
     assert len(report["window_accounting"]) == 1
     assert report["window_accounting"][0]["window_start_ns"] == report["model_structure"]["forwards"][-1]["start_ns"]
     assert report["window_accounting"][0]["window_end_ns"] == report["model_structure"]["forwards"][-1]["end_ns"]
+
+
+def test_markerless_db_uses_its_own_forward_geometry(tmp_path, capsys):
+    path = FIXTURES / "speculative" / "kernel_details.csv"
+    db = tmp_path / "msprof_rank0.db"
+    with closing(open_database(db)) as con, path.open() as rows, con:
+        con.executescript("""
+            CREATE TABLE STRING_IDS(id INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE TASK_PMU_INFO(globalTaskId INTEGER, name INTEGER, value REAL);
+            CREATE TABLE TASK(globalTaskId, startNs, endNs, deviceId, streamId, taskId, modelId, contextId, taskType);
+            CREATE TABLE COMPUTE_TASK_INFO(
+                globalTaskId, name, opType, taskType, inputShapes, inputDataTypes, inputFormats,
+                outputShapes, outputDataTypes, outputFormats, waitNs
+            );
+        """)
+        fields = ("Name", "Type", "Accelerator Core", "Input Shapes", "Input Data Types", "Input Formats",
+                  "Output Shapes", "Output Data Types", "Output Formats")
+        for ordinal, row in enumerate(csv.DictReader(rows), 1):
+            start = int(Decimal(row["Start Time(us)"]) * 1000)
+            end = start + int(Decimal(row["Duration(us)"]) * 1000)
+            ids = [ordinal * len(fields) + i for i in range(len(fields))]
+            con.executemany("INSERT INTO STRING_IDS VALUES (?,?)",
+                            [(key, row[field].strip('"')) for key, field in zip(ids, fields, strict=True)])
+            con.execute("INSERT INTO TASK VALUES (?,?,?,?,?,?,?,?,?)",
+                        (ordinal, start, end, 0, row["Stream ID"], row["Task ID"], row["Model ID"], 0, ids[2]))
+            con.execute("INSERT INTO COMPUTE_TASK_INFO VALUES (?,?,?,?,?,?,?,?,?,?,?)", (ordinal, *ids, 0))
+        # Counters on an unselected draft exceed the budget for a measured window.
+        con.execute("INSERT INTO STRING_IDS VALUES (0, 'aic_total_cycles')")
+        con.executemany("INSERT INTO TASK_PMU_INFO VALUES (1, 0, ?)",
+                        ((idx,) for idx in range(_PMU_BUDGET_MIN + 1)))
+    (tmp_path / "step_trace_time.csv").write_text("Step,Stage(us),start_us\n4,10,1000\n")
+    # Discover workload phases without querying even an oversized PMU table.
+    overview = inventory_phases(db)
+    rank, = overview["ranks"]
+    assert rank["count"] == 2 and rank["basis"] == "inferred_primary_forward"
+    interval, = rank["intervals"]
+    assert interval["lm_head_rows"] == [10] and interval["load"] == "stable"
+    assert interval["workload"] == "unknown" and not interval["steady_decode_candidate"]
+    c7 = tmp_path / "report.json"
+    receipt = _analyze(db, capsys, "--target", "local", "--auto-step", "--max-rows", "256",
+                       "--hash", "--output", str(c7))
+    actual = json.loads(c7.read_bytes())
+    expected = _analyze(path, capsys, "--auto-step", "--full-report")
+    assert actual["components"] == expected["components"] == receipt["components"]
+    assert actual["step_source"] == receipt["window"]["step_source"] == "inferred_forwards"
+    assert receipt["window"]["selection_basis"] == "measured_forward"
+    assert receipt["window"]["clipped_event_count"] == 0
+    assert receipt["window"]["steady_reason"] == "no_explicit_step_samples"
+    assert receipt["steady_steps"] == []
+    preview = receipt["primary_forward_preview"]
+    # Both draft projections in this capture precede the first backbone.
+    assert [row["lm_head_rows"] for row in actual["model_structure"]["forwards"]] == [5, 5, 10, 10]
+    assert [row["lm_head_rows"] for row in preview] == [10, 10]
+    assert all(row["draft_lm_head_rows"] == [] for row in preview)
+    assert [[row["start_ns"], row["end_ns"]] for row in preview] == [
+        [row["start_ns"], row["end_ns"]] for row in expected["model_structure"]["forwards"]
+        if row["component"] == "backbone"
+    ]
+    assert len(actual["window_accounting"]) == 1
+    selected = actual["window_accounting"][0]
+    assert [selected["window_start_ns"], selected["window_end_ns"]] == [preview[-1]["start_ns"], preview[-1]["end_ns"]]
+    assert selected["source"]["kind"] == "db"
+    assert main(["profiler", "analyze", "--root", str(db), "--full-range", "--max-rows", "256"]) != 0
+    error = capsys.readouterr()
+    assert "PMU" in error.out + error.err and "exceeded" in error.out + error.err
+
+
+def test_unnamed_intervals_report_boundary_clipping(tmp_path, capsys):
+    path = FIXTURES / "speculative" / "kernel_details.csv"
+    with path.open() as handle:
+        rows = list(csv.DictReader(handle))
+    start = int(Decimal(rows[0]["Start Time(us)"]) * 1000)
+    middle = start + int(Decimal(rows[0]["Duration(us)"]) * 500)
+    end = int((Decimal(rows[-1]["Start Time(us)"]) + Decimal(rows[-1]["Duration(us)"])) * 1000)
+    c7 = tmp_path / "split.json"
+    receipt = _analyze(path, capsys, "--unit", "ns", "--window", f"{start}:{middle}",
+                       "--window", f"{middle}:{end}", "--output", str(c7))
+    report = json.loads(c7.read_bytes())
+    assert [item["clipped_event_count"] for item in report["window_accounting"]] == [1, 1]
+    assert receipt["steady_steps"] == []
+    assert receipt["window"]["selection_basis"] == "explicit_time_window"
+    assert receipt["window"]["clipped_event_count"] == 2
 
 
 def test_markerless_hybrid_detects_all_thirteen_layers(tmp_path, capsys):

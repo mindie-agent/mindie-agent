@@ -19,6 +19,7 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, SharedKvParams
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import (
     AttentionExecutionOptions,
     AttentionIndexGeometry,
@@ -26,6 +27,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
 )
 from mindie_agent.sim.ir.op_execution_contracts import NativeAttentionContract
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import lookup_or
 from mindie_agent.sim.prediction.operators.sharedkv.leaf import SCFA_IMPLEMENTATION
 from mindie_agent.sim.schema.common import ModelingError
 
@@ -36,7 +38,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
 
@@ -48,16 +49,15 @@ if TYPE_CHECKING:
         def options(self) -> Mapping[str, JsonValue]: ...
 
 IMPLEMENTATION = SCFA_IMPLEMENTATION
+OWNER_SCHEDULE = "metadata_cost_balanced"
 
 
-RECIPE = IMPLEMENTATION
-
-
-def lower_op(
-    op: OpSpec, *, selection: _SharedKvSelection, view: RequestView, plan: LayerPlan,
+def lower_op_logical(
+    node: LogicalOpNode, *, selection: _SharedKvSelection, view: RequestView, plan: LayerPlan,
     views: Sequence[RequestView], heads: int, parallel: ParallelSpec, model: ModelSpec,
     quant: QuantSpec,
-) -> OpSpec:
+) -> LogicalOpNode:
+    """Bind shared-KV SCFA native attention contracts directly onto ``LogicalOpNode``."""
     if any(cache_format(model, region).group_size
            or cache_format(model, region).dtype != quant.kv_dtype
            for region in ("window", "compressed_kv")):
@@ -70,7 +70,7 @@ def lower_op(
     for key, value in declarations:
         if key not in options or options[key] != value:
             raise ModelingError("sharedkv_scfa_explicit_declaration_required:" + key)
-    policy = options.get("scratch_policy", "offchip")
+    policy = lookup_or(options, "scratch_policy", "offchip")
     scratch_policy: Literal["offchip", "resident"]
     match policy:
         case "offchip":
@@ -98,14 +98,15 @@ def lower_op(
             shared_batch_size=1, scratch_policy=scratch_policy, cmp_ratio=plan.compress_ratio,
         )),
     )
-    attention = op.execution.attention
+    attention = node.execution.attention
     return replace(
-        op, recipe=RECIPE, source_boundary="kernel",
+        node,
+        source_boundary="kernel",
         execution=replace(
-            op.execution,
+            node.execution,
             attention=replace(
                 attention,
-                attention_contract=Slot.of(NativeAttentionContract(SymbolName(RECIPE), geometry)),
+                attention_contract=Slot.of(NativeAttentionContract(SymbolName(IMPLEMENTATION), geometry)),
                 heads=Slot.of(heads), head_dim=Slot.of(plan.head_dim),
                 query_rows=Slot.of(view.q_len), context_rows=Slot.of(view.context),
                 compress_ratio=Slot.of(plan.compress_ratio), sel_topk=Slot.of(plan.index_topk),
@@ -115,9 +116,11 @@ def lower_op(
                     logical_heads=Slot.of(heads), head_dim=Slot.of(plan.head_dim),
                     top_k=Slot.of(plan.index_topk), key_block_size=Slot.of(1),
                 )),
-                attention_execution=Slot.of(AttentionExecutionOptions(cache_policy=Slot.of(op_enums.parse_cache_policy(str(policy))))),
+                attention_execution=Slot.of(AttentionExecutionOptions(
+                    cache_policy=Slot.of(op_enums.parse_cache_policy(str(policy))),
+                )),
             ),
-            lowering=replace(op.execution.lowering, selection=Slot.of(NativeSelection(
+            lowering=replace(node.execution.lowering, selection=Slot.of(NativeSelection(
                 selector_label="sharedkv_attention", implementation=selection.name,
                 selection_evidence="prefill_SCFA_with_nonempty_compressed_index_tensor",
             ))),
@@ -125,4 +128,4 @@ def lower_op(
     )
 
 
-OWNER_SCHEDULE = "metadata_cost_balanced"
+_lower_op_logical = lower_op_logical

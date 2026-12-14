@@ -23,9 +23,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, runtime_checkable
 
+from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.runtime.contracts import Event
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import IterationWork
 
 from .accesses import StateAccess, _accesses_from_ops, _unique_accesses
 from .policy import _OffloadExecution
@@ -99,9 +99,9 @@ def _batches(execution: _OffloadExecution) -> _Batches:
 
 def _batch(execution: _OffloadExecution, work: Hashable) -> _Batch:
     batches = _batches(execution)
-    # IterationWork is slotted. Its plan is weak-referenceable and the graph
-    # releases the explicit per-invocation scope after the last access.
-    anchor = work.plan if isinstance(work, IterationWork) else work
+    # LogicalIterationWork is slotted; its plan is weak-referenceable and
+    # releases the per-invocation scope when dropped.
+    anchor = work.plan if isinstance(work, LogicalIterationWork) else work
     key = id(work)
     entry = batches.get(key)
     if entry is not None and entry[0]() is anchor:
@@ -125,7 +125,9 @@ def _access_registry(execution: _OffloadExecution, work: Hashable) -> _Issued:
     return _batch(execution, work).issued
 
 
-def _accesses_for_work(execution: _OffloadExecution, work: IterationWork) -> tuple[StateAccess, ...]:
+def _accesses_for_work(
+    execution: _OffloadExecution, work: LogicalIterationWork,
+) -> tuple[StateAccess, ...]:
     batch = _batch(execution, work)
     if batch.accesses is None:
         batch.accesses = _accesses_from_ops(work)

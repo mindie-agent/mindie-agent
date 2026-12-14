@@ -18,8 +18,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from threading import local
 from types import MappingProxyType
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
+from mindie_agent.contracts.ir.hardware import MAX_HBM_RW_ALPHA
+from mindie_agent.sim.ir.hbm import hbm_linear_alpha, hbm_row_times
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import MemoryAccessSpec
@@ -69,14 +71,15 @@ HBM_DIR_READ = 0
 HBM_DIR_WRITE = 1
 VALID_COPY_PIPES = frozenset({"mte2_aic", "mte2_aiv", "mte3", "fixpipe"})
 VALID_VISIBILITY_SCOPES = frozenset({"owner", "die", "device", "host"})
-CachePolicy = Literal["normal", "last_use", "disable", "persistent"]
+CachePolicy = Literal["normal", "last_use", "disable", "persistent", "streaming"]
 _L2_CACHE_DISABLE: CachePolicy = "disable"
 CACHE_POLICY_NORMAL: CachePolicy = "normal"
 CACHE_POLICY_LAST_USE: CachePolicy = "last_use"
 CACHE_POLICY_DISABLE: CachePolicy = _L2_CACHE_DISABLE
 CACHE_POLICY_PERSISTENT: CachePolicy = "persistent"
+CACHE_POLICY_STREAMING: CachePolicy = "streaming"
 VALID_CACHE_POLICIES: frozenset[CachePolicy] = frozenset({
-    CACHE_POLICY_NORMAL, CACHE_POLICY_LAST_USE, CACHE_POLICY_DISABLE, CACHE_POLICY_PERSISTENT,
+    CACHE_POLICY_NORMAL, CACHE_POLICY_LAST_USE, CACHE_POLICY_DISABLE, CACHE_POLICY_PERSISTENT, CACHE_POLICY_STREAMING,
 })
 
 
@@ -814,6 +817,13 @@ def measure_directional_hbm_union(
     return {die: (pair[0], pair[1]) for die, pair in totals.items()}
 
 
+class StageLimit(NamedTuple):
+    """Aggregate service constraint for all the ports of one lowered stage."""
+
+    source: str
+    gate: str
+
+
 @dataclass(frozen=True, slots=True)
 class BoundAccess:
     """Lowered physical constraints, directional deliveries, and 3-ledger audit."""
@@ -830,6 +840,7 @@ class BoundAccess:
     access_record: Slot[DirectionalAccessRecord] = EMPTY_SLOT
     copy_units: tuple[int, ...] = ()
     caps: Mapping[str, float] = field(default_factory=dict)
+    stage_limits: tuple[StageLimit, ...] = ()
 
     def stage_placement(self) -> dict[str, tuple[int, ...]]:
         """Place positive copy work on the selected units."""
@@ -852,11 +863,28 @@ class BoundAccess:
                 if term.row_id in resource_rates
                 else self.row_rates.get(term.row_id)
             )
-            amt = term.ms_per_progress * float(rate) if rate is not None else term.ms_per_progress
+            # Preserve ledger bytes when the native and bound row use the
+            # same unit rate. Scaled progress and mixed hit/miss service
+            # still require conversion to the requested resource's units.
+            if rate is None:
+                amt = term.ms_per_progress
+            elif self.bind_config.present and term.row_id == self.l2_row_id and rate == self.bind_config.value[3]:
+                amt = float(self.ledger.l2_hit_bytes)
+            elif (self.bind_config.present and term.row_id == self.pipe_row_id
+                  and (not self.ledger.l2_hit_bytes or rate == self.bind_config.value[1])
+                  and (not self.ledger.dram_miss_copy_bytes or rate == self.bind_config.value[2])):
+                amt = float(self.ledger.aligned_transfer_bytes)
+            else:
+                amt = term.ms_per_progress * rate
             if term.row_id in work:
                 work[term.row_id] += amt
             else:
                 work[term.row_id] = amt
+        # Resolve after L2 admission. A hit must not reserve any fraction
+        # of the stage's HBM cap or strand bandwidth on a shorter sibling.
+        for source, limit in self.stage_limits:
+            if source in work:
+                work[limit] = work[source] / self.caps[source]
         return work
 
     def to_stage(
@@ -918,7 +946,7 @@ class HbmBusSpec(_HbmBusFields):
             raise ModelingError(f"hbm_bus_read_rate_invalid:{self.read_bytes_per_ms!r}")
         if not math.isfinite(self.write_bytes_per_ms) or self.write_bytes_per_ms <= 0.0:
             raise ModelingError(f"hbm_bus_write_rate_invalid:{self.write_bytes_per_ms!r}")
-        if not math.isfinite(self.alpha_rw) or not (0.0 <= self.alpha_rw <= 1.0):
+        if isinstance(self.alpha_rw, bool) or not 0.0 <= self.alpha_rw <= MAX_HBM_RW_ALPHA:
             raise ModelingError(f"hbm_bus_alpha_invalid:{self.alpha_rw!r}")
         if (isinstance(self.cold_read_rtt_ms, bool)
                 or not math.isfinite(self.cold_read_rtt_ms)
@@ -929,6 +957,12 @@ class HbmBusSpec(_HbmBusFields):
                 or self.embedded_read_rtt_ms < 0.0):
             raise ModelingError(f"hbm_bus_embedded_read_rtt_invalid:{self.embedded_read_rtt_ms!r}")
 
+    def service_rows(self, read_bytes: float, write_bytes: float) -> tuple[float, float]:
+        """Controller row times for one simultaneous request on this die."""
+        return hbm_row_times(
+            read_bytes / self.read_bytes_per_ms, write_bytes / self.write_bytes_per_ms, self.alpha_rw,
+        )
+
     def terms_for(
         self, direction: Literal["read", "write"], dram_service_bytes: float
     ) -> tuple[ConstraintTerm, ConstraintTerm]:
@@ -938,15 +972,16 @@ class HbmBusSpec(_HbmBusFields):
                 ConstraintTerm(self.row_r, 0.0),
                 ConstraintTerm(self.row_w, 0.0),
             )
+        linear = hbm_linear_alpha(self.alpha_rw)
         if direction == "read":
             t_ms = dram_service_bytes / self.read_bytes_per_ms
             return (
                 ConstraintTerm(self.row_r, t_ms),
-                ConstraintTerm(self.row_w, self.alpha_rw * t_ms),
+                ConstraintTerm(self.row_w, linear * t_ms),
             )
         t_ms = dram_service_bytes / self.write_bytes_per_ms
         return (
-            ConstraintTerm(self.row_r, self.alpha_rw * t_ms),
+            ConstraintTerm(self.row_r, linear * t_ms),
             ConstraintTerm(self.row_w, t_ms),
         )
 
@@ -986,12 +1021,11 @@ def _canonical_dram_runs(
     if len(nonempty) <= 1:
         return tuple(nonempty)
     # Deduplicate proven alias groups deterministically before cost ordering.
-    nonempty.sort(
-        key=lambda r: (
-            r.base_byte, r.rows, r.row_bytes, r.stride_bytes, r.layout,
-            r.proven_alias_group.value_or(""),
-        )
-    )
+    def order(run: AddressRun) -> tuple[int, int, int, int, str, str]:
+        return (run.base_byte, run.rows, run.row_bytes, run.stride_bytes, run.layout,
+                run.proven_alias_group.value_or(""))
+
+    nonempty.sort(key=order)
     deduped: list[AddressRun] = []
     seen_aliases: set[str] = set()
     for run in nonempty:
@@ -1036,6 +1070,7 @@ __all__ = [
     "CACHE_POLICY_LAST_USE",
     "CACHE_POLICY_NORMAL",
     "CACHE_POLICY_PERSISTENT",
+    "CACHE_POLICY_STREAMING",
     "VALID_CACHE_POLICIES",
     "_L2_CACHE_DISABLE",
     "DEFAULT_ALIGN_BYTES",

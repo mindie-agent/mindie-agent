@@ -27,12 +27,14 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
+from typing import TYPE_CHECKING, NotRequired, TypeAlias, TypedDict, TypeVar
 
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.ir.bindings import OccurrenceKey, parse_soc_arch
+from mindie_agent.sim.ir.bindings import OccurrenceKey, cached_canonical_sha256, parse_soc_arch
+from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import JsonValue, Slot
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
@@ -45,23 +47,24 @@ from mindie_agent.sim.schema.json_wire import (
     project_json,
     wire_mapping,
 )
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.report import US_PER_MS
 from mindie_agent.sim.schema.step import Phase, Scope, StepRequest
 
-from ..body_defaults import TargetGraphSet, consume_target_declaration
+from ..body_defaults import LogicalTargetGraphSet, consume_target_declaration
+from ..execution.operator_replay import operator_costs_logical
+from ..fusion_regions import node_primary_dtype
 from ..graph_analysis import graph_costs
-from ..operator_analysis import operator_costs, physical_id, target_graphs
-from ..program.kernel_groups import declaration as kernel_group_declaration
+from ..operator_analysis import target_graphs_logical
 from ..program.physical_key import normalize_reference
 from ..structure import parse_case
-from .cost import physical_pipe_capacities
+from .cost import _node_primary_shape, physical_pipe_capacities
 from .peaks import (
     _BOUNDS,
     _KINDS,
     DEFAULT_CONTEXT,
     DEFAULT_SEQUENCES,
     DEFAULT_TOKENS,
+    _cv_overlap,
     _op_native_call_id,
     _split_link_namespace,
     _validate_geometry,
@@ -244,16 +247,12 @@ def _raw_serviced_pipes(
 
 
 def _pipe_profile_key(metrics: _PipeMetrics) -> _PipeProfile:
-    link_map = metrics.get("link_service_by_resource") or {}
+    link_map = metrics["link_service_by_resource"]
     return (
-        f"{float(metrics['cube_ms']):.12g}",
-        f"{float(metrics['vector_ms']):.12g}",
-        f"{float(metrics['hbm_ms']):.12g}",
-        f"{float(metrics['link_ms']):.12g}",
-        f"{float(metrics['other_non_hbm_ms']):.12g}",
-        f"{float(metrics['fixed_ms']):.12g}",
-        f"{float(metrics['minimum_ms']):.12g}",
-        f"{float(metrics['duration_ms']):.12g}",
+        f"{float(metrics['cube_ms']):.12g}", f"{float(metrics['vector_ms']):.12g}",
+        f"{float(metrics['hbm_ms']):.12g}", f"{float(metrics['link_ms']):.12g}",
+        f"{float(metrics['other_non_hbm_ms']):.12g}", f"{float(metrics['fixed_ms']):.12g}",
+        f"{float(metrics['minimum_ms']):.12g}", f"{float(metrics['duration_ms']):.12g}",
         metrics.get("dominant_link_resource"),
         tuple((str(k), f"{float(v):.12g}") for k, v in sorted(link_map.items())),
     )
@@ -402,49 +401,23 @@ def _pick_unambiguous(
 
 
 def _match_for_replica_scope(
-    item: Mapping[str, JsonTree],
-    index: _OccurrenceIndex,
-    rep_key: int | None,
-    *,
-    op_id: str,
-    stage: int,
-    norm_id: str,
-    phys_id: str,
-    family: str,
-    recipe: str,
-    program: str,
-    phase: str,
-    call_id: str,
-    dtype: str,
-    shape: tuple[int, ...],
+    item: Mapping[str, JsonTree], index: _OccurrenceIndex, rep_key: int | None, *,
+    op_id: str, stage: int, norm_id: str, phys_id: str, family: str, recipe: str,
+    program: str, phase: str, call_id: str, dtype: str, shape: tuple[int, ...],
 ) -> _PipeMetrics | None:
-    cands = index["op_id"].get((rep_key, op_id))
-    if cands:
-        chosen = _pick_unambiguous(cands, item)
-        if chosen is not None:
-            return chosen
+    buckets: list[Sequence[_PipeMetrics] | None] = [index["op_id"].get((rep_key, op_id))]
     if phys_id:
-        chosen = _pick_unambiguous(index["physical_id"].get((rep_key, stage, phys_id)), item)
-        if chosen is not None:
-            return chosen
+        buckets.append(index["physical_id"].get((rep_key, stage, phys_id)))
     if call_id:
-        exact = index["norm_call"].get((rep_key, stage, norm_id, family, recipe, program, phase, call_id))
-        by_call = index["call"].get((rep_key, stage, family, recipe, program, phase, call_id))
-        for candidates in (exact, by_call):
-            chosen = _pick_unambiguous(candidates, item)
-            if chosen is not None:
-                return chosen
+        buckets.append(index["norm_call"].get((rep_key, stage, norm_id, family, recipe, program, phase, call_id)))
+        buckets.append(index["call"].get((rep_key, stage, family, recipe, program, phase, call_id)))
     if shape:
-        chosen = _pick_unambiguous(
-            index["norm_shape"].get((rep_key, stage, norm_id, family, recipe, program, phase, dtype, shape)),
-            item,
-        )
-        if chosen is not None:
+        buckets.append(index["norm_shape"].get((rep_key, stage, norm_id, family, recipe, program, phase, dtype, shape)))
+    buckets.append(index["norm_meta"].get((rep_key, stage, norm_id, family, recipe, program, phase)))
+    for candidates in buckets:
+        if (chosen := _pick_unambiguous(candidates, item)) is not None:
             return chosen
-    return _pick_unambiguous(
-        index["norm_meta"].get((rep_key, stage, norm_id, family, recipe, program, phase)),
-        item,
-    )
+    return None
 
 
 class _OccurrenceMatchFields(TypedDict):
@@ -562,32 +535,21 @@ def _occurrence_link_services(
 
 
 def occurrence_work_graph(
-    graph_report: Mapping[str, JsonTree] | None,
-    operator_rows: Sequence[Mapping[str, JsonTree]],
-    *,
-    op_physical_ids: Mapping[tuple[int, str], str] | None = None,
+    graph_report: Mapping[str, JsonTree] | None, operator_rows: Sequence[Mapping[str, JsonTree]],
+    *, op_physical_ids: Mapping[tuple[int, str], str] | None = None,
     physical_pipe_rates: Mapping[str, float] | None = None,
 ) -> PhysicalWorkGraph | None:
     """Realized occurrence DAG with per-node physical service fields and site identities."""
-    if not graph_report:
-        return None
-    timeline = tuple(_mapping_rows(graph_report.get("timeline")))
-    if not timeline:
+    if not graph_report or not (timeline := tuple(_mapping_rows(graph_report.get("timeline")))):
         return None
     index = _build_occurrence_index(operator_rows, graph_report, physical_pipe_rates=physical_pipe_rates)
     rows: list[dict[str, JsonTree]] = []
     for item in timeline:
         matched = _match_timeline_item(item, index, op_physical_ids=op_physical_ids)
-        res_ids = _occurrence_resource_ids(item, matched)
-        link_svcs = _occurrence_link_services(item, matched)
-        pipes = (
-            {
-                "cube_ms": matched["cube_ms"],
-                "vector_ms": matched["vector_ms"],
-                "hbm_ms": matched["hbm_ms"],
-                "link_ms": matched["link_ms"],
-                "fixed_ms": matched["fixed_ms"],
-            }
+        res_ids, link_svcs = _occurrence_resource_ids(item, matched), _occurrence_link_services(item, matched)
+        pipes: dict[str, JsonTree] = (
+            {"cube_ms": matched["cube_ms"], "vector_ms": matched["vector_ms"], "hbm_ms": matched["hbm_ms"],
+             "link_ms": matched["link_ms"], "fixed_ms": matched["fixed_ms"]}
             if matched is not None else {}
         )
         row_out: dict[str, JsonTree] = {**item, **pipes}
@@ -743,24 +705,15 @@ class _OccurrenceRoofline(TypedDict):
 
 
 def occurrence_critical_path(
-    graph_report: Mapping[str, JsonTree] | None,
-    operator_rows: Sequence[Mapping[str, JsonTree]],
-    *,
-    graph: PhysicalWorkGraph | None = None,
+    graph_report: Mapping[str, JsonTree] | None, operator_rows: Sequence[Mapping[str, JsonTree]],
+    *, graph: PhysicalWorkGraph | None = None,
 ) -> _OccurrenceRoofline | None:
-    """Critical-path roofline over actual timeline occurrences, never grouped rows.
-
-    Every timeline node retains its own physical resource service and the
-    realized data/stream/state/rendezvous predecessor edges.  Occurrences are
-    never deduplicated: repeated layers keep their full multiplicity.
-    """
+    """Critical-path roofline over actual timeline occurrences, never grouped rows."""
     if graph is None:
         graph = occurrence_work_graph(graph_report, operator_rows)
     if graph is None:
         return None
-    roofline = critical_path_roofline(
-        graph, RooflineTargets(cube=1.0, vector=1.0,
-                               hbm=1.0, link=1.0))
+    roofline = critical_path_roofline(graph, RooflineTargets(cube=1.0, vector=1.0, hbm=1.0, link=1.0))
     return {
         "critical_path_ideal_ms": roofline.critical_path_ideal_ms,
         "critical_path_target_ms": roofline.critical_path_target_ms,
@@ -777,30 +730,18 @@ OCCURRENCE_DAG_SCHEMA = "mindie-sim.occurrence-dag/1"
 
 
 def _export_occurrence_dag(graph: PhysicalWorkGraph | None) -> dict[str, JsonTree] | None:
-    """Serialize the realized occurrence DAG as public node/edge rows.
-
-    The object graph stays available through ``_retain_graph``. The compact
-    public form preserves realized predecessors and physical resource identities
-    when a report is serialized.
-    """
+    """Serialize the realized occurrence DAG as public node/edge rows."""
     if graph is None:
         return None
     return {
         "schema": OCCURRENCE_DAG_SCHEMA,
         "nodes": tuple((
-            str(node.node_id),
-            float(node.cube_ms), float(node.vector_ms),
-            float(node.hbm_ms), float(node.link_ms),
-            float(node.launch_ms), float(node.fixed_ms),
-            tuple(str(before) for before in node.predecessors),
-            int(node.occurrences),
-            tuple((str(resource), str(identity))
-                  for resource, identity in node.resource_ids),
-            tuple((str(identity), float(service))
-                  for identity, service in node.link_services),
-        ) for node in graph.nodes),
-        "edges": tuple((str(before), str(after))
-                       for before, after in graph.edges),
+            str(n.node_id), float(n.cube_ms), float(n.vector_ms), float(n.hbm_ms), float(n.link_ms),
+            float(n.launch_ms), float(n.fixed_ms), tuple(str(b) for b in n.predecessors), int(n.occurrences),
+            tuple((str(r), str(i)) for r, i in n.resource_ids),
+            tuple((str(i), float(s)) for i, s in n.link_services),
+        ) for n in graph.nodes),
+        "edges": tuple((str(b), str(a)) for b, a in graph.edges),
     }
 
 
@@ -817,29 +758,22 @@ def _occurrence_dag_graph(payload: JsonTree) -> PhysicalWorkGraph | None:
                     vector_ms=float(_efficiency_number(vector)), hbm_ms=float(_efficiency_number(hbm)),
                     link_ms=float(_efficiency_number(link)), launch_ms=float(_efficiency_number(launch)),
                     fixed_ms=float(_efficiency_number(fixed)),
-                    predecessors=tuple(str(pred) for pred in _row_sequence(preds)),
+                    predecessors=tuple(str(p) for p in _row_sequence(preds)),
                     occurrences=int(_efficiency_number(count)),
-                    resource_ids=tuple((str(role), str(identity)) for role, identity in _pairs(ids)),
-                    link_services=tuple((str(identity), float(_efficiency_number(service)))
-                                        for identity, service in _pairs(rest[0] if rest else None)),
+                    resource_ids=tuple((str(r), str(i)) for r, i in _pairs(ids)),
+                    link_services=tuple((str(i), float(_efficiency_number(s))) for i, s in _pairs(rest[0] if rest else None)),
                 ))
             case _:
                 raise ModelingError("efficiency_occurrence_dag_node_invalid")
-    return PhysicalWorkGraph(
-        tuple(nodes),
-        tuple((str(before), str(after)) for before, after in _pairs(payload.get("edges"))),
-    )
+    return PhysicalWorkGraph(tuple(nodes), tuple((str(b), str(a)) for b, a in _pairs(payload.get("edges"))))
 
 
 _HardwarePeaks = Mapping[str, Device | tuple[Device, ...] | Mapping[str, float] | float | str]
 
 
 def _analyze_operator_rows(
-    rows: Sequence[Mapping[str, JsonTree]],
-    parsed: CaseSpec,
-    obs_map: Mapping[str, float],
-    pmu_map: Mapping[str, Mapping[str, float]],
-    resource_rates: Mapping[str, float] | None = None,
+    rows: Sequence[Mapping[str, JsonTree]], parsed: CaseSpec, obs_map: Mapping[str, float],
+    pmu_map: Mapping[str, Mapping[str, float]], resource_rates: Mapping[str, float] | None = None,
 ) -> list[dict[str, JsonTree]]:
     analyzed_list: list[dict[str, JsonTree]] = []
     peaks_by_site: dict[tuple[int, int], _HardwarePeaks] = {}
@@ -847,23 +781,22 @@ def _analyze_operator_rows(
         op = row["operator"]
         if not isinstance(op, Mapping):
             raise ModelingError("efficiency_operator_must_be_mapping")
-        rep, st = int(_efficiency_number(row.get("replica", 0) or 0)), int(_efficiency_number(op.get("stage", 0) or 0))
+        rep = int(_efficiency_number(row["replica"])) if row.get("replica") else 0
+        st = int(_efficiency_number(op["stage"])) if op.get("stage") else 0
         site = (rep, st)
         if site not in peaks_by_site:
-            raw_peaks: _HardwarePeaks = extract_hardware_peaks(parsed, stage=st, replica=rep)
-            peaks_by_site[site] = raw_peaks
-        op_id, phys_id = str(op.get("op_id") or ""), str(row.get("physical_id") or "")
-        rec_key = f"{op.get('family', '')}:{op.get('recipe', '')}"
-        analyzed: dict[str, JsonTree] = analyze_operator_row(
+            peaks_by_site[site] = extract_hardware_peaks(parsed, stage=st, replica=rep)
+        op_id = str(op["op_id"]) if op.get("op_id") else ""
+        phys_id = str(row["physical_id"]) if row.get("physical_id") else ""
+        fam, rec = op.get("family"), op.get("recipe")
+        rec_key = f"{'' if fam is None else fam}:{'' if rec is None else rec}"
+        analyzed_list.append(analyze_operator_row(
             row, parsed, peaks=peaks_by_site[site],
-            observed_duration_ms=obs_map.get(op_id, obs_map.get(phys_id, obs_map.get(rec_key))),
-            pmu=pmu_map.get(op_id, pmu_map.get(phys_id, pmu_map.get(rec_key))),
+            observed_duration_ms=obs_map[op_id] if op_id in obs_map else (obs_map[phys_id] if phys_id in obs_map else obs_map.get(rec_key)),
+            pmu=pmu_map[op_id] if op_id in pmu_map else (pmu_map[phys_id] if phys_id in pmu_map else pmu_map.get(rec_key)),
             resource_rates=resource_rates,
-        )
-        analyzed_list.append(analyzed)
+        ))
     return analyzed_list
-
-
 
 
 _RECEIPT_BOUNDS = MappingProxyType({
@@ -872,16 +805,69 @@ _RECEIPT_BOUNDS = MappingProxyType({
 })
 
 
+def _layer_from_op_id(op_id: str) -> int:
+    matched = _OCCURRENCE_IDENTITY.search(op_id)
+    return int(matched.group(0).rsplit(".l", 1)[1]) if matched is not None else 0
+
+
+_PureNetworkOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+
+
+def _op_id(op: _PureNetworkOp) -> str:
+    return op.occurrence_key[-1] if isinstance(op, PhysicalKernelOp) else op.op_id
+
+
+def _op_identity(op: _PureNetworkOp) -> str:
+    match op:
+        case PhysicalKernelOp():
+            return op.kernel_sha256
+        case LogicalOpNode():
+            return cached_canonical_sha256(op)
+
+
+def _op_has_kernel_group(op: _PureNetworkOp) -> bool:
+    match op:
+        case PhysicalKernelOp():
+            return bool(op.region_members)
+        case LogicalOpNode():
+            return op.execution.lowering.kernel_group.present
+
+
+def _receipt_source_fields(
+    source: _PureNetworkOp | None, kernel: EvaluatedKernelReceipt, op_id: str, default_dtype: str,
+) -> tuple[str, str, int, str, tuple[int, ...]]:
+    match source:
+        case None:
+            return kernel.implementation_id, op_id, 0, default_dtype, ()
+        case LogicalOpNode():
+            has_dt = bool(source.logical_outputs or source.logical_inputs or source.quant.output_dtype.present or source.quant.output_format.present)
+            dtype = source.quant.compute_format.text_or(node_primary_dtype(source).value if has_dt else default_dtype)
+            return source.execution.lowering.implementation.value_or(kernel.implementation_id), cached_canonical_sha256(source), source.layer_idx, dtype, _node_primary_shape(source)
+        case PhysicalKernelOp():
+            label = kernel.implementation_id if kernel.implementation_id else source.abi_binding.abi_id
+            dtype = source.outputs[0].dtype.value if source.outputs else (source.inputs[0].dtype.value if source.inputs else default_dtype)
+            shape = (source.spec.m, source.spec.n, source.spec.k) if isinstance(source.spec, MatrixKernelSpec) else (source.outputs[0].logical_shape if source.outputs else (source.inputs[0].logical_shape if source.inputs else ()))
+            return label, source.kernel_sha256, _layer_from_op_id(op_id), dtype, shape
+
+
 def _receipt_operator_row(
-    kernel: EvaluatedKernelReceipt, source: OpSpec | None, case: CaseSpec, phase: str,
+    kernel: EvaluatedKernelReceipt, source: _PureNetworkOp | None, case: CaseSpec, phase: str,
     observed: Mapping[str, float], pmu: Mapping[str, Mapping[str, float]],
 ) -> dict[str, JsonTree]:
     replica, stage, rank, op_id = kernel.occurrence_key
-    recipe = source.recipe if source is not None else kernel.implementation_id
-    physical = physical_id(source) if source is not None else op_id
+    recipe, physical, layer, dtype, local_shape = _receipt_source_fields(
+        source, kernel, op_id, case.model.compute_dtype,
+    )
     recipe_key = f"{kernel.family}:{recipe}"
     baseline_ms = kernel.duration_us / US_PER_MS
-    duration_ms = observed.get(op_id, observed.get(physical, observed.get(recipe_key, baseline_ms)))
+    if op_id in observed:
+        duration_ms = observed[op_id]
+    elif physical in observed:
+        duration_ms = observed[physical]
+    elif recipe_key in observed:
+        duration_ms = observed[recipe_key]
+    else:
+        duration_ms = baseline_ms
     if isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)) or not math.isfinite(duration_ms) or duration_ms < 0:
         raise ValueError(f"operator_duration_must_be_nonnegative_finite:{duration_ms}")
     denom_ms = max(duration_ms, 1e-12)
@@ -893,26 +879,17 @@ def _receipt_operator_row(
         else "vector" if kernel.vector_ops else "communication" if kernel.link_bytes else "memory_only"
     )
     bound = _RECEIPT_BOUNDS.get(kernel.bound_type, "launch_bound")
-    cv_overlap = None
+    cv_overlap: float | None = None
     if kind == "cv_fused":
         cv_overlap = kernel.cv_overlap_ratio
-        counters = pmu.get(op_id, pmu.get(physical, pmu.get(recipe_key, {})))
-        if any(key in counters for key in {"aic_mac_time_us", "aiv_vec_time_us", "compute_span_us"}):
-            cube_us = counters.get("aic_mac_time_us", cube_ms * US_PER_MS)
-            vec_us = counters.get("aiv_vec_time_us", vec_ms * US_PER_MS)
-            slower_us = max(cube_us, vec_us)
-            default_span_us = max(duration_ms * US_PER_MS, slower_us)
-            if any(key in counters for key in {"aic_wait_time_us", "aiv_wait_time_us"}):
-                default_span_us = max(cube_us + counters.get("aic_wait_time_us", 0.0),
-                                      vec_us + counters.get("aiv_wait_time_us", 0.0))
-            overlap_us = cube_us + vec_us - counters.get("compute_span_us", default_span_us)
-            cv_overlap = max(0.0, min(1.0, overlap_us / min(cube_us, vec_us))) if min(cube_us, vec_us) > 0 else 0.0
+        counters = pmu[op_id] if op_id in pmu else (pmu[physical] if physical in pmu else pmu.get(recipe_key))
+        if counters is not None and any(k in counters for k in ("aic_mac_time_us", "aiv_vec_time_us", "compute_span_us")):
+            cv_overlap = _cv_overlap(counters, cube_ms, vec_ms, duration_ms, 0.0, cube_ms + vec_ms)
     roofline_ms = kernel.l_star_us / US_PER_MS
     return {
         "physical_id": physical, "op_id": op_id, "family": kernel.family, "recipe": recipe,
-        "replica": replica, "stage": stage, "rank": rank, "layer": source.layer if source is not None else 0,
-        "phase": phase, "dtype": source.dtype if source is not None else case.model.compute_dtype,
-        "local_shape": source.local_shape if source is not None else (),
+        "replica": replica, "stage": stage, "rank": rank, "layer": layer,
+        "phase": phase, "dtype": dtype, "local_shape": local_shape,
         "program": kernel.implementation_id, "occurrences": 1, "duration_ms": duration_ms,
         "total_ms": duration_ms, "start_ms": kernel.start_us / US_PER_MS,
         "exposed_ms": kernel.exposed_us / US_PER_MS, "work_basis": kernel.traffic_basis,
@@ -1078,7 +1055,8 @@ def _physical_pipe_rates(case: CaseSpec, graph_report: Mapping[str, JsonTree] | 
 
 
 _OperatorRows = Sequence[Mapping[str, JsonTree]]
-_PrecomputedGraph = tuple[Mapping[int, Sequence[OpSpec]], CaseSpec, dict[str, JsonTree]]
+_ReplicaGraphs: TypeAlias = Mapping[int, Sequence[_PureNetworkOp]]
+_PrecomputedGraph: TypeAlias = tuple[_ReplicaGraphs, CaseSpec, dict[str, JsonTree]]
 
 
 def _efficiency_inputs(
@@ -1097,15 +1075,20 @@ def _efficiency_inputs(
         step_scope: Scope = "body" if scope == "body" else "model"
         request = StepRequest(step_phase, tokens, context, sequences, step_scope, admission_mode=admission_mode)
         table = evaluation_context.bindings.primitive_table if evaluation_context is not None else None
-        plan, receipt, executable = CanonicalOriginSpine.analyze_network_efficiency(
+        plan, receipt, logical_ranks = CanonicalOriginSpine.analyze_network_efficiency(
             case, request, primitive_table=Slot.of(table) if table is not None else Slot(),
         )
-        sources = {(entry.replica, op.op_id): op for entry in executable for op in entry.ops}
-        analyzed = [
-            _receipt_operator_row(kernel, sources.get((kernel.occurrence_key[0], kernel.occurrence_key[-1])),
-                                  case, phase, obs_map, pmu_map)
-            for kernel in receipt.kernels
-        ]
+        sources: dict[tuple[int, str], _PureNetworkOp] = {
+            (replica, node.op_id): node for replica, nodes in logical_ranks for node in nodes
+        }
+        physical_by_key: dict[OccurrenceKey, PhysicalKernelOp] = {
+            pk.occurrence_key: pk for _, kernels in plan.kernels_by_rank for pk in kernels
+        }
+        analyzed: list[dict[str, JsonTree]] = []
+        for kernel in receipt.kernels:
+            src_key = (kernel.occurrence_key[0], kernel.occurrence_key[-1])
+            src: _PureNetworkOp | None = sources[src_key] if src_key in sources else physical_by_key.get(kernel.occurrence_key)
+            analyzed.append(_receipt_operator_row(kernel, src, case, phase, obs_map, pmu_map))
         if graph_report is None and run_graph:
             graph_report = _receipt_graph_report(plan, receipt, timeline_replicas)
         return analyzed, analyzed, graph_report, None, receipt
@@ -1173,28 +1156,24 @@ def _operator_breakdowns(
     }
 
 
+_TOTAL_FIELDS = (
+    ("flops", "flops"), ("vector_ops", "vector_ops"), ("hbm_bytes", "hbm_bytes"), ("link_bytes", "link_bytes"),
+    ("cube_ms", "t_cube_ideal_ms"), ("vec_ms", "t_vec_ideal_ms"), ("hbm_ms", "t_hbm_ideal_ms"),
+    ("link_ms", "t_link_ideal_ms"), ("roofline_ms", "roofline_ideal_ms"),
+)
+_STAGE_PIPE_FIELDS = (("cube", "t_cube_ideal_ms"), ("vec", "t_vec_ideal_ms"), ("hbm", "t_hbm_ideal_ms"), ("link", "t_link_ideal_ms"))
+
+
 def _sum_operator_work(rows: _OperatorRows) -> tuple[dict[str, float], dict[int, dict[str, float]]]:
-    totals = {"flops": 0.0, "vector_ops": 0.0, "hbm_bytes": 0.0,
-              "link_bytes": 0.0, "cube_ms": 0.0, "vec_ms": 0.0,
-              "hbm_ms": 0.0, "link_ms": 0.0, "roofline_ms": 0.0}
+    totals = {dst: 0.0 for dst, _ in _TOTAL_FIELDS}
     stage_pipes: dict[int, dict[str, float]] = {}
     for analyzed in rows:
         occurrences = int(_efficiency_number(analyzed["occurrences"]))
-        totals["flops"] += _efficiency_number(analyzed["flops"]) * occurrences
-        totals["vector_ops"] += _efficiency_number(analyzed["vector_ops"]) * occurrences
-        totals["hbm_bytes"] += _efficiency_number(analyzed["hbm_bytes"]) * occurrences
-        totals["link_bytes"] += _efficiency_number(analyzed["link_bytes"]) * occurrences
-        totals["cube_ms"] += _efficiency_number(analyzed["t_cube_ideal_ms"]) * occurrences
-        totals["vec_ms"] += _efficiency_number(analyzed["t_vec_ideal_ms"]) * occurrences
-        totals["hbm_ms"] += _efficiency_number(analyzed["t_hbm_ideal_ms"]) * occurrences
-        totals["link_ms"] += _efficiency_number(analyzed["t_link_ideal_ms"]) * occurrences
-        totals["roofline_ms"] += _efficiency_number(analyzed["roofline_ideal_ms"]) * occurrences
-        st_bucket = stage_pipes.setdefault(
-            int(_efficiency_number(analyzed["stage"])), {"cube": 0.0, "vec": 0.0, "hbm": 0.0, "link": 0.0})
-        st_bucket["cube"] += _efficiency_number(analyzed["t_cube_ideal_ms"]) * occurrences
-        st_bucket["vec"] += _efficiency_number(analyzed["t_vec_ideal_ms"]) * occurrences
-        st_bucket["hbm"] += _efficiency_number(analyzed["t_hbm_ideal_ms"]) * occurrences
-        st_bucket["link"] += _efficiency_number(analyzed["t_link_ideal_ms"]) * occurrences
+        for dst, src in _TOTAL_FIELDS:
+            totals[dst] += _efficiency_number(analyzed[src]) * occurrences
+        st_bucket = stage_pipes.setdefault(int(_efficiency_number(analyzed["stage"])), {"cube": 0.0, "vec": 0.0, "hbm": 0.0, "link": 0.0})
+        for dst, src in _STAGE_PIPE_FIELDS:
+            st_bucket[dst] += _efficiency_number(analyzed[src]) * occurrences
     return totals, stage_pipes
 
 
@@ -1449,94 +1428,80 @@ def _replica_link_signature(case: CaseSpec, replica: int) -> tuple[_LinkSignatur
     from ..collectives.topology import Topology
 
     topology = Topology(case.machine, case.runtime.parallel)
-    ranks = [
-        int(rank)
-        for st in range(case.runtime.parallel.pp)
-        for rank in topology.ranks(replica, st)
-    ]
-    local_idx = {rank: idx for idx, rank in enumerate(ranks)}
-    rank_set = set(ranks)
-    sig: list[_LinkSignature] = []
-    for lnk in case.machine.links:
-        if not (rank_set & set(lnk.members)):
-            continue
-        ep_sig = tuple(sorted(
-            (local_idx[int(r)], float(rate))
-            for r, rate in lnk.endpoint_rates
-            if int(r) in local_idx
-        ))
-        sig.append((
-            lnk.channel, lnk.semantics, float(lnk.capacity_bytes_per_ms),
-            lnk.switch_capacity_bytes_per_ms.entries, len(lnk.members), ep_sig,
-        ))
-    sig.sort()
+    ranks = [int(rank) for st in range(case.runtime.parallel.pp) for rank in topology.ranks(replica, st)]
+    local_idx, rank_set = {rank: idx for idx, rank in enumerate(ranks)}, set(ranks)
+    sig = sorted(
+        (lnk.channel, lnk.semantics, float(lnk.capacity_bytes_per_ms), lnk.switch_capacity_bytes_per_ms.entries, len(lnk.members),
+         tuple(sorted((local_idx[int(r)], float(rate)) for r, rate in lnk.endpoint_rates if int(r) in local_idx)))
+        for lnk in case.machine.links if rank_set & set(lnk.members)
+    )
     return tuple(sig)
 
 
-def _can_reuse_lead_replica(
-    eff_case: CaseSpec,
-    graphs: Mapping[int, Sequence[OpSpec]],
-    lead: int,
-    has_kg: bool,
-) -> bool:
+def _can_reuse_lead_replica(eff_case: CaseSpec, graphs: _ReplicaGraphs, lead: int) -> bool:
     from ..sharding.local_tp import rank_zero_graph_reuse
 
-    if not eff_case.machine.homogeneous:
-        return False
-    if not rank_zero_graph_reuse(eff_case.runtime.parallel, len(graphs), has_kg):
+    has_kg = any(_op_has_kernel_group(op) for op in graphs[lead])
+    if not eff_case.machine.homogeneous or not rank_zero_graph_reuse(eff_case.runtime.parallel, len(graphs), has_kg):
         return False
     if len(graphs) <= 1:
         return True
-    lead_work = tuple(physical_id(op) for op in graphs[lead])
-    lead_links = _replica_link_signature(eff_case, lead)
-    for rep, rep_ops in graphs.items():
-        if rep == lead:
-            continue
-        if tuple(physical_id(op) for op in rep_ops) != lead_work:
-            return False
-        if _replica_link_signature(eff_case, int(rep)) != lead_links:
-            return False
-    return True
+    lead_work, lead_links = tuple(_op_identity(op) for op in graphs[lead]), _replica_link_signature(eff_case, lead)
+    return all(
+        tuple(_op_identity(op) for op in rep_ops) == lead_work and _replica_link_signature(eff_case, int(rep)) == lead_links
+        for rep, rep_ops in graphs.items() if rep != lead
+    )
+
+
+def _as_logical_graphs(graphs: _ReplicaGraphs) -> Mapping[int, tuple[LogicalOpNode, ...]]:
+    if isinstance(graphs, LogicalTargetGraphSet):
+        return graphs
+
+    def _to_node(op: _PureNetworkOp) -> LogicalOpNode:
+        match op:
+            case LogicalOpNode():
+                return op
+            case PhysicalKernelOp():
+                raise ModelingError("physical_kernel_graph_requires_canonical_origin_replay")
+
+    return {rep: tuple(_to_node(op) for op in ops) for rep, ops in graphs.items()}
 
 
 def _lower_and_run_graph(
     case: CaseSpec, *, phase: str, tokens: int, context: int, sequences: int, scope: str,
-    run_graph: bool = True, lowered_graphs: Mapping[int, tuple[OpSpec, ...]] | None = None,
+    run_graph: bool = True, lowered_graphs: _ReplicaGraphs | None = None,
     include_submission: bool = False, overlap_async_scheduler: bool = False,
     evaluation_context: EvaluationContext | None = None, fast_span_only: bool = False,
     timeline_replicas: Iterable[int] | None = None,
-) -> tuple[Mapping[int, Sequence[OpSpec]], CaseSpec, dict[str, JsonTree] | None]:
-    graphs = lowered_graphs if lowered_graphs is not None else target_graphs(case, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope)
-    lead = min(graphs)
-    eff_case = consume_target_declaration(case, graphs)
-    has_kg = any(kernel_group_declaration(op) for op in graphs[lead])
+) -> tuple[_ReplicaGraphs, CaseSpec, dict[str, JsonTree] | None]:
+    graphs: _ReplicaGraphs = lowered_graphs if lowered_graphs is not None else target_graphs_logical(
+        case, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope,
+    )
+    lead, logical_graphs = min(graphs), _as_logical_graphs(graphs)
+    eff_case = consume_target_declaration(case, logical_graphs)
     if not run_graph:
-        # An explicit run_graph=False is a caller control: a selected MC2 or
-        # Local-TP kernel group must not turn it into a full cohort DES run.
         return graphs, eff_case, None
     ext_in = {"analysis_input": 0} if scope == "body" else None
-    reuse_lead = _can_reuse_lead_replica(eff_case, graphs, lead, has_kg)
-    sg = (TargetGraphSet({lead: graphs[lead]}, kernels=graphs.effective_kernels,
-                         selection=graphs.default_selection)
-          if isinstance(graphs, TargetGraphSet) else {lead: graphs[lead]}) \
-        if reuse_lead else graphs
-    # Submission work is represented by the declared scheduler resource on the
-    # ordinary submission path; no duration max() is synthesized here.
+    sg: Mapping[int, tuple[LogicalOpNode, ...]] = (
+        LogicalTargetGraphSet(
+            {lead: logical_graphs[lead]},
+            kernels=logical_graphs.effective_kernels,
+            selection=logical_graphs.default_selection,
+        )
+        if isinstance(logical_graphs, LogicalTargetGraphSet) else {lead: logical_graphs[lead]}
+    ) if _can_reuse_lead_replica(eff_case, graphs, lead) else logical_graphs
     if not include_submission:
-        from ..execution.layer_runs import execute_native_cohort_graph
-        report, _, _ = execute_native_cohort_graph(
-            eff_case, sg, external_inputs=ext_in,
-            include_submission=False, isolated=False,
-            evaluation=evaluation_context,
-            fast_span_only=fast_span_only,
+        from ..execution.layer_runs import execute_native_cohort_graph_logical
+        report, _, _ = execute_native_cohort_graph_logical(
+            eff_case, sg, external_inputs=ext_in, include_submission=False, isolated=False,
+            evaluation=evaluation_context, fast_span_only=fast_span_only,
             timeline_replicas=tuple(timeline_replicas) if timeline_replicas is not None else None,
         )
     else:
-        report = graph_costs(eff_case, sg, external_inputs=ext_in,
-                             include_submission=include_submission, isolated=False,
-                             evaluation=evaluation_context,
-                             fast_span_only=fast_span_only,
-                             timeline_replicas=timeline_replicas)
+        report = graph_costs(
+            eff_case, sg, external_inputs=ext_in, include_submission=include_submission, isolated=False,
+            evaluation=evaluation_context, fast_span_only=fast_span_only, timeline_replicas=timeline_replicas,
+        )
     return graphs, eff_case, _graph_projection(dict(report))
 
 
@@ -1547,36 +1512,23 @@ class _PrecomputedOperators(TypedDict):
 
 
 def _fast_operator_and_graph_reports(
-    precomputed_graph: tuple[Mapping[int, Sequence[OpSpec]], CaseSpec, dict[str, JsonTree]],
-    *, evaluation_context: EvaluationContext | None = None,
+    precomputed_graph: _PrecomputedGraph, *, evaluation_context: EvaluationContext | None = None,
 ) -> tuple[_PrecomputedOperators, dict[str, JsonTree]]:
-    """Price operator rows for an explicitly precomputed legacy graph."""
+    """Price operator rows for an explicitly precomputed graph."""
     from ..sharding.local_tp import local_tp_spans_dp
 
     graphs, eff_case, graph_rep = precomputed_graph
-    lead = min(graphs)
-    lead_ops = graphs[lead]
-    parallel = eff_case.runtime.parallel
-    needs_cohort = bool(
-        parallel.ep_spans_dp or local_tp_spans_dp(parallel) or parallel.cp_spans_dp
-    )
-    has_kg = any(kernel_group_declaration(op) for op in lead_ops)
-    reuse_lead = _can_reuse_lead_replica(eff_case, graphs, lead, has_kg)
-    op_physical_ids = {
-        (rep, op.op_id): physical_id(op)
-        for rep, rep_ops in graphs.items()
-        for op in rep_ops
-    }
-    if (needs_cohort or len(graphs) > 1) and not reuse_lead:
-        cohort_rep = operator_costs(eff_case, graphs, evaluation=evaluation_context)
-        cohort_rows = _operator_rows(cohort_rep["operators"])
+    lead, parallel = min(graphs), eff_case.runtime.parallel
+    needs_cohort = bool(parallel.ep_spans_dp or local_tp_spans_dp(parallel) or parallel.cp_spans_dp)
+    op_physical_ids = {(rep, _op_id(op)): _op_identity(op) for rep, rep_ops in graphs.items() for op in rep_ops}
+    logical_graphs = _as_logical_graphs(graphs)
+    if (needs_cohort or len(graphs) > 1) and not _can_reuse_lead_replica(eff_case, graphs, lead):
+        cohort_rows = _operator_rows(operator_costs_logical(eff_case, logical_graphs, evaluation=evaluation_context)["operators"])
         return {
             "operators": [row for row in cohort_rows if row.get("replica", lead) == lead],
-            "_all_replica_operators": cohort_rows,
-            "_op_physical_ids": op_physical_ids,
+            "_all_replica_operators": cohort_rows, "_op_physical_ids": op_physical_ids,
         }, graph_rep
-    op_rep = operator_costs(eff_case, lead_ops, replica=lead, evaluation=evaluation_context)
-    lead_rows = _operator_rows(op_rep["operators"])
+    lead_rows = _operator_rows(operator_costs_logical(eff_case, logical_graphs[lead], replica=lead, evaluation=evaluation_context)["operators"])
     if lead != 0:
         lead_rows = [{"replica": lead, **row} for row in lead_rows]
     return {"operators": lead_rows, "_op_physical_ids": op_physical_ids}, graph_rep
@@ -1869,48 +1821,30 @@ _OVERLAP_TOLERANCE = 1e-12
 
 def analyze_shared_expert_overlap(
     case: CaseSpec | Mapping[str, JsonTree], *, phase: str = "decode", tokens: int = DEFAULT_TOKENS,
-    context: int = DEFAULT_CONTEXT,
-    sequences: int = _OVERLAP_DEFAULT_SEQUENCES, scope: str = "body",
+    context: int = DEFAULT_CONTEXT, sequences: int = _OVERLAP_DEFAULT_SEQUENCES, scope: str = "body",
 ) -> dict[str, JsonValue]:
     """Evaluate the causal engine with and without the shared-expert stream."""
     parsed = parse_case(case)
 
     def evaluate(enabled: bool) -> dict[str, JsonTree | PhysicalWorkGraph]:
-        runtime_fields = tuple((key, value) for key, value in parsed.runtime.metadata
-                               if key != "overlap_shared_expert")
-        runtime = replace(
-            parsed.runtime,
-            multistream_overlap_shared_expert=bool(enabled),
-            metadata=tuple(sorted((*runtime_fields, ("overlap_shared_expert", bool(enabled))))))
-        report = analyze_network_efficiency(
-            replace(parsed, runtime=runtime), phase=phase, tokens=tokens,
-            context=context, sequences=sequences, scope=scope)
-        return report
+        runtime = replace(parsed.runtime, multistream_overlap_shared_expert=bool(enabled))
+        return analyze_network_efficiency(
+            replace(parsed, runtime=runtime),
+            phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope,
+        )
 
-    baseline = evaluate(False)
-    overlapped = evaluate(True)
-    baseline_ms = float(_efficiency_number(baseline["graph_duration_ms"]))
-    overlapped_ms = float(_efficiency_number(overlapped["graph_duration_ms"]))
-    baseline_flops = float(_efficiency_number(baseline["total_flops"]))
-    overlapped_flops = float(_efficiency_number(overlapped["total_flops"]))
-    baseline_hbm = float(_efficiency_number(baseline["total_hbm_bytes"]))
-    overlapped_hbm = float(_efficiency_number(overlapped["total_hbm_bytes"]))
+    base, over = evaluate(False), evaluate(True)
+    b_ms, o_ms = float(_efficiency_number(base["graph_duration_ms"])), float(_efficiency_number(over["graph_duration_ms"]))
+    b_fl, o_fl = float(_efficiency_number(base["total_flops"])), float(_efficiency_number(over["total_flops"]))
+    b_hb, o_hb = float(_efficiency_number(base["total_hbm_bytes"])), float(_efficiency_number(over["total_hbm_bytes"]))
     return {
-        "schema": "mindie-sim.shared-expert-overlap/1",
-        "phase": phase, "tokens": int(tokens), "context": int(context),
-        "sequences": int(sequences), "scope": scope,
-        "baseline_step_ms": baseline_ms,
-        "overlapped_step_ms": overlapped_ms,
-        "saved_ms": baseline_ms - overlapped_ms,
-        "speedup_ratio": baseline_ms / max(overlapped_ms, _OVERLAP_TOLERANCE),
-        "baseline_operator_sum_ms": float(_efficiency_number(baseline["operator_sum_ms"])),
-        "overlapped_operator_sum_ms": float(_efficiency_number(overlapped["operator_sum_ms"])),
-        "baseline_total_flops": baseline_flops,
-        "overlapped_total_flops": overlapped_flops,
-        "baseline_total_hbm_bytes": baseline_hbm,
-        "overlapped_total_hbm_bytes": overlapped_hbm,
-        "flops_conserved": math.isclose(
-            baseline_flops, overlapped_flops, rel_tol=_OVERLAP_TOLERANCE, abs_tol=0.0),
-        "hbm_bytes_conserved": math.isclose(
-            baseline_hbm, overlapped_hbm, rel_tol=_OVERLAP_TOLERANCE, abs_tol=0.0),
+        "schema": "mindie-sim.shared-expert-overlap/1", "phase": phase, "tokens": int(tokens), "context": int(context),
+        "sequences": int(sequences), "scope": scope, "baseline_step_ms": b_ms, "overlapped_step_ms": o_ms,
+        "saved_ms": b_ms - o_ms, "speedup_ratio": b_ms / max(o_ms, _OVERLAP_TOLERANCE),
+        "baseline_operator_sum_ms": float(_efficiency_number(base["operator_sum_ms"])),
+        "overlapped_operator_sum_ms": float(_efficiency_number(over["operator_sum_ms"])),
+        "baseline_total_flops": b_fl, "overlapped_total_flops": o_fl,
+        "baseline_total_hbm_bytes": b_hb, "overlapped_total_hbm_bytes": o_hb,
+        "flops_conserved": math.isclose(b_fl, o_fl, rel_tol=_OVERLAP_TOLERANCE, abs_tol=0.0),
+        "hbm_bytes_conserved": math.isclose(b_hb, o_hb, rel_tol=_OVERLAP_TOLERANCE, abs_tol=0.0),
     }

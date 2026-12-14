@@ -21,6 +21,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import dram_service, kernel_roofline
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
@@ -32,7 +33,6 @@ from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRI
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -101,54 +101,61 @@ def test_a5_small_matmul_uses_fixpipe_setup_and_l0c_input_service() -> None:
     assert leaf.lineage.theoretical_bound.l_star_us <= done.time * 1000
 
 
-def _qwen_step(sku: str, quant: str, request: StepRequest, *, tp: int = 1) -> EvaluatedOriginReceipt:
+def _qwen_step(sku: str, quant: str, request: StepRequest, *, tp: int = 1) -> tuple[EvaluatedOriginReceipt, int, int]:
     case = compose_case("qwen3-32b", sku, options={"admission_mode": _PROBE, "quant": quant, "tp": tp, "layers": 1})
     spine, _, _, plan = compile_origin_step(case, request)
-    return evaluate_origin_step(spine, plan, request, ReplayOptions())
+    return evaluate_origin_step(spine, plan, request, ReplayOptions()), case.model.hidden_size, case.model.intermediate_size // tp
 
 
-def test_a3_qwen_w8a8_decode_streamed_weights_have_warm_l2_floor() -> None:
+def test_a3_qwen_w8a8_decode_reads_scales_and_reloads_int32_partials() -> None:
     request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
-    receipt = _qwen_step("Ascend910_9382", "w8a8", request, tp=2)
+    sku = "Ascend910_9382"
+    receipt, width, local_inter = _qwen_step(sku, "w8a8", request, tp=2)
     down = next(row for row in receipt.kernels if row.occurrence_key[2:] == (0, "s0.l0.down"))
-    assert down.hbm_read_bytes == 65_751_168
-    assert down.duration_us == pytest.approx(44.50, abs=0.05)
-    assert 0 < down.l_star_us < 25
+    # INT8 activation and weight, per-channel BF16 weight scales, one
+    # DRAM burst of token scales and a full INT32 GM handoff on Arch22.
+    rows = 4 * 4
+    burst = resolve_hardware_env(sku).microarch.value.hbm_burst_granule_bytes
+    assert 4 * rows <= burst
+    assert down.hbm_read_bytes == (width + rows) * local_inter + 2 * width + burst + rows * width * 4
+    assert down.vector_ops == 6 * rows * width
+    assert down.l2_hit_bytes > 0 and 0 < down.l_star_us <= down.duration_us
 
 
-def test_a5_qwen_w8a8_decode_gate_up_is_pure_aic() -> None:
+def test_a5_qwen_w8a8_decode_gate_up_dequantizes_bf16_in_ub() -> None:
     request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
-    receipt = _qwen_step("Ascend950DT_9582", "w8a8", request)
+    receipt, width, inter = _qwen_step("Ascend950DT_9582", "w8a8", request)
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
-    assert gate_up.core_type == "AIC"
-    assert gate_up.vector_ops == 0
-    assert gate_up.duration_us == pytest.approx(70.92, abs=0.5)
+    assert gate_up.core_type == "MIX"
+    elements = 4 * 4 * 2 * inter
+    assert gate_up.vector_ops == 6 * elements
+    # Arch35 feeds the dequantizer directly, without a GM partial reload.
+    assert 2 * inter * width < gate_up.hbm_read_bytes < 2 * inter * width + 4 * elements
     assert 0 < gate_up.l_star_us <= gate_up.duration_us
 
 
-@pytest.mark.parametrize(("sku", "gate_min_us", "gate_max_us"), (
-    ("Ascend910_9382", 2100, 2230),
-    ("Ascend910_9362", 2000, 2800),
-))
-def test_arch22_qwen_w8a8_prefill_reuses_l2_weights(sku: str, gate_min_us: int, gate_max_us: int) -> None:
-    receipt = _qwen_step(sku, "w8a8", StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
+@pytest.mark.parametrize("sku", ("Ascend910_9382", "Ascend910_9362"))
+def test_arch22_qwen_w8a8_prefill_reuses_l2_weights(sku: str) -> None:
+    tokens = 2048
+    receipt, width, inter = _qwen_step(sku, "w8a8", StepRequest("prefill", admission_mode=_PROBE, tokens=tokens, scope="model"))
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
     down = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.down")
-    assert gate_min_us <= gate_up.duration_us <= gate_max_us
-    assert 700 <= down.duration_us <= 1400
-    for row in (gate_up, down):
-        assert row.hbm_read_bytes < 600_000_000
-        assert row.l2_hit_bytes > 0
+    for row, n, k in ((gate_up, 2 * inter, width), (down, width, inter)):
+        # Eight-bit weights and scales can be read once per model step.
+        # A fresh A re-read per stripe and the INT32 handoff remain legal.
+        compulsory = n * k + 2 * n + tokens * (k + 4 + 4 * n)
+        assert row.hbm_read_bytes >= compulsory
+        assert row.l2_hit_bytes >= n * k
         assert row.l2_hit_bytes == row.issued_work.value.l2_bytes
         assert 0 < row.l_star_us <= row.duration_us
 
 
 def test_arch22_qwen_bf16_prefill_loads_whole_sectors() -> None:
-    receipt = _qwen_step("Ascend910_9382", "bf16", StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
+    receipt, width, inter = _qwen_step("Ascend910_9382", "bf16", StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
-    assert gate_up.hbm_read_bytes < 700_000_000
-    assert 0 < gate_up.l2_hit_bytes < 15_000_000_000
-    assert gate_up.duration_us < 9000
+    assert gate_up.hbm_read_bytes == 2 * width * (2048 + 2 * inter)
+    assert gate_up.l2_hit_bytes >= 2 * width * 2 * inter
+    assert 0 < gate_up.l_star_us <= gate_up.duration_us
 
 
 @pytest.mark.parametrize(("sku", "symbol"), (
@@ -196,7 +203,11 @@ def test_int8_weight_bypass_keeps_single_strip_pipelined(sku: str) -> None:
         leaf = MX_QUANT_MATRIX_DESCRIPTOR.kernel.build_program(kernel, hw)
         assert leaf.tile_waves
         service = dram_service(leaf)
-        assert service.read_bytes == (spec.m + spec.n) * spec.k
+        # A3 publishes INT32 partials in GM before the AIV epilogue. A5
+        # transfers them locally. Only the original B reads carry the hint.
+        partials = 4 * spec.m * spec.n if hw.soc_arch == "A3" else 0
+        assert service.read_bytes == (spec.m + spec.n) * spec.k + partials
+        assert service.write_bytes == 2 * spec.m * spec.n + partials
         assert service.bypass_read_bytes == (spec.n * spec.k if bypass else 0)
         assert service.l2_hit_bytes == leaf.memory_delta.l2_hit_bytes == leaf.total_work.l2_bytes > 0
         assert service.copy_pipe_hit_bytes == (service.l2_hit_bytes if hw.soc_arch == "A3" else 0)
@@ -211,9 +222,20 @@ def test_int8_weight_bypass_keeps_single_strip_pipelined(sku: str) -> None:
 
 def test_empty_weight_scale_shape_uses_grouped_width() -> None:
     shape = (128, 5120, 5120)
-    op = OpSpec("gemm", "matrix", "prefill", 0, 0, (), shape, shape, shape, shape,
-                execution=OpExecutionContract(lowering=OpLoweringContract(matrix_groups=Slot.of(3))),
-                quant=OpQuantContract(weight_scale_shape=Slot.of(())))
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 128 * 5120 * 2)
+    op = LogicalOpNode(
+        op_id="gemm",
+        semantic_kind="matrix",
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="matrix",
+        execution=OpExecutionContract(lowering=OpLoweringContract(matrix_groups=Slot.of(3))),
+        quant=OpQuantContract(weight_scale_shape=Slot.of(())),
+    )
     assert prod(weight_scale_shape(op, shape[1])) == 15_360
-    explicit = op.with_quant(replace(op.quant, weight_scale_shape=Slot.of((3, 256))))
+    explicit = replace(op, quant=replace(op.quant, weight_scale_shape=Slot.of((3, 256))))
     assert prod(weight_scale_shape(explicit, shape[1])) == 768

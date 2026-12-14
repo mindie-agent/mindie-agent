@@ -12,7 +12,7 @@
 
 [Role] Stream multi-rank Ascend plog/stdout logs in O(1) memory (<16 MiB peak RSS) using
 a bounded min-heap (Top-K <= 32), bounded cascading timeout list (<= 8), and bounded
-rolling context window (<= 64 lines), covering all 14 Ascend fault rule classes plus
+rolling context window (<= 64 lines), covering Ascend runtime faults plus
 optional read-only `/proc/<pid>/{environ,maps}` audit and remote in-place execution.
 [Invariants]
 - Strictly zero `torch` / `torch_npu` imports and zero full-file string concatenation.
@@ -125,6 +125,8 @@ MODEL_FAULT_CATEGORIES: tuple[str, ...] = (
     "hbm_oom",
     "host_oom",
     "hccl_collective_timeout",
+    "hccl_ep_buffer_too_small",
+    "compiled_kernel_unpack_mismatch",
     "hccl_transport_or_init_error",
     "aclgraph_capture_or_replay_fault",
     "custom_op_abi_or_kernel_mismatch",
@@ -180,7 +182,36 @@ _HCCL_TRANSPORT_ACTIONS = (
     "Inspect `hccn_tool` link state, rank table configuration, and inter-node reachability.",
 )
 
+_EP_WINDOW = _FaultRule(
+    "hccl_ep_buffer_too_small", "critical", "expert_parallel_communication_capacity",
+    re.compile(r"\bHCCL_BUFFSIZE_EP\s+is\s+too\s+small\b", re.IGNORECASE), False,
+    (
+        "Compare the required and actual EP window in bytes on each rank. Check the effective "
+        "HCCL_BUFFSIZE_EP in MiB and available device memory before resizing or reducing the dispatch batch.",
+        "Recheck the largest routed batch and confirm the assertion and downstream vector errors clear.",
+    ),
+)
+_EP_BYTES = re.compile(
+    r"\bNEEDED_HCCL_BUFFSIZE\s*=\s*([0-9]{1,20})\s+bytes,\s*"
+    r"actual\s+CCL_BUFFSIZE\s*=\s*([0-9]{1,20})\s+bytes\b", re.IGNORECASE,
+)
+_KERNEL_UNPACK = _FaultRule(
+    "compiled_kernel_unpack_mismatch", "error", "compiled_kernel_interface",
+    re.compile(r"\bValueError:\s+(?:not enough|too many) values to unpack\b", re.IGNORECASE), False,
+    (
+        "Compare the generated kernel signature with the runtime arguments. Check graph identities "
+        "and cache directories for independently compiled modules.",
+        "Preserve the failing artifacts. Compare an isolated cold build with the same inputs before "
+        "attributing the mismatch to cache reuse.",
+    ),
+)
+_GENERATED_KERNEL = re.compile(r"""File\s+["']<string>["'],\s+line\s+\d+,\s+in\s+kernel\b""")
+_IMPORT_PROBE = re.compile(r"^Module ([\w.]+) was found but failed to import$")
+_MISSING_MODULE = re.compile(r"""^ModuleNotFoundError: No module named ['"]([\w.]+)['"]$""")
+
 _FAULT_RULES: tuple[_FaultRule, ...] = (
+    _EP_WINDOW,
+    _KERNEL_UNPACK,
     _FaultRule(
         category="aicore_exception",
         severity="critical",
@@ -309,7 +340,7 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         pattern=re.compile(
             r"\b(?:EZ3002|EZ3003|E80000|E80001|E80012|E30001|"
             r"undefined\s+symbol|ASCEND_CUSTOM_OPP_PATH.*\b(?:failed|error)|No\s+supported\s+op\s+kernel|"
-            r"op_api/lib|tiling\s+failed)\b",
+            r"op_api/lib.*\b(?:not\s+found|cannot\s+open|failed)|tiling\s+failed)\b",
             re.IGNORECASE,
         ),
         is_timeout=False,
@@ -338,7 +369,7 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="error",
         domain="enginecore_ipc_and_shm",
         pattern=re.compile(
-            r"(?:/dev/shm/hccl|\b(?:EngineCore.*\b(?:failed|error|died|crash)|shm_open|SIGBUS|shared\s+memory\s+bus\s+error|"
+            r"(?:/dev/shm/hccl|\b(?:EngineCore\b.*\b(?:failed|error|died|crash)|shm_open|SIGBUS|shared\s+memory\s+bus\s+error|"
             r"zmq\s+ipc\s+error|EngineCoreProc\s+died)\b)",
             re.IGNORECASE,
         ),
@@ -414,7 +445,8 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="error",
         domain="kv_cache_disaggregation",
         pattern=re.compile(
-            r"\b(?:mooncake|transfer_engine|kv_transfer\s+failed|"
+            r"\b(?:(?:mooncake|transfer_engine)\b.*\b(?:failed|failure|error|unreachable|timeout|refused)|"
+            r"kv_transfer\s+failed|"
             r"rdma_mr\s+register\s+failed|prefill_decode\s+transfer\s+error)\b",
             re.IGNORECASE,
         ),
@@ -612,15 +644,62 @@ def _code_priority(code: str) -> int:
     return 0 if grounded else 1
 
 
-def _select_rule(line: str, codes: tuple[str, ...], *, is_info: bool) -> _FaultRule | None:
+def _generated_kernel_frame(frame: str, error: str) -> bool:
+    """Join only adjacent records from the same worker in a merged traceback."""
+    if not _GENERATED_KERNEL.search(frame):
+        return False
+    return (
+        _LINE_PID_RE.findall(frame) == _LINE_PID_RE.findall(error)
+        and _RANK_LINE_RE.findall(frame) == _RANK_LINE_RE.findall(error)
+    )
+
+
+def _optional_import_probe(context: deque[str]) -> bool:
+    """A dependency discovery probe can report an absent optional module."""
+    missing = _MISSING_MODULE.fullmatch(context[-1])
+    if not missing:
+        return False
+    # Keep standalone failures and real application imports visible. Only
+    # exclude the matched capability probe's own short lookup traceback.
+    frames = list(context)[-9:-1]
+    discovery = False
+    while frames:
+        line = frames.pop()
+        if line == "Traceback (most recent call last):" and frames and discovery:
+            probe = _IMPORT_PROBE.fullmatch(frames[-1])
+            return bool(probe and (probe[1] == missing[1] or probe[1].startswith(missing[1] + ".")))
+        if not line.startswith(" "):
+            break
+        if "in _has_module" in line or "importlib.util.find_spec(" in line:
+            discovery = True
+    return False
+
+
+def _ep_evidence(line: str) -> str:
+    """Preserve the diagnostic tail of an assertion with a long C++ signature."""
+    match = _EP_BYTES.search(line)
+    if not match:
+        return "HCCL_BUFFSIZE_EP is too small"
+    needed, actual = map(int, match.groups())
+    mib = 1 << 20
+    return (
+        f"HCCL_BUFFSIZE_EP needs {needed} bytes (minimum {(needed + mib - 1) // mib} MiB), "
+        f"actual {actual} bytes"
+    )
+
+
+def _select_rule(
+    line: str, codes: tuple[str, ...], *, is_info: bool, generated_kernel: bool = False,
+) -> _FaultRule | None:
     # Concrete text evidence takes precedence over a generic runtime wrapper.
     rule = next(
         (r for r in _FAULT_RULES
-         if r not in (_UNCLASSIFIED, _ALLOCATION) and r.pattern.search(line)),
+         if r not in (_UNCLASSIFIED, _ALLOCATION)
+         and (r is not _KERNEL_UNPACK or generated_kernel) and r.pattern.search(line)),
         None,
     )
     code_rule = _code_rule(codes[0]) if codes and not is_info else None
-    if rule is not None and rule.category == "host_oom":
+    if rule is _EP_WINDOW or (rule is not None and rule.category == "host_oom"):
         return rule
     if code_rule is not None:
         if code_rule is _ALLOCATION and rule is not None and rule.category == "hbm_oom":
@@ -1134,6 +1213,7 @@ class _StreamingTriageAccumulator:
         rolling_ctx: deque[str] = deque(maxlen=ROLLING_CONTEXT_WINDOW)
         pem_state = PemStreamState()
         pending: _CoreEvent | None = None
+        last_ep: tuple[int | None, str] | None = None
 
         for lineno, line, nbytes in lines:
             self._bytes_scanned += nbytes
@@ -1162,6 +1242,8 @@ class _StreamingTriageAccumulator:
 
             if _FLA_OPP_WARNING_RE.search(sanitized_line):
                 continue
+            if short_line.startswith("ModuleNotFoundError:") and _optional_import_probe(rolling_ctx):
+                continue
 
             is_info = _INFO_LINE_RE.match(sanitized_line) is not None
             if not (was_in_pem or "-----" in line):
@@ -1174,7 +1256,11 @@ class _StreamingTriageAccumulator:
             code_text = _LOG_PROCESS_THREAD_ID_RE.sub(" ", signal_line)
             codes = tuple(dict.fromkeys(match[1].upper() for match in _CANN_OR_RTS_CODE_RE.finditer(code_text)))
             codes = tuple(sorted(codes, key=_code_priority))
-            matched_rule = _select_rule(signal_line, codes, is_info=is_info)
+            generated = (
+                len(rolling_ctx) > 1 and _KERNEL_UNPACK.pattern.search(signal_line) is not None
+                and _generated_kernel_frame(rolling_ctx[-2], signal_line)
+            )
+            matched_rule = _select_rule(signal_line, codes, is_info=is_info, generated_kernel=generated)
             rank_id = _infer_rank(sanitized_line, file_rank)
             ts_str, ts_ord = _parse_timestamp(sanitized_line)
             task_match = _TASK_RE.search(signal_line)
@@ -1185,6 +1271,20 @@ class _StreamingTriageAccumulator:
             device = device_match[1] if device_match else None
             subunit = decode_aicore_subunit(signal_line)
             is_core = matched_rule is not None and matched_rule.category == "aicore_exception"
+            if matched_rule is _EP_WINDOW:
+                # Byte counts can resemble six-digit RTS codes. One kernel can
+                # print the identical assertion on every vector block.
+                short_line = _ep_evidence(signal_line)
+                codes = ()
+                rolling_ctx[-1] = short_line
+                if last_ep == (rank_id, short_line):
+                    continue
+                last_ep = (rank_id, short_line)
+            elif (is_core and last_ep is not None and last_ep[0] in (None, rank_id)
+                  and (not codes or codes[0] == "507035" or codes[0] in _GENERIC_WRAPPER_CODES)):
+                # Device assertions often have no clock. Keep a subsequent
+                # vector wrapper from jumping ahead solely because it has one.
+                ts_ord = _NO_TS_ORD
 
             if pending is not None:
                 is_detail = matched_rule in (None, _UNCLASSIFIED) and (

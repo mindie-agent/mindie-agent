@@ -98,11 +98,11 @@
 
 ### INV-CERT-PUBLISHED-FIELD
 
-- **输入与单位**：Farkas 下界证明 `l_star_lean_ns`、对外发布字段 `l_global_ns` 与已命中 L2 的热读字节。
-- **数学规则**：最优性证书校验当且仅当内部证明成立且 `l_global_ns == l_star_lean_ns` 时通过；已在 L2 命中的热读字节对应的必经 HBM 冷读下界工作量必须为 `0 B`。
+输入包括整数资源证书、依赖路径、发布的 `l_star_lean_ns` 和命中 L2 的读字节数。
+资源证书必须覆盖每种合法选择。发布值等于已校验路径和已证明资源下界的较大者。完全命中 L2 的读操作不产生必经 HBM 冷读流量。
 - **Lean 定理**：`published_field_sound`。
-- **生产所有者与测试**：`mindie_agent.sim.rewrite.dual_cert:check_optimality_certificate` · `oracle_certificate_published_field` · `tests/sim/spec_oracle/test_closure_oracles.py::test_inv_cert_published_field`。
-- **实测基线与关闭波次**：篡改 `l_global_ns = 1000`（`l_star_lean_ns = 10`）仍返回 `True`，且完全驻留 L2 的 `1,024 B` 热读仍被计入必经 HBM 下界；目标波次 `5C1`。
+- **生产所有者与测试**：`mindie_agent.sim.modeling.linear_program:check_bound_certificate` · `oracle_certificate_published_field` · `tests/sim/spec_oracle/test_closure_oracles.py::test_inv_cert_published_field`。
+回归测试拒绝将 10 ns 的证明篡改为 1,000 ns，并核对完全驻留的 1,024 字节读取。
 
 ### INV-ROOFLINE-UPPER-SUPPLY
 
@@ -268,7 +268,7 @@ Wave 5C2 在规范修订版 12 中关闭 34 项不变量中的 31 项。本节�
 
 凸区域融合保留可达状态下的检查点值、有序效果和每条存活边的操作数。常量折叠或别名须为每个输出绑定其到达定义，包括端口和版本。消除事务须证明驻留位置和生命周期，并计入替代路径的溢出开销。
 
-验证有见证的折叠，保留写入八字节并计入溢出四字节。拒绝缺少消除见证或篡改折叠常量的方案。
+实测用例将带版本的 16 字节中间值保留在 L2，保留 8 字节写入，计入 4 字节溢出和一次 DCCI，并拒绝过期的生产者版本。
 
 代表性 Lean 定理 · `convex_dag`, `fusion_zero_budget_exact`, `fusion_trace_and_elimination`, `wrong_fold_literal_rejected`. [Lean 模块](../../formal/MindIESimSpec/Wave5C2Invariants.lean) · [闭环测试 `test_inv_fusion_equiv`](../../tests/sim/spec_oracle/test_closure_oracles.py)
 

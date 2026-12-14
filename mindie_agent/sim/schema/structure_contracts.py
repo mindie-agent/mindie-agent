@@ -60,10 +60,13 @@ GDN_PREPARE_FP32_OUTPUTS = 3
 GDN_OUTPUT_BF16_INPUTS = 4
 GDN_GATING_RANK = 2
 GDN_GATING_DTYPES = frozenset({"bf16", "fp16", "fp32"})
-GDN_GATING_FUSED_RECIPE = "ascend_gdn_fused_gating"
+GDN_GATING_FUSED_IMPLEMENTATION = "ascend_gdn_fused_gating"
 GDN_GATING_NATIVE_KINDS = frozenset({"", "fused_gdn_gating_kernel"})
-GDN_GATING_FP32_A_LOG_RECIPES = frozenset({
-    GDN_GATING_FUSED_RECIPE, "ascend_gdn_decode_gating", "fused_gdn_gating_fp32_call",
+GDN_GATING_FP32_A_LOG_SOURCES = frozenset({
+    GDN_GATING_FUSED_IMPLEMENTATION,
+    "ascend_gdn_decode_gating",
+    "fused_gdn_gating",
+    "fused_gdn_gating_fp32_call",
 })
 GDN_GATING_BETA_TAGS = {
     "bf16_beta": "bf16",
@@ -180,9 +183,14 @@ def gdn_gating_contract(op: StructureOperator) -> Slot[Contract]:
     output_beta = wire_text(wire_field(out_dtypes, "beta"))
     b_dtype = wire_text(recurrent.b_dtype) or declared_beta or output_beta or tagged_beta or a_dtype
     beta_dtype = output_beta or declared_beta or tagged_beta or b_dtype
+    source_name = wire_text(wire_field(op.values.native_source, "name"))
+    impl_name = wire_text(wire_field(op.native.implementation_binding, "implementation"))
     a_log_dtype = wire_text(op.recurrent.a_log_dtype) or wire_text(op.recurrent.legacy_a_log_dtype)
     if not a_log_dtype:
-        if op.recipe not in GDN_GATING_FP32_A_LOG_RECIPES and not native_kind:
+        if (source_name not in GDN_GATING_FP32_A_LOG_SOURCES
+                and impl_name not in GDN_GATING_FP32_A_LOG_SOURCES
+                and "fp32_decay" not in outputs_tag
+                and not native_kind):
             raise ModelingError("gdn_gating_a_log_dtype_required")
         a_log_dtype = "fp32"
     g_dtype = wire_text(wire_field(out_dtypes, "g")) or wire_text(op.recurrent.decay_dtype)
@@ -190,11 +198,12 @@ def gdn_gating_contract(op: StructureOperator) -> Slot[Contract]:
         if "fp32_decay" not in outputs_tag:
             raise ModelingError("gdn_gating_decay_dtype_required")
         g_dtype = "fp32"
-    default_dt_bias = (
-        "fp32"
-        if wire_truth(op.recurrent.has_dt_bias) or op.recipe == GDN_GATING_FUSED_RECIPE
-        else ""
+    fused_gating = (
+        wire_truth(op.recurrent.has_dt_bias)
+        or impl_name == GDN_GATING_FUSED_IMPLEMENTATION
+        or source_name == GDN_GATING_FUSED_IMPLEMENTATION
     )
+    default_dt_bias = "fp32" if fused_gating else ""
     dt_bias_dtype = wire_text(op.recurrent.dt_bias_dtype) or default_dt_bias
     checked = [a_log_dtype, a_dtype, b_dtype]
     if dt_bias_dtype:
@@ -266,6 +275,10 @@ def _recurrent_state_dtype(op: StructureOperator) -> Slot[str]:
     return EMPTY_SLOT
 
 
+def _is_gated_norm(op: StructureOperator) -> bool:
+    return op.norm.gate_present is True and op.norm.norm_kind == "rmsnorm"
+
+
 def comparison_scope(op: StructureOperator) -> str | WireFields:
     family = op.family
     if wire_truth(op.norm.native_norm_kind):
@@ -286,7 +299,7 @@ def comparison_scope(op: StructureOperator) -> str | WireFields:
     if family == "layernorm":
         return ("active_input_affine_and_primary_output_descriptors; "
                 "mean_rstd_auxiliary_outputs_epsilon_and_dispatch_not_compared")
-    if op.recipe == "linear_output_norm_gate":
+    if _is_gated_norm(op):
         if op.recurrent.recurrent_attention_kind == "kda":
             return ("active_gated_norm_rows_width_weight_dtype_and_format; "
                     "leading_tensor_axes_epsilon_activation_residual_bias_and_auxiliary_stats_not_compared; "
@@ -382,11 +395,10 @@ def predicted_contract(
     family = op.family
     if op.source_boundary == "call":
         return EMPTY_SLOT
-    if (family == "cast" and op.recipe == "expert_weight_scale_cast"
-            and op.matrix.mc2_unfused_storage.present):
+    if family == "cast" and op.matrix.mc2_unfused_storage.present:
         return Slot.of(("native_tensor_abi", "Cast", ((shape, "fp32", "ND"),),
                 ((shape, "bf16", "ND"),)))
-    if (family == "tensor_materialization" and op.recipe == "tensor_copy"
+    if (family == "tensor_materialization"
             and op.native.native_kind == "TensorMove"
             and op.native.native_tensor_layout == "ND"):
         tensor = (shape, op.dtype, "ND")
@@ -413,7 +425,7 @@ def predicted_contract(
         ))
     if family == "layernorm":
         return layer_norm_contract(op)
-    if op.recipe == "linear_output_norm_gate":
+    if _is_gated_norm(op):
         return gated_norm_contract(op)
     if family == "attention":
         return attention_contract(op)

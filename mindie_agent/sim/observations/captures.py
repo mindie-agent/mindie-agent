@@ -2418,7 +2418,7 @@ def _gdn(observation: Mapping[str, object]) -> _CallBinding:
     call = binding["call"]
     assert call is not None
     ledger = dict(call.ledger.items())
-    definition = CallDefinition(call.ops, {}, dict(ledger), call.limitations)
+    definition = CallDefinition(call.ops, {}, dict(ledger), call.limitations, nodes=call.ops)
     return definition, {**ledger, "unresolved": list(call.limitations)}, {
         "invocations": 1, "mode": "eager"}
 
@@ -2466,9 +2466,10 @@ def _compare_prediction(
     case: Case, call: _BoundCall, schedule: _CallSchedule, with_submission: bool,
     submission: Mapping[str, JsonTree] | None, key: str, scenario: str,
 ) -> dict[str, object]:
+    ops = call.nodes if isinstance(call, (ActivationCall, CallDefinition)) and call.nodes else call.ops
     try:
         result = call_costs(
-            case, call.ops, recipes=call.recipes, **schedule,
+            case, ops, recipes=call.recipes, **schedule,
             include_submission=with_submission, submission=submission,
         )
     except ValueError as exc:

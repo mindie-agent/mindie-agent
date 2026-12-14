@@ -14,6 +14,7 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.conservation import logical_state_planes
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
@@ -39,7 +40,7 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
     assert receipt.enforcement_mode == "strict_fail_closed"
     assert not receipt.violations
 
-    ops = {op.op_id: op for entry in compiled.executable for op in entry.ops}
+    ops = {op.op_id: op for _, nodes in compiled.logical_nodes for op in nodes}
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}
     assert not any(
         "split_qkv_rmsnorm_mrope_kernel" in kernel.abi_binding.device_kernel_expansion
@@ -54,15 +55,25 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
     for layer in case.model.layer_plans:
         prefix = f"s0.l{layer.index}"
         rotary = ops[f"{prefix}.rope"].execution.lowering
-        query_norm = ops[f"{prefix}.q_norm"]
-        assert query_norm.execution.pointwise.norm_weight_offset.value == 1.0
-        norm = query_norm.execution.lowering.native_implementation.value
-        assert norm.native_kinds == ("GemmaRmsNorm",)
-        assert tuple(port.port.value for port in norm.inputs) == ("x", "gamma")
-        assert tuple(port.port.value for port in norm.outputs) == ("y", "rstd")
         if not layer.indexer:
+            query_norm = ops[f"{prefix}.q_norm"]
+            assert query_norm.execution.pointwise.norm_weight_offset.value == 1.0
+            norm = query_norm.execution.lowering.native_implementation.value
+            assert norm.native_kinds == ("GemmaRmsNorm",)
+            assert tuple(port.port.value for port in norm.inputs) == ("x", "gamma")
+            assert tuple(port.port.value for port in norm.outputs) == ("y", "rstd")
             assert not rotary.native_implementation.present
+            assert rotary.native_kind.value.value == "_triton_rope"
             continue
+        assert f"{prefix}.q_norm" not in ops
+        assert f"{prefix}.k_norm" not in ops
+        assert f"{prefix}.cache" not in ops
+        assert f"{prefix}.index_store" not in ops
+        assert f"{prefix}.index_topk" not in ops
+        assert ops[f"{prefix}.index_wq"].ports.alias_of.value.value == f"{prefix}.qkv"
+        assert ops[f"{prefix}.index_wk"].ports.alias_of.value.value == f"{prefix}.qkv"
+        logical_nodes = {n.op_id: n for _, nodes in invocation.program.graph.nodes_by_rank for n in nodes}
+        assert logical_state_planes(logical_nodes[f"{prefix}.rope"]) == ("kv_k", "kv_v", "dsa_index")
         prepare = rotary.native_implementation.value
         assert prepare.native_kinds == (_PREPARE,)
         assert prepare.inputs[0].producer.value.value == f"{prefix}.qkv"
@@ -70,11 +81,35 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
         attention = ops[f"{prefix}.attention"]
         assert attention.execution.lowering.native_kind.value.value == symbols.GenericBlockSparseAttention
         assert metadata_kernels.intersection(
-            (*attention.deps, *(ancestor for dep in attention.deps for ancestor in ops[dep].deps))
+            (*attention.data_deps, *(ancestor for dep in attention.data_deps for ancestor in ops[dep].data_deps))
         )
-    activation = ops["s0.l0.swiglu"].execution.lowering.native_implementation.value
-    assert activation.abi_id.value == symbols.ClippedSwiglu
-    assert activation.inputs[0].shape.value[-1] == 2 * activation.outputs[0].shape.value[-1]
+    if sku == "Ascend910_9382":
+        activation = ops["s0.l0.swiglu"].execution.lowering.native_implementation.value
+        assert activation.abi_id.value == symbols.ClippedSwiglu
+        assert activation.inputs[0].shape.value[-1] == 2 * activation.outputs[0].shape.value[-1]
+    else:
+        assert not any(
+            "ClippedSwiglu" in kernel.abi_binding.device_kernel_expansion
+            for kernel in kernels.values()
+        )
+        chain_kinds = tuple(
+            ops[f"s0.l0.swiglu{suffix}"].execution.lowering.native_implementation.value.native_kinds[0]
+            for suffix in (".gate_clamp", ".up_clamp", ".gate_muls", ".gate_sigmoid", ".gate_mul", ".up_add", "")
+        )
+        assert chain_kinds == ("ClipByValueV2", "ClipByValueV2", "Muls", "Sigmoid", "Mul", "Add", "Mul")
+
+
+def test_minimax_a3_w8a8_shared_expert_uses_dequant_swiglu_quant() -> None:
+    case = compose_case("minimax-m3.1", "Ascend910_9382", options={"layers": 4, "quant": "w8a8"})
+    spine = CanonicalOriginSpine(case)
+    invocation = spine.resolve_invocation(StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE))
+    compiled = spine.compile_invocation(invocation.program, invocation)
+    physical = compiled.physical_plan
+    physical.validate_executable_abis()
+    assert physical.verify_work_conservation().value.is_clean
+    kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}
+    assert kernels["s0.l3.shared.down.quantize"].abi_binding.device_kernel_expansion == ("DequantSwigluQuant",)
+    assert "s0.l3.shared.swiglu" not in kernels
 
 
 @pytest.mark.live_npu

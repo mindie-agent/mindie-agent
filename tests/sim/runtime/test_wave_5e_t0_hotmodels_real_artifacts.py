@@ -28,6 +28,7 @@ from mindie_agent.sim.catalog.loading import CONFIG_DIR, load_model
 from mindie_agent.sim.catalog.npu_checkpoints import resolve_checkpoint_metadata
 from mindie_agent.sim.catalog.weights import layer_weight_terms
 from mindie_agent.sim.compose.inputs import validate_plane1_executable_model
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.stack import (
     compute_model_checkpoint_fingerprint,
@@ -85,7 +86,7 @@ def test_qwen_recurrent_sparse_vision_and_dense_geometry():
 
     visual = load_model("qwen2.5-vl-72b")
     assert visual.vision.value.kind == "qwen2_5_vl" and visual.vision.value.layers == 32
-    assert dict(visual.metadata)["rope_parameters"]["mrope_section"] == [16, 24, 24]
+    assert visual.lowering_hints.rope_parameters.value.mrope_section == Slot.of((16, 24, 24))
     assert all(plan.attention == "gqa" and plan.window == 0 for plan in visual.layer_plans)
     terms = layer_weight_terms(visual.layer_plans[0], visual)
     assert {term.name for term in terms if term.category == "qkv_bias"} == {

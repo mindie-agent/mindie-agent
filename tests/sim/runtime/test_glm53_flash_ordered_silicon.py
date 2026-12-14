@@ -228,7 +228,7 @@ def test_glm53_a5_nope_bf16_kda_writeback_and_replicated_sp_dense_mlp() -> None:
     assert "SparseFlashMlaMetadata" in symbols
     assert "SparseFlashMla" in symbols
     assert "GatherV2" in symbols
-    assert "RmsNormDynamicMxQuant" in symbols
+    assert "DynamicMxQuant" in symbols
     for forbidden in (
         "AllGatherMatmul",
         "MatmulReduceScatter",

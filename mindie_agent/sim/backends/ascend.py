@@ -40,11 +40,6 @@ from typing import ClassVar, TypedDict
 from mindie_agent.contracts.ascend_identity import resolve_ascend_sku as resolve_ascend_identity
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, _positive_float
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, freeze_json
-from mindie_agent.sim.schema.json_wire import (
-    decode_json_object, encode_json, is_wire_null, normalize_json_object, parse_json, wire_array,
-    wire_integer, wire_mapping, wire_number,
-)
 from mindie_agent.sim.schema.device_input import (
     AIC_RATE_KEYS,
     AIV_RATE_KEYS,
@@ -54,6 +49,18 @@ from mindie_agent.sim.schema.device_input import (
 )
 from mindie_agent.sim.schema.device_input import (
     _deep_merge as _merge_nested,
+)
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, freeze_json
+from mindie_agent.sim.schema.json_wire import (
+    decode_json_object,
+    encode_json,
+    is_wire_null,
+    normalize_json_object,
+    parse_json,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+    wire_number,
 )
 
 from .ascend_channels import (
@@ -586,7 +593,8 @@ def ascend_ranks_per_node(sku: str, topology_preset: Slot[str] = EMPTY_SLOT) -> 
 
 def _profile_ranks_per_node(sku: str, topology_preset: Slot[str], declaration: Mapping[str, JsonValue]) -> int:
     sku_width = default_ranks_per_node(sku)
-    if sku in _profiles() and sku.startswith("Ascend910_93") and sku_width == A3_COMPACT_NODE_RANKS:
+    wide_preset = sku == "Ascend910_9382" and topology_preset.value_or("") in {"a3_16p", "a3_superpod"}
+    if not wide_preset and sku in _profiles() and sku.startswith("Ascend910_93") and sku_width == A3_COMPACT_NODE_RANKS:
         return sku_width
     preset = ASCEND_TOPOLOGY_PRESETS.get(topology_preset.value, {}) if topology_preset.present else {}
     return wire_integer(_first_declared(

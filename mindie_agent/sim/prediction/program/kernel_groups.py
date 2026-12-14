@@ -23,17 +23,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import KernelGroupBuffer, KernelGroupDeclaration
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import (
-    project_json,
-    wire_mapping,
-)
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.json_wire import project_json, wire_mapping
+
+_GroupOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.hardware import Device
@@ -71,14 +71,32 @@ class _GroupExecution(Protocol):
     def cost(self) -> _InvocationLedger: ...
 
 
-def declaration(op: OpSpec) -> KernelGroupDeclaration | None:
+def _op_id(op: _GroupOp) -> str:
+    return op.occurrence_key[3] if isinstance(op, PhysicalKernelOp) else op.op_id
+
+
+def _op_stage(op: _GroupOp) -> int:
+    return op.occurrence_key[1] if isinstance(op, PhysicalKernelOp) else op.stage
+
+
+def _op_stream(op: _GroupOp) -> str:
+    return (f"s{op.stream_id}" if op.stream_id else "main") if isinstance(op, PhysicalKernelOp) else (op.stream or "main")
+
+
+def _op_deps(op: _GroupOp) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*op.data_deps, *op.control_deps), False)) if op.control_deps else op.data_deps
+
+
+def declaration(op: _GroupOp) -> KernelGroupDeclaration | None:
+    if isinstance(op, PhysicalKernelOp):
+        return None
     group = op.execution.lowering.kernel_group
     return group.value if group.present else None
 
 
 @dataclass
 class KernelGroup:
-    members: list[OpSpec]
+    members: list[_GroupOp]
     startup: Event
     completion: Event
     buffers: tuple[KernelGroupBuffer, ...]
@@ -94,18 +112,18 @@ class KernelGroups:
     """Compile groups without putting iteration history on Execution."""
 
     def __init__(
-        self, execution: _GroupExecution, ops: Sequence[OpSpec], replica: int, prefix: str
+        self, execution: _GroupExecution, ops: Sequence[_GroupOp], replica: int, prefix: str
     ) -> None:
         self.execution, self.replica, self.prefix = execution, replica, prefix
         self.groups: dict[str, KernelGroup] = {}
         self.owner = f"replica:{replica}"
-        declarations: dict[str, list[tuple[OpSpec, KernelGroupDeclaration]]] = {}
+        declarations: dict[str, list[tuple[_GroupOp, KernelGroupDeclaration]]] = {}
         by_declaration: dict[str, KernelGroupDeclaration] = {}
         for op in ops:
             info = declaration(op)
             if not info:
                 continue
-            by_declaration[op.op_id] = info
+            by_declaration[_op_id(op)] = info
             declarations.setdefault(info.group_id, []).append((op, info))
         for group_id, rows in declarations.items():
             members = [op for op, _ in rows]
@@ -114,7 +132,7 @@ class KernelGroups:
             if (len(entries) != 1 or entries[0] is not members[0]
                     or len(exits) != 1 or exits[0] is not members[-1]):
                 raise ModelingError(f"device_kernel_group_requires_ordered_entry_and_exit:{group_id}")
-            if len({(op.stage, info.kernel) for op, info in rows}) != 1:
+            if len({(_op_stage(op), info.kernel) for op, info in rows}) != 1:
                 raise ModelingError(f"device_kernel_group_identity_or_stage_mismatch:{group_id}")
             buffers = rows[0][1].buffers
             if any(info.buffers for _, info in rows[1:]):
@@ -127,72 +145,62 @@ class KernelGroups:
                 execution.engine.future(stem + ":complete"), buffers,
             )
         for op in ops:
-            info = by_declaration.get(op.op_id)
-            for dependency in op.deps:
+            info = by_declaration.get(_op_id(op))
+            for dependency in _op_deps(op):
                 parent_info = by_declaration.get(dependency)
                 if (parent_info is not None and not parent_info.exit
                         and (info is None or info.group_id != parent_info.group_id)):
                     raise ModelingError(f"device_kernel_group_external_dependency_requires_exit:{dependency}")
-
         self.declarations = by_declaration
 
-    def group(self, op: OpSpec) -> KernelGroup | None:
-        info = self.declarations.get(op.op_id)
+    def group(self, op: _GroupOp) -> KernelGroup | None:
+        info = self.declarations.get(_op_id(op))
         return self.groups[info.group_id] if info else None
 
-    def buffer_scope(self, op: OpSpec) -> tuple[str, ...]:
+    def buffer_scope(self, op: _GroupOp) -> tuple[str, ...]:
         """Only a real grouped execution supplies this lifetime to its phases."""
         group = self.group(op)
         return tuple(buffer.buffer_id for buffer in group.buffers) if group else ()
 
-    def entry_dependencies(self, op: OpSpec, ids: Mapping[str, Event]) -> tuple[Event, ...]:
-        info = self.declarations.get(op.op_id)
+    def entry_dependencies(self, op: _GroupOp, ids: Mapping[str, Event]) -> tuple[Event, ...]:
+        info = self.declarations.get(_op_id(op))
         if not info or not info.entry:
             return ()
         group = self.groups[info.group_id]
-        members = {member.op_id for member in group.members}
-        dependencies = {dep for member in group.members for dep in member.deps if dep not in members}
+        members = {_op_id(member) for member in group.members}
+        dependencies = {dep for member in group.members for dep in _op_deps(member) if dep not in members}
         unavailable = dependencies - ids.keys()
         if unavailable:
             raise ModelingError("device_kernel_group_inputs_must_precede_entry:" + ",".join(sorted(unavailable)))
-        # Every branch reserves its external stream until whole-kernel exit.
-        # Its prior tail therefore belongs to invocation readiness, not just
-        # to a later phase: startup/minimum must not elapse while a required
-        # branch stream is still occupied by a preceding producer.
-        streams = {(self.replica, member.stage, member.stream or "main")
-                   for member in group.members}
+        streams = {(self.replica, _op_stage(member), _op_stream(member)) for member in group.members}
         tails = tuple(self.execution.streams[key] for key in sorted(streams)
                       if key in self.execution.streams)
         return (*tuple(ids[key] for key in sorted(dependencies)), *tails)
 
-    def stream_tail(self, op: OpSpec, key: tuple[int, int, str]) -> Event | None:
+    def stream_tail(self, op: _GroupOp, key: tuple[int, int, str]) -> Event | None:
         group = self.group(op)
         if group is None:
             return self.execution.streams.get(key)
         if not group.streams:
-            # Reserve the external stream until the whole kernel completes;
-            # phase-local tails still allow its different streams to overlap.
-            # Reserve all branches at entry: interleaved compilation of two
-            # kernels must not reverse their order on a later branch stream.
             for member in group.members:
-                stream = self.replica, member.stage, member.stream or "main"
+                stream = self.replica, _op_stage(member), _op_stream(member)
                 if stream not in group.streams:
                     group.streams[stream] = self.execution.streams.get(stream)
                     self.execution.streams[stream] = group.completion
         return group.streams[key]
 
-    def phase_ready(self, op: OpSpec, ready: Event, name: str) -> Event:
+    def phase_ready(self, op: _GroupOp, ready: Event, name: str) -> Event:
         group = self.group(op)
         if group is None:
             return ready
-        if self.declarations[op.op_id].entry:
+        if self.declarations[_op_id(op)].entry:
             group.ready = ready
         return self.execution.engine.submit(name + ":phase_ready", after=(ready, group.startup),
                                             owner=self.owner)
 
     def finish(
         self,
-        op: OpSpec,
+        op: _GroupOp,
         context: RecipeContext,
         recipe: Recipe,
         complete: Event,
@@ -202,7 +210,7 @@ class KernelGroups:
         if group is None:
             self.execution.streams[key] = complete
             return complete
-        info = self.declarations[op.op_id]
+        info = self.declarations[_op_id(op)]
         group.streams[key] = complete
         group.contexts.append(context)
         group.finishes.append(complete)
@@ -210,8 +218,6 @@ class KernelGroups:
             group.entry_context, group.entry_recipe = context, recipe
         if not info.exit:
             return complete
-        # Selection sees the actual prepared resource work from every phase,
-        # including zero-work entry kernels with a nonempty later body.
         native: dict[str, float] = {}
         work: dict[str, float] = {}
         for phase in group.contexts:
@@ -223,59 +229,44 @@ class KernelGroups:
             raise ModelingError(f"device_kernel_group_entry_not_submitted:{info.group_id}")
         kernel = info.kernel.value
         entry_op = entry.op
-        if not isinstance(entry_op, OpSpec):
+        if not isinstance(entry_op, LogicalOpNode):
             raise ModelingError("device_kernel_group_entry_requires_operator")
         lowering = replace(entry_op.execution.lowering, kernel=Slot.of(SymbolName(kernel)))
+        updated_op = replace(entry_op, execution=replace(entry_op.execution, lowering=lowering))
         identity = wire_mapping(project_json(entry.service_identity), "invalid_invocation_identity")
         identity["kernel"] = kernel
-        # Link work belongs to the transport phases and does not erase a fused
-        # native kernel's real AIC/AIV execution class. This copy is used only
-        # for invocation-class selection; no executed demand is removed.
-        execution_classes = {key: value for key, value in native.items() if key != "link"}
+        execution_classes = {k: value for k, value in native.items() if k != "link"}
         invocation = replace(
-            entry, op=entry_op.with_execution(replace(entry_op.execution, lowering=lowering)),
+            entry, op=updated_op,
             native_work=execution_classes, work=work, service_boundary="device_kernel", minimum_ms=0,
             service_identity=identity)
         selected = self.execution.invocations.select(
             invocation, entry_recipe,
-            devices=self.execution.stage_dies[self.replica, op.stage])
+            devices=self.execution.stage_dies[self.replica, _op_stage(op)])
         startup_ms = minimum_ms = 0.0
         if selected is not None:
             timing, record = selected
             self.execution.cost.record_invocation(record)
             startup_ms, minimum_ms = timing.startup_ms, timing.minimum_ms
-        # A measured native response owns the whole call, including internal
-        # source phases. It never becomes another per-phase startup or delay.
-        # The declared group response is an inclusive completion floor for the
-        # whole native call. Invocation timing contributes the same kind of
-        # fixed constraint, so both raise ``minimum_ms`` once; neither replaces
-        # the other's physical program.
         engine = self.execution.engine
         stem = f"{self.prefix}:kernel:{info.group_id}"
         allocations = tuple(
-            entry.allocate(f"{stem}:buffer:{buffer.buffer_id}", buffer.pool, buffer.bytes, buffer.units)
-            for buffer in group.buffers
+            entry.allocate(f"{stem}:buffer:{buf.buffer_id}", buf.pool, buf.bytes, buf.units)
+            for buf in group.buffers
         )
-        # A blocked UB reservation is not useful kernel execution. Start both
-        # timing constraints only after the complete declared buffer set fits.
-        admitted = (engine.submit(stem + ":buffers_acquire", after=(ready,),
-                                  acquire=allocations, owner=self.owner)
-                    if allocations else ready)
-        def started(_: Event) -> None:
+        def _resolve_startup(_: Event) -> None:
             engine.resolve(group.startup)
 
-        def retired(_: Event) -> None:
+        def _resolve_complete(_: Event) -> None:
             engine.resolve(group.completion)
 
-        engine.submit(stem + ":startup", after=(admitted,), latency=startup_ms,
-                      owner=self.owner,
-                      on_complete=started,
-                      native_hook=True)
+        admitted = (engine.submit(stem + ":buffers_acquire", after=(ready,), acquire=allocations, owner=self.owner)
+                    if allocations else ready)
+        engine.submit(stem + ":startup", after=(admitted,), latency=startup_ms, owner=self.owner,
+                      on_complete=_resolve_startup, native_hook=True)
         dependencies = list(group.finishes)
         if minimum_ms:
-            dependencies.append(engine.submit(stem + ":minimum", after=(admitted,),
-                                               latency=minimum_ms, owner=self.owner))
+            dependencies.append(engine.submit(stem + ":minimum", after=(admitted,), latency=minimum_ms, owner=self.owner))
         engine.submit(stem + ":retire", after=tuple(dependencies), free=allocations, owner=self.owner,
-                      on_complete=retired,
-                      native_hook=True)
+                      on_complete=_resolve_complete, native_hook=True)
         return group.completion

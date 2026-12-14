@@ -25,16 +25,21 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Never, Protocol, TypeVar, runtime_checkable
+from typing import Never, Protocol, TypeAlias
 
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, kernel_work_totals
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec, Work
+from mindie_agent.sim.schema.operators import Work
 
 from .mechanism import Geometry, OperatorPlan
 from .program.binding import RecipeContext
 from .program.pipeline import PipelineProgram
 from .program.stages import KernelProgram, Program, Stage
+
+_RecipeOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
 MAX_TILES = 64
 MIN_TILE_BYTES = 4096
@@ -50,31 +55,63 @@ class Phase:
     after: tuple[str, ...] = _NO_PHASE_DEPENDENCIES
 
 
-def _fraction(value: float, total: float) -> float:
-    return 0.0 if total <= 0.0 else float(value) / float(total)
+def _work_from_logical(node: LogicalOpNode) -> Work:
+    terms = node.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+    matrix: dict[str, float] = {}
+    for dtype, amount in terms.aic_flops:
+        if amount:
+            matrix[str(dtype)] = matrix.get(str(dtype), 0.0) + float(amount)
+    resources = {
+        role: float(amount)
+        for role, amount in (
+            ("hbm", terms.total_hbm_bytes), ("mte2_aic", terms.mte2_aic_bytes),
+            ("mte2_aiv", terms.mte2_aiv_bytes), ("mte3", terms.mte3_bytes),
+            ("vector", terms.total_aiv_ops), ("link", terms.hccl_bytes or node.sharding.wire_bytes.value_or(0.0)),
+            ("mte1", node.execution.memory.mte1_bytes.value_or(0.0) + terms.mte1_bytes),
+            ("fixpipe", node.quant.fixpipe_bytes.value_or(0.0) + terms.fixpipe_bytes),
+            ("l2", terms.l2_bytes), ("aicpu", terms.aicpu_ms),
+        )
+        if amount
+    }
+    for term in terms.extended:
+        if term.amount:
+            resources[term.pipe] = resources.get(term.pipe, 0.0) + float(term.amount)
+    return Work(matrix, resources)
 
 
-def work_from_op(op: OpSpec) -> Work:
+def _physical_io_bytes(op: PhysicalKernelOp) -> tuple[float, float]:
+    return (
+        float(sum(t.physical_bytes + t.scale_bytes for t in op.inputs)),
+        float(sum(t.physical_bytes + t.scale_bytes for t in op.outputs)),
+    )
+
+
+def _work_from_physical(op: PhysicalKernelOp) -> Work:
+    aic, aiv = kernel_work_totals(op)
+    read_b, write_b = _physical_io_bytes(op)
+    matrix = {op.inputs[0].dtype.value if op.inputs else "bf16": float(aic)} if aic else {}
+    resources = {
+        role: value for role, value in (
+            ("hbm", read_b + write_b), ("mte2", read_b), ("mte3", write_b), ("vector", float(aiv)),
+        ) if value > 0.0
+    }
+    return Work(matrix, resources)
+
+
+def work_from_op(op: _RecipeOp) -> Work:
     """Recover the declared physical work without re-pricing the operator."""
-    return Work.from_op(op)
+    match op:
+        case LogicalOpNode():
+            return _work_from_logical(op)
+        case PhysicalKernelOp():
+            return _work_from_physical(op)
 
 
-#: Canonical phase category for each declared physical resource role.  Both
-#: split MTE2 read pipes belong to one ``mte2`` phase category because they
-#: serve the same operand-fetch phases, but each pipe conserves its own work.
 CATEGORY_BY_ROLE = MappingProxyType({
-    "hbm": "hbm",
-    "cube": "cube",
-    "vector": "vector",
-    "mte2": "mte2",
-    "mte2_aic": "mte2",
-    "mte2_aiv": "mte2",
-    "mte3": "mte3",
-    "link": "link",
-    "mte1": "mte1",
-    "mte1_l0a": "mte1",
-    "mte1_l0b": "mte1",
-    "fixpipe": "fixpipe",
+    "hbm": "hbm", "cube": "cube", "vector": "vector",
+    "mte2": "mte2", "mte2_aic": "mte2", "mte2_aiv": "mte2",
+    "mte3": "mte3", "link": "link",
+    "mte1": "mte1", "mte1_l0a": "mte1", "mte1_l0b": "mte1", "fixpipe": "fixpipe",
 })
 
 
@@ -100,42 +137,16 @@ def _category(role: str) -> str | None:
     return None
 
 
-@runtime_checkable
-class _OperatorFamily(Protocol):
-    @property
-    def family(self) -> str: ...
-
-
-@runtime_checkable
-class _OperatorRecipe(Protocol):
-    @property
-    def recipe(self) -> str: ...
-
-
-@runtime_checkable
-class _HbmTraffic(Protocol):
-    @property
-    def hbm_bytes(self) -> float: ...
-
-
-@runtime_checkable
-class _Mte2Traffic(Protocol):
-    @property
-    def mte2_bytes(self) -> float: ...
-
-
-@runtime_checkable
-class _Mte3Traffic(Protocol):
-    @property
-    def mte3_bytes(self) -> float: ...
-
-
 def _unmodeled(context: RecipeContext, reason: str, name: str) -> Never:
-    op = context.op
-    family = str(op.family) if isinstance(op, (OpSpec, _OperatorFamily)) else ""
-    recipe = str(op.recipe) if isinstance(op, (OpSpec, _OperatorRecipe)) else ""
+    match context.op:
+        case LogicalOpNode() as op:
+            family, label = str(op.semantic_kind), op.execution.lowering.implementation.value_or("")
+        case PhysicalKernelOp() as op:
+            family, label = str(op.family), op.abi_binding.abi_id
+        case _:
+            family, label = "", ""
     raise ModelingError(
-        f"unmodeled_operator_mechanism:{family}:{recipe}:{reason}:{name}")
+        f"unmodeled_operator_mechanism:{family}:{label}:{reason}:{name}")
 
 
 def _resource_categories(context: RecipeContext) -> dict[str, str]:
@@ -143,20 +154,16 @@ def _resource_categories(context: RecipeContext) -> dict[str, str]:
     by_name: dict[str, str] = {}
     for role, name in dict(context.resource_names).items():
         category = _category(str(role))
-        previous = by_name.get(str(name))
         if category is None:
             continue
-        if previous is not None and previous != category:
-            _unmodeled(context, "resource_category_conflict", str(name))
-        by_name[str(name)] = category
+        key = str(name)
+        if key in by_name and by_name[key] != category:
+            _unmodeled(context, "resource_category_conflict", key)
+        by_name[key] = category
     result: dict[str, str] = {}
     for name, value in dict(context.work).items():
-        if float(value) <= 0.0:
-            continue
         key = str(name)
-        if key.startswith("host") or key.startswith("scheduler@"):
-            # Host submission latency is not a device pipe and is owned by the
-            # Engine's submission boundary, not by a device phase.
+        if float(value) <= 0.0 or key.startswith(("host", "scheduler@")):
             continue
         category = by_name.get(key) or _category(key)
         if category is None:
@@ -166,35 +173,21 @@ def _resource_categories(context: RecipeContext) -> dict[str, str]:
 
 
 def _phase_amounts(context: RecipeContext, phases: Sequence[Phase]) -> list[dict[str, float]]:
-    """Allocate each physical resource independently across declared phases.
-
-    ``W[s, r] = W[r] * alpha[s, c(r)] / sum_j alpha[j, c(r)]``.  The per-name
-    loop is deliberately outside the phase loop: two directed links or two
-    split read pipes keep their own work, so congestion and conservation are
-    per physical resource rather than an equal share of a category total.
-    """
+    """Allocate each physical resource independently across declared phases."""
     categories = _resource_categories(context)
     result: list[dict[str, float]] = [{} for _phase in phases]
     for name, category in categories.items():
         total = float(context.work[name])
         if total <= 0.0:
             continue
-        weights = [max(0.0, float(phase.weights.get(category, 0.0)))
-                   for phase in phases]
+        weights = [max(0.0, float(phase.weights.get(category, 0.0))) for phase in phases]
         denominator = math.fsum(weights)
         if denominator <= 0.0:
             _unmodeled(context, "resource_without_consuming_phase", name)
-        positive = [index for index, weight in enumerate(weights)
-                    if weight > 0.0]
-        last = positive[-1]
+        last = max(i for i, w in enumerate(weights) if w > 0.0)
         allocated = 0.0
         for index, weight in enumerate(weights):
-            if index == last:
-                amount = total - allocated
-            elif weight <= 0.0:
-                amount = 0.0
-            else:
-                amount = total * weight / denominator
+            amount = (total - allocated) if index == last else (0.0 if weight <= 0.0 else total * weight / denominator)
             allocated += amount
             if amount > 0.0:
                 result[index][name] = result[index].get(name, 0.0) + amount
@@ -202,12 +195,8 @@ def _phase_amounts(context: RecipeContext, phases: Sequence[Phase]) -> list[dict
 
 
 def _phase_caps(
-    context: RecipeContext,
-    amounts: Sequence[Mapping[str, float]],
-    *,
-    pipelined: bool = False,
-    tile_index: int | None = None,
-    tile_count: int = 1,
+    context: RecipeContext, amounts: Sequence[Mapping[str, float]], *,
+    pipelined: bool = False, tile_index: int | None = None, tile_count: int = 1,
 ) -> list[dict[str, float]]:
     """Bind sustainable Stage.caps without inflating declared physical Work."""
     service_caps = context.service_caps
@@ -222,21 +211,15 @@ def _phase_caps(
                 phase_indices.setdefault(name, []).append(idx)
     result: list[dict[str, float]] = []
     for idx, amount in enumerate(amounts):
-        share: dict[str, float] | None = None
-        if pipelined:
-            share = {}
+        share: dict[str, float] | None = {} if pipelined else None
+        if share is not None:
             for name, value in amount.items():
-                if value <= 0.0 or name not in service_caps:
+                if value <= 0.0 or name not in service_caps or name not in phase_indices or name not in totals:
                     continue
-                idxs = phase_indices.get(name, ())
-                if len(idxs) <= 1 or totals.get(name, 0.0) <= 0.0:
+                idxs = phase_indices[name]
+                if len(idxs) <= 1 or totals[name] <= 0.0:
                     continue
-                # PipelineProgram serializes same-name stages across tiles.
-                # Tile 0's earliest phase and tile (count-1)'s latest phase run
-                # solo on this resource, while interior tiles overlap at exact C.
-                if tile_index == 0 and idx == idxs[0]:
-                    continue
-                if tile_index is not None and tile_index == tile_count - 1 and idx == idxs[-1]:
+                if (tile_index == 0 and idx == idxs[0]) or (tile_index == tile_count - 1 and idx == idxs[-1]):
                     continue
                 share[name] = float(value) / totals[name]
         result.append(context.stage_caps_for(amount, share=share))
@@ -246,32 +229,51 @@ def _phase_caps(
 def phased_program(context: RecipeContext, phases: Sequence[Phase], *,
                    minimum_ms: float | None = None) -> KernelProgram:
     """Lower named phases with explicit dependencies and conserved work."""
+    min_ms = context.minimum_ms if minimum_ms is None else minimum_ms
     if not phases:
-        return KernelProgram((Stage("empty", keep_empty=True),),
-                             minimum_ms=(context.minimum_ms
-                                         if minimum_ms is None else minimum_ms))
+        return KernelProgram((Stage("empty", keep_empty=True),), minimum_ms=min_ms)
     amounts = _phase_amounts(context, phases)
     phase_caps = _phase_caps(context, amounts, pipelined=False)
-    stages = []
-    for phase, amount, caps in zip(phases, amounts, phase_caps, strict=True):
-        work = {name: value for name, value in amount.items()
-                if value > 0.0}
-        stages.append(Stage(phase.name, work, after=phase.after,
-                            caps=caps, keep_empty=True))
-    return KernelProgram(tuple(stages),
-                         minimum_ms=(context.minimum_ms
-                                     if minimum_ms is None else minimum_ms))
+    stages = tuple(
+        Stage(phase.name, {name: val for name, val in amount.items() if val > 0.0},
+              after=phase.after, caps=caps, keep_empty=True)
+        for phase, amount, caps in zip(phases, amounts, phase_caps, strict=True)
+    )
+    return KernelProgram(stages, minimum_ms=min_ms)
+
+
+def _work_category_total(context: RecipeContext, target: str) -> float:
+    by_name = {str(name): _category(str(role)) for role, name in context.resource_names.items()}
+    return math.fsum(
+        float(val) for name, val in context.work.items()
+        if float(val) > 0.0 and (by_name.get(str(name)) or _category(str(name))) == target
+    )
+
+
+def _context_traffic(context: RecipeContext) -> tuple[float, float, float]:
+    match context.op:
+        case LogicalOpNode() as op:
+            t = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+            return (
+                t.total_hbm_bytes or _work_category_total(context, "hbm"),
+                (t.mte2_aic_bytes + t.mte2_aiv_bytes) or _work_category_total(context, "mte2"),
+                t.mte3_bytes or _work_category_total(context, "mte3"),
+            )
+        case PhysicalKernelOp() as op:
+            read_b, write_b = _physical_io_bytes(op)
+            return (
+                _work_category_total(context, "hbm") or (read_b + write_b),
+                _work_category_total(context, "mte2") or read_b,
+                _work_category_total(context, "mte3") or write_b,
+            )
+        case _:
+            return 0.0, 0.0, 0.0
 
 
 def _tile_count(context: RecipeContext, *, cap: int = MAX_TILES) -> int:
-    op = context.op
-    effective_aiv = int(context.effective_aiv_cores or 0)
-    units = effective_aiv or int(context.resource_units.get(
-        "vector", max(1, context.core_count)))
-    bytes_to_cover = max(float(op.mte2_bytes or 0.0) if isinstance(op, (OpSpec, _Mte2Traffic)) else 0.0,
-                         float(op.hbm_bytes or 0.0) if isinstance(op, (OpSpec, _HbmTraffic)) else 0.0)
-    needed = max(1, int(math.ceil(bytes_to_cover / MIN_TILE_BYTES)))
-    return max(1, min(cap, units, needed))
+    units = int(context.effective_aiv_cores or 0) or int(context.resource_units.get("vector", max(1, context.core_count)))
+    hbm, mte2, _ = _context_traffic(context)
+    return max(1, min(cap, units, max(1, int(math.ceil(max(mte2, hbm) / MIN_TILE_BYTES)))))
 
 
 def tiled_phased_program(context: RecipeContext, phases: Sequence[Phase], *,
@@ -283,8 +285,7 @@ def tiled_phased_program(context: RecipeContext, phases: Sequence[Phase], *,
         body = phased_program(context, phases, minimum_ms=0.0 if setup_ms > 0.0 else None)
         if setup_ms > 0.0:
             return KernelProgram(
-                (Stage("setup", latency=setup_ms),
-                 Stage("tiles", after=("setup",), program=Slot.of(body))),
+                (Stage("setup", latency=setup_ms), Stage("tiles", after=("setup",), program=Slot.of(body))),
                 minimum_ms=context.minimum_ms,
             )
         return body
@@ -297,32 +298,24 @@ def tiled_phased_program(context: RecipeContext, phases: Sequence[Phase], *,
 
     def tile(index: int) -> list[Stage]:
         tile_caps = head_caps if index == 0 else (tail_caps if index == count - 1 else mid_caps)
-        stages = []
-        for phase, amount, caps in zip(phases, amounts, tile_caps, strict=True):
-            start = float(index) / count
-            end = float(index + 1) / count
-            work = {name: value * (end - start)
-                    for name, value in amount.items()
-                    if value > 0.0}
-            stages.append(Stage(phase.name, work, after=phase.after,
-                                caps=caps, keep_empty=True))
-        return stages
+        share = float(index + 1) / count - float(index) / count
+        return [
+            Stage(phase.name, {name: val * share for name, val in amount.items() if val > 0.0},
+                  after=phase.after, caps=caps, keep_empty=True)
+            for phase, amount, caps in zip(phases, amounts, tile_caps, strict=True)
+        ]
 
-    pipeline = PipelineProgram(count, eff_slots, tile,
-                               minimum_ms=context.minimum_ms)
-    return KernelProgram((Stage("setup", latency=context.setup_ms),
-                          Stage("tiles", after=("setup",), program=Slot.of(pipeline))),
-                         minimum_ms=context.minimum_ms)
+    pipeline = PipelineProgram(count, eff_slots, tile, minimum_ms=context.minimum_ms)
+    return KernelProgram(
+        (Stage("setup", latency=context.setup_ms), Stage("tiles", after=("setup",), program=Slot.of(pipeline))),
+        minimum_ms=context.minimum_ms,
+    )
 
 
 def io_weight(context: RecipeContext, category: str) -> float:
     """Fraction of HBM traffic that is a payload read or write."""
-    op = context.op
-    total = float(op.hbm_bytes or 0.0) if isinstance(op, (OpSpec, _HbmTraffic)) else 0.0
-    if total <= 0.0:
-        return 1.0
-    write = float(op.mte3_bytes or 0.0) if isinstance(op, (OpSpec, _Mte3Traffic)) else 0.0
-    if category == IO_HBM_CATEGORY:
+    total, _, write = _context_traffic(context)
+    if total <= 0.0 or category == IO_HBM_CATEGORY:
         return 1.0
     if category == "hbm_write":
         return min(1.0, max(0.0, write / total))
@@ -333,17 +326,7 @@ class _PhysicalRecipe(Protocol):
     def lower(self, context: RecipeContext, /) -> Program: ...
 
 
-def build_plan(recipe: _PhysicalRecipe, op: OpSpec, geometry: Geometry) -> OperatorPlan:
+def build_plan(recipe: _PhysicalRecipe, op: _RecipeOp, geometry: Geometry) -> OperatorPlan:
     """Expose the canonical plan before a lowering context exists."""
     del geometry
-    work = work_from_op(op)
-    return OperatorPlan(work, recipe.lower)
-
-
-_Mechanism = TypeVar("_Mechanism")
-
-
-def require_mechanism(value: _Mechanism | None, name: str) -> _Mechanism:
-    if value is None:
-        raise ModelingError(f"physical_mechanism_required:{name}")
-    return value
+    return OperatorPlan(work_from_op(op), recipe.lower)

@@ -47,7 +47,6 @@ from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.schema.hardware import Device, Hardware
 from mindie_agent.sim.schema.parallel import GlobalRank, ParallelSpec, local_tp_groups
 from mindie_agent.sim.schema.speculative import SpeculativeSpec, compute_speculative_accept_step
-from mindie_agent.sim.templates import contracts as templates_contracts
 
 pytestmark = pytest.mark.tier0
 
@@ -69,9 +68,6 @@ def _hardware(ranks: tuple[int, ...]) -> Hardware:
 
 def test_semantic_work_is_a_canonical_l0_record() -> None:
     work = _work()
-    assert templates_contracts.SemanticWorkItem is ir_sc.SemanticWorkItem
-    assert templates_contracts.MatrixEngine is ir_sc.MatrixEngine
-    assert templates_contracts.SemanticWorkKind is ir_sc.SemanticWorkKind
     assert work.eligible_engines == ("cube", "aiv_simd")
     assert work.canonical_fields(canonical_json_value) == {
         "work_id": "projection",

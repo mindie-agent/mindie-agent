@@ -77,7 +77,10 @@ from mindie_agent.sim.hub.abi_resolver import (
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.feature_resolver import model_uses_sfa_sparse
-from mindie_agent.sim.hub.hardware_env import primitive_calibration_target
+from mindie_agent.sim.hub.hardware_env import (
+    decode_hccl_expansion_mode,
+    primitive_calibration_target,
+)
 from mindie_agent.sim.ir.comm_group_algebra import validate_fine_grained_tp_groups
 from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
 from mindie_agent.sim.ir.stack_protocol import EMPTY_LAUNCH_RUNTIME, LaunchPlan, LaunchRuntimeByRole
@@ -87,9 +90,14 @@ from mindie_agent.sim.primitives.loader import (
     bind_loaded_primitive_table,
     bind_primitive_table,
 )
-from mindie_agent.sim.schema.case import ProviderPackageDeclaration, Software
+from mindie_agent.sim.schema.case import (
+    ProviderPackageDeclaration,
+    RuntimeShardingOverrides,
+    RuntimeSpeculativeInput,
+    Software,
+)
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError, dtype_bytes
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import (
@@ -161,8 +169,10 @@ from .capability_catalog import (
 from .checkpoint_registry import (
     QWEN4_EXP_ARCHITECTURES,
     QWEN4_EXP_MODEL_TYPES,
+    RC1_UNPREFIXED_EMBEDDING_ARCHITECTURES,
 )
 from .config_solver import (
+    DCP_REJECTION_REASON,
     AscendConfigContext,
     AscendConfigEnvironment,
     AscendModelFacts,
@@ -185,8 +195,8 @@ from .profiles import (
     FUSED_MC2_DISABLED,
     FUSED_MC2_MEGAMOE_ROUTED,
     VLLM_ASCEND_STACK_ID,
-    _model_label,
     default_checkpoint_repo,
+    extract_model_capabilities,
     gqa_c8_quantization,
     hardware_backend_kind,
     infer_model_workload_domain,
@@ -196,12 +206,16 @@ from .profiles import (
     resolve_manifest_bindings,
     shipping_collective_policy,
     simulation_config,
+    validate_a3_colocated_mla_int8_kv,
+    validate_mc2_hardware_guards,
+    validate_qsa_stack_release,
 )
 from .quant_policy import (
     DEFAULT_KV_BLOCK_SIZE,
     MXFP_GROUP_SIZE,
     VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE,
     instantiate_runtime_quant_plan,
+    parse_recover_ssm_kv_transfer,
     resolve_vllm_ascend_index_kernel_block_size,
 )
 from .speculative import (
@@ -530,7 +544,14 @@ def _solve_additional_config(
     architectures = tuple(
         name for name in _option_array(model_facts, "architectures") if isinstance(name, str)
     )
-    quant_name = _option_text(requested, "target_quant_projection") or (model.quant.value.name if model.quant.present else "")
+    raw_q = _option_text(requested, "target_quant_projection") or (model.quant.value.name if model.quant.present else "")
+    low_q = raw_q.lower()
+    if low_q in {"w8a8c8", "w8a8+w8a8_dynamic"}:
+        quant_name = "w8a8_dynamic"
+    elif low_q in {"w4a8c8", "w8a8+w4a8_dynamic"}:
+        quant_name = "w4a8_dynamic"
+    else:
+        quant_name = raw_q
     topk = _uncompressed_index_topk(model)
     context = AscendConfigContext(
         hardware=arch,
@@ -557,7 +578,7 @@ def _solve_additional_config(
             supports_mla=model.mla.present or model.attention == "mla" or any(layer.attention == "mla" for layer in model.layer_plans),
             sparse_index_topk=topk or None,
             sfa_sparse=model_uses_sfa_sparse(model),
-            paired_sfa=_model_label(model.metadata, "cache_allocator") == "paired_sfa",
+            paired_sfa=model.cache_policy.cache_allocator == "paired_sfa",
             compressed_index=any(layer.compress_ratio > 0 for layer in model.layer_plans),
             kpool_indexer=any(layer.index_kpool > 1 for layer in model.layer_plans),
             kv_heads=model.num_kv_heads,
@@ -611,7 +632,10 @@ def _solve_additional_config(
     if isinstance(result, ConfigCapabilityGap):
         raise ModelingError(f"ascend_config_capability_gap:{result.stage}:{result.package}:{result.detail}")
     if isinstance(result, RejectedConfigError):
-        raise ModelingError(f"ascend_config_rejected:{result.stage}:{result.error_type}:{result.detail}")
+        reason = f"ascend_config_rejected:{result.stage}:{result.error_type}:{result.detail}"
+        if result.detail == DCP_REJECTION_REASON:
+            raise UnsupportedDcpError(reason)
+        raise ModelingError(reason)
     return result
 
 
@@ -1154,12 +1178,14 @@ def _build_pd_kv_transfer_spec(
 
 def _mla_quant_facts(
     model: ModelSpec, quant_plan: RuntimeQuantPlan, mla_layer_id: int,
-) -> tuple[str, str, bool, bool, bool]:
+) -> tuple[str, str, bool, bool, bool, bool]:
     port_map = {coord: abi for coord, abi in quant_plan.port_abis}
     qa_abi = port_map.get(("target", mla_layer_id, "mla.q_a_proj"))
     if qa_abi is not None:
         act_dtype = (qa_abi.output_dtype or qa_abi.input_dtype).lower()
         weight_quant = qa_abi.linear_method.lower()
+        if weight_quant == "w8a8" and qa_abi.weight_quant.dynamic_act.value_or(True):
+            weight_quant = "w8a8_dynamic"
         if weight_quant == "mx_fp8":
             weight_quant = "mxfp8"
         if weight_quant == "dense":
@@ -1172,13 +1198,16 @@ def _mla_quant_facts(
 
     is_int8_kv = False
     has_kv_scale = False
+    is_non_bf16_kv = False
     for kv_abi in quant_plan.kv_cache_abi:
         if kv_abi.native_layer == mla_layer_id:
-            if kv_abi.planes and kv_abi.planes[0].dtype == "int8":
-                is_int8_kv = True
+            if kv_abi.planes:
+                kv_dt = str(kv_abi.planes[0].dtype).lower()
+                is_int8_kv = kv_dt == "int8"
+                is_non_bf16_kv = kv_dt not in {"bf16", "bfloat16"}
             has_kv_scale = any(p.plane_kind == "scale" for p in kv_abi.planes)
             break
-    return act_dtype, weight_quant, is_w4a8, is_int8_kv, has_kv_scale
+    return act_dtype, weight_quant, is_w4a8, is_int8_kv, has_kv_scale, is_non_bf16_kv
 
 
 def _index_cache_dtypes(quant_plan: RuntimeQuantPlan) -> frozenset[tuple[str, str]]:
@@ -1220,7 +1249,7 @@ def _bf16_indexer_abi(
 
 
 _INT8_PROLOG_QUANTS = frozenset({"int8", "w8a8_int8", "w8a8_dynamic"})
-_FP8_PROLOG_QUANTS = frozenset({"mxfp8", "fp8", "fp8_e4m3", "fp8_e4m3fn"})
+_FP8_PROLOG_QUANTS = frozenset({"mxfp8", "fp8_e4m3", "fp8_e4m3fn"})
 _SYNTHETIC_MXFP_PRESETS = frozenset({"w4a8_mxfp", "mxfp8_mxfp4"})
 
 
@@ -1243,12 +1272,17 @@ def _mla_preprocess_mode(
             return "native_decomposed"
         is_consumer = eff_opts.get("role") == "pd_decode"
         prolog = (
-            weight_quant in _INT8_PROLOG_QUANTS if is_int8_kv
+            (hw != "A3" or (plan.mla_do_rope and not (eff_opts.get("enable_npugraph_ex") or eff_opts.get("enable_super_kernel")))) and weight_quant in _INT8_PROLOG_QUANTS if is_int8_kv
             else weight_quant in (_INT8_PROLOG_QUANTS | _FP8_PROLOG_QUANTS)
         )
         prolog |= weight_quant in {"bf16", "bfloat16"} and is_consumer and not is_int8_kv
         prolog &= plan.mla_do_rope or pcp <= 1
-        mlapo = plan.mla_do_rope and weight_quant == "w8a8" and enable_mlapo and not is_int8_kv
+        # The sparse static path calls csrc/mla_preprocess, not the dense
+        # cann_ops_transformer prolog. build_aclnn.sh omits it for Ascend950.
+        mlapo = (
+            hw == "A3" and plan.mla_do_rope and plan.qk_rope_head_dim == 64
+            and weight_quant == "w8a8" and enable_mlapo and not is_int8_kv
+        )
     else:
         prolog = strided and not fa_quant and pcp <= 1
         mlapo = (fa_quant or enable_mlapo) and not strided and pcp <= 1 and phase in {"decode", "draft"}
@@ -1314,7 +1348,8 @@ def _mla_prolog_v3_options(
         declared_categories = dict(pquant.category_overrides).keys() | set(pquant.exclusions)
         indexer_category = "indexer_fp8" if "indexer_fp8" in declared_categories and "indexer.wq" not in declared_categories else "indexer.wq"
         if (
-            proj_act != model.activation_dtype
+            mla_mode != "mlapo"
+            and proj_act != model.activation_dtype
             and (plan.indexer or plan.owns_topk or plan.index_query_per_layer)
             and compute_dtype_for(pquant, indexer_category)[1] != proj_act
         ):
@@ -1341,7 +1376,7 @@ def _select_mla_prolog_binding(
     if mla_plan is None:
         return EMPTY_SLOT
     mla_nid = mla_plan.native_layer_id if mla_plan.native_layer_id >= 0 else mla_plan.index
-    act_dtype, weight_quant, is_w4a8, is_int8_kv, has_kv_scale = _mla_quant_facts(
+    act_dtype, weight_quant, is_w4a8, is_int8_kv, has_kv_scale, is_non_bf16_kv = _mla_quant_facts(
         model, quant_plan, mla_nid,
     )
     has_faquant = any(
@@ -1367,19 +1402,13 @@ def _select_mla_prolog_binding(
         weight_quant=weight_quant, is_w4a8=is_w4a8, is_int8_kv=is_int8_kv,
         has_kv_scale=eff_has_kv_scale, input_size=model.hidden_size, registry=registry,
     )
-    if mla_mode in {"prolog_v3", "prolog_v3_learned_rope_tail"}:
+    if mla_mode in {"prolog_v3", "prolog_v3_learned_rope_tail"} or (mla_mode == "mlapo" and not is_non_bf16_kv):
         v3_opts = _mla_prolog_v3_options(
             model, hw=hw, parallel=parallel, is_int8_kv=is_int8_kv, is_sparse_sfa=is_sparse_sfa, mla_mode=mla_mode,
         )
         if not v3_opts.present:
             return EMPTY_SLOT
         return Slot.of(RecipeLoweringBinding(selector="mla_prolog", recipe_id="ascend_mla_prolog_v3", options=v3_opts.value))
-    if mla_mode == "mlapo":
-        return Slot.of(RecipeLoweringBinding(
-            selector="mla_prolog",
-            recipe_id="vllm_ascend_mlapo_decode",
-            options=(("preprocess_mode", mla_mode),),
-        ))
     return EMPTY_SLOT
 
 
@@ -1459,6 +1488,8 @@ def _select_kda_bindings(
     kda_layers = [p for p in model.layer_plans if str(p.attention).lower() == "kda"]
     if not kda_layers:
         return ()
+    if any(plan.gate_rank > 0 and not plan.kda_beta_in_kernel for plan in kda_layers):
+        raise ModelingError("kda_mixed_projection_requires_integral_equal_heads_and_full_rank_bf16_gate")
 
     bindings: list[RecipeLoweringBinding] = []
     if (
@@ -1789,63 +1820,45 @@ def _select_sparse_kv_offload_binding(
 _BF16_FORMATS = frozenset({"bf16", "bfloat16"})
 
 
-def _is_unquantized_bf16_moe(
-    model: ModelSpec,
-    quant_plan: Slot[RuntimeQuantPlan] = EMPTY_SLOT,
-) -> bool:
-    has_moe = any(str(p.ffn).lower() == "moe" for p in model.layer_plans) or model.num_experts > 0
-    if not has_moe:
+def _is_unquantized_bf16_moe(model: ModelSpec, quant_plan: Slot[RuntimeQuantPlan] = EMPTY_SLOT) -> bool:
+    if not (any(str(p.ffn).lower() == "moe" for p in model.layer_plans) or model.num_experts > 0):
         return False
     q = model.quant.value if model.quant.present else None
     w_fmt = (q.expert_weight_format or q.weight_format if q is not None else model.weight_dtype).lower()
     a_fmt = (q.activation_format if q is not None else model.activation_dtype).lower()
     if w_fmt not in _BF16_FORMATS or a_fmt not in _BF16_FORMATS:
         return False
-    if quant_plan.present:
-        for coord, abi in quant_plan.value.port_abis:
-            if "experts" in str(coord[2]).lower() and (
-                str(abi.linear_method).lower() != "dense"
-                or str(abi.weight_dtype).lower() not in _BF16_FORMATS
-                or str(abi.input_dtype).lower() not in _BF16_FORMATS
-                or str(abi.output_dtype).lower() not in _BF16_FORMATS
-            ):
-                return False
-    return True
+    return not quant_plan.present or not any(
+        "experts" in str(coord[2]).lower() and (
+            str(abi.linear_method).lower() != "dense" or str(abi.weight_dtype).lower() not in _BF16_FORMATS
+            or str(abi.input_dtype).lower() not in _BF16_FORMATS or str(abi.output_dtype).lower() not in _BF16_FORMATS
+        )
+        for coord, abi in quant_plan.value.port_abis
+    )
 
 
 def _resolve_grouped_gemm_bf16_nd_option(
-    model: ModelSpec,
-    *,
-    hw: str,
-    track: StackTrack,
-    requested_options: Mapping[str, JsonValue],
-    dispositions: list[tuple[str, str, str]],
+    model: ModelSpec, *, hw: str, track: StackTrack,
+    requested_options: Mapping[str, JsonValue], dispositions: list[tuple[str, str, str]],
 ) -> bool:
     if not requested_options.get("grouped_gemm_bf16_nd"):
         return False
-    if track == "eager":
-        dispositions.append(("grouped_gemm_bf16_nd", "dropped", "disabled_on_eager_track"))
-        return False
-    if hw not in A2_A3_INT_ONLY_FAMILIES:
-        dispositions.append(("grouped_gemm_bf16_nd", "dropped", f"unsupported_hw_family:{hw}"))
-        return False
-    if not _is_unquantized_bf16_moe(model):
-        dispositions.append(("grouped_gemm_bf16_nd", "dropped", "requires_unquantized_bf16_moe"))
+    reason = (
+        "disabled_on_eager_track" if track == "eager"
+        else f"unsupported_hw_family:{hw}" if hw not in A2_A3_INT_ONLY_FAMILIES
+        else "requires_unquantized_bf16_moe" if not _is_unquantized_bf16_moe(model) else ""
+    )
+    if reason:
+        dispositions.append(("grouped_gemm_bf16_nd", "dropped", reason))
         return False
     return True
 
 
 def _select_grouped_nd_bf16_binding(
-    model: ModelSpec,
-    *,
-    hw: str,
-    quant_plan: RuntimeQuantPlan,
-    raw_config: JsonValue,
+    model: ModelSpec, *, hw: str, quant_plan: RuntimeQuantPlan, raw_config: JsonValue,
 ) -> Slot[RecipeLoweringBinding]:
     """Validate and bind ``ascendc_grouped_nd_bf16`` for Arch22 unquantized BF16 MoE grouped GEMM."""
-    if not raw_config or hw not in A2_A3_INT_ONLY_FAMILIES:
-        return EMPTY_SLOT
-    if not _is_unquantized_bf16_moe(model, Slot.of(quant_plan)):
+    if not raw_config or hw not in A2_A3_INT_ONLY_FAMILIES or not _is_unquantized_bf16_moe(model, Slot.of(quant_plan)):
         return EMPTY_SLOT
     return Slot.of(RecipeLoweringBinding(selector="grouped_gemm", recipe_id="ascendc_grouped_nd_bf16"))
 
@@ -1918,7 +1931,7 @@ _MQSMLA_ROPE_DIM = 64
 
 
 def _model_uses_mqsmla_dsl_formats(model: ModelSpec, *, requested_kv_dtype: str = "") -> bool:
-    if not is_wire_null(_fact_value(model.metadata, "cache_representations")):
+    if model.cache_policy.cache_representations:
         window, compressed = (cache_format(model, region) for region in ("window", "compressed_kv"))
         return (window, compressed) == _MQSMLA_DSL_FORMATS
     if requested_kv_dtype.strip().lower() in {"bf16", "bfloat16"}:
@@ -1957,40 +1970,47 @@ def _select_mqsmla_binding(
         and str(p.mla_variant or "") == "latent_mqa"
         and str(p.cache_kind or "") == "window_compressed"
     )
-    if not v41_layers or not (
+    is_gated_or_replicated = bool(v41_layers) and (
         any(p.compressor_kind == "gated_ring" for p in v41_layers)
         or is_v41_replicated_cache_model(model)
-    ):
+    )
+    is_weighted_pool = bool(v41_layers) and any(p.compressor_kind == "weighted_pool" for p in v41_layers)
+    if not (is_gated_or_replicated or (hw == "a5" and is_weighted_pool)):
         return EMPTY_SLOT
     if str(model.activation_dtype).strip().lower() != "bf16":
         return EMPTY_SLOT
     window, compressed = (cache_format(model, region) for region in ("window", "compressed_kv"))
+    a5_bf16_sparse = False
     if hw == "a3":
-        if window != _MQSMLA_BF16_FORMAT or compressed != _MQSMLA_BF16_FORMAT:
+        if not is_gated_or_replicated or window != _MQSMLA_BF16_FORMAT or compressed != _MQSMLA_BF16_FORMAT:
             return EMPTY_SLOT
     else:
-        if not any(b.mechanism_id == "mqsmla_dsl_544_320" for b in manifest_hits):
-            return EMPTY_SLOT
         req_kv = _option_text(eff_opts, "kv_cache_dtype") if eff_opts is not None else ""
-        if req_kv.strip().lower() in {"bf16", "bfloat16"} or (
-            is_wire_null(_fact_value(model.metadata, "cache_representations"))
+        is_bf16_kv = req_kv.strip().lower() in {"bf16", "bfloat16"} or (
+            not model.cache_policy.cache_representations
             and str(model.kv_dtype or "").strip().lower() in {"bf16", "bfloat16"}
-        ):
-            return EMPTY_SLOT
-        if (
-            not is_wire_null(_fact_value(model.metadata, "cache_representations"))
-            and is_wire_null(_packed_scale_type(window, compressed))
-            and (window, compressed) != _MQSMLA_DSL_FORMATS
-        ):
-            return EMPTY_SLOT
-        if (
-            (window, compressed) == _MQSMLA_DSL_FORMATS
-            and eff_opts is not None
-            and "installed_providers_declared" in eff_opts
-            and bool(eff_opts["installed_providers_declared"])
-            and "tilelang" not in _option_array(eff_opts, "installed_providers")
-        ):
-            return EMPTY_SLOT
+        ) or (window == _MQSMLA_BF16_FORMAT and compressed == _MQSMLA_BF16_FORMAT)
+        if is_weighted_pool and is_bf16_kv:
+            a5_bf16_sparse = True
+        else:
+            if not is_gated_or_replicated or not any(b.mechanism_id == "mqsmla_dsl_544_320" for b in manifest_hits):
+                return EMPTY_SLOT
+            if is_bf16_kv:
+                return EMPTY_SLOT
+            if (
+                model.cache_policy.cache_representations
+                and is_wire_null(_packed_scale_type(window, compressed))
+                and (window, compressed) != _MQSMLA_DSL_FORMATS
+            ):
+                return EMPTY_SLOT
+            if (
+                (window, compressed) == _MQSMLA_DSL_FORMATS
+                and eff_opts is not None
+                and "installed_providers_declared" in eff_opts
+                and bool(eff_opts["installed_providers_declared"])
+                and "tilelang" not in _option_array(eff_opts, "installed_providers")
+            ):
+                return EMPTY_SLOT
     tp = max(1, int(parallel.tp or 1))
     if any(
         int(p.num_kv_heads or 0) != 1
@@ -1998,7 +2018,7 @@ def _select_mqsmla_binding(
         or int(p.qk_rope_head_dim or 0) != _MQSMLA_ROPE_DIM
         or (
             (int(p.num_heads or 0) // tp) not in _A3_SPARSE_FLASH_MLA_HEADS
-            if hw == "a3"
+            if (hw == "a3" or a5_bf16_sparse)
             else not mqsmla_heads_supported(int(p.num_heads or 0) // tp)
         )
         or (p.o_groups and int(p.o_groups) % tp != 0)
@@ -2007,41 +2027,45 @@ def _select_mqsmla_binding(
         return EMPTY_SLOT
     return Slot.of(RecipeLoweringBinding(
         selector="mqsmla_attention",
-        recipe_id="aclnn_mixed_quant_sparse_flash_mla",
+        recipe_id=(
+            "cann_mixed_quant_sparse_flash_mla"
+            if a5_bf16_sparse
+            else "aclnn_mixed_quant_sparse_flash_mla"
+        ),
     ))
 
 
-def _select_norm_and_compressor_bindings(
-    model: ModelSpec, *, hw: str, hw_upper: str, excluded: frozenset[str], registry: ProbedAbiRegistry,
-    bindings: list[RecipeLoweringBinding], passes: list[str], origins: list[tuple[str, str]],
-) -> None:
+def _select_norm_and_compressor_bindings(model: ModelSpec, *, hw: str, hw_upper: str, excluded: frozenset[str], registry: ProbedAbiRegistry,
+                                         bindings: list[RecipeLoweringBinding], passes: list[str], origins: list[tuple[str, str]]) -> None:
     norm = _fact_value(model.catalog_facts, "normalization")
     has_offset = isinstance(norm, dict) and _option_flag(norm, "norm_weight_offset", False)
-    if model.activation_dtype == "bf16" and not has_offset:
+    if model.activation_dtype == "bf16":
         if "add_rmsnorm" not in excluded:
-            bindings.append(RecipeLoweringBinding(selector="add_rmsnorm", recipe_id="ascend_native_norm"))
-            origins.append(("add_rmsnorm", "stack_profile"))
+            if not has_offset:
+                bindings.append(RecipeLoweringBinding(selector="add_rmsnorm", recipe_id="ascend_native_norm"))
+                origins.append(("add_rmsnorm", "stack_profile"))
             if "residual_norm" not in excluded and "residual_norm" not in passes:
                 passes.append("residual_norm")
-        q = model.quant.value if model.quant.present else None
+        q = model.quant.value if (not has_offset and model.quant.present) else None
         if q is not None:
             is_mx = q.activation_format == "fp8_e4m3" and q.activation_group_size == MXFP_GROUP_SIZE and q.activation_scale_format == "fp8_e8m0" and q.activation_scale_pack == 2
-            for sel in (("add_rmsnorm_quant", "rmsnorm_quant") if is_mx else ("add_rmsnorm_quant",) if q.activation_format == "int8" else ()):
+            plain_int8 = q.activation_format == "int8" and registry.is_shipping_available("aclnnRmsNormDynamicQuant", hw_upper)
+            for sel in (("add_rmsnorm_quant", "rmsnorm_quant") if is_mx or plain_int8 else ("add_rmsnorm_quant",) if q.activation_format == "int8" else ()):
                 if sel not in excluded:
                     bindings.append(RecipeLoweringBinding(selector=sel, recipe_id="ascend_native_norm"))
                     origins.append((sel, "stack_profile"))
     if "compressor" not in excluded and any(p.compress_ratio > 0 for p in model.layer_plans) and registry.is_shipping_available("aclnnCompressor", hw_upper):
         bindings.append(RecipeLoweringBinding(selector="compressor", recipe_id="ascend_cann_compressor"))
         origins.append(("compressor", "stack_profile"))
-    if (
-        hw in {"a3", "a5"} and registry.is_shipping_available("InplacePartialRotaryMul", hw_upper)
-        and "v41_rotary" not in excluded and str(model.activation_dtype).strip().lower() == "bf16"
-        and model.layer_plans and (
-            any(p.compressor_kind == "gated_ring" for p in model.layer_plans)
-            or is_v41_replicated_cache_model(model)
-        )
-        and all(str(p.attention).lower() == "mla" and str(p.mla_variant or "") == "latent_mqa" and str(p.cache_kind or "") == "window_compressed" for p in model.layer_plans)
-    ):
+        if "native_fusion" not in excluded and any(p.compressor_kind == "weighted_pool" for p in model.layer_plans):
+            fusion, opts = next(((b, dict(b.options)) for b in bindings if b.selector == "native_fusion"), (None, {}))
+            opts["roles"] = (*(r if isinstance(r := opts.get("roles"), tuple) else ()), "compressor")
+            bindings[:] = [*(b for b in bindings if b is not fusion), RecipeLoweringBinding(selector="native_fusion", recipe_id="declared_native_fusion", options=tuple(opts.items()))]
+            origins.append(("native_fusion", "stack_profile"))
+    if (hw in {"a3", "a5"} and registry.is_shipping_available("InplacePartialRotaryMul", hw_upper)
+            and "v41_rotary" not in excluded and str(model.activation_dtype).strip().lower() == "bf16" and model.layer_plans
+            and (any(p.compressor_kind in {"gated_ring", "weighted_pool"} for p in model.layer_plans) or is_v41_replicated_cache_model(model))
+            and all(str(p.attention).lower() == "mla" and str(p.mla_variant or "") == "latent_mqa" and str(p.cache_kind or "") == "window_compressed" for p in model.layer_plans)):
         bindings.append(RecipeLoweringBinding(selector="v41_rotary", recipe_id="v41_partial_rotary"))
         origins.append(("v41_rotary", "stack_profile"))
 
@@ -2059,11 +2083,50 @@ def _select_mla_native_fusion_binding(
         or int(parallel.pcp or 1) != 1 or "mla_prolog_fusion" in excluded or "native_fusion" in excluded
     ):
         return EMPTY_SLOT
-    prof = (
-        "mla_prolog_packed_int8_tile128_analytic" if any(key == "cache_layout" and value for key, value in mla_binding.options)
-        else "mla_prolog_arch35_split_m_n_ae923905" if hw == "a5" else "preserve_workspaces"
-    )
+    prof = "mla_prolog_packed_int8_tile128_analytic" if any(key == "cache_layout" and value for key, value in mla_binding.options) else "mla_prolog_arch35_split_m_n_ae923905" if hw == "a5" else "preserve_workspaces"
     return Slot.of(RecipeLoweringBinding(selector="native_fusion", recipe_id="declared_native_fusion", options=(("roles", ("mla_prolog",)), ("traffic_profile", prof))))
+
+
+def _has_quantized_attention_activations(model: ModelSpec) -> bool:
+    if not model.quant.present:
+        return False
+    q = model.quant.value
+    act_dt = str(model.activation_dtype or "").strip().lower()
+    cats = {
+        "gdn.o" if attn == "gdn" else "mla.o" if attn == "mla" else "kda.o" if attn == "kda" else "attn.o"
+        for p in model.layer_plans for attn in (str(p.attention or "").lower(),)
+    }
+    return any(str(q.for_category(cat).activation_format or "").strip().lower() not in {"", act_dt} for cat in cats)
+
+
+def _structural_excluded_optimizations(
+    model: ModelSpec, *, hw: str, track: StackTrack, phase: str, stack_revision: str,
+) -> frozenset[str]:
+    """Structural exclusions grounded in shipped vllm-ascend release behavior."""
+    attns = {str(p.attention).lower() for p in model.layer_plans} or {str(model.attention).lower()}
+    has_moe = any(str(p.ffn).lower() == "moe" for p in model.layer_plans) or model.num_experts > 0
+    ex: set[str] = set()
+    if track != "target" and phase == "decode" and "kda" in attns:
+        ex.add("tp_mc2_overlap")
+    if "gdn" in attns and any(int(p.hc_lowrank or 0) > 0 for p in model.layer_plans):
+        ex.add("tp_mc2_overlap")
+    if hw == "a5" and has_moe and not _has_quantized_attention_activations(model):
+        ex.add("tp_mc2_overlap")
+    norm = _fact_value(model.catalog_facts, "normalization")
+    norm_v_norm = isinstance(norm, dict) and _option_flag(norm, "v_norm", False)
+    if (
+        "nightly" in str(stack_revision or "").strip().lower()
+        and attns == {"gqa"}
+        and not norm_v_norm
+        and model.layer_plans
+        and all(
+            p.qk_norm and not p.v_norm and not p.q_output_gate
+            and int(p.qk_nope_head_dim or 0) == 0 and int(p.qk_rope_head_dim or 0) > 0
+            for p in model.layer_plans
+        )
+    ):
+        ex.update({"qkv_norm_rope", "qkv_norm_rope_fusion"})
+    return frozenset(ex)
 
 
 def _select_recipe_bindings(
@@ -2081,9 +2144,9 @@ def _select_recipe_bindings(
     has_idx = any(p.indexer for p in model.layer_plans)
     has_kpool = any(int(p.index_kpool or 1) > 1 for p in model.layer_plans)
     has_attn_res = any(int(p.residual_block_size or 0) > 0 for p in model.layer_plans)
-    split_output_projection = track != "target" and phase == "decode" and "kda" in attns
-    if split_output_projection:
-        excluded |= {"tp_mc2_overlap"}
+    excluded |= _structural_excluded_optimizations(
+        model, hw=hw, track=track, phase=phase, stack_revision=_option_text(eff_opts, "stack_revision"),
+    )
     manifest_hits = tuple(b for b in raw_hits if b.mechanism_id not in excluded and b.lowering_pass_id not in excluded)
     bindings: list[RecipeLoweringBinding] = []
     passes = list(dict.fromkeys((b.lowering_pass_id for b in manifest_hits if b.lowering_pass_id), True))
@@ -2131,6 +2194,10 @@ def _select_recipe_bindings(
             _add(_select_sparse_kv_offload_binding(model, eff_opts["sparse_kv_offload"]))
         if eff_opts.get("grouped_gemm_bf16_nd") and "ascendc_grouped_nd_bf16" not in excluded:
             _add(_select_grouped_nd_bf16_binding(model, hw=hw, quant_plan=quant_plan, raw_config=eff_opts["grouped_gemm_bf16_nd"]))
+        q_moe = model.quant.value.for_category("moe.expert.gate_up") if model.quant.present else None
+        if (hw == "a3" and "grouped_int8_caller" not in excluded and q_moe is not None and q_moe.activation_format == "int8" and q_moe.weight_format == "int8"
+                and any(str(p.ffn).lower() == "moe" and p.ffn_activation == "swigluoai" for p in model.layer_plans) and registry.is_shipping_available("aclnnDequantSwigluQuant", hw_upper)):
+            _add(Slot.of(RecipeLoweringBinding(selector="grouped_int8_caller", recipe_id="ascend_grouped_int32_dequant_swiglu")))
         _select_norm_and_compressor_bindings(model, hw=hw, hw_upper=hw_upper, excluded=excluded, registry=registry, bindings=bindings, passes=passes, origins=origins)
 
     return tuple(bindings), tuple(passes), tuple(dict.fromkeys(origins, True)), manifest_hits
@@ -2220,7 +2287,7 @@ def _resolve_kv_and_index_block_sizes(
         else wire_integer(profile, "invalid_kv_block_size") if profile and not is_wire_null(profile)
         else DEFAULT_KV_BLOCK_SIZE
     )
-    if _model_label(model.metadata, "cache_allocator") == "paired_sfa" and (
+    if model.cache_policy.cache_allocator == "paired_sfa" and (
         is_wire_null(declared) or resolved_kv_block == VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE
     ):
         from mindie_agent.sim.catalog.paired_sfa import minimum_block_size
@@ -2229,8 +2296,10 @@ def _resolve_kv_and_index_block_sizes(
             model,
             proposals=eff_k,
             runtime=Slot.of(Software(
-                parallel=parallel, recover_ssm=recover_ssm,
-                metadata=tuple(requested_options.items()),
+                parallel=parallel,
+                recover_ssm=recover_ssm,
+                sharding_overrides=RuntimeShardingOverrides.from_mapping(requested_options),
+                speculative_input=RuntimeSpeculativeInput.from_mapping(requested_options),
             )),
             kernel_block_size=Slot.of(VLLM_ASCEND_INDEX_KERNEL_BLOCK_SIZE),
             base_block_size=resolved_kv_block,
@@ -2503,13 +2572,26 @@ class VllmAscendStackAdapter:
             _option_text(requested_options, "kv_cache_dtype", _option_text(tut_flags, "kv_cache_dtype")),
             hw,
         )
-        sfa_sparse = model_uses_sfa_sparse(model) or _model_label(model.metadata, "cache_allocator") == "paired_sfa"
+        sfa_sparse = model_uses_sfa_sparse(model) or model.cache_policy.cache_allocator == "paired_sfa"
         if (parallel.cp > 1 and sfa_sparse
                 and requested_options.get("enable_sfa_dcp_sharded_indexer") is False and parallel.cp not in {
             parallel.pcp, parallel.tp * parallel.pcp,
         }):
             raise ModelingError(f"sfa_dcp_must_equal_tp:dcp={parallel.cp},pcp={parallel.pcp},tp={parallel.tp}")
         validate_dcp_cache(model, parallel.cp, model.kv_dtype if eff_kv in {"", "auto"} else eff_kv)
+        validate_a3_colocated_mla_int8_kv(model, hw, role_norm, eff_kv)
+        if (
+            hw in A2_A3_INT_ONLY_FAMILIES
+            and eff_kv.strip().lower() == "turboquant_4bit_nc"
+            and extract_model_capabilities(model, arch=hw).get("has_csa2_compressed_indexer")
+        ):
+            idx_explicit = _option_flag(requested_options, "indexer_kv_dtype_explicit", False)
+            idx_dtype = _option_text(requested_options, "indexer_kv_dtype").strip().lower()
+            if not idx_explicit or idx_dtype != "int8":
+                raise ModelingError(
+                    f"turboquant_dsv4_requires_explicit_int8_indexer_kv_dtype:{hw}:"
+                    f"indexer_kv_dtype={idx_dtype or 'unset'}:explicit={idx_explicit}"
+                )
 
         spec_obj, spec_method, eff_k, draft_eager = _resolve_speculative_option(
             model, hw=hw, parallel=parallel, role_norm=role_norm,
@@ -2517,25 +2599,47 @@ class VllmAscendStackAdapter:
             dispositions=dispositions,
         )
 
+        has_moe_layers = any(str(layer.ffn).lower() == "moe" for layer in model.layer_plans)
+        has_gdn_layers = any(str(layer.attention).lower() == "gdn" for layer in model.layer_plans)
+        kda_hc = any(layer.attention == "kda" and layer.hc_mult > 1 for layer in model.layer_plans)
+        norm_facts = _fact_value(model.catalog_facts, "normalization")
+        standalone_gemma_norm = isinstance(norm_facts, dict) and _option_flag(norm_facts, "standalone_gemma_rmsnorm", False)
         sp_requested = requested_options.get("sp", JsonNull.NULL)
         if is_wire_null(sp_requested):
             sp_requested = requested_options.get("enable_flashcomm1", JsonNull.NULL)
         if not isinstance(sp_requested, bool) and not is_wire_null(sp_requested):
             raise ModelingError(f"sp_requires_bool:{sp_requested!r}")
+        if (
+            requested_options.get("enable_flashcomm1") is True
+            and parallel.tp > 1
+            and (
+                (parallel.ep == 1 and not has_moe_layers and parallel.pp == 1 and has_gdn_layers)
+                or (
+                    parallel.ep > 1 and parallel.pp > 1 and has_moe_layers
+                    and flashcomm1_pipeline_supported(parallel.pp, True, kda_with_hyper_connections=kda_hc)
+                )
+            )
+        ):
+            sp_requested = True
         explicit_sp = Slot.of(sp_requested) if isinstance(sp_requested, bool) else EMPTY_SLOT
         sp_enabled = explicit_sp.value_or(track != "eager" and _option_flag(profile_cfg, "sp", True))
-        if parallel.tp > 1 and parallel.ep > 1 and any(
+        if track != "eager" and parallel.tp > 1 and parallel.ep > 1 and parallel.pp == 1 and any(
             layer.residual_block_size and layer.attention == "kda" for layer in model.layer_plans
-        ):
+        ) and (not explicit_sp.present or not any(layer.indexer for layer in model.layer_plans)):
+            sp_enabled = True
+        if track != "eager" and parallel.tp > 1 and parallel.ep > 1 and parallel.pp == 1 and has_moe_layers and standalone_gemma_norm:
             sp_enabled = True
 
         capture_rule, pd_mode, pd_transport = _resolve_capture_and_pd_options(
             requested_options, track=track, role_norm=role_norm, eff_k=eff_k, draft_eager=draft_eager,
         )
-        raw_config = requested_options.get("additional_config")
-        raw_additional = JsonNull.NULL if raw_config is None else raw_config
-        explicit_additional = not is_wire_null(raw_additional)
-        additional: JsonObject = wire_mapping(raw_additional, "additional_config") if explicit_additional else {}
+        additional: JsonObject = {}
+        explicit_additional = False
+        for extra_key in ("stack_extra_config", "additional_config"):
+            raw_entry = requested_options.get(extra_key)
+            if raw_entry is not None and not is_wire_null(raw_entry):
+                explicit_additional = True
+                additional.update(wire_mapping(raw_entry, extra_key))
         if not explicit_sp.present and (
             additional.get("enable_flashcomm1") is True
             or _option_text(launch_env, "VLLM_ASCEND_ENABLE_FLASHCOMM1").strip().lower() in {"1", "true"}
@@ -2573,9 +2677,14 @@ class VllmAscendStackAdapter:
         config.update(additional)
         extra_scoped_tp = _fine_grained_tp_options(config, requested_options, parallel, role_norm)
         phase = str(requested_options.get("phase") or ("prefill" if role_norm == "pd_prefill" else "decode"))
+        stack_revision = _option_text(requested_options, "stack_revision") or _option_text(requested_options, "stack_version")
+        if track == "shipping" and stack_revision in {"", DEFAULT_STACK_REVISION}:
+            stack_revision = StackReleasePin.ASCEND_V0340RC1.value
+        validate_qsa_stack_release(model, hw, stack_revision)
         excluded = frozenset(str(value) for value in _option_array(requested_options, "exclude_optimizations"))
-        if track != "target" and phase == "decode" and any(str(p.attention).lower() == "kda" for p in model.layer_plans):
-            excluded |= {"tp_mc2_overlap"}
+        excluded |= _structural_excluded_optimizations(
+            model, hw=hw, track=track, phase=phase, stack_revision=stack_revision,
+        )
         active_bindings = resolve_manifest_bindings(
             track, Slot.of(model), hw, phase=Slot.of(phase), parallel=Slot.of(parallel), speculative_k=eff_k, sp_enabled=sp_enabled,
         )
@@ -2594,15 +2703,15 @@ class VllmAscendStackAdapter:
                 )
             ),
         )
-        stack_revision = _option_text(requested_options, "stack_revision") or _option_text(requested_options, "stack_version")
-        if track == "shipping" and stack_revision in {"", DEFAULT_STACK_REVISION}:
-            stack_revision = StackReleasePin.ASCEND_V0340RC1.value
         flashcomm = requested_options.get("enable_flashcomm1")
         flashcomm_override = Slot.of(flashcomm) if isinstance(flashcomm, bool) else explicit_sp
         sealed = _solve_additional_config(
             model, parallel, hw=hw, role=role_norm, capture=capture_rule, requested=requested_options,
             spec_method=spec_method, spec_k=eff_k, draft_eager=draft_eager, kv_dtype=eff_kv,
             sp=flashcomm_override, raw=config, providers=providers, stack_revision=stack_revision,
+        )
+        validate_mc2_hardware_guards(
+            hw, parallel, combine_quant_mode=sealed.combine_quant_mode, mc2_comm_alg=sealed.mc2_comm_alg,
         )
         for key, value in (
             ("enable_force_eplb", sealed.enable_force_eplb),
@@ -2638,11 +2747,20 @@ class VllmAscendStackAdapter:
         if force_eplb and "force_eplb" in excluded:
             raise ModelingError("conflicting_feature_request:force_eplb")
 
+        raw_mamba_mode = requested_options.get("mamba_cache_mode")
+        mamba_mode_slot = (
+            Slot.of(raw_mamba_mode.strip().lower())
+            if isinstance(raw_mamba_mode, str) and raw_mamba_mode.strip()
+            else EMPTY_SLOT
+        )
+        kv_xfer_slot = parse_recover_ssm_kv_transfer(requested_options.get("kv_transfer_config"))
         recoverssm = resolve_recover_ssm_policy(
             model, track=track, parallel=parallel, spec_method=spec_method,
             proposal_count=eff_k,
             opt_in_replayssm=_option_flag(requested_options, "use_replayssm", False) or _option_flag(requested_options, "recover_ssm", False),
             enable_prefix_caching=_option_flag(requested_options, "enable_prefix_caching", False),
+            mamba_cache_mode=mamba_mode_slot,
+            kv_transfer_config=kv_xfer_slot,
             active_bindings=active_bindings,
         )
         dispositions.append((
@@ -2660,6 +2778,8 @@ class VllmAscendStackAdapter:
         )
         if "enable_fused_mc2" not in additional and "multistream_overlap_shared_expert" not in additional:
             dispositions.extend(mc2_disps)
+        if profile_mc2 > 0 and sealed.mega_moe_supported and sealed.enable_fused_mc2 == 0:
+            dispositions.append(("enable_fused_mc2", "downgraded", "megamoe_model_ineligible"))
 
         cpu_length_sync = _qwen4_exp_decision(
             model, hw=hw, parallel=parallel, requested=requested_options, method=spec_method,
@@ -2676,17 +2796,30 @@ class VllmAscendStackAdapter:
             hardware, model, track=track, eff_mso=eff_mso, has_comm=has_comm,
         )
         coll_dict = shipping_collective_policy(hw, role=Slot.of(role_norm), model=Slot.of(model)).value_or({})
-        expansion = _option_text(requested_options, "hccl_op_expansion_mode") or _option_text(launch_env, "HCCL_OP_EXPANSION_MODE")
-        mode = str(expansion).strip().upper()
-        if mode not in {"", "UNSPECIFIED"}:
-            if mode == "AICPU":
-                mode = "AI_CPU"
+        raw_expansion: str | int | None = None
+        for src_map, key in (
+            (requested_options, "hccl_op_expansion_mode"),
+            (requested_options, "hcclOpExpansionMode"),
+            (launch_env, "HCCL_OP_EXPANSION_MODE"),
+            (launch_env, "hcclOpExpansionMode"),
+        ):
+            cand = src_map.get(key)
+            if isinstance(cand, (str, int)) and not isinstance(cand, bool) and str(cand).strip():
+                raw_expansion = cand
+                break
+        if raw_expansion is not None and str(raw_expansion).strip().upper() not in {"", "UNSPECIFIED", "0"}:
+            mode, forced_only = decode_hccl_expansion_mode(raw_expansion, hw)
             if (hw, mode) != ("a2", "HOST_TS"):
                 mode = parse_runtime_env_semantics(
                     {"HCCL_OP_EXPANSION_MODE": mode}, soc_arch=hw,
                 ).hccl_op_expansion_mode
-            coll_dict.update(process_env_mode=mode, executor=mode.lower(),
-                             oneshot_active=mode in {"AIV", "CCU_SCHED", "CCU_MS"})
+            coll_dict.update(
+                process_env_mode=mode,
+                executor=mode.lower(),
+                oneshot_active=mode in {"AIV", "CCU_SCHED", "CCU_MS"},
+                provenance="env_explicit",
+                forced_only=forced_only,
+            )
         resolved_kv_block, resolved_idx_kblock = _resolve_kv_and_index_block_sizes(
             model,
             parallel,
@@ -2748,6 +2881,13 @@ class VllmAscendStackAdapter:
         effective_mechanisms.extend(providers.metadata_fields().items())
         if eplb_transport:
             effective_mechanisms.append(("force_eplb_transport", eplb_transport))
+        if mamba_mode_slot.present:
+            effective_mechanisms.append(("mamba_cache_mode", mamba_mode_slot.value))
+        if kv_xfer_slot.present:
+            effective_mechanisms.append((
+                "kv_transfer_config",
+                {"kv_connector": kv_xfer_slot.value.connector, "kv_role": kv_xfer_slot.value.role},
+            ))
         if "kv_trace" in config:
             effective_mechanisms.append(("kv_trace", {"enabled": sealed.kv_trace.enabled, "action": sealed.kv_trace.action}))
         if cpu_length_sync.applies:
@@ -2782,6 +2922,15 @@ class VllmAscendStackAdapter:
                     **({"g_proj_tp": fine.gproj_tensor_parallel_size}
                        if _SCOPED_TP_FIELDS["g_proj_tp"] in fine_input else {}),
                 }
+                # The configured DP group is still created. A constructor that
+                # omits prefix does not enter the token-exchange path in
+                # _resolve_vocab_parallel_plan, so just the base TP axis remains.
+                if fine.embedding_tensor_parallel_size > 1 and stack_revision == StackReleasePin.ASCEND_V0340RC1.value:
+                    architectures = _fact_value(model.catalog_facts, "architectures")
+                    if isinstance(architectures, (tuple, list)) and any(
+                        isinstance(name, str) and name in RC1_UNPREFIXED_EMBEDDING_ARCHITECTURES for name in architectures
+                    ):
+                        scoped_widths["embedding_tp"] = 1
                 effective_mechanisms.append(("scoped_tp_config", project_json(scoped_widths)))
                 placements: JsonObject = {
                     _SCOPED_LINEAR_ROLES[key].value: width for key, width in scoped_widths.items()
@@ -2836,7 +2985,7 @@ class VllmAscendStackAdapter:
                 ("mla.g", "g_proj"), ("mla.o", "o_proj"),
                 ("indexer.wk", "indexer.wk"), ("indexer.weights", "indexer.weights_proj"),
             )
-            paired_sfa = any(key == "cache_allocator" and value == "paired_sfa" for key, value in model.metadata)
+            paired_sfa = model.cache_policy.cache_allocator == "paired_sfa"
             mxfp_preset = checkpoint.model_quant_type in _SYNTHETIC_MXFP_PRESETS
             ignored = list(checkpoint.ignored_modules)
             for layer in model.layer_plans:
@@ -2858,6 +3007,29 @@ class VllmAscendStackAdapter:
                         for category, port in mla_float_roles
                         if gated_paired_mxfp
                         or quant.for_category(category).format_for(category) == model.activation_dtype
+                    )
+                elif layer.attention == "gdn":
+                    if quant.format_for("gdn") == model.activation_dtype:
+                        ignored.extend(
+                            f"model.layers.{layer_id}.linear_attn.{port}"
+                            for port in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+                        )
+                elif layer.attention == "gqa":
+                    if quant.format_for("attn.qkv") == model.activation_dtype:
+                        ignored.extend(
+                            f"model.layers.{layer_id}.self_attn.{port}"
+                            for port in ("q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj")
+                        )
+                    if quant.format_for("indexer.wq") == model.activation_dtype:
+                        ignored.extend(
+                            f"model.layers.{layer_id}.self_attn.indexer.{port}"
+                            for port in ("index_qk_proj", "wq", "wk")
+                        )
+                if layer.num_shared_experts > 0 and quant.format_for("shared_expert") == model.activation_dtype:
+                    ignored.extend(
+                        f"model.layers.{layer_id}.mlp.{prefix}.{port}"
+                        for prefix in ("shared_expert", "shared_experts")
+                        for port in ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
                     )
             instantiated_checkpoint = replace(checkpoint, ignored_modules=tuple(dict.fromkeys(ignored, True)))
         plan = instantiate_runtime_quant_plan(
@@ -2885,7 +3057,7 @@ class VllmAscendStackAdapter:
         hw = _ensure_supported_hardware(hardware)
         if options.track not in STACK_TRACKS:
             raise ModelingError(f"stack_track_invalid:{options.track!r}")
-        eff: JsonObject = {key: project_json(value) for key, value in options.effective_mechanisms}
+        eff: JsonObject = {**{k: project_json(v) for k, v in options.requested_mechanisms if k in {"enable_npugraph_ex", "enable_super_kernel"}}, **{key: project_json(value) for key, value in options.effective_mechanisms}}
         opt_mode_raw = str(eff.get("optimization_mode") or ("modeling" if options.track == "target" else "simulation")).strip().lower()
         if opt_mode_raw not in STACK_OPTIMIZATION_MODES:
             raise ModelingError(f"optimization_mode_invalid:{opt_mode_raw!r}")
@@ -2938,10 +3110,17 @@ class VllmAscendStackAdapter:
         spec_k = _option_int(eff, "speculative_k", options.speculative.value.draft_len if options.speculative.present else 0)
         draft_invocations = draft_invocation_count_for_method(spec_method, spec_k)
 
+        eff_mamba = eff.get("mamba_cache_mode")
         rec_policy = resolve_recover_ssm_policy(
             model, track=options.track, parallel=parallel, spec_method=spec_method,
             proposal_count=spec_k, opt_in_replayssm=bool(eff.get("recoverssm_enabled", False)),
             enable_prefix_caching=bool(eff.get("enable_prefix_caching", False)),
+            mamba_cache_mode=(
+                Slot.of(eff_mamba.strip().lower())
+                if isinstance(eff_mamba, str) and eff_mamba.strip()
+                else EMPTY_SLOT
+            ),
+            kv_transfer_config=parse_recover_ssm_kv_transfer(eff.get("kv_transfer_config")),
             active_bindings=manifest_hits,
         )
         rec_keys = tuple(
@@ -2984,6 +3163,8 @@ class VllmAscendStackAdapter:
             if key_r not in seen_roles:
                 seen_roles.add(key_r)
                 tensor_layouts.append((key_r, abi.weight_layout, abi.weight_dtype))
+                if coord[0] == "target" and abi.activation_quant_mode == "static_per_tensor":
+                    tensor_layouts.append(("static_act_quant", coord[2], "static_per_tensor"))
         for kv_abi in quant_plan.kv_cache_abi[:1]:
             tensor_layouts.append((f"kv.{kv_abi.component_role}", kv_abi.planes[0].layout, kv_abi.planes[0].dtype))
 

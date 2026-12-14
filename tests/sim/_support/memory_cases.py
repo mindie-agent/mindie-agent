@@ -24,14 +24,19 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from _support import axes
-from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim import Case
 from mindie_agent.sim.catalog.draft_geometry import native_draft_layer_plans
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory, MemoryPolicy
+from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.operators import IterationWork, OpSpec
+from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
+
+from _support import axes
 
 #: Packaged sparse-KV-offload capable SKU (HiSparse / MemFabric D2H path).
 SPARSE_OFFLOAD_SKU = axes.GEN5_DT_SKU
@@ -74,7 +79,7 @@ def budget_memory(budgets, *, policy: MemoryPolicy | None = None, **case_kw) -> 
         budgets = (budgets,) * len(parsed.machine.dies)
     dies = tuple(
         replace(die, memory_bytes=int(weights[index % len(weights)] + budget))
-        for index, (die, budget) in enumerate(zip(parsed.machine.dies, budgets)))
+        for index, (die, budget) in enumerate(zip(parsed.machine.dies, budgets, strict=False)))
     return Memory(replace(parsed, machine=replace(parsed.machine, dies=dies)),
                   policy or MemoryPolicy(derive_workspace=False))
 
@@ -82,11 +87,23 @@ def budget_memory(budgets, *, policy: MemoryPolicy | None = None, **case_kw) -> 
 def linear_work(plan, model, runtime, machine):
     """One vector op of ``tokens * 1e6`` ops over every scheduled (and proposed) token."""
     tokens = sum(view.q_len + view.draft_proposal_tokens for view in plan.requests)
-    shape = (tokens,)
-    op = OpSpec("work", "vector", "body", 0, 0, tuple(v.request_id for v in plan.requests),
-                shape, shape, shape, shape, flops=tokens * 1e6,
-                vector_ops=tokens * 1e6, dtype="bf16")
-    return IterationWork((op,), plan, 1, tokens, tokens, Slot(), "body", "test_linear")
+    tensor = TensorSpec("x", (tokens,), DTypeCode.BF16, tokens * 2)
+    op = LogicalOpNode(
+        op_id="work",
+        semantic_kind="elementwise",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="elementwise",
+        requests=tuple(v.request_id for v in plan.requests),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(resource_work=Slot.of(ResourceWorkTerms(aiv_ops=float(tokens * 1e6)))),
+        ),
+    )
+    return LogicalIterationWork((op,), plan, 1, tokens, tokens, Slot(), "body", "test_linear")
 
 
 def compressed_case() -> Case:
@@ -109,10 +126,18 @@ def draft_case() -> Case:
                       num_heads=4, num_kv_heads=2, head_dim=8, q_width=32, kv_width=16,
                       vocab_size=128, target_shared_embedding=True, target_shared_lm_head=True)
     draft = replace(draft, layer_plans=native_draft_layer_plans(parsed.model, draft))
-    return replace(parsed, model=replace(parsed.model, auxiliary=Slot.of(AuxiliarySpec(mtp=Slot.of(draft)))),
-                   runtime=replace(parsed.runtime, metadata=(
-                       ("draft_mode", "mtp"), ("draft_proposal_tokens", 2),
-                       ("draft_accept_tokens", 1))))
+    spec_in = replace(
+        parsed.runtime.speculative_input,
+        draft_mode="mtp",
+        draft_proposal_tokens=2,
+        draft_proposal_tokens_declared=True,
+        draft_accept_tokens=Slot.of(1.0),
+    )
+    return replace(
+        parsed,
+        model=replace(parsed.model, auxiliary=Slot.of(AuxiliarySpec(mtp=Slot.of(draft)))),
+        runtime=replace(parsed.runtime, speculative_input=spec_in),
+    )
 
 
 def _sparse_mla_layer(index: int, *, owner: bool) -> dict:

@@ -86,8 +86,13 @@ from mindie_agent.core.api import (
     redact_local,
     run_owned,
 )
-from mindie_agent.core.dfx_trace import DFX_TRACE_SENTINEL, parse_dfx_trace_sentinel
+from mindie_agent.core.dfx_trace import (
+    CHILD_ERROR_SCHEMA,
+    DFX_TRACE_SENTINEL,
+    parse_dfx_trace_sentinel,
+)
 from mindie_agent.core.io import sha256_file
+from mindie_agent.core.task_target import TASK_TARGET_ENV, resolve_task_target
 from mindie_agent.offload.api import (
     OffloadDecision,
     OffloadPolicy,
@@ -141,6 +146,7 @@ __all__ = (
     "discover_remote_python",
     "enforce_zero_raw_pull_guard",
     "ensure_remote_package",
+    "require_success_json",
     "execute_offloaded",
     "execute_with_auto_lease",
     "is_local_external_module_installed",
@@ -422,6 +428,44 @@ def validate_zero_raw_pull_transfer(remote_path: str, *, payload_bytes: int | No
             f"Zero-Raw-Pull payload {payload_bytes} bytes exceeds summary ceiling {max_return_bytes} bytes.",
             error_code="ZERO_RAW_PULL_EXCEEDED",
         )
+
+
+def require_success_json(receipt: OffloadReceipt) -> Mapping[str, object]:
+    """Reject failed or absent remote results before any local handoff."""
+    from mindie_agent.core.cli_kit import normalize_exit_code
+
+    payload = receipt.parsed_json
+    if receipt.outcome is OutcomeState.SUCCEEDED and receipt.exit_code == 0 and isinstance(payload, Mapping):
+        return payload
+    # The diagnostic sentinel can precede a traceback. The redacted tail keeps both sides of it.
+    message = receipt.error_message
+    worker_reported = bool(receipt.child_trace_json)
+    if not message or DFX_TRACE_SENTINEL in message:
+        message = receipt.stderr_tail
+    if isinstance(payload, Mapping) and isinstance(payload.get("message"), str):
+        message = payload["message"]
+    if message:
+        message = message.strip()
+        if message.startswith("{"):
+            try:
+                child = json.loads(message)
+            except json.JSONDecodeError as exc:
+                message = f"Malformed worker error ({exc}): {message}"
+            else:
+                if (isinstance(child, dict) and child.get("schema") == CHILD_ERROR_SCHEMA
+                        and isinstance(child.get("message"), str)):
+                    message = child["message"]
+                    worker_reported = worker_reported or child.get("exit_code") == receipt.exit_code
+    if receipt.outcome is OutcomeState.UNKNOWN and receipt.remote_job_id:
+        message = f"Check remote job {receipt.remote_job_id} before retrying. {message or 'Worker state unknown'}"
+    code = receipt.error_code
+    if worker_reported and receipt.exit_code == ExitCode.USAGE_ERROR and code in (None, "NONZERO_EXIT"):
+        code = "OFFLOAD_WORKER_USAGE_ERROR"
+    raise MindieCoreError(
+        message or "Worker did not return a successful JSON summary",
+        error_code=code or "OFFLOAD_RESULT_INVALID",
+        exit_code=ExitCode(normalize_exit_code(receipt.exit_code)) if receipt.exit_code else ExitCode.RUNTIME_ERROR,
+    )
 
 
 def enforce_zero_raw_pull_guard(
@@ -1143,12 +1187,15 @@ def build_pure_python_wheel(
             for pkg_top, p_dir, fpath in collected
         )
         for name, data in chain(entries, meta_entries):
-            zf.writestr(name, data)
+            # Concurrent coordinators stage the same build. ZIP wall times
+            # must not give their identical inputs different checksums.
+            zf.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
             rows.writerow((name, f"sha256={digest}", len(data)))
         record_name = f"{dist_info}/RECORD"
         rows.writerow((record_name, "", ""))
-        zf.writestr(record_name, record.getvalue().encode("utf-8"))
+        zf.writestr(zipfile.ZipInfo(record_name), record.getvalue().encode("utf-8"),
+                    compress_type=zipfile.ZIP_DEFLATED)
 
     return whl_path, sha256_file(whl_path)
 
@@ -1818,6 +1865,7 @@ def _build_remote_venv_install_cmd(
     staged_wheels: Sequence[tuple[str, str]],
     stage_digest: str,
     has_venv: bool,
+    repair: bool = False,
 ) -> tuple[str, str, str | None]:
     """Build air-gap-safe `--no-deps --no-index` install command targeting a digest-addressed venv."""
     lines: list[str] = ["set -eu"]
@@ -1831,12 +1879,27 @@ def _build_remote_venv_install_cmd(
         wheel_vars.append(f'"${wvar}"')
     wheels_arg = " ".join(wheel_vars)
 
+    # Keep the shell's open description alive until the install exits. This
+    # works on minimal workers without a separate flock executable. A second
+    # cold start must never remove the first worker's live interpreter.
+    lines.extend([
+        f"VENV_DIR={shlex.quote(remote_venv_dir)}",
+        'mkdir -p -- "$(dirname "$VENV_DIR")"',
+        'exec 9>>"$VENV_DIR.lock"',
+        '"$BASE_PY" -I -c \'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)\'',
+    ])
+    if not repair:
+        stamp_dir = remote_venv_dir if has_venv else f"{remote_venv_dir}/site-packages"
+        ready = f"{remote_venv_dir}/bin/python" if has_venv else stamp_dir
+        lines.extend([
+            f"STAMP={shlex.quote(stamp_dir + '/' + _VENV_DIGEST_STAMP_FILENAME)}",
+            f'if test -x {shlex.quote(ready)} && test -f "$STAMP" && IFS= read -r BUILT < "$STAMP" '
+            f'&& test "$BUILT" = {shlex.quote(stage_digest)}; then printf \'%s\\n\' {shlex.quote(ready)}; exit 0; fi',
+        ])
     if has_venv:
         venv_py = f"{remote_venv_dir}/bin/python"
         lines.extend(
             [
-                f"VENV_DIR={shlex.quote(remote_venv_dir)}",
-                'mkdir -p -- "$(dirname "$VENV_DIR")"',
                 'rm -rf -- "$VENV_DIR"',
                 '"$BASE_PY" -m venv --without-pip --system-site-packages "$VENV_DIR"',
                 'VENV_PY="$VENV_DIR/bin/python"',
@@ -2157,14 +2220,14 @@ def sync_remote_package(
                     extra_package_roots=extra_roots or None,
                 )
             remote_whl_dir = f"{resolved_wheel_cache}/{stage_digest[:12]}"
-            remote_whl_path = f"{remote_whl_dir}/{local_whl.name}"
+            remote_whl_path = f"{remote_whl_dir}/{whl_sha}/{local_whl.name}"
             pusher(target_host, local_whl, remote_whl_path)
             staged_wheels.append((remote_whl_path, whl_sha))
 
             # Build installed dependencies locally for an offline install.
             for req_spec in missing_requirements:
                 dep_whl_path, dep_whl_sha = _build_local_runtime_dep_wheel(req_spec, tmp_root)
-                remote_dep_path = f"{remote_whl_dir}/{dep_whl_path.name}"
+                remote_dep_path = f"{remote_whl_dir}/{dep_whl_sha}/{dep_whl_path.name}"
                 pusher(target_host, dep_whl_path, remote_dep_path)
                 staged_wheels.append((remote_dep_path, dep_whl_sha))
         finally:
@@ -2178,11 +2241,13 @@ def sync_remote_package(
             staged_wheels=staged_wheels,
             stage_digest=stage_digest,
             has_venv=has_venv,
+            repair=probe.get("digest_venv_ready") is True,
         )
         res = runner(target_host, install_cmd, None, 120.0)
         if not res.ok:
             raise WheelSyncError(
-                f"Remote wheel install failed on {target_host}: {res.stderr or res.error_message}",
+                f"Remote wheel install failed on {target_host} (exit {res.exit_code}): "
+                f"{res.stderr or res.error_message or 'check staged checksums and Python environment'}",
                 error_code="REMOTE_WHEEL_INSTALL_FAILED",
                 exit_code=ExitCode.UNCERTAIN if res.status == "unknown" else ExitCode.RUNTIME_ERROR,
             )
@@ -2954,6 +3019,14 @@ def execute_offloaded(
         )
 
     base_env = list(env_overrides)
+    if decision.location == "remote":
+        # An explicit target can reach a container with its own inherited binding.
+        # Execute the worker here even when the coordinator had no binding.
+        base_env = [(key, value) for key, value in base_env if key != TASK_TARGET_ENV]
+        base_env.append((TASK_TARGET_ENV, ""))
+    elif decision.location == "local" and policy.tier is not WorkloadTier.T0:
+        # A cached local decision must not bypass a task binding set after planning.
+        resolve_task_target("local")
     if policy.command_domain == "sim":
         base_env.append(("MINDIE_SIM_ZERO_DEVICE_CTX", "1"))
     if wheel_sync is not None and wheel_sync.remote_pythonpath:
@@ -3354,8 +3427,17 @@ def _resolve_t3_host_alias(
     policy: OffloadPolicy, machines: Any, *, count: int, devices: Sequence[int],
     per_die_hbm_mb: int, shared: bool,
 ) -> str:
-    target = policy.target.strip()
+    target = (resolve_task_target(policy.target, force_local=policy.force_local) or "").strip()
     if target and target != "auto":
+        # Auto-acquisition needs a HostQueue alias. Dropping a container override could launch
+        # in a different container from the one selected by the task.
+        if "/" in target and os.environ.get(TASK_TARGET_ENV):
+            raise MindieCoreError(
+                "Automatic NPU leasing requires a registered host alias with a configured container.",
+                error_code="T3_TARGET_REQUIRED",
+                remediation="Pass --target <alias> for the registered lease host and container.",
+                exit_code=ExitCode.PRECONDITION_DENIED,
+            )
         return target
     if devices or (machines is not None and not isinstance(machines, MachinesRegistry)):
         raise MindieCoreError(

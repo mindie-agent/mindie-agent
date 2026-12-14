@@ -19,6 +19,7 @@ from itertools import accumulate
 from mindie_agent.contracts import lookup_abi_signature
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import PortName
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
@@ -117,6 +118,7 @@ from .prolog_physics import (
     _leaf_wave,
     _LeafRates,
     _logical_matrix,
+    _MatrixPanel,
     _native_workspace_bytes,
     _parts,
     _Phase,
@@ -156,8 +158,18 @@ def _required_abi_id(symbol: str) -> str:
 
 ABI_V3_NZ = _required_abi_id(cann_symbols.MlaPrologV3WeightNz)
 ABI_V4_NZ = _required_abi_id(cann_symbols.MlaPrologV4WeightNz)
+ABI_MLAPO = "aclnnMlaPreprocess"
+_MLAPO_CSRC_MAX_TOKENS = 1024
+_QA_SPLIT_PARTS = 4
+_QA_SPLIT_LIMIT = 64
+_QA_PARTIAL_LIMIT = 8
+_QA_GLOBAL_RANK = 1536
+_KVA_NARROW = 32
+_KVA_WIDE = 64
+_SPLIT_M_ZERO_CHUNK = 512
+_MLAPO_DEQUANT_OPS = 4  # Bias, convert, scale and convert to BF16.
 _V3_ABI_ID = _required_abi_id(ABI_V3)
-V3_ABIS = frozenset({ABI_V3, ABI_V3_NZ})
+V3_ABIS = frozenset({ABI_V3, ABI_V3_NZ, ABI_MLAPO})
 LEGACY_V3_IMPLEMENTATION = "ascend_mla_prolog_v3"
 _SYMBOLS_BY_IMPLEMENTATION = {
     LEGACY_V3_IMPLEMENTATION: V3_ABIS,
@@ -166,12 +178,15 @@ _SYMBOLS_BY_IMPLEMENTATION = {
     ABI_V3: frozenset({ABI_V3}),
     ABI_V3_NZ: frozenset({ABI_V3_NZ}),
     ABI_V4_NZ: frozenset({ABI_V4_NZ}),
+    ABI_MLAPO: frozenset({ABI_MLAPO}),
 }
 _DEFERRED_PRIMITIVES = ("superkernel", "load3d", "nddma", "dcci", "updatablegraph", "sqcq")
 _MATRIX_WEIGHT_PORTS = {
-    "mm1_cq": ("weight_dq", "w_dq"), "mm2_ckv_kr": ("weight_dkv_kr", "w_dkv_kr"),
-    "mm3_qc_qr": ("weight_uq_qr", "w_uq_qr"), "mm4_w_uk": ("weight_uk", "w_uk"),
+    "mm1_wdqkv": ("wdqkv",), "mm2_wuq": ("wuq", "weight_uq_qr"), "mm3_wuk": ("wuk", "weight_uk"),
+    "mm1_cq": ("weight_dq", "w_dq", "wdqkv"), "mm2_ckv_kr": ("weight_dkv_kr", "w_dkv_kr", "wdqkv"),
+    "mm3_qc_qr": ("weight_uq_qr", "w_uq_qr", "wuq"), "mm4_w_uk": ("weight_uk", "w_uk", "wuk"),
 }
+_MATRIX_SCALE_PORTS = {"mm1_cq": ("descale_0",), "mm2_ckv_kr": ("descale_0",), "mm3_qc_qr": ("descale_1",)}
 
 
 def _operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[PortName]:
@@ -214,9 +229,24 @@ class _ChunkGraph:
         name, n, _, groups, dtype = product
         k0 = FRACTAL_K_BF16 if dtype == "bf16" else FRACTAL_K_BYTE
         c = self.contract
-        if groups > 1 or name == "mm4_w_uk":
+        if groups > 1 or name in {"mm4_w_uk", "mm3_wuk"}:
             per, _ = w_uk_ownership(groups, len(self.aics))
             return [(n, start, min(per, groups - start)) for start in range(0, groups, per)]
+        if name == "mm1_wdqkv":
+            # The fused down-projection divides entire NZ strips over all AICs.
+            stripes = _parts(ceil_div(n, k0), min(len(self.aics), ceil_div(n, k0)))
+            return [(min(size * k0, n - (end - size) * k0), (end - size) * k0, 1)
+                    for size, end in zip(stripes, accumulate(stripes), strict=True)]
+        if name == "mm1_cq" and c.qa_split_parts > 1:
+            count = len(self.aics) // c.qa_split_parts
+            if not count:
+                raise ModelingError("mla_prolog_qa_split_requires_four_aics")
+            width = _align(ceil_div(n, count), k0)
+            return [(min(width, n - start), start, 1)
+                    for start in range(0, n, width) for _ in range(c.qa_split_parts)]
+        if name == "mm2_ckv_kr" and c.kva_width:
+            width = max(c.kva_width, _align(ceil_div(n, len(self.aics)), c.kva_width))
+            return [(min(width, n - start), start, 1) for start in range(0, n, width)]
         granule = k0
         if name == "mm3_qc_qr" and _dequant_opt_enabled(c):
             granule = c.qk_nope_head_dim + c.qk_rope_head_dim
@@ -235,6 +265,10 @@ class _ChunkGraph:
         k0 = FRACTAL_K_BF16 if dtype == "bf16" else FRACTAL_K_BYTE
         c, rows = self.contract, self.rows
         slices = self._slices(product)
+        partial_qa = name == "mm1_cq" and c.qa_split_parts > 1
+        if partial_qa:
+            k //= c.qa_split_parts
+            acc_bytes = FP32_BYTES
 
         activation_port = (
             _operand_port(self.input_ports, "token_x", "x", "hidden_states", "input")
@@ -242,23 +276,25 @@ class _ChunkGraph:
         )
         weight_names = _MATRIX_WEIGHT_PORTS.get(name, ())
         weight_port = _operand_port(self.input_ports, *weight_names)
-        scale_port = _operand_port(self.input_ports, *(role + "_scale" for role in weight_names))
+        scale_port = _operand_port(
+            self.input_ports, *(role + "_scale" for role in weight_names), *(_MATRIX_SCALE_PORTS.get(name) or ()),
+        )
         if not scale_port.present:
             scale_port = weight_port
         result_port = (
-            _operand_port(self.output_ports, "query_out", "query", "query_nope", "q_nope")
-            if name == "mm4_w_uk" and not c.query_quant_mode else EMPTY_SLOT
+            _operand_port(self.output_ports, "query_out", "q_out", "query", "query_nope", "q_nope")
+            if name in {"mm4_w_uk", "mm3_wuk"} and not c.query_quant_mode else EMPTY_SLOT
         )
         reads, operands, cubes, publish = [], [], [], []
         for owner, (cols, start, batches) in zip(self.aics[:len(slices)], slices, strict=True):
             # CANN INT8 full-quant AIC loads pure INT8 operands; AIV consumes FP32 scales.
-            per_token = name != "mm4_w_uk" and c.per_token_quant
+            per_token = name not in {"mm4_w_uk", "mm3_wuk"} and c.per_token_quant
             width = k if per_token else _activation(k, dtype)
             activation: tuple[AddressRun, ...] = (_plane(rows, width),)
             if self.token_runs and name in {"mm1_cq", "mm2_ckv_kr"}:
                 activation = tuple(_plane(count, width, offset=offset * width) for offset, count in self.token_runs)
             weight = _weight(cols, k, dtype, k0)
-            if name == "mm4_w_uk":
+            if name in {"mm4_w_uk", "mm3_wuk"}:
                 head_width = k if c.weight_quant_mode != WEIGHT_QUANT_BF16 else k + c.qk_rope_head_dim
                 stride = head_width * BF16_BYTES
                 activation = tuple(_plane(rows, k * BF16_BYTES, stride=stride * c.num_heads,
@@ -272,7 +308,7 @@ class _ChunkGraph:
                 weight_scales: tuple[AddressRun, ...] = ()
             else:
                 weight_payload = (weight[0],)
-                weight_scales = () if per_token else weight[1:]
+                weight_scales = () if per_token or c.abi == ABI_MLAPO else weight[1:]
             logical_weight = cols * k * (BF16_BYTES if dtype == "bf16" else 1)
             access = _transfer_operands(
                 owner, "aic", "mte2_aic", name, (
@@ -281,20 +317,15 @@ class _ChunkGraph:
                     _TransferOperand("weight_scale", weight_scales, scale_port),
                 ), l2=self.l2,
             )
-            operand_bytes: float
-            if self.separate_cache_planes:
-                tile: tuple[tuple[str, int | str], ...] = (("rows", rows), ("cols", cols), ("reduction", k), ("heads", batches), ("dtype", dtype))
-                access = replace(access, audit_entries=(*access.audit_entries, *(_DemandCounter(key, value) for key, value in tile)))
-                base_n, _, _ = _a5_matrix_tile(name, rows, k, dtype)
-                operand_bytes = (
-                    _align(rows, FRACTAL_MN) * width * ceil_div(cols, base_n) * batches
-                    + sum(run.rows * run.row_bytes for run in (*weight_payload, *weight_scales))
-                )
-            else:
-                tile = ()
-                operand_bytes = access.work.resources["mte2_aic"]
-            reads.append(access)
-            operands.append(_Demand(owner, "aic", Work(resources={"mte1": operand_bytes}), tile))
+            base_n, _, _ = _a5_matrix_tile(name, rows, k, dtype)
+            repeats = ceil_div(cols, base_n) * batches
+            a_bytes = _align(rows, FRACTAL_MN) * k * (BF16_BYTES if dtype == "bf16" else 1) * repeats
+            b_bytes = sum(run.rows * run.row_bytes for run in weight_payload)
+            scales = (sum(run.rows * run.row_bytes for run in weight_scales)
+                      + _align(rows, FRACTAL_MN) * (width - k) * repeats) if dtype == "mxfp8" else 0
+            panel = Slot.of(_MatrixPanel(rows, cols, k, batches, dtype, a_bytes, b_bytes, scales))
+            reads.append(replace(access, panel=panel))
+            operands.append(_Demand(owner, "aic", Work(resources={"mte1": a_bytes + b_bytes}), panel=panel))
             issues, issued = fractal_issues(rows, cols, k, k0)
             cubes.append(_Demand(owner, "aic", Work(matrix={dtype: issued * batches}), (
                 ("logical_flops", 2 * rows * cols * k * batches), ("fractal_issues", issues * batches),
@@ -310,7 +341,7 @@ class _ChunkGraph:
                                      logical_bytes=logical_rows * cols * acc_bytes)
                     publish.append(replace(sink, audit_entries=(*sink.audit_entries, _DemandCounter("aiv_destination", peer))))
             else:
-                offset, stride = (start * n, n * groups) if name == "mm4_w_uk" else (start, n)
+                offset, stride = (start * n, n * groups) if name in {"mm4_w_uk", "mm3_wuk"} else (start, n)
                 output = _plane(rows, cols * batches * acc_bytes, stride=stride * acc_bytes,
                                 offset=offset * acc_bytes)
                 publish.append(_transfer(owner, "aic", "fixpipe", name, output, write=True,
@@ -322,6 +353,113 @@ class _ChunkGraph:
         dst = "ub" if c.is_dsl else "gm"
         return self.add(name + "_fixpipe_" + dst, (cube,), publish)
 
+    def _mlapo_dequant(self, product: _Product, after: str, index: int) -> str:
+        """PpMatmulW8a8Aiv splits each AIC tile over the two vector sub-blocks."""
+        name = f"dequant{index + 1}"
+        width = product[1]
+        bias = _operand_port(self.input_ports, f"bias_{index}")
+        scale = _operand_port(self.input_ports, f"descale_{index}")
+        reads: list[_Demand] = []
+        compute: list[_Demand] = []
+        stores: list[_Demand] = []
+        half = self.rows // 2
+        for tile, (cols, start, _) in enumerate(self._slices(product)):
+            for lane, rows in enumerate((half, self.rows - half)):
+                if not rows:
+                    continue
+                owner = self.aivs[2 * tile + lane]
+                offset = start + lane * half * width
+                reads.append(_transfer_operands(owner, "aiv", "mte2_aiv", name, (
+                    _TransferOperand("acc", (_plane(rows, cols * INT32_BYTES, stride=width * INT32_BYTES, offset=offset * INT32_BYTES),)),
+                    _TransferOperand("bias", (_plane(1, cols * INT32_BYTES, offset=start * INT32_BYTES),), bias),
+                    _TransferOperand("descale", (_plane(1, cols * FP32_BYTES, offset=start * FP32_BYTES),), scale),
+                ), l2=self.l2))
+                # INT32 bias addition, FP32 conversion, multiply and BF16 conversion.
+                compute.append(_Demand(owner, "aiv", Work(resources={"vector": _MLAPO_DEQUANT_OPS * rows * cols})))
+                stores.append(_transfer(owner, "aiv", "mte3", name, _plane(
+                    rows, cols * BF16_BYTES, stride=width * BF16_BYTES, offset=offset * BF16_BYTES,
+                ), write=True, l2=self.l2))
+        load = self.add(name + "_mte2_aiv", (after,), reads)
+        calculated = self.add(name + "_vector", (load,), compute)
+        return self.add(name + "_mte3_gm", (calculated,), stores)
+
+    def _mlapo(self, count: int) -> _Chunk:
+        """A3 SFA statically quantizes already normalized hidden states."""
+        c = self.contract
+        dqkv, uq, uk = _products(c)
+        rank, latent, rope, heads = c.q_lora_rank, c.kv_lora_rank, c.qk_rope_head_dim, c.num_heads
+        x = _operand_port(self.input_ports, "token_x", "x", "hidden_states", "input", "output", "norm")
+        tables = tuple((rope * BF16_BYTES, _operand_port(self.input_ports, role)) for role in ("sin", "cos"))
+
+        def quant_params(index: int) -> tuple[tuple[int, Slot[PortName]], ...]:
+            return ((BF16_BYTES, _operand_port(self.input_ports, f"quant_scale_{index}")),
+                    (1, _operand_port(self.input_ports, f"quant_offset_{index}")))
+
+        quant = self.vector(
+            "quant1", (), read_rows=c.hidden_size * BF16_BYTES, params=BF16_BYTES + 1,
+            read_ports=((c.hidden_size * BF16_BYTES, x),), param_ports=quant_params(0),
+            ops=c.hidden_size * C8_QUANT_OPS_PER_ELEM, write_rows=c.hidden_size,
+        )
+        first = self._mlapo_dequant(dqkv, self.matrix(dqkv, (quant,)), 0)
+        cq = self.vector(
+            "cq_norm", (first,), read_rows=rank * BF16_BYTES, params=(2 * rank + 1) * BF16_BYTES + 1,
+            param_ports=((rank * BF16_BYTES, _operand_port(self.input_ports, "gamma_1")),
+                         (rank * BF16_BYTES, _operand_port(self.input_ports, "beta_1")), *quant_params(1)),
+            ops=rank * (RMSNORM_OPS_PER_ELEM + 1 + C8_QUANT_OPS_PER_ELEM), rmsnorm_width=rank,
+            write_rows=rank + (rank * BF16_BYTES if c.emit_query_norm_out else 0),
+        )
+        self.vector(
+            "kv_cache", (first,), read_rows=(latent + (1 + len(tables)) * rope) * BF16_BYTES + INT32_BYTES,
+            read_ports=(*tables, (INT32_BYTES, _operand_port(self.input_ports, "slot_mapping"))),
+            params=latent * BF16_BYTES, param_ports=((latent * BF16_BYTES, _operand_port(self.input_ports, "gamma_2")),),
+            ops=latent * RMSNORM_OPS_PER_ELEM + rope * ROPE_OPS_PER_ELEM, rmsnorm_width=latent, write_rows=c.kv_row_bytes,
+        )
+        second = self._mlapo_dequant(uq, self.matrix(uq, (cq,)), 1)
+        self.vector(
+            "query_rope", (second,), read_rows=(heads + 2) * rope * BF16_BYTES, read_ports=tables,
+            ops=heads * rope * ROPE_OPS_PER_ELEM, write_rows=heads * rope * BF16_BYTES,
+        )
+        self.matrix(uk, (second,))
+        return _Chunk(count, tuple(self.phases), _native_workspace_bytes(c, self.rows, split_m=False))
+
+    def _paired_query_vector(
+        self, name: str, after: tuple[str, ...], *, read_rows: int, params: int, ops: int, write_rows: int,
+        read_ports: tuple[tuple[int, Slot[PortName]], ...],
+    ) -> str:
+        """Partition heads across MM3 owner pairs, including a one-token decode."""
+        c = self.contract
+        blocks = self._slices(_products(c)[2])
+        if len(self.aivs) < 2 * len(blocks):
+            raise ModelingError("mla_prolog_dequant_requires_paired_aivs")
+        sink = (_operand_port(self.output_ports, "query_rope_out", "q_rope_out", "query_rope", "q_rope")
+                if name == "query_rope" else _operand_port(self.output_ports, "query_out", "q_out", "query",
+                                                            "query_nope", "q_nope")
+                if name == "query_quant" else EMPTY_SLOT)
+        reads: list[_Demand] = []
+        compute: list[_Demand] = []
+        stores: list[_Demand] = []
+        tables = sum(size for size, _ in read_ports)
+        for idx, (cols, _, _) in enumerate(blocks):
+            heads = cols // (c.qk_nope_head_dim + c.qk_rope_head_dim)
+            for lane, owner in enumerate(self.aivs[2 * idx:2 * idx + 2]):
+                def part(width: int, heads: int = heads, lane: int = lane) -> int:
+                    span = width * heads // c.num_heads
+                    return span // 2 if lane else span - span // 2
+
+                # One sine/cosine table per Cube block, shared by its pair.
+                ports = tuple((size // (2 * len(blocks)), port) for size, port in read_ports)
+                width = part(read_rows - tables) + sum(size for size, _ in ports)
+                operands = _vector_operands(self.rows, width, ports)
+                if params:
+                    operands += (_TransferOperand("params", (_plane(1, part(params)),)),)
+                reads.append(_transfer_operands(owner, "aiv", "mte2_aiv", name, operands, l2=self.l2))
+                compute.append(_Demand(owner, "aiv", Work(resources={"vector": self.rows * part(ops)})))
+                stores.append(_transfer(owner, "aiv", "mte3", name, _plane(self.rows, part(write_rows)),
+                                        operand_port=sink, write=True, l2=self.l2))
+        load = self.add(name + "_mte2_aiv", after, reads)
+        calculated = self.add(name + "_vector", (load,), compute)
+        return self.add(name + "_mte3_gm", (calculated,), stores)
+
     def vector(
         self, name: str, after: tuple[str, ...], *, read_rows: int = 0, params: int = 0,
         ops: int, write_rows: int = 0, publish_scale: bool = False,
@@ -329,6 +467,10 @@ class _ChunkGraph:
         rmsnorm_width: int = 0, read_ports: tuple[tuple[int, Slot[PortName]], ...] = (),
         param_ports: tuple[tuple[int, Slot[PortName]], ...] = (),
     ) -> str:
+        if (_dequant_opt_enabled(self.contract) and self.contract.abi != ABI_MLAPO
+                and name in {"qc_dequant", "query_rope", "query_quant"}):
+            return self._paired_query_vector(name, after, read_rows=read_rows, params=params, ops=ops,
+                                             write_rows=write_rows, read_ports=read_ports)
         work = owners_work
         if not work:
             if self.contract.is_dsl:
@@ -369,12 +511,15 @@ class _ChunkGraph:
             kr_port = _operand_port(self.output_ports, "kr_cache_out", "kr_cache", "kr_cache_ref", "key_rope", "kr")
         if name == "kv_cache" and (self.separate_cache_planes or kr_port.present):
             packed_cache = self.contract.kv_cache_quant_mode == KV_QUANT_PER_TILE
-            rope_bytes = 0 if packed_cache else self.contract.qk_rope_head_dim * BF16_BYTES
+            rope_bytes = self.contract.qk_rope_head_dim * BF16_BYTES
+            scale_bytes = ceil_div(self.contract.kv_lora_rank, self.contract.tile_size) * FP32_BYTES if packed_cache else 0
+            payload_bytes = write_rows - rope_bytes - scale_bytes
             paged = self.separate_cache_planes and self.contract.cache_mode in PAGED_CACHE_MODES
             return self.add(name + "_mte3_gm", (compute,), (
                 _repeat_demand(_transfer_operands(
                     owner, "aiv", "mte3", name, (
-                        _TransferOperand("kv", (_plane(1 if paged else rows, write_rows - rope_bytes),), kv_port),
+                        _TransferOperand("kv", (_plane(1 if paged else rows, payload_bytes),), kv_port),
+                        _TransferOperand("scale", (_plane(1 if paged else rows, scale_bytes),) if scale_bytes else (), kv_port),
                         _TransferOperand("kr", (_plane(1 if paged else rows, rope_bytes),) if rope_bytes else (), kr_port),
                     ), write=True, l2=self.l2,
                 ), rows if paged else 1)
@@ -385,13 +530,15 @@ class _ChunkGraph:
         scale_width = 0
         payload_width = write_rows
         if name == "query_rope":
-            result_port = _operand_port(self.output_ports, "query_rope_out", "query_rope", "q_rope")
+            result_port = _operand_port(self.output_ports, "query_rope_out", "q_rope_out", "query_rope", "q_rope")
         elif name == "query_quant":
-            result_port = _operand_port(self.output_ports, "query_out", "query", "query_nope", "q_nope")
+            result_port = _operand_port(self.output_ports, "query_out", "q_out", "query", "query_nope", "q_nope")
         elif name == "cq_norm" and self.contract.emit_query_norm_out:
-            result_port = _operand_port(self.output_ports, "query_norm_out", "query_norm", "q_norm")
+            result_port = _operand_port(self.output_ports, "query_norm_out", "query_norm", "q_norm", "norm")
             scale_port = _operand_port(self.output_ports, "dequant_scale_q_norm_out", "query_norm_scale")
-            if self.contract.weight_quant_mode == WEIGHT_QUANT_MXFP8:
+            if self.contract.abi == ABI_MLAPO:
+                payload_width = self.contract.q_lora_rank * BF16_BYTES
+            elif self.contract.weight_quant_mode == WEIGHT_QUANT_MXFP8:
                 payload_width = self.contract.q_lora_rank
                 scale_width = ceil_div(payload_width, MX_GROUP_SIZE)
             elif self.contract.per_token_quant:
@@ -406,6 +553,8 @@ class _ChunkGraph:
 
     def lower(self, count: int) -> _Chunk:
         c = self.contract
+        if c.abi == ABI_MLAPO:
+            return self._mlapo(count)
         rank, latent, heads = c.q_lora_rank, c.kv_lora_rank, c.num_heads
         nope, rope = c.qk_nope_head_dim, c.qk_rope_head_dim
         quantized = c.weight_quant_mode != WEIGHT_QUANT_BF16
@@ -428,12 +577,27 @@ class _ChunkGraph:
         rope_ports = (_operand_port(self.input_ports, "rope_sin", "sin"),
                       _operand_port(self.input_ports, "rope_cos", "cos"))
         slot_port = _operand_port(self.input_ports, "slot_mapping", "slot_indices")
-        gamma_cq = _operand_port(self.input_ports, "rmsnorm_gamma_cq", "gamma_cq")
-        gamma_ckv = _operand_port(self.input_ports, "rmsnorm_gamma_ckv", "gamma_ckv")
+        gamma_cq = _operand_port(self.input_ports, "rmsnorm_gamma_cq", "gamma_cq", "gamma_1")
+        gamma_ckv = _operand_port(self.input_ports, "rmsnorm_gamma_ckv", "gamma_ckv", "gamma_2")
         mm1, mm2, mm3, *uk = _products(c)
         mm3_blocks = len(self._slices(mm3))
         cq_bytes, ckv_bytes, qcqr_bytes = (MATMUL_OUTPUT_BYTES[p[-1]] for p in (mm1, mm2, mm3))
-        cq = self.matrix(mm1)
+        initial_dependencies: tuple[str, ...] = ()
+        if self.split_m:
+            # kernel_mla_prolog_split_m.h clears complete step slots from AIV0
+            # before the corresponding Cube consumes them, including the tail.
+            owner = self.aivs[0]
+            fill = self.add("zero_workspace_vector", (), (
+                _Demand(owner, "aiv", Work(resources={"vector": _SPLIT_M_ZERO_CHUNK})),
+            ))
+            cleared = self.add("zero_workspace_mte3_gm", (fill,), (
+                _transfer_operands(owner, "aiv", "mte3", "zero_workspace", (
+                    _TransferOperand("cq", (_plane(self.step_rows, rank * FP32_BYTES),)),
+                    _TransferOperand("ckv_kr", (_plane(self.step_rows, (latent + rope) * FP32_BYTES),)),
+                ), write=True),
+            ))
+            initial_dependencies = (cleared,)
+        cq = self.matrix(mm1, initial_dependencies)
         ckv = self.matrix(mm2)
         cache_quant_ops = (
             grouped_cache_conversion_work(1, latent, c.tile_size)
@@ -455,9 +619,10 @@ class _ChunkGraph:
             param_ports=((latent * BF16_BYTES, gamma_ckv),),
         )
         cq_norm = self.vector(
-            "cq_norm", (cq,), read_rows=rank * cq_bytes + (FP32_BYTES if per_token else 0),
+            "cq_norm", (cq,), read_rows=rank * (FP32_BYTES * c.qa_split_parts if c.qa_split_parts > 1 else cq_bytes)
+            + (FP32_BYTES if per_token else 0),
             params=rank * BF16_BYTES + (rank * FP32_BYTES if per_token else 0), ops=rank * (
-                RMSNORM_OPS_PER_ELEM + (MX_QUANT_OPS_PER_ELEM if quantized else 0)
+                RMSNORM_OPS_PER_ELEM + (MX_QUANT_OPS_PER_ELEM if quantized else 0) + (c.qa_split_parts - 1)
             ), write_rows=norm_row, publish_scale=bool(self.cq_scale_slot_rows), rmsnorm_width=rank,
             param_ports=((rank * BF16_BYTES, gamma_cq),),
         )
@@ -492,7 +657,9 @@ class _ChunkGraph:
         workspace_bytes = _native_workspace_bytes(
             c, self.step_rows or self.rows, split_m=self.split_m,
         )
-        return _Chunk(count, tuple(self.phases), workspace_bytes)
+        if c.qa_split_parts > 1:
+            workspace_bytes += self.step_rows * rank * (c.qa_split_parts * FP32_BYTES - cq_bytes)
+        return _Chunk(count, tuple(self.phases), workspace_bytes, stream_heads=dequant_opt)
 
 
 def _physical_prolog(op: PhysicalKernelOp, spec: AttentionKernelSpec, *, arch35: bool, soc_arch: str) -> PrologContract:
@@ -515,13 +682,20 @@ def _physical_prolog(op: PhysicalKernelOp, spec: AttentionKernelSpec, *, arch35:
     allowed_ids = {symbol, abi.implementation_id}
     if symbol == ABI_V3:
         allowed_ids.add(_V3_ABI_ID)
+    elif symbol == ABI_MLAPO:
+        allowed_ids.add("MlaPreprocess")
     if (abi.launch_path != CANN_CALL_NAMESPACE or symbol not in _SYMBOLS_BY_IMPLEMENTATION.get(abi.implementation_id, ())
             or (abi.abi_id and abi.abi_id not in allowed_ids)):
         raise ValueError(f"mla_prolog_abi_binding_mismatch:{abi.implementation_id}:{abi.aclnn_symbol}")
+    if symbol == ABI_MLAPO and (arch35 or spec.query_tokens > _MLAPO_CSRC_MAX_TOKENS):
+        raise ValueError("mla_preprocess_requires_arch22_supported_tokens")
     weight, cache = p.weight_quant_mode, p.kv_cache_quant_mode
     if weight not in SUPPORTED_WEIGHT_MODES | {WEIGHT_QUANT_FP8} or cache not in SUPPORTED_KV_MODES:
         raise ValueError(f"mla_prolog_unsupported_quant_modes:{weight}:{cache}")
-    if not arch35 and (weight in {WEIGHT_QUANT_MXFP8, WEIGHT_QUANT_FP8} or abi.aclnn_symbol == ABI_V4_NZ):
+    if not arch35 and (
+        weight in {WEIGHT_QUANT_MXFP8, WEIGHT_QUANT_FP8}
+        or (abi.aclnn_symbol == ABI_V4_NZ and p.do_rope)
+    ):
         raise ValueError(f"mla_prolog_abi_unsupported_on_arch:{abi.aclnn_symbol}:{soc_arch}")
     if arch35 and not p.qk_rope_head_dim:
         raise ValueError("mla_prolog_arch35_requires_rotary_width")
@@ -538,11 +712,22 @@ def _physical_prolog(op: PhysicalKernelOp, spec: AttentionKernelSpec, *, arch35:
             "packed_latent": "PA_BSND" if arch35 else "PA_BLK_NZ"}[p.cache_mode]
     if p.draft_cache_contiguous:
         mode = "TND"
+    # V4WeightNz normally wraps V3. Only an explicit DSL expansion owns
+    # the four FP32 partials and narrow KvA projection of the V2 body.
+    dsl = arch35 and any(name.lower() == "mla_prolog_v2" for name in abi.device_kernel_expansion)
+    nz = any(port.port_name == "weight_dq" and port.storage_format in {"NZ", "FRACTAL_NZ"}
+             for port in op.input_ports) or symbol == ABI_V4_NZ
+    short = 0 < spec.query_tokens <= _QA_PARTIAL_LIMIT
+    global_qa = (nz and weight == WEIGHT_QUANT_BF16 and p.q_lora_rank == _QA_GLOBAL_RANK
+                 and _QA_PARTIAL_LIMIT < spec.query_tokens <= _QA_SPLIT_LIMIT)
+    qa_parts = _QA_SPLIT_PARTS if dsl and ((not nz and short) or global_qa) else 1
+    narrow_kva = nz and (short or (spec.query_tokens <= _QA_SPLIT_LIMIT and not cache))
     contract = PrologContract(
         spec.query_tokens, p.hidden_size, spec.num_q_heads, p.q_lora_rank, p.kv_lora_rank,
         p.qk_nope_head_dim, p.qk_rope_head_dim, abi.aclnn_symbol, weight, cache, p.query_quant_mode,
         mode, p.do_rope, p.batch_seq_fused, tuple(q for q, _ in spec.sequences),
-        emit_query_norm_out=p.emit_query_norm_out,
+        emit_query_norm_out=p.emit_query_norm_out, qa_split_parts=qa_parts,
+        kva_width=(_KVA_NARROW if narrow_kva else _KVA_WIDE) if dsl else 0,
     )
     supported, reason = native_contract_supported(contract)
     if not supported:
@@ -594,12 +779,9 @@ class MlaPrologLeaf:
                       for index, (owner, rows) in enumerate(zip(aics, _parts(c.tokens, len(aics)), strict=True))]
         alignment = GM_TRANSFER_ALIGNMENT_BYTES
         scale_slot = c.per_token_quant and _dequant_opt_enabled(c)
-        # The shared prolog physics still uses the A5 tag for its Arch35 branch.
-        rates = _LeafRates.from_hardware(replace(hw, soc_arch="A5") if arch35 and hw.soc_arch != "A5" else hw)
+        rates = _LeafRates.from_hardware(hw)
         reuse_cq = False
-        if c.weight_quant_mode == WEIGHT_QUANT_BF16 and arch.l2_bytes and any(
-            pipe == "l2" for pipe, _ in arch.pipe_rates_per_s
-        ):
+        if arch.l2_bytes and any(pipe == "l2" for pipe, _ in arch.pipe_rates_per_s):
             arch.chip_pipe_rate("l2")
             reuse_cq = True
         spans = tuple((q, kv, end - q, 0, False) for (q, kv), end in
@@ -608,9 +790,9 @@ class MlaPrologLeaf:
         runs = []
         workspace = 0
         start = 0
-        for rows, cube, vector in groups:
-            if not rows:
-                continue
+        active_groups = [group for group in groups if group[0]]
+        concurrent_branches = len(active_groups)
+        for rows, cube, vector in active_groups:
             batch = min(rows, step_batch(c))
             full, tail = divmod(rows, batch)
             chunks = (_token_chunks(spans, start, rows, batch) if spans else
@@ -618,13 +800,16 @@ class MlaPrologLeaf:
             lowers = tuple(_ChunkGraph(
                 c, size, cube, vector, False, alignment, [], op.input_ports, op.output_ports,
                 cq_scale_slot_rows=batch if scale_slot else 0, token_runs=addresses,
-                split_m=split_m, step_rows=batch, separate_cache_planes=arch35,
+                split_m=split_m, step_rows=batch, separate_cache_planes=True,
             ).lower(count) for size, count, addresses in chunks if count)
             workspace += max(chunk.workspace_bytes for chunk in lowers)
             # A separate wave per run avoids the phase descriptor limit for ragged BSH.
             waves = []
             for chunk_id, chunk in enumerate(lowers):
-                wave, totals = _leaf_wave(chunk, arch, op.occurrence_key[2], rates, chunk_id, reuse_cq=reuse_cq)
+                wave, totals = _leaf_wave(
+                    chunk, arch, op.occurrence_key[2], rates, chunk_id,
+                    reuse_cq=reuse_cq, concurrent_branches=concurrent_branches,
+                )
                 waves.append(wave)
                 runs.extend(totals)
             branches.append(ParallelBranchSpec(f"split_{len(branches)}", op.stream_id, tile_waves=tuple(waves)))
@@ -640,12 +825,14 @@ class MlaPrologLeaf:
         vector_cut = total.vector_time_us(dict(hw.vector_peaks_tflops))
         read = total.hbm_read_bytes / (arch.hbm_read_gbps * 1000)
         write = total.hbm_write_bytes / (arch.hbm_write_gbps * 1000)
-        hbm_cut = max(read + arch.hbm_rw_alpha * write, write + arch.hbm_rw_alpha * read)
+        hbm_cut = hbm_service_time(read, write, arch.hbm_rw_alpha)
         fixpipe_cut = total.fixpipe_bytes * 1e6 / arch.chip_pipe_rate("fixpipe") if total.fixpipe_bytes else 0.0
         compute_cut = max(cube_cut, vector_cut, fixpipe_cut)
         abi = op.abi_binding
         capture = op.capture_eligibility.value_or(CaptureEligibility(
-            arch35 and spec.phase == "decode" and (abi.aclnn_symbol in V3_ABIS or abi.aclnn_symbol == ABI_V4_NZ),
+            spec.phase == "decode" and (
+                abi.aclnn_symbol in V3_ABIS or (abi.aclnn_symbol == ABI_V4_NZ and (arch35 or not c.do_rope))
+            ),
             op.capture_mode, "device_kernel",
         ))
         lineage = CaptureAndCalibrationLineage(

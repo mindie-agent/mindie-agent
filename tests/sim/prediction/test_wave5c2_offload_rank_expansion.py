@@ -18,6 +18,7 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.ir.bindings import HOST_DRAM, SSD_NVME, StoragePoolId
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.offload.policy import (
     OffloadPolicy,
     _submit_tier_transfer,
@@ -26,9 +27,8 @@ from mindie_agent.sim.prediction.offload.policy import (
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.runtime.engine_types import Resource
 from mindie_agent.sim.public.api import simulate_service
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, RuntimeOffloadSpec
 from mindie_agent.sim.schema.hardware import Device
-from mindie_agent.sim.schema.json_wire import normalize_json_object
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -52,12 +52,15 @@ class _TraceEvent(TypedDict):
 
 @pytest.mark.parametrize("tier", ("ddr", "ssd"))
 def test_service_bills_each_tp_die_on_every_kv_offload_hop(tp2_case: Case, tier: str) -> None:
-    options = {f"kvc_{tier}_ratio": 1.0}
-    if tier == "ssd":
-        options["ssd_bw_gbps"] = 8.0
-    runtime = replace(tp2_case.runtime, metadata=(
-        *tp2_case.runtime.metadata, ("offload", normalize_json_object(options)),
-    ))
+    offload_spec = RuntimeOffloadSpec(
+        kvc_ddr_ratio=1.0 if tier == "ddr" else 0.0,
+        kvc_ssd_ratio=1.0 if tier == "ssd" else 0.0,
+        ssd_bw_gbps=Slot.of(8.0) if tier == "ssd" else EMPTY_SLOT,
+    )
+    runtime = replace(
+        tp2_case.runtime,
+        execution_overrides=replace(tp2_case.runtime.execution_overrides, offload=Slot.of(offload_spec)),
+    )
     report = simulate_service(replace(tp2_case, runtime=runtime), admission_mode=_PROBE, event_limit=2048)
     assert report["status"] == "modeled"
     events = cast(Sequence[_TraceEvent], report["events"])

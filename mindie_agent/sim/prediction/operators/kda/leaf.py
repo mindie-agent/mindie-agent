@@ -19,8 +19,9 @@ from itertools import pairwise
 from typing import Literal
 
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import DieMicroarchSpec, PortName
+from mindie_agent.sim.ir.bindings import DieMicroarchSpec, DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -36,10 +37,6 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafStageSpec,
     LowerBoundFloor,
     MemoryFootprintDelta,
-    PipeCapTerm,
-    PipeName,
-    PipePlacement,
-    PipeWorkTerm,
     ResourceWorkTerms,
     SyncEdge,
     TileWaveSpec,
@@ -54,6 +51,14 @@ from mindie_agent.sim.ir.leaf_specs import (
 )
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.operators.kda.native_chunk import native_chunk_stages
+from mindie_agent.sim.prediction.operators.kda.native_recurrent import recurrent_schedule
+from mindie_agent.sim.prediction.operators.kda.native_work import (
+    ELEMENT_BYTES,
+    gate_work,
+    recurrent_cube_caps,
+    work_terms,
+)
 from mindie_agent.sim.prediction.operators.triton import (
     TritonDot,
     TritonProgramSpec,
@@ -64,6 +69,8 @@ from mindie_agent.sim.prediction.operators.triton import (
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model_types import QuantSpec
+
+_US_PER_MS = 1000.0
 
 
 def _resolve_kda_f_quant(quant: QuantSpec) -> QuantSpec:
@@ -409,7 +416,7 @@ def _build_launch_groups(
     arch = hw.microarch.value
     read_us = total.hbm_read_bytes / (arch.hbm_read_gbps * 1000)
     write_us = total.hbm_write_bytes / (arch.hbm_write_gbps * 1000)
-    hbm_us = max(read_us, write_us) + arch.hbm_rw_alpha * min(read_us, write_us)
+    hbm_us = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
     cube_us = sum(amount / (hw.native_cube_peak_tflops(dtype) * 1e6) for dtype, amount in total.aic_flops)
     vector_us = total.vector_time_us(dict(hw.vector_peaks_tflops))
     compute_us = max(cube_us, vector_us)
@@ -490,31 +497,6 @@ def _next_power_of_2(value: int) -> int:
     return power
 
 
-def recurrent_cube_caps(
-    work: ResourceWorkTerms, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec,
-) -> tuple[PipeCapTerm, ...]:
-    """Bind the MTE1 and Fixpipe ceilings for aggregate recurrent cube stages."""
-    caps = []
-    if work.mte1_bytes:
-        rate = arch.chip_pipe_rate("mte1")
-        for metric in ("l1_to_l0a_bytes_per_s_per_aic", "l1_to_l0b_bytes_per_s_per_aic"):
-            measured_band = hw.primitive_band("P02_load_data", metric)
-            measured = measured_band.value if measured_band.found else None
-            if measured is not None:
-                cap = PipeCapTerm("mte1", measured, rate_scope="per_aic")
-                rate = min(rate, cap.resolved_chip_rate(arch))
-        caps.append(PipeCapTerm("mte1", rate / 1000, rate_scope="chip_total"))
-    if work.fixpipe_bytes:
-        rate = arch.chip_pipe_rate("fixpipe")
-        measured_band = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
-        measured = measured_band.value if measured_band.found else None
-        if measured is not None:
-            cap = PipeCapTerm("fixpipe", measured, rate_scope="per_aic")
-            rate = min(rate, cap.resolved_chip_rate(arch))
-        caps.append(PipeCapTerm("fixpipe", rate / 1000, rate_scope="chip_total"))
-    return tuple(caps)
-
-
 def recurrent_pipe_time_us(work: ResourceWorkTerms, arch: DieMicroarchSpec) -> float:
     return max(
         (amount * 1e6 / arch.chip_pipe_rate(pipe) for pipe, amount in (
@@ -536,8 +518,16 @@ def element_bytes(dtype: str) -> int:
 
 
 # Caller citations used when projecting source evidence.
-_CALLER_OPS_KIMI_KDA_PY = SourceRef('', '', 'vllm_ascend/ops/kimi_kda.py', '')
-_CALLER_OPS_TRITON_KDA_KDA_PY = SourceRef('', '', 'vllm_ascend/ops/triton/kda/kda.py', '')
+_CALLER_OPS_KIMI_KDA_PY = SourceRef(
+    "vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    "vllm_ascend/ops/kimi_kda.py",
+    "af37687463f9b34ca4797bdcefb14c333d3b70b2956d6aa1f15217815d5fbc10",
+)
+_CALLER_OPS_TRITON_KDA_KDA_PY = SourceRef(
+    "vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    "vllm_ascend/ops/triton/kda/kda.py",
+    "1e45592a0675af7dfcc879368f3d1f4ec0065455b2f49109c27a11a586516d5e",
+)
 
 # Recurrent operands stay floating point even when the projections use quantized weights.
 _ACTIVATION: dict[str, Literal["bf16", "fp16"]] = {
@@ -545,16 +535,12 @@ _ACTIVATION: dict[str, Literal["bf16", "fp16"]] = {
     "w8a8": "bf16", "int8": "bf16", "fp8": "bf16", "fp8_e4m3": "bf16",
     "fp8_e5m2": "bf16", "mxfp4": "bf16", "mxfp8": "bf16",
 }
-_BYTES = {"bf16": 2, "bfloat16": 2, "fp16": 2, "float16": 2, "fp32": 4, "float32": 4}
 _VARIANTS = frozenset({"kda_prepare", "kda_chunk_prefill", "kda_recurrent_decode", "kda_state_gather_scatter"})
 _NATIVE_CHUNK = 64
+_WY_MAX_TOKENS = 8
+_WY_PAIR_OPS = 4  # Pairwise WY gate, scale, multiply and accumulate.
+_STATE_VECTOR_PASSES = 8  # Generic direct path including the state cast.
 _NATIVE_HEAD_DIM = 128
-_NATIVE_VECTOR_TAIL = 16
-_DIAGONAL_PANEL = 16
-_PREPARE_SCORE_ROWS = 32
-_PREPARE_HEADS_PER_PAIR = 2
-_PREPARE_FACTOR_EXPS = 4  # Direct, positive, negative and final-negative gate factors.
-_PREPARED_ACTIVATION_PANELS = 5  # Qg, Kg, W, U and Vnew.
 _STANDALONE_KDA_IDS = frozenset({
     "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter", "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra",
     "merge_16x16_to_64x64_inverse_kernel_kda",
@@ -572,19 +558,6 @@ def beta_contract(
     if caller_variant == KdaCallerAbi.ACTIVATION_SIGMOID.value:
         return True, activation_dtype
     return use_sigmoid, beta_dtype
-
-
-def _work(
-    *, read: int = 0, write: int = 0, vector: int = 0, cube: int = 0,
-    dtype: ComputePrecision = "bf16", mte1: int = 0, fixpipe: int = 0,
-) -> ResourceWorkTerms:
-    return ResourceWorkTerms(
-        aic_flops=((dtype, cube),) if cube else (),
-        aiv_ops=vector, aiv_ops_by_dtype=(("fp32", vector),) if vector else (),
-        mte1_bytes=mte1, mte2_aic_bytes=read if cube else 0,
-        mte2_aiv_bytes=0 if cube else read, mte3_bytes=write,
-        fixpipe_bytes=fixpipe, hbm_read_bytes=read, hbm_write_bytes=write,
-    )
 
 
 def _sum_work(work: Iterable[tuple[ResourceWorkTerms, int]]) -> ResourceWorkTerms:
@@ -619,15 +592,6 @@ def _state_reads(spec: RecurrentKernelSpec, p: KdaParams) -> int:
                for rows, present, slot in zip(spec.lengths, initial, slots, strict=True))
 
 
-def _gate_work(p: KdaParams, rows: int, tasks: int) -> tuple[int, int]:
-    """The fused gate applies bias, sigmoid/softplus and A-log transformation."""
-    if not p.use_gate_in_kernel:
-        return 0, 0
-    aux = tasks * 4 * (p.has_a_log + p.dk * p.has_dt_bias)
-    ops = rows * p.dk * ((7 if p.safe_gate else 4) + p.has_dt_bias)
-    return aux, ops + 3 * tasks * p.has_a_log
-
-
 def _decode(
     spec: RecurrentKernelSpec, p: KdaParams, dtype: ComputePrecision, elem: int, abi: ResolvedAbiCapability,
 ) -> Iterator[tuple[str, ResourceWorkTerms]]:
@@ -635,7 +599,7 @@ def _decode(
     tasks = sum(length > 0 for length in spec.lengths) * p.heads
     rows = tokens * p.heads
     k, v = p.dk, p.dv
-    state = k * v * _BYTES[spec.state_dtype]
+    state = k * v * ELEMENT_BYTES[spec.state_dtype]
     recover = spec.speculative.present and spec.speculative.value.recover_ssm_enabled
     # RecoverSSM verify can explicitly request raw beta on a Kimi caller.
     kimi_abi = abi.implementation_id == "kda_recurrent_fp32_preprocessed_beta"
@@ -645,10 +609,10 @@ def _decode(
     )
     beta_count = rows if (p.is_beta_headwise or p.caller_variant != "generic"
                           or abi.implementation_id.startswith("kda_recurrent_")) else rows * v
-    gate_read, gate_ops = _gate_work(p, rows, tasks)
+    gate_read, gate_ops = gate_work(p, rows, tasks)
     normalize = p.use_qk_l2norm_in_kernel or "kda_in_kernel_l2norm" in abi.active_feature_flags
     qkv = tokens * (2 * p.key_heads * k + p.heads * v) * elem
-    read = qkv + rows * k * _BYTES[p.gate_dtype] + gate_read + beta_count * _BYTES[beta_dtype]
+    read = qkv + rows * k * ELEMENT_BYTES[p.gate_dtype] + gate_read + beta_count * ELEMENT_BYTES[beta_dtype]
     read += _state_reads(spec, p) * p.heads * state
     # RecoverSSM records the FP32 correction and the two activation-precision K/G rows.
     recover_rows = sum(q for q in spec.lengths if recover and q > 1) * p.heads
@@ -656,45 +620,45 @@ def _decode(
     state_rows = rows - recover_rows if p.inplace_final_state else tasks - recover_tasks
     write = rows * v * elem + state_rows * state + recover_rows * (4 * v + 2 * k * elem)
     prep = rows * ((6 + 6 * normalize) * k + v) + gate_ops + 2 * beta_count * sigmoid
-    yield "load_operands", _work(read=read)
-    yield "prepare_vectors", _work(vector=prep)
-    wy_lengths = tuple(length for length in spec.lengths if p.wy_cube_verify and 2 <= length <= 8)
+    yield "load_operands", work_terms(read=read)
+    yield "prepare_vectors", work_terms(vector=prep)
+    wy_lengths = tuple(length for length in spec.lengths if p.wy_cube_verify and 2 <= length <= _WY_MAX_TOKENS)
     wy_tokens = sum(wy_lengths) * p.heads
     direct_rows = rows - wy_tokens
     direct_tasks = tasks - len(wy_lengths) * p.heads
-    yield "recurrent_update", _work(vector=direct_tasks * k * v + direct_rows * (8 * k + 1) * v)
+    yield "recurrent_update", work_terms(vector=direct_tasks * k * v + direct_rows * (_STATE_VECTOR_PASSES * k + 1) * v)
     if wy_lengths:
         pairs = sum(q * (q - 1) // 2 for q in wy_lengths) * p.heads
         squares = sum(q * q for q in wy_lengths) * p.heads
         cast = len(wy_lengths) * p.heads * k * v if state == 4 * k * v else 0
-        yield "wy_prepare", _work(vector=cast + 4 * squares * k + 4 * pairs + wy_tokens * (4 * k + v))
-        yield "wy_state_products", _work(
+        yield "wy_prepare", work_terms(vector=cast + _WY_PAIR_OPS * (squares * k + pairs + wy_tokens * k) + wy_tokens * v)
+        yield "wy_state_products", work_terms(
             cube=4 * wy_tokens * k * v, dtype=dtype,
             mte1=(2 * wy_tokens * k + 2 * len(wy_lengths) * p.heads * k * v) * elem,
             fixpipe=2 * wy_tokens * v * 4,
         )
-        yield "wy_epilogue", _work(vector=4 * (squares + wy_tokens) * v)
-    yield "publish", _work(write=write)
+        yield "wy_epilogue", work_terms(vector=_WY_PAIR_OPS * (squares + wy_tokens) * v)
+    yield "publish", work_terms(write=write)
 
 
 def _prepare(
     p: KdaParams, dtype: ComputePrecision, elem: int, rows: int, chunks: int, pairs: int,
 ) -> Iterator[tuple[str, ResourceWorkTerms]]:
     k, v = p.dk, p.dv
-    gate_read, gate_ops = _gate_work(p, rows, chunks)
+    gate_read, gate_ops = gate_work(p, rows, chunks)
     gate_bytes = rows * k * 4
-    yield "gate_prefix", _work(read=rows * k * _BYTES[p.gate_dtype] + gate_read,
+    yield "gate_prefix", work_terms(read=rows * k * ELEMENT_BYTES[p.gate_dtype] + gate_read,
                                write=gate_bytes, vector=gate_ops + (rows - chunks) * k)
     # The triangular KKT and QK products share the materialized gate prefix.
     scores = pairs * 4
     operand_bytes = (2 * rows + 2 * pairs) * k * elem
-    yield "causal_scores", _work(
+    yield "causal_scores", work_terms(
         read=2 * rows * k * elem + gate_bytes, cube=4 * pairs * k,
         dtype=dtype, mte1=operand_bytes, fixpipe=2 * scores, write=2 * scores,
     )
     # Forward substitution performs a multiply/subtract for each strict predecessor.
     strict_pairs = pairs - rows
-    yield "wy_factors", _work(read=scores + rows * (k + v) * elem + rows * _BYTES[p.beta_dtype],
+    yield "wy_factors", work_terms(read=scores + rows * (k + v) * elem + rows * ELEMENT_BYTES[p.beta_dtype],
                               write=rows * (k + v) * elem,
                               vector=2 * strict_pairs * (k + v) + rows * (k + v))
 
@@ -712,299 +676,30 @@ def _prefill(
     if spec.variant == "kda_prepare":
         return
     k, v = p.dk, p.dv
-    state = k * v * _BYTES[spec.state_dtype]
-    yield "load_state", _work(read=_state_reads(spec, p) * p.heads * state)
-    yield "chunk_state_products", _work(
+    state = k * v * ELEMENT_BYTES[spec.state_dtype]
+    yield "load_state", work_terms(read=_state_reads(spec, p) * p.heads * state)
+    yield "chunk_state_products", work_terms(
         read=rows * (2 * k + v) * elem,
         cube=4 * rows * k * v, dtype=dtype,
         mte1=(rows * (2 * k + v) + chunks * k * v) * elem,
         fixpipe=(rows * v + chunks * k * v) * 4,
     )
-    yield "chunk_state_update", _work(vector=rows * v + chunks * (2 * k + 2 * k * v))
-    yield "chunk_output", _work(
+    yield "chunk_state_update", work_terms(vector=rows * v + chunks * (2 * k + 2 * k * v))
+    yield "chunk_output", work_terms(
         read=4 * pairs + rows * (k + v) * elem, cube=2 * (rows * k + pairs) * v,
         dtype=dtype, mte1=(rows * (k + v) + chunks * k * v + pairs) * elem,
         fixpipe=rows * v * 4, write=rows * v * elem + sum(q > 0 for q in spec.lengths) * p.heads * state,
     )
 
 
-def _native_chunk_stages(
-    spec: RecurrentKernelSpec, p: KdaParams, hw: ResolvedHardwareEnv, stream: StreamOverlapContract,
-) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...], int]:
-    """ChunkKdaFwdV2 prepare -> FwdH -> finalize launches and their GM tensors."""
-    arch = hw.microarch.value
-    envelope = (hw.dispatch_envelope.value if hw.dispatch_envelope.present else None)
-    issue = envelope.aic_first_issue_ms if envelope else 0.0
-    fix = (hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0)) / 1e6
-    pair_sync = (hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0)) / 1e6
-    load_flag = (hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(0)) / 1e6
-    store_flag = (hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0)) / 1e6
-    local_flag = (hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(0)) / 1e6
-    load_setup = (hw.primitive_band("P02_load_data", "setup_ns").value_or(0)) / 1e6
-    barrier = (hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0)) / 1e6
-    direct_sync = (hw.primitive_band("P13_crosscore_sync", "mode4_intra_block_ns").value_or(0)) / 1e6
-    fix_rate_band = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
-    fix_rate = fix_rate_band.value if fix_rate_band.found else None
-    store_rate_band = hw.primitive_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv")
-    store_rate = store_rate_band.value if store_rate_band.found else None
-    load_rate_band = hw.primitive_band("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core")
-    load_rate = load_rate_band.value if load_rate_band.found else None
-    vector_rate_band = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv")
-    vector_rate = vector_rate_band.value if vector_rate_band.found else None
-    elem = _BYTES["bf16"]
-    acc = _BYTES["fp32"]
-    d, bt = p.dk, p.chunk_size
-    head_tokens = sum(spec.lengths) * p.heads
-    chunks: Counter[int] = Counter()
-    for length in spec.lengths:
-        full, tail = divmod(length, bt)
-        if full:
-            chunks[bt] += full * p.heads
-        if tail:
-            chunks[tail] += p.heads
-    head_chunks = sum(chunks.values())
-    # Prepare exposes FP32 gk, BF16 gated Q/K, W/U and the BF16 score
-    # panel. The diagonal inverse and its block merges feed both WY products.
-    panel = head_tokens * d * elem
-    gate_bytes = head_tokens * d * acc
-    score_bytes = head_tokens * bt * elem
-    state_bytes = d * d * acc
-    h_snapshot = d * d * elem
-    gate_read, gate_ops = _gate_work(p, head_tokens, head_chunks)
-    aics = stream.aic_core_partition or tuple(range(arch.aic_count))
-    aivs = frozenset(stream.aiv_core_partition or range(arch.aiv_count))
-    pairs = tuple((core, (2 * core, 2 * core + 1)) for core in aics
-                  if {2 * core, 2 * core + 1} <= aivs)
-    if not pairs:
-        raise ValueError("kda_chunk_requires_paired_cube_vector_owners")
-    heads_per_task = _PREPARE_HEADS_PER_PAIR if p.safe_gate and p.heads % _PREPARE_HEADS_PER_PAIR == 0 else 1
-    prepare_tasks = head_chunks // heads_per_task
-    prepare_owners = min(prepare_tasks, len(pairs))
-    aic_depth = -(-prepare_tasks // prepare_owners)
-    prepare_aics = tuple(core for core, _ in pairs[:prepare_owners])
-    prepare_aivs = tuple(lane for _, lanes in pairs[:prepare_owners] for lane in lanes)
-    merge_flops = merge_bytes = merge_write = panel_dot_flops = 0
-    score_dots = score_operand_bytes = score_accum_bytes = factor_exp = diag_ops = 0
-    for rows, count in chunks.items():
-        ts = -(-rows // _DIAGONAL_PANEL) * _DIAGONAL_PANEL
-        panel_dot_flops += 2 * count * ts * ts * d
-        for first in range(0, ts, _PREPARE_SCORE_ROWS):
-            m = min(ts - first, _PREPARE_SCORE_ROWS)
-            n = first + m
-            # A packs Q and beta-weighted K vertically. B is loaded once for both.
-            score_dots += 2 * count * (2 * m) * n * d
-            score_operand_bytes += count * (2 * m + n) * d * elem
-            score_accum_bytes += count * (2 * m) * n * acc
-        factor_exp += count * (rows * (_PREPARE_FACTOR_EXPS - (not p.safe_gate))
-                               + max(0, rows - _PREPARE_SCORE_ROWS)) * d
-        for first in range(0, rows, _DIAGONAL_PANEL):
-            width = min(rows - first, _DIAGONAL_PANEL)
-            diag_ops += count * _DIAGONAL_PANEL * (1 + sum(2 * row + 1 for row in range(2, width)))
-        span = _DIAGONAL_PANEL
-        while span < ts:
-            for first in range(0, ts - span, 2 * span):
-                right = min(span, ts - first - span)
-                merge_flops += count * 2 * right * span * (span + right)
-                # Both tiled GEMMs publish FP32, including the first product
-                # which is copied through GM into L1 for the dependent product.
-                merge_bytes += count * (span**2 + right**2 + 2 * right * span) * acc
-                merge_write += count * 2 * right * span * acc
-            span *= 2
-    gk_ops = (head_tokens - head_chunks) * d + gate_ops
-    special = (PipeWorkTerm("reg_special_lanes", factor_exp, "ops"),) if any(
-        pipe == "reg_special_lanes" for pipe, _ in arch.pipe_rates_per_s
-    ) else ()
-    diagonal_blocks = -(-bt // _DIAGONAL_PANEL)
-    score_stripes = -(-bt // _PREPARE_SCORE_ROWS)
-    # The two AIV lanes solve their four diagonals independently. The Cube
-    # issues each head's inverse as paired 16-row and dependent 32-row products.
-    merge_products = 2 * (diagonal_blocks - 1)
-    inverse_setup = aic_depth * heads_per_task * (
-        merge_products * (fix + 2 * load_setup) + pair_sync)
-    prepare: tuple[LeafStageSpec, ...] = (
-        LeafStageSpec("prepare_launch", latency_ms=issue, keep_empty=True, stage_role="launch"),
-        LeafStageSpec("gate_prefix", _work(read=head_tokens * d * _BYTES[p.gate_dtype] + gate_read,
-                                           write=gate_bytes, vector=gk_ops)),
-        LeafStageSpec("gate_score_operands", replace(_work(read=2 * panel + gate_bytes, write=2 * panel,
-                                                            vector=4 * head_tokens * d), extended=special),
-                      placement=(PipePlacement("reg_special_lanes", prepare_aivs),) if special else ()),
-        LeafStageSpec("causal_scores", _work(read=score_operand_bytes, cube=score_dots, mte1=score_operand_bytes,
-                                             fixpipe=score_accum_bytes),
-                      latency_ms=aic_depth * score_stripes * (pair_sync + heads_per_task * fix)),
-        LeafStageSpec("diagonal_inverse", _work(
-            read=head_tokens * _BYTES[p.beta_dtype], write=score_bytes * (1 + acc // elem),
-            vector=diag_ops + 4 * sum(count * rows * (rows + 1) // 2 for rows, count in chunks.items()),
-        ), latency_ms=aic_depth * diagonal_blocks * 2 * local_flag),
-        LeafStageSpec("inverse_merges", replace(_work(
-            read=merge_bytes, write=merge_write, cube=merge_flops, dtype="fp32", mte1=merge_bytes,
-            fixpipe=merge_write,
-        ), mte3_bytes=0), latency_ms=inverse_setup if merge_flops else 0.0),
-        LeafStageSpec("prepare_wu", replace(_work(
-            read=2 * panel + score_bytes + head_tokens * _BYTES[p.beta_dtype],
-            write=2 * panel, cube=2 * panel_dot_flops, mte1=2 * panel + 2 * score_bytes, fixpipe=2 * panel,
-            vector=2 * head_tokens * d,
-        ), mte3_bytes=0)),
-    )
-    prepare = tuple(
-        replace(stage, caps=recurrent_cube_caps(stage.work, hw, arch), placement=tuple(
-            PipePlacement(pipe, prepare_aics) for pipe in ("aic", "mte1", "mte2_aic", "fixpipe")))
-        if stage.work.aic_flops else stage
-        for stage in prepare
-    )
-    # FwdH persistent owners are assigned per sequence/head. The FP32 state
-    # is written through GM across chunks even on the direct-UB result path.
-    init = spec.has_initial_state or (p.has_initial_state,) * len(spec.lengths)
-    slots = tuple((index.value if index.present else None) for index in spec.cache_indices) or (0,) * len(spec.lengths)
-    requests = tuple((length, bool(seed and slot is not None and slot >= 0))
-                     for length, seed, slot in zip(spec.lengths, init, slots, strict=True) if length)
-    tasks = len(requests) * p.heads
-    waves = [TileWaveSpec(0, (0,), (WavePhaseSpec(
-        "state_launch", (LeafStageSpec("state_launch", latency_ms=issue + barrier, keep_empty=True, stage_role="launch"),),
-    ),), slots_depth=1)]
-
-    def stage(
-        name: str, work: ResourceWorkTerms, owners: tuple[int, ...], lanes: tuple[int, ...], latency: float = 0.0,
-    ) -> LeafStageSpec:
-        placement_work: tuple[tuple[PipeName, tuple[int, ...], float], ...] = (
-            ("aic", owners, work.total_aic_flops), ("mte1", owners, work.mte1_bytes),
-            ("fixpipe", owners, work.fixpipe_bytes), ("mte2_aic", owners, work.mte2_aic_bytes),
-            ("aiv", lanes, work.total_aiv_ops), ("mte2_aiv", lanes, work.mte2_aiv_bytes),
-            ("mte3", lanes, work.mte3_bytes),
-        )
-        placement = tuple(PipePlacement(pipe, units) for pipe, units, amount in placement_work if amount)
-        cap_rates: tuple[tuple[PipeName, float | None, tuple[int, ...], float], ...] = (
-            ("fixpipe", fix_rate, owners, work.fixpipe_bytes),
-            ("mte3", store_rate, lanes, work.mte3_bytes),
-            ("mte2_aiv", load_rate, lanes, work.mte2_aiv_bytes),
-            ("aiv", vector_rate, lanes, work.total_aiv_ops),
-        )
-        caps = tuple(PipeCapTerm(pipe, rate * len(units) / 1000, rate_scope="chip_total")
-                     for pipe, rate, units, amount in cap_rates if rate and amount)
-        return LeafStageSpec(name, work, latency_ms=latency, placement=placement, caps=caps)
-
-    for start in range(0, tasks, len(pairs)):
-        cohort = tuple(requests[task // p.heads] for task in range(start, min(tasks, start + len(pairs))))
-        owners = tuple(core for core, _ in pairs[:len(cohort)])
-        lanes = tuple(lane for _, pair in pairs[:len(cohort)] for lane in pair)
-        initial = stage("initial_state_and_snapshot", _work(
-            read=sum(seed for _, seed in cohort) * state_bytes, write=len(cohort) * h_snapshot,
-            vector=len(cohort) * d * d,
-        ), owners, lanes)
-        waves.append(TileWaveSpec(len(waves), owners[:1], (WavePhaseSpec("initialize", (initial,)),), slots_depth=1))
-        # Split at the first chunk, ragged tails and the last chunk, which
-        # writes the final state without publishing an additional H snapshot.
-        ends = {1}
-        for length, _ in cohort:
-            full, tail = divmod(length, bt)
-            ends.add(full)
-            if full and not tail:
-                ends.add(full - 1)
-            if tail:
-                ends.add(full + 1)
-        previous = 0
-        for end in sorted(ends - {0}):
-            live = tuple((min(bt, length - previous * bt), core, pair, seed, length > (previous + 1) * bt)
-                         for (length, seed), (core, pair) in zip(cohort, pairs[:len(cohort)], strict=True)
-                         if length > previous * bt)
-            owners = tuple(core for _, core, _, _, _ in live)
-            lanes = tuple(lane for _, _, pair, _, _ in live for lane in pair)
-            rows = sum(width for width, _, _, _, _ in live)
-            # Dense FwdH passes C1/C2 results directly to UB. The short tail
-            # path falls back to GM workspaces (V_work, K_decay, V_update, H_work).
-            spill_rows = sum(width for width, _, _, _, _ in live if width < _NATIVE_VECTOR_TAIL)
-            spill_heads = sum(width < _NATIVE_VECTOR_TAIL for width, _, _, _, _ in live)
-            panels = rows * d * elem
-            spill_v = spill_rows * d * acc
-            spill_kv = 2 * spill_rows * d * elem
-            spill_h = spill_heads * state_bytes
-            prior_states = sum(seed or previous > 0 for _, _, _, seed, _ in live)
-            next_snapshots = sum(following for _, _, _, _, following in live)
-            cube_rows = rows - spill_rows
-            cube_panels = cube_rows * d * elem
-            cube_heads = len(live) - spill_heads
-            cube_snapshot = cube_heads * h_snapshot
-            # FwdH V2 slices each AIV's half of K in 16-row panels and waits
-            # on state and gate DMA before issuing the register update.
-            row_tiles = d // (2 * _DIAGONAL_PANEL)
-            # kda_fwd_h_kernel_arch35.hpp:345-498. Tiny tails perform the two
-            # products on AIV and materialize the FP32 accumulator in GM.
-            residual = _work(
-                read=panels + len(live) * h_snapshot, write=spill_v,
-                vector=2 * spill_rows * d * d, cube=2 * cube_rows * d * d,
-                mte1=cube_panels + cube_snapshot, fixpipe=cube_rows * d * acc,
-            )
-            residual = replace(residual, mte2_aic_bytes=cube_panels + cube_snapshot,
-                               mte2_aiv_bytes=panels - cube_panels + spill_heads * h_snapshot)
-            # C1/C2 return FP32 products to UB on dense chunks. V1 still
-            # publishes V-new to GM, stages its Cube operand in L1, and copies
-            # Kg to the GM workspace consumed by C2.
-            residual_load = _work(read=panels + spill_v)
-            residual_cast = _work(vector=2 * 2 * rows * d)
-            residual_publish = replace(
-                _work(write=panels + spill_kv), mte3_bytes=panels + spill_kv + cube_panels,
-            )
-            key_workspace = _work(write=panels - spill_kv // 2)
-            delta = _work(
-                read=cube_panels + spill_kv, write=spill_h,
-                vector=2 * spill_rows * d * d, cube=2 * cube_rows * d * d,
-                mte1=2 * cube_panels, fixpipe=cube_heads * state_bytes,
-            )
-            delta = replace(delta, mte2_aic_bytes=cube_panels, mte2_aiv_bytes=spill_kv)
-            wave_stages = (
-                stage("state_residual_product", residual, owners, lanes, fix if cube_rows else 0.0),
-                stage("load_residual_operands", residual_load, owners, lanes),
-                LeafStageSpec("residual_operands_ready", latency_ms=load_flag + max(
-                    direct_sync if cube_rows else 0.0, pair_sync if spill_rows else 0.0,
-                ), keep_empty=True),
-                stage("cast_residual", residual_cast, owners, lanes),
-                LeafStageSpec("residual_store_ready", latency_ms=store_flag, keep_empty=True),
-                stage("materialize_residual", residual_publish, owners, lanes),
-                stage("load_gated_keys", _work(read=panels), owners, lanes),
-                LeafStageSpec("gated_keys_ready", latency_ms=local_flag, keep_empty=True),
-                stage("copy_gated_keys", key_workspace, owners, lanes),
-                LeafStageSpec("cube_update_ready", latency_ms=pair_sync, keep_empty=True),
-                stage("state_update_product", delta, owners, lanes, fix if cube_rows else 0.0),
-                LeafStageSpec("vector_update_ready", latency_ms=max(
-                    direct_sync if cube_rows else 0.0, pair_sync if spill_rows else 0.0,
-                ), keep_empty=True),
-                stage("load_state_and_decay", _work(
-                    read=prior_states * state_bytes + len(live) * d * acc + spill_h,
-                ), owners, lanes, row_tiles * 2 * load_flag + direct_sync),
-                stage("update_fp32_state", _work(
-                    vector=(2 * len(live) + next_snapshots) * d * d + len(live) * d,
-                ), owners, lanes),
-                stage("publish_state", _work(
-                    write=len(live) * state_bytes + next_snapshots * h_snapshot,
-                ), owners, lanes, row_tiles * (store_flag + local_flag)),
-                LeafStageSpec("state_snapshot_ready", latency_ms=pair_sync, keep_empty=True),
-            )
-            edges = tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(wave_stages))
-            phases = (WavePhaseSpec("state_chunk", wave_stages, edges),)
-            waves.append(TileWaveSpec(len(waves), owners[:1], phases, slots_depth=1, wave_repeats=end - previous))
-            previous = end
-    finalize = (
-        LeafStageSpec("finalize_launch", latency_ms=issue, keep_empty=True, stage_role="launch"),
-        LeafStageSpec("finalize_output", (fin_work := replace(_work(
-            read=2 * panel + score_bytes + head_chunks * h_snapshot,
-            write=panel, cube=2 * (head_tokens * d * d + sum(count * rows**2 * d for rows, count in chunks.items())),
-            mte1=2 * panel + score_bytes + head_chunks * h_snapshot, fixpipe=panel,
-        ), mte3_bytes=0)), caps=recurrent_cube_caps(fin_work, hw, arch)),
-    )
-    edges = tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(finalize))
-    waves.append(TileWaveSpec(len(waves), (0,), (WavePhaseSpec("finalize", finalize, edges),), slots_depth=1))
-    # gk, Qg/Kg, W/U, score/inverse, H snapshots and the updated value.
-    workspace = gate_bytes + _PREPARED_ACTIVATION_PANELS * panel + 2 * score_bytes + head_chunks * h_snapshot
-    return prepare, tuple(waves), workspace
-
-
 def _stages(
     spec: RecurrentKernelSpec, p: KdaParams, dtype: ComputePrecision, abi: ResolvedAbiCapability,
 ) -> Iterator[tuple[str, ResourceWorkTerms]]:
-    elem = _BYTES[dtype]
+    elem = ELEMENT_BYTES[dtype]
     if spec.variant == "kda_state_gather_scatter":
-        state = p.heads * p.dk * p.dv * _BYTES[spec.state_dtype]
-        yield "gather", _work(read=_state_reads(spec, p) * state)
-        yield "scatter", _work(write=sum(q > 0 for q in spec.lengths) * state)
+        state = p.heads * p.dk * p.dv * ELEMENT_BYTES[spec.state_dtype]
+        yield "gather", work_terms(read=_state_reads(spec, p) * state)
+        yield "scatter", work_terms(write=sum(q > 0 for q in spec.lengths) * state)
     elif spec.variant == "kda_recurrent_decode":
         yield from _decode(spec, p, dtype, elem, abi)
     else:
@@ -1065,7 +760,7 @@ class KdaLeaf:
                 raise ValueError(f"kda_snapshot_verify_span_mismatch:{op.occurrence_key}")
         dtype = _ACTIVATION[spec.dtype]
         native_chunk = (
-            hw.soc_arch == "A5" and spec.variant == "kda_chunk_prefill" and dtype == "bf16"
+            abi.implementation_id == "kda_chunk_fla" and spec.variant == "kda_chunk_prefill" and dtype == "bf16"
             and p.dk == p.dv == _NATIVE_HEAD_DIM and p.chunk_size == _NATIVE_CHUNK
             and spec.state_dtype in {"fp32", "float32"} and any(spec.lengths)
         )
@@ -1075,44 +770,72 @@ class KdaLeaf:
         # P03 contributes a setup for each distinct Cube-to-vector handoff.
         setup_ns_band = hw.primitive_band("P03_fixpipe", "setup_ns")
         setup_ns = setup_ns_band.value if setup_ns_band.found else None
-        if native_chunk:
-            stages, waves, workspace = _native_chunk_stages(spec, p, hw, overlap)
+        native_decode = (
+            abi.implementation_id != "kda_chunk_fla" and spec.variant == "kda_recurrent_decode" and any(spec.lengths)
+            and p.dk == _NATIVE_HEAD_DIM and p.dv in {_NATIVE_HEAD_DIM, 2 * _NATIVE_HEAD_DIM}
+            and not (spec.speculative.present and spec.speculative.value.recover_ssm_enabled)
+            and not (p.wy_cube_verify and any(2 <= q <= _WY_MAX_TOKENS for q in spec.lengths))
+        )
+        ub = 0
+        recurrence_edges: tuple[SyncEdge, ...] = ()
+        if native_decode:
+            preprocessed = abi.implementation_id == "kda_recurrent_fp32_preprocessed_beta"
+            native = replace(
+                p, use_beta_sigmoid=not preprocessed,
+                beta_dtype=DTypeCode.FP32 if preprocessed else parse_dtype_code(dtype),
+                use_qk_l2norm_in_kernel=p.use_qk_l2norm_in_kernel or "kda_in_kernel_l2norm" in abi.active_feature_flags,
+            )
+            stages, recurrence_edges, ub = recurrent_schedule(op, spec, hw, overlap, native)
+        elif native_chunk:
+            stages, waves, workspace = native_chunk_stages(spec, p, hw, overlap)
             workspace = max(op.workspace_bytes, workspace)
             stages = tuple(replace(stage, stream_id=op.stream_id) for stage in stages)
         else:
             work = tuple(_stages(spec, p, dtype, abi)) if any(spec.lengths) else ()
             stages = tuple(
                 LeafStageSpec(name, terms, latency_ms=(setup_ns or 0.0) * 1e-6 if terms.fixpipe_bytes else 0.0,
-                              stream_id=op.stream_id, caps=recurrent_cube_caps(terms, hw, arch))
+                              stream_id=op.stream_id, caps=recurrent_cube_caps(
+                                  terms, hw, arch, len(overlap.aic_core_partition) or arch.aic_count,
+                              ))
                 for name, terms in work if terms != ResourceWorkTerms()
             )
         total = _sum_work((
             *((stage.work, 1) for stage in stages),
             *((stage.work, count) for wave in waves for stage, count in wave.stage_runs()),
         ))
-        edges = tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages))
+        edges = recurrence_edges if native_decode else tuple(
+            SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)
+        )
+        misses = sum(a.miss_bytes for stage in stages for a in stage.hbm_accesses)
         memory = MemoryFootprintDelta(
-            workspace_peak_bytes=workspace, hbm_read_bytes=int(total.hbm_read_bytes),
-            hbm_write_bytes=int(total.hbm_write_bytes), l2_miss_bytes=int(total.total_hbm_bytes),
+            workspace_peak_bytes=workspace, ub_peak_bytes=ub, hbm_read_bytes=int(total.hbm_read_bytes),
+            hbm_write_bytes=int(total.hbm_write_bytes), l2_miss_bytes=misses if native_decode else int(total.total_hbm_bytes),
         )
         cube = sum(n / (hw.native_cube_peak_tflops(d) * 1e6) for d, n in total.aic_flops)
         vector = total.vector_time_us(dict(hw.vector_peaks_tflops))
         read_us = total.hbm_read_bytes / (arch.hbm_read_gbps * 1000)
         write_us = total.hbm_write_bytes / (arch.hbm_write_gbps * 1000)
-        hbm = max(read_us, write_us) + arch.hbm_rw_alpha * min(read_us, write_us)
+        hbm = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
         compute = max(cube, vector, recurrent_pipe_time_us(total, arch))
         capture = op.capture_eligibility.value_or(CaptureEligibility(False, "eager", "device_kernel"))
         core_type: CoreType = "MIX" if cube and vector else "AIC" if cube else "AIV"
+        floor_role = "mix" if core_type == "MIX" else "cube" if core_type == "AIC" else "vector"
+        floor_ms = (
+            next((ms for role, ms in reversed(arch.invocation_floors_ms) if role == floor_role), 0.0)
+            if total != ResourceWorkTerms() else 0.0
+        )
+        floor = LowerBoundFloor(minimum_ms=floor_ms, provenance="hardware_invocation" if floor_ms > 0.0 else "none")
+        launch_us = floor_ms * _US_PER_MS
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id,
             abi.aclnn_symbol, core_type, capture,
-            TheoreticalLowerBound(compute, hbm, 0.0, l_star_us=max(compute, hbm)),
+            TheoreticalLowerBound(compute, hbm, launch_us, l_star_us=max(compute, hbm, launch_us)),
             hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
         )
         return LeafExecutionProgram(
             op.occurrence_key, op.family, abi.implementation_id, "periodic_waves" if waves else "dag", total, lineage,
             overlap, emitted_ports=op.output_ports, stages=stages, sync_edges=edges,
-            tile_waves=waves, memory_delta=memory,
+            tile_waves=waves, floor=floor, memory_delta=memory,
         )
 
 

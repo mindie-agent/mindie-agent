@@ -32,7 +32,18 @@ from mindie_agent.sim.ir.bindings import (
     ResolvedHardwareEnv,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_linkage import (
+    CaptureAndCalibrationLineage,
+    CaptureEligibility,
+    CoreType,
+    StreamOverlapContract,
+    TheoreticalLowerBound,
+)
+from mindie_agent.sim.ir.leaf_program import (
+    LeafExecutionProgram,
+    LeafStageSpec,
+    ResourceWorkTerms,
+)
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     CollectiveKernelSpec,
@@ -60,7 +71,6 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import StepRequest
 from tests.property._pbt import for_all
 
@@ -123,7 +133,6 @@ def _kernel(
     *,
     launch_path: Literal["aclnn", "fla_npu", "hccl"] = "aclnn",
     group: HcclCommGroup | None = None,
-    work: ResourceWorkTerms | None = None,
 ) -> PhysicalKernelOp:
     return PhysicalKernelOp(
         occurrence_key=(0, 0, 0, "probe"),
@@ -139,7 +148,6 @@ def _kernel(
         capture_mode="eager",
         data_deps=(),
         control_deps=(),
-        declared_work=work if work is not None else ResourceWorkTerms(),
     )
 
 
@@ -208,12 +216,6 @@ def test_unseen_model_composes_and_evaluates_with_bound_runtime(
             "exclude_optimizations": ("qkv_norm_rope_fusion",) if dtype == "fp16" else (),
         })
         request = StepRequest("decode", context=16, sequences=2, scope="model", admission_mode=_PROBE)
-        if dtype == "fp16":
-            # The bundled Index ABI covers BF16 embeddings. Check the full-model
-            # rejection and exercise the same FP16 geometry from the body boundary.
-            with pytest.raises(UnmodeledCapabilityError, match="embedding:.*rejected_dtype:operand_tuple_mismatch"):
-                _compile(case, request)
-            request = replace(request, scope="body")
         spine, plan = _compile(case, request)
         assert plan.hardware_env.soc_arch == arch
         assert (case.model.hidden_size, case.model.layers, case.model.num_experts, case.model.vocab_size,
@@ -326,8 +328,7 @@ def _matrix(
         output_dtype=DTypeCode.BF16 if dtype_code == DTypeCode.FP8_E4M3 else dtype_code,
         layout_b="ND", tile_m=tiles[0], tile_n=tiles[1], tile_k=tiles[2],
     )
-    return _kernel("matrix", spec, "aclnnMatmul", "aclnnMatmul",
-                   work=ResourceWorkTerms(aic_flops=((dtype, 2 * m * n * k),)))
+    return _kernel("matrix", spec, "aclnnMatmul", "aclnnMatmul")
 
 
 def _attention(family: str, shape: _Shape) -> PhysicalKernelOp:
@@ -347,9 +348,7 @@ def _attention(family: str, shape: _Shape) -> PhysicalKernelOp:
         mla=Slot.of(bound_mla) if (bound_mla := MlaParams(512, v_head_dim=512) if mla else None) is not None else Slot(),
         paged=Slot.of(bound_paged) if (bound_paged := PagedAttentionParams(page_size=128) if family == "paged_mla" else None) is not None else Slot(),
     )
-    flops = 2 * shape.batch * shape.seq_len * shape.heads * (spec.head_dim + spec.v_head_dim)
-    return _kernel(family, spec, impl, "aclnnFusedInferAttentionScore",
-                   work=ResourceWorkTerms(aic_flops=((shape.dtype, flops),)))
+    return _kernel(family, spec, impl, "aclnnFusedInferAttentionScore")
 
 
 def _tiny_kernel(family: str, sample: _Shape) -> PhysicalKernelOp:
@@ -422,18 +421,34 @@ def _shrink_cube(sample: _CubeShape) -> Iterator[_CubeShape]:
     yield from _shrink_fields(sample, _CubeShape("bf16", 2048, 2048, 4096))
 
 
+def _work_leaf(
+    op: PhysicalKernelOp, core_type: CoreType, stage_id: str, work: ResourceWorkTerms,
+) -> LeafExecutionProgram:
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, op.abi_binding.implementation_id,
+        op.abi_binding.aclnn_symbol, core_type, CaptureEligibility(True, "eager", "device_kernel"),
+        TheoreticalLowerBound(0.0, 0.0, 0.0),
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, op.abi_binding.implementation_id, "dag", work, lineage,
+        StreamOverlapContract(0, "compute"), stages=(LeafStageSpec(stage_id, work),),
+    )
+
+
 def _cube_cut(hw: ResolvedHardwareEnv, sample: _CubeShape) -> EvaluatedKernelReceipt:
     m, n, k = sample.m, sample.n, sample.k
     input_bytes = {"bf16": 2, "fp16": 2, "fp8_e4m3": 1, "fp32": 4}[sample.dtype]
     output_bytes = 2 if sample.dtype == "fp8_e4m3" else input_bytes
     # Declared ideal GEMM reads A and B and writes C exactly once. At these
     # intensities the physical Cube resource dominates the ideal HBM cut.
-    op = replace(_matrix(m, n, k, sample.dtype), declared_work=ResourceWorkTerms(
+    op = _matrix(m, n, k, sample.dtype)
+    work = ResourceWorkTerms(
         aic_flops=((sample.dtype, 2 * m * n * k),),
         hbm_read_bytes=input_bytes * (m * k + k * n), hbm_write_bytes=output_bytes * m * n,
-    ))
+    )
+    leaf = _work_leaf(op, "AIC", "cube", work)
     service_us = 2 * m * n * k / (hw.native_cube_peak_tflops(sample.dtype) * 1e6)
-    row = kernel_receipt(op, hw, 0.0, 2 * service_us, EMPTY_SLOT)
+    row = kernel_receipt(op, hw, 0.0, 2 * service_us, Slot.of(leaf))
     _assert_bound(row.duration_us, row.l_star_us)
     assert row.bound_type == "aic", f"probe must remain Cube bound: {row.bound_type}"
     return row
@@ -515,7 +530,8 @@ def test_hbm_lstar_matches_bytes_and_inverse_bandwidth(request):
         # Read-only streamed weights isolate the HBM resource in the ideal cut.
         io = ResourceWorkTerms(hbm_read_bytes=sample.elements * 2)
         spec = VectorNormKernelSpec(rows=1, width=sample.elements, input_dtype=parse_dtype_code(sample.dtype))
-        op = _kernel("vector", spec, "torch_npu.npu_rms_norm", "aclnnRmsNorm", work=io)
+        op = _kernel("vector", spec, "torch_npu.npu_rms_norm", "aclnnRmsNorm")
+        leaf = _work_leaf(op, "AIV", "read", io)
         floors = []
         for bandwidth in (sample.bandwidth_gbps, sample.bandwidth_gbps * sample.scale):
             hardware = derive_hardware_sku(
@@ -524,7 +540,7 @@ def test_hbm_lstar_matches_bytes_and_inverse_bandwidth(request):
             )
             hw = resolve_hardware_env(hardware, mode="disabled")
             service_us = io.hbm_read_bytes / (bandwidth * 1e3)
-            row = kernel_receipt(op, hw, 0.0, 2 * service_us, EMPTY_SLOT)
+            row = kernel_receipt(op, hw, 0.0, 2 * service_us, Slot.of(leaf))
             _assert_bound(row.duration_us, row.l_star_us)
             assert row.bound_type == "hbm"
             assert row.l_star_us == pytest.approx(service_us, rel=1e-12)
@@ -561,8 +577,7 @@ def _scaling_kernel(family: str, sample: _Shape) -> PhysicalKernelOp:
             dtype_a=DTypeCode.MXFP4, dtype_b=DTypeCode.MXFP4, compute_dtype=DTypeCode.MXFP4,
             output_dtype=parse_dtype_code(dtype),
         )
-        return _kernel(family, spec, "deepgemm_mx4", "aclnnQuantMatmulV5",
-                       work=ResourceWorkTerms(aic_flops=(("mxfp4", 2 * spec.m * spec.n * spec.k),)))
+        return _kernel(family, spec, "deepgemm_mx4", "aclnnQuantMatmulV5")
     if family == "grouped_moe":
         return _grouped((32 * batch,) * sample.heads, width, dtype)
     if family in {"attention", "mla", "paged_mla"}:
@@ -592,8 +607,7 @@ def _grouped(rows: tuple[int, ...], width: int, dtype: _Dtype) -> PhysicalKernel
         dtype_a=dtype_code, dtype_b=dtype_code, compute_dtype=dtype_code, output_dtype=dtype_code,
         grouped=Slot.of(GroupedMatrixParams(group_rows=rows, allocated_rows=sum(rows), group_list_type="count")),
     )
-    return _kernel("grouped_moe", spec, "grouped_gemm", "aclnnGroupedMatmulV4",
-                   work=ResourceWorkTerms(aic_flops=((dtype, 2 * spec.m * spec.n * spec.k),)))
+    return _kernel("grouped_moe", spec, "grouped_gemm", "aclnnGroupedMatmulV4")
 
 
 def _monotone(

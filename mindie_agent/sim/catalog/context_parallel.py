@@ -28,10 +28,9 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, normal_max_order_z
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.json_wire import is_wire_null, wire_array, wire_integer, wire_number
+from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
@@ -1197,15 +1196,11 @@ def cp_interleave(runtime: Slot[Software]) -> int:
     """Declared KV block interleave; defaults to the KV block size."""
     if not runtime.present:
         return DEFAULT_CP_INTERLEAVE
-    raw = declared_field(runtime.value.metadata, "cp_kv_cache_interleave_size").value_or(JsonNull.NULL)
-    if not is_wire_null(raw):
-        try:
-            value = wire_integer(raw, f"cp_interleave_invalid:{raw}")
-        except (TypeError, ValueError) as exc:
-            raise ModelingError(f"cp_interleave_invalid:{raw}") from exc
-        if value < 1:
-            raise ModelingError(f"cp_interleave_invalid:{raw}")
-        return value
+    declared = runtime.value.sharding_overrides.cp_kv_cache_interleave_size
+    if declared > 0:
+        return declared
+    if declared < 0:
+        raise ModelingError(f"cp_interleave_invalid:{declared}")
     block = runtime.value.kv_block_size
     return block if block > 0 else DEFAULT_CP_INTERLEAVE
 
@@ -1557,24 +1552,30 @@ def merge_update_elements(
 
 
 def runtime_cp_flag(runtime: Slot[Software], *keys: str) -> Slot[JsonValue]:
-    """Resolve declared CP flags, preferring runtime fields to stack extras."""
+    """Resolve declared CP flags from typed ``Software.sharding_overrides``."""
     if not runtime.present:
         return EMPTY_SLOT
-    return runtime_cp_metadata_flag(runtime.value.metadata, *keys)
-
-
-def runtime_cp_metadata_flag(fields: Sequence[tuple[str, JsonValue]], *keys: str) -> Slot[JsonValue]:
-    """Resolve declared CP flags from a runtime metadata record."""
+    sharding = runtime.value.sharding_overrides
     for key in keys:
-        value = declared_field(fields, key).value_or(JsonNull.NULL)
-        if not is_wire_null(value):
-            return Slot.of(value)
-    extra = declared_field(fields, "stack_extra_config").value_or(JsonNull.NULL)
-    if isinstance(extra, dict):
-        for key in keys:
-            value = extra.get(key, JsonNull.NULL)
-            if not is_wire_null(value):
-                return Slot.of(value)
+        if key in {"enable_sfa_dcp_sharded_indexer", "dcp_indexer_sharded"}:
+            if sharding.enable_sfa_dcp_sharded_indexer.present:
+                return Slot.of(sharding.enable_sfa_dcp_sharded_indexer.value)
+        elif key in {"dcp_q_replicate", "enable_dcp_q_replicate"} and sharding.dcp_q_replicate:
+            return Slot.of(True)
+        elif key == "universal_dcp_query_gather" and sharding.universal_dcp_query_gather.present:
+            return Slot.of(sharding.universal_dcp_query_gather.value)
+        elif key in {"dcp_sparse_imbalance", "sfa_dcp_imbalance"} and sharding.dcp_sparse_imbalance.present:
+            return Slot.of(sharding.dcp_sparse_imbalance.value)
+        elif (
+            (key == "enable_pcp_o_proj_weight_sharding" and sharding.enable_pcp_o_proj_weight_sharding)
+            or (
+                key in {"pcp_w8a8_quantized_allgather", "enable_pcp_w8a8_allgather"}
+                and sharding.pcp_w8a8_quantized_allgather
+            )
+        ):
+            return Slot.of(True)
+        elif key == "quantized_allreduce" and sharding.quantized_allreduce.present:
+            return Slot.of({"enable": sharding.quantized_allreduce.value.enabled})
     return EMPTY_SLOT
 
 

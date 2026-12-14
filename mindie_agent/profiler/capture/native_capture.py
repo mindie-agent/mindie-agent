@@ -74,6 +74,7 @@ from mindie_agent.profiler.sources.events import (
 from .cann_abi import (
     SHIM_CACHE_MAX_ENTRIES,
     Cann9Installation,
+    ShimBuildTimeoutError,
     build_cann_runtime_env,
     capability_matrix,
     discover_cann9,
@@ -978,10 +979,11 @@ def capture_profile(
             install, gear=gear, cache_root=cache_root, shim_lru_max=shim_lru_max,
             lock_timeout_s=lock_timeout_s, deadline=build_deadline,
         )
-    except TimeoutError:
-        raise
-    except ProfilerLockTimeoutError as exc:
+    except (ShimBuildTimeoutError, ProfilerLockTimeoutError) as exc:
         return finish(status="failed", failure_class="timeout", notes=[str(exc)])
+    except TimeoutError:
+        # A caller deadline may interrupt the build, including from a signal handler.
+        raise
     except (ProfilerError, OSError) as exc:
         return finish(status="failed", failure_class="shim_compile_failed", notes=[str(exc)])
     if build_deadline.is_expired():

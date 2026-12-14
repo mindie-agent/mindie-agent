@@ -131,7 +131,6 @@ def write_json_atomic(report: dict[str, Any], output_path: str | Path) -> Path:
     """Atomically write JSON to ``output_path``; no partial file is left on failure."""
     destination = Path(output_path).expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     fd, temp_name = tempfile.mkstemp(
         prefix=destination.name + ".",
         suffix=".tmp",
@@ -139,7 +138,9 @@ def write_json_atomic(report: dict[str, Any], output_path: str | Path) -> Path:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+            # A PMU-rich C7 can fit in the worker while dumps()'s list of encoded chunks cannot.
+            json.dump(report, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, destination)

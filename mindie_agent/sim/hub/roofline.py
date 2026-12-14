@@ -18,15 +18,23 @@ from math import ceil, inf, isfinite
 from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import FabricPortKey, FabricTier, OccurrenceKey
+from mindie_agent.sim.ir.bindings import (
+    FabricPortKey,
+    FabricTier,
+    OccurrenceKey,
+    ResolvedAbiCapability,
+)
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.hbm import hbm_linear_alpha, hbm_row_times
 from mindie_agent.sim.ir.leaf_linkage import CoreType, TheoreticalLowerBound
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
     LeafExecutionProgram,
     LeafStageSpec,
     ResourceWorkTerms,
+    StageRole,
 )
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -56,6 +64,10 @@ _LOW_PIPE_UTILIZATION = 0.15  # Same cutoff as silicon PMU attribution.
 _LAUNCH_CLAMP_TOLERANCE_US = 0.001
 _TFLOPS_TO_OPS_PER_MS = 1e9
 _LINK_PIPES = frozenset({"hccl", "link"})
+_LINK_SYNC_ROLES = frozenset({
+    StageRole.RANK_BARRIER, StageRole.WIRE_STARTUP,
+    StageRole.CCU_PRESYNC, StageRole.CCU_POSTSYNC, StageRole.PEER_ARRIVAL,
+})
 
 CubeWork: TypeAlias = tuple[tuple[ComputePrecision, float], ...]
 CubeTimes: TypeAlias = dict[tuple[tuple[ComputePrecision, str], ...], float]
@@ -85,7 +97,7 @@ def _hbm_times(read_bytes: float, write_bytes: float, read_gbps: float, write_gb
                alpha: float) -> tuple[float, float, float]:
     read = read_bytes / (read_gbps * 1_000)
     write = write_bytes / (write_gbps * 1_000)
-    return read, write, max(read + alpha * write, write + alpha * read)
+    return read, write, hbm_service_time(read, write, alpha)
 
 
 def coupled_hbm_mbu(read_bytes: float, write_bytes: float, duration_us: float,
@@ -165,7 +177,8 @@ def _bus_times(hw: ResolvedHardwareEnv, service: DramService, *, scalar: bool,
     if physical:
         read = max(read, arch.hbm_read_gbps, hw.hbm_peak_gbps)
         write = max(write, arch.hbm_write_gbps, hw.hbm_peak_gbps)
-        alpha = min(alpha, arch.hbm_rw_alpha)
+        # An aggregate cut cannot assume simultaneous reads and writes.
+        alpha = hbm_linear_alpha(min(alpha, arch.hbm_rw_alpha))
     return _hbm_times(service.read_bytes, service.write_bytes, read, write, alpha)
 
 
@@ -320,7 +333,8 @@ def _scheduled_pipe_times_us(
         isinstance(kernel.spec, CollectiveKernelSpec)
         or (isinstance(kernel.spec, VectorNormKernelSpec) and kernel.abi_binding.implementation_id == "allreduce")
     )
-    for stage, count in leaf.stage_runs():
+    for stage, repeats, owners in leaf.service_runs():
+        count = repeats * owners
         work = stage.work
         vector = pipe_time(stage, work.vector_time_us(peaks) * vector_rate / US_PER_MS, "aiv")
         cube = pipe_time(stage, sum(flops / (hw.native_cube_peak_tflops(dtype) * _TFLOPS_TO_OPS_PER_MS)
@@ -365,15 +379,18 @@ def _scheduled_pipe_times_us(
                           pipe_time(stage, min(read, work.mte2_aiv_bytes), "mte2_aiv"),
                           pipe_time(stage, min(write, work.mte3_bytes), "mte3"))
         read_us, write_us, bus_us = _bus_times(hw, DramService(round(read), round(write)), scalar=scalar)
-        if not scalar and read and write:
+        if not scalar and read_us and write_us:
             overlay = hw.rate_overlay.value if hw.rate_overlay.present else None
             alpha = (overlay.hbm_interleave_alpha.value if overlay is not None
                      and overlay.hbm_interleave_alpha.status == "present" else arch.hbm_rw_alpha)
-            read *= 1 + alpha * write_us / read_us
-            write *= 1 + alpha * read_us / write_us
+            row_r, row_w = hbm_row_times(read_us, write_us, alpha)
+            read *= row_r / read_us
+            write *= row_w / write_us
         hbm = max(copy_us, bus_us, pipe_time(stage, read, "hbm_r"), pipe_time(stage, write, "hbm_w"),
                   *(mode_times[role] for role in ("mte2", "mte2_aic", "mte2_aiv", "mte3", "hbm")))
-        latency = stage.latency_ms * US_PER_MS
+        # Every owner consumes physical bandwidth. The fixed wait is shared
+        # by concurrent templates and occurs once per wave.
+        latency = stage.latency_ms * US_PER_MS / owners
         port_work: defaultdict[str, float] = defaultdict(float)
         port_rates: dict[str, float] = {}
         for term in work.extended:
@@ -396,8 +413,10 @@ def _scheduled_pipe_times_us(
         is_fixpipe_setup = stage.stage_role == "fixpipe_setup" or any(
             place.pipe == "fixpipe" for place in stage.placement
         )
-        link_wait = collective_sync and latency and not (
-            aic or aiv or work.aicpu_ms or local_memory or is_fixpipe_setup
+        link_wait = (
+            group is not None and kernel.family != "barrier"
+            and (collective_sync or stage.stage_role in _LINK_SYNC_ROLES)
+            and latency and not (aic or aiv or work.aicpu_ms or local_memory or is_fixpipe_setup)
         )
         if port_work or link_wait:
             transfer = max((pipe_time(stage, amount, pipe, default_rate=port_rates.get(pipe, link_rate), fabric_pipe=True)
@@ -530,7 +549,7 @@ def _physical_fabric_rows(
                 # rail identifiers retain their individual physical peak.
                 elif tier_name == resolved.tier and (
                     not endpoint or (port.direction != "bidir" and all(
-                        rank.isdecimal() for rank in endpoint.split("->", 1)
+                        rank.isdecimal() for rank in endpoint.split("_to_", 1)
                     ))
                 ):
                     peak *= resolved.rails
@@ -554,7 +573,7 @@ def kernel_roofline(kernel: PhysicalKernelOp, hw: ResolvedHardwareEnv, start_us:
                     native_disabled_reason: str = "no_engine_replay") -> tuple[EvaluatedKernelReceipt, KernelResourceWork]:
     """INV-ROOFLINE-UPPER-SUPPLY: bound compulsory work using physical supply."""
     leaf = program.value if program.present else None
-    work = leaf.total_work if leaf is not None else kernel.declared_work
+    work = leaf.total_work if leaf is not None else ResourceWorkTerms()
     useful = leaf.useful_flops.value if leaf and leaf.useful_flops.status == "present" else work.aic_flops
     issued_cube = _cube_time_cached(hw, work.aic_flops, cube_times)
     useful_cube = issued_cube if useful is work.aic_flops else _cube_time_cached(hw, useful, cube_times)
@@ -690,9 +709,11 @@ def kernel_roofline(kernel: PhysicalKernelOp, hw: ResolvedHardwareEnv, start_us:
         compute_floor, memory_floor, link, l_star_us=floor,
     )) if leaf else None
     timing = replay_timing.value if replay_timing.present else None
+    abi_core = (kernel.abi_binding.declared_core_type.value if isinstance(kernel.abi_binding, ResolvedAbiCapability)
+                and kernel.abi_binding.declared_core_type.present else None)
     receipt = EvaluatedKernelReceipt(
         kernel.occurrence_key, kernel.abi_binding.aclnn_symbol, kernel.family, kernel.stream_id,
-        leaf.core_type if leaf else "LAUNCH" if bound == "launch" and not floor else core,
+        abi_core or (leaf.core_type if leaf else "LAUNCH" if bound == "launch" and not floor else core),
         start_us, duration_us, floor, max(0.0, duration_us - floor), work.total_aic_flops,
         service.read_bytes, service.write_bytes, service.read_bytes + service.write_bytes,
         0 if is_host else link_bytes, ratio(cube, duration_us), ratio(hbm, duration_us),

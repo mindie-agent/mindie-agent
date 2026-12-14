@@ -12,8 +12,8 @@
 """Architecture governance gate AG012: birth-certificate & subgraph closure.
 
 [Role]
-  Enforce 100% registry completeness across every AST-declared ``OpSpec``
-  ``family``, every ``(family, recipe)`` birth-certificate entry in
+  Enforce 100% registry completeness across every AST-declared ``LogicalOpNode``
+  ``semantic_kind`` / ``family``, every ``(family, recipe)`` birth-certificate entry in
   ``mindie_agent.sim.catalog.implementation_evidence``, and every ``declare_group``
   semantic subgraph role in ``mindie_agent.sim.schema.subgraph_math.ROLE_FAMILIES``.
 
@@ -66,7 +66,7 @@ RULE_ID = "AG012"
 FINGERPRINT_HEX_LEN = 16
 EXIT_OK = 0
 EXIT_VIOLATIONS = 1
-_MIN_OPSPEC_POSITIONAL_ARGS = 2
+_MIN_LOGICAL_OP_POSITIONAL_ARGS = 2
 _SIM_DIR = "mindie_agent/sim"
 _IMPL_REL = PurePosixPath("mindie_agent/sim/catalog/implementation_evidence.py")
 _SUBGRAPH_MATH_REL = PurePosixPath("mindie_agent/sim/schema/subgraph_math.py")
@@ -95,7 +95,7 @@ def _scan_ast_declarations(root: Path) -> tuple[dict[str, tuple[PurePosixPath, i
     sources: list[tuple[Path, str]] = []
     for path in sorted(sim_root.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
-        if "OpSpec" in text or "family" in text or "declare_group" in text:
+        if "LogicalOpNode" in text or "family" in text or "declare_group" in text:
             sources.append((path, text))
     for (path, _), tree in zip(sources, parse_cached_modules(sources), strict=True):
         if tree is None:
@@ -104,11 +104,14 @@ def _scan_ast_declarations(root: Path) -> tuple[dict[str, tuple[PurePosixPath, i
         for node in _call_nodes(tree):
             fn_name = (node.func.id if isinstance(node.func, ast.Name)
                        else node.func.attr if isinstance(node.func, ast.Attribute) else "")
-            if fn_name == "OpSpec" and len(node.args) >= _MIN_OPSPEC_POSITIONAL_ARGS:
+            if fn_name == "LogicalOpNode" and len(node.args) >= _MIN_LOGICAL_OP_POSITIONAL_ARGS:
                 for val, line in _string_literals(node.args[1]):
                     families.setdefault(val, (rel, line))
             for kw in node.keywords:
-                if kw.arg == "family" and fn_name != "declare_group":
+                if (
+                    (kw.arg == "family" and fn_name != "declare_group")
+                    or (kw.arg == "semantic_kind" and fn_name == "LogicalOpNode")
+                ):
                     for val, line in _string_literals(kw.value):
                         families.setdefault(val, (rel, line))
                 elif kw.arg == "role" and fn_name == "declare_group":

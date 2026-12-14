@@ -161,6 +161,7 @@ from .action_plan import (
 )
 from .agent_brief import (
     build_agent_brief,
+    build_modeling_agent_brief,
     encode_agent_brief,
     export_agent_brief,
     format_executive_digest_markdown,
@@ -194,7 +195,9 @@ from .matrix_writer import (
     MatrixExportReceipt,
     assert_zero_internal_jargon,
     export_operator_matrix,
+    render_modeling_html,
 )
+from .modeling import modeling_payload
 from .ooxml import ChartSeries, LineChartSpec, Workbook, Worksheet, cell_ref, column_letter
 from .public_view import (
     PUBLIC_ARTIFACT_KEYS,
@@ -242,6 +245,7 @@ from .xlsx_exporter import (
 from .xlsx_exporter import (
     export_comparison_xlsx as _write_workbook,
 )
+from .xlsx_summary import render_modeling_workbook
 
 _ARTIFACT_MANIFEST = "artifact_manifest.json"
 _RUNS_DIRECTORY = ".runs"
@@ -560,6 +564,10 @@ __all__ = [
     "assert_comparison_polarity",
     "build_actionable_roadmap",
     "build_agent_brief",
+    "build_modeling_agent_brief",
+    "modeling_payload",
+    "render_modeling_workbook",
+    "render_modeling_html",
     "build_default_comparison_request",
     "project_bundle",
     "build_macro_module_breakdown",

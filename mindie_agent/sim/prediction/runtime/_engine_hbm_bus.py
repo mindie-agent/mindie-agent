@@ -259,16 +259,7 @@ def _hbm_terms_for_split(
 ) -> tuple[float, float]:
     """Compute directional ``(t_r, t_w)`` bus times for a classified split."""
     if dir_mode in ("mixed", "mixed_coupled"):
-        t_r = t_w = 0.0
-        if rem_r > 0.0:
-            tr_r, tr_w = bus.terms_for("read", rem_r)
-            t_r += tr_r.ms_per_progress
-            t_w += tr_w.ms_per_progress
-        if rem_w > 0.0:
-            tw_r, tw_w = bus.terms_for("write", rem_w)
-            t_r += tw_r.ms_per_progress
-            t_w += tw_w.ms_per_progress
-        return t_r, t_w
+        return bus.service_rows(rem_r, rem_w)
     if dir_mode == "read":
         tr_r, tr_w = bus.terms_for("read", rem_r)
         return tr_r.ms_per_progress, tr_w.ms_per_progress

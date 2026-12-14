@@ -21,7 +21,7 @@
   - Strict allowlist projectors for ``recommended_checkpoint``,
     ``serving_rules``, ``pd_pool``, ``artifacts``, ``two_step_gain``,
     ``script_audit``, ``action_plan_3_tracks``, ``codesign_opportunities``
-    (``MegaFusionBound``, ``SpaceTimeTradeoffSpec``, ``CrossHwOffloadSpec``),
+    (independent replay evidence),
     and the full ``agent_brief`` payload.
 [Invariants] Zero arbitrary dictionary passthrough, zero ``str(dict_obj)``
   leakage (e.g. ``{'audit': 'canary'}``), zero raw internal track enums, zero
@@ -48,6 +48,7 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_CALL_NAMESPACE,
 )
 from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.sim.ir.modeling_contracts import OptimizationKind
 from mindie_agent.sim.ir.origin_receipt import ObsWallTiming
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS
@@ -85,12 +86,8 @@ from mindie_agent.sim.schema.report import (
 from mindie_agent.sim.schema.scenario import (
     BOUND_SCOPES,
     ENGINEERING_ATTRIBUTION_CATEGORIES,
-    CoDesignOpportunity,
-    CrossHwOffloadSpec,
     DualTrackBoundSummary,
     EngineeringAttributionRecord,
-    MegaFusionBound,
-    SpaceTimeTradeoffSpec,
 )
 
 from .bundle import ExportBundle as SurfaceBundle
@@ -258,9 +255,8 @@ PUBLIC_STEP2_GAIN_KEYS: tuple[str, ...] = (
     "saved_ms", "saved_from_tuned_ms", "after_effective_tpot_ms",
     "after_single_die_tps", "speedup_vs_original",
 )
-PUBLIC_CODESIGN_KINDS = frozenset({
-    "mega_fusion", "space_time_tradeoff", "cross_hw_offload_multistream", "tiler_tune",
-})
+PUBLIC_CODESIGN_KINDS = frozenset({"mega_fusion", *(item.value for item in OptimizationKind)})
+_REPLAY_KEYS = ("rank", "kind", "intervention", "before_ns", "after_ns", "delta_ns", "delta_ms")
 PUBLIC_BACKENDS = frozenset({
     BACKEND_CANN, BACKEND_ASCENDC, BACKEND_TILELANG, BACKEND_CATLASS,
     BACKEND_TRITON, BACKEND_TORCH_NPU, BACKEND_HCCL_MC2,
@@ -893,140 +889,18 @@ def project_script_audit(
     return out
 
 
-def _project_mega_fusion(raw: _Stringifiable) -> dict[str, PlainJsonValue] | None:
-    if isinstance(raw, MegaFusionBound):
-        # The legacy attribute view exposes scalars and omits Slot fields.
-        raw = {
-            "region_op_ids": raw.region_op_ids,
-            "exposed_before_ms": raw.exposed_before_ms,
-            "boundary_lower_bound_ms": raw.boundary_lower_bound_ms,
-            "tiled_engine_ms": raw.tiled_engine_ms,
-            "gain_ceiling_ms": raw.gain_ceiling_ms,
-            "gain_expected_ms": raw.gain_expected_ms,
-            "eliminated_gm_bytes": raw.eliminated_gm_bytes,
-            "ub_live_bytes": raw.ub_live_bytes,
-            "ub_capacity_bytes": raw.ub_capacity_bytes,
-        }
-    if not _is_mapping(raw):
-        return None
-    ops_raw = raw.get("region_op_ids")
-    ops: list[PlainJsonValue] = [
-        sanitize_public_text(x)
-        for x in (ops_raw if _is_sequence(ops_raw) else ())
-        if isinstance(x, str) and sanitize_public_text(x)
-    ]
-    out: dict[str, PlainJsonValue] = {"region_op_ids": ops[:DEFAULT_MAX_OPS]}
-    for key in (
-        "exposed_before_ms", "boundary_lower_bound_ms", "tiled_engine_ms",
-        "gain_ceiling_ms", "gain_expected_ms",
-        "tilelang_simt_gain_ms", "tilelang_simd_or_ascendc_gain_ms",
-    ):
-        fval = _coerce_finite_float(raw.get(key))
-        if fval is not None:
-            out[key] = fval
-    for key in ("eliminated_gm_bytes", "ub_live_bytes", "ub_capacity_bytes"):
-        ival = _coerce_strict_int(raw.get(key))
-        if ival is not None:
-            out[key] = ival
-    ub_warn = raw.get("ub_wall_warning")
-    if isinstance(ub_warn, str) and ub_warn.strip():
-        out["ub_wall_warning"] = sanitize_public_text(ub_warn)
-    return out
-
-
-def _project_space_time(raw: _Stringifiable) -> dict[str, PlainJsonValue] | None:
-    if isinstance(raw, SpaceTimeTradeoffSpec):
-        raw = plain_json_value(project_json(raw))
-    if not _is_mapping(raw):
-        return None
-    out: dict[str, PlainJsonValue] = {}
-    for key in ("direction", "mechanism"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            out[key] = sanitize_public_text(val)
-    for key in ("delta_hbm_bytes", "free_hbm_headroom_bytes", "delta_concurrency_per_dp"):
-        ival = _coerce_strict_int(raw.get(key))
-        if ival is not None:
-            out[key] = ival
-    for key in ("delta_step_ms", "delta_tps_per_die"):
-        fval = _coerce_finite_float(raw.get(key))
-        if fval is not None:
-            out[key] = fval
-    feas = _coerce_strict_bool(raw.get("feasible_under_hbm_and_sla"))
-    if feas is not None:
-        out["feasible_under_hbm_and_sla"] = feas
-    return out or None
-
-
-def _project_cross_hw(raw: _Stringifiable) -> dict[str, PlainJsonValue] | None:
-    if isinstance(raw, CrossHwOffloadSpec):
-        raw = plain_json_value(project_json(raw))
-    if not _is_mapping(raw):
-        return None
-    out: dict[str, PlainJsonValue] = {}
-    for key in ("target_component", "source_tier", "transfer_engine"):
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip():
-            out[key] = sanitize_public_text(val)
-    for key in ("compute_hide_window_ms", "transfer_ms", "net_exposed_ms", "delta_tps_per_die"):
-        fval = _coerce_finite_float(raw.get(key))
-        if fval is not None:
-            out[key] = fval
-    for key in ("freed_hbm_bytes", "delta_concurrency_per_dp"):
-        ival = _coerce_strict_int(raw.get(key))
-        if ival is not None:
-            out[key] = ival
-    return out or None
-
-
 def project_codesign_opportunities(
     raw_items: _Stringifiable, *, max_items: int = DEFAULT_MAX_CODESIGN_OPPS,
 ) -> list[dict[str, PlainJsonValue]]:
-    """Allowlist-project ``CoDesignOpportunity`` records (MegaFusion, SpaceTime, CrossHw)."""
-    if not _is_sequence(raw_items):
-        return []
+    """Expose only typed engine-replayed changes on the existing plugin key."""
+    if not _is_array(raw_items):
+        raise ExportContractError("AGENT_BRIEF_REPLAY_LIST_REQUIRED")
     projected: list[dict[str, PlainJsonValue]] = []
-    for item in raw_items:
-        if len(projected) >= max_items:
-            break
-        if isinstance(item, CoDesignOpportunity):
-            item = {
-                "opportunity_id": item.opportunity_id,
-                "kind": item.kind,
-                "track": item.track,
-                "readiness": item.readiness,
-                "title": item.title,
-                "evidence_refs": item.evidence_refs,
-            }
-        if not _is_mapping(item):
-            continue
-        kind = sanitize_public_text(item.get("kind"))
-        if kind not in PUBLIC_CODESIGN_KINDS:
-            continue
-        raw_refs = item.get("evidence_refs")
-        refs: list[PlainJsonValue] = [
-            sanitize_source_ref(r)
-            for r in (raw_refs if _is_sequence(raw_refs) else ())
-            if isinstance(r, str) and sanitize_source_ref(r)
-        ]
-        rec: dict[str, PlainJsonValue] = {
-            "opportunity_id": sanitize_public_text(item.get("opportunity_id")),
-            "kind": kind,
-            "track": sanitize_public_text(item.get("track")),
-            "readiness": sanitize_public_text(item.get("readiness")),
-            "title": sanitize_public_text(item.get("title")),
-            "evidence_refs": refs[:DEFAULT_MAX_REFS],
-        }
-        mf = _project_mega_fusion(item.get("mega_fusion"))
-        st = _project_space_time(item.get("space_time"))
-        xhw = _project_cross_hw(item.get("cross_hw"))
-        if mf is not None:
-            rec["mega_fusion"] = mf
-        if st is not None:
-            rec["space_time"] = st
-        if xhw is not None:
-            rec["cross_hw"] = xhw
-        projected.append(rec)
+    for item in raw_items[:max_items]:
+        record = _brief_record(item, (*_REPLAY_KEYS, "eliminated_intermediate_hbm_bytes", "launches_saved", "difficulty"))
+        if record.get("kind") not in PUBLIC_CODESIGN_KINDS:
+            raise ExportContractError("AGENT_BRIEF_REPLAY_KIND_INVALID")
+        projected.append(record)
     return projected
 
 
@@ -1163,6 +1037,19 @@ class ExportContractError(ModelingError):
     """A sealed export receipt is missing or violates the public wire contract."""
 
 
+def require_modeling_source(bundle: ExportBundle) -> None:
+    """Require the recorded report and projected origin to describe the same run."""
+    if not bundle.modeling_report.present:
+        return
+    report = bundle.modeling_report.value
+    if report.t_sim_ns != bundle.step_span_ns:
+        raise ExportContractError("modeling_span_mismatch")
+    if not report.physical_plan_sha256 or report.physical_plan_sha256 != bundle.graph_id:
+        raise ExportContractError("modeling_physical_plan_mismatch")
+    if not report.origin_receipt_sha256 or report.origin_receipt_sha256 != bundle.origin_receipt_sha256:
+        raise ExportContractError("modeling_origin_receipt_mismatch")
+
+
 def require_step_kpis(bundle: ExportBundle) -> StepKpiReceipt:
     if bundle.kpi_receipt.present:
         receipt = bundle.kpi_receipt.value
@@ -1184,6 +1071,7 @@ def project_export_surface(bundle: ExportBundle) -> SurfaceBundle:
     """Prepare the public report source for every renderer."""
     if not bundle.infeasible_receipt.present:
         require_step_kpis(bundle)
+        require_modeling_source(bundle)
     surface = bundle if isinstance(bundle, SurfaceBundle) else _surface_bundle(bundle, schema=bundle.schema)
     return seal_delivery(replace(
         surface, model_name=public_report_text(surface.model_name), hardware_sku=public_report_text(surface.hardware_sku),
@@ -1257,9 +1145,8 @@ def _json_value(value: _Stringifiable) -> PlainJsonValue:
     raise ExportContractError("AGENT_BRIEF_INVALID_VALUE")
 
 
-OPTIMIZATION_LEVELS = ("L1", "L2", "L3", "L4", "L5")
 _KERNEL_ACTION_FIELDS = (
-    "card_id", "kernel", "category", "tier", "engineering_cost_tier", "replaces_chain", "replaces_op_ids",
+    "card_id", "kernel", "category", "rank", "difficulty", "tier", "engineering_cost_tier", "replaces_chain", "replaces_op_ids",
     "before_model_ms", "after_model_ms", "expected_gain_ms", "lstar_model_ms", "eliminated_hbm_bytes",
     "saved_kernel_launches", "sram_residency_summary", "feasibility",
 )
@@ -1282,60 +1169,11 @@ def _structured_evidence(raw: _Stringifiable) -> PlainJsonValue:
     return _json_value(raw)
 
 
-@runtime_checkable
-class _HasL1(Protocol):
-    @property
-    def L1(self) -> _Stringifiable: ...
-
-
-@runtime_checkable
-class _HasL2(Protocol):
-    @property
-    def L2(self) -> _Stringifiable: ...
-
-
-@runtime_checkable
-class _HasL3(Protocol):
-    @property
-    def L3(self) -> _Stringifiable: ...
-
-
-@runtime_checkable
-class _HasL4(Protocol):
-    @property
-    def L4(self) -> _Stringifiable: ...
-
-
-@runtime_checkable
-class _HasL5(Protocol):
-    @property
-    def L5(self) -> _Stringifiable: ...
-
-
 def project_tiered_optimization_ladder(raw: _Stringifiable) -> dict[str, PlainJsonValue]:
-    """Keep versioned ladder evidence in its original shape."""
-    if is_dataclass(raw):
-        raw = plain_json_value(project_json(raw))
-    if _is_mapping(raw):
-        return {str(key): _structured_evidence(value) for key, value in raw.items()}
-    # Older producers exposed only the levels for which they had evidence.
-    out: dict[str, PlainJsonValue] = {}
-    match raw:
-        case _HasL1(L1=level) if level is not None:
-            out["L1"] = _structured_evidence(level)
-    match raw:
-        case _HasL2(L2=level) if level is not None:
-            out["L2"] = _structured_evidence(level)
-    match raw:
-        case _HasL3(L3=level) if level is not None:
-            out["L3"] = _structured_evidence(level)
-    match raw:
-        case _HasL4(L4=level) if level is not None:
-            out["L4"] = _structured_evidence(level)
-    match raw:
-        case _HasL5(L5=level) if level is not None:
-            out["L5"] = _structured_evidence(level)
-    return out
+    """Preserve structured replay evidence under the existing plugin key."""
+    if not _is_mapping(raw) or "independent_replays" not in raw:
+        raise ExportContractError("AGENT_BRIEF_REPLAY_MAPPING_REQUIRED")
+    return {"independent_replays": _brief_records(raw["independent_replays"], _REPLAY_KEYS, DEFAULT_MAX_CODESIGN_OPPS)}
 
 
 def _brief_record(raw: _Stringifiable, keys: tuple[str, ...], *, complete: bool = False) -> dict[str, PlainJsonValue]:
@@ -1394,7 +1232,7 @@ BRIEF_WALL_FIELDS = (
 
 def project_agent_brief_mapping(raw: Mapping[str, _Stringifiable]) -> dict[str, PlainJsonValue]:
     """Project the allowlisted v2 wire shape, preserving sealed KPI values exactly."""
-    if not _is_mapping(raw) or raw.get("schema") != AGENT_BRIEF_V2_SCHEMA:
+    if not isinstance(raw, Mapping) or raw.get("schema") != AGENT_BRIEF_V2_SCHEMA:
         raise ExportContractError("AGENT_BRIEF_SCHEMA_REQUIRED:mindie-sim.agent-brief/2")
     outcome = raw.get("domain_outcome")
     if outcome not in ("ok", "partial", "infeasible"):
@@ -1481,6 +1319,12 @@ def project_agent_brief_mapping(raw: Mapping[str, _Stringifiable]) -> dict[str, 
                for action in actions):
             raise ExportContractError("AGENT_BRIEF_KERNEL_ACTION_CATEGORY_INVALID")
         out["kernel_actions"] = list(actions)
+    if "modeling" in raw:
+        out["modeling"] = _brief_record(raw["modeling"], (
+            "t_sim_ns", "l_hw_global_ns", "l_arch_practical_ns", "fusion_candidates", "fusion_evaluated",
+            "optimization_candidates", "optimization_evaluated", "opportunity_count", "opportunities_truncated",
+            "physical_plan_sha256", "origin_receipt_sha256", "primitive_table_sha256",
+        ), complete=True)
     if "codesign_opportunities" in raw:
         out["codesign_opportunities"] = list(project_codesign_opportunities(raw["codesign_opportunities"]))
     if "tiered_optimization_ladder" in raw:

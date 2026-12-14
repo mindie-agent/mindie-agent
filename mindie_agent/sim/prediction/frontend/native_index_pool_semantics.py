@@ -113,8 +113,8 @@ def build_nonempty_inputs_contract(
         abi_id=Slot.of(PREPARE_NONEMPTY_SYMBOL),
         caller=Slot.of(PREPARE_NONEMPTY_SYMBOL),
         source=Slot.of(source),
-        inputs=prep_inputs[1:],
-        outputs=prep_outputs[1:],
+        inputs=(prep_inputs[1], prep_inputs[2]),
+        outputs=(prep_outputs[1],),
         native_kinds=(PREPARE_NONEMPTY_SYMBOL,),
     )
     return prep_inputs, prep_outputs, semantics, call

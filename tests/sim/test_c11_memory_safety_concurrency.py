@@ -88,6 +88,8 @@ EXTREME_SHAPES = (
     pytest.param(
         Shape("deepseek-v3", A3, tp=8, dp=16, ep=128, layers=4, sparse=True),
         id="a3-deepseek-ep128-idle-replicas",
+        # Paired Python+C EP128 full-front-end predictions exceed 30s tier1 budget on ARM workers.
+        marks=pytest.mark.case_timeout(90),
     ),
     pytest.param(
         Shape("deepseek-v3", A5, tp=8, dp=32, ep=256, layers=4, sparse=True),
@@ -226,6 +228,8 @@ def test_engine_schedule_parity(sku):
     actual.compare(reference)
 
 
+# Sixteen concurrent C-native predict+schedule threads contend on ARM workers.
+@pytest.mark.case_timeout(90)
 def test_sixteen_threads_predict_and_advance(monkeypatch):
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "c")
     shapes = tuple(
@@ -266,6 +270,8 @@ def _rss_bytes() -> int:
     return resident_pages * os.sysconf("SC_PAGE_SIZE")
 
 
+# 256 C-native arena lifecycle cycles with periodic gc.collect() exceed 30s under load.
+@pytest.mark.case_timeout(90)
 def test_engine_arena_growth_reuse_close_and_gc():
     # Warm the allocator, including ASan quarantine, before sampling current RSS.
     # A lost arena grows by multiple MiB per cycle, so a 64 MiB budget across

@@ -29,11 +29,13 @@ from mindie_agent.contracts.sim_screen import SimScreenEntry as ScreenCandidateL
 from mindie_agent.contracts.sim_screen import SimScreenEntry as ScreenCandidateRecord
 from mindie_agent.contracts.sim_screen import SimScreenResult as ScreenResultLike
 from mindie_agent.contracts.sim_screen import SimScreenResult as ScreenResultRecord
+from mindie_agent.contracts.trace_structure import ProfileWindow
 
 __all__ = (
     "AbGateVerdict", "AblationReceipt", "DISTILL_CANDIDATE_SCHEMA", "DistillCandidate",
     "ExperimentBudget", "ExperimentFingerprint", "ExperimentRecord", "ExperimentVerdict",
-    "LoadedNativeLib", "MetricDirection", "PreSubmitGateDecision", "RunStatus",
+    "LoadedNativeLib", "MetricDirection", "OptimizationPlan", "OptimizationPoint", "OptimizationQueue",
+    "OptimizationTask", "PreSubmitGateDecision", "RunStatus", "TaskDispatch",
     "ScreenCandidateLike", "ScreenCandidateRecord", "ScreenCandidateStatus", "ScreenImportSummary",
     "ScreenLifecycleState", "ScreenResultLike", "ScreenResultRecord", "SimGateCalibration",
     "StagnationStatus", "StagnationVerdict", "TrialMeasurement",
@@ -63,6 +65,126 @@ StagnationStatus = Literal[
     "repair_execution_conditions",
     "stalled",
 ]
+
+
+def _validate_task_brief(brief: str) -> None:
+    if not isinstance(brief, str) or not brief.strip() or len(brief) > 4096:
+        raise ValueError("Provide a nonempty task brief of at most 4096 characters")
+
+
+@dataclass(frozen=True, slots=True)
+class OptimizationPoint:
+    """One investigation. The observed time is a prioritization signal, never an estimated saving."""
+
+    task_id: str
+    kind: Literal["kernel", "framework"]
+    rank_id: str
+    name: str
+    semantic_block: str
+    measured_ms: float
+    calls: int
+    scope: str
+    brief: str
+
+    def __post_init__(self) -> None:
+        _validate_task_brief(self.brief)
+        labels = (self.task_id, self.rank_id, self.name, self.semantic_block, self.scope)
+        if self.kind not in ("framework", "kernel") or not all(
+            isinstance(value, str) and value.strip() and value.isprintable() for value in labels
+        ):
+            raise ValueError("Incomplete optimization point")
+        if (type(self.measured_ms) not in (int, float) or not 0 < self.measured_ms < math.inf
+                or type(self.calls) is not int or self.calls < 1):
+            raise ValueError("Require positive time and observation count")
+
+
+@dataclass(frozen=True, slots=True)
+class OptimizationPlan:
+    """Ranked points from a specific profile and baseline, in dispatch order."""
+
+    plan_id: str
+    profile_sha256: str
+    baseline: str
+    depends_on: tuple[str, ...]
+    points: tuple[OptimizationPoint, ...]
+    excluded_wait_anchors: int
+    window: ProfileWindow
+    config_key: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.config_key is not None and (
+            not self.config_key or self.config_key != self.config_key.strip() or not self.config_key.isprintable()
+        ):
+            raise ValueError("Use a nonempty, printable config key without outer whitespace")
+        if (not _HEX64_RE.fullmatch(self.profile_sha256) or self.profile_sha256 == _ZERO_SHA256
+                or not re.fullmatch("sha256:[a-f0-9]{64}", self.baseline) or self.baseline[7:] == _ZERO_SHA256):
+            raise ValueError("Invalid optimization plan digests")
+        if (not self.plan_id or not self.points or type(self.excluded_wait_anchors) is not int
+                or self.excluded_wait_anchors < 0
+                or len({p.task_id for p in self.points}) != len(self.points)):
+            raise ValueError("Require a nonempty plan with distinct investigation points")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskDispatch:
+    """Only a new claim authorizes spawning a worker. A resumed owner must reconcile first."""
+
+    state: Literal["claimed", "resume", "capacity", "blocked", "reconcile", "complete"]
+    task: OptimizationTask | None
+
+    def __post_init__(self) -> None:
+        if self.state not in ("claimed", "resume", "capacity", "blocked", "reconcile", "complete"):
+            raise ValueError("Unknown dispatch state")
+        if (self.task is not None) != (self.state in ("claimed", "resume", "reconcile")):
+            raise ValueError("Dispatch and assignment disagree")
+        if self.task is not None and self.task.state != ("claimed" if self.state == "resume" else self.state):
+            raise ValueError("Assignment state does not match dispatch")
+
+
+@dataclass(frozen=True, slots=True)
+class OptimizationQueue:
+    """Task IDs at one read snapshot. Claim rechecks integrity and exclusivity before dispatch."""
+
+    campaign_id: str
+    ready: tuple[str, ...]
+    blocked: tuple[str, ...]
+    claimed: tuple[str, ...]
+    reconcile: tuple[str, ...]
+    submitted: tuple[str, ...]
+    plan_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OptimizationTask:
+    """Small, restartable assignment snapshot. A submission has no performance verdict."""
+
+    campaign_id: str
+    task_id: str
+    brief: str
+    depends_on: tuple[str, ...]
+    scopes: tuple[str, ...]
+    state: Literal["pending", "claimed", "reconcile", "submitted"]
+    attempt: int
+    owner: str | None
+    expires_at: float | None
+    sha256: str | None
+    size_bytes: int
+
+    def __post_init__(self) -> None:
+        _validate_task_brief(self.brief)
+        if self.state not in ("pending", "claimed", "reconcile", "submitted"):
+            raise ValueError("Invalid task state")
+        if self.attempt < 0 or (self.state != "pending" and self.attempt == 0):
+            raise ValueError("Invalid task attempt")
+        if (self.owner is None) != (self.state == "pending"):
+            raise ValueError("Invalid task owner")
+        if (self.expires_at is not None) != (self.state in ("claimed", "reconcile")):
+            raise ValueError("Invalid task expiry")
+        if self.state == "submitted":
+            if self.size_bytes <= 0 or not _HEX64_RE.fullmatch(self.sha256 or ""):
+                raise ValueError("Missing submission digest or content")
+        elif self.sha256 is not None or self.size_bytes != 0:
+            raise ValueError("Unexpected submission")
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,8 +245,8 @@ class TrialMeasurement:
     order: Literal["AB", "BA"]
     baseline_metric: float | None
     candidate_metric: float | None
-    baseline_status: RunStatus = "completed"
-    candidate_status: RunStatus = "completed"
+    baseline_status: RunStatus | Literal["unpaired"] = "completed"
+    candidate_status: RunStatus | Literal["unpaired"] = "completed"
     evidence_sha256: str = ""
     thermal_throttled: bool = False
     card_seconds: float | None = None

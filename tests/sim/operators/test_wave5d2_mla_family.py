@@ -186,9 +186,17 @@ def test_paged_mla_binds_original_and_compressed_banks_independently() -> None:
     )
     program = PAGED_MLA_LEAF.kernel.build_program(op, resolve_hardware_env(_A5))
     fetch = _accesses(program, "fetch")
+    fetch_reads = tuple(access for access in fetch if access.direction == "read")
+    fetch_writes = tuple(access for access in fetch if access.direction == "write")
     bank_ports = _named("ori_kv", "cmp_kv")
-    assert _ports(fetch) == bank_ports | _named("query", "ori_block_table", "cmp_block_table")
-    assert tuple(access.logical_bytes for access in fetch if access.operand_port in bank_ports) == (2304, 2304)
+    # WB-04 A5 MQSMLA: BF16 banks use D_QK=512 (2048 B/2 tok), gather 2 sparse compressed indices (8 B),
+    # and publish gathered V0 into unbound v0ResGmBuffers (4096 B MTE3 write -> 4096 B MTE2_AIC read in qk).
+    assert _ports(fetch_reads) == bank_ports | _named("query", "ori_block_table", "cmp_block_table") | {EMPTY_SLOT}
+    assert tuple(access.logical_bytes for access in fetch_reads if access.operand_port in bank_ports) == (2048, 2048)
+    assert tuple(access.logical_bytes for access in fetch_reads if not access.operand_port.present) == (8,)
+    assert tuple((a.operand_port, a.copy_pipe, a.logical_bytes) for a in fetch_writes) == ((EMPTY_SLOT, "mte3", 4096),)
+    qk = _accesses(program, "qk")
+    assert tuple((a.direction, a.operand_port, a.logical_bytes) for a in qk) == (("read", EMPTY_SLOT, 4096),)
     _assert_directional_ports(op, program)
 
 
@@ -263,7 +271,15 @@ def test_cache_scatter_keeps_its_cold_copyin_charge_with_named_sources() -> None
     reads = _accesses(program, "load_index_cache_source")
     assert _ports(reads) == _named("key", "value", "slot_mapping")
     assert _ports(_accesses(program, "store_index_cache")) == _named("output")
-    assert all(access.l2_bypass for access in reads)
-    assert sum(access.logical_bytes for access in reads) == 516
+    # Arch35 DUAL_IN_OUT issues a cold CopyIn for (value, slot_mapping, key) = 516 B plus an L2-hit
+    # second slot_mapping read (4 B) for the independent V queue, keeping cold HBM traffic at align_up(516).
+    cold_reads = tuple(access for access in reads if access.l2_bypass)
+    reused_slots = tuple(access for access in reads if not access.l2_bypass)
+    assert _ports(cold_reads) == _named("key", "value", "slot_mapping")
+    assert sum(access.logical_bytes for access in cold_reads) == 516
+    assert tuple((a.operand_port, a.logical_bytes, a.hit_bytes, a.miss_bytes) for a in reused_slots) == (
+        (Slot.of(PortName("slot_mapping")), 4, 4, 0),
+    )
+    assert sum(access.logical_bytes for access in reads) == 520
     assert program.total_work.hbm_read_bytes == align_up(516, hw.microarch.value.hbm_burst_granule_bytes)
     _assert_directional_ports(op, program)

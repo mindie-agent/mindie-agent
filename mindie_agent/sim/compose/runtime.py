@@ -44,24 +44,17 @@ from mindie_agent.sim.catalog.expert_slots import (
 from mindie_agent.sim.catalog.hardware_family import resolve_sku_host_dma_rates
 from mindie_agent.sim.feature_mechanisms import normalize_hw_family
 from mindie_agent.sim.ir.bindings import CacheDtypeBinding
+from mindie_agent.sim.ir.op_execution_contracts import SpSourceKind
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.checkpoint import (
-    CACHE_QUANT_PROVENANCES,
-    CACHE_QUANT_SCOPES,
-    CHECKPOINT_FORMATS,
-    CHECKPOINT_ORIGINS,
-    MODEL_SCOPES,
-    CacheQuantRule,
-    CheckpointProvenance,
-    CheckpointQuantMap,
-    LayerQuantException,
-    TensorPresenceDomain,
-    TensorQuantRule,
+from mindie_agent.sim.schema.case import (
+    Case,
+    SingleSpineContractReceipt,
+    SpineFieldOriginEntry,
+    SpineRequestedOptions,
 )
+from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.common import capture_keys as capture_keys
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json_pairs
 from mindie_agent.sim.schema.json_wire import (
     is_wire_null,
     plain_json_value,
@@ -72,6 +65,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_number,
 )
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import CacheRegionFormatSpec
 from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.parallel import (
     right_padded_sequence_parallel,
@@ -144,13 +138,6 @@ _peers = _ComposePeers()
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
-    from mindie_agent.sim.schema.checkpoint import (
-        CacheQuantProvenance,
-        CacheQuantScope,
-        CheckpointFormat,
-        CheckpointOrigin,
-        ModelScope,
-    )
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model_types import QuantSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -217,143 +204,8 @@ def _wire_pairs(value: JsonValue, label: str) -> Iterable[tuple[JsonValue, JsonV
         yield key, item
 
 
-def _declared_array(record: Mapping[str, JsonValue], key: str) -> Iterable[JsonValue]:
-    value = record.get(key, JsonNull.NULL)
-    return () if is_wire_null(value) or not value else wire_array(value, key)
-
-
-def _declared_indices(
-    record: Mapping[str, JsonValue], key: str, *, coerce: bool = False,
-) -> tuple[int, ...]:
-    return tuple(
-        wire_integer(value, key) if coerce or isinstance(value, int) else _invalid_index(value, key)
-        for value in _declared_array(record, key)
-    )
-
-
-def _invalid_index(value: JsonValue, key: str) -> int:
-    raise ModelingError(f"single_spine_checkpoint_invalid_{key}:{value!r}")
-
-
-def _layer_tags(record: Mapping[str, JsonValue], key: str) -> tuple[tuple[int, str], ...]:
-    value = record.get(key, JsonNull.NULL)
-    if is_wire_null(value) or not value:
-        return ()
-    return tuple((wire_integer(layer, key), str(tag)) for layer, tag in _wire_pairs(value, key))
-
-
 def _wire_text(value: JsonValue | None) -> str:
     return str(value or "") if value is not None and not is_wire_null(value) else ""
-
-
-def _checkpoint_format(value: JsonValue) -> TypeGuard[CheckpointFormat]:
-    return isinstance(value, str) and value in CHECKPOINT_FORMATS
-
-
-def _checkpoint_origin(value: JsonValue) -> TypeGuard[CheckpointOrigin]:
-    return isinstance(value, str) and value in CHECKPOINT_ORIGINS
-
-
-def _model_scope(value: JsonValue, error: str) -> ModelScope:
-    if _is_model_scope(value):
-        return value
-    raise ModelingError(f"{error}:{value!r}")
-
-
-def _is_model_scope(value: JsonValue) -> TypeGuard[ModelScope]:
-    return isinstance(value, str) and value in MODEL_SCOPES
-
-
-def _cache_origin(value: JsonValue) -> TypeGuard[CacheQuantProvenance]:
-    return isinstance(value, str) and value in CACHE_QUANT_PROVENANCES
-
-
-def _cache_scope(value: JsonValue) -> TypeGuard[CacheQuantScope]:
-    return isinstance(value, str) and value in CACHE_QUANT_SCOPES
-
-
-def _checkpoint_map_from_dict(raw: Mapping[str, JsonValue]) -> CheckpointQuantMap:
-    prov_raw = _optional_record(raw.get("provenance"), "provenance")
-    source_format = prov_raw["source_format"]
-    origin = prov_raw.get("origin", "verified_checkpoint_descriptor")
-    if not _checkpoint_format(source_format):
-        raise ModelingError(f"checkpoint_source_format_invalid:{source_format!r}")
-    if not _checkpoint_origin(origin):
-        raise ModelingError(f"checkpoint_origin_invalid:{origin!r}")
-    prov = CheckpointProvenance(
-        checkpoint_id=_wire_text(prov_raw.get("checkpoint_id")),
-        source_format=source_format,
-        origin=origin,
-        descriptor_path=_wire_text(prov_raw.get("descriptor_path")),
-        source_sha256=_wire_text(prov_raw.get("source_sha256")),
-        source_revision=_wire_text(prov_raw.get("source_revision")),
-    )
-    rules: list[TensorQuantRule] = []
-    for entry in _declared_array(raw, "rules"):
-        r = wire_mapping(entry, "single_spine_checkpoint_rule_invalid")
-        presence = r.get("presence")
-        symmetric = r.get("symmetric")
-        rules.append(TensorQuantRule(
-            pattern=str(r["pattern"]),
-            raw_tag=str(r["raw_tag"]),
-            presence=Slot.of(TensorPresenceDomain(
-                scope=_model_scope(presence["scope"], "tensor_presence_scope_invalid"),
-                layer_indices=_declared_indices(presence, "layer_indices"),
-                expert_indices=_declared_indices(presence, "expert_indices"),
-            )) if isinstance(presence, dict) else EMPTY_SLOT,
-            weight_dtype=_wire_text(r.get("weight_dtype")),
-            activation_dtype=_wire_text(r.get("activation_dtype")),
-            scale_dtype=_wire_text(r.get("scale_dtype")),
-            group_size=_declared_indices(r, "group_size", coerce=True),
-            symmetric=Slot.of(symmetric) if isinstance(symmetric, bool) else EMPTY_SLOT,
-        ))
-    exceptions = tuple(
-        LayerQuantException(
-            pattern=str(exc["pattern"]),
-            scope=_model_scope(exc["scope"], "layer_quant_exception_scope_invalid"),
-            layer_indices=_declared_indices(exc, "layer_indices"),
-            raw_tag=str(exc["raw_tag"]),
-            expert_indices=_declared_indices(exc, "expert_indices"),
-        )
-        for entry in _declared_array(raw, "layer_exceptions")
-        for exc in (wire_mapping(entry, "single_spine_checkpoint_exception_invalid"),)
-    )
-    cr = _optional_record(raw.get("cache_rule"), "cache_rule")
-    cache_origin = cr.get("provenance", "native")
-    cache_scope = cr.get("scope", "target")
-    if not _cache_origin(cache_origin):
-        raise ModelingError(f"cache_quant_provenance_invalid:{cache_origin!r}")
-    if not _cache_scope(cache_scope):
-        raise ModelingError(f"cache_quant_scope_invalid:{cache_scope!r}")
-    cache_rule = CacheQuantRule(
-        kv_tag=_wire_text(cr.get("kv_tag")),
-        index_tag=_wire_text(cr.get("index_tag")),
-        kv_scale_dtype=_wire_text(cr.get("kv_scale_dtype")),
-        index_scale_dtype=_wire_text(cr.get("index_scale_dtype")),
-        kv_offset_dtype=_wire_text(cr.get("kv_offset_dtype")),
-        layer_scoped_kv=_layer_tags(cr, "layer_scoped_kv"),
-        layer_scoped_index=_layer_tags(cr, "layer_scoped_index"),
-        provenance=cache_origin,
-        scope=cache_scope,
-        draft_layer_scoped_kv=_layer_tags(cr, "draft_layer_scoped_kv"),
-        draft_layer_scoped_index=_layer_tags(cr, "draft_layer_scoped_index"),
-    )
-    hf_pairs = tuple(
-        (str(key), freeze_json_pairs(value))
-        for row in _declared_array(raw, "hf_quant_config")
-        for key, value in (wire_array(row, "hf_quant_config"),)
-    )
-    return CheckpointQuantMap(
-        provenance=prov,
-        native_float_dtype=_wire_text(raw.get("native_float_dtype")),
-        model_quant_type=_wire_text(raw.get("model_quant_type")),
-        rules=tuple(rules),
-        layer_exceptions=exceptions,
-        auxiliary_buffers=tuple(str(x) for x in _declared_array(raw, "auxiliary_buffers")),
-        hf_quant_config=hf_pairs,
-        ignored_modules=tuple(str(x) for x in _declared_array(raw, "ignored_modules")),
-        cache_rule=cache_rule,
-    )
 
 
 def _encode_checkpoint_for_metadata(checkpoint_map: CheckpointQuantMap) -> JsonObject:
@@ -366,23 +218,6 @@ def _encode_checkpoint_for_metadata(checkpoint_map: CheckpointQuantMap) -> JsonO
         if curated.present and curated.value.digest() == digest:
             return {"ref": cid, "digest": digest}
     return {"payload": checkpoint_map.to_dict(), "digest": digest}
-
-
-def _rehydrate_checkpoint_from_metadata(encoded: Mapping[str, JsonValue]) -> CheckpointQuantMap:
-    from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
-
-    ref = _wire_text(encoded.get("ref"))
-    curated = lookup_curated_checkpoint(ref) if ref else EMPTY_SLOT
-    if curated.present:
-        checkpoint = curated.value
-    else:
-        payload = encoded.get("payload")
-        if not isinstance(payload, Mapping):
-            raise ModelingError("single_spine_checkpoint_payload_missing")
-        checkpoint = _checkpoint_map_from_dict(payload)
-    if checkpoint.digest() != encoded.get("digest"):
-        raise ModelingError("single_spine_checkpoint_digest_mismatch")
-    return checkpoint
 
 
 def register_composed_contracts(
@@ -433,9 +268,10 @@ def _declare_case_contract_inputs(case: Case) -> tuple[JsonObject, CheckpointQua
     from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
 
     runtime = case.runtime
-    role = declared_field(runtime.metadata, "deployment_role").value_or("colocated")
+    stack_ctx = runtime.stack_context
+    role = stack_ctx.deployment_role if stack_ctx.deployment_role else "colocated"
     domain = _peers.inputs.infer_workload_domain(case.model)
-    checkpoint_id = _wire_text(declared_field(case.model.metadata, "checkpoint_repo_id").value_or(JsonNull.NULL))
+    checkpoint_id = case.model.checkpoint_repo_id
     curated = lookup_curated_checkpoint(checkpoint_id) if checkpoint_id else EMPTY_SLOT
     if curated.present:
         checkpoint = curated.value
@@ -451,13 +287,38 @@ def _declare_case_contract_inputs(case: Case) -> tuple[JsonObject, CheckpointQua
         "enable_npugraph_ex": runtime.npugraph_ex_enabled,
     }
     return {
-        "stack_id": declared_field(runtime.metadata, "stack_id").value_or(JsonNull.NULL),
-        "stack_track": declared_field(runtime.metadata, "feature_track").value_or(JsonNull.NULL),
+        "stack_id": stack_ctx.stack_id if stack_ctx.stack_id else JsonNull.NULL,
+        "stack_track": stack_ctx.feature_track if stack_ctx.feature_track else JsonNull.NULL,
         "workload_domain": domain,
         "work_unit_kind": _peers.inputs.default_work_unit_for_domain(domain),
         "deployment_mode": role,
         "contract_inputs": {"eff_role": role, "requested_options": options},
     }, checkpoint
+
+
+def _receipt_to_spine_dict(receipt: SingleSpineContractReceipt) -> JsonObject:
+    origins_obj: JsonObject = {k: v for k, v in receipt.field_origins_dict().items()}
+    inputs: JsonObject = {
+        "eff_role": receipt.eff_role,
+        "eff_phase": receipt.eff_phase,
+        "norm_role": receipt.norm_role,
+        "canonical_track": receipt.canonical_track,
+        "prompt_tokens": receipt.prompt_tokens.value if receipt.prompt_tokens.present else JsonNull.NULL,
+        "concurrency": receipt.concurrency.value if receipt.concurrency.present else JsonNull.NULL,
+        "mtp_tokens": receipt.mtp_tokens,
+        "require_scenario": receipt.require_scenario,
+        "requested_options": receipt.requested_options_dict(),
+        "field_origins": origins_obj,
+    }
+    return {
+        "stack_id": receipt.stack_id,
+        "stack_track": receipt.stack_track,
+        "workload_domain": receipt.workload_domain,
+        "work_unit_kind": receipt.work_unit_kind,
+        "deployment_mode": receipt.deployment_mode,
+        "deployment_mode_origin": receipt.deployment_mode_origin,
+        "contract_inputs": inputs,
+    }
 
 
 def resolve_case_contracts(
@@ -471,20 +332,29 @@ def resolve_case_contracts(
     deployment_mode_origin: DeploymentModeOrigin = "api_argument",
 ) -> tuple[ScenarioContract | None, RuntimeQuantPlan, StackLoweringPlan]:
     """Single authoritative publisher rehydrating ``(ScenarioContract, RuntimeQuantPlan, StackLoweringPlan)``."""
+    from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
 
     parsed = _peers.decode_case(case_or_dict) if isinstance(case_or_dict, Mapping) else case_or_dict
-    persisted = declared_field(parsed.runtime.metadata, "single_spine").value_or(JsonNull.NULL)
-    if is_wire_null(persisted):
-        single_spine, checkpoint_map = _declare_case_contract_inputs(parsed)
-    else:
-        inputs = persisted.get("contract_inputs") if isinstance(persisted, dict) else None
-        if not isinstance(inputs, Mapping):
+    if parsed.runtime.spine_contract.present:
+        receipt = parsed.runtime.spine_contract.value
+        if not receipt.has_contract_inputs:
             raise ModelingError("single_spine_contract_inputs_missing")
-        single_spine = wire_mapping(persisted, "single_spine_invalid")
-        ckpt_encoded = inputs.get("checkpoint")
-        if not isinstance(ckpt_encoded, Mapping):
+        if receipt.checkpoint.present:
+            checkpoint_map = receipt.checkpoint.value
+            if receipt.checkpoint_digest and checkpoint_map.digest() != receipt.checkpoint_digest:
+                raise ModelingError("single_spine_checkpoint_digest_mismatch")
+        elif receipt.checkpoint_ref:
+            curated = lookup_curated_checkpoint(receipt.checkpoint_ref)
+            if not curated.present:
+                raise ModelingError("single_spine_checkpoint_payload_missing")
+            checkpoint_map = curated.value
+            if receipt.checkpoint_digest and checkpoint_map.digest() != receipt.checkpoint_digest:
+                raise ModelingError("single_spine_checkpoint_digest_mismatch")
+        else:
             raise ModelingError("single_spine_checkpoint_inputs_missing")
-        checkpoint_map = _rehydrate_checkpoint_from_metadata(ckpt_encoded)
+        single_spine = _receipt_to_spine_dict(receipt)
+    else:
+        single_spine, checkpoint_map = _declare_case_contract_inputs(parsed)
 
     requested_stack = stack_id.strip() if stack_id is not None else ""
     stored_stack = _wire_text(single_spine.get("stack_id")).strip()
@@ -635,9 +505,9 @@ def _bind_case_contracts(
         cap.supported_tracks, stack_id=stack_id, tier=tier, stored=stored_track,
         default_track=default_track.value if default_track.present else None,
     )
-    deployment_role = declared_field(parsed.runtime.metadata, "deployment_role").value_or(JsonNull.NULL)
+    deployment_role = parsed.runtime.stack_context.deployment_role
     eff_role = (
-        _wire_text(deployment_role) or _wire_text(inputs.get("eff_role"))
+        deployment_role or _wire_text(inputs.get("eff_role"))
         or _wire_text(project_json(single_spine.get("deployment_mode"))) or "colocated"
     )
     eff_phase = (phase or _wire_text(inputs.get("eff_phase")) or "decode").strip().lower()
@@ -724,11 +594,11 @@ def bind_prefill_cache_store(case: Case, abi: CacheDtypeBinding) -> Case:
     """Bind a split producer's local KV store independently of its wire format."""
     if not abi.prefill_kv_handoff_dtype.present:
         return case
-    fields = {key: value for key, value in case.model.metadata}
-    formats = _optional_record(fields.get("cache_representations"), "cache_representations_invalid")
-    formats["gqa_kv:prefill"] = {"dtype": abi.main_kv_dtype.value}
-    fields["cache_representations"] = formats
-    return replace(case, model=replace(case.model, metadata=tuple(fields.items())))
+    dtype_val = abi.main_kv_dtype.value
+    updated_policy = case.model.cache_policy.with_region(
+        CacheRegionFormatSpec(region_key="gqa_kv:prefill", dtype=dtype_val),
+    )
+    return replace(case, model=replace(case.model, cache_policy=updated_policy))
 
 
 def _apply_capture_bucket_rule_to_runtime_dict(
@@ -834,6 +704,89 @@ def sync_case_lowerings_from_plan(case_dict: _CaseRecord, lowering_plan: StackLo
         _apply_capture_bucket_rule_to_runtime_dict(rt, fields, cap_rule.value)
         _sync_execution_policy(rt, fields, raw_eager=lowering_plan.track == "eager")
     rt["metadata"] = fields
+
+
+def build_single_spine_receipt(
+    *,
+    stack_id: str,
+    stack_track: str,
+    workload_domain: str,
+    work_unit_kind: str,
+    deployment_mode: str,
+    deployment_mode_origin: str,
+    checkpoint_map: CheckpointQuantMap,
+    quant_plan: RuntimeQuantPlan,
+    lowering_plan: StackLoweringPlan,
+    scenario_contract: ScenarioContract | None = None,
+    contract_inputs: Mapping[str, _CaseValue] | None = None,
+) -> SingleSpineContractReceipt:
+    """Build a strongly-typed ``SingleSpineContractReceipt`` without raw metadata dicts."""
+    eff_role = ""
+    eff_phase = ""
+    norm_role = ""
+    canonical_track = ""
+    prompt_tokens: Slot[int] = EMPTY_SLOT
+    concurrency: Slot[int] = EMPTY_SLOT
+    mtp_tokens = 0
+    require_scenario = False
+    req_opts = SpineRequestedOptions()
+    origins: tuple[SpineFieldOriginEntry, ...] = ()
+    if contract_inputs is not None:
+        raw_inputs = wire_mapping(project_json(contract_inputs), "single_spine_contract_inputs_invalid")
+        eff_role = _wire_text(raw_inputs["eff_role"]) if "eff_role" in raw_inputs else ""
+        eff_phase = _wire_text(raw_inputs["eff_phase"]) if "eff_phase" in raw_inputs else ""
+        norm_role = _wire_text(raw_inputs["norm_role"]) if "norm_role" in raw_inputs else ""
+        canonical_track = _wire_text(raw_inputs["canonical_track"]) if "canonical_track" in raw_inputs else ""
+        if "prompt_tokens" in raw_inputs and not is_wire_null(raw_inputs["prompt_tokens"]):
+            prompt_tokens = Slot.of(wire_integer(raw_inputs["prompt_tokens"], "prompt_tokens"))
+        if "concurrency" in raw_inputs and not is_wire_null(raw_inputs["concurrency"]):
+            concurrency = Slot.of(wire_integer(raw_inputs["concurrency"], "concurrency"))
+        if "mtp_tokens" in raw_inputs and not is_wire_null(raw_inputs["mtp_tokens"]):
+            mtp_tokens = wire_integer(raw_inputs["mtp_tokens"], "mtp_tokens")
+        if "require_scenario" in raw_inputs and not is_wire_null(raw_inputs["require_scenario"]):
+            require_scenario = bool(raw_inputs["require_scenario"])
+        if "requested_options" in raw_inputs and isinstance(raw_inputs["requested_options"], Mapping):
+            req_opts = SpineRequestedOptions.from_mapping(raw_inputs["requested_options"])
+        if "field_origins" in raw_inputs and isinstance(raw_inputs["field_origins"], Mapping):
+            origins = tuple(
+                SpineFieldOriginEntry(field_name=k, origin=_wire_text(raw_inputs["field_origins"][k]))
+                for k in sorted(raw_inputs["field_origins"])
+            )
+    return SingleSpineContractReceipt(
+        stack_id=stack_id,
+        stack_track=stack_track,
+        workload_domain=workload_domain,
+        work_unit_kind=work_unit_kind,
+        deployment_mode=deployment_mode,
+        deployment_mode_origin=deployment_mode_origin,
+        checkpoint_id=checkpoint_map.checkpoint_id,
+        checkpoint_digest=checkpoint_map.digest(),
+        checkpoint_format=checkpoint_map.source_format,
+        checkpoint_origin=checkpoint_map.provenance.origin,
+        quant_plan_digest=quant_plan.plan_digest,
+        quant_provenance=quant_plan.provenance,
+        kv_cache_abi_count=len(quant_plan.kv_cache_abi),
+        index_cache_abi_count=len(quant_plan.index_cache_abi),
+        recurrent_state_abi_count=len(quant_plan.recurrent_state_abi),
+        prepared_weights=tuple(item.allocation_id for item in quant_plan.prepared_weights),
+        packed_groups_count=len(quant_plan.packed_groups),
+        lowering_plan_digest=lowering_plan.plan_digest,
+        allowed_rewrite_tracks=tuple(lowering_plan.allowed_rewrite_tracks),
+        recipe_bindings_count=len(lowering_plan.recipe_bindings),
+        scenario_contract_digest=scenario_contract.digest() if scenario_contract is not None else "",
+        has_contract_inputs=contract_inputs is not None,
+        checkpoint=Slot.of(checkpoint_map),
+        eff_role=eff_role,
+        eff_phase=eff_phase,
+        norm_role=norm_role,
+        canonical_track=canonical_track,
+        prompt_tokens=prompt_tokens,
+        concurrency=concurrency,
+        mtp_tokens=mtp_tokens,
+        require_scenario=require_scenario,
+        requested_options=req_opts,
+        field_origins=origins,
+    )
 
 
 def summarize_single_spine_metadata(
@@ -985,58 +938,75 @@ def _supports_sequence_parallel(
 def rebind_sequence_parallel(case: Case, parallel: ParallelSpec) -> Case:
     """Bind sequence parallelism to the candidate while retaining caller intent."""
     runtime = case.runtime
-    execution = declared_field(runtime.metadata, "execution_policy").value_or(JsonNull.NULL)
-    policy = _optional_record(execution, "execution_policy_invalid")
-    source = policy.get("sp_source", JsonNull.NULL)
+    exec_policy_slot = runtime.execution_overrides.execution_policy
+    source_slot = exec_policy_slot.value.sp_source if exec_policy_slot.present else EMPTY_SLOT
+    source: SpSourceKind | JsonNull = (
+        source_slot.value if source_slot.present else JsonNull.NULL
+    )
     kernels = dict(runtime.kernels)
-    was_enabled = bool(kernels.get("sequence_parallel"))
+    was_enabled = bool(kernels["sequence_parallel"]) if "sequence_parallel" in kernels else False
     enabled = was_enabled
-    flags = _optional_record(policy.get("tutorial_flags_applied"), "tutorial_flags_applied_invalid")
-    flashcomm = source == "explicit" and flags.get("enable_flashcomm1") is True
+    flashcomm_flag = (
+        exec_policy_slot.present
+        and exec_policy_slot.value.enable_flashcomm1.present
+        and exec_policy_slot.value.enable_flashcomm1.value is True
+    )
+    flashcomm = source == "explicit" and flashcomm_flag
     tp, ep, pp, pcp = parallel.tp, parallel.ep, parallel.pp, parallel.pcp
     if is_wire_null(source) or source in ("explicit", "structural"):
         if flashcomm:
-            enabled = tp > 1 and (was_enabled or (
-                runtime.parallel.tp == 1 and "sp" not in _sequence_parallel_options(runtime.metadata)
-            ))
+            has_sp = (
+                runtime.spine_contract.present
+                and runtime.spine_contract.value.requested_options.sp.present
+            )
+            enabled = tp > 1 and (was_enabled or (runtime.parallel.tp == 1 and not has_sp))
         if enabled:
             _sequence_parallel_topology(case.model, tp=tp, ep=ep, pp=pp, pcp=pcp)
         if enabled == was_enabled:
             return case
     else:
-        profile = declared_field(runtime.metadata, "va_profile").value_or(JsonNull.NULL)
+        stack_ctx = runtime.stack_context
+        profile_stub: _CaseRecord = {}
+        if stack_ctx.va_profile_sp.present:
+            profile_stub["sp"] = stack_ctx.va_profile_sp.value
         enabled = (
-            source in ("default", "production") and isinstance(profile, dict)
-            and _supports_sequence_parallel(case.model, profile, tp=tp, ep=ep, pp=pp, pcp=pcp, notes=[])
+            source in ("default", "production")
+            and stack_ctx.va_profile_present
+            and _supports_sequence_parallel(case.model, profile_stub, tp=tp, ep=ep, pp=pp, pcp=pcp, notes=[])
         )
     if enabled:
         kernels["sequence_parallel"] = dict(right_padded_sequence_parallel())
     else:
         kernels.pop("sequence_parallel", None)
-    fields = {key: value for key, value in runtime.metadata}
-    policy["sp"] = fields["sp"] = enabled
-    policy["sp_source"] = ("production" if enabled else "default") if source in ("default", "production") else source
-    fields["execution_policy"] = policy
-    spine = dict(wire_mapping(fields["single_spine"], "single_spine_invalid"))
-    inputs = dict(wire_mapping(spine["contract_inputs"], "single_spine_contract_inputs_missing"))
-    options = dict(wire_mapping(inputs["requested_options"], "stack_requested_options"))
-    if flashcomm and tp == 1:
-        options.pop("sp", None)
-    else:
-        options["sp"] = enabled
-    inputs["requested_options"] = options
-    spine["contract_inputs"] = inputs
-    fields["single_spine"] = spine
-    return replace(case, runtime=replace(runtime, kernels=kernels, metadata=tuple(fields.items())))
-
-
-def _sequence_parallel_options(metadata: tuple[tuple[str, JsonValue], ...]) -> JsonObject:
-    spine = declared_field(metadata, "single_spine").value_or(JsonNull.NULL)
-    if is_wire_null(spine):
-        return {}
-    inputs = wire_mapping(wire_mapping(spine, "single_spine_invalid")["contract_inputs"],
-                          "single_spine_contract_inputs_missing")
-    return wire_mapping(inputs["requested_options"], "stack_requested_options")
+    new_source: SpSourceKind | JsonNull = (
+        ("production" if enabled else "default") if source in ("default", "production") else source
+    )
+    updated_exec = runtime.execution_overrides
+    if exec_policy_slot.present:
+        updated_exec = replace(
+            updated_exec,
+            execution_policy=Slot.of(replace(
+                exec_policy_slot.value,
+                sp=Slot.of(enabled),
+                sp_source=Slot.of(new_source) if isinstance(new_source, str) else EMPTY_SLOT,
+            )),
+        )
+    updated_sharding = replace(runtime.sharding_overrides, sp_enabled=Slot.of(enabled))
+    updated_spine = runtime.spine_contract
+    if updated_spine.present:
+        next_sp: Slot[bool] = EMPTY_SLOT if (flashcomm and tp == 1) else Slot.of(enabled)
+        updated_spine = Slot.of(replace(
+            updated_spine.value,
+            requested_options=replace(updated_spine.value.requested_options, sp=next_sp),
+        ))
+    updated_runtime = replace(
+        runtime,
+        kernels=kernels,
+        execution_overrides=updated_exec,
+        sharding_overrides=updated_sharding,
+        spine_contract=updated_spine,
+    )
+    return replace(case, runtime=updated_runtime)
 
 
 def filter_fp4_norm_quant_domain(
@@ -1234,8 +1204,11 @@ def _build_speculative_policy(
     mtp = aux.value.mtp if aux.present else EMPTY_SLOT
     draft = mtp if mtp.present else dspark
     is_synth = draft.present and draft.value.is_synthetic
-    method = declared_field(resolved_opts.effective_mechanisms, "spec_method")
-    raw_method = _wire_text(project_json(method.value)) if method.present else ""
+    raw_method = ""
+    for mech_key, mech_val in reversed(resolved_opts.effective_mechanisms):
+        if mech_key == "spec_method":
+            raw_method = _wire_text(project_json(mech_val))
+            break
     raw_method = raw_method.strip().lower()
     canon_method = canonical_speculative_method(raw_method) if raw_method else ""
     if is_synth:

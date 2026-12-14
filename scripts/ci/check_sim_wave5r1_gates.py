@@ -46,10 +46,9 @@ MCP = "mindie_agent/mcp/"
 EVALUATOR = SIM + "hub/evaluator.py"
 PHYSICAL_PLAN = SIM + "ir/physical_plan.py"
 SPINE = SIM + "hub/spine.py"
-ORACLE = SIM + "rewrite/oracle.py"
 SURFACES = (SIM + "export/xlsx_summary.py", SIM + "public/reporting.py")
-SURFACE_DIRS = (*(SIM + part + "/" for part in ("cli", "public", "export", "optimization")), MCP)
-PURE_DIRS = tuple(SIM + part + "/" for part in ("ir", "hub", "rewrite", "prediction"))
+SURFACE_DIRS = (*(SIM + part + "/" for part in ("cli", "public", "export", "modeling")), MCP)
+PURE_DIRS = tuple(SIM + part + "/" for part in ("ir", "hub", "modeling", "prediction"))
 REPLAY_METADATA = frozenset({"_PROJECTIONS", "plan_projection_metadata"})
 RECEIPTS = frozenset({"EvaluatedOriginReceipt", "VerifiedLogicalProgram"})
 SEALS = frozenset({"plan_sha256", "physical_plan_sha256", "receipt_sha256"})
@@ -93,29 +92,70 @@ class Source:
         self.path = path
         self.tree = tree
         markers = (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop)
-        self.nodes = [node for node in ast.walk(tree) if not isinstance(node, markers)]
-        self.parents = {
-            child: node for node in self.nodes for child in ast.iter_child_nodes(node) if not isinstance(child, markers)
-        }
-        self.owners = {tree: tree}
-        for node in self.nodes[1:]:
-            parent = self.parents[node]
-            self.owners[node] = parent if isinstance(parent, (*FUNCTION, ast.ClassDef, ast.Lambda)) else self.owners[parent]
+        scope_types = (*FUNCTION, ast.ClassDef, ast.Lambda)
+        nodes: list[ast.AST] = [tree]
+        parents: dict[ast.AST, ast.AST] = {}
+        owners: dict[ast.AST, ast.AST] = {tree: tree}
+        calls: list[ast.Call] = []
+        imports: list[ast.AST] = []
+        globals_by_scope: dict[ast.AST, set[str]] = defaultdict(set)
+        assigns: list[tuple[ast.AST, ast.AST]] = []
+        func_nodes: list[tuple[ast.AST, ast.AST]] = []
+        stack: list[tuple[ast.AST, ast.AST]] = [(tree, tree)]
+        while stack:
+            node, owner = stack.pop()
+            child_owner = node if isinstance(node, scope_types) else owner
+            for field in node._fields:
+                val = getattr(node, field, None)
+                if isinstance(val, ast.AST):
+                    if not isinstance(val, markers):
+                        nodes.append(val)
+                        parents[val] = node
+                        owners[val] = child_owner
+                        stack.append((val, child_owner))
+                        if isinstance(val, ast.Call):
+                            calls.append(val)
+                        elif isinstance(val, (ast.Import, ast.ImportFrom)):
+                            imports.append(val)
+                        elif isinstance(val, ast.Global):
+                            globals_by_scope[child_owner].update(val.names)
+                        elif isinstance(val, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                            assigns.append((val, child_owner))
+                        elif isinstance(val, (*FUNCTION, ast.Lambda)):
+                            func_nodes.append((val, child_owner))
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast.AST) and not isinstance(item, markers):
+                            nodes.append(item)
+                            parents[item] = node
+                            owners[item] = child_owner
+                            stack.append((item, child_owner))
+                            if isinstance(item, ast.Call):
+                                calls.append(item)
+                            elif isinstance(item, (ast.Import, ast.ImportFrom)):
+                                imports.append(item)
+                            elif isinstance(item, ast.Global):
+                                globals_by_scope[child_owner].update(item.names)
+                            elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                                assigns.append((item, child_owner))
+                            elif isinstance(item, (*FUNCTION, ast.Lambda)):
+                                func_nodes.append((item, child_owner))
+        self.nodes = nodes
+        self.parents = parents
+        self.owners = owners
+        self.call_nodes = tuple(calls)
         module = module_name(Path(path), Path("."))
         package = module if path.endswith("/__init__.py") else module.rpartition(".")[0]
-        self.aliases = import_names(self.nodes, package)
+        self.aliases = import_names(imports, package)
         self.bindings = defaultdict(list)
-        self.globals = defaultdict(set)
-        for node in self.nodes:
-            if isinstance(node, ast.Global):
-                self.globals[self.owners[node]].update(node.names)
-        for node in self.nodes:
-            scope = self.owners[node]
+        self.globals = globals_by_scope
+        for node, scope in func_nodes:
             if isinstance(node, (*FUNCTION, ast.Lambda)):
                 for arg in parameters(node):
                     self.bindings[node, arg.arg].append(arg.annotation)
                 if isinstance(node, FUNCTION):
                     self.bindings[scope, node.name].append(node.returns)
+        for node, scope in assigns:
             targets, value = assigned(node)
             for target in targets:
                 name = dotted(target)
@@ -311,7 +351,7 @@ def purity(source: Source):
 
 
 def single_receipt(source: Source):
-    calls = tuple(node for node in source.nodes if isinstance(node, ast.Call))
+    calls = source.call_nodes
     check_constructor = source.path != EVALUATOR and source.path.startswith((SIM, MCP))
     if source.path in SURFACES and not any(source.calls(node, "verify_surface_projection") for node in calls):
         yield source.issue(SINGLE_RECEIPT, source.tree, "missing verify_surface_projection call")
@@ -326,14 +366,7 @@ def single_receipt(source: Source):
             )
         ):
             yield source.issue(SINGLE_RECEIPT, node, "replacement of receipt evidence or a sealed digest")
-        if source.calls(node, "_report") and (
-            source.path.startswith(SIM + "optimization/") or (
-                source.path == ORACLE and any(
-                    isinstance(parent, FUNCTION) and parent.name == "finalize_plan"
-                    for parent in ancestors(source, node)
-                )
-            )
-        ):
+        if source.calls(node, "_report") and source.path.startswith(SIM + "modeling/"):
             yield source.issue(SINGLE_RECEIPT, node, "parallel pricing through _report")
 
 
@@ -349,8 +382,8 @@ def check_source(path: str, tree: ast.Module):
     yield from purity(source)
     yield from single_receipt(source)
     if path.startswith(SIM):
-        for node in source.nodes:
-            if isinstance(node, ast.Call) and source.calls(node, "field", "dataclasses") and any(
+        for node in source.call_nodes:
+            if source.calls(node, "field", "dataclasses") and any(
                 item.arg == "compare" and not (isinstance(item.value, ast.Constant) and item.value.value is True)
                 for item in node.keywords
             ):

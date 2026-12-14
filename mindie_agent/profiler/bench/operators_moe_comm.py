@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from itertools import accumulate
 from typing import Any
 
 from mindie_agent.profiler.sources import _dfx_trace
@@ -600,7 +601,106 @@ def _expert_counts(case: Mapping[str, Any], m: int, experts: int) -> tuple[list[
     else:
         q, rem = divmod(m, experts)
         counts = [q + (1 if i < rem else 0) for i in range(experts)]
-    return counts, [sum(counts[: i + 1]) for i in range(len(counts))]
+    return counts, list(accumulate(counts))
+
+
+_MX_E4M3_ACTIVATIONS = frozenset({"mxfp8", "fp8", "fp8_e4m3", "float8_e4m3fn"})
+_FRACTAL_NZ_C0_16 = 50
+_E4M3_ONE = 0x38
+_E2M1_PACKED_ONES = 0x22
+_E8M0_ONE = 0x7F
+
+
+def _mixed_mx_grouped_matmul(case: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    """Distinguish W4A8 MX from the symmetric W4A4 builder before allocating tensors."""
+    dtype, weight = _case_dtype_and_wfmt(case, context)
+    dtypes = _case_dtypes_map(case, context)
+    activation = str(dtypes.get("input") or dtype).strip().lower()
+    if weight != "mxfp4" and dtype != "mxfp4":
+        return False
+    if activation == "mxfp4" and dtype == "mxfp4" and weight in {"", "mxfp4"}:
+        return False
+    if activation not in _MX_E4M3_ACTIVATIONS or dtype not in _MX_E4M3_ACTIVATIONS or weight != "mxfp4":
+        raise ProfilerUsageError("bench_mxfp4_gmm_input: specify E4M3 activations and MXFP4 weights")
+    layouts = case.get("layouts")
+    layout = layouts["weight"] if isinstance(layouts, Mapping) and "weight" in layouts else case.get("layout")
+    if (str(layout).upper() != "FRACTAL_NZ"
+            or ("format_code" in case and case["format_code"] != OP_CFG["nz_format_code"])):
+        raise ProfilerUsageError("bench_mxfp4_gmm_layout: W4A8 requires FRACTAL_NZ weights")
+    output = case["output_dtype"] if "output_dtype" in case else dtypes.get("output")
+    if str(output).lower() not in {"bf16", BFLOAT16}:
+        raise ProfilerUsageError("bench_mxfp4_gmm_output: W4A8 replay requires BF16")
+    shape = shape_of(case)
+    k = dim_int(shape, "k")
+    if _mx_aligned_k(k) != k:
+        raise ProfilerUsageError("bench_mxfp4_gmm_k: K must contain complete MX scale pairs")
+    groups = case.get("group_list")
+    kind = case.get("group_list_type")
+    if (not isinstance(groups, (tuple, list)) or not groups
+            or any(type(v) is not int for v in groups) or type(kind) is not int or kind not in (0, 1)
+            or ("e" in shape and dim_int(shape, "e") != len(groups))):
+        raise ProfilerUsageError("bench_mxfp4_gmm_groups: provide counts or prefix sums for every expert")
+    return True
+
+
+def _build_mixed_mx_grouped_matmul(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any], op: Callable[..., Any],
+    *, m: int, n: int, k: int, experts: int, group_list: Any, group_list_type: int,
+) -> Callable[[], Any]:
+    """FP8 activations, two E2M1 weights per byte and E8M0 block scales."""
+    device = device_of(context)
+    fp8 = resolve_case_dtype(torch, {"dtype": "fp8_e4m3"})
+    fp4 = _require_mx_dtype(torch, case, context, "float4_e2m1fn_x2", grouped=True)
+    e8m0 = _require_mx_dtype(torch, case, context, "float8_e8m0fnu", grouped=True)
+    if not hasattr(torch, "float8_e8m0fnu"):
+        raise ProfilerUsageError("bench_mxfp4_gmm_scale: torch.float8_e8m0fnu is required")
+    packed = k // int(OP_CFG["mxfp4_pack_divisor"])
+    pair = int(OP_CFG["mx_scale_pair_size"])
+    pairs = k // (int(OP_CFG["mx_group_size"]) * pair)
+    weight_bytes = experts * n * packed
+    slots = cold_ring_slot_count(
+        case, context, m * k + weight_bytes + (m + experts * n) * pairs * pair + m * n * element_bytes(BFLOAT16),
+    )
+
+    def buffers(dims: tuple[int, ...], value: int) -> list[Any]:
+        items = slice_ring_tensors(
+            torch, context, num_slots=slots, dims=dims, dtype=torch.uint8, dtype_name=UINT8, device=device,
+        )
+        return [item.fill_(value) for item in items]
+
+    # Byte 1 is not unity in any of these formats. Unit operands give a checkable BF16 sum of K.
+    x = [t.view(fp8) for t in buffers((m, k), _E4M3_ONE)]
+    charge_alloc_bytes(context, slots * weight_bytes, reason="packed MXFP4 NZ weights")
+    # A5 reports C0_16 for this packed byte carrier even when the requested format is generic NZ.
+    weights = [
+        cast_weight_nz(
+            torch, t, context, case=case, builder="grouped_matmul", customize_dtype=fp8,
+            input_dtype=fp4, nz_variants=(_FRACTAL_NZ_C0_16,),
+        ).transpose(1, 2)
+        for t in buffers((experts, n, packed), _E2M1_PACKED_ONES)
+    ]
+    w_scale = [t.view(torch.float8_e8m0fnu).transpose(1, 2)
+               for t in buffers((experts, n, pairs, pair), _E8M0_ONE)]
+    x_scale = buffers((m, pairs, pair), _E8M0_ONE)
+    record_actual_shape(
+        context, m=m, n=n, k=k, e=experts, matrix_groups=experts, dtype="fp8_e4m3",
+        weight_dtype="mxfp4", layout="FRACTAL_NZ", output_dtype=BFLOAT16, group_list_type=group_list_type,
+    )
+
+    def step(s: int) -> Any:
+        lhs = upstream_2d_input(context, x[s], (m, k), dtype=fp8, error="bench_grouped_matmul_input_mismatch")
+        return op(
+            [lhs], [weights[s]], bias=None, scale=None, antiquant_scale=[w_scale[s]], per_token_scale=[x_scale[s]],
+            group_list=group_list, split_item=2, group_type=0, group_list_type=group_list_type,
+            output_dtype=torch.bfloat16, per_token_scale_dtype=e8m0, x_dtype=fp8, weight_dtype=fp4,
+        )
+
+    return wrap_ring_step(
+        slots, step, retain_outputs=True,
+        operands=lambda s: {"x": x[s], "weight": weights[s], "antiquant_scale": w_scale[s],
+                            "per_token_scale": x_scale[s], "group_list": group_list},
+    )
+
 
 def _build_a5_fp_grouped_matmul(
     torch: Any,
@@ -895,17 +995,24 @@ def _build_w4_grouped_matmul(
 
 def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
     raw_dt = require_declared_dtype(case).lower()
-    op = require_kernel(torch, case, context, ("npu_grouped_matmul",),
-                        builder="grouped_matmul", upstream_abi="aclnnGroupedMatmulV5")
+    mixed_mx = _mixed_mx_grouped_matmul(case, context)
     shape, device = shape_of(case), device_of(context)
     m, n, k = dim_int(shape, "m"), dim_int(shape, "n"), dim_int(shape, "k")
     raw_gl = list(case.get("group_list") or ())
     experts = max(1, len(raw_gl) if raw_gl else dim_int(shape, "e", 1))
     counts, cumulative = _expert_counts(case, m, experts)
+    op = require_kernel(torch, case, context, ("npu_grouped_matmul",),
+                        builder="grouped_matmul", upstream_abi="aclnnGroupedMatmulV5")
     experts = len(counts)
     group_list_type = int(case.get("group_list_type", 1))
     gl_vals = cumulative if group_list_type == 0 else counts
     group_list = device_values(torch, gl_vals, dtype=resolve_case_dtype(torch, {"dtype": INT64}), device=device)
+    if mixed_mx:
+        record_actual_shape(context, active_experts=sum(v > 0 for v in counts), max_tokens_per_expert=max(counts))
+        return _build_mixed_mx_grouped_matmul(
+            torch, case, context, op, m=m, n=n, k=k, experts=experts,
+            group_list=group_list, group_list_type=group_list_type,
+        )
     is_mxfp4 = _is_mxfp4(case, context)
     is_mxfp8 = _is_mxfp8(case, context)
     is_fp8 = raw_dt in {"fp8", "fp8_e4m3", "float8_e4m3fn", "fp8_e5m2", "float8_e5m2"}

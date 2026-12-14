@@ -1486,17 +1486,15 @@ def _canonical_result(
 
 
 def _materialize_sim_ops(ops: Sequence[Any]) -> tuple[Any, ...]:
-    'Convert standalone profiler ``NativeOpSpec`` rows to ``mindie_agent.sim.public.OpSpec``.'
+    """Convert standalone profiler ``NativeOpSpec`` rows to SSA ``LogicalOpNode`` records."""
     from . import require_sim_export_services
 
-    OpSpec = require_sim_export_services().op_spec()
+    logical_op_factory = require_sim_export_services().op_spec()
     materialized: list[Any] = []
     for item in ops:
-        if isinstance(item, OpSpec):
-            materialized.append(item)
-        elif isinstance(item, NativeOpSpec):
+        if isinstance(item, NativeOpSpec):
             materialized.append(
-                OpSpec(
+                logical_op_factory(
                     op_id=item.op_id,
                     family=item.family,
                     phase=item.phase,

@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""CI gate tests for MindIE-Sim AST ratchet governance rules (AG021-INH, AG022..AG025)."""
+"""CI gate tests for MindIE-Sim AST ratchet governance rules (AG021-INH, AG022..AG027)."""
 
 from __future__ import annotations
 
@@ -30,11 +30,21 @@ from scripts.ci.sim._arch_governance_ratchet import (
     AG025_MAX_BY_FILE,
     AG025_MAX_OPSPEC_CALLS_TOTAL,
     AG025_MAX_PARALLEL_SHAPE_TOTAL,
+    AG026_MAX_BY_FILE,
+    AG026_MAX_TOTAL,
+    AG027_MAX_BY_FILE,
+    AG027_MAX_OP_ID_STRING_MATCH,
+    AG027_MAX_OP_ID_STRING_MATCH_BY_FILE,
+    AG027_MAX_TOTAL,
+    HUB_ABI_SOFT_MAX_MODULES,
+    HUB_LOWERING_SOFT_MAX_MODULES,
     RULE_AG021,
     RULE_AG022,
     RULE_AG023,
     RULE_AG024,
     RULE_AG025,
+    RULE_AG026,
+    RULE_AG027,
     RatchetCeilings,
     check_ratchet_gates,
     main,
@@ -68,22 +78,30 @@ def test_real_repo_ratchet_gates_zero_violations_and_exact_baselines() -> None:
     assert measured["AG022"]["by_file"] == dict(AG022_MAX_BY_FILE) == {}
     assert measured["AG023"]["total"] == AG023_MAX_TOTAL == 0
     assert measured["AG023"]["by_file"] == dict(AG023_MAX_BY_FILE) == {}
-    assert measured["AG024"]["total"] == AG024_MAX_TOTAL == 59
-    assert measured["AG024"]["by_file"] == dict(AG024_MAX_BY_FILE)
-    assert measured["AG025"]["parallel_shape_total"] == AG025_MAX_PARALLEL_SHAPE_TOTAL == 228
-    assert measured["AG025"]["opspec_calls_total"] == AG025_MAX_OPSPEC_CALLS_TOTAL == 33
-    assert measured["AG025"]["by_file"] == dict(AG025_MAX_BY_FILE)
+    assert measured["AG024"]["total"] == AG024_MAX_TOTAL == 0
+    assert measured["AG024"]["by_file"] == dict(AG024_MAX_BY_FILE) == {}
+    assert measured["AG025"]["parallel_shape_total"] == AG025_MAX_PARALLEL_SHAPE_TOTAL == 0
+    assert measured["AG025"]["opspec_calls_total"] == AG025_MAX_OPSPEC_CALLS_TOTAL == 0
+    assert measured["AG025"]["by_file"] == dict(AG025_MAX_BY_FILE) == {}
+    assert measured["AG026"]["total"] == AG026_MAX_TOTAL == 0
+    assert measured["AG026"]["by_file"] == dict(AG026_MAX_BY_FILE) == {}
+    assert measured["AG027"]["total"] == AG027_MAX_TOTAL == 0
+    assert measured["AG027"]["by_file"] == dict(AG027_MAX_BY_FILE) == {}
+    assert measured["AG027"]["op_id_string_match_total"] == AG027_MAX_OP_ID_STRING_MATCH == 61
+    assert measured["AG027"]["op_id_string_match_by_file"] == dict(AG027_MAX_OP_ID_STRING_MATCH_BY_FILE)
+    assert sum(AG027_MAX_OP_ID_STRING_MATCH_BY_FILE.values()) == AG027_MAX_OP_ID_STRING_MATCH
+    assert 0 < measured["AG027"]["hub_abi"]["modules"] <= HUB_ABI_SOFT_MAX_MODULES
+    assert 0 < measured["AG027"]["hub_lowering"]["modules"] <= HUB_LOWERING_SOFT_MAX_MODULES
 
-    zero_violations = check_ratchet_gates(REPO_ROOT, ceilings=RatchetCeilings.zero())
-    expected_total = (
-        AG021_MAX_TOTAL
-        + AG022_MAX_TOTAL
-        + AG023_MAX_TOTAL
-        + AG024_MAX_TOTAL
-        + AG025_MAX_PARALLEL_SHAPE_TOTAL
-        + AG025_MAX_OPSPEC_CALLS_TOTAL
+    zero_locked = check_ratchet_gates(
+        REPO_ROOT,
+        ceilings=RatchetCeilings.zero(),
+        rules=frozenset({RULE_AG021, RULE_AG022, RULE_AG023, RULE_AG024, RULE_AG025, RULE_AG026}),
     )
-    assert len(zero_violations) == expected_total
+    assert zero_locked == []
+    zero_violations = check_ratchet_gates(REPO_ROOT, ceilings=RatchetCeilings.zero())
+    assert len(zero_violations) == AG027_MAX_OP_ID_STRING_MATCH
+    assert all(v.rule == RULE_AG027 and "op_id startswith/endswith" in v.message for v in zero_violations)
 
 
 @pytest.mark.tier1
@@ -108,10 +126,18 @@ def test_ratchet_cli_default_and_measure_json() -> None:
     )
     assert proc_measure.returncode == 0, proc_measure.stdout + proc_measure.stderr
     payload = json.loads(proc_measure.stdout)
-    assert set(payload) == {"AG021-INH", "AG022", "AG023", "AG024", "AG025"}
+    assert set(payload) == {"AG021-INH", "AG022", "AG023", "AG024", "AG025", "AG026", "AG027"}
     assert payload["AG021-INH"]["total"] == AG021_MAX_TOTAL == 0
     assert payload["AG022"]["total"] == AG022_MAX_TOTAL == 0
     assert payload["AG023"]["total"] == AG023_MAX_TOTAL == 0
+    assert payload["AG024"]["total"] == AG024_MAX_TOTAL == 0
+    assert payload["AG025"]["parallel_shape_total"] == AG025_MAX_PARALLEL_SHAPE_TOTAL == 0
+    assert payload["AG025"]["opspec_calls_total"] == AG025_MAX_OPSPEC_CALLS_TOTAL == 0
+    assert payload["AG026"]["total"] == AG026_MAX_TOTAL == 0
+    assert payload["AG027"]["total"] == AG027_MAX_TOTAL == 0
+    assert payload["AG027"]["op_id_string_match_total"] == AG027_MAX_OP_ID_STRING_MATCH
+    assert payload["AG027"]["hub_abi"]["soft_max_modules"] == HUB_ABI_SOFT_MAX_MODULES
+    assert payload["AG027"]["hub_lowering"]["soft_max_modules"] == HUB_LOWERING_SOFT_MAX_MODULES
 
 
 @pytest.mark.tier0
@@ -359,7 +385,7 @@ def test_ag024_opspec_and_declared_work_reads_with_work_terms_exclusion(tmp_path
 
     _write_module(
         tmp_path,
-        "mindie_agent/sim/hub/lowering.py",
+        "mindie_agent/sim/hub/lowering/compile.py",
         """def lower(op, dense, left, right, kernel):
     x = op.flops + op.mte2_bytes + op.mte3_bytes + op.vector_ops
     y = dense.hbm_bytes + left.flops + right.mte3_bytes
@@ -398,11 +424,60 @@ def plan_leaf(op, cond):
     violations = check_ratchet_gates(
         tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG024})
     )
-    lowering_hits = [v for v in violations if v.path.as_posix() == "mindie_agent/sim/hub/lowering.py"]
+    lowering_hits = [v for v in violations if v.path.as_posix() == "mindie_agent/sim/hub/lowering/compile.py"]
     bad_leaf_hits = [v for v in violations if v.path.as_posix() == "mindie_agent/sim/prediction/operators/bad/leaf.py"]
     assert len(lowering_hits) == 9
     assert len(bad_leaf_hits) == 8
     assert [v.line for v in bad_leaf_hits] == [4, 6, 9, 12, 14, 19, 21, 22]
+
+
+@pytest.mark.tier0
+def test_ag024_expanded_hub_and_operator_shape_and_cost_firewall(tmp_path: Path) -> None:
+    """Expanded AG024 bans legacy cost scalars in all hub/+operators/ and legacy shapes in non-lowering hub/+operators/."""
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/spine.py",
+        """def rewrite(op, mix, candidate):
+    cost = op.hbm_bytes + mix.mte3_bytes
+    shapes = (op.local_shape, candidate.padded_shape, op.launch_shape, op.semantic_shape)
+    flat = (op.rows, op.hidden_size, op.heads, op.kv_heads, op.head_dim)
+    return cost, shapes, flat
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/prediction/operators/demo/leaf.py",
+        """def plan_leaf(op, up):
+    return (op.local_shape, up.semantic_shape, op.batch_size, op.seq_len, op.cols, op.k_dim, op.flops)
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/lowering/geometry.py",
+        """def lower(op):
+    # Legacy shape transition under hub/lowering/ stays exempt, while cost scalars stay banned.
+    return op.local_shape, op.mte2_bytes
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/abi/resolver.py",
+        """def resolve(op):
+    # Non-lowering hub/abi/ must reject both legacy shapes and cost scalars.
+    return op.local_shape, op.mte3_bytes
+""",
+    )
+    violations = check_ratchet_gates(
+        tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG024})
+    )
+    by_file: dict[str, list[str]] = {}
+    for item in violations:
+        by_file.setdefault(item.path.as_posix(), []).append(item.message)
+    assert len(by_file["mindie_agent/sim/hub/spine.py"]) == 11
+    assert len(by_file["mindie_agent/sim/prediction/operators/demo/leaf.py"]) == 7
+    assert len(by_file["mindie_agent/sim/hub/lowering/geometry.py"]) == 1
+    assert "op.mte2_bytes" in by_file["mindie_agent/sim/hub/lowering/geometry.py"][0]
+    assert len(by_file["mindie_agent/sim/hub/abi/resolver.py"]) == 2
 
 
 @pytest.mark.tier0
@@ -489,3 +564,402 @@ def test_total_ceiling_override_fails_closed_even_with_per_file_headroom(tmp_pat
     v_zero = check_ratchet_gates(tmp_path, ceilings=locked_zero, rules=frozenset({RULE_AG021}))
     assert len(v_zero) == 2
     assert main(["--root", str(tmp_path), "--zero"]) == 1
+
+
+@pytest.mark.tier0
+def test_ag027_single_ssa_hub_hygiene_legacy_recipe_dtype_and_budgets(tmp_path: Path) -> None:
+    """AG027 permanently bans retired SSA bridges, private hub imports, legacy recipes, and bare dtype Slots."""
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/prediction/operators/demo/leaf.py",
+        """from __future__ import annotations
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.total_values import Slot
+
+def clean(x):
+    # Local variable named query_ports is legitimate (only import/def/attr are banned).
+    query_ports = (x,)
+    return query_ports, Slot.of(DTypeCode.BF16), Slot.of("allreduce")
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/abi/clean_mod.py",
+        '''"""Mentions source_recipe and temp_legacy only in docstring prose."""
+from .types import AbiCallContext
+
+def ok(ctx: AbiCallContext) -> str:
+    return ctx.arch
+''',
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/ir/op_enums.py",
+        """from typing import Literal, TypeAlias
+from .bindings import DTypeCode
+
+NumericFormat: TypeAlias = DTypeCode | Literal["none", "auto"]
+ScaleFormat: TypeAlias = DTypeCode | Literal["none"]
+WeightOffsetFormat: TypeAlias = DTypeCode | Literal["none"]
+WeightPackFormat = Literal["NONE", "INT4PACK", "MXFP8_E8M0"]
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
+        '{"resolver_spec": {"candidate_rules": {"families": []}}}\n',
+    )
+    assert check_ratchet_gates(tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG027})) == []
+
+    # 1. Retired OpSpec / bridge / query_ports resurrection
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/prediction/ssa/bridge.py",
+        """from mindie_agent.sim.hub.abi import query_ports
+
+def emit_op_spec_bridge(x: OpSpec) -> RankOps:
+    return logical_nodes_to_ops_bridge(x.query_ports)
+""",
+    )
+    # 2. Sibling private imports in hub/abi/ and hub/lowering/
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/abi/bad_priv.py",
+        """from .types import _secret_helper
+from mindie_agent.sim.hub.abi.resolver import _another_priv
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/lowering/bad_priv.py",
+        """from .types import _hidden_shape
+""",
+    )
+    # 3. source_recipe / temp_legacy / legacy_tag in ir/, hub/abi/, and ABI manifest
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/ir/bad_legacy.py",
+        """class BadAttrs:
+    source_recipe: str = ""
+
+def read(x) -> str:
+    return x.legacy_tag or "temp_legacy"
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
+        '{"resolver_spec": {"candidate_rules": {"temp_legacy": []}}}\n',
+    )
+    # 4. Bare Slot.of("<dtype>") and duplicate raw dtype Literal in ir/op_enums.py
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/bad_dtype.py",
+        """from mindie_agent.sim.ir.total_values import Slot
+X = Slot.of("bf16")
+Y = Slot.of("fp8_e4m3")
+""",
+    )
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/ir/op_enums.py",
+        """from typing import Literal
+NumericFormat = Literal["none", "bf16", "fp8"]
+""",
+    )
+    # 5. Soft hub/abi/ module ceiling exceedance (> 12)
+    for idx in range(HUB_ABI_SOFT_MAX_MODULES):
+        _write_module(tmp_path, f"mindie_agent/sim/hub/abi/mod_{idx}.py", "VALUE = 1\n")
+
+    violations = check_ratchet_gates(
+        tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG027})
+    )
+    assert all(v.rule == RULE_AG027 for v in violations)
+    by_file: dict[str, list[str]] = {}
+    for item in violations:
+        by_file.setdefault(item.path.as_posix(), []).append(item.message)
+
+    assert "mindie_agent/sim/prediction/ssa/bridge.py" in by_file
+    assert any("retired module" in m for m in by_file["mindie_agent/sim/prediction/ssa/bridge.py"])
+    assert any("OpSpec" in m for m in by_file["mindie_agent/sim/prediction/ssa/bridge.py"])
+    assert any("emit_op_spec_bridge" in m for m in by_file["mindie_agent/sim/prediction/ssa/bridge.py"])
+    assert any("query_ports" in m for m in by_file["mindie_agent/sim/prediction/ssa/bridge.py"])
+    assert len(by_file["mindie_agent/sim/hub/abi/bad_priv.py"]) == 2
+    assert len(by_file["mindie_agent/sim/hub/lowering/bad_priv.py"]) == 1
+    assert len(by_file["mindie_agent/sim/ir/bad_legacy.py"]) == 3
+    assert len(by_file["mindie_agent/sim/_data/abi/abi_schema_manifest.json"]) == 1
+    assert len(by_file["mindie_agent/sim/hub/bad_dtype.py"]) == 2
+    assert len(by_file["mindie_agent/sim/ir/op_enums.py"]) == 2
+    assert len(by_file["mindie_agent/sim/hub/abi"]) == 1
+
+
+@pytest.mark.tier0
+def test_ag026_retired_config_metadata_helpers_markers_and_whitelists(tmp_path: Path) -> None:
+    """AG026 bans retired config metadata bags/bridges while preserving stdlib & non-config .metadata."""
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/schema/clean_non_config.py",
+        """from __future__ import annotations
+from dataclasses import dataclass, field
+import importlib.metadata
+
+@dataclass(frozen=True, slots=True)
+class StepOp:
+    name: str = field(default="op", metadata={"hidden": True})
+    metadata: str = ""
+
+@dataclass(frozen=True, slots=True)
+class PrimitiveOp:
+    metadata: str = ""
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    metadata: str = ""
+
+@dataclass(frozen=True, slots=True)
+class CaptureMetadata:
+    metadata: str = ""
+
+@dataclass(frozen=True, slots=True)
+class ExportMetadata:
+    metadata: str = ""
+
+@dataclass(frozen=True, slots=True)
+class SparseMlaMetadata:
+    metadata: str = ""
+
+def read_whitelisted(stage, task, op: StepOp, model):
+    ver = importlib.metadata.version("mindie-agent")
+    facts = model.catalog_facts
+    return (ver, stage.metadata, task.metadata, op.metadata, facts)
+""",
+    )
+    assert check_ratchet_gates(tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG026})) == []
+
+    helpers_rel = "mindie_agent/sim/compose/bad_helpers.py"
+    _write_module(
+        tmp_path,
+        helpers_rel,
+        """# TEMP_B5_META_BRIDGE: forbidden temporary bridge marker
+def bad_calls(raw, pairs, model):
+    a = declared_field(raw, "k")
+    b = entry_value(pairs, "k")
+    c = replace_declarations(pairs, {})
+    d = sorted_declarations(pairs)
+    e = mirror_model_metadata_bridge(model)
+    return (a, b, c, d, e)
+""",
+    )
+    config_rel = "mindie_agent/sim/schema/bad_config_metadata.py"
+    _write_module(
+        tmp_path,
+        config_rel,
+        """from dataclasses import dataclass, replace
+from typing import TypedDict
+
+@dataclass(frozen=True)
+class _SoftwareFields:
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class Software(_SoftwareFields):
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class _ModelSpecFields:
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class ModelSpec(_ModelSpecFields):
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class WorkloadSpec:
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class LayerPlan:
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class _FeatureConfigInput:
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class FeatureConfig(_FeatureConfigInput):
+    metadata: dict[str, object]
+
+class _FeatureOverrides(TypedDict, total=False):
+    metadata: dict[str, object]
+
+class _ModelChanges(TypedDict, total=False):
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class OperatorPlan:
+    metadata: dict[str, object]
+
+@dataclass(frozen=True)
+class _RecipeDeclaration:
+    metadata: dict[str, object]
+
+def probe_access(sw: Software, case):
+    cls_read = Software.metadata
+    inst_read = sw.metadata
+    sw.metadata = {}
+    attr_read = case.model.metadata
+    ctor_kw = ModelSpec(metadata={})
+    repl_kw = replace(sw, metadata={})
+    return (cls_read, inst_read, attr_read, ctor_kw, repl_kw)
+""",
+    )
+    violations = check_ratchet_gates(
+        tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG026})
+    )
+    assert all(v.rule == RULE_AG026 for v in violations)
+    by_file: dict[str, list[tuple[int, str]]] = {}
+    for item in violations:
+        by_file.setdefault(item.path.as_posix(), []).append((item.line, item.message))
+
+    assert [line for line, _ in by_file[helpers_rel]] == [1, 3, 4, 5, 6, 7]
+    assert any("TEMP_B5_META_BRIDGE" in msg for _, msg in by_file[helpers_rel])
+    assert any("declared_field" in msg for _, msg in by_file[helpers_rel])
+    assert any("entry_value" in msg for _, msg in by_file[helpers_rel])
+    assert any("replace_declarations" in msg for _, msg in by_file[helpers_rel])
+    assert any("sorted_declarations" in msg for _, msg in by_file[helpers_rel])
+    assert any("mirror_model_metadata_bridge" in msg for _, msg in by_file[helpers_rel])
+
+    # 12 banned config class field declarations + 6 access/write/kwarg regressions.
+    assert len(by_file[config_rel]) == 18
+    assert [line for line, _ in by_file[config_rel][-6:]] == [51, 52, 53, 54, 55, 56]
+    assert any("Software.metadata access" in msg for _, msg in by_file[config_rel])
+    assert any("Software.metadata write" in msg for _, msg in by_file[config_rel])
+    assert any("ModelSpec(..., metadata=...)" in msg for _, msg in by_file[config_rel])
+    assert any("replace(Software, ..., metadata=...)" in msg for _, msg in by_file[config_rel])
+
+
+@pytest.mark.tier0
+def test_ag027_op_id_string_match_downward_ratchet(tmp_path: Path) -> None:
+    """AG027 enforces zero new .op_id.endswith( / .op_id.startswith( string-matching patches."""
+    _write_module(
+        tmp_path,
+        "mindie_agent/sim/hub/clean_op_id.py",
+        """def classify(node, name: str) -> bool:
+    return node.semantic_kind == "cache_store" and name.endswith(".ok")
+""",
+    )
+    assert check_ratchet_gates(tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG027})) == []
+
+    rel_a = "mindie_agent/sim/hub/op_id_a.py"
+    rel_b = "mindie_agent/sim/hub/op_id_b.py"
+    _write_module(
+        tmp_path,
+        rel_a,
+        """def patch(node, op, op_id: str) -> bool:
+    a = node.op_id.endswith(".kv_cache_ready")
+    b = op.op_id.startswith("draft")
+    c = op_id.endswith(".aicpu_comm")
+    return a or b or c
+""",
+    )
+    zero_hits = check_ratchet_gates(tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG027}))
+    assert [(v.path.as_posix(), v.line) for v in zero_hits] == [(rel_a, 2), (rel_a, 3), (rel_a, 4)]
+
+    # Exact per-file + total cap passes; adding 1 more call exceeds per-file ceiling.
+    exact_cap = RatchetCeilings(
+        ag027_max_op_id_string_match=3,
+        ag027_max_op_id_string_match_by_file={rel_a: 3},
+    )
+    assert check_ratchet_gates(tmp_path, ceilings=exact_cap, rules=frozenset({RULE_AG027})) == []
+
+    tight_file_cap = RatchetCeilings(
+        ag027_max_op_id_string_match=3,
+        ag027_max_op_id_string_match_by_file={rel_a: 2},
+    )
+    exceeded_file = check_ratchet_gates(tmp_path, ceilings=tight_file_cap, rules=frozenset({RULE_AG027}))
+    assert [(v.rule, v.path.as_posix(), v.line) for v in exceeded_file] == [(RULE_AG027, rel_a, 4)]
+
+    # Unlisted new file has implicit cap 0; repo total cap also fails closed even with per-file headroom.
+    _write_module(
+        tmp_path,
+        rel_b,
+        """def extra(node) -> bool:
+    return node.op_id.endswith(".new_patch")
+""",
+    )
+    unlisted_hit = check_ratchet_gates(tmp_path, ceilings=exact_cap, rules=frozenset({RULE_AG027}))
+    assert [(v.rule, v.path.as_posix(), v.line) for v in unlisted_hit] == [(RULE_AG027, rel_b, 2)]
+
+    tight_total_cap = RatchetCeilings(
+        ag027_max_op_id_string_match=3,
+        ag027_max_op_id_string_match_by_file={rel_a: 3, rel_b: 1},
+    )
+    exceeded_total = check_ratchet_gates(tmp_path, ceilings=tight_total_cap, rules=frozenset({RULE_AG027}))
+    assert [(v.rule, v.path.as_posix(), v.line) for v in exceeded_total] == [(RULE_AG027, rel_b, 2)]
+    assert "repo total exceeded" in exceeded_total[0].message
+
+
+@pytest.mark.tier0
+def test_ag026_and_ag027_prefilter_bypass_and_staticmethod_regressions(tmp_path: Path) -> None:
+    """Prefilters never miss split-line/comment AST violations or relative ssa.bridge imports."""
+    abs_bridge_rel = "mindie_agent/sim/hub/abs_bridge_import.py"
+    _write_module(
+        tmp_path,
+        abs_bridge_rel,
+        "from mindie_agent.sim.prediction.ssa import bridge\n",
+    )
+    rel_bridge_rel = "mindie_agent/sim/prediction/frontend/rel_bridge_import.py"
+    _write_module(
+        tmp_path,
+        rel_bridge_rel,
+        "from ..ssa import bridge\n",
+    )
+    comment_slot_rel = "mindie_agent/sim/hub/comment_slot_dtype.py"
+    _write_module(
+        tmp_path,
+        comment_slot_rel,
+        """from mindie_agent.sim.ir.total_values import Slot
+X = Slot.of(
+    # comment between open paren and dtype literal
+    'bf16'
+)
+""",
+    )
+    comment_op_id_rel = "mindie_agent/sim/hub/comment_op_id_match.py"
+    _write_module(
+        tmp_path,
+        comment_op_id_rel,
+        """def check(node) -> bool:
+    return (
+        node.op_id  # comment before method call
+        .endswith('.x')
+    )
+""",
+    )
+    ag027_hits = check_ratchet_gates(tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG027}))
+    assert [(v.path.as_posix(), v.line) for v in ag027_hits] == [
+        (abs_bridge_rel, 1),
+        (comment_op_id_rel, 3),
+        (comment_slot_rel, 2),
+        (rel_bridge_rel, 1),
+    ]
+
+    comment_meta_rel = "mindie_agent/sim/schema/comment_meta_access.py"
+    _write_module(
+        tmp_path,
+        comment_meta_rel,
+        """class Software:
+    @staticmethod
+    def read_stage(stage):
+        return stage.metadata
+
+def bad(sw: Software):
+    return (
+        sw.
+        # comment between dot and metadata
+        metadata
+    )
+""",
+    )
+    ag026_hits = check_ratchet_gates(tmp_path, ceilings=RatchetCeilings.zero(), rules=frozenset({RULE_AG026}))
+    assert [(v.path.as_posix(), v.line) for v in ag026_hits] == [(comment_meta_rel, 8)]

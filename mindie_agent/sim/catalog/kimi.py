@@ -144,7 +144,7 @@ def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
         raise ModelingError("model_config_kimi_native_layer_out_of_range")
     heads = wire_required_integer(c, "num_attention_heads")
     kv_heads = wire_required_integer(c, "num_key_value_heads")
-    q_rank = wire_required_integer(c, "q_lora_rank")
+    q_rank = _int(c, "q_lora_rank")
     kv_rank = wire_required_integer(c, "kv_lora_rank")
     qk_nope = wire_required_integer(c, "qk_nope_head_dim")
     rope = wire_required_integer(c, "qk_rope_head_dim")
@@ -159,6 +159,8 @@ def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
     conv_k = wire_integer(linear.get("short_conv_kernel_size", 4) or 4, "invalid_linear_attention_dimension")
     if kda_heads <= 0 or kda_dim <= 0:
         raise ModelingError("model_config_kimi_kda_heads_missing")
+    use_full_rank_gate = "use_full_rank_gate" in linear and bool(linear["use_full_rank_gate"])
+    kda_gate_rank = 0 if use_full_rank_gate else kda_dim
     conv_width = 3 * kda_heads * kda_dim
     activation: _KimiActivation = {
         "ffn_activation": str(c.get("hidden_act", "silu")),
@@ -204,6 +206,7 @@ def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
                 # The K3 KDA caller packs its input projections so one GEMM
                 # serves each identical operand representation.
                 packed_input_projection=True,
+                gate_rank=kda_gate_rank,
                 conv_kernel=conv_k, conv_width=conv_width,
                 recurrent_state_elements=kda_heads * kda_dim * kda_dim,
                 recurrent_state_dtype="fp32",
@@ -223,7 +226,10 @@ def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
                 head_dim=qk_nope + rope,
                 q_lora_rank=q_rank, kv_lora_rank=kv_rank,
                 qk_nope_head_dim=qk_nope, qk_rope_head_dim=rope, v_head_dim=v_dim,
-                mla_variant="latent_mla", mla_output_gate=bool(c.get("mla_use_output_gate", True)),
+                mla_variant="latent_mla",
+                mla_output_gate=(
+                    bool(c["mla_use_output_gate"]) if "mla_use_output_gate" in c else use_full_rank_gate
+                ),
                 # K3 keeps a 64-element learned positional tail in the cache
                 # row but executes no rotary operator on it.
                 mla_use_nope=bool(c.get("mla_use_nope", True)),
@@ -282,6 +288,10 @@ def kimi_dspark_for_checkpoint(
 
 def _aux_kimi(c: Mapping[str, JsonValue], config: Mapping[str, JsonValue]) -> AuxiliarySpec:
     from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
+    linear = c.get("linear_attn_config")
+    has_full_rank_gate = isinstance(linear, Mapping) and "use_full_rank_gate" in linear and bool(linear["use_full_rank_gate"])
+    if not has_full_rank_gate and not c.get("dspark_attention_kind") and not c.get("dspark_block_size"):
+        return AuxiliarySpec()
     h = wire_integer(c["hidden_size"], "invalid_hidden_size")
     mla_block = c.get("dspark_attention_kind") == "mla" or c.get("dspark_block_size") == 5
     draft_max_len = parse_draft_max_position_embeddings(c) or parse_draft_max_position_embeddings(config)

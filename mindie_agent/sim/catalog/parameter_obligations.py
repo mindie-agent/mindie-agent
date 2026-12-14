@@ -19,6 +19,7 @@ from re import sub
 from types import MappingProxyType
 from typing import TypeAlias
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.core.memo_scope import _bounded_lru_cache
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, LayerQuantBinding, domain_id_text
 from mindie_agent.sim.ir.conservation import (
@@ -31,6 +32,7 @@ from mindie_agent.sim.ir.conservation import (
     SourcePlaneKind,
     StepComponent,
 )
+from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.case import Software
@@ -48,7 +50,6 @@ from .checkpoint_reader import (
     _tensor_name,
     bits_per_elem,
 )
-from .config import entry_value
 from .expert_slots import ROUTED_TERMS, expert_slot_plan
 from .weight_terms import WeightTerm, _ceil_div
 
@@ -139,6 +140,7 @@ _OP_CONSUMERS = MappingProxyType({
     "index_q_norm": ("indexer_q_norm",),
     "index_k_norm": ("indexer_k_norm", "indexer_k_norm_bias"),
     "index_weights": ("indexer_weights", "sparse_indexer_w"),
+    "index_scores": ("ssmax_s",),
     "index_compress_values": ("indexer_wk",),
     "index_compress_gates": ("indexer_gate",),
     "index_compress_pool": ("indexer_ape",),
@@ -225,6 +227,8 @@ def parameter_consumer_roles(node: LogicalOpNode, packed_projection_ports: tuple
                and (not view.producer.present or view.producer.value.value not in node.data_deps)
                for view in node.logical_attrs.source_views):
             yield "input_norm"
+    if node.logical_attrs.native_kind == Slot.of(SymbolName(cann_symbols.KvRmsNormRopeCacheV2)):
+        yield "kv_a_norm"
     if node.semantic_kind == "megamoe":
         yield from ("expert_gate", "expert_up", "expert_down")
         operands = {view.port.value for view in node.logical_attrs.source_views}
@@ -267,10 +271,9 @@ def target_parameter_is_active(term: WeightTerm, model: ModelSpec, exec_idx: Slo
             and (term.name in _INDEXER_NORMALIZATION or term.name == "indexer_weights" and plan.index_kpool == 1)):
         return False
     if term.name in _INDEXER_NORMALIZATION and plan.index_kpool_compress:
-        caller = entry_value(model.metadata, "native_keypool_caller")
-        if caller.present and isinstance(caller.value, dict):
-            capacity = caller.value["tail_capacity"]
-            return capacity != plan.index_kpool
+        caller = model.cache_policy.native_keypool_caller
+        if caller.present:
+            return caller.value.tail_capacity != plan.index_kpool
     return True
 
 

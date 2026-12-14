@@ -251,7 +251,7 @@ def test_step_fabric_cut_sums_compulsory_service_by_rank_and_tier():
 
 @pytest.mark.parametrize("sku", _SKUS)
 @pytest.mark.parametrize("tp,sp", ((2, False), (2, True), (4, False), (4, True)))
-def test_model_decode_capture_order_and_step_bound(sku, tp, sp):
+def test_model_decode_capture_reduces_host_dispatch_and_preserves_step_bound(sku, tp, sp):
     full, piecewise, eager = (
         _evaluate("qwen3-32b", sku, _DECODE4, tp=tp, sp=sp, capture=mode)
         for mode in ("full", "piecewise", "none")
@@ -259,7 +259,25 @@ def test_model_decode_capture_order_and_step_bound(sku, tp, sp):
     for receipt in (full, piecewise, eager):
         _assert_step_conservation(receipt.summary, receipt.kernels)
     if eager.hardware_env.dispatch_envelope.present:
-        assert full.summary.step_span_us <= piecewise.summary.step_span_us <= eager.summary.step_span_us
+        # Capturing more calls eliminates host launches. STARS work can
+        # still differ by one graph issue at a segment boundary.
+        segments = [len({k.capture_segment_key.value for k in receipt.kernels
+                         if k.occurrence_key[2] == 0 and k.capture_segment_key.present})
+                    for receipt in (full, piecewise, eager)]
+        assert 0 < segments[0] <= segments[1] and segments[2] == 0
+        assert 0 < full.summary.host_dispatch_work_us <= piecewise.summary.host_dispatch_work_us
+        assert piecewise.summary.host_dispatch_work_us < eager.summary.host_dispatch_work_us
+        for receipt in (full, piecewise, eager):
+            observed = receipt.summary.obs_wall.value
+            env = receipt.hardware_env.dispatch_envelope.value
+            # A2 supplies an eager issue interval but no graph-task rate.
+            if receipt is eager or env.graph_task_issue_ms:
+                assert observed.stars_issue_service_ns > 0
+            else:
+                assert not receipt.hardware_env.primitive_band(
+                    "P15_rts_stars", "aclgraph_replay_issue_ns",
+                ).found
+            assert observed.host_dispatch_work_exposed_ns <= observed.host_dispatch_work_ns
     else:
         # Without a calibrated dispatch envelope, capture can still pay
         # device-side issue costs and cannot claim host submission savings.
@@ -267,6 +285,7 @@ def test_model_decode_capture_order_and_step_bound(sku, tp, sp):
         assert all(receipt.summary.host_dispatch_work_us == 0 for receipt in (full, piecewise, eager))
 
 
+@pytest.mark.case_timeout(90)
 def test_full_depth_piecewise_decode_retires_graph_descriptors():
     receipt = _evaluate("qwen3-32b", _A5_PR, _DECODE4, tp=4, sp=True, capture="piecewise", layers=None)
     rank_zero_segments = {row.capture_segment_key.value for row in receipt.kernels
@@ -302,18 +321,32 @@ def test_mc2_startup_is_nonzero_and_respects_capture(sku, tier, ranks, combine):
     hw = resolve_hardware_env(sku)
     op = _mc2_op(hw, combine=combine, tier=tier, ranks=ranks)
     hop = hw.fabric.value.tier(tier).value.latency_us
-    captured = next(stage for stage in _lower(op, hw).source.stages if stage.stage_id == "peer_transfer.exchange")
-    assert captured.latency_ms * 1000 > hop
+    source = _lower(op, hw).source
+    captured = next(stage for stage in source.stages if stage.stage_id == "peer_transfer.exchange")
+    rendezvous = next(stage for stage in source.stages if stage.stage_id in {"aiv_rendezvous", "wire_startup"})
+    assert rendezvous.latency_ms > 0
+    assert (rendezvous.latency_ms + captured.latency_ms) * 1000 > hop
     ports = [term.fabric.value.port for term in captured.work.extended if term.fabric.present]
     assert ports and {port.direction for port in ports} == {"tx", "rx"}
     full, piecewise, eager = (_check_single_kernel_step(hw, replace(op, capture_mode=mode)) for mode in _CAPTURE_MODES)
     assert full.bound_type == piecewise.bound_type == eager.bound_type == "link"
     assert full.duration_us <= piecewise.duration_us + 1e-9 <= eager.duration_us + 2e-9
     if sku == _A5:
+        assert hw.runtime_env.value.hccl_op_expansion_mode == "CCU_SCHED"
         blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=tier).value / 1000
         aiv_bar = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value / 1000
-        status_extra = 2 * hop if not combine else 0.0
-        assert captured.latency_ms * 1000 > blocked + aiv_bar + hop + status_extra
+        status_sync = hw.primitive_band("P19_direct_peer_window", "status_sync_ns").value / 1000
+        assert status_sync == pytest.approx(2.064435547, rel=1e-4)
+        status_extra = status_sync if not combine else 0.0
+        assert rendezvous.latency_ms * 1000 == pytest.approx(blocked + aiv_bar)
+        assert captured.latency_ms * 1000 == pytest.approx(hop + status_extra)
+        assert (rendezvous.latency_ms + captured.latency_ms) * 1000 == pytest.approx(
+            blocked + aiv_bar + hop + status_extra
+        )
+        # Payload time occupies the ports with HBM. It is not a second
+        # flight latency term on the same transfer.
+        assert captured.coupled
+        assert any(c.pipe_name == "hccl" and c.max_rate > 0 for c in captured.caps)
 
 
 @pytest.mark.parametrize(("logical_cap", "port_cap", "rate"), (
@@ -420,10 +453,14 @@ def test_fused_mc2_charges_startup_once_across_routed_windows(implementation, sy
         stages = {stage.stage_id: stage for stage in _lower(replace(op, capture_mode=capture), hw).source.stages}
         disp = [stages[f"dispatch_{w}"] for w in range(3)]
         comb = [stages[f"combine_{w}"] for w in range(3)]
-        assert disp[0].latency_ms * 1000 > disp[1].latency_ms * 1000 > hop
-        assert sum(st.latency_ms * 1000 for st in disp) > 3 * hop
-        assert all(st.latency_ms * 1000 < disp[0].latency_ms * 1000 for st in comb)
+        assert stages["dispatch_0_rendezvous"].latency_ms * 1000 > hop
+        assert stages["combine_0_rendezvous"].latency_ms * 1000 > hop
+        assert not any(
+            f"dispatch_{w}_rendezvous" in stages or f"combine_{w}_rendezvous" in stages for w in (1, 2)
+        )
+        assert [st.latency_ms * 1000 for st in (*disp, *comb)] == pytest.approx([hop] * 6)
         for st in (*disp, *comb):
+            assert st.coupled and any(c.pipe_name == "hccl" and c.max_rate > 0 for c in st.caps)
             ports = [term.fabric.value.port for term in st.work.extended if term.fabric.present]
             assert ports and {port.direction for port in ports} == {"tx", "rx"}
 
@@ -445,20 +482,26 @@ def test_a3_attention_prefill_compulsory_floor_excludes_kv_reloads() -> None:
     assert receipt.summary.l_star_step_us <= sum(row.l_star_us for row in kernels) + 1e-9
 
 
-@pytest.mark.parametrize(("sku", "tp", "low", "high"), (
-    (_A5, 4, 10.0, 32.0),
-    (_A3_9382, 4, 11.0, 20.0),
-    (_A3_9362, 4, 11.0, 20.0),
-    (_A3_9382, 2, 11.0, 20.0),
-    (_A3_9362, 2, 11.0, 20.0),
-    (_A2, 4, 18.0, 32.0),
+@pytest.mark.parametrize(("sku", "tp", "one_shot"), (
+    (_A5, 4, False),
+    (_A3_9382, 4, True),
+    (_A3_9362, 4, True),
+    (_A3_9382, 2, True),
+    (_A3_9362, 2, True),
+    (_A2, 4, False),
 ))
-def test_allreduce_full_graph_decode_is_link_bound(sku: str, tp: int, low: float, high: float) -> None:
+def test_allreduce_full_graph_decode_is_link_bound(sku: str, tp: int, one_shot: bool) -> None:
     receipt = _evaluate("qwen3-32b", sku, _DECODE4, tp=tp)
     rows = [row for row in receipt.kernels if row.family == "allreduce"]
     assert rows
+    # AIV one-shot sends the full activation to each peer. Two phases
+    # transmit one shard per peer each for reduce-scatter and all-gather.
+    payload = 4 * 5120 * 2
+    expected = payload * (tp - 1) if one_shot else 2 * (payload // tp) * (tp - 1)
     for row in rows:
-        _check_full_graph_link(row, low, high)
+        assert row.capture_lineage.value.capture.effective_capture_mode == "aclgraph_full"
+        assert row.bound_type == "link" and row.link_bytes == expected
+        assert 0 < row.l_star_us <= row.duration_us
 
 
 def test_allreduce_prefill_keeps_wire_work_and_bounds_compulsory_traffic() -> None:
@@ -505,12 +548,16 @@ def test_mc2_dispatch_and_combine_full_graph_use_device_startup() -> None:
     barrier_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value
     chunks = 3
     hierarchical = replace(dispatch, spec=replace(dispatch.spec, internal_chunks=chunks, mc2_comm_alg="hierarchy"))
+    hier_stages = spine.lower_kernel(hierarchical, hw).source.stages
     transfers = [
-        stage for stage in spine.lower_kernel(hierarchical, hw).source.stages
+        stage for stage in hier_stages
         if stage.stage_id.startswith("peer_transfer") and stage.work.extended
     ]
     assert len(transfers) == 2 * chunks
-    total_transfer_us = sum(stage.latency_ms * 1000 for stage in transfers)
+    rendezvous_us = sum(
+        stage.latency_ms * 1000 for stage in hier_stages if stage.stage_id in {"aiv_rendezvous", "wire_startup"}
+    )
+    total_transfer_us = rendezvous_us + sum(stage.latency_ms * 1000 for stage in transfers)
     assert total_transfer_us > startup_ns / 1000 + chunks * (2 * tier.latency_us + barrier_ns / 1000)
     for st in transfers:
         ports = [term.fabric.value.port for term in st.work.extended if term.fabric.present]

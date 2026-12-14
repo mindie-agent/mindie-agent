@@ -12,16 +12,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Literal, Protocol
 
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, ResourceKey
+from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -34,15 +35,18 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
     OperandExecutionDeclaration,
 )
-from mindie_agent.sim.ir.op_semantics import LinearSemantics
+from mindie_agent.sim.ir.op_semantics import LinearSemantics, VectorTermBinding
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import node_matrix_shape
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
 
 TARGET_BACKEND: Literal["ascend", "hardware_neutral"] = "ascend"
+_LATENT_MOE_CATEGORY = Slot.of(ResourceKey("latent_moe"))
+_MATRIX_RANK = 3
 
 
 _WRAPPER_REV = "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb"
@@ -95,12 +99,7 @@ MX_SCALE_BYTES = int(dtype_bytes("fp8_e8m0"))
 
 
 GROUP_LIST_DTYPE = "int64"
-
-
-GROUP_LIST_BYTES = float(dtype_bytes(GROUP_LIST_DTYPE))
-
-
-GROUP_LIST_FILL_RECIPE = "group_list_fill"
+_GROUP_LIST_FILL_ELEMENTS = 1
 
 
 IMPLEMENTATION = "mxfp8_single_group_eager"
@@ -126,23 +125,32 @@ class _MatrixWrapperOptions(Protocol):
     def text_list(self, key: Literal["projection_recipes"], /) -> tuple[str, ...]: ...
 
 
-def _domain_issue(op: OpSpec, capture_key: CaptureSegmentKey | None) -> str | None:
-    lowering = op.execution.lowering
-    quant = op.quant
-    if (op.family == "grouped_gemm" or lowering.program_kind.text_or("") != "matmul"
+def _is_latent_projection_node(node: LogicalOpNode) -> bool:
+    return (
+        node.semantic_kind == "projection"
+        and node.execution.matrix.present
+        and node.execution.matrix.value.quant_category == _LATENT_MOE_CATEGORY
+    )
+
+
+def _domain_issue_logical(node: LogicalOpNode, capture_key: CaptureSegmentKey | None) -> str | None:
+    lowering = node.execution.lowering
+    quant = node.quant
+    if (node.semantic_kind == "grouped_gemm" or lowering.program_kind.text_or("") != "matmul"
             or lowering.matrix_groups.value_or(1) != 1 or lowering.matrix_mapping_domain.present):
         return "requires_single_dense_matrix"
-    if len(op.local_shape) != 3 or min(op.local_shape) <= 0:
+    mat_shape = node_matrix_shape(node)
+    if len(mat_shape) != _MATRIX_RANK or min(mat_shape) <= 0:
         return "requires_positive_M_N_K"
-    rows, _, width = op.local_shape
-    semantics = next(iter(op.semantics.entries), None)
-    if op.execution.pointwise.bias.value_or(False) or (isinstance(semantics, LinearSemantics) and semantics.has_bias):
+    rows, _, width = mat_shape
+    semantics = node.semantics.value if node.semantics.present else None
+    if node.execution.pointwise.bias.value_or(False) or (isinstance(semantics, LinearSemantics) and semantics.has_bias):
         return "requires_bias_free_projection"
     if quant.activation_format != Slot.of(DTypeCode.FP8_E4M3) or quant.weight_format.text_or("") != "fp8_e4m3":
         return "requires_mxfp8_operands"
     if quant.output_format.text_or("") not in {"bf16", "fp16"}:
         return "requires_float_output"
-    matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
+    matrix = node.execution.matrix.value_or(MatrixExecutionDeclaration())
     backing = matrix.backing.value_or(MatrixBackingDeclaration())
     if (quant.activation_group_size.value_or(0) != MX_SCALE_GROUP
             or quant.activation_scale_format.text_or("") != "fp8_e8m0"
@@ -150,45 +158,39 @@ def _domain_issue(op: OpSpec, capture_key: CaptureSegmentKey | None) -> str | No
                 rows, (width + MX_SCALE_PAIR_ROUNDUP) // MX_SCALE_GROUP_PAIR, MX_SCALE_PAIR_LANES)
             or backing.weight_representation.text_or("") != "fp8_block1x32_fp8_e8m0"):
         return "requires_group32_e8m0_scales"
-    if op.execution.token_work.expected_rows.value_or(float(rows)) != rows:
+    if node.execution.token_work.expected_rows.value_or(float(rows)) != rows:
         return "requires_all_recorded_rows_active"
-    if capture_key is not None or (op.capture.present and op.capture.value.graph_captured.value_or(False)):
+    if capture_key is not None or (node.capture.present and node.capture.value.graph_captured.value_or(False)):
         return "requires_eager_dispatch"
     return None
 
 
-def _group_list_fill_op(op: OpSpec, rows: int) -> OpSpec:
-    """Emit the eager 1-element INT64 device ``torch.full`` group-list producer."""
+def _group_list_fill_logical(node: LogicalOpNode, rows: int) -> LogicalOpNode:
+    """Emit the eager 1-element INT64 device ``torch.full`` group-list producer as a pure SSA ``LogicalOpNode``."""
     fill_signature = lookup_abi_signature(name="InplaceFillScalar")
     if fill_signature is None:
         raise ModelingError("matrix_wrapper_group_list_fill_abi_missing")
-    return OpSpec(
-        precision_abi=EMPTY_SLOT,
-        op_id=f"{op.op_id}.group_list_fill",
-        family="tensor_fill",
-        phase=op.phase,
-        stage=op.stage,
-        layer=op.layer,
-        requests=op.requests,
-        deps=op.deps,
-        semantic_shape=(1,),
-        local_shape=(1,),
-        padded_shape=(1,),
-        launch_shape=(1,),
-        dtype=GROUP_LIST_DTYPE,
-        layout="flat",
-        recipe=GROUP_LIST_FILL_RECIPE,
-        hbm_bytes=GROUP_LIST_BYTES,
-        mte2_bytes=0.0,
-        mte3_bytes=GROUP_LIST_BYTES,
-        vector_ops=1.0,
-        stream=op.stream,
+    builder = LogicalGraphBuilder(
+        layer_idx=node.layer_idx, role=node.role,
+        stage=node.stage, requests=node.requests,
+    )
+    builder.vector_ssa(
+        (VectorTermBinding("result", "fill", "constant", (rows,), (_GROUP_LIST_FILL_ELEMENTS,), DTypeCode.INT64),),
+        (),
+        name=f"{node.op_id}.group_list_fill",
+        family=OpFamilyId("tensor_fill"),
+        extra_deps=tuple(NodeId(dep) for dep in node.data_deps),
+        stream=node.stream,
+    )
+    (fill_node,) = builder.emit_logical_nodes(stage=node.stage, requests=node.requests, phase=node.role)
+    return replace(
+        fill_node,
         quant=OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(GROUP_LIST_DTYPE))),
         execution=OpExecutionContract(
             lowering=OpLoweringContract(
                 native_kind=Slot.of(SymbolName("Fill")), aclnn_symbol=Slot.of(SymbolName(fill_signature.abi_id)),
-                structure_block=op.execution.lowering.structure_block,
-                structure_role=op.execution.lowering.structure_role,
+                structure_block=node.execution.lowering.structure_block,
+                structure_role=node.execution.lowering.structure_role,
                 source=Slot.of(_WRAPPER_SOURCE),
             ),
             matrix=Slot.of(MatrixExecutionDeclaration(group_list_values=Slot.of((rows,)))),
@@ -197,15 +199,15 @@ def _group_list_fill_op(op: OpSpec, rows: int) -> OpSpec:
     )
 
 
-def _paired_weight_scale_storage(op: OpSpec) -> tuple[float, float, float, tuple[int, ...]]:
+def _paired_weight_scale_storage_logical(node: LogicalOpNode) -> tuple[float, float, float, tuple[int, ...]]:
     """Resolve paired E8M0 scale shape and the change in backing bytes."""
-    _, cols, width = op.local_shape
+    _, cols, width = node_matrix_shape(node)
     scale_pairs = (width + MX_SCALE_PAIR_ROUNDUP) // MX_SCALE_GROUP_PAIR
     paired_shape = (1, scale_pairs, cols, MX_SCALE_PAIR_LANES)
     payload_bytes = float(cols * width)
-    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
+    operands = node.execution.operands.value_or(OperandExecutionDeclaration())
     checkpoint_packed = (
-        float(op.quant.packed_weight_bytes.value) if op.quant.packed_weight_bytes.present
+        float(node.quant.packed_weight_bytes.value) if node.quant.packed_weight_bytes.present
         else operands.weight_bytes.value_or(payload_bytes)
     )
     paired_scale_bytes = float(cols * scale_pairs * MX_SCALE_PAIR_LANES * MX_SCALE_BYTES)
@@ -213,17 +215,13 @@ def _paired_weight_scale_storage(op: OpSpec) -> tuple[float, float, float, tuple
     return paired_scale_bytes, runtime_packed, runtime_packed - checkpoint_packed, paired_shape
 
 
-def apply_matrix_wrapper(
-    ops: Iterable[OpSpec], implementation: str, options: _MatrixWrapperOptions, runtime: Software, *,
+def apply_matrix_wrapper_logical(
+    nodes: Sequence[LogicalOpNode], implementation: str, options: _MatrixWrapperOptions, runtime: Software, *,
     local_tokens: int | None = None,
     capture_keys: Mapping[str, CaptureSegmentKey] | None = None,
-) -> tuple[OpSpec, ...]:
-    """Bind explicitly named projection recipes after representation lowering.
-
-    ``projection_recipes`` declares the caller domain, not an inferred model
-    name. Typed capture membership, when available, vetoes the eager wrapper.
-    The runtime must also explicitly select eager dispatch.
-    """
+    skip_op_ids: Collection[str] = (),
+) -> tuple[LogicalOpNode, ...]:
+    """Bind explicitly named projection callers strictly on pure SSA ``LogicalOpNode``s."""
     if implementation != IMPLEMENTATION:
         raise ModelingError("matrix_wrapper_implementation_unsupported:" + implementation)
     selected = options.text_list("projection_recipes")
@@ -235,28 +233,23 @@ def apply_matrix_wrapper(
                             + ",".join(sorted(recipes - {"latent_projection"})))
     if runtime.graph_mode.lower() not in {"none", "off", "eager", "disabled"}:
         raise ModelingError("matrix_wrapper_requires_explicit_eager_dispatch")
-    result, seen = [], set()
-    for op in ops:
-        if op.recipe not in recipes:
-            result.append(op)
+    result: list[LogicalOpNode] = []
+    seen: set[str] = set()
+    for node in nodes:
+        if not _is_latent_projection_node(node):
+            result.append(node)
             continue
-        seen.add(op.recipe)
-        lowering = op.execution.lowering
-        # Existing source programs own their native call/kernel representation.
-        if op.plan_required or lowering.selection.present or lowering.matrix_mapping_domain.text_or("") == MAPPING_DOMAIN:
-            result.append(op)
+        seen.add("latent_projection")
+        lowering = node.execution.lowering
+        if node.op_id in skip_op_ids or lowering.selection.present or lowering.matrix_mapping_domain.text_or("") == MAPPING_DOMAIN:
+            result.append(node)
             continue
-        issue = _domain_issue(op, capture_keys.get(op.op_id) if capture_keys is not None else None)
+        issue = _domain_issue_logical(node, capture_keys.get(node.op_id) if capture_keys is not None else None)
         if issue:
-            raise ModelingError(f"matrix_wrapper_domain_miss:{op.op_id}:{issue}")
-        rows = op.local_shape[0]
-        fill_op = _group_list_fill_op(op, rows)
-        paired_scale_bytes, runtime_packed, delta, paired_shape = _paired_weight_scale_storage(op)
-        # The fill op owns group-list traffic.
-        new_mte2 = float(op.mte2_bytes) + delta
-        new_hbm = float(op.hbm_bytes) + delta
-        if new_mte2 < 0.0 or new_hbm < 0.0:
-            raise ModelingError(f"matrix_wrapper_negative_weight_scale_traffic:{op.op_id}")
+            raise ModelingError(f"matrix_wrapper_domain_miss:{node.op_id}:{issue}")
+        rows = node_matrix_shape(node)[0]
+        fill_node = _group_list_fill_logical(node, rows)
+        paired_scale_bytes, runtime_packed, _delta, paired_shape = _paired_weight_scale_storage_logical(node)
         selection = NativeSelection(implementation=IMPLEMENTATION, selector_label="explicit_matrix_wrapper", selection_evidence=MAPPING_DOMAIN)
         lowering = replace(
             lowering, matrix_mapping_domain=Slot.of(op_enums.parse_matrix_mapping_domain(MAPPING_DOMAIN)), matrix_weight_bank_groups=Slot.of(1),
@@ -266,30 +259,27 @@ def apply_matrix_wrapper(
             )),
         )
         matrix = replace(
-            op.execution.matrix.value_or(MatrixExecutionDeclaration()), group_list_values=Slot.of((rows,)),
+            node.execution.matrix.value_or(MatrixExecutionDeclaration()), group_list_values=Slot.of((rows,)),
             grouped=Slot.of(GroupedMatrixParams(group_rows=(rows,), allocated_rows=rows, group_list=(rows,))),
         )
         operands = replace(
-            op.execution.operands.value_or(OperandExecutionDeclaration()),
-            group_list_producer=Slot.of(NodeId(fill_op.op_id)), group_list_shape=Slot.of((1,)),
+            node.execution.operands.value_or(OperandExecutionDeclaration()),
+            group_list_producer=Slot.of(NodeId(fill_node.op_id)), group_list_shape=Slot.of((1,)),
             group_list_dtype=Slot.of(op_enums.parse_numeric_format(GROUP_LIST_DTYPE)), weight_bytes=Slot.of(runtime_packed),
         )
-        dependencies = (*op.deps, fill_op.op_id)
-        wrapped_op = replace(
-            op,
-            deps=tuple({dependency: None for dependency in dependencies}),
-            mte2_bytes=new_mte2,
-            hbm_bytes=new_hbm,
-            execution=replace(op.execution, lowering=lowering, matrix=Slot.of(matrix), operands=Slot.of(operands)),
+        dependencies = (*node.data_deps, fill_node.op_id)
+        wrapped_node = replace(
+            node,
+            data_deps=tuple(dict.fromkeys(dependencies, True)),
+            execution=replace(node.execution, lowering=lowering, matrix=Slot.of(matrix), operands=Slot.of(operands)),
             quant=replace(
-                op.quant, packed_weight_bytes=Slot.of(int(runtime_packed)),
+                node.quant, packed_weight_bytes=Slot.of(int(runtime_packed)),
                 weight_scale_shape=Slot.of(paired_shape), weight_scale_bytes=Slot.of(paired_scale_bytes),
             ),
-            provenance=op.provenance.merged(_WRAPPER_EVIDENCE),
+            provenance=node.provenance.merged(_WRAPPER_EVIDENCE),
         )
-        result.extend((fill_op, wrapped_op))
+        result.extend((fill_node, wrapped_node))
     missing = recipes - seen
-    # Idle DP participants have no local dense projections.
     if missing and local_tokens != 0:
         raise ModelingError("matrix_wrapper_projection_recipes_unmatched:" + ",".join(sorted(missing)))
     return tuple(result)

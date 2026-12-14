@@ -31,7 +31,13 @@ from mindie_agent.core.outcome import MindieCoreError
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.exp import ledger as ledger_module
 from mindie_agent.exp.api import ExperimentFingerprint, TrialMeasurement
-from mindie_agent.exp.evaluator import assess_stagnation, evaluate_ab_gate, guard_regression
+from mindie_agent.exp.evaluator import (
+    assess_stagnation,
+    evaluate_ab_gate,
+    guard_regression,
+    parse_compare_trials,
+    parse_pr_ab_trials,
+)
 from mindie_agent.exp.ledger import ExperimentLedger, ExperimentNotFoundError
 from mindie_agent.sim.public.workflow_screen import screen_main
 
@@ -138,6 +144,96 @@ def test_winner_gate_requires_a_lower_bound_strictly_above_unity(
     assert gate.outcome == outcome
     assert gate.distill_ready is ready
     assert gate.problems == problems
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(("defect", "reason"), [
+    ("thermal", "thermal_throttled"),
+    ("bad_output", "arm_status"),
+    ("duplicate_run", "reused_physical_evidence"),
+    ("duplicate_hash", "reused_physical_evidence"),
+    ("different_workload", "workload_id_missing_or_mismatched"),
+    ("different_build", "candidate_source_digest_missing_or_mismatched"),
+    ("zero", "non_positive_or_non_finite_metric"),
+    ("claimed_unpaired", "arm_status"),
+    ("lost_metric", "arm_status"),
+])
+def test_invalid_sixth_pair_cannot_promote_five_remaining_wins(defect: str, reason: str) -> None:
+    fp = fingerprint("mixed")
+    rows = qualified_trials(fp, "mixed", (1.2,) * 6)
+    bad = {
+        "thermal": replace(rows[-1], thermal_throttled=True),
+        "bad_output": replace(rows[-1], candidate_status="measurement_invalid"),
+        "duplicate_run": replace(rows[-1], candidate_run_id=rows[0].candidate_run_id),
+        "duplicate_hash": replace(rows[-1], baseline_evidence_sha256=rows[0].baseline_evidence_sha256),
+        "different_workload": replace(rows[-1], workload_id="another-workload"),
+        "different_build": replace(rows[-1], candidate_source_digest=digest("other")),
+        "zero": replace(rows[-1], candidate_metric=0.0),
+        "claimed_unpaired": replace(rows[-1], baseline_status="unpaired", candidate_status="unpaired"),
+        "lost_metric": replace(rows[-1], baseline_status="unpaired", candidate_status="unpaired", candidate_metric=None),
+    }[defect]
+    gate = evaluate_ab_gate(
+        (*rows[:-1], bad), source_digest=fp.source_digest, baseline_source_digest=BASELINE,
+        candidate_id="mixed", config_key=fp.config_key, workload_id=WORKLOAD, metric_name="throughput_tok_s",
+    )
+    assert gate.paired_rounds == gate.independent_block_count == 5
+    assert gate.speedup_ratio == pytest.approx(1.2)
+    assert any(f"round_6_{reason}" in problem for problem in gate.problems)
+    assert (gate.verdict, gate.outcome) == ("inconclusive", "measurement_invalid")
+    assert not (gate.measurement_passed or gate.joint_measurement_verified or gate.distill_ready)
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("guard", [
+    {"mixed": {"baseline": 100, "candidate": 60, "candidate_metric": 120, "direction": "maximize"}},
+    {"passed": True, "mixed": {"ratio": 0.6}},
+    {"status": "completed", "mixed": {"passed": False}},
+])
+def test_ambiguous_guard_cannot_hide_regression(guard: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        guard_regression(guard, max_regression_pct=0.05)
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("guard", [
+    {"passed": True, "name": {"passed": False}},
+    {"mixed": {"status": "ok", "name": {"regression_pct": 0.7}}},
+    [{"name": " ", "ratio": 1.1}],
+])
+def test_guard_name_cannot_contain_another_workload(guard):
+    with pytest.raises(ValueError, match="guard name"):
+        guard_regression(guard)
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("parse", [parse_pr_ab_trials, parse_compare_trials])
+@pytest.mark.parametrize(("base_key", "cand_key"), [
+    ("baseline_metric", "candidate_metric"), ("baseline", "candidate"), ("base_ms", "pr_ms"),
+])
+def test_unpaired_row_roundtrip_and_ambiguous_metrics(parse, base_key, cand_key):
+    for base, cand in ((100.0, None), (None, 125.0)):
+        raw = {"trial": 6, "sequence": 5, "status": "unpaired", base_key: base, cand_key: cand}
+        row, = parse({"pairs": [raw]})
+        assert row.baseline_status == row.candidate_status == "unpaired"
+        assert parse({"trials": [asdict(row)]}) == (row,)
+        aliases = {"baseline_metric", "baseline", "base_ms", "candidate_metric", "candidate", "pr_ms"}
+        for key in aliases - raw.keys():
+            with pytest.raises(ValueError, match="ambiguous"):
+                parse({"pairs": [{**raw, key: 1}]})
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("value", [True, float("inf"), float("nan"), 0])
+def test_invalid_one_sided_metric_cannot_preserve_a_win(value):
+    fp = fingerprint("source")
+    rows = qualified_trials(fp, "candidate")
+    extra = TrialMeasurement(6, "BA", value, None, "unpaired", "unpaired")
+    gate = evaluate_ab_gate(
+        (*rows, extra), source_digest=fp.source_digest, baseline_source_digest=BASELINE,
+        candidate_id="candidate", config_key=fp.config_key, workload_id=WORKLOAD, metric_name="throughput_tok_s",
+    )
+    assert gate.paired_rounds == 5 and gate.verdict == "inconclusive"
+    assert not gate.distill_ready
 
 
 @pytest.mark.tier0
@@ -285,6 +381,46 @@ def test_cross_campaign_fk_and_non_reopening(tmp_path):
 
 
 @pytest.mark.tier1
+@pytest.mark.parametrize("defect", ["thermal", "duplicate", "partial", "guard"])
+def test_verified_candidate_cannot_reuse_a_tainted_persisted_winner(tmp_path, capsys, defect):
+    ledger = ExperimentLedger(tmp_path / "ledger.sqlite3", data_home=tmp_path / "home")
+    ledger.init_campaign("a")
+    fp = fingerprint("source")
+    rows = qualified_trials(fp, "candidate", (1.2,) * 6)
+    if defect == "thermal":
+        rows = (*rows[:-1], replace(rows[-1], thermal_throttled=True))
+    elif defect == "duplicate":
+        rows = (*rows[:-1], replace(rows[-1], candidate_run_id=rows[0].candidate_run_id))
+    elif defect == "partial":
+        rows = (*rows[:-1], replace(rows[-1], candidate_status="measurement_invalid", candidate_metric=None))
+    payload = evidence_payload(fp, rows)
+    if defect == "guard":
+        payload["guard_workloads"] = {"mixed": {"passed": False}}
+    source = tmp_path / "evidence.json"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    code, result = run_exp(
+        capsys, ledger, "record", "--campaign", "a", "--exp-id", "candidate", "--input-file", str(source),
+    )
+    assert code == 0 and result["payload"]["record"]["gate_verdict"]["verdict"] != "supported"
+    # A persisted result alone cannot override the original measurements.
+    with closing(open_database(ledger.db_path, policy=SqlitePolicy(create=False))) as db:
+        assert db is not None
+        db.execute(
+            "UPDATE experiments SET verdict = 'supported', outcome = 'verified', gate_reached = 4, "
+            "gate_detail_json = json_set(gate_detail_json, '$.distill_ready', json('true')), "
+            "joint_measurement_digest = ?", ("sha256:" + digest("prior measurement"),),
+        )
+        db.commit()
+    verification = ledger.verify_experiment("a", "candidate")
+    assert not verification.verified
+    if defect != "guard":
+        assert verification.record.gate_verdict.verdict == "inconclusive"
+        assert not verification.record.gate_verdict.distill_ready
+    with pytest.raises(MindieCoreError, match="failed verification"):
+        ledger.export_distill_candidate("a", "candidate", require_distill_ready=False)
+
+
+@pytest.mark.tier1
 def test_stdin_record_retry_repairs_manifest_and_progress(tmp_path, capsys, monkeypatch):
     ledger = ExperimentLedger(tmp_path / "ledger.sqlite3", data_home=tmp_path / "evidence-home")
     ledger.init_campaign("a")
@@ -313,6 +449,8 @@ def test_stdin_record_retry_repairs_manifest_and_progress(tmp_path, capsys, monk
     assert ledger.evidence_path(hashlib.sha256(content).hexdigest()).read_bytes() == content
     [record] = ledger.list_experiments("a")
     assert record.trials[-1].candidate_metric is None
+    assert record.trials[-1].candidate_status == "unpaired"
+    assert record.gate_verdict.paired_rounds == 5
     assert record.card_seconds is None
     assert ledger.verify_experiment("a", "candidate").verified
     code, verification = run_exp(
@@ -670,7 +808,24 @@ def test_science_gaps_do_not_count_as_infrastructure_and_rsi_enforces_floor():
 
 
 @pytest.mark.tier1
-def test_screen_cli_handoff_preserves_oom_pending_and_queued(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("admission_args", "expected_error"),
+    [
+        pytest.param(
+            (),
+            "screen_failed:five_tuple_not_certified:qwen3.5-27b:Ascend910_9392:exact_cann_patch_required",
+            id="default-shipping-requires-cann-patch",
+        ),
+        pytest.param(
+            ("--admission-mode", "uncertified_structural_probe"),
+            "unsupported_metric:e2e_ms",
+            id="structural-probe-reaches-metric-selection",
+        ),
+    ],
+)
+def test_screen_cli_handoff_preserves_oom_pending_and_queued(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], admission_args: tuple[str, ...], expected_error: str,
+) -> None:
     ledger = ExperimentLedger(tmp_path / "ledger.sqlite3")
     ledger.init_campaign("latency", metric_name="e2e_ms", direction="minimize")
     source = tmp_path / "screen-input.json"
@@ -678,12 +833,16 @@ def test_screen_cli_handoff_preserves_oom_pending_and_queued(tmp_path, capsys):
         {"candidate_id": "model", "model": "qwen3.5-27b", "sku": "a3", "source_digest": fingerprint("model").source_digest},
         {"candidate_id": "bad-sku", "model": "qwen3.5-27b", "sku": "unknown"},
     ]), encoding="utf-8")
-    assert screen_main(["--input-file", str(source), "--metric-name", "e2e_ms", "--direction", "minimize", "--json"]) == 0
+    assert screen_main([
+        "--input-file", str(source), "--metric-name", "e2e_ms", "--direction", "minimize",
+        *admission_args, "--json",
+    ]) == 0
     doc = capsys.readouterr().out
     result = json.loads(doc)
     assert result["unit"] == "ms"
     candidates = {row["candidate_id"]: row for row in result["candidates"]}
-    assert candidates["model"]["infra_error_reason"] == "unsupported_metric:e2e_ms"
+    assert candidates["model"]["status"] == "pending"
+    assert candidates["model"]["infra_error_reason"] == expected_error
     assert candidates["model"]["predicted_metric"] is None
     assert candidates["bad-sku"]["status"] == "pending"
     output = tmp_path / "screen-output.json"

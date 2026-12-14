@@ -65,18 +65,20 @@ def _write_bundle(root: Path, case: str) -> Path:
         (bundle / "trace_view.json").write_text(json.dumps(trace), encoding="ascii")
     if case != "missing-precheck":
         driver = {
-            "quarantined-banner": "26.1.1",
-            "quarantined-build-banner": "V100R001C10SPC009B220",
+            "mixed-banner": "26.1.1",
+            "mixed-build-banner": "V100R001C10SPC009B220",
         }.get(case, "26.2.0")
         precheck = PRECHECK.format(driver=driver)
+        if case == "no-runtime":
+            precheck = precheck.replace(" Version: 26.2.0", "")
         if case == "configured-clock-only":
             precheck += "Chip ID: 0\nAICore Freq(MHz): 1800\n"
         (bundle / "npu_smi_precheck.txt").write_text(precheck, encoding="ascii")
     metadata: dict[str, object] = {
         "capture_id": "decode-eager",
         "driver_version": {
-            "quarantined-metadata": "26.1.1",
-            "quarantined-build-metadata": "V100R001C10SPC009B220",
+            "mixed-metadata": "26.1.1",
+            "mixed-build-metadata": "V100R001C10SPC009B220",
         }.get(case, "26.2.0"),
         "execution_mode": "eager",
         "kernel_details_path": kernel.name,
@@ -84,6 +86,12 @@ def _write_bundle(root: Path, case: str) -> Path:
     }
     if case == "partial-status":
         metadata["status"] = "partial"
+    elif case == "tainted":
+        metadata["status"] = "tainted"
+    elif case == "quarantined-sample":
+        metadata["cases"] = [{"quarantined": True}]
+    elif case == "mixed-cases":
+        metadata["cases"] = [{"driver_version": "different"}]
     elif case == "failed-cells":
         metadata["failed_cells"] = [{"mode": "eager", "error": "server exited"}]
     elif case == "runtime-skipped-case":
@@ -151,10 +159,14 @@ def test_verified_bundle_and_inventory_index(tmp_path: Path, capsys: pytest.Capt
     [
         ("empty", "empty CSV", ()),
         ("zero-duration", "no finite positive kernel durations", ()),
-        ("quarantined-metadata", "quarantined driver_version: 26.1.1", ()),
-        ("quarantined-banner", "quarantined npu-smi banner version 26.1.1", ()),
-        ("quarantined-build-metadata", "quarantined driver_version: V100R001C10SPC009B220", ()),
-        ("quarantined-build-banner", "quarantined npu-smi banner version V100R001C10SPC009B220", ()),
+        ("mixed-metadata", "conflicting driver identities", ()),
+        ("mixed-banner", "conflicting driver identities", ()),
+        ("mixed-build-metadata", "conflicting driver identities", ()),
+        ("mixed-build-banner", "conflicting driver identities", ()),
+        ("mixed-cases", "conflicting driver identities", ()),
+        ("no-runtime", "missing or ambiguous npu-smi driver identity", ()),
+        ("tainted", "incomplete capture status: tainted", ()),
+        ("quarantined-sample", "explicit contamination marker", ()),
         ("manifest-checksum", "SHA256SUMS: SHA-256 mismatch", ()),
         ("metadata-checksum", "metadata checksum: SHA-256 mismatch", ()),
         ("missing-precheck", "missing valid npu-smi precheck evidence", ()),
@@ -203,10 +215,26 @@ def test_inventory_rejects_each_invalid_bundle(
     assert any(error in reason for reason in index["bundles"][0]["errors"])
 
 
+@pytest.mark.parametrize("driver", ["26.1.1", "26.2.rc1"])
+def test_driver_identity_uses_runtime_across_metadata_and_precheck(tmp_path: Path, driver: str) -> None:
+    bundle = _write_bundle(tmp_path, "verified")
+    meta = bundle / "capture_meta.json"
+    metadata = json.loads(meta.read_text(encoding="ascii"))
+    metadata.update(driver_version=driver, cann_version="26.1.1")
+    meta.write_text(json.dumps(metadata), encoding="ascii")
+    raw = PRECHECK.format(driver=driver).replace(f"npu-smi {driver}", "npu-smi different-tool")
+    (bundle / "npu_smi_precheck.txt").write_text(raw, encoding="ascii")
+    write_bundle_sha256sums(bundle)
+    result = verify_bundle_dir(bundle)
+    assert result.status == "verified"
+    assert result.driver_version == driver
+    assert result.cann_version == "26.1.1"
+
+
 def test_bundle_verify_rejects_idle_receipt_and_precheck_as_dvfs_fallback(tmp_path: Path) -> None:
     bundle = _write_bundle(tmp_path, "verified")
     raw_after = bundle / "npu_smi_after.txt"
-    raw_after.write_text(PRECHECK.format(driver="25.6.rc1"), encoding="ascii")
+    raw_after.write_text(PRECHECK.format(driver="26.2.0"), encoding="ascii")
     receipt = {
         "schema_version": "mindie-npu-smi-release-receipt/1",
         "phase": "release",
@@ -224,7 +252,7 @@ def test_bundle_verify_rejects_idle_receipt_and_precheck_as_dvfs_fallback(tmp_pa
         ],
         "raw_npu_smi_sha256": hashlib.sha256(raw_after.read_bytes()).hexdigest(),
         "raw_npu_smi_path": raw_after.name,
-        "driver_version": "25.6.rc1",
+        "driver_version": "26.2.0",
     }
     (bundle / "npu_smi_release_receipt.json").write_text(json.dumps(receipt), encoding="ascii")
     write_bundle_sha256sums(bundle)
@@ -233,6 +261,21 @@ def test_bundle_verify_rejects_idle_receipt_and_precheck_as_dvfs_fallback(tmp_pa
     assert with_trace.status == "verified"
     assert with_trace.observed_aicore_freq_mhz == 1650.0
 
+    raw_after.write_text(PRECHECK.format(driver="26.1.1"), encoding="ascii")
+    receipt["raw_npu_smi_sha256"] = hashlib.sha256(raw_after.read_bytes()).hexdigest()
+    (bundle / "npu_smi_release_receipt.json").write_text(json.dumps(receipt), encoding="ascii")
+    write_bundle_sha256sums(bundle)
+    mixed = verify_bundle_dir(bundle)
+    assert mixed.status == "rejected"
+    assert any("inconsistent with receipt" in error for error in mixed.errors)
+    receipt["driver_version"] = "26.1.1"
+    (bundle / "npu_smi_release_receipt.json").write_text(json.dumps(receipt), encoding="ascii")
+    write_bundle_sha256sums(bundle)
+    assert any("conflicting driver identities" in error for error in verify_bundle_dir(bundle).errors)
+    raw_after.write_text(PRECHECK.format(driver="26.2.0"), encoding="ascii")
+    receipt["driver_version"] = "26.2.0"
+    receipt["raw_npu_smi_sha256"] = hashlib.sha256(raw_after.read_bytes()).hexdigest()
+    (bundle / "npu_smi_release_receipt.json").write_text(json.dumps(receipt), encoding="ascii")
     (bundle / "trace_view.json").unlink()
     write_bundle_sha256sums(bundle)
     receipt_only = verify_bundle_dir(bundle, require_precheck=True, require_aicore_freq=True)

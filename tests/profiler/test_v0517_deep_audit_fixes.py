@@ -32,6 +32,7 @@ from threading import Event as ThreadEvent
 from threading import Thread
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
@@ -115,12 +116,17 @@ def test_case_accepts_three_required_keys_and_propagates_draft_prepare():
     assert geometry["draft_prepare"] is True
 
     services = _sim_export_services()
+    probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = services.compose_case(
         "deepseek-v3.2", "a3", tp=8, ep=8, prompt_tokens=64, output_tokens=4,
-        layers=4, mtp_proposal_tokens=1,
+        layers=4, mtp_proposal_tokens=1, admission_mode=probe,
     )
     with use_sim_export_services(services):
         structure = _export_structure(case, geometry)
+    assert structure["source"] == {
+        "kind": "mindie_profiler_case_ingress", "schema": "mindie-model-structure/1",
+        "admission_mode": probe.value, "provenance_tier": "UNCERTIFIED_STRUCTURAL_PROBE",
+    }
     assert structure["execution"]["draft_prepare"] is True
     assert any(
         node["op_id"].startswith("draft_prefill.") and node.get("contract")
@@ -555,6 +561,19 @@ def _assert_cold_build_timeout(tmp_path, cann_cpu_layout, capture_cpu_lease, *,
     assert not command_started.exists()
     assert not list(cache.glob("*.so"))
     assert report["elapsed_ms"] < 1000 * upper_wall_s
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN ABI discovery requires Linux")
+def test_shim_builder_reports_expired_budget_before_lock(tmp_path, cann_cpu_layout):
+    from mindie_agent.profiler.capture import cann_abi
+
+    root, _, compiler = cann_cpu_layout
+    install = cann_abi.discover_cann9(root)
+    cache = tmp_path / "cache"
+    expired = Deadline.from_timeout(0.0, cleanup_grace_s=0.0)
+    with pytest.raises(cann_abi.ShimBuildTimeoutError, match="before acquiring the shim build lock"):
+        cann_abi.ensure_capture_shim_binary(install, cache_root=cache, compiler=compiler, deadline=expired)
+    assert not list(cache.iterdir())
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native CANN ABI discovery requires Linux")
@@ -1276,8 +1295,10 @@ def test_r4_batched_matmul_groups_and_qbmm_scale_epilogue():
     })
     assert err is None and plan is not None
     op = plan.ops[0]
-    ep = op.quant.matrix_epilogue.value
-    assert ep.row_scale_bytes == pytest.approx(16.0)
-    assert ep.column_scale_bytes == pytest.approx(128.0)
+    ep = dict(op.metadata)["matrix_epilogue"]
+    assert ep["kind"] == "row_column_scale"
+    assert ep["row_scale_bytes"] == pytest.approx(16.0)
+    assert ep["column_scale_bytes"] == pytest.approx(128.0)
+    assert ep["operations_per_output"] == pytest.approx(2.0)
     assert op.mte2_bytes == pytest.approx(4 * 64 + 64 * 64 + 16 + 128)
     assert op.mte3_bytes == pytest.approx(4 * 64 * 2)

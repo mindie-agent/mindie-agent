@@ -39,7 +39,6 @@ import re
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import replace
 from functools import lru_cache
-from operator import setitem
 from pathlib import Path
 from types import MappingProxyType
 from typing import (
@@ -57,11 +56,15 @@ from mindie_agent.contracts.stage_e_admission import (
     StackReleasePin,
     is_supported_effective_quant_class,
 )
+from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.ascend import (
     ASCEND_TOPOLOGY_PRESETS,
     DERIVED_ASCEND_SKUS,
     _builtin_profile_spec,
     profile_spec,
+)
+from mindie_agent.sim.backends.ascend import (
+    materialize as materialize_ascend,
 )
 from mindie_agent.sim.catalog.checkpoint_models import CHECKPOINT_MODELS
 from mindie_agent.sim.catalog.config import (
@@ -74,7 +77,6 @@ from mindie_agent.sim.catalog.config import (
     _identity_profile,
     _profile_for_identity,
     _with_language_model_scope,
-    entry_value,
 )
 from mindie_agent.sim.catalog.loading import (
     ModelCatalogMiss,
@@ -117,6 +119,7 @@ from mindie_agent.sim.schema.model_types import (
     LayerSequence,
     QuantSpec,
     category_overrides_from_mapping,
+    hydrate_model_lowering_hints_bridge,
     merge_source,
 )
 from mindie_agent.sim.schema.stack import WorkloadDomain, WorkUnitKind, resolve_synthetic_preset_tag
@@ -798,12 +801,18 @@ def synthetic_checkpoint_quant_map(
     )
 
 
+def _opt_str(raw: Mapping[str, JsonValue], key: str) -> str:
+    if key in raw:
+        return str(raw[key])
+    return ""
+
+
 def infer_workload_domain(model_spec: ModelSpec) -> WorkloadDomain:
     """Classify a ``ModelSpec`` structurally into ``llm`` / ``vlm`` / ``diffusion``."""
     facts = dict(model_spec.catalog_facts or ())
-    source = {key: value for key, value in (model_spec.metadata or ())}
-    explicit = str(source.get("domain") or facts.get("workload_domain") or "").strip().lower()
-    if explicit == "vlm" and source.get("language_model_only") is True:
+    fact_domain = _opt_str(facts, "workload_domain")
+    explicit = (model_spec.domain if model_spec.domain else fact_domain).strip().lower()
+    if explicit == "vlm" and model_spec.language_model_only:
         return "llm"
     match explicit:
         case "llm" | "vlm" | "diffusion" | "custom":
@@ -816,7 +825,7 @@ def infer_workload_domain(model_spec: ModelSpec) -> WorkloadDomain:
         model_type = str(facts.get("model_type") or facts.get("family") or "").strip().lower()
         if _matches_diffusion_domain(model_type):
             return "diffusion"
-    if source.get("language_model_only") is True:
+    if model_spec.language_model_only:
         return "llm"
     if model_spec.vision.present or bool(facts.get("vision_present")):
         return "vlm"
@@ -923,6 +932,19 @@ def _hardware_backend(sku: str) -> str:
     raise ModelingError(f"unknown_hardware_sku:{sku}")
 
 
+def matrix_machine(sku: str, *, packages_per_node: int) -> Hardware:
+    """Resolve a one-node fabric probe from the same registered SKU as the matrix."""
+    resolved = resolve_hardware_sku(sku)
+    profile = profile_spec(resolved)
+    if not profile.present:
+        raise ModelingError(f"unknown_ascend_sku:{sku}")
+    dies = profile.value.get("dies_per_package")
+    if type(dies) is not int or dies <= 0 or packages_per_node <= 0:
+        raise ModelingError(f"invalid_fabric_geometry:{sku}")
+    ranks = packages_per_node * dies
+    return parse_hardware(materialize_ascend({"sku": resolved, "num_devices": ranks, "ranks_per_node": ranks}))
+
+
 def _resolve_hardware(hardware: str | Mapping[str, JsonValue]) -> tuple[str, str, str]:
     """Return the canonical SKU, vendor adapter and any alias topology preset."""
     if isinstance(hardware, Mapping):
@@ -961,16 +983,13 @@ def _read_config_json(path: Path) -> JsonObject:
     return dict(data)
 
 
-def _sync_kv_cache_tag(meta: JsonObject, quant_spec: QuantSpec | None) -> None:
+def _resolved_kv_cache_tag(quant_spec: QuantSpec | None) -> str:
     if quant_spec is None:
-        return
+        return ""
     src = dict(quant_spec.source or ())
     tag = str(src.get("kv_cache_tag") or "").strip()
     kv_low = str(quant_spec.kv_dtype or "").strip().lower()
-    if tag and "fp8" in kv_low:
-        setitem(meta, "kv_cache_tag", tag)
-    else:
-        dict.pop(meta, "kv_cache_tag", None)
+    return tag if (tag and "fp8" in kv_low) else ""
 
 
 def _mapping_declares_hf_quant(raw: Mapping[str, JsonValue]) -> bool:
@@ -997,23 +1016,31 @@ def _attach_checkpoint_quant(
 ) -> ModelSpec:
     if quant_spec is None and not repo_id:
         return spec
-    fields = {key: value for key, value in spec.metadata}
-    if repo_id:
-        fields["checkpoint_repo_id"] = repo_id
+    next_repo = repo_id or spec.checkpoint_repo_id
     if quant_spec is not None:
-        fields["checkpoint_quant_declared"] = True
-        if quant_spec.layer_quant_overrides and "layer_quant_overrides" not in fields:
-            fields["layer_quant_overrides"] = quant_spec.layer_quant_overrides_dict()
-        _sync_kv_cache_tag(fields, quant_spec)
+        next_hints = spec.lowering_hints
+        if quant_spec.layer_quant_overrides and not next_hints.layer_quant_overrides:
+            layer_q_dict = quant_spec.layer_quant_overrides_dict()
+            hydrated_hints = hydrate_model_lowering_hints_bridge((("layer_quant_overrides", layer_q_dict),))
+            next_hints = replace(
+                next_hints,
+                layer_quant_overrides=hydrated_hints.layer_quant_overrides,
+                native_layer_quant_overrides=hydrated_hints.native_layer_quant_overrides,
+            )
+        kv_tag = _resolved_kv_cache_tag(quant_spec)
+        next_cache_policy = replace(spec.cache_policy, kv_cache_tag=kv_tag)
         return replace(
             spec,
             quant=Slot.of(quant_spec),
             quantization=str(quant_spec.name),
             weight_dtype=str(quant_spec.weight_format),
             kv_dtype=str(quant_spec.kv_dtype),
-            metadata=tuple(sorted(fields.items())),
+            checkpoint_repo_id=next_repo,
+            checkpoint_quant_declared=True,
+            cache_policy=next_cache_policy,
+            lowering_hints=next_hints,
         )
-    return replace(spec, metadata=tuple(sorted(fields.items())))
+    return replace(spec, checkpoint_repo_id=next_repo)
 
 
 def _read_standalone_quantize_config(base_dir: Path) -> JsonObject | None:
@@ -1096,9 +1123,9 @@ def _local_checkpoint_quant_map(
         if _mapping_declares_hf_quant(model_arg):
             return _declared_hf_quant(model_arg, f"inline/{model_spec.name or 'hf-config'}")
         return None
-    if not isinstance(model_arg, (Path, str)):
+    if isinstance(model_arg, ModelSpec):
         return None
-    candidate = Path(model_arg).expanduser() if isinstance(model_arg, str) else model_arg.expanduser()
+    candidate = Path(model_arg).expanduser()
     if not candidate.exists():
         return None
     from mindie_agent.sim.catalog.checkpoint_reader import (
@@ -1128,6 +1155,97 @@ def _local_checkpoint_quant_map(
     return None
 
 
+_CURATED_MATCHABLE_QUANTS = frozenset({
+    "w8a8_dynamic", "w8a8_mxfp8", "mxfp8", "w4a4_mxfp4", "mxfp4", "w4a8_dynamic", "w4a8", "w4a8_mxfp",
+})
+
+
+def _curated_matches_explicit_quant(
+    qmap: CheckpointQuantMap,
+    raw_q_str: str,
+    *,
+    declared_preset: str,
+) -> bool:
+    mqt = qmap.model_quant_type.strip().lower()
+    tags = frozenset(
+        rule.raw_tag.strip().lower() for rule in qmap.rules if rule.raw_tag.strip().lower() not in {"", "float"}
+    )
+    if not tags:
+        return False
+    if raw_q_str == "w8a8_dynamic":
+        return mqt == "w8a8_dynamic" and tags <= {"w8a8_dynamic"}
+    if raw_q_str in {"w8a8_mxfp8", "mxfp8"}:
+        return mqt == "w8a8_mxfp8" and tags <= {"w8a8_mxfp8"}
+    if raw_q_str in {"w4a4_mxfp4", "mxfp4"}:
+        return mqt == "w4a4_mxfp4" and "w4a4_mxfp4" in tags and tags <= {"w4a4_mxfp4", "w8a8_mxfp8"}
+    if raw_q_str in {"w4a8_dynamic", "w4a8"}:
+        return (
+            mqt in {"w4a8_dynamic", "w4a8"}
+            and "w4a8_dynamic" in tags
+            and not (tags & {"w4a8_mxfp", "w8a8_mxfp8", "w4a4_mxfp4"})
+        )
+    if raw_q_str == "w4a8_mxfp":
+        return (mqt == "w4a8_mxfp" or declared_preset == "w4a8_mxfp") and any(
+            "mxfp" in tag or "w4a8" in tag for tag in tags
+        )
+    return False
+
+
+def _match_curated_quant_checkpoint(
+    canon: str,
+    raw_q_str: str,
+    *,
+    hw_family: str,
+    has_cache_bits: bool,
+) -> Slot[CheckpointQuantMap]:
+    """Match an explicit quant preset string to the model's curated shipping checkpoint when exact."""
+    canon_low = canon.strip().lower()
+    raw_low = raw_q_str.strip().lower()
+    hw_low = hw_family.strip().lower()
+    if has_cache_bits or not canon_low or raw_low not in _CURATED_MATCHABLE_QUANTS:
+        return EMPTY_SLOT
+    from mindie_agent.sim.catalog.checkpoint_reader import (
+        curated_default_rows,
+        lookup_curated_checkpoint,
+    )
+
+    rows = [
+        (hardware.strip().lower(), repo, preset.strip().lower(), opts)
+        for model, hardware, repo, preset, opts in curated_default_rows()
+        if model.strip().lower() == canon_low
+    ]
+    if not rows:
+        return EMPTY_SLOT
+    ordered = [row for row in rows if row[0] == hw_low] + [row for row in rows if row[0] != hw_low]
+    seen: set[str] = set()
+    for _, repo, preset, opts in ordered:
+        candidates: list[tuple[str, str]] = [(repo, preset)]
+        for key in ("w8a8_repo_id", "w4a8_repo_id"):
+            alt_repo = opts.get(key)
+            if isinstance(alt_repo, str) and alt_repo:
+                candidates.append((alt_repo, ""))
+        raw_alts = opts.get("alternatives")
+        if isinstance(raw_alts, (list, tuple)):
+            for alt_repo in raw_alts:
+                if isinstance(alt_repo, str) and alt_repo:
+                    candidates.append((alt_repo, ""))
+        for cand_repo, decl_preset in candidates:
+            if cand_repo in seen:
+                continue
+            seen.add(cand_repo)
+            found = lookup_curated_checkpoint(cand_repo)
+            if not found.present:
+                continue
+            qmap = found.value
+            if qmap.source_format == "unquantized_native" or not (qmap.rules or qmap.layer_exceptions):
+                continue
+            if qmap.cache_rule.kv_tag or qmap.cache_rule.index_tag:
+                continue
+            if _curated_matches_explicit_quant(qmap, raw_low, declared_preset=decl_preset):
+                return Slot.of(qmap)
+    return EMPTY_SLOT
+
+
 def _explicit_checkpoint_quant_map(
     quant: _QuantInput | None,
     *,
@@ -1136,6 +1254,7 @@ def _explicit_checkpoint_quant_map(
     native_dtype: str,
     lookup_curated: Callable[[str], CheckpointQuantMap | None],
     model_spec: ModelSpec | None = None,
+    hw_family: str = "",
 ) -> tuple[CheckpointQuantMap, QuantSpec | None, str, str | None, str | None] | None:
     """[Cohesive-Pipeline] Single-pass explicit quant resolver mapping strings, mappings, and QuantSpec to CheckpointQuantMap."""
     if isinstance(quant, str):
@@ -1163,7 +1282,7 @@ def _explicit_checkpoint_quant_map(
                         f"invalid_quant_override:{quant} — {_format_quant_suggestions(raw_q_str)}"
                     ) from exc
                 norm_key = recipe.projection_preset
-                if norm_key == "w4a8" or (norm_key == "w4a16" and recipe.weight_dtype == "int8"):
+                if norm_key in {"w4a8", "w8a16"}:
                     exceptions = _build_override_layer_exceptions(recipe.spec, model_spec, eff_native=native_dtype)
                 if recipe.cache_bits.present:
                     source = dict(recipe.spec.source)
@@ -1171,6 +1290,22 @@ def _explicit_checkpoint_quant_map(
                         kv_tag=source["kv_cache_tag"], kv_scale_dtype=source["kv_scale_dtype"],
                         kv_offset_dtype=source["kv_offset_dtype"], provenance="cli_override",
                     )
+                else:
+                    matched_curated = _match_curated_quant_checkpoint(
+                        canon, raw_q_str, hw_family=hw_family, has_cache_bits=False,
+                    )
+                    if matched_curated.present:
+                        from mindie_agent.sim.catalog.checkpoint_reader import (
+                            quant_spec_from_checkpoint_map,
+                        )
+
+                        return (
+                            matched_curated.value,
+                            quant_spec_from_checkpoint_map(matched_curated.value),
+                            "",
+                            None,
+                            None,
+                        )
             return (
                 CheckpointQuantMap(
                     provenance=CheckpointProvenance(
@@ -1183,7 +1318,7 @@ def _explicit_checkpoint_quant_map(
             )
         return None
     if isinstance(quant, QuantSpec):
-        ckpt_ref = entry_value(quant.source, "checkpoint").value_or("")
+        ckpt_ref = next((val for key, val in quant.source if key == "checkpoint"), "")
         curated = lookup_curated(str(ckpt_ref)) if ckpt_ref else None
         if curated is not None:
             from mindie_agent.sim.catalog.checkpoint_reader import quant_spec_from_checkpoint_map
@@ -1350,14 +1485,13 @@ def resolve_checkpoint_quant_map(
     if not native_dtype:
         raise ModelingError(f"checkpoint_native_float_dtype_required:{model_spec.name}")
     canon = _canonical_model_id(model_arg, model_spec)
-    spec_meta = {key: value for key, value in (model_spec.metadata or ())}
     raw_q_str = quant.strip().lower() if isinstance(quant, str) else ""
 
     if quant is not None:
         explicit = _explicit_checkpoint_quant_map(
             quant, canon=canon, model_name=model_spec.name,
             native_dtype=native_dtype, lookup_curated=_lookup_explicit_curated_checkpoint,
-            model_spec=model_spec,
+            model_spec=model_spec, hw_family=_arch_key(sku),
         )
         if explicit is not None:
             return explicit
@@ -1370,7 +1504,8 @@ def resolve_checkpoint_quant_map(
         qspec = quant_spec_from_checkpoint_map(local_map) if local_map.source_format != "unquantized_native" else None
         return local_map, qspec, "", None, None
 
-    for repo_candidate in (spec_meta.get("checkpoint_repo_id"), model_arg if isinstance(model_arg, str) else None):
+    repo_id = model_spec.checkpoint_repo_id
+    for repo_candidate in (repo_id if repo_id else None, model_arg if isinstance(model_arg, str) else None):
         if repo_candidate:
             match = lookup_curated_checkpoint(str(repo_candidate))
             if match.present:
@@ -1378,10 +1513,10 @@ def resolve_checkpoint_quant_map(
                 qspec = quant_spec_from_checkpoint_map(curated) if curated.source_format != "unquantized_native" else None
                 return curated, qspec, "", None, None
 
-    if repo_id := spec_meta.get("checkpoint_repo_id"):
+    if repo_id:
         from mindie_agent.sim.catalog.npu_checkpoints import resolve_checkpoint_metadata
 
-        resolved = resolve_checkpoint_metadata(str(repo_id), hw_family=_arch_key(sku), allow_network=False)
+        resolved = resolve_checkpoint_metadata(repo_id, hw_family=_arch_key(sku), allow_network=False)
         if not (resolved.checkpoint_quant_map.present and resolved.quant_spec.present):
             raise ModelingError(f"checkpoint_quantization_unresolved:{repo_id}:{sku}")
         return resolved.checkpoint_quant_map.value, resolved.quant_spec.value, "", None, None
@@ -1530,9 +1665,18 @@ def _build_composition_model(
     return build_model_spec(name, raw, language_model_only=language_model_only, open_modeling=open_modeling)
 
 
+_VISION_ONLY_COVERAGE_GAPS = frozenset({
+    VISION_BACKBONE_ONLY_GAP,
+    "vision_window_attention:full_attention_proxy",
+})
+
+
 def _omits_vision_backbone(model: ModelSpec) -> bool:
-    features = entry_value(model.metadata, "unmodeled_features").value_or(JsonNull.NULL)
-    return isinstance(features, (list, tuple)) and VISION_BACKBONE_ONLY_GAP in features
+    return VISION_BACKBONE_ONLY_GAP in model.coverage.unmodeled_features
+
+
+def _has_vision_only_coverage_gap(model: ModelSpec) -> bool:
+    return any(item in _VISION_ONLY_COVERAGE_GAPS for item in model.coverage.unmodeled_features)
 
 
 def validate_plane1_executable_model(
@@ -1542,7 +1686,7 @@ def validate_plane1_executable_model(
     """Validate shipping model structure after effective quantization selection."""
     facts = dict(model.catalog_facts)
     architectures = _declared_architectures(facts.get("architectures"))
-    source_type = entry_value(model.metadata, "source_model_type").value_or("")
+    source_type = model.source_model_type
     model_types = _declared_architectures(facts.get("declared_model_types")) + tuple(
         value for value in (facts.get("model_type"), source_type)
         if isinstance(value, str) and value
@@ -1557,33 +1701,36 @@ def validate_plane1_executable_model(
         profile = _profile_for_identity(architectures, model_types)
     if profile in _UNMERGED_SHIPPING_PROFILES:
         raise ModelingError(f"model_shipping_architecture_unmerged:{profile}")
-    use_cla = facts.get("use_cla") is True or entry_value(model.metadata, "use_cla").value_or(False) is True
+    use_cla = facts.get("use_cla") is True or model.use_cla
     active_cla = use_cla and (
         profile == "hunyuan_dense_v1"
         or any(_identity_profile(name) == "hunyuan_dense_v1" for name in (*architectures, *model_types))
     )
     if profile in _DRAFT_PROFILES or active_cla:
         raise ModelingError(f"model_standalone_draft_unsupported:{model.name}")
-    language_model_only = (
-        language_model_only or entry_value(model.metadata, "language_model_only").value_or(False) is True
-    )
+    language_model_only = language_model_only or model.language_model_only
     if language_model_only and has_visual_media:
         raise ModelingError(f"model_language_only_rejects_visual_media:{model.name}")
     omitted_vision = _omits_vision_backbone(model)
-    language_model_only |= infer_text_scope and not has_visual_media and omitted_vision
+    language_model_only |= infer_text_scope and not has_visual_media and _has_vision_only_coverage_gap(model)
     if not language_model_only and (omitted_vision or (
         (facts.get("vision_declared") or facts.get("vision_present") or has_visual_media
-         or entry_value(model.metadata, "domain").value_or("") == "vlm")
+         or model.domain == "vlm")
         and not model.vision.present
     )):
         raise ModelingError(f"model_vision_unmodeled:{model.name}")
     structural = _with_language_model_scope(model, language_model_only) if language_model_only else model
-    coverage = entry_value(structural.metadata, "model_coverage").value_or("unknown")
+    coverage = structural.coverage.status
     if coverage != "complete":
         raise ModelingError(f"model_coverage_incomplete:{coverage}:{model.name}")
-    for field in ("unmodeled_features", "degraded_submodules", "coverage_gaps"):
-        if entry_value(structural.metadata, field).value_or(False) or facts.get(field):
-            raise ModelingError(f"model_structure_gap:{field}:{model.name}")
+    gap_fields = (
+        ("unmodeled_features", structural.coverage.unmodeled_features),
+        ("degraded_submodules", structural.coverage.degraded_submodules),
+        ("coverage_gaps", structural.coverage.coverage_gaps),
+    )
+    for field_name, items in gap_fields:
+        if items or (field_name in facts and facts[field_name]):
+            raise ModelingError(f"model_structure_gap:{field_name}:{model.name}")
     if not isinstance(profile, str) or profile not in _MODEL_PROFILES:
         raise ModelingError(f"model_architecture_unrecognized:{profile or model.name}")
     _validate_plane1_quantization(model, effective_quant_class)
@@ -1593,13 +1740,14 @@ def _validate_plane1_quantization(model: ModelSpec, effective_quant_class: str |
     from mindie_agent.sim.catalog.checkpoint_reader import _SUPPORTED_HF_QUANT_METHODS
 
     quant = model.quant.value if model.quant.present else None
-    declared = entry_value(model.metadata, "declared_quantization").value_or(JsonNull.NULL)
-    methods = [entry_value(model.metadata, "quant_method").value_or("")]
-    if isinstance(declared, dict) and "quant_method" in declared:
-        methods.append(declared["quant_method"])
+    methods: list[str] = []
+    if model.lowering_hints.quant_method:
+        methods.append(model.lowering_hints.quant_method)
+    if model.lowering_hints.declared_quant_method:
+        methods.append(model.lowering_hints.declared_quant_method)
     if quant is not None:
-        source_method = entry_value(quant.source, "quant_method").value_or("")
-        if source_method.casefold() != "float":
+        source_method = next((val for key, val in quant.source if key == "quant_method"), "")
+        if source_method and source_method.casefold() != "float":
             methods.append(source_method)
     for value in methods:
         method = str(value).strip().casefold()
@@ -1631,7 +1779,7 @@ _CANONICAL_NATIVE_QUANT_DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float3
 
 
 def _scope_resolved_model(model: ModelSpec, language_model_only: bool) -> ModelSpec:
-    if not language_model_only or entry_value(model.metadata, "language_model_only").value_or(False) is True:
+    if not language_model_only or model.language_model_only:
         return model
     from mindie_agent.sim.catalog.model_facts import with_weight_facts
 
@@ -1639,8 +1787,8 @@ def _scope_resolved_model(model: ModelSpec, language_model_only: bool) -> ModelS
 
 
 def scope_composed_text_model(model: ModelSpec, *, has_declared_workload: bool) -> ModelSpec:
-    """Scope explicit text scenarios and catalog probes with an omitted vision backbone."""
-    if (has_declared_workload or has_builtin_model(model.name)) and _omits_vision_backbone(model):
+    """Scope explicit text scenarios and catalog probes with vision-only coverage gaps."""
+    if (has_declared_workload or has_builtin_model(model.name)) and _has_vision_only_coverage_gap(model):
         return _scope_resolved_model(model, True)
     return model
 
@@ -1682,6 +1830,14 @@ def _resolve_model_spec(
                 quant = quant_spec_from_checkpoint_map(qmap, base_config=raw)
                 return _attach_checkpoint_quant(spec, quant)
         return spec
+    return _resolve_model_location(
+        model, hw_family=hw_family, language_model_only=language_model_only, open_modeling=open_modeling,
+    )
+
+
+def _resolve_model_location(
+    model: str | Path, *, hw_family: str, language_model_only: bool, open_modeling: bool,
+) -> ModelSpec:
     if isinstance(model, Path):
         resolved_path = model.expanduser()
         raw = _read_config_json(resolved_path)
@@ -1699,7 +1855,7 @@ def _resolve_model_spec(
             )
         qspec = _read_companion_quant_spec(resolved_path, raw)
         return _attach_checkpoint_quant(spec, qspec)
-    if not isinstance(model, str) or not model.strip():
+    if not model.strip():
         raise ModelingError(f"invalid_model_identifier:{model}")
     key = model.strip()
     canonical = resolve_catalog_alias(key)
@@ -1877,17 +2033,25 @@ def _apply_quant_override(
                 index_dtype=str(base_quant.index_dtype),
                 index_scale_dtype=str(base_quant.index_scale_dtype),
             )
-        fields = {key: value for key, value in model_spec.metadata}
-        if quant.layer_quant_overrides and "layer_quant_overrides" not in fields:
-            fields["layer_quant_overrides"] = quant.layer_quant_overrides_dict()
-        _sync_kv_cache_tag(fields, quant)
+        next_hints = model_spec.lowering_hints
+        if quant.layer_quant_overrides and not next_hints.layer_quant_overrides:
+            layer_q_dict = quant.layer_quant_overrides_dict()
+            hydrated_hints = hydrate_model_lowering_hints_bridge((("layer_quant_overrides", layer_q_dict),))
+            next_hints = replace(
+                next_hints,
+                layer_quant_overrides=hydrated_hints.layer_quant_overrides,
+                native_layer_quant_overrides=hydrated_hints.native_layer_quant_overrides,
+            )
+        kv_tag = _resolved_kv_cache_tag(quant)
+        next_cache_policy = replace(model_spec.cache_policy, kv_cache_tag=kv_tag)
         updated = replace(
             model_spec,
             quant=Slot.of(quant),
             quantization=str(quant.name),
             weight_dtype=str(quant.weight_format),
             kv_dtype=str(quant.kv_dtype),
-            metadata=tuple(sorted(fields.items())),
+            cache_policy=next_cache_policy,
+            lowering_hints=next_hints,
         )
         _validate_explicit_quant_for_hardware(updated, machine, quant.name)
         return updated
@@ -1918,16 +2082,29 @@ def _apply_quant_override(
         if raw_key in _CHECKPOINT_NATIVE_QUANT_TOKENS:
             _validate_explicit_quant_for_hardware(model_spec, machine, raw_key)
             return model_spec
+        if raw_key in _CURATED_MATCHABLE_QUANTS and not model_spec.checkpoint_quant_declared:
+            sku_hint = str(machine.get("sku") or machine.get("arch") or "")
+            hw_fam = _arch_key(sku_hint) if sku_hint else ""
+            matched_curated = _match_curated_quant_checkpoint(
+                str(model_spec.name), raw_key, hw_family=hw_fam, has_cache_bits=False,
+            )
+            if matched_curated.present:
+                from mindie_agent.sim.catalog.checkpoint_reader import (
+                    quant_spec_from_checkpoint_map,
+                )
+
+                return _apply_quant_override(
+                    model_spec, quant_spec_from_checkpoint_map(matched_curated.value), machine,
+                )
         try:
             updated = apply_model_overrides(model_spec, {"quantization": raw_key})
         except (ValueError, ModelingError) as exc:
             raise ModelingError(
                 f"invalid_quant_override:{quant} — {_format_quant_suggestions(raw_key)}"
             ) from exc
-        fields = {key: value for key, value in updated.metadata}
-        if "kv_cache_tag" in fields and "fp8" not in str(updated.kv_dtype or "").lower():
-            fields.pop("kv_cache_tag", None)
-            updated = replace(updated, metadata=tuple(sorted(fields.items())))
+        if updated.cache_policy.kv_cache_tag and "fp8" not in str(updated.kv_dtype or "").lower():
+            next_policy = replace(updated.cache_policy, kv_cache_tag="")
+            updated = replace(updated, cache_policy=next_policy)
         _validate_explicit_quant_for_hardware(updated, machine, quant)
         return updated
     if isinstance(quant, Mapping):
@@ -1936,10 +2113,9 @@ def _apply_quant_override(
             model_spec,
             {"quant": qdict, "kv_dtype": str(qdict.get("kv_dtype", model_spec.kv_dtype))},
         )
-        fields = {key: value for key, value in updated.metadata}
-        if "kv_cache_tag" in fields and "fp8" not in str(updated.kv_dtype or "").lower():
-            fields.pop("kv_cache_tag", None)
-            updated = replace(updated, metadata=tuple(sorted(fields.items())))
+        if updated.cache_policy.kv_cache_tag and "fp8" not in str(updated.kv_dtype or "").lower():
+            next_policy = replace(updated.cache_policy, kv_cache_tag="")
+            updated = replace(updated, cache_policy=next_policy)
         _validate_explicit_quant_for_hardware(updated, machine, qdict.get("name", qdict))
         return updated
     raise ModelingError(f"invalid_quant_override:{quant} — {_format_quant_suggestions(str(quant))}")
@@ -1956,18 +2132,16 @@ def _declared_int(value: JsonValue) -> int:
 def _resolve_max_position_embeddings(
     model: str | Path | Mapping[str, JsonValue], model_spec: ModelSpec,
 ) -> int:
-    if isinstance(model_spec, _PositionLimit) and model_spec.max_position_embeddings:
+    if model_spec.max_position_embeddings:
         return int(model_spec.max_position_embeddings)
-    for declarations in (model_spec.catalog_facts, model_spec.metadata):
-        limits = dict(declarations)
-        src = limits.get("max_position_embeddings", 0)
-        if src:
-            return _declared_int(src)
+    limits = dict(model_spec.catalog_facts)
+    if "max_position_embeddings" in limits and limits["max_position_embeddings"]:
+        return _declared_int(limits["max_position_embeddings"])
     if (source := _scaled_catalog_source(model)) is not None:
         model = source
     raw: Mapping[str, JsonValue]
-    if isinstance(model, Path):
-        raw = _read_config_json(model)
+    if isinstance(model, Mapping):
+        raw = model
     elif isinstance(model, str):
         key = model.strip()
         canonical = MODEL_ALIASES.get(key, ARCHITECTURE_PRESET_ALIASES.get(key, key))
@@ -1977,7 +2151,7 @@ def _resolve_max_position_embeddings(
             return 0
         raw = _read_config_json(cfg_path)
     else:
-        raw = model
+        raw = _read_config_json(model)
     text = raw.get("text_config")
     val = raw.get("max_position_embeddings") or (
         text.get("max_position_embeddings") if isinstance(text, Mapping) else None

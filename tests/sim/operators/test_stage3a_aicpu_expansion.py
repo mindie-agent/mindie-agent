@@ -59,7 +59,6 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     AIV_NON_AR_MAX_PER_RANK_BYTES,
     CCU_NON_AR_MAX_TOTAL_BYTES,
     CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES,
-    CCU_SCHED_ALLREDUCE_MAX_BYTES,
     DEFAULT_HCCL_BUFFSIZE_BYTES,
     WireCollectiveKind,
     compute_aicpu_launch_ms,
@@ -184,27 +183,30 @@ def test_selector_engine_payload_and_p2p_bounds_a5_and_a3_a2() -> None:
     route4_a5 = resolve_fabric_route(hw_a5, _group(hw_a5, (0, 1, 2, 3)), local_die=0)
     route128_a5 = resolve_fabric_route(hw_a5, _group(hw_a5, tuple(range(128)), "d2d_superpod"), local_die=0)
 
-    # A5 CCU_MS / CCU_SCHED: AllGather / ReduceScatter > 2 MiB fall back to AICPU_TS;
-    # AlltoAll is NOT bounded by the 2 MiB non-AR cap (3 MiB dcp_output_alltoall stays CCU).
+    # A5 selector scopes the AG/RS size guard to non-mesh communication.
     dcp_alltoall_3mib = 3 * 1024 * 1024
     for mode in ("CCU_MS", "CCU_SCHED"):
-        op_ag = _make_collective_op(hw_a5, "allgather", mode=mode)
-        per_rank_2mib = CCU_NON_AR_MAX_TOTAL_BYTES // 4
-        assert resolve_hccl_executor(op_ag, hw_a5, route4_a5, collective="allgather", payload_bytes=per_rank_2mib, dtype="bf16") == mode.lower()
-        assert resolve_hccl_executor(op_ag, hw_a5, route4_a5, collective="allgather", payload_bytes=per_rank_2mib + 2, dtype="bf16") == "aicpu_sdma"
-        op_rs = _make_collective_op(hw_a5, "reduce_scatter", mode=mode)
-        assert resolve_hccl_executor(op_rs, hw_a5, route4_a5, collective="reduce_scatter", payload_bytes=CCU_NON_AR_MAX_TOTAL_BYTES, dtype="bf16") == mode.lower()
-        assert resolve_hccl_executor(op_rs, hw_a5, route4_a5, collective="reduce_scatter", payload_bytes=CCU_NON_AR_MAX_TOTAL_BYTES + 16, dtype="bf16") == "aicpu_sdma"
+        for collective in ("allgather", "reduce_scatter"):
+            op = _make_collective_op(hw_a5, collective, mode=mode)
+            cap = CCU_NON_AR_MAX_TOTAL_BYTES // (4 if collective == "allgather" else 1)
+            for levels, payload, expected in (
+                (1, cap + 16, mode.lower()), (2, cap, mode.lower()), (2, cap + 16, "aicpu_sdma"),
+            ):
+                assert resolve_hccl_executor(
+                    op, hw_a5, route4_a5, collective=collective, payload_bytes=payload, dtype="bf16",
+                    topo_level_count=levels,
+                ) == expected
         op_a2a = _make_collective_op(hw_a5, "alltoall", mode=mode)
-        assert resolve_hccl_executor(op_a2a, hw_a5, route4_a5, collective="alltoall", payload_bytes=CCU_NON_AR_MAX_TOTAL_BYTES + 16, dtype="bf16") == mode.lower()
-        assert resolve_hccl_executor(op_a2a, hw_a5, route4_a5, collective="alltoall", payload_bytes=dcp_alltoall_3mib, dtype="bf16") == mode.lower()
+        assert resolve_hccl_executor(op_a2a, hw_a5, route4_a5, collective="alltoall",
+                                     payload_bytes=dcp_alltoall_3mib, dtype="bf16") == "ccu_sched"
 
-    # A5 AllReduce bounds: CCU_SCHED > 16 MiB (non-UBX R<=64) or > 32 MiB (UBX) -> AICPU_TS; CCU_MS R>64 > 32 MiB -> AICPU_TS.
+    # A5 CCU_SCHED AllReduce caps input size at P² MiB for this mesh.
+    sched_limit = len(route4_a5.ranks) ** 2 * 1024**2
     op_ar_sched = _make_collective_op(hw_a5, "allreduce", mode="CCU_SCHED")
-    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=CCU_SCHED_ALLREDUCE_MAX_BYTES, dtype="bf16") == "ccu_sched"
-    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=CCU_SCHED_ALLREDUCE_MAX_BYTES + 16, dtype="bf16") == "aicpu_sdma"
-    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES, dtype="bf16", ubx_clos_mesh_aligned=True) == "ccu_sched"
-    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES + 16, dtype="bf16", ubx_clos_mesh_aligned=True) == "aicpu_sdma"
+    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=sched_limit, dtype="bf16") == "ccu_sched"
+    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=sched_limit + 16, dtype="bf16") == "aicpu_sdma"
+    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=sched_limit, dtype="bf16", ubx_clos_mesh_aligned=True) == "ccu_sched"
+    assert resolve_hccl_executor(op_ar_sched, hw_a5, route4_a5, collective="allreduce", payload_bytes=sched_limit + 16, dtype="bf16", ubx_clos_mesh_aligned=True) == "aicpu_sdma"
     op_ar_ms_128 = _make_collective_op(hw_a5, "allreduce", mode="CCU_MS", ranks=tuple(range(128)), tier_name="d2d_superpod")
     assert resolve_hccl_executor(op_ar_ms_128, hw_a5, route128_a5, collective="allreduce", payload_bytes=CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES, dtype="bf16") == "ccu_ms"
     assert resolve_hccl_executor(op_ar_ms_128, hw_a5, route128_a5, collective="allreduce", payload_bytes=CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES + 16, dtype="bf16") == "aicpu_sdma"
@@ -265,7 +267,7 @@ def test_aicpu_kernel_expansion_trigger_matrix_across_archs_modes_and_collective
         plan = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, coll, mode="AI_CPU"), hw_a5)
         assert (plan.substitute_primary_kernel, plan.companion_kernel) == (expected_sub, A5_AICPU_LAUNCH_COMPANION_KERNEL)
 
-    # 2. A5 CCU_SCHED: small stays CCU (no companion); large non-AR (>2 MiB), large AR (>16 MiB), P2P, RoCE, PROD -> AICPU_TS.
+    # CCU_SCHED retains 1D mesh AG/RS while RoCE and PROD need AICPU_TS.
     assert resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, "allreduce", mode="CCU_SCHED", payload_bytes=65_536), hw_a5).companion_kernel == ""
     assert resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, "allgather", mode="CCU_SCHED", payload_bytes=128 * 1024), hw_a5).companion_kernel == ""
     large_ag_a5 = _make_collective_op(
@@ -274,9 +276,9 @@ def test_aicpu_kernel_expansion_trigger_matrix_across_archs_modes_and_collective
         outputs=(PhysicalTensorLayout("out", (16, 154880), (16, 154880), "ND", DTypeCode.BF16, 4_956_160, 4_956_160),),
     )
     plan_large_ag = resolve_aicpu_kernel_expansion(large_ag_a5, hw_a5)
-    assert (plan_large_ag.substitute_primary_kernel, plan_large_ag.companion_kernel) == ("hcom_allGather_AicpuKernel", A5_AICPU_LAUNCH_COMPANION_KERNEL)
+    assert (plan_large_ag.executor, plan_large_ag.companion_kernel) == ("ccu_sched", "")
     plan_large_rs = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, "reduce_scatter", mode="CCU_SCHED", payload_bytes=4 * 1024 * 1024), hw_a5)
-    assert (plan_large_rs.substitute_primary_kernel, plan_large_rs.companion_kernel) == ("hcom_reduceScatter_AicpuKernel", A5_AICPU_LAUNCH_COMPANION_KERNEL)
+    assert (plan_large_rs.executor, plan_large_rs.companion_kernel) == ("ccu_sched", "")
     plan_prod = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, "allreduce", mode="CCU_MS", reduction_op_kind="prod"), hw_a5)
     assert (plan_prod.substitute_primary_kernel, plan_prod.companion_kernel) == ("hcom_allReduce_AicpuKernel", A5_AICPU_LAUNCH_COMPANION_KERNEL)
     plan_roce = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, "allreduce", mode="CCU_MS", ranks=(0, 8), tier_name="d2d_inter_node"), hw_a5)
@@ -305,7 +307,7 @@ def test_aicpu_kernel_expansion_trigger_matrix_across_archs_modes_and_collective
     plan_pp_recv_a5 = resolve_aicpu_kernel_expansion(pp_recv_a5, hw_a5)
     assert (plan_pp_recv_a5.substitute_primary_kernel, plan_pp_recv_a5.companion_kernel) == ("hcom_receive_AicpuKernel", A5_AICPU_LAUNCH_COMPANION_KERNEL)
 
-    # 4b. 3 MiB AlltoAll stays on AIV (A3) / CCU_MS & CCU_SCHED (A5) with zero AICPU companion;
+    # 4b. 3 MiB AlltoAll stays on AIV (A3) / CCU_SCHED (A5) with zero AICPU companion;
     #     genuine AIV overflow above ccl_buf * AIV_MAX_CCL_LOOP_NUM still emits alltoallAicpuKernel.
     dcp_3mib = 3 * 1024 * 1024
     plan_a3_a2a_3mib = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a3, "alltoall", mode="AIV", payload_bytes=dcp_3mib), hw_a3)
@@ -313,9 +315,9 @@ def test_aicpu_kernel_expansion_trigger_matrix_across_archs_modes_and_collective
     a3_a2a_cap = hw_a3.runtime_env.value.effective_buffsize_bytes("tp") * AIV_MAX_CCL_LOOP_NUM
     plan_a3_a2a_over = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a3, "alltoall", mode="AIV", payload_bytes=a3_a2a_cap + 16), hw_a3)
     assert (plan_a3_a2a_over.executor, plan_a3_a2a_over.substitute_primary_kernel, plan_a3_a2a_over.companion_kernel) == ("aicpu_sdma", "", "alltoallAicpuKernel")
-    for mode_a5, exp_exec in (("CCU_MS", "ccu_ms"), ("CCU_SCHED", "ccu_sched")):
+    for mode_a5 in ("CCU_MS", "CCU_SCHED"):
         plan_a5_a2a_3mib = resolve_aicpu_kernel_expansion(_make_collective_op(hw_a5, "alltoall", mode=mode_a5, payload_bytes=dcp_3mib), hw_a5)
-        assert (plan_a5_a2a_3mib.executor, plan_a5_a2a_3mib.substitute_primary_kernel, plan_a5_a2a_3mib.companion_kernel) == (exp_exec, "", "")
+        assert (plan_a5_a2a_3mib.executor, plan_a5_a2a_3mib.substitute_primary_kernel, plan_a5_a2a_3mib.companion_kernel) == ("ccu_sched", "", "")
 
     # 5. HOST / HOST_TS / SDMA / A2+AI_CPU+allreduce / non-HCCL / direct_peer / single-rank NEVER emit companions.
     for hw in (hw_a5, hw_a3, hw_a2):
@@ -339,10 +341,8 @@ def test_zero_double_charging_and_exact_aicpu_ms_conservation_equivalence(
     capture_mode: Literal["eager", "aclgraph_full", "aclgraph_piecewise"],
     collective: WireCollectiveKind,
 ) -> None:
-    base_hw = resolve_hardware_env(sku)
-    floor_ms = 0.025
-    env = replace(base_hw.dispatch_envelope.value, aicpu_launch_floor_ms=floor_ms)
-    hw = replace(base_hw, primitive_binding=replace(base_hw.primitive_binding, dispatch_envelope=Slot.of(env)))
+    hw = resolve_hardware_env(sku)
+    floor_ms = hw.primitive_band("P17_aicpu_metadata_launch", "aicpu_base_ns").value / 1e6
     op = _make_collective_op(hw, collective, mode="AI_CPU", capture_mode=capture_mode, payload_bytes=262_144)
 
     leaf = CollectiveLeaf()
@@ -388,8 +388,7 @@ def test_zero_double_charging_and_exact_aicpu_ms_conservation_equivalence(
 
 
 def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection() -> None:
-    # 1. A5 GLM-5.3-Flash TP4 BS16: large logits_gather (>2 MiB) switches to AICPU_TS + HcclLaunchAicpuKernel;
-    #    small intra-layer AG/RS remain CCU with zero companions; projection strips schedule companion.
+    # A5 one-dimensional TP mesh retains CCU for the large logits AllGather.
     glm_a5 = compose_case(
         "glm-5.3-flash", _A5,
         options={"admission_mode": _PROBE, "layers": 4, "tp": 4, "ep": 4, "quant": "w8a8_mxfp8"},
@@ -401,21 +400,20 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
     assert plan_a5.verify_work_conservation().value.is_clean is True
 
     rank0_a5 = {op.occurrence_key[-1]: op for op in dict(plan_a5.kernels_by_rank)[0]}
-    assert "logits_gather.aicpu_comm" in rank0_a5
-    assert rank0_a5["logits_gather.aicpu_comm"].abi_binding.device_kernel_expansion == (A5_AICPU_LAUNCH_COMPANION_KERNEL,)
-    assert rank0_a5["logits_gather"].abi_binding.device_kernel_expansion == ("hcom_allGather_AicpuKernel",)
+    assert "logits_gather.aicpu_comm" not in rank0_a5
+    assert rank0_a5["logits_gather"].abi_binding.device_kernel_expansion == ("hcom_allGather_",)
     assert isinstance(rank0_a5["logits_gather"].spec, CollectiveKernelSpec)
-    assert rank0_a5["logits_gather"].spec.aicpu_launch_externalized is True
+    assert rank0_a5["logits_gather"].spec.payload_bytes > CCU_NON_AR_MAX_TOTAL_BYTES
+    assert not rank0_a5["logits_gather"].spec.aicpu_launch_externalized
     assert "s0.l0.attention.sp_gather.aicpu_comm" not in rank0_a5
     assert rank0_a5["s0.l0.attention.sp_gather"].abi_binding.device_kernel_expansion == ("hcom_allGather_",)
 
     receipt_a5 = spine_a5.evaluate(plan_a5, "model")
-    comp_row_a5 = next(row for row in receipt_a5.kernels if row.occurrence_key == (0, 0, 0, "logits_gather.aicpu_comm"))
-    assert comp_row_a5.duration_us > 0.0
+    assert all(row.occurrence_key[-1] != "logits_gather.aicpu_comm" for row in receipt_a5.kernels)
     projected_a5 = project_expected_step_plan(receipt_a5, plan_a5, rank=0, scope="model")
     assert all(k.occurrence_key[-1] != "logits_gather.aicpu_comm" for k in projected_a5.kernels)
     proj_logits = next(k for k in projected_a5.kernels if k.occurrence_key[-1] == "logits_gather")
-    assert proj_logits.device_kernel_expansion == ("hcom_allGather_AicpuKernel",)
+    assert proj_logits.device_kernel_expansion == ("hcom_allGather_",)
 
     # 2. A3 GLM-5.3-Flash TP4 BS16: large logits_gather (shard > 512 KiB) emits allgatherAicpuKernel
     #    while preserving hcom_allGather_; small intra-layer sp_gather stays AIV with zero companions.
@@ -460,7 +458,7 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
     dcp_leaf = CollectiveLeaf()
     dcp_cases: tuple[tuple[str, HcclOpExpansionMode | None, str], ...] = (
         (_A3, None, "aiv"),
-        (_A5, "CCU_MS", "ccu_ms"),
+        (_A5, "CCU_MS", "ccu_sched"),
         (_A5, "CCU_SCHED", "ccu_sched"),
     )
     for sku, mode_override, expected_exec in dcp_cases:

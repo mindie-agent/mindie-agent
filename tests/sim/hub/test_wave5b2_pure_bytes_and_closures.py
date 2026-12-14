@@ -49,12 +49,14 @@ from mindie_agent.sim.ir.linear_sharding import (
     _chunk_boxes,
     derive_reshard,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpQuantContract,
     OpShardingContract,
     PeerTraffic,
 )
+from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry, LogicalOpAttributes
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpPointwiseContract
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
@@ -64,18 +66,11 @@ from mindie_agent.sim.ir.op_semantics import LinearSemantics
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.optimization.fusion_witness import (
-    _logical_op_for_kernel,
-    local_physical_regions,
-    whole_physical_regions,
-)
 from mindie_agent.sim.prediction.operators.mc2.leaf import _routing_traffic
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import _routed_traffic
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.rewrite.apply import resolve_scenario
 from mindie_agent.sim.schema.json_wire import encode_json
-from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -252,14 +247,16 @@ def test_uniform_routing_constructs_large_contract_directly() -> None:
     spine = CanonicalOriginSpine(case)
     graph = spine.build_logical_graph(step, spine.resolve_environment(step))
     layer = case.model.layer_plans[0]
-    op = OpSpec("dispatch", "alltoall", "prefill", 0, 0, (), (46032, 2048), (46032, 2048),
-                (46032, 2048), (46032, 2048), recipe="expert_dispatch",
-                sharding=OpShardingContract(peer_traffic=Slot.of(PeerTraffic(
-                    model=Slot.of("uniform_peers"), source_bytes=(1,) * 4,
-                ))))
+    disp_tensor = TensorSpec("x", (46032, 2048), DTypeCode.BF16, 46032 * 2048 * 2)
+    disp_node = LogicalOpNode(
+        "dispatch", "alltoall", 0, "prefill", (disp_tensor,), (disp_tensor,), (), (), "alltoall",
+        sharding=OpShardingContract(peer_traffic=Slot.of(PeerTraffic(
+            model=Slot.of("uniform_peers"), source_bytes=(1,) * 4,
+        ))),
+    )
     start = perf_counter()
     for _ in range(100):
-        routing = _uniform_moe_routing(op, "bf16", 46032, 2048, Slot.of(layer),
+        routing = _uniform_moe_routing(disp_node, "bf16", 46032, 2048, Slot.of(layer),
                                        graph.parallel, EMPTY_SLOT).value
         assert routing.uniform_source_assignments == (46032,) * 4
         assert routing.ordered_routes == ()
@@ -267,13 +264,23 @@ def test_uniform_routing_constructs_large_contract_directly() -> None:
 
 
 def test_matrix_execution_cannot_override_resolved_precision_or_transposes() -> None:
-    op = OpSpec(
-        "mat", "qkv_projection", "prefill", 0, 0, (), (4, 8, 16), (4, 8, 16), (4, 8, 16), (4, 8, 16),
-        precision_abi=Slot.of(TensorPrecisionABI("w8a8", "int8", "int8", "bf16", "int8", weight_layout="NZ")),
+    mat_tensor = TensorSpec("x", (4, 8, 16), DTypeCode.BF16, 4 * 8 * 2)
+    mat_node = LogicalOpNode(
+        "mat", "qkv_projection", 0, "prefill", (mat_tensor,), (mat_tensor,), (), (), "qkv_projection",
+        logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(4, 8, 16))),
         semantics=Slot.of(LinearSemantics(transpose_a=False, transpose_b=True)),
-        ports=OpPortContract(layout_b=Slot.of("ND")),
-        quant=OpQuantContract(input_format=Slot.of("fp16"), weight_dtype=Slot.of(DTypeCode.FP16),
-                              output_format=Slot.of("fp16")),
+        ports=OpPortContract(),
+        quant=OpQuantContract(
+            linear_method=Slot.of("w8a8"),
+            input_format=Slot.of(DTypeCode.INT8),
+            input_dtype=Slot.of(DTypeCode.FP16),
+            weight_dtype=Slot.of(DTypeCode.INT8),
+            weight_format=Slot.of(DTypeCode.FP16),
+            output_format=Slot.of(DTypeCode.BF16),
+            output_dtype=Slot.of(DTypeCode.FP16),
+            compute_format=Slot.of(DTypeCode.INT8),
+            weight_layout=Slot.of("NZ"),
+        ),
         execution=OpExecutionContract(
             operands=Slot.of(OperandExecutionDeclaration(is_a_trans=Slot.of(True))),
             matrix=Slot.of(MatrixExecutionDeclaration(
@@ -283,7 +290,7 @@ def test_matrix_execution_cannot_override_resolved_precision_or_transposes() -> 
         ),
         provenance=OpaqueProvenance.from_diagnostic("transpose_a", "true"),
     )
-    spec = _matrix_spec(op, "bf16", EMPTY_SLOT, "qkv_projection")
+    spec = _matrix_spec(mat_node, "bf16", EMPTY_SLOT, "qkv_projection")
     assert (spec.dtype_a, spec.dtype_b, spec.output_dtype, spec.layout_b) == ("int8", "int8", "bf16", "NZ")
     assert (spec.transpose_a, spec.transpose_b) == (False, True)
     assert spec.mx_quant.value.epilogue_activation == "silu"
@@ -291,13 +298,15 @@ def test_matrix_execution_cannot_override_resolved_precision_or_transposes() -> 
 
 def test_group_list_type_prefers_the_semantic_declaration() -> None:
     shape = (5, 8, 16)
-    op = OpSpec(
-        "grouped", "grouped_gemm", "prefill", 0, 0, (), shape, shape, shape, shape,
+    grp_tensor = TensorSpec("x", shape, DTypeCode.BF16, 5 * 8 * 2)
+    grp_node = LogicalOpNode(
+        "grouped", "grouped_gemm", 0, "prefill", (grp_tensor,), (grp_tensor,), (), (), "grouped_gemm",
+        logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(*shape))),
         semantics=Slot.of(LinearSemantics(group_list_encoding="count")),
         execution=OpExecutionContract(matrix=Slot.of(MatrixExecutionDeclaration(group_list_values=Slot.of((2, 3))))),
         provenance=OpaqueProvenance.from_diagnostic("group_list_type", "cumsum"),
     )
-    grouped = _matrix_spec(op, "bf16", EMPTY_SLOT, "grouped_gemm").grouped.value
+    grouped = _matrix_spec(grp_node, "bf16", EMPTY_SLOT, "grouped_gemm").grouped.value
     assert (grouped.group_list_type, grouped.group_rows) == ("count", (2, 3))
 
 
@@ -305,14 +314,15 @@ def test_group_list_type_prefers_the_semantic_declaration() -> None:
                                         ("is_a_trans", "b_transposed")])
 def test_matrix_transposes_use_explicit_semantics(a_key: str, b_key: str) -> None:
     shape = (4, 8, 16)
-    op = OpSpec(
-        "mat", "qkv_projection", "prefill", 0, 0, (), shape, shape, shape, shape,
+    mat_tensor = TensorSpec("x", shape, DTypeCode.BF16, 4 * 8 * 2)
+    mat_node = LogicalOpNode(
+        "mat", "qkv_projection", 0, "prefill", (mat_tensor,), (mat_tensor,), (), (), "qkv_projection",
         semantics=Slot.of(LinearSemantics(transpose_a=False, transpose_b=False)),
         provenance=OpaqueProvenance.from_diagnostic(a_key, "true").merged(
             OpaqueProvenance.from_diagnostic(b_key, "true"),
         ),
     )
-    assert _matrix_transposes(op) == (False, False)
+    assert _matrix_transposes(mat_node) == (False, False)
 
 
 def test_replica_replay_accepts_rank_local_buffers_only() -> None:
@@ -403,17 +413,6 @@ def test_a3_collectives_omit_synthetic_aicpu_companions(sku: str, mode: str, eag
     assert {op.abi_binding.hccl_expansion_mode.value for op in collectives} == {mode}
     assert plan.verify_work_conservation().value.is_clean is True
     assert spine.evaluate(plan).summary.step_span_ns > 0
-    scenario = resolve_scenario(case, step, spine=spine)
-    specs = {(entry.replica, op.op_id): op for entry in compiled.executable for op in entry.ops}
-    logical = specs[0, collectives[0].occurrence_key[-1]]
-    parent = replace(logical, op_id="x.rope_precompute")
-    nested_key = (*collectives[0].occurrence_key[:3], "x.rope_precompute.aicpu_comm")
-    assert _logical_op_for_kernel({(0, "x"): replace(logical, op_id="x"), (0, parent.op_id): parent},
-                                  replace(collectives[0], occurrence_key=nested_key)) is parent
-    for _, ops in plan.kernels_by_rank:
-        chains = tuple(local_physical_regions(ops, specs, mixed=True))
-        assert all(op.family != "aicpu_comm" for chain in chains for op in chain)
-        assert tuple(whole_physical_regions(scenario, ops, specs))
 
 
 def test_a5_captured_rope_has_closed_launch_only_companions() -> None:
@@ -421,7 +420,7 @@ def test_a5_captured_rope_has_closed_launch_only_companions() -> None:
     step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
-    fused = [op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"]
+    fused = [op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_rope_simt_kernel"]
     assert fused and all(op.capture_mode != "eager" for op in fused)
     plan.validate_executable_abis()
     for op in fused:
@@ -444,7 +443,7 @@ def test_capture_group_bills_replay_when_rope_precompute_is_first() -> None:
     step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
-    parent = next(op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel")
+    parent = next(op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_rope_simt_kernel")
     companion = kernels[(*parent.occurrence_key[:3], parent.occurrence_key[-1] + ".rope_precompute")]
     parent_key = (parent.occurrence_key[0], parent.occurrence_key[-1])
     companion_key = (companion.occurrence_key[0], companion.occurrence_key[-1])

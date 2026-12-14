@@ -56,6 +56,10 @@ mindie kb redact --check --repo-root . --json
 
 ## Pre-SSH Destructive Command Guard & Credential Isolation
 
+Without a default target or a port for an unregistered host, remote tools return an error before sending the request. Confirm the authorized endpoint. Never infer a hostname or port from a chip model.
+
+On Linux the connection pool owns the reusable workers and retains cleanup on parent exit. Losing a connection does not replay an operation that has already been dispatched.
+
 ### 1. Sub-Millisecond Pre-SSH Shell Policy Guard
 
 Before any remote shell command is sent over SSH, `mindie_agent/remote/command_policy.py` runs a single-pass `O(N)` in-memory lexical shell analyzer (`< 0.2 ms`, bounded nesting depth, zero backtracking regexes, fail-closed on opaque shell `stdin`) that blocks four destructive command classes:
@@ -71,6 +75,7 @@ Read-only inspections and normal workspace cleanup proceed unimpeded; overriding
 
 - **MCP Credential & Sandbox Gate**: All MCP tools reject `password`, `ssh_password`, and host sandbox-bypass keys (`dangerouslyDisableSandbox`, `sandbox_permissions`) in `< 0.1 ms`, keeping credentials out of LLM chat transcripts.
 - **Dedicated Ed25519 SSH Keys**: Initial SSH bootstrap runs through hidden interactive prompts (`mindie remote auth setup <target> --prompt`) or `--password-stdin` to install `~/.mindie/ssh/id_ed25519` for passwordless subsequent access.
+- **Container targets**. When the caller omits the target, CLI and MCP prefer the process's `MINDIE_TASK_TARGET`. Invalid bindings stop implicit requests. The variable selects a default destination. Hosts and containers enforce access controls. Commands and file transfers use resolved container IDs. Each transfer binds the manifest and the data stream to one ID. If the container is replaced, verify the target before retrying.
 - **Zip-Slip, Symlink & Windows 11 NTFS Junction Confinement**: `remote/artifact_stream.py` (`artifact_pull` / `pull_files`) enforces pre-request and post-header wire validation rejecting NUL bytes, backslash traversal, Windows drive letters, leading slashes, `..` path segments, symlinks, and **Windows 11 NTFS junctions**, verifying resolved targets remain strictly inside `dest_base.resolve()`. `remote/ops_patch.py` similarly enforces strict `realpath` ancestor containment in the local patch sandbox.
 - **Channel URL Credential Scrubbing & Scheme Allowlist**: `install/channel.py` strips embedded Basic Auth userinfo and redacts sensitive query parameters (such as `token` or `access_token`) from `--channel-url` before persisting `update-state.json` and when reading legacy files. `core/net.py` restricts both loopback and outbound openers strictly to `http`/`https`, blocking `file://`, `data:`, and `ftp://` vectors.
 

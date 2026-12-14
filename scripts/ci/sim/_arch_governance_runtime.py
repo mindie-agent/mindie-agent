@@ -106,6 +106,9 @@ MAX_TOPLEVEL_MODULES = 25
 #: Bounded ``mindie_agent/sim/onboarding/**/*.py`` footprint (+25% headroom over 6 / 4,127).
 MAX_ONBOARDING_FILES = 8
 MAX_ONBOARDING_LOC = 5200
+#: Soft module-count ceilings for table-driven ``hub/abi/`` (9) and collapsed ``hub/lowering/`` (13).
+MAX_HUB_ABI_FILES = 12
+MAX_HUB_LOWERING_FILES = 16
 #: Cohesion-First readability ceilings (watched monotonically by Hub Lock-6 ratchet).
 COHESIVE_SOFT_MAX_LINES = 1800
 MAX_FUNCTION_LINES = 150
@@ -140,10 +143,8 @@ _LEGACY_PRIVATE_SHARD_FILES = frozenset({
     "mindie_agent/sim/prediction/operators/sparse_indexer/_lowering.py",
     "mindie_agent/sim/prediction/runtime/_engine_hbm_bus.py",
     "mindie_agent/sim/prediction/runtime/_periodic_stream.py",
-    "mindie_agent/sim/templates/_catlass_periodic.py",
-    "mindie_agent/sim/templates/_catlass_streaming.py",
 })
-_AG009_ROOTS = frozenset({"prediction", "primitives", "backends", "catalog", "templates"})
+_AG009_ROOTS = frozenset({"prediction", "primitives", "backends", "catalog", "modeling"})
 _AG009_PARAM_RE = re.compile(
     r"^(?:(?:num|n|max|min|total|active|used|available|die|device|sku|chip|source|default"
     r"|fallback|nominal|core|vector|cube|aic|aiv|host|node|peer|d2d|h2d|d2h|l2|ub|hbm|dram)_)?(?:"
@@ -170,13 +171,11 @@ _AG009_FALLBACK_FNS = frozenset({
 })
 _AG010_L1_PKGS = frozenset({"backends", "primitives", "catalog"})
 _AG010_L2_SUBS = frozenset({"program", "runtime", "collectives", "capacity"})
-_AG010_L2_EXECUTION = frozenset({"capture_barriers"})
 _AG010_L2_SHARDING = frozenset({"local_tp", "routing", "sequence_parallel"})
 _AG010_L3_SUBS = frozenset({"operators", "sharding", "execution"})
-_AG010_L3_PKGS = frozenset({"templates"})
 _AG010_L4_STACK_PKGS = frozenset({"stacks"})
 _AG010_L5_PKGS = frozenset({
-    "optimization", "rewrite", "observations", "onboarding", "export", "cli", "solve",
+    "modeling", "observations", "onboarding", "export", "cli", "solve",
 })
 _AG010_LAYER_NAMES = (
     "L0:schema",
@@ -630,6 +629,18 @@ def _check_ag008_repo_bounds(
                 "AG008", PurePosixPath("mindie_agent/sim/onboarding"), 1, "AG008:onboarding_loc_ceiling",
                 f"onboarding total LOC {onboarding_loc} exceeds ceiling {MAX_ONBOARDING_LOC}",
             ))
+    hub_abi = [rel for rel in rels if len(rel.parts) == 5 and rel.parts[:4] == (*SIM_PARTS, "hub", "abi")]
+    if len(hub_abi) > MAX_HUB_ABI_FILES:
+        violations.append(Violation(
+            "AG008", PurePosixPath("mindie_agent/sim/hub/abi"), 1, "AG008:hub_abi_file_ceiling",
+            f"hub/abi module count {len(hub_abi)} exceeds soft ceiling {MAX_HUB_ABI_FILES}",
+        ))
+    hub_lowering = [rel for rel in rels if len(rel.parts) == 5 and rel.parts[:4] == (*SIM_PARTS, "hub", "lowering")]
+    if len(hub_lowering) > MAX_HUB_LOWERING_FILES:
+        violations.append(Violation(
+            "AG008", PurePosixPath("mindie_agent/sim/hub/lowering"), 1, "AG008:hub_lowering_file_ceiling",
+            f"hub/lowering module count {len(hub_lowering)} exceeds soft ceiling {MAX_HUB_LOWERING_FILES}",
+        ))
     by_pkg: dict[str, int] = {}
     for rel in rels:
         in_pkg, fam, _fname = _is_governed_family_path(rel)
@@ -753,14 +764,10 @@ def _ag010_layer(parts: tuple[str, ...]) -> int | None:
     if top == "prediction" and len(parts) >= 4:
         if parts[3] in _AG010_L2_SUBS:
             return 2
-        if parts[3] == "execution" and len(parts) >= 5 and parts[4] in _AG010_L2_EXECUTION:
-            return 2
         if parts[3] == "sharding" and len(parts) >= 5 and parts[4] in _AG010_L2_SHARDING:
             return 2
         if parts[3] in _AG010_L3_SUBS:
             return 3
-    if top in _AG010_L3_PKGS:
-        return 3
     if top in _AG010_L4_STACK_PKGS:
         return 4
     if top in _AG010_L5_PKGS or top.startswith(("compose", "sweep")):
@@ -777,13 +784,6 @@ def _ag010_bucket(parts: tuple[str, ...]) -> str:
 def _ag010_scc_package(parts: tuple[str, ...]) -> str | None:
     if len(parts) < 3 or parts[:2] != SIM_PARTS:
         return None
-    if (
-        len(parts) >= 5
-        and parts[2] == "prediction"
-        and parts[3] == "execution"
-        and parts[4] in _AG010_L2_EXECUTION
-    ):
-        return 'mindie_agent.sim.prediction.execution._l2'
     if (
         len(parts) >= 5
         and parts[2] == "prediction"
@@ -1081,10 +1081,10 @@ def _check_ag011_operator_reachability(
 
 
 _AG013_MODEL_BRANCH_ROOTS = frozenset({
-    "structure", "solve", "sweep", "rewrite", "optimization", "export",
+    "structure", "solve", "sweep", "modeling", "export",
 })
 _AG013_SUFFIX_BAN_ROOTS = frozenset({
-    "structure", "solve", "sweep", "rewrite", "optimization",
+    "structure", "solve", "sweep", "modeling",
 })
 _AG013_MODEL_EXEMPT: frozenset[str] = frozenset()
 _AG013_MODEL_TOKEN_RE = re.compile(
@@ -1114,7 +1114,7 @@ def _ag013_test_exprs(tree: ast.Module):
 
 
 def _check_ag013_anti_hardcoding(rel: PurePosixPath, tree: ast.Module) -> list[Violation]:
-    """Forbid model-name branches and static op-suffix tables in general solver/rewrite/export layers (AG013)."""
+    """Forbid model-name branches and static op-suffix tables in general solver/modeling/export layers (AG013)."""
     if len(rel.parts) < 3 or rel.parts[:2] != SIM_PARTS:
         return []
     top = rel.parts[2][:-3] if rel.parts[2].endswith(".py") else rel.parts[2]
@@ -1173,7 +1173,7 @@ def _check_ag013_anti_hardcoding(rel: PurePosixPath, tree: ast.Module) -> list[V
                             f"AG013:suffix_table:{pos}:{target.id}",
                             f"static op-suffix fusion table {target.id!r} is forbidden; use typed algebraic traits",
                         ))
-        if top in {"solve", "sweep", "rewrite", "optimization"}:
+        if top in {"solve", "sweep", "modeling"}:
             for test in _ag013_test_exprs(tree):
                 for sub in ast.walk(test):
                     if (
@@ -2003,9 +2003,10 @@ def _observe_leaf_program(spine, op, hardware) -> tuple[LeafExecutionProgram, tu
 
 
 def _gdn_decode_probe(registry: DefaultLeafFamilyRegistry):
-    from mindie_agent.sim import compose_case, target_graphs
-    from mindie_agent.sim.hub.lowering import _kernel_spec, _produced, logical_nodes
+    from mindie_agent.sim import compose_case
+    from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.physical_plan import RecurrentKernelSpec
     from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
         CONV,
@@ -2013,29 +2014,45 @@ def _gdn_decode_probe(registry: DefaultLeafFamilyRegistry):
         GDN_RECURRENT_RECIPE,
     )
     from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.schema.stack import SimulationAdmissionMode
     from mindie_agent.sim.schema.step import StepRequest
 
-    raw = compose_case("qwen3.5-35b-a3b", "a5", layers=1, concurrency=1,
-                       prompt_tokens=1, output_tokens=1)
+    raw = compose_case(
+        "qwen3.5-35b-a3b", "a5", layers=1, concurrency=1, prompt_tokens=1, output_tokens=1,
+    )
     case = parse_case(raw)
     spine = CanonicalOriginSpine(case, resource_fusion=False, leaf_registry=Slot.of(registry))
-    request = StepRequest("decode", tokens=1, context=1024, sequences=1, scope="body")
+    request = StepRequest(
+        "decode", tokens=1, context=1024, sequences=1, scope="body",
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
     environment = spine.resolve_environment(request)
-    graph = spine.build_logical_graph(request, environment)
-    ops = target_graphs(case, scope="body", phase="decode", tokens=1, context=1024, sequences=1)[0]
-    by_id = {op.op_id: op for op in ops}
-    nodes = {node.op_id: node for node in logical_nodes(ops, "decode", environment.checkpoint_quant.cache_state_abi)}
-    kernels = []
-    for op in ops:
-        if op.recipe not in {CONV, GDN_RECURRENT_RECIPE}:
-            continue
-        node = nodes[op.op_id]
-        abi = _resolve_probe_abi(environment, node, op.layout)
-        spec = _kernel_spec(op, graph, abi, _produced(op, by_id), Slot.of(spine.case),
-                            feature_plan=Slot.of(environment.feature_plan))
-        kernels.append((op.recipe, _probe_occurrence(op, spec, abi)))
-    external = tuple(op.recipe for op in ops if op.recipe in {GATING, "decode_q_l2norm", "decode_k_l2norm"})
-    return spine, environment, tuple(kernels), external
+    invocation = spine.resolve_invocation(request, environment=environment)
+    plan = spine.compile_physical_plan(
+        invocation.program,
+        invocation,
+        Slot.of(DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry)),
+    )
+    variant_recipes = {
+        "causal_conv_update": CONV,
+        "gdn_decode": GDN_RECURRENT_RECIPE,
+    }
+    kernels = tuple(
+        (variant_recipes[kernel.spec.variant], kernel)
+        for kernel in plan.kernels_by_rank[0][1]
+        if isinstance(kernel.spec, RecurrentKernelSpec) and kernel.spec.variant in variant_recipes
+    )
+    external_recipes = {GATING, "decode_q_l2norm", "decode_k_l2norm"}
+    external = tuple(
+        node.op_id
+        for node in invocation.logical_graph.nodes_by_rank[0][1]
+        if node.semantic_kind in {"gdn_gating", "l2norm"}
+        or (
+            node.execution.lowering.source.present
+            and node.execution.lowering.source.value.name in external_recipes
+        )
+    )
+    return spine, environment, kernels, external
 
 
 def _resolve_probe_abi(environment: ResolvedStepEnvironment, node, layout):
@@ -2049,31 +2066,30 @@ def _resolve_probe_abi(environment: ResolvedStepEnvironment, node, layout):
     )
 
 
-def _probe_occurrence(op, spec, abi) -> PhysicalKernelOp:
-    from mindie_agent.sim.hub.lowering import _declared_work
+def _probe_occurrence(node, family: str, spec, abi) -> PhysicalKernelOp:
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
     from mindie_agent.sim.ir.total_values import Slot
 
     return PhysicalKernelOp(
-        (0, op.stage, 0, op.op_id), (op.op_id,), op.family, abi, (), (), spec,
-        0, Slot.empty(), 0, "eager", (), (), declared_work=_declared_work(op),
+        (0, node.stage, 0, node.op_id), (node.op_id,), family, abi, (), (), spec,
+        0, Slot.empty(), 0, "eager", (), (),
     )
 
 
 def _indexer_occurrence(environment: ResolvedStepEnvironment, query_tokens: int, context_tokens: int) -> PhysicalKernelOp:
-    from mindie_agent.sim.hub.lowering import logical_nodes
-    from mindie_agent.sim.prediction.frontend.sparse_builders import make_bf16_lightning_op
+    from mindie_agent.sim.prediction.frontend.sparse_builders import (
+        make_bf16_lightning_node_logical,
+    )
 
-    op = make_bf16_lightning_op(query_rows=query_tokens, context=context_tokens, phase="decode")
-    node, = logical_nodes((op,), "decode", environment.checkpoint_quant.cache_state_abi)
+    node = make_bf16_lightning_node_logical(query_rows=query_tokens, context=context_tokens, phase="decode")
     symbol = "aclnnLightningIndexer"
-    spec = op.execution.kernels.value.sparse_indexer.value
-    abi = _resolve_probe_abi(environment, replace(node, semantic_kind=symbol), op.layout)
-    return _probe_occurrence(op, spec, abi)
+    spec = node.execution.kernels.value.sparse_indexer.value
+    abi = _resolve_probe_abi(environment, replace(node, semantic_kind=symbol), "TND/PA_BBND")
+    return _probe_occurrence(node, "sparse_indexer", spec, abi)
 
 
 def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation]:
-    from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
+    from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
     from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
         CONV,
         GDN_RECURRENT_RECIPE,
@@ -2109,7 +2125,9 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
         if recipe_id == GDN_RECURRENT_RECIPE and (
             spec.kind != "recurrent" or spec.variant != "gdn_decode"
             or not (spec.fused_qk_l2norm_ops and spec.fused_gdn_gate_ops)
-            or program.total_work.total_aiv_ops < op.declared_work.total_aiv_ops
+            or spec.state_dtype != "fp32"
+            or program.total_work.total_aiv_ops < spec.gdn_decode_work()
+            or sum(s.work.total_aiv_ops * n for s, n in program.stage_runs()) < spec.gdn_decode_work()
         ):
             violations.append(Violation(
                 "AG006", _SPINE_PATH, 1, "AG006:dispatch:gdn_decode_fusion",
@@ -2118,7 +2136,10 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
         if (
             abi.abi_available is not True or type(program) is not LeafExecutionProgram
             or (program.family, program.implementation_id) != (family, implementation)
-            or program.lineage.aclnn_symbol != abi.aclnn_symbol or not program.stages
+            or program.lineage.aclnn_symbol != abi.aclnn_symbol
+            # Native kernels can consist entirely of tile waves. Require
+            # executed work, including branches, and reject empty issue stages.
+            or not any(n > 0 and (s.work != ResourceWorkTerms() or s.hbm_accesses) for s, n in program.stage_runs())
             or not modules or any(not _belongs_to_family(module, family) for module in modules)
         ):
             violations.append(Violation(

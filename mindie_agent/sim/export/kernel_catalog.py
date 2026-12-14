@@ -24,14 +24,13 @@
   non-``Other`` submodule and one macro-module.
 [Timeouts & Locks] Pure deterministic in-memory lookup; no I/O, locks, or device
   contexts.
-[Side-Effect Policy] Read-only over ``OpSpec``, ``NativeCallBinding``, and
-  ``Case`` metadata.
+[Side-Effect Policy] Read-only over ``LogicalOpNode``, ``PhysicalKernelOp``,
+  ``NativeCallBinding``, and ``Case`` metadata.
 """
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Protocol, SupportsIndex, SupportsInt, TypeAlias, TypeGuard, runtime_checkable
 
@@ -39,27 +38,30 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_API_BACKEND,
     CANN_ASCENDC_BACKEND_LABEL,
     CANN_CALL_NAMESPACE,
-    CANN_ENTRY_PREFIX,
 )
 from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
 from mindie_agent.sim.catalog.quant import projection_quant
-from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.ir.bindings import domain_id_text
 from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
+from mindie_agent.sim.ir.leaf_specs import (
+    AttentionKernelSpec,
+    MatrixKernelSpec,
+    RecurrentKernelSpec,
+)
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
-from mindie_agent.sim.schema.abi import AbiQueryKey, AbiSupportVerdict, ProbedAbiEntry
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.schema.abi import AbiQueryKey, AbiSupportVerdict
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.hardware import Device
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.model_types import DraftSpec, LayerPlan
+from mindie_agent.sim.schema.model_types import LayerPlan
 from mindie_agent.sim.schema.operators import (
     KernelBinding,
-    OpSpec,
     TensorPrecisionABI,
 )
 from mindie_agent.sim.schema.parallel import local_kv_heads
@@ -115,6 +117,7 @@ from mindie_agent.sim.schema.report import (
     AscendKernelDescriptor,
     OperatorExportRow,
 )
+from mindie_agent.sim.schema.structure_native import WireFields
 
 _LAYER_PATTERN = re.compile(r"(?:^|\.)l(\d+)(?:\.|$)")
 _CONTEXT_KV_PATTERN = re.compile(r"context_kv(\d+)(?:\.|$)")
@@ -199,48 +202,7 @@ class _HasReadiness(Protocol):
     def readiness(self) -> str | None: ...
 
 
-@runtime_checkable
-class _HasArchFamily(Protocol):
-    @property
-    def arch_family(self) -> str | None: ...
-
-
-@runtime_checkable
-class _HasDevices(Protocol):
-    @property
-    def devices(self) -> Sequence[Device] | None: ...
-
-
-@runtime_checkable
-class _HasDraft(Protocol):
-    @property
-    def draft(self) -> DraftSpec | None: ...
-
-
-@runtime_checkable
-class _HasHeads(Protocol):
-    @property
-    def heads(self) -> int | None: ...
-
-
-@runtime_checkable
-class _HasKvHeads(Protocol):
-    @property
-    def kv_heads(self) -> int | None: ...
-
-
-@runtime_checkable
-class _HasKvLoraRank(Protocol):
-    @property
-    def kv_lora_rank(self) -> int | None: ...
-
-
-@runtime_checkable
-class _HasValueHeadDim(Protocol):
-    @property
-    def v_head_dim(self) -> int | None: ...
-
-
+_ExportOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 _SourceAttributes: TypeAlias = _HasRepository | _HasRelativePath | _HasPath
 _ProjectionValue: TypeAlias = (
     "JsonNull | bool | int | float | str | KvChannelQuantization | TokenRouteWitness | AbiQueryKey | AbiSupportVerdict | CaptureSegmentKey | _SourceAttributes"
@@ -284,15 +246,59 @@ def _int_value(value: _ProjectionValue) -> int:
     raise TypeError(f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'")
 
 
+def export_op_contract_wire(spec: _ExportOp | None) -> WireFields:
+    """Single-point read-only contract projection over ``LogicalOpNode`` / ``PhysicalKernelOp``."""
+    if spec is None:
+        return {}
+    sem = spec.semantics
+    match spec:
+        case LogicalOpNode():
+            return operator_contract_wire(spec)
+        case PhysicalKernelOp():
+            wire: WireFields = {
+                "aclnn_symbol": spec.abi_binding.aclnn_symbol,
+                "graph_captured": spec.capture_mode != "eager",
+            }
+            if spec.hccl_group.present:
+                wire["group_ranks"] = spec.hccl_group.value.ranks
+            if sem.present and isinstance(sem.value, CollectiveSemantics):
+                wire["comm_axis"] = sem.value.comm_domain
+            if spec.fused_expert_geometry.present and spec.fused_expert_geometry.value.abi_variant_extension:
+                wire["abi_variant_extension"] = True
+            match spec.spec:
+                case MatrixKernelSpec() as mspec:
+                    wire["input_format"] = mspec.dtype_a.value
+                    wire["weight_format"] = mspec.dtype_b.value
+                    wire["weight_dtype"] = mspec.dtype_b.value
+                    wire["output_format"] = mspec.output_dtype.value
+                    wire["weight_layout"] = mspec.layout_b
+                    if mspec.weight_scale_format:
+                        wire["weight_scale_format"] = mspec.weight_scale_format.value
+                    if mspec.activation_scale_format:
+                        wire["activation_scale_format"] = mspec.activation_scale_format.value
+                    if mspec.grouped.present and (groups := len(mspec.grouped.value.group_rows) or len(mspec.grouped.value.group_list)):
+                        wire["matrix_groups"] = groups
+                case AttentionKernelSpec() as aspec:
+                    wire["head_dim"] = aspec.head_dim
+                    wire["v_head_dim"] = aspec.v_head_dim
+                    wire["kv_heads"] = aspec.num_kv_heads
+                    wire["cache_layout"] = aspec.kv_layout
+                case RecurrentKernelSpec() as rspec:
+                    wire["state_dtype"] = rspec.state_dtype.value
+                case _:
+                    pass
+            return wire
+
+
 def extract_layer_index(op_id: str, op_layer: int | None = None) -> int | None:
-    """Resolve integer decoder layer index from ``OpSpec.layer`` or ``op_id``."""
+    """Resolve integer decoder layer index from ``LogicalOpNode.layer_idx`` or ``op_id``."""
     if op_layer is not None and op_layer >= 0:
         return int(op_layer)
     match = _LAYER_PATTERN.search(op_id)
     if match is not None:
-        return int(match.group(1))
+        return int(op_id[match.start(1):match.end(1)])
     ctx_match = _CONTEXT_KV_PATTERN.search(op_id)
-    return int(ctx_match.group(1)) if ctx_match is not None else None
+    return int(op_id[ctx_match.start(1):ctx_match.end(1)]) if ctx_match is not None else None
 
 
 def strip_op_prefix(op_id: str) -> str:
@@ -375,9 +381,9 @@ def classify_macro_module(op: OperatorExportRow) -> str:
         return MACRO_MOD_MOE_SHARED
     suffix = strip_op_prefix(op.op_id).lower()
     fam = str(op.family or "").strip().lower()
-    rec = str(op.recipe or "").strip().lower()
+    rec = (op.implementation or op.recipe).strip().lower()
     kern_l = str(op.ascend_kernel or "").strip().lower()
-    if any(tok in s for tok in ("megamoe", "dispatch_ffn_combine") for s in (rec, kern_l)):
+    if fam == "moe_ffn" or any(tok in s for tok in ("megamoe", "dispatch_ffn_combine") for s in (kern_l, rec)):
         return MACRO_MOD_MOE_ROUTED
     is_moe_ep_comm = sub in {SUB_MOE_ROUTER, SUB_MOE_ROUTED} and (
         suffix in {"dispatch", "unpack", "combine"}
@@ -399,23 +405,22 @@ def classify_macro_module(op: OperatorExportRow) -> str:
         SUB_MOE_ROUTED: MACRO_MOD_MOE_ROUTED,
         SUB_DENSE_FFN: MACRO_MOD_DENSE_FFN,
     }
-    return sub_map.get(sub, MACRO_MOD_RESIDUAL_NORM)
+    return hit if (hit := sub_map.get(sub)) is not None else MACRO_MOD_RESIDUAL_NORM
 
 
 def _is_embed_or_tail_op(oid: str, suffix: str, fam: str, rec: str) -> bool:
-    if fam in {"embedding", "logits", "acceptance"}:
-        return True
-    if oid.startswith("final.") or suffix.startswith(("final_", "logits", "embedding")):
-        return True
-    if suffix in {
-        "sp_shard", "sp_output_gather", "accept", "features", "features_gather",
-        "context_norm", "query_embedding", "markov_lookup", "markov", "markov_bias",
-    }:
-        return True
-    return any(tok in rec for tok in (
-        "draft_features", "draft_context_norm", "draft_query_embedding",
-        "markov", "vocab_logits", "speculative_acceptance", "hc_lowrank_head",
-    ))
+    return (
+        fam in {"embedding", "logits", "acceptance"}
+        or oid.startswith("final.") or suffix.startswith(("final_", "logits", "embedding"))
+        or suffix in {
+            "sp_shard", "sp_output_gather", "accept", "features", "features_gather",
+            "context_norm", "query_embedding", "markov_lookup", "markov", "markov_bias",
+        }
+        or any(tok in rec for tok in (
+            "draft_features", "draft_context_norm", "draft_query_embedding",
+            "markov", "vocab_logits", "speculative_acceptance", "hc_lowrank_head",
+        ))
+    )
 
 
 def _is_shared_expert_op(suffix: str, rec: str) -> bool:
@@ -423,141 +428,127 @@ def _is_shared_expert_op(suffix: str, rec: str) -> bool:
 
 
 def _is_attn_res_or_norm_op(suffix: str, fam: str, rec: str) -> bool:
-    if fam in {"attn_res_prefix", "mhc"} or "attn_res" in suffix or ".hc_" in f".{suffix}":
-        return True
-    if suffix in {
-        "norm1", "norm2", "input_layernorm", "post_attention_layernorm",
-        "attention.residual", "ffn.residual", "residual",
-    }:
-        return True
-    if rec.endswith("_rmsnorm") and "grouped" in rec:
-        return True
-    return rec in {
-        "rmsnorm", "add_rmsnorm", "residual_add", "hc_silu", "hc_values_fp32",
-        "hc_projection", "hc_lowrank_down_inject", "hc_lowrank_up",
-    }
+    return (
+        fam in {"attn_res_prefix", "mhc"} or "attn_res" in suffix or ".hc_" in f".{suffix}"
+        or suffix in {
+            "norm1", "norm2", "input_layernorm", "post_attention_layernorm",
+            "attention.residual", "ffn.residual", "residual",
+        }
+        or (rec.endswith("_rmsnorm") and "grouped" in rec)
+        or rec in {
+            "rmsnorm", "add_rmsnorm", "residual_add", "hc_silu", "hc_values_fp32",
+            "hc_projection", "hc_lowrank_down_inject", "hc_lowrank_up",
+        }
+    )
 
 
 def _is_dsa_indexer_op(suffix: str, fam: str, rec: str) -> bool:
-    if fam in {"indexer", "index_projection", "key_pool", "indexer_quant_cache"}:
-        return True
-    if suffix.startswith(("index_", "candidate_", "cann_keypool", "cann_key_pool", "cann_pool_key")):
-        return True
-    return any(tok in rec for tok in (
-        "lightning_indexer", "index_scores", "index_topk",
-        "candidate_", "keypool", "key_pool", "csa_summary",
-    ))
+    return (
+        fam in {"indexer", "index_projection", "key_pool", "indexer_quant_cache"}
+        or suffix.startswith(("index_", "candidate_", "cann_keypool", "cann_key_pool", "cann_pool_key"))
+        or any(tok in rec for tok in (
+            "lightning_indexer", "index_scores", "index_topk", "candidate_", "keypool", "key_pool", "csa_summary",
+        ))
+    )
 
 
 def _is_mla_prolog_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
-    if "mla_prolog" in suffix or "mla_prolog" in rec:
-        return True
-    if suffix in {
-        "q_a", "q_a.quantize", "kv_a", "kv_a.quantize", "qkv_a", "qkv_a.quantize",
-        "q_norm", "q_b", "q_b.quantize", "kv_norm", "q_rotary", "kv_rotary",
-        "kv_store", "kv_scatter", "q_absorb",
-    }:
-        return True
-    if suffix == "rotary" and attn in {"mla", "mla_dsa", "dsa", ""}:
-        return True
-    return suffix == "attention.sp_gather" and attn in {"mla", "mla_dsa", "dsa"}
+    del fam
+    return (
+        "mla_prolog" in suffix or "mla_prolog" in rec
+        or suffix in {
+            "q_a", "q_a.quantize", "kv_a", "kv_a.quantize", "qkv_a", "qkv_a.quantize",
+            "q_norm", "q_b", "q_b.quantize", "kv_norm", "q_rotary", "kv_rotary", "kv_store", "kv_scatter", "q_absorb",
+        }
+        or (suffix == "rotary" and attn in {"mla", "mla_dsa", "dsa", ""})
+        or (suffix == "attention.sp_gather" and attn in {"mla", "mla_dsa", "dsa"})
+    )
 
 
 def _is_latent_attn_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
-    if suffix in {
-        "dcp_query_pack", "dcp_query_allgather", "latent_attention_batch",
-        "mqsmla", "dcp_output_pack", "dcp_output_alltoall", "dcp_lse_merge",
-        "v_expand", "output_inverse_rotary",
-    }:
-        return True
-    return fam in {"attention", "attention_merge"} and attn in {"mla", "mla_dsa", "dsa"}
+    del rec
+    return (
+        suffix in {
+            "dcp_query_pack", "dcp_query_allgather", "latent_attention_batch", "mqsmla",
+            "dcp_output_pack", "dcp_output_alltoall", "dcp_lse_merge", "v_expand", "output_inverse_rotary",
+        }
+        or (fam in {"attention", "attention_merge"} and attn in {"mla", "mla_dsa", "dsa"})
+    )
 
 
 def _is_gated_mla_output_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
-    if suffix in {
-        "gated_output", "grouped_output_a", "grouped_output_a.quantize",
-        "grouped_output_b", "grouped_output_b.quantize",
-    }:
-        return True
-    return attn in {"mla", "mla_dsa", "dsa"} and (
-        suffix in {
-            "output_gate", "output", "output.quantize", "output_reduce",
-            "output_reduce.reduce_scatter", "output_reduce.reduce_scatter.pad",
-            "tp_attn", "tp_attn.reduce_scatter",
-        }
-        or suffix.startswith("output_reduce.")
+    del fam, rec
+    return (
+        suffix in {"gated_output", "grouped_output_a", "grouped_output_a.quantize", "grouped_output_b", "grouped_output_b.quantize"}
+        or (attn in {"mla", "mla_dsa", "dsa"} and (
+            suffix in {
+                "output_gate", "output", "output.quantize", "output_reduce",
+                "output_reduce.reduce_scatter", "output_reduce.reduce_scatter.pad", "tp_attn", "tp_attn.reduce_scatter",
+            } or suffix.startswith("output_reduce.")
+        ))
     )
 
 
 def _is_gdn_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
-    if attn == "gdn":
-        return True
-    return any(tok in f"{suffix} {fam} {rec}" for tok in (
+    return attn == "gdn" or any(tok in f"{suffix} {fam} {rec}" for tok in (
         "gdn", "linear_qkvz", "linear_beta_alpha", "decode_recurrent_scan",
         "alpha_contiguous", "beta_contiguous", "z_norm_materialize",
     ))
 
 
 def _is_linear_attn_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
-    if attn in {"kda", "gdn"} and suffix == "attention.sp_gather":
-        return True
-    if fam in {
-        "recurrent_scan", "recurrent_vector", "gdn_gating", "gdn_prepare",
-        "gdn_state", "gdn_output", "short_convolution", "causal_conv1d_fn",
-    }:
-        return True
     return (
-        suffix.startswith((
+        (attn in {"kda", "gdn"} and suffix == "attention.sp_gather")
+        or fam in {
+            "recurrent_scan", "recurrent_vector", "gdn_gating", "gdn_prepare",
+            "gdn_state", "gdn_output", "short_convolution", "causal_conv1d_fn",
+        }
+        or suffix.startswith((
             "linear_", "recurrent_", "chunk_kda", "recover_ssm", "short_conv",
             "decode_q_l2norm", "decode_k_l2norm", "decode_recurrent", "delta_gates",
             "qk_l2norm", "core_output_", "beta_contiguous", "alpha_contiguous",
-            "convolution_input_", "q_flat", "k_flat", "v_flat", "qkv_concatenate",
-            "z_norm_materialize",
+            "convolution_input_", "q_flat", "k_flat", "v_flat", "qkv_concatenate", "z_norm_materialize",
         ))
         or any(tok in rec for tok in ("kda", "gdn", "recover_ssm", "short_conv", "causal_conv"))
     )
 
 
 def _is_moe_router_dispatch_op(suffix: str, fam: str, rec: str) -> bool:
-    if fam in {"router", "moe_init_routing"}:
-        return True
-    if suffix in {
-        "router", "moe_gating_topk", "latent_down", "dispatch",
-        "dispatch.received_quantize", "route_pack",
-    }:
-        return True
-    return rec in {"router", "moe_gating_topk", "route_pack"} or suffix.startswith("dispatch.")
+    return (
+        fam in {"router", "moe_init_routing"}
+        or suffix in {"router", "moe_gating_topk", "latent_down", "dispatch", "dispatch.received_quantize", "route_pack"}
+        or rec in {"router", "moe_gating_topk", "route_pack"} or suffix.startswith("dispatch.")
+    )
 
 
 def _is_moe_routed_op(suffix: str, fam: str, rec: str) -> bool:
-    if fam in {"grouped_gemm", "grouped_moe"}:
-        return True
-    if suffix in {
-        "expert_up", "expert_act", "expert_down", "expert_down.quantize",
-        "unpack", "combine", "latent_norm", "latent_up", "join", "route_unpack",
-    }:
-        return True
-    return any(tok in rec for tok in (
-        "grouped_gate_up", "grouped_down", "grouped_situ",
-        "grouped_swiglu", "megamoe", "dispatch_ffn_combine", "expert_add", "route_unpack",
-    ))
+    return (
+        fam in {"grouped_gemm", "grouped_moe", "moe_ffn"}
+        or suffix in {
+            "expert_up", "expert_act", "expert_down", "expert_down.quantize",
+            "unpack", "combine", "latent_norm", "latent_up", "join", "route_unpack",
+        }
+        or any(tok in rec for tok in (
+            "grouped_gate_up", "grouped_down", "grouped_situ",
+            "grouped_swiglu", "megamoe", "dispatch_ffn_combine", "expert_add", "route_unpack",
+        ))
+    )
 
 
 def _is_dense_ffn_op(suffix: str, fam: str, rec: str, ffn: str) -> bool:
-    if fam in {"gate_up_projection", "down_projection", "swiglu", "situ"}:
-        return True
-    if suffix in {
-        "ffn.sp_gather", "gate_up", "gate_up.quantize", "swiglu", "situ",
-        "down", "down.quantize", "tp", "tp.reduce_scatter",
-    }:
-        return True
-    return rec in {"dense_gate_up", "dense_down"} or (ffn == "dense" and "ffn" in suffix)
+    return (
+        fam in {"gate_up_projection", "down_projection", "swiglu", "situ"}
+        or suffix in {
+            "ffn.sp_gather", "gate_up", "gate_up.quantize", "swiglu", "situ",
+            "down", "down.quantize", "tp", "tp.reduce_scatter",
+        }
+        or rec in {"dense_gate_up", "dense_down"} or (ffn == "dense" and "ffn" in suffix)
+    )
 
 
 def _is_std_attn_op(suffix: str, fam: str, rec: str, attn: str) -> bool:
-    if fam in {"qkv_projection", "output_projection", "attention", "rotary", "cache_store"}:
-        return True
-    return suffix in {
+    del rec, attn
+    return fam in {"qkv_projection", "output_projection", "attention", "rotary", "cache_store"} or suffix in {
         "attention.sp_gather", "qkv", "qkv.quantize", "qk_norm", "qkv.value", "qkv.gate",
         "rope", "rotary", "cache", "attention", "output_gate", "output", "output.quantize",
         "tp_attn", "tp_attn.reduce_scatter", "output_reduce", "output_reduce.reduce_scatter",
@@ -759,19 +750,25 @@ def extract_semantic_atoms(
     return tuple(atoms)
 
 
-def _declared_expert_weight_format(spec: OpSpec | None) -> str:
+def _declared_expert_weight_format(
+    spec: _ExportOp | None, precision_abi: TensorPrecisionABI | None = None,
+) -> str:
+    if precision_abi is not None:
+        if (w_dt := precision_abi.weight_dtype.strip().lower()):
+            return w_dt
+        if precision_abi.linear_method.strip().lower() in _MXFP4_DTYPE_TOKENS:
+            return "mxfp4"
     if spec is None:
         return ""
-    precision = spec.precision_abi
-    if precision.present:
-        abi = precision.value
-        w_dt = str(abi.weight_dtype or "").strip().lower()
-        if w_dt:
-            return w_dt
-        lin_m = abi.linear_method.strip().lower()
-        if lin_m in _MXFP4_DTYPE_TOKENS:
-            return "mxfp4"
-    return str(spec.quant.weight_format.text_or() or spec.quant.weight_dtype.text_or()).strip().lower()
+    if isinstance(spec, PhysicalKernelOp):
+        if isinstance(spec.spec, MatrixKernelSpec):
+            return "mxfp4" if spec.spec.variant == "mxfp4_gemm" else spec.spec.dtype_b.value.strip().lower()
+        return ""
+    quant = spec.quant
+    w_fmt = str(quant.weight_format.text_or() or quant.weight_dtype.text_or()).strip().lower()
+    if w_fmt:
+        return w_fmt
+    return "mxfp4" if quant.linear_method.text_or().strip().lower() in _MXFP4_DTYPE_TOKENS else ""
 
 
 def _model_expert_weight_format(case: Case, layer_plan: LayerPlan | None) -> str:
@@ -785,21 +782,49 @@ def _model_expert_weight_format(case: Case, layer_plan: LayerPlan | None) -> str
     return ""
 
 
-def _is_expert_matrix_op(op_id: str, family: str, recipe: str) -> bool:
+def _is_megamoe_op(spec: _ExportOp | None, recipe: str = "") -> bool:
+    rec = str(recipe or "").strip().lower()
+    if "megamoe" in rec or "dispatch_ffn_combine" in rec:
+        return True
+    match spec:
+        case LogicalOpNode():
+            sym = spec.execution.lowering.aclnn_symbol.value.value.lower() if spec.execution.lowering.aclnn_symbol.present else ""
+            return spec.semantic_kind == "moe_ffn" or spec.execution.moe.megamoe_geometry.present or "megamoe" in sym or "dispatch_ffn_combine" in sym
+        case PhysicalKernelOp():
+            sym = spec.abi_binding.aclnn_symbol.lower()
+            return spec.family == "moe_ffn" or spec.fused_expert_geometry.present or "megamoe" in sym or "dispatch_ffn_combine" in sym
+        case _:
+            return False
+
+
+def _is_expert_matrix_op(op_id: str, family: str, recipe: str, spec: _ExportOp | None = None) -> bool:
     suffix = strip_op_prefix(op_id).lower()
     fam = str(family or "").strip().lower()
-    rec = str(recipe or "").strip().lower()
-    return (
-        fam in {"grouped_gemm", "grouped_moe"}
-        or suffix in {"expert_up", "expert_down"}
-        or "megamoe" in rec
-        or "dispatch_ffn_combine" in rec
-    )
+    return fam in {"grouped_gemm", "grouped_moe", "moe_ffn"} or suffix in {"expert_up", "expert_down"} or _is_megamoe_op(spec, recipe)
+
+
+def _is_expert_matrix_physical(kernel: PhysicalKernelOp) -> bool:
+    is_grp = isinstance(kernel.spec, MatrixKernelSpec) and kernel.spec.grouped.present
+    return is_grp or _is_expert_matrix_op(kernel.occurrence_key[-1], kernel.family, "", kernel)
+
+
+def _is_expert_matrix_node(spec: _ExportOp) -> bool:
+    if isinstance(spec, PhysicalKernelOp):
+        return _is_expert_matrix_physical(spec)
+    return _is_expert_matrix_op(spec.op_id, spec.semantic_kind, "", spec)
+
+
+def _megamoe_compute_dtype(spec: _ExportOp) -> str:
+    if isinstance(spec, PhysicalKernelOp):
+        if spec.fused_expert_compute_dtypes[0]:
+            return spec.fused_expert_compute_dtypes[0].value.strip().lower()
+        return spec.spec.compute_dtype.value.strip().lower() if isinstance(spec.spec, MatrixKernelSpec) else ""
+    return str(spec.quant.compute_dtype.text_or() or spec.quant.compute_format.text_or()).strip().lower()
 
 
 def resolve_operator_display_dtype(
     op_id: str,
-    spec: OpSpec | None,
+    spec: _ExportOp | None,
     family: str,
     recipe: str,
     raw_dtype: str,
@@ -807,22 +832,22 @@ def resolve_operator_display_dtype(
     layer_plan: LayerPlan | None = None,
     *,
     absorbed_source_ops: Sequence[str] = (),
-    op_spec_by_key: Mapping[tuple[int, str], OpSpec] | None = None,
+    op_spec_by_key: Mapping[tuple[int, str], _ExportOp] | None = None,
     replica: int = 0,
+    precision_abi: TensorPrecisionABI | None = None,
 ) -> str:
     """Resolve public display ``dtype`` surfacing ``mxfp4`` on MXFP4 expert operators."""
     base_dt = str(raw_dtype or "").strip()
     if not base_dt:
         raise ModelingError(f"missing_operator_display_dtype:{op_id}")
-    direct_w = _declared_expert_weight_format(spec)
+    direct_w = _declared_expert_weight_format(spec, precision_abi)
     if direct_w in _MXFP4_DTYPE_TOKENS:
         return "mxfp4"
-    if _is_expert_matrix_op(op_id, family, recipe):
+    if _is_expert_matrix_op(op_id, family, recipe, spec):
         if not direct_w and _model_expert_weight_format(case, layer_plan) in _MXFP4_DTYPE_TOKENS:
             return "mxfp4"
-        rec_low = str(recipe or "").strip().lower()
-        if spec is not None and ("megamoe" in rec_low or "dispatch_ffn_combine" in rec_low):
-            comp_dt = str(spec.quant.compute_dtype.text_or() or spec.quant.compute_format.text_or()).strip().lower()
+        if spec is not None and _is_megamoe_op(spec, recipe):
+            comp_dt = _megamoe_compute_dtype(spec)
             if comp_dt in {"fp8_e4m3", "fp8_e5m2", "int8", "fp8", "mxfp8"}:
                 return comp_dt
     if absorbed_source_ops and op_spec_by_key:
@@ -831,7 +856,7 @@ def resolve_operator_display_dtype(
             if src_spec is None:
                 continue
             src_w = _declared_expert_weight_format(src_spec)
-            if not src_w and _is_expert_matrix_op(src_spec.op_id, src_spec.family, src_spec.recipe):
+            if not src_w and _is_expert_matrix_node(src_spec):
                 src_w = _model_expert_weight_format(case, layer_plan)
             if src_w in _MXFP4_DTYPE_TOKENS:
                 return "mxfp4"
@@ -854,19 +879,14 @@ def _resolve_local_kv_heads(
     draft_spec = None
     auxiliary = case.model.auxiliary
     if layer_plan is None and op_id.lower().startswith("draft") and auxiliary.present:
-        aux = auxiliary.value
-        draft_spec = aux.draft if isinstance(aux, _HasDraft) else None
-        if not draft_spec:
-            draft = aux.enabled_draft("draft")
-            if draft.present:
-                draft_spec = draft.value
+        draft = auxiliary.value.enabled_draft("draft")
+        if draft.present:
+            draft_spec = draft.value
     raw_kv = (
         int(layer_plan.num_kv_heads or 0)
         if layer_plan is not None
         else int(draft_spec.num_kv_heads or 0) if draft_spec is not None else 0
     )
-    if raw_kv <= 0 and isinstance(case.model, _HasKvHeads):
-        raw_kv = int(case.model.kv_heads or 0)
     if raw_kv <= 0:
         return max(1, int(local_q_heads))
     attn_tp = max(1, int(case.runtime.parallel.tp))
@@ -875,8 +895,6 @@ def _resolve_local_kv_heads(
         if layer_plan is not None
         else int(draft_spec.num_heads or 0) if draft_spec is not None else 0
     )
-    if raw_q <= 0 and isinstance(case.model, _HasHeads):
-        raw_q = int(case.model.heads or 0)
     if raw_q > 0 and local_q_heads > 0 and raw_q % local_q_heads == 0:
         attn_tp = max(1, raw_q // local_q_heads)
     if (raw_kv >= attn_tp and raw_kv % attn_tp == 0) or (raw_kv < attn_tp and attn_tp % raw_kv == 0):
@@ -896,10 +914,7 @@ def _resolve_local_bmm_heads(
         if batch > 0:
             return batch
         w_shape = ntv.get("weight_shape")
-        if (
-            _is_sequence(w_shape)
-            and len(w_shape) >= GEMM_SHAPE_RANK
-        ):
+        if _is_sequence(w_shape) and len(w_shape) >= GEMM_SHAPE_RANK:
             b0 = _int_value(w_shape[0] or 0)
             if b0 > 0:
                 return b0
@@ -907,11 +922,7 @@ def _resolve_local_bmm_heads(
         val = _int_value(_field(meta, key) or 0)
         if val > 0:
             return val
-    total_h = int(
-        (layer_plan.num_heads if layer_plan is not None else 0)
-        or (case.model.heads if isinstance(case.model, _HasHeads) else 0)
-        or 0
-    )
+    total_h = int(layer_plan.num_heads if layer_plan is not None else 0)
     tp = max(1, int(case.runtime.parallel.tp))
     return max(1, total_h // tp) if total_h > 0 else 0
 
@@ -924,6 +935,7 @@ def _resolve_attention_output_head_dim(
     default_dim: int,
 ) -> int:
     """Resolve the attention output head dimension (distinguishing MLA ``dv=kv_lora_rank`` from ``dqk``)."""
+    del case
     atv = _field(meta, "attention_tensor_view")
     if _is_record(atv):
         out_shape = atv.get("output_shape")
@@ -933,22 +945,11 @@ def _resolve_attention_output_head_dim(
                 return dv_view
     low_op = str(op_id).lower() if op_id else ""
     attn_fam = str(_field(meta, "attention_family") or "").lower()
-    is_latent_mla = "latent" in low_op or "mla" in attn_fam or bool(_field(meta, "kv_lora_rank"))
-    if is_latent_mla:
-        kv_rank = _int_value(
-            _field(meta, "kv_lora_rank")
-            or (layer_plan.kv_lora_rank if layer_plan is not None else 0)
-            or (case.model.kv_lora_rank if isinstance(case.model, _HasKvLoraRank) else None)
-            or 0
-        )
+    if "latent" in low_op or "mla" in attn_fam or bool(_field(meta, "kv_lora_rank")):
+        kv_rank = _int_value(_field(meta, "kv_lora_rank") or (layer_plan.kv_lora_rank if layer_plan is not None else 0) or 0)
         if kv_rank > 0:
             return kv_rank
-    v_hd = _int_value(
-        _field(meta, "v_head_dim")
-        or (layer_plan.v_head_dim if layer_plan is not None else 0)
-        or (case.model.v_head_dim if isinstance(case.model, _HasValueHeadDim) else None)
-        or 0
-    )
+    v_hd = _int_value(_field(meta, "v_head_dim") or (layer_plan.v_head_dim if layer_plan is not None else 0) or 0)
     return v_hd if v_hd > 0 else int(default_dim)
 
 
@@ -1021,12 +1022,7 @@ def _format_tensor_contract(
         if len(dims) == ATTN_4D_RANK:
             q_tok, ctx, nh, hd = dims
             n_kv = _resolve_local_kv_heads(op_id, meta, case, layer_plan, nh)
-            v_hd = _int_value(
-                _field(meta, "v_head_dim")
-                or (layer_plan.v_head_dim if layer_plan is not None else 0)
-                or (case.model.v_head_dim if isinstance(case.model, _HasValueHeadDim) else None)
-                or hd
-            )
+            v_hd = _int_value(_field(meta, "v_head_dim") or (layer_plan.v_head_dim if layer_plan is not None else 0) or hd)
             return f"Q:[{q_tok},{nh},{hd}] {act_dt} × KV:[{ctx},{n_kv},{hd}] -> O:[{q_tok},{nh},{v_hd}] {out_dt}"
         if len(dims) == GEMM_SHAPE_RANK:
             q_tok, nh, dqk = dims
@@ -1063,26 +1059,6 @@ def _format_tensor_contract(
     return f"scalar {act_dt}"
 
 
-def _resolve_arch_family(case: Case) -> str:
-    """Resolve canonical Ascend architecture family strictly from machine schema."""
-    fam = str(case.machine.arch_family or "").strip().upper()
-    if fam in {"A5", "A3", "A2"}:
-        return fam
-    machine = case.machine
-    devices = machine.devices if isinstance(machine, _HasDevices) else None
-    for dev in devices or machine.dies:
-        dev_fam = str(dev.arch_family or "").strip().upper()
-        if dev_fam in {"A5", "A3", "A2"}:
-            return dev_fam
-        arch = dev.compute_arch
-        if isinstance(arch, _HasArchFamily):
-            arch_fam = str(arch.arch_family or "").strip().upper()
-            if arch_fam in {"A5", "A3", "A2"}:
-                return arch_fam
-    raise ModelingError("missing_structured_arch_family")
-
-
-
 _RETIRED_DSL_TOKEN = "cann" + "bot"
 _CANONICAL_BACKEND_MAP: Mapping[str, str] = MappingProxyType({
     "cann": BACKEND_CANN,
@@ -1091,6 +1067,7 @@ _CANONICAL_BACKEND_MAP: Mapping[str, str] = MappingProxyType({
     CANN_ASCENDC_BACKEND_LABEL: BACKEND_CANN,
     "ascendc": BACKEND_ASCENDC,
     "tilelang": BACKEND_TILELANG,
+    "tilelang_pto": BACKEND_TILELANG,
     "catlass": BACKEND_CATLASS,
     "triton": BACKEND_TRITON,
     "triton_ascend": BACKEND_TRITON,
@@ -1106,6 +1083,7 @@ _CANONICAL_BACKEND_MAP: Mapping[str, str] = MappingProxyType({
     "hccl/mc2": BACKEND_HCCL_MC2,
     "hccl / mc2": BACKEND_HCCL_MC2,
     "hccl_mc2": BACKEND_HCCL_MC2,
+    "comm_fabric_offload": BACKEND_HCCL_MC2,
     "custom-ops": BACKEND_ASCENDC,
     "custom_ops": BACKEND_ASCENDC,
     "view_reshape": BACKEND_CANN,
@@ -1257,317 +1235,15 @@ def _extract_native_binding_fields(raw_binding: _NativeBinding | None) -> tuple[
 
 
 def _resolve_binding_origin(case: Case, op_id: str, family: str, recipe: str) -> str:
-    raw_origins = declared_field(case.runtime.metadata, "recipe_binding_origins").value_or(JsonNull.NULL)
-    if _is_record(raw_origins):
-        origins = {str(k): str(v) for k, v in raw_origins.items()}
-    elif _is_array(raw_origins):
-        origins = {
-            str(pair[0]): str(pair[1])
-            for pair in raw_origins
-            if _is_array(pair) and len(pair) == MATRIX_2D_RANK
-        }
-    else:
+    entries = case.runtime.execution_overrides.recipe_binding_origins
+    if not entries:
         return ""
+    origins = {entry.binding_key: entry.origin for entry in entries}
     suffix = strip_op_prefix(op_id)
     for key in (op_id, suffix, f"{family}:{recipe}", recipe, family, "stack"):
         if key and key in origins:
             return origins[key]
     return ""
-
-
-_DENSE_ABI_DTYPES = frozenset({"bf16", "fp16", "fp32"})
-_QUANT_ABI_DTYPES = frozenset({
-    "int8", "int4", "fp8", "fp8_e4m3", "fp8_e5m2", "mxfp8", "mxfp4", "fp4", "fp4_e2m1",
-})
-_ABI_DTYPE_NORM_MAP: Mapping[str, str] = MappingProxyType({
-    "bfloat16": "bf16", "float16": "fp16", "float32": "fp32",
-    "fp8_e4m3fn": "fp8_e4m3", "float8_e4m3fn": "fp8_e4m3",
-    "mx_fp8": "mxfp8", "mx_fp4": "mxfp4", "fp4": "mxfp4", "fp4_e2m1": "mxfp4",
-    "e8m0": "fp8_e8m0",
-})
-_TRACK_NORM_MAP: Mapping[str, str] = MappingProxyType({
-    "merged": "shipping", "current_merged": "shipping",
-    "unmerged_pr": "proposed", "current_unmerged_pr": "proposed",
-    "ideal": "target",
-})
-_PROPOSED_READINESS_TOKENS = frozenset({"proposed_pr", "unmerged_pr"})
-_ABI_TUPLE_DTYPE_IDX = 1
-_ABI_TUPLE_QUANT_IDX = 3
-_ABI_TUPLE_GROUP_IDX = 4
-_ABI_TUPLE_SCALE_IDX = 5
-_ABI_TUPLE_MIN_DTYPE_PARTS = 2
-_ABI_TUPLE_MIN_QUANT_PARTS = 4
-_ABI_TUPLE_MIN_GROUP_PARTS = 5
-_ABI_TUPLE_MIN_SCALE_PARTS = 6
-_ABI_ACT_PORT_ROLES = frozenset({
-    "x", "x1", "token_x", "hidden_states", "expand_x", "input", "self", "q", "query", "a",
-})
-_ABI_WT_PORT_ROLES = frozenset({
-    "weight", "weight1", "w", "x2", "weight_dq", "w_up", "w_down",
-    "proj_weight", "q_weight", "k_weight", "weights", "b",
-})
-_ABI_MX_QMODES = frozenset({"mx_fp8", "mx_fp4", "hif8_mx"})
-_RAW_BYTE_COLLECTIVE_ABIS = frozenset({"hcom_alltoall", "hcom_alltoallv", "hcom_allGather"})
-_SINGLE_BYTE_FP8_DTYPES = frozenset({"fp8", "fp8_e4m3", "fp8_e5m2"})
-
-
-def _norm_abi_dtype(raw: str) -> str:
-    tok = str(raw or "").strip().lower()
-    return _ABI_DTYPE_NORM_MAP.get(tok, tok)
-
-
-def _track_field(value: _ProjectionValue, key: str) -> _ProjectionValue:
-    if not value:
-        return None
-    if _is_record(value):
-        return _field(value, key)
-    raise AttributeError(f"'{type(value).__name__}' object has no attribute 'get'")
-
-
-def _normalize_kernel_track(case: Case) -> str:
-    fields = case.runtime.metadata
-    spine = declared_field(fields, "single_spine").value_or("")
-    track = declared_field(fields, "feature_track").value_or("")
-    eager = declared_field(fields, "raw_eager").value_or(False)
-    policy = declared_field(fields, "execution_policy").value_or("")
-    raw = str(
-        _track_field(spine, "stack_track") or track
-        or ("eager" if eager or _track_field(policy, "raw_eager") else "shipping")
-    ).strip().lower()
-    return _TRACK_NORM_MAP.get(raw, raw)
-
-
-def _parse_abi_spec_ports(
-    spec_tuple: Sequence[str],
-) -> tuple[list[tuple[str, str, str, tuple[int, ...], str]], int | None, int | None]:
-    """Parse structured port tokens and resolve canonical ``(act_idx, wt_idx)``."""
-    ports: list[tuple[str, str, str, tuple[int, ...], str]] = []
-    act_idx: int | None = None
-    wt_idx: int | None = None
-    for idx, tok in enumerate(spec_tuple):
-        parts = str(tok).split(":")
-        role = parts[0].strip().lower() if len(parts) >= _ABI_TUPLE_MIN_DTYPE_PARTS else ""
-        dt = _norm_abi_dtype(parts[_ABI_TUPLE_DTYPE_IDX] if len(parts) >= _ABI_TUPLE_MIN_DTYPE_PARTS else parts[0])
-        qmode = parts[_ABI_TUPLE_QUANT_IDX].strip().lower() if len(parts) >= _ABI_TUPLE_MIN_QUANT_PARTS else ""
-        grp_raw = parts[_ABI_TUPLE_GROUP_IDX].strip().lower() if len(parts) >= _ABI_TUPLE_MIN_GROUP_PARTS else ""
-        grp = tuple(int(v) for v in grp_raw.split("x") if v.isdigit()) if grp_raw else ()
-        scale = _norm_abi_dtype(parts[_ABI_TUPLE_SCALE_IDX]) if len(parts) >= _ABI_TUPLE_MIN_SCALE_PARTS else ""
-        ports.append((role, dt, qmode, grp, scale))
-        if act_idx is None and role in _ABI_ACT_PORT_ROLES:
-            act_idx = idx
-        elif wt_idx is None and role in _ABI_WT_PORT_ROLES:
-            wt_idx = idx
-    if act_idx is None and ports:
-        act_idx = 0
-    if wt_idx is None and len(ports) >= _ABI_TUPLE_MIN_DTYPE_PARTS:
-        for idx in range(len(ports)):
-            if idx != act_idx:
-                wt_idx = idx
-                break
-    return ports, act_idx, wt_idx
-
-
-def _abi_port_quant_matches(
-    port: tuple[str, str, str, tuple[int, ...], str],
-    *,
-    req_mode: str,
-    req_scale: str,
-    req_block: tuple[int, ...],
-) -> bool:
-    _, _dt, qmode, grp, scale = port
-    if scale and scale != "none" and req_scale and scale != req_scale:
-        return False
-    if grp and req_block and grp != req_block and not (len(grp) == 1 and grp[0] == req_block[-1]):
-        return False
-    port_is_mx = qmode in _ABI_MX_QMODES
-    req_is_mx = ("mx" in req_mode) or (req_scale == "fp8_e8m0")
-    if port_is_mx and req_mode and not req_is_mx:
-        return False
-    return not (req_is_mx and qmode not in {"", "none", "dense"} and not port_is_mx
-                and scale not in {"", "none", "fp8_e8m0"})
-
-
-def _abi_spec_tuple_matches(
-    spec_tuple: Sequence[str],
-    req_act: str,
-    req_wt: str,
-    is_quant_req: bool,
-    *,
-    req_mode: str = "",
-    req_wt_scale: str = "",
-    req_act_scale: str = "",
-    req_wt_block: Slot[tuple[int, ...]] = EMPTY_SLOT,
-    req_act_group: int = 0,
-) -> bool:
-    ports, act_idx, wt_idx = _parse_abi_spec_ports(spec_tuple)
-    if not ports or act_idx is None:
-        return False
-    act_p = ports[act_idx]
-    wt_p = ports[wt_idx] if wt_idx is not None else None
-    if wt_p is not None and req_act and req_wt:
-        if act_p[1] != req_act or wt_p[1] != req_wt:
-            return False
-        if is_quant_req and act_p[2] == "dense" and wt_p[2] == "dense":
-            return False
-        if (not is_quant_req and req_act in _DENSE_ABI_DTYPES and req_wt in _DENSE_ABI_DTYPES
-                and (act_p[1] in _QUANT_ABI_DTYPES or wt_p[1] in _QUANT_ABI_DTYPES)):
-            return False
-        if is_quant_req:
-            if not _abi_port_quant_matches(
-                wt_p, req_mode=req_mode, req_scale=req_wt_scale, req_block=req_wt_block.value_or(()),
-            ):
-                return False
-            act_blk = (req_act_group,) if req_act_group > 0 else ()
-            if not _abi_port_quant_matches(act_p, req_mode=req_mode, req_scale=req_act_scale, req_block=act_blk):
-                return False
-        return True
-    if not is_quant_req and req_act in _DENSE_ABI_DTYPES and act_p[1] in _QUANT_ABI_DTYPES:
-        return False
-    return act_p[1] in {req_act, req_wt}
-
-
-def _entry_matches_op_precision(entry: ProbedAbiEntry, precision_abi: TensorPrecisionABI | None, dtype: str) -> bool:
-    if precision_abi is not None:
-        req_act = _norm_abi_dtype(precision_abi.input_dtype)
-        req_wt = _norm_abi_dtype(precision_abi.weight_dtype)
-        req_mode = precision_abi.linear_method.strip().lower()
-        req_wt_scale = _norm_abi_dtype(precision_abi.weight_scale_dtype)
-        req_act_scale = _norm_abi_dtype(precision_abi.act_scale_dtype)
-        raw_blk = precision_abi.weight_block or ()
-        weight_block = tuple(int(v) for v in raw_blk if int(v) > 0)
-        req_wt_block = Slot.of(weight_block) if weight_block else EMPTY_SLOT
-        req_act_group = int(precision_abi.act_group_size or 0)
-        is_quant_req = (
-            req_mode not in {"", "dense", "bf16", "fp16", "fp32"}
-            or req_act in _QUANT_ABI_DTYPES
-            or req_wt in _QUANT_ABI_DTYPES
-        )
-        if any(
-            _abi_spec_tuple_matches(
-                st, req_act, req_wt, is_quant_req,
-                req_mode=req_mode, req_wt_scale=req_wt_scale,
-                req_act_scale=req_act_scale, req_wt_block=req_wt_block,
-                req_act_group=req_act_group,
-            )
-            for st in entry.dtype_tuple
-        ):
-            return True
-        req_out = _norm_abi_dtype(precision_abi.output_dtype)
-        if (
-            entry.role == "collective"
-            and entry.abi_id in _RAW_BYTE_COLLECTIVE_ABIS
-            and req_act in _SINGLE_BYTE_FP8_DTYPES
-            and not req_wt
-            and req_out in {"", req_act}
-            and req_mode in {"", "none", "dense"}
-        ):
-            return any(
-                _abi_spec_tuple_matches(st, "int8", "int8", True)
-                for st in entry.dtype_tuple
-            )
-        return False
-    dt_norm = _norm_abi_dtype(dtype)
-    if dt_norm in _QUANT_ABI_DTYPES:
-        if any(
-            _abi_spec_tuple_matches(st, dt_norm, dt_norm, True)
-            for st in entry.dtype_tuple
-        ):
-            return True
-        if (
-            entry.role == "collective"
-            and entry.abi_id in _RAW_BYTE_COLLECTIVE_ABIS
-            and dt_norm in _SINGLE_BYTE_FP8_DTYPES
-        ):
-            return any(
-                _abi_spec_tuple_matches(st, "int8", "int8", True)
-                for st in entry.dtype_tuple
-            )
-        return False
-    return True
-
-
-_MULTI_KERNEL_AUXILIARY_SYMBOLS: frozenset[str] = frozenset({
-    "Slice", "ViewCopy", "Cast", "MemSet", "TensorMove", "TransData", "IndexCheck",
-})
-
-
-def _lookup_probed_abi_entry_with_status(
-    symbol: str,
-    arch_family: str,
-    track: str,
-    *,
-    precision_abi: TensorPrecisionABI | None = None,
-    dtype: str = "",
-    birth_readiness: str = "",
-    source_ref: _ProjectionValue = None,
-) -> tuple[ProbedAbiEntry | None, bool]:
-    if not symbol:
-        return None, False
-    registry = resolve_abi_registry()
-    candidates = list(registry.lookup(symbol, arch_family, available_only=False))
-    if not candidates and not symbol.startswith(CANN_ENTRY_PREFIX):
-        candidates = list(registry.lookup(f"{CANN_ENTRY_PREFIX}{symbol}", arch_family, available_only=False))
-    if not candidates:
-        snap = registry.get_snapshot(arch_family)
-        candidates = [
-            e for e in snap.entries
-            if symbol in e.device_kernel_expansion
-            and (len(e.device_kernel_expansion) == 1 or symbol not in _MULTI_KERNEL_AUXILIARY_SYMBOLS)
-        ]
-    if not candidates:
-        return None, False
-    if all(not e.available_on_device for e in candidates):
-        return candidates[0], False
-    if precision_abi is not None or _norm_abi_dtype(dtype) in _QUANT_ABI_DTYPES:
-        matched = [e for e in candidates if _entry_matches_op_precision(e, precision_abi, dtype)]
-        if matched:
-            candidates = matched
-        else:
-            return None, True
-    src_str = _format_source_entry(source_ref)
-
-    def _pick(pool: Sequence[ProbedAbiEntry]) -> ProbedAbiEntry | None:
-        if not pool:
-            return None
-        if src_str:
-            for item in pool:
-                if _format_source_entry(item.source_ref) == src_str:
-                    return item
-        return pool[0]
-
-    if birth_readiness in _PROPOSED_READINESS_TOKENS:
-        unmerged = [e for e in candidates if e.required_mechanism_id]
-        avail = [e for e in unmerged if e.available_on_device]
-        return (_pick(avail) or _pick(unmerged)), False
-
-    allow_unmerged = track in {"proposed", "target"}
-    merged_avail = [e for e in candidates if e.available_on_device and not e.required_mechanism_id]
-    hit = _pick(merged_avail)
-    if hit is not None:
-        return hit, False
-    if allow_unmerged:
-        avail = [e for e in candidates if e.available_on_device]
-        hit = _pick(avail)
-        if hit is not None:
-            return hit, False
-    return _pick(candidates), False
-
-
-@dataclass(frozen=True, slots=True)
-class KernelIdentity:
-    symbol: str
-    backend: str
-    source_ref: str
-    available_on_device: bool
-    shipping: bool
-
-    @classmethod
-    def from_entry(cls, entry: ProbedAbiEntry) -> KernelIdentity:
-        return cls(
-            _clean_native_symbol(entry.symbol_or_kernel), _map_canonical_backend(entry.backend_kind),
-            _format_source_entry(entry.source_ref), entry.available_on_device,
-            entry.available_on_device and not entry.required_mechanism_id,
-        )
 
 
 def _project_from_abi_verdict(
@@ -1593,98 +1269,75 @@ def _project_from_abi_verdict(
     backend = _map_canonical_backend(verdict.backend_kind)
     src = _collect_source_ref(resolved_sources, *verdict.source_ref.entries, *extra_sources)
     return AscendKernelDescriptor(
-        logical_role=logical_role,
-        ascend_kernel=kernel,
-        kernel_backend=backend,
-        kernel_status=status,
-        source_ref=src,
-        tensor_contract=tensor_contract,
-        needs_new_kernel=needs_new,
-        new_kernel_spec=new_spec,
-        canonical_op_key=canonical_op_key,
-        is_shipping_abi=is_shipping,
-        abi_entry_id=verdict.matched_entry_id,
+        logical_role=logical_role, ascend_kernel=kernel, kernel_backend=backend, kernel_status=status,
+        source_ref=src, tensor_contract=tensor_contract, needs_new_kernel=needs_new, new_kernel_spec=new_spec,
+        canonical_op_key=canonical_op_key, is_shipping_abi=is_shipping, abi_entry_id=verdict.matched_entry_id,
         binding_origin=binding_origin,
     )
 
 
 def _extract_birth_binding_fields(
-    spec: OpSpec | None, kernel_binding: KernelBinding | None = None,
+    spec: _ExportOp | None, kernel_binding: KernelBinding | None = None,
 ) -> tuple[bool, str, str, str, str, str, SourceRef | None]:
     """Return ``(has_birth, sym, backend, readiness, source_str, role, source_ref)`` from evaluated ``KernelBinding``."""
-    binding_slot = spec.kernel_binding if spec is not None else EMPTY_SLOT
-    kb = kernel_binding if isinstance(kernel_binding, KernelBinding) else (
-        binding_slot.value if binding_slot.present else None
-    )
-    if not isinstance(kb, KernelBinding):
-        return False, "", "", "", "", "", None
-    backend = kb.backend.strip()
-    sym = "" if backend.lower() == "logical" else _clean_native_symbol(kb.kernel_id)
-    if backend.lower() in {"", "custom-ops", "custom_ops"} and kb.source_ref.present:
-        repo_key = str(kb.source_ref.value.repository or "").strip().lower()
-        backend = _SOURCE_REPO_BACKEND_MAP.get(repo_key, backend)
-    source = kb.source_ref.value if kb.source_ref.present else None
-    return (
-        True,
-        sym,
-        backend,
-        kb.readiness.strip().lower(),
-        _format_source_entry(source),
-        str(kb.submodule or "").strip(),
-        source,
-    )
+    kb = kernel_binding if isinstance(kernel_binding, KernelBinding) else None
+    if isinstance(kb, KernelBinding):
+        backend = kb.backend.strip()
+        sym = "" if backend.lower() == "logical" else _clean_native_symbol(kb.kernel_id)
+        if backend.lower() in {"", "custom-ops", "custom_ops"} and kb.source_ref.present:
+            repo_key = str(kb.source_ref.value.repository or "").strip().lower()
+            if repo_key in _SOURCE_REPO_BACKEND_MAP:
+                backend = _SOURCE_REPO_BACKEND_MAP[repo_key]
+        source = kb.source_ref.value if kb.source_ref.present else None
+        return True, sym, backend, kb.readiness.strip().lower(), _format_source_entry(source), str(kb.submodule or "").strip(), source
+    match spec:
+        case PhysicalKernelOp():
+            abi = spec.abi_binding
+            sym = _clean_native_symbol(abi.aclnn_symbol)
+            readiness = "shipping" if abi.binding_origin != "ideal_hardware_primitive" else ""
+            return bool(sym), sym, abi.l1_backend.value.strip(), readiness, "", "", None
+        case LogicalOpNode():
+            low = spec.execution.lowering
+            sym_slot = low.aclnn_symbol if low.aclnn_symbol.present else (low.kernel if low.kernel.present else low.native_kind)
+            sym = _clean_native_symbol(sym_slot.value.value) if sym_slot.present else ""
+            if not sym:
+                return False, "", "", "", "", "", None
+            readiness = "shipping" if low.binding_state.present and low.binding_state.value in {"bound_measured", "bound_implementation"} else ""
+            return True, sym, "", readiness, "", low.structure_role.text_or("").strip(), None
+        case _:
+            return False, "", "", "", "", "", None
 
 
 def _resolve_abi_readiness_state(
-    abi_entry: ProbedAbiEntry | None,
-    *,
-    declared_sym: str,
-    backend_raw: str,
-    arch_family: str,
-    eff_readiness: str,
-    is_target_fused: bool,
-    meta: _ProjectionRecord,
-    subgraph_info: _ProjectionRecord | None,
-    preserve_declared_symbol: bool = False,
-    abi_precision_rejected: bool = False,
-) -> tuple[str, str, str, bool, str, bool, str, str]:
-    """Compute ``(kernel, backend_raw, status, needs_new, new_spec, is_shipping_abi, abi_entry_id, abi_source)``."""
-    is_shipping_abi = False
-    abi_entry_id = ""
-    abi_source = ""
-    new_spec = ""
-    status = KERNEL_STATUS_EXISTING
-    needs_new = False
-    kernel = declared_sym
-
-    if abi_entry is not None:
-        identity = KernelIdentity.from_entry(abi_entry)
-        abi_entry_id = abi_entry.entry_id
-        abi_source = identity.source_ref
-        if identity.available_on_device:
-            kernel = (
-                declared_sym
-                if (preserve_declared_symbol and declared_sym)
-                else (identity.symbol or declared_sym)
-            )
-            backend_raw = identity.backend
-            is_shipping_abi = identity.shipping and eff_readiness not in _PROPOSED_READINESS_TOKENS
-            if not is_shipping_abi:
-                status = KERNEL_STATUS_FRAMEWORK
-        else:
-            kernel = ""
-            backend_raw = identity.backend
-            needs_new = True
-            new_spec = abi_entry.probe_domain_note or f"unavailable_on_{arch_family}:{abi_entry.abi_id}"
-            status = f"{KERNEL_STATUS_NEW_OP} ({new_spec})"
-    elif abi_precision_rejected:
-        is_shipping_abi = False
-        needs_new = True
-        new_spec = f"abi_precision_unsupported:{declared_sym}:{arch_family}"
-        status = f"{KERNEL_STATUS_NEW_OP} ({new_spec})"
-    elif eff_readiness in _BIRTH_READINESS_MAP:
+    spec: _ExportOp | None, *, eff_readiness: str, is_target_fused: bool,
+    meta: _ProjectionRecord, subgraph_info: _ProjectionRecord | None,
+) -> tuple[str, bool, str, bool, str, str]:
+    """Read the evaluated binding. A missing verdict cannot prove shipping availability."""
+    abi_entry_id = abi_source = new_spec = ""
+    if eff_readiness in _BIRTH_READINESS_MAP:
         status, needs_new = _BIRTH_READINESS_MAP[eff_readiness]
-        is_shipping_abi = (status == KERNEL_STATUS_EXISTING and not needs_new)
+    else:
+        # No verdict establishes either shipping support or a need to
+        # implement a new kernel. Keep the absence visible to the reader.
+        status, needs_new = "ABI unverified", False
+    is_shipping_abi = eff_readiness == "shipping"
+    if isinstance(spec, PhysicalKernelOp):
+        abi = spec.abi_binding
+        abi_entry_id, abi_source = abi.abi_id, abi.upstream_source_ref
+        is_shipping_abi = (
+            abi.abi_available and abi.abi_verification_basis in {"verified_shipping", "range_inferred_shipping"}
+            and abi.binding_origin != "ideal_hardware_primitive"
+        )
+        if is_shipping_abi:
+            status, needs_new = KERNEL_STATUS_EXISTING, False
+        elif not abi.abi_available or abi.binding_origin == "ideal_hardware_primitive":
+            needs_new = True
+            new_spec = abi.fallback_reason.value_or("") or abi.abi_verification_basis
+            status = f"{KERNEL_STATUS_NEW_OP} ({new_spec})"
+        elif abi.abi_verification_basis == "proposed_pr":
+            status, needs_new = KERNEL_STATUS_FRAMEWORK, False
+        elif status == KERNEL_STATUS_EXISTING:
+            status = "ABI unverified"
 
     is_abi_ext = bool(_field(meta, "abi_variant_extension"))
     if is_target_fused or is_abi_ext:
@@ -1709,12 +1362,12 @@ def _resolve_abi_readiness_state(
             status = KERNEL_STATUS_FRAMEWORK
             is_shipping_abi = False
 
-    return kernel, backend_raw, status, needs_new, new_spec, is_shipping_abi, abi_entry_id, abi_source
+    return status, needs_new, new_spec, is_shipping_abi, abi_entry_id, abi_source
 
 
 def resolve_ascend_kernel_identity(
     op_id: str,
-    spec: OpSpec | None,
+    spec: _ExportOp | None,
     family: str,
     recipe: str,
     shape: Sequence[int],
@@ -1727,19 +1380,20 @@ def resolve_ascend_kernel_identity(
     *,
     native_binding: _NativeBinding | None = None,
     kernel_binding: KernelBinding | None = None,
+    precision_abi: TensorPrecisionABI | None = None,
 ) -> AscendKernelDescriptor:
     """Pure read-only single-source projection from evaluated ``KernelBinding`` and ``AbiSupportVerdict``."""
-    arch_family = _resolve_arch_family(case)
-    meta = operator_contract_wire(spec)
+    meta = export_op_contract_wire(spec)
     fam = str(family or "").strip()
     rec = str(recipe or "").strip()
     suffix = strip_op_prefix(op_id)
-    track = _normalize_kernel_track(case)
     binding_origin = _resolve_binding_origin(case, op_id, fam, rec)
+    if not dtype and precision_abi is not None:
+        dtype = precision_abi.input_dtype
     contract_txt = _format_tensor_contract(op_id, fam, rec, shape, dtype, meta, case, layer_plan)
     canon_key = f"{fam or 'op'}:{rec or suffix}"
 
-    has_birth, birth_sym, birth_backend, birth_readiness, birth_source, birth_role, birth_src_ref = (
+    has_birth, birth_sym, birth_backend, birth_readiness, birth_source, birth_role, _ = (
         _extract_birth_binding_fields(spec, kernel_binding)
     )
     nb_sym, nb_backend, nb_source, nb_readiness = _extract_native_binding_fields(native_binding)
@@ -1747,82 +1401,35 @@ def resolve_ascend_kernel_identity(
     role = birth_role or st_role or (f"{fam}:{rec}" if rec else (fam or suffix))
 
     verdict = _field(meta, "abi_verdict")
-    if not isinstance(verdict, AbiSupportVerdict):
-        query = _field(meta, "abi_query")
-        if isinstance(query, AbiQueryKey):
-            verdict = resolve_abi_registry().verify(query)
     if isinstance(verdict, AbiSupportVerdict):
         return _project_from_abi_verdict(
-            verdict,
-            logical_role=role,
-            tensor_contract=contract_txt,
-            canonical_op_key=canon_key,
-            binding_origin=binding_origin,
-            resolved_sources=resolved_sources,
-            extra_sources=(birth_source, nb_source),
+            verdict, logical_role=role, tensor_contract=contract_txt, canonical_op_key=canon_key,
+            binding_origin=binding_origin, resolved_sources=resolved_sources, extra_sources=(birth_source, nb_source),
         )
 
     if has_birth and birth_backend.lower() == "logical":
         return AscendKernelDescriptor(
-            logical_role=role,
-            ascend_kernel="",
-            kernel_backend=_map_canonical_backend(birth_backend, family=fam),
-            kernel_status=KERNEL_STATUS_EXISTING,
-            source_ref=_collect_source_ref(resolved_sources, birth_source),
-            tensor_contract=contract_txt,
-            needs_new_kernel=False,
-            new_kernel_spec="",
-            canonical_op_key=canon_key,
-            is_shipping_abi=True,
-            abi_entry_id="",
-            binding_origin=binding_origin,
+            logical_role=role, ascend_kernel="", kernel_backend=_map_canonical_backend(birth_backend, family=fam),
+            kernel_status=KERNEL_STATUS_EXISTING, source_ref=_collect_source_ref(resolved_sources, birth_source),
+            tensor_contract=contract_txt, needs_new_kernel=False, new_kernel_spec="", canonical_op_key=canon_key,
+            is_shipping_abi=True, abi_entry_id="", binding_origin=binding_origin,
         )
 
     is_target_fused = bool(_field(meta, "target_rewrite_fused"))
     fused_sym = _clean_native_symbol(_field(meta, "fused_kernel_name")) if is_target_fused else ""
-    declared_sym = fused_sym or birth_sym or nb_sym
-    eff_readiness = birth_readiness or nb_readiness
-    precision = spec.precision_abi if spec is not None else EMPTY_SLOT
-    abi_entry, abi_precision_rejected = (
-        (None, False)
-        if (is_target_fused or (has_birth and birth_readiness in {"synthesized_target", "tiler_extension"}))
-        else _lookup_probed_abi_entry_with_status(
-            declared_sym, arch_family, track,
-            precision_abi=precision.value if precision.present else None,
-            dtype=dtype,
-            birth_readiness=eff_readiness,
-            source_ref=birth_src_ref,
-        )
-    )
-
-    nb_preserve_sym = isinstance(native_binding, Mapping) and bool(native_binding.get("preserve_symbol"))
+    kernel = fused_sym or birth_sym or nb_sym
     backend_raw = birth_backend or nb_backend
-    kernel, backend_raw, status, needs_new, new_spec, is_shipping_abi, abi_entry_id, abi_source = (
-        _resolve_abi_readiness_state(
-            abi_entry,
-            declared_sym=declared_sym,
-            backend_raw=backend_raw,
-            arch_family=arch_family,
-            eff_readiness=eff_readiness,
-            is_target_fused=is_target_fused,
-            meta=meta,
-            subgraph_info=subgraph_info,
-            preserve_declared_symbol=(has_birth or nb_preserve_sym),
-            abi_precision_rejected=abi_precision_rejected,
-        )
+    if isinstance(spec, PhysicalKernelOp) and not is_target_fused:
+        kernel = _clean_native_symbol(spec.abi_binding.aclnn_symbol) or kernel
+        backend_raw = spec.abi_binding.l1_backend.value
+    status, needs_new, new_spec, is_shipping_abi, abi_entry_id, abi_source = _resolve_abi_readiness_state(
+        spec, eff_readiness=birth_readiness or nb_readiness, is_target_fused=is_target_fused,
+        meta=meta, subgraph_info=subgraph_info,
     )
-
     return AscendKernelDescriptor(
-        logical_role=role,
-        ascend_kernel=kernel,
-        kernel_backend=_map_canonical_backend(backend_raw, family=fam),
-        kernel_status=status,
-        source_ref=_collect_source_ref(resolved_sources, birth_source, abi_source, nb_source),
-        tensor_contract=contract_txt,
-        needs_new_kernel=needs_new,
-        new_kernel_spec=new_spec,
-        canonical_op_key=canon_key,
-        is_shipping_abi=is_shipping_abi,
-        abi_entry_id=abi_entry_id,
+        logical_role=role, ascend_kernel=kernel, kernel_backend=_map_canonical_backend(backend_raw, family=fam),
+        kernel_status=status, source_ref=_collect_source_ref(resolved_sources, birth_source, abi_source, nb_source),
+        tensor_contract=contract_txt, needs_new_kernel=needs_new, new_kernel_spec=new_spec,
+        canonical_op_key=canon_key, is_shipping_abi=is_shipping_abi, abi_entry_id=abi_entry_id,
         binding_origin=binding_origin,
     )

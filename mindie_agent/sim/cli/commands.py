@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import shlex
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
@@ -47,7 +46,6 @@ from typing import (
 )
 
 import mindie_agent.sim.api as sdk_api
-from mindie_agent.contracts.ascend_identity import ascend_sku_aliases, resolve_ascend_sku
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import ProgressTracker, progress_stderr
 from mindie_agent.core.io import atomic_write_bytes
@@ -179,8 +177,6 @@ class _GraphOptions(_GeometryOptions, Protocol):
 class _OptimizeOptions(_GeometryOptions, Protocol):
     admission_mode: SimulationAdmissionMode
     case: str
-    isolated: bool
-    event_limit: int
     primitives: str | None
     stack: str | None
     max_trials: int
@@ -293,7 +289,6 @@ class _SolveOptions(_ModelOptions, _PoolOptions, Protocol):
     xlsx: str | None
     trace: str | None
     mode: str
-    rewrite_plan: str | None
 
 
 class _FeatureTrackOptions(_GeometryOptions, _ModelOptions, Protocol):
@@ -469,7 +464,7 @@ def _inspect_case(raw_case: _PlainObject) -> _PlainObject:
         runtime, views, padded_tokens=padded, replay_scope=replay_scope
     )
     frontend = Frontend(attention_policy=attention_policy_from_fields(runtime.attention_policy))
-    work = frontend(plan, effective.model, runtime, effective.machine)
+    work = frontend.lower_iteration_logical(plan, effective.model, runtime, effective.machine)
     summary = combine_summaries([
         selection.get("operator_selection_summary"),
         records_summary(
@@ -479,7 +474,10 @@ def _inspect_case(raw_case: _PlainObject) -> _PlainObject:
     return {
         "case": _plain_object(case.to_dict()),
         "memory": memory_report,
-        "operators": [plain_json_value(op.to_dict()) for op in work.ops],
+        "operators": [
+            {**_report_object(project_json(node)), "deps": [*node.data_deps, *node.control_deps]}
+            for node in work.nodes
+        ],
         "operator_selection_summary": plain_json_value(project_json(summary)),
     }
 
@@ -647,11 +645,12 @@ def _dispatch_predict_step(args: argparse.Namespace) -> _CliPayload:
 
 def _dispatch_optimize(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
     opts: _OptimizeOptions = args
-    from mindie_agent.sim.optimization.ladder import FiveLevelReport
-    from mindie_agent.sim.public.origin import OriginStepEvaluation
-    from mindie_agent.sim.public.reporting import verify_surface_projection
+    from mindie_agent.sim.export.modeling import modeling_payload
+    from mindie_agent.sim.primitives.loader import load_primitives
 
-    raw = normalize_json_object(_read_mapping(opts.case))
+    case = parse_case(_read_mapping(opts.case))
+    if opts.stack and (not case.runtime.spine_contract.present or opts.stack != case.runtime.spine_contract.value.stack_id):
+        raise ModelingError("modeling_stack_must_match_composed_case")
     tracker.stage("evaluate_cases", item=opts.case, items_total=1)
     req = StepRequest(
         phase=opts.phase,
@@ -661,26 +660,13 @@ def _dispatch_optimize(args: argparse.Namespace, tracker: ProgressTracker) -> _P
         scope=opts.scope,
         admission_mode=opts.admission_mode,
     )
-    replay = ReplayOptions(
-        isolated=bool(opts.isolated),
-        event_limit=int(opts.event_limit),
+    result = sdk_api.evaluate_modeling(
+        case, req, search=True, max_trials=opts.max_trials,
+        primitive_table=load_primitives(Path(opts.primitives)) if opts.primitives else None,
     )
-    with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
-        result: FiveLevelReport = sdk_api.optimize_ladder(
-            raw, req,
-            replay=replay, primitives=store,
-            stack_id=(str(opts.stack) if opts.stack else None),
-            max_trials=int(opts.max_trials),
-        )
     tracker.advance(item=opts.case)
     tracker.stage("materialize_receipt", carry_items=True)
-    for evaluation in (result.unmerge_eval, result.mainline_eval, result.framework_eval, result.dsl_eval):
-        if not isinstance(evaluation, OriginStepEvaluation):
-            raise ModelingError("optimize_requires_evaluated_origin")
-        verify_surface_projection((evaluation.evaluated_origin,), {
-            "physical_plan_sha256": evaluation.graph_id, "step_ms": evaluation.span_ms,
-        })
-    return _report_object(project_json(result))
+    return _plain_object(modeling_payload(result, opportunity_limit=3 if _stdout_only(args) else None))
 
 
 def _dispatch_headroom(args: argparse.Namespace) -> _PlainObject:
@@ -727,7 +713,12 @@ def _dispatch_sdk(args: argparse.Namespace) -> _CliPayload:
         raw = _read_mapping(opts.case)
         _reject_diagnostic(raw)
         case = parse_case(raw)
-        saved_step = cmd == "predict" and any(key == "profile_step" for key, _ in case.runtime.metadata)
+        prov = case.runtime.profiler_provenance
+        saved_step = (
+            cmd == "predict"
+            and prov.present
+            and prov.value.profile_step_geometry.present
+        )
         fixed_step = scope != "serving" and (step_selected or saved_step or scope in {"model", "body"})
         if opts.event_limit and fixed_step:
             raise ModelingError("predict_event_limit_requires_serving_replay")
@@ -988,11 +979,9 @@ def _dispatch_sla(args: argparse.Namespace) -> _CliPayload:
     resolved_sla = opts.sla_ms if opts.sla_ms is not None else slo.value if slo.present else None
     resolved_output = opts.output_budget
     if resolved_output is None:
-        scenario_declared = next(
-            (value for name, value in reversed(parsed.runtime.metadata) if name == "scenario_declared"), True,
-        )
+        scenario_declared = parsed.runtime.stack_context.scenario_declared
         reqs = parsed.workload.requests
-        if scenario_declared is not False and reqs and reqs[0].request_id != "__structure_probe__":
+        if scenario_declared.value_or(True) and reqs and reqs[0].request_id != "__structure_probe__":
             resolved_output = reqs[0].output_tokens
     context = opts.context
     missing = [
@@ -1205,8 +1194,6 @@ def _run_solve(args: argparse.Namespace, tracker: ProgressTracker, workers: int)
     from mindie_agent.sim.public.reporting import solve_deployment
     if opts.spec_method is not None:
         raise CliUsageError("solve does not support --spec-method")
-    plan_path = opts.rewrite_plan
-    rewrite_plan = _read_mapping(plan_path) if plan_path else None
     compare_track = opts.compare_track
     target_track = opts.target_track
     if compare_track is not None:
@@ -1252,7 +1239,6 @@ def _run_solve(args: argparse.Namespace, tracker: ProgressTracker, workers: int)
         compare_track=compare_track,
         target_track=target_track,
         mode=str(opts.mode or "modeling"),
-        rewrite_plan=rewrite_plan,
         granted_workers=workers,
         max_concurrency=opts.max_concurrency, arrival_rps=opts.arrival_rps,
     )
@@ -1824,103 +1810,6 @@ def _dispatch_reconciliation(args: argparse.Namespace) -> JsonObject:
     return require_reconciliation_runtime().reconcile_case_from_cli_args(args)
 
 
-class _GoldenCommand(TypedDict):
-    name: str
-    cmd: str
-    description: NotRequired[str]
-    setup: NotRequired[list[str]]
-
-
-def _quickstart(as_json: bool) -> _PlainObject:
-    from .report import run_quickstart_command
-
-    guide: _PlainObject = _report_object(project_json(run_quickstart_command(argparse.Namespace(emit_json=True))))
-    aliases: dict[str, str] = {}
-    for alias in ("a5", "a5-pod", "a3", "a2"):
-        resolved = resolve_ascend_sku(alias)
-        if resolved is None:
-            raise ModelingError(f"quickstart_hardware_alias_unknown:{alias}")
-        aliases[alias] = f"{resolved[0]} ({', '.join(ascend_sku_aliases(alias))})"
-    guide["hardware_aliases"] = dict(aliases)
-    report = (
-        "mindie sim report --hardware a3 --deployment-mode colocated "
-        f"--admission-mode {SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value} "
-        "--dp 1 --tp 1 --ep 1 --context 32 --output-tokens 4 --concurrency 1 --tpot-ms 100 "
-        "--spec-tokens 0 --lang en --no-xlsx --no-trace"
-    )
-    model = "--model qwen3-8b"
-    plan = {
-        "schema": "mindie-rewrite-plan/2",
-        "base_graph_sha256": "95bc5020438e7bf16f04b3506523f5ef28a5bd4a5333c0674990418fc458f259",
-        "framing_sha256": "5ab2d8c2a7c2f873d2b746f8d2118feff31b5202feccd40a71fe877cbd276971",
-        "edits": [],
-    }
-    config = {
-        "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 1024,
-        "intermediate_size": 2048, "num_hidden_layers": 1, "num_attention_heads": 8,
-        "num_key_value_heads": 2, "head_dim": 128, "vocab_size": 32768,
-        "max_position_embeddings": 4096, "torch_dtype": "bfloat16", "tie_word_embeddings": True, "qkv_bias": False,
-    }
-    golden_commands: list[_GoldenCommand] = [
-        {"name": "zero_config_modeling_report", "cmd": f"{report} {model} --out-dir ./out"},
-        {
-            "name": "pass2_agent_rewrite_plan",
-            "description": "Apply the supplied empty rewrite plan to the same model and workload.",
-            "setup": ["mkdir -p ./out", f"printf '%s\\n' {shlex.quote(json.dumps(plan))} > ./out/plan.json"],
-            "cmd": f"{report} {model} --rewrite-plan ./out/plan.json --out-dir ./out/rewrite",
-        },
-        {
-            "name": "strict_simulation_mode",
-            "cmd": f"{report} {model} --mode simulation --compare-track shipping --target-track proposed --out-dir ./out/strict",
-        },
-        {
-            "name": "audit_launch_script",
-            "description": "Create a launch script for static inspection.",
-            "setup": [
-                "printf '%s\\n' 'vllm serve Qwen/Qwen3-8B --tensor-parallel-size 1 --max-model-len 4096' > ./serve.sh",
-            ],
-            "cmd": f"{report} --mode simulation --from-script ./serve.sh --out-dir ./out/launch",
-        },
-        {
-            "name": "blind_box_hf_config",
-            "description": "Write a small Hugging Face model configuration for a config-only evaluation.",
-            "setup": [
-                "mkdir -p ./my_hf_model",
-                f"printf '%s\\n' {shlex.quote(json.dumps(config))} > ./my_hf_model/config.json",
-            ],
-            "cmd": f"{report} --mode simulation --model ./my_hf_model/config.json --out-dir ./out/config",
-        },
-    ]
-    guide["golden_commands"] = plain_json_value(project_json(golden_commands))
-    workflow = [
-        "Run the modeling report and read the agent brief in ./out.",
-        "Use a rewrite plan bound to the same graph and workload, then run the second report with --rewrite-plan.",
-        "Use --mode simulation for bound operators or --mode modeling to evaluate the target ceiling.",
-    ]
-    guide["agent_2_pass_loop"] = list(workflow)
-    prerequisites = (
-        "Run in a writable working directory with mindie on PATH. The setups use a POSIX shell. "
-        "The examples explicitly run in uncertified structural probe mode."
-    )
-    guide["prerequisites"] = prerequisites
-    if not as_json:
-        lines = ["# MindIE-Sim Quickstart", "", prerequisites, "", "## Golden commands", ""]
-        for item in golden_commands:
-            title = item["name"].replace("_", " ").capitalize()
-            lines.extend((f"### {title}", ""))
-            if "description" in item:
-                lines.extend((item["description"], ""))
-            lines.extend(("```bash", *item.get("setup", []), item["cmd"], "```", ""))
-        lines.extend(("## Hardware aliases", ""))
-        lines.extend(f"- {name}: {description}" for name, description in aliases.items())
-        lines.extend(("", "## Default auto_va quantization", ""))
-        lines.extend(f"- {description}" for description in _plain_mapping(guide["quant_defaults_auto_va"], "expected quickstart quantization defaults").values())
-        lines.extend(("", "## Two-pass agent workflow", ""))
-        lines.extend(f"{index}. {description}" for index, description in enumerate(workflow, 1))
-        guide["_stdout_markdown"] = "\n".join(lines)
-    return guide
-
-
 def _dispatch_case_export(args: argparse.Namespace) -> _PlainObject:
     from .export import (
         _CaseArguments,
@@ -1969,10 +1858,10 @@ def _dispatch(args: argparse.Namespace) -> _CliPayload:
 
         return _report_object(project_json(run_screen(args)))
     if cmd == "quickstart":
-        emit_json: bool = args.emit_json
-        return _quickstart(emit_json)
+        from .report import run_quickstart_command
+
+        return _report_object(project_json(run_quickstart_command(args)))
     if cmd == "export" and (budget := explicit_budget(args)) is not None:
-        from mindie_agent.sim.optimization.framework_solver import COMPARISON_STARTED_MONO
         from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
 
         started = monotonic()
@@ -1982,12 +1871,10 @@ def _dispatch(args: argparse.Namespace) -> _CliPayload:
         active = ACTIVE_DEADLINE_MONO
         previous = active.get()
         token = active.set(Slot.of(min(previous.value, work_deadline) if previous.present else work_deadline))
-        comparison_token = COMPARISON_STARTED_MONO.set(started)
         try:
             exported: _PlainObject = _report_object(project_json(run_export_command(args)))
             return exported
         finally:
-            COMPARISON_STARTED_MONO.reset(comparison_token)
             active.reset(token)
     if cmd in {"export-trace", "export-xlsx"}:
         return _dispatch_case_export(args)

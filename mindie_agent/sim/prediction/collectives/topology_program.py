@@ -14,14 +14,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypeGuard
 
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.band_plan import BandCollectivePlan
 from mindie_agent.sim.prediction.collectives.direct_peer import DirectMeshGroup, DirectMeshPlan
-from mindie_agent.sim.prediction.collectives.plans import collective_family
-from mindie_agent.sim.prediction.collectives.ring_pairwise import _joint_complete, _ready_by_rank
+from mindie_agent.sim.prediction.collectives.ring_pairwise import (
+    _CollectiveOp,
+    _joint_complete,
+    _ready_by_rank,
+)
 from mindie_agent.sim.prediction.communication import RoutedHop
 from mindie_agent.sim.prediction.physical_recipe_base import (
     IO_HBM_CATEGORY,
@@ -34,10 +36,11 @@ from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.runtime.engine_types import Event, TaskSubmissionFields
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
 
-from .protocol import _unique
+from .protocol import _resolve_matched_hop_caps, _unique
+from .ring_pairwise import _canonical_collective_family
 from .transport import _routing_topology
+from .waves import collective_family
 
 if TYPE_CHECKING:
     from ..program.binding import _IdentityProjection
@@ -63,54 +66,16 @@ SOURCES: tuple[SourceRef, ...] = (
 
 HALF_SHARE = 0.5
 MESH_ALGORITHM = "direct_mesh"
-ALLREDUCE_FAMILIES = frozenset({
-    "allreduce", "all_reduce", "tp_allreduce", "tp_all_reduce",
-    "hcclallreduce", "hccl_allreduce",
-})
-REDUCE_SCATTER_FAMILIES = frozenset({
-    "reduce_scatter", "reducescatter", "tp_reduce_scatter",
-    "sp_reduce_scatter", "hcclreducescatter", "hccl_reduce_scatter",
-})
-_COLLECTIVE_FAMILY_ALIASES = MappingProxyType({
-    "all_reduce": "allreduce",
-    "tp_allreduce": "allreduce",
-    "tp_all_reduce": "allreduce",
-    "hcclallreduce": "allreduce",
-    "hccl_allreduce": "allreduce",
-    "reducescatter": "reduce_scatter",
-    "tp_reduce_scatter": "reduce_scatter",
-    "sp_reduce_scatter": "reduce_scatter",
-    "hcclreducescatter": "reduce_scatter",
-    "hccl_reduce_scatter": "reduce_scatter",
-    "all_gather": "allgather",
-    "tp_allgather": "allgather",
-    "sp_allgather": "allgather",
-    "hcclallgather": "allgather",
-    "hccl_allgather": "allgather",
-    "engram_broadcast": "allgather",
-    "all_to_all": "alltoall",
-    "hcclalltoall": "alltoall",
-    "all_to_all_v": "alltoallv",
-    "hcclalltoallv": "alltoallv",
-    "pp_p2p": "p2p",
-    "p2p_send_recv": "p2p",
-    "hcom_send": "p2p",
-    "hcom_send_": "p2p",
-    "hcom_receive_": "p2p",
-    "hcom_recv_": "p2p",
-    "hcclsend": "p2p",
-    "hcclrecv": "p2p",
-    "hcclsendrecv": "p2p",
-    "send_recv": "p2p",
-})
 
 
-def _normalize_collective_family(op: OpSpec | None) -> str:
+def _normalize_collective_family(op: _CollectiveOp | None) -> str:
     """Resolve the canonical family of an explicitly declared collective."""
-    if not isinstance(op, OpSpec):
+    if op is None:
         return ""
     raw = collective_family(op).strip().lower()
-    return _COLLECTIVE_FAMILY_ALIASES.get(raw, raw)
+    if raw == "engram_broadcast":
+        return "allgather"
+    return _canonical_collective_family(raw, collapse_p2p=True)
 
 
 def _receipt_record(value: _IdentityProjection) -> TypeGuard[Mapping[str, _IdentityProjection]]:
@@ -153,24 +118,10 @@ def _mesh_hop_service_caps(
     """Resolve matched per-hop service rate caps for one direct-mesh hop."""
     if not link_name:
         return {}
-    scope = topology.scope_for_group(group_ranks)
-    svc_rate, flow_cap = topology.matched_hop_service_rate_bytes_per_ms(
-        link_name,
-        collective=collective,
-        group=group_ranks,
-        algorithm=MESH_ALGORITHM,
-        scope=scope,
+    return _resolve_matched_hop_caps(
+        topology, hop.demand, link_name, collective=collective,
+        group_ranks=group_ranks, algorithm=MESH_ALGORITHM, scope=topology.scope_for_group(group_ranks),
     )
-    eff_rate = float(svc_rate or 0.0)
-    if flow_cap is not None and float(flow_cap) > 0.0:
-        eff_rate = min(eff_rate, float(flow_cap)) if eff_rate > 0.0 else float(flow_cap)
-    if eff_rate <= 0.0:
-        return {}
-    return {
-        str(res_name): eff_rate
-        for res_name in hop.demand
-        if ":switch:" not in str(res_name) and not str(res_name).startswith("switch:")
-    }
 
 
 @dataclass(frozen=True)
@@ -337,7 +288,7 @@ def lower_topology_collective(context: RecipeContext, plan: DirectMeshPlan | Ban
     read_share = io_weight(context, "hbm_read")
     write_share = io_weight(context, "hbm_write")
     phases: tuple[Phase, ...]
-    if family in ALLREDUCE_FAMILIES:
+    if family == "allreduce":
         phases = (
             _pack_phase(read_share),
             Phase("reduce_scatter_net", {"link": HALF_SHARE},
@@ -349,7 +300,7 @@ def lower_topology_collective(context: RecipeContext, plan: DirectMeshPlan | Ban
             _unpack_phase(write_share, after=("all_gather",)),
         )
         base = _with_setup(context, phases)
-    elif family in REDUCE_SCATTER_FAMILIES:
+    elif family == "reduce_scatter":
         phases = (
             _pack_phase(read_share),
             Phase("reduce_scatter", {"link": 1.0},

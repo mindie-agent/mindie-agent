@@ -25,7 +25,6 @@ from .xlsx_summary import (
     apply_col_widths,
     write_banner,
     write_headers,
-    write_optimization_ladder,
     write_values,
 )
 
@@ -45,9 +44,11 @@ PENDING_ZH = {
     "workload_binding_sha256": "工作负载绑定 SHA-256", "repro_status": "复现状态", "repro_cmd": "复现命令",
     "bound_implementation": "已绑定实现", "unbound_formula_projection": "未绑定的公式推演",
 
+    "Simulated replay": "模拟重放", "simulated": "模拟重放",
     "Pending & Provenance": "待办与来源", "Priority": "优先级", "Category Token": "类别编码", "Category Label": "类别名称",
     "Target Kernel": "目标内核", "Backend": "后端", "Calls / Step": "每步调用次数", "Card ID": "卡片编号",
     "Headroom to L* (ms)": "距 L* 的余量 (ms)", "Headroom to L* (us)": "距 L* 的余量 (us)",
+    "Baseline Step (ms)": "基准单步 (ms)", "Replay Step (ms)": "重放单步 (ms)",
     "Expected Saving (ms)": "预计节省 (ms)", "Expected Saving (us)": "预计节省 (us)", "Current Exposed (ms)": "当前暴露耗时 (ms)",
     "No pending kernel work recorded.": "没有待处理的内核工作记录。", "Kernel Design Cards": "内核设计卡片",
     "Operator Family": "算子族", "Current (us)": "当前耗时 (us)", "Target Bound (us)": "目标下界 (us)",
@@ -198,21 +199,19 @@ def populate_pending_kernel_details_sheet(
     write_banner(ws, 1, 3, "Pending & Provenance")
     ws.freeze_panes(2, 2)
     write_headers(ws, 2, ("Priority", "Category Token", "Category Label", "Target Kernel", "Backend", "Status", "Calls / Step",
-                          "Expected Saving (ms)" if is_comparison else "Headroom to L* (ms)",
-                          "Before Exposed (ms)" if is_comparison else "Current Exposed (ms)",
-                          "After Exposed (ms)" if is_comparison else "L* (ms)", "Binding State", "Card ID"))
+                          "Expected Saving (ms)", "Baseline Step (ms)", "Replay Step (ms)", "Binding State", "Card ID"))
     for row, item in enumerate(pending_items, 3):
         write_values(ws, row, (item.priority, item.category, _pending_label(item.category), item.target_kernel,
                                item.suggested_backend, item.status, item.total_calls_per_step,
-                               item.expected_gain_ms if is_comparison else item.gap_vs_lstar_ms,
-                               item.before_model_ms, item.after_model_ms if is_comparison else item.lstar_model_ms,
+                               item.expected_gain_ms,
+                               item.before_model_ms, item.after_model_ms,
                                item.binding_state, item.card_id))
     ws.set_auto_filter(f"A2:L{2 + len(pending_items)}")
     row = 4 + len(pending_items)
     if not pending_items:
         write_banner(ws, row, PENDING_COLS, "No pending kernel work recorded.")
         row += 2
-    if waterfall is not None:
+    if waterfall is not None and is_comparison:
         row = _write_waterfall(ws, row, waterfall)
     if stage_waterfall:
         write_banner(ws, row, PENDING_COLS, "Stage Waterfall")
@@ -221,7 +220,6 @@ def populate_pending_kernel_details_sheet(
         for index, stage in enumerate(stage_waterfall, row + 2):
             write_values(ws, index, tuple(stage.get(field) for field in fields))
         row += len(stage_waterfall) + 3
-    row = write_optimization_ladder(ws, row, target_bundle, columns=PENDING_COLS, lang=lang)
     row = _write_backlog_details(ws, row, pending_items)
     row = _write_typed_receipts(ws, row, target_bundle, comparison=is_comparison, lang=lang)
     row = _write_non_kernel_ledger(ws, row, target_bundle, lang)

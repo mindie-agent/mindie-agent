@@ -37,9 +37,13 @@ from mindie_agent.contracts.stage_e_admission import (
     StackReleasePin,
 )
 from mindie_agent.sim.compose import compose_case as _compose_case_dict
+from mindie_agent.sim.ir.comparison import ModelingComparison
+from mindie_agent.sim.ir.modeling_contracts import (
+    DEFAULT_MODELING_TRIALS,
+    ModelingReport,
+    OptimizationKind,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.optimization.dual_bound import certify_global_pre_lowering_bound
-from mindie_agent.sim.optimization.ladder import DEFAULT_LADDER_TRIALS
 from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.schema import PrimitiveTable
@@ -52,7 +56,7 @@ from mindie_agent.sim.reconciliation import (
 from mindie_agent.sim.schema.case import Case, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.defaults import MODE_MODELING
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, declared_field
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
     PlainJsonValue,
@@ -71,7 +75,6 @@ from mindie_agent.sim.schema.scenario import (
     resolve_layer_geometry,
 )
 from mindie_agent.sim.schema.step import (
-    NS_PER_MS,
     CaseInput,
     HardwareInput,
     ModelInput,
@@ -118,9 +121,8 @@ if TYPE_CHECKING:
     from mindie_agent.sim.hardware_derivation import EfficiencyCurve
     from mindie_agent.sim.ir import FirstTokenCommitBoundary
     from mindie_agent.sim.ir.workload_distribution import WorkloadDistributionSpec
-    from mindie_agent.sim.optimization.ladder import FiveLevelReport
+    from mindie_agent.sim.modeling.static_gamma import StaticGammaCandidate
     from mindie_agent.sim.public.reporting import _OriginOptions, _SolveOptions
-    from mindie_agent.sim.rewrite.schema import RewritePlan
     from mindie_agent.sim.schema.bench_matrix import (
         BenchJson,
         BenchPlanV2,
@@ -196,7 +198,6 @@ class _OptimalOptions(TypedDict, total=False):
     indexer_kv_dtype: str | None
     allow_unconstrained_ttft: bool
     apply_target_envelope: bool
-    rewrite_plan: RewritePlan | Mapping[str, PlainJsonValue] | str | Path | None
     allow_unbound_formula: bool
     compose_overrides: Mapping[str, _ComposeOption] | None
     granted_workers: int | None
@@ -321,6 +322,60 @@ def compose_case(
     return parse_case(raw)
 
 
+def compare_modeling(
+    case: CaseInput, request: StepRequest, /, *,
+    target_reduction_pct: int, alternatives: Sequence[tuple[str, Case]] = (),
+    local_fusion: bool = True, local_trials: bool = False, replay: ReplayOptions = _DEFAULT_REPLAY,
+    primitive_table: PrimitiveTable | None = None,
+) -> ModelingComparison:
+    """Replay controlled variants and screen local changes against a latency target.
+
+    local_trials applies each available provider substitution separately to
+    every arm. Only matching physical substitutions yield a paired increment.
+    local_fusion also replays disjoint, private on-chip edges jointly.
+    """
+    from .modeling_api import compare_cases
+
+    _reject_diagnostic(request)
+    return compare_cases(
+        _to_case(case), request, alternatives=alternatives, target_reduction_pct=target_reduction_pct,
+        replay=replay, primitive_table=primitive_table, local_fusion=local_fusion, local_trials=local_trials,
+    )
+
+
+def evaluate_modeling(
+    case: CaseInput, request: StepRequest, /, *,
+    replay: ReplayOptions = _DEFAULT_REPLAY, primitive_table: PrimitiveTable | None = None,
+    search: bool = False, alternatives: Sequence[tuple[OptimizationKind, Case]] = (),
+    max_trials: int | Literal["unlimited"] = DEFAULT_MODELING_TRIALS,
+) -> ModelingReport:
+    """Attribute a fixed step and optionally replay feasible optimization candidates."""
+    from .modeling_api import model_case
+
+    _reject_diagnostic(request)
+    if not isinstance(request.admission_mode, SimulationAdmissionMode):
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{request.admission_mode!r}")
+    return model_case(
+        _to_case(case), request, replay=replay, primitive_table=primitive_table,
+        search=search, alternatives=alternatives, max_trials=max_trials,
+    )
+
+
+def prepare_static_gamma_trial(
+    case: CaseInput, request: StepRequest, /, *,
+    replay: ReplayOptions = _DEFAULT_REPLAY, primitive_table: PrimitiveTable | None = None,
+) -> Slot[StaticGammaCandidate]:
+    """Build an opt-in static-gamma substitution candidate through the canonical origin spine."""
+    from .modeling_api import prepare_static_gamma_trial as _prepare_static_gamma_trial
+
+    _reject_diagnostic(request)
+    if not isinstance(request.admission_mode, SimulationAdmissionMode):
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{request.admission_mode!r}")
+    return _prepare_static_gamma_trial(
+        _to_case(case), request, replay=replay, primitive_table=primitive_table,
+    )
+
+
 def evaluate_step(
     case: CaseInput,
     request: StepRequest,
@@ -414,7 +469,7 @@ def compare_simulator_vs_modeler_headroom(
             "runtime_stack": stack, "dp": p.dp, "tp": p.tp, "ep": p.ep, "pp": p.pp, "pcp": p.pcp, "dcp": p.cp,
             "_stack_phase": request.phase,
             "role": role,
-            "language_model_only": declared_field(sim.runtime.metadata, "language_model_only").value_or(False) is True,
+            "language_model_only": sim.runtime.stack_context.language_model_only,
         }
         if role == "pd_prefill":
             options["ttft_slo_ms"] = sim.slo.ttft_ms.value
@@ -456,41 +511,28 @@ def evaluate_three_tiers(
     primitives: PrimitiveStore | None = None,
     primitive_table: PrimitiveTable | None = None,
 ) -> ThreeTierEvaluation:
-    """Project ``unmerge``, ``mainline``, and ``should_achieve`` from the five-level ladder."""
-    report = optimize_ladder(
-        case, request, replay=replay, primitives=primitives, primitive_table=primitive_table,
+    """Compare native lowering, shipping fusion and a separately compiled ideal stack."""
+    parsed = _to_case(case)
+    comparison = compare_simulator_vs_modeler_headroom(
+        parsed, request, replay=replay, primitives=primitives, primitive_table=primitive_table,
     )
-    unmerge, mainline, should = report.unmerge_eval, report.mainline_eval, report.dsl_eval
+    spine, environment, _, plan = compile_origin_step(
+        parsed, request, primitives=primitives, primitive_table=primitive_table, resource_fusion=False,
+    )
+    receipt = evaluate_origin_step(spine, plan, request, replay)
+    unmerge = project_origin_step(
+        parsed, request, environment, plan, receipt, rewritten=plan,
+        primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
+        scenario_digest=plan.resolved_deployment_sha256,
+    )
+    mainline, ideal = comparison.simulator_evaluation, comparison.modeler_evaluation
+    alignment = aligned_table_for(mainline, tier_spans=(
+        ("unmerge", unmerge.span_ms), ("mainline", mainline.span_ms), ("should_achieve", ideal.span_ms),
+    ))
     return ThreeTierEvaluation(
-        unmerge=unmerge, mainline=mainline, should_achieve=should,
-        certified_lower_bound_ms=report.ladder.l_star_lean_ns / NS_PER_MS,
-        aligned_table=EMPTY_SLOT if (raw_aligned_table := aligned_table_for(mainline, tier_spans=(
-            ("unmerge", unmerge.span_ms), ("mainline", mainline.span_ms),
-            ("should_achieve", should.span_ms),
-        ))) is None else Slot.of(raw_aligned_table),
-    )
-
-
-def optimize_ladder(
-    case: CaseInput,
-    request: StepRequest,
-    /,
-    *,
-    replay: ReplayOptions = _DEFAULT_REPLAY,
-    primitives: PrimitiveStore | None = None,
-    primitive_table: PrimitiveTable | None = None,
-    stack_id: str | None = None,
-    max_trials: int = DEFAULT_LADDER_TRIALS,
-    allow_unbound_formula: bool = False,
-) -> FiveLevelReport:
-    """Solve the five-level ladder over canonical evaluated physical plans."""
-    from mindie_agent.sim.optimization.ladder import solve_five_level_ladder
-
-    _reject_diagnostic(request)
-    return solve_five_level_ladder(
-        _to_case(case), request, replay=replay, primitives=primitives,
-        primitive_table=primitive_table, stack_id=stack_id, max_trials=max_trials,
-        allow_unbound_formula=allow_unbound_formula,
+        unmerge=unmerge, mainline=mainline, should_achieve=ideal,
+        ideal_graph_floor_us=comparison.roofline_floor_us,
+        aligned_table=Slot.of(alignment) if alignment is not None else EMPTY_SLOT,
     )
 
 
@@ -632,8 +674,7 @@ def sweep_topology(
         ttft_field = parsed.slo.ttft_ms
         ttft = ttft_field.value if ttft_field.present else None
         tpot = float(request.sla.latency_ms)
-        role_field = next((value for key, value in reversed(parsed.runtime.metadata) if key == "deployment_role"), "")
-        case_role = str(role_field or "").strip().lower()
+        case_role = parsed.runtime.stack_context.deployment_role.strip().lower()
         explicit_dep = (
             "pd_disaggregated" if decode_case is not None
             else (case_role if case_role in {"colocated", "pd_disaggregated", "pd_prefill", "pd_decode"} else "colocated")
@@ -857,11 +898,11 @@ __all__ = [
     "BoundScope", "DualTrackBoundSummary", "EngineeringAttributionRecord",
     "PhysicalFeasibilityVerdict", "ResolvedLayerGeometry", "SimulatorVsModelerHeadroom",
     "build_bench_plan", "build_export_bundle", "build_operator_matrix",
-    "certify_global_pre_lowering_bound", "compare_simulator_vs_modeler_headroom", "compose_case",
-    "evaluate_service", "evaluate_step", "evaluate_three_tiers",
+    "compare_simulator_vs_modeler_headroom", "compose_case",
+    "evaluate_service", "evaluate_modeling", "compare_modeling", "evaluate_step", "evaluate_three_tiers",
     "evaluate_origin", "export_comparison_xlsx", "export_html_report",
     "export_msprof_trace", "export_operator_matrix", "export_structure",
-    "model_target_ceiling", "optimize_ladder", "project_expected_step_plan",
+    "model_target_ceiling", "prepare_static_gamma_trial", "project_expected_step_plan",
     "project_observed_capture_pair", "project_observed_step_bundle", "reconcile_four_layer",
     "resolve_layer_geometry", "solve_deployment", "solve_optimal_deployment",
     "solve_sla", "sweep_topology",

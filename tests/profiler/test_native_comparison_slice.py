@@ -45,11 +45,12 @@ from mindie_agent.profiler.sim_export.sim_bridge import (
 )
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixBackingDeclaration,
     MatrixExecutionDeclaration,
 )
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.prediction.fusion_regions import node_matrix_shape
 
 ROOT = Path(__file__).resolve().parents[2]
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -103,20 +104,21 @@ requires_qbmm_supply = pytest.mark.skipif(
 )
 
 
-def _qbmm_abi_from_op(op: OpSpec):
+def _qbmm_abi_from_op(op: LogicalOpNode):
     """Build the full r64 MXFP8 QBMM ABI from the selected sim operator only."""
     matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
     backing = matrix.backing.value_or(MatrixBackingDeclaration())
     quant = op.quant
-    if (op.family != "gemm" or op.recipe != "output"
-            or backing.weight_representation.value_or("") != "fp8_block1x32_fp8_e8m0"
+    recipe = op.execution.lowering.implementation.value_or(op.op_id.rsplit(".", 1)[-1])
+    if (op.semantic_kind != "gemm" or recipe != "output"
+            or backing.weight_representation.text_or("") != "fp8_block1x32_fp8_e8m0"
             or quant.activation_group_size.value_or(0) != 32
-            or quant.activation_scale_format.value_or("") != "fp8_e8m0"
-            or quant.weight_format.value_or("") != "fp8_e4m3"
+            or quant.activation_scale_format.text_or("") != "fp8_e8m0"
+            or quant.weight_format.text_or("") != "fp8_e4m3"
             or quant.activation_format.value_or(DTypeCode.BF16) != DTypeCode.FP8_E4M3
-            or quant.output_format.value_or("") != "bf16"):
+            or quant.output_format.text_or("") != "bf16"):
         return None, "selected_operator_is_not_the_declared_mxfp8_qbmm"
-    m, n, k = (int(value) for value in op.local_shape)
+    m, n, k = (int(value) for value in node_matrix_shape(op))
     if n % 32 or k % 16:
         return None, "qbmm_weight_device_shape_not_divisible"
     pairs = ((k + 31) // 32 + 1) // 2
@@ -153,8 +155,9 @@ def _parsed_sim_case(model: str, hardware: str, quant: str):
 @lru_cache(maxsize=16)
 def _sim_predictions_cached(canonical_json: str):
     request_rows = json.loads(canonical_json)
-    from mindie_agent.sim import operator_costs
-    from mindie_agent.sim.prediction.operator_analysis import target_operators
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
+    from mindie_agent.sim.schema.step import StepRequest
 
     predictions = []
     for request in request_rows:
@@ -174,10 +177,12 @@ def _sim_predictions_cached(canonical_json: str):
         hardware = conditions["hardware"]
         tokens = int(request_abi["inputs"][0]["shape"][0])
         case = _parsed_sim_case(conditions["model"], hardware, conditions["quant"])
+        spine = CanonicalOriginSpine(case)
+        step = StepRequest(phase="prefill", tokens=tokens, context=0, scope="body")
+        logical_graph = spine.build_logical_graph(step, spine.resolve_environment(step))
         op = next(
-            item for item in target_operators(
-                case, phase="prefill", tokens=tokens, context=0)
-            if item.recipe == "output")
+            item for item in logical_graph.nodes_by_rank[0][1]
+            if item.semantic_kind == "gemm" and item.op_id.rsplit(".", 1)[-1] == "output")
         abi, abi_gap = _qbmm_abi_from_op(op)
         if abi is None:
             predictions.append({
@@ -187,7 +192,7 @@ def _sim_predictions_cached(canonical_json: str):
                 "evidence": ["selected_operator_identity_not_qbmm"],
             })
             continue
-        row = operator_costs(case, (op,))["operators"][0]
+        row = operator_costs_logical(case, (op,))["operators"][0]
         predictions.append({
             "prediction_id": "mindie-sim:" + request["request_id"],
             "request_id": request["request_id"],
@@ -1530,7 +1535,10 @@ def test_sim_execution_known_null_and_conflict_sets(exported):
             "predictions": [{
                 "prediction_id": name, "request_id": source["request_id"],
                 "duration_ms": source["timing"]["duration_ms"],
-                "identity": {**observation_identity, "execution": value},
+                "identity": {
+                    **observation_identity,
+                    "conditions": {**observation_identity["conditions"], "execution": value},
+                },
             }],
         })
         assert report["coverage"]["paired"] == 0
@@ -1539,6 +1547,19 @@ def test_sim_execution_known_null_and_conflict_sets(exported):
         assert "execution" in report["not_comparable"][0]["reason"]
         assert report["not_comparable"][0]["observation_ids"] == [
             source["observation_id"]]
+
+    contradictory = native_comparison_report({
+        **base,
+        "predictions": [{
+            "prediction_id": "contradictory", "request_id": source["request_id"],
+            "duration_ms": source["timing"]["duration_ms"],
+            "identity": {**observation_identity, "execution": {"state_version": 2}},
+        }],
+    })
+    assert contradictory["coverage"]["paired"] == 0
+    excluded = contradictory["unpaired_predictions"][0]
+    assert excluded["reason"] == "incomplete_identity"
+    assert "conditions.execution" in excluded["missing_identity_fields"]
 
 
 def test_t12_bridge_maps_explicit_api_plus_ordered_matmul_abi():
@@ -2240,10 +2261,10 @@ def test_sim_same_id_epsilon_conflict_is_partial(exported):
     from mindie_agent.sim.observations.comparison import native_comparison_report
 
     source = exported["observations"][0]
-    observation_identity = {**_sim_identity(source),
-                            "attrs": {"epsilon": 1e-6}}
-    prediction_identity = {**observation_identity,
-                           "attrs": {"epsilon": 1e-5}}
+    observation_identity = _sim_identity(source)
+    observation_identity["conditions"]["attrs"] = {"epsilon": 1e-6}
+    prediction_identity = deepcopy(observation_identity)
+    prediction_identity["conditions"]["attrs"] = {"epsilon": 1e-5}
     report = native_comparison_report({
         "observations": [{
             "sample_id": source["observation_id"],
@@ -2318,3 +2339,42 @@ def test_w8a8_aclnn_weight_nz_keeps_declared_api_and_representation():
     shapes = modeled["t12"]["binding"]["typed"]["shapes"]
     assert shapes["weight"] == [8704, 5120]
     assert "weight_nz" not in shapes
+
+
+def test_materialize_sim_ops_emits_pure_ssa_logical_op_node():
+    from mindie_agent.profiler.abi.native_abi_model import build_plan
+    from mindie_agent.profiler.sim_export.sim_native_bridge import _materialize_sim_ops
+
+    invocation = {
+        "api": {"namespace": "aclnn", "entry": "aclnnQuantMatmulWeightNz",
+                "aclnn_symbol": "aclnnQuantMatmulWeightNz"},
+        "version": {"source": "r31"},
+        "tensors": {
+            "x": {"shape": [4, 8704], "dtype": "int8", "layout": "ND", "role": "input"},
+            "weight": {"shape": [8704, 5120], "dtype": "int8", "layout": "ND", "role": "weight"},
+            "weight_scale": {"shape": [5120], "dtype": "bf16", "layout": "ND", "role": "scale"},
+            "pertoken_scale": {"shape": [4], "dtype": "fp32", "layout": "ND", "role": "scale"},
+            "output": {"shape": [4, 5120], "dtype": "bf16", "layout": "ND", "role": "output"},
+        },
+        "attrs": {},
+        "conditions": {"phase": "decode"},
+    }
+    plan, gap = build_plan(invocation, native_operator="QuantBatchMatmulV3", phase="decode")
+    assert gap is None and plan is not None
+    materialized = _materialize_sim_ops(plan.ops)
+    assert len(materialized) == 1
+    node = materialized[0]
+    assert isinstance(node, LogicalOpNode)
+    assert node.op_id == "native/0"
+    assert node.semantic_kind == "gemm"
+    assert node.role == "decode"
+    assert node_matrix_shape(node) == (4, 5120, 8704)
+    assert node.quant.compute_dtype.value is DTypeCode.INT8
+    assert node.quant.packed_weight_bytes.value == 8704 * 5120 + 5120 * 2
+    assert node.quant.matrix_epilogue.present
+    assert node.quant.matrix_epilogue.value.operations_per_output == 2.0
+    assert node.execution.lowering.resource_work.present
+    rw = node.execution.lowering.resource_work.value
+    assert rw.aic_flops == (("int8", 2.0 * 4 * 5120 * 8704),)
+    assert rw.aiv_ops == 2.0 * 4 * 5120
+    assert _materialize_sim_ops((node,)) == (node,)

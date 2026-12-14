@@ -3,7 +3,7 @@
 Inherits [`sim/AGENTS.md`](../AGENTS.md). Projects sealed simulation and reconciliation receipts into bilingual Excel workbooks, offline interactive HTML dashboards, 2-tier Perfetto/`msprof` traces, and compact agent briefs.
 
 ## Read-Only Projection Firewall (`AG018`)
-- **Pure Projection Imports**: Consume sealed receipts and view models without importing `prediction.spine`, `stacks`, `rewrite`, or `optimization`, and keep all physics/Roofline values sourced directly from upstream receipts.
+- **Pure Projection Imports (`AG018`, `AG027`)**: Consume sealed single-SSA receipts (`EvaluatedOriginReceipt`) and typed view models without importing `prediction.spine`, `stacks`, `rewrite`, or `optimization`, and keep all physics/Roofline values sourced directly from upstream receipts (zero legacy dual-track operator shells or bare dtype `Slot.of(...)`).
 - **Deliverable Contracts**:
   - **Bilingual Workbooks ([`xlsx_exporter.py`](xlsx_exporter.py))**: Zero-dependency ECMA-376 `*_en.xlsx` & `*_zh.xlsx` across 7 standard sheets with pre-populated cached formula values.
   - **Offline HTML Dashboard ([`html_report.py`](html_report.py))**: Single-file, zero-CDN interactive report covering all 7 analytical views for air-gapped environments.

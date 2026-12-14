@@ -30,9 +30,8 @@ from mindie_agent.sim.catalog.cache_sizes import (
     _ceil_div,
     exact_element_bytes,
 )
-from mindie_agent.sim.catalog.config import config_mapping, entry_value, replace_declarations
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code, parse_optional_dtype_code
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.checkpoint import (
     CacheQuantRule,
@@ -40,9 +39,13 @@ from mindie_agent.sim.schema.checkpoint import (
     CheckpointQuantMap,
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_wire import is_wire_null
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.model_types import (
+    CacheRegionFormatSpec,
+    LayerCacheRegionEntry,
+    QuantSpec,
+    cache_region_spec_to_legacy_dict,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
     CacheComponentRole,
@@ -464,6 +467,23 @@ def _nope_mla_layers(model: ModelSpec) -> bool:
         int(plan.qk_rope_head_dim or 0) == 0 for plan in layers)
 
 
+def _source_str(source: tuple[tuple[str, str], ...], key: str) -> str:
+    for name, value in reversed(source):
+        if name == key:
+            return value
+    return ""
+
+
+def _region_spec_for_keys(
+    specs: tuple[CacheRegionFormatSpec, ...], keys: tuple[str, ...],
+) -> Slot[CacheRegionFormatSpec]:
+    for key in keys:
+        for spec in specs:
+            if spec.region_key == key:
+                return Slot.of(spec)
+    return EMPTY_SLOT
+
+
 def _lookup_region_decl(
     model: ModelSpec,
     region: str,
@@ -472,31 +492,18 @@ def _lookup_region_decl(
     phase: str = "",
 ) -> Slot[JsonObject]:
     keys = (f"{region}:{phase}", region) if phase else (region,)
-
-    def find(row: JsonObject) -> Slot[JsonObject]:
-        for key in keys:
-            value = row.get(key, JsonNull.NULL)
-            if is_wire_null(value):
-                continue
-            if not isinstance(value, dict):
-                raise ModelingError(f"cache_representation_requires_object:{key}")
-            return Slot.of(value)
-        return EMPTY_SLOT
-
+    policy = model.cache_policy
     if plan.present:
-        index = str(plan.value.index)
-        for name, value in reversed(model.metadata):
-            if name == "layer_cache_representations":
-                if isinstance(value, dict):
-                    layer = value.get(index, JsonNull.NULL)
-                    if isinstance(layer, dict):
-                        match = find(layer)
-                        if match.present:
-                            return match
+        target_index = plan.value.index
+        for layer_entry in policy.layer_cache_representations:
+            if layer_entry.layer_index == target_index:
+                match = _region_spec_for_keys(layer_entry.regions, keys)
+                if match.present:
+                    return Slot.of(cache_region_spec_to_legacy_dict(match.value))
                 break
-    for name, value in reversed(model.metadata):
-        if name == "cache_representations":
-            return find(value) if isinstance(value, dict) else EMPTY_SLOT
+    match = _region_spec_for_keys(policy.cache_representations, keys)
+    if match.present:
+        return Slot.of(cache_region_spec_to_legacy_dict(match.value))
     return EMPTY_SLOT
 
 
@@ -554,8 +561,8 @@ def _declared_kv_tag(model: ModelSpec, *, plan: Slot[LayerPlan] = EMPTY_SLOT) ->
         if layer_kv and layer_kv != base_kv:
             return layer_kv
     for raw in (
-        entry_value(model.metadata, "kv_cache_tag").value_or(""),
-        entry_value(model.metadata, "kv_cache_type").value_or(""),
+        model.cache_policy.kv_cache_tag,
+        model.cache_policy.kv_cache_type,
         quant.kv_dtype if quant is not None else "",
         model.kv_dtype,
     ):
@@ -593,10 +600,9 @@ def cache_format(
         raise ModelingError(f"cache_kv_dtype_required:{region}")
     if resolved.upper().replace("-", "_") == MXFP_KV_TAG:
         return CacheFormat(MXFP_KV_PAYLOAD_DTYPE, MXFP_KV_GROUP_SIZE, MXFP_KV_SCALE_DTYPE)
-    scale_override = str(
-        entry_value(model.metadata, "kv_scale_dtype").value_or("")
-        or (entry_value(quant.source, "kv_scale_dtype").value_or("") if quant is not None else "")
-        or ""
+    scale_override = (
+        model.cache_policy.kv_scale_dtype
+        or (_source_str(quant.source, "kv_scale_dtype") if quant is not None else "")
     ).strip().lower()
     if region == "mla_kv":
         if plan.present and plan.value.attention == "mla":
@@ -895,10 +901,9 @@ def _layer_checkpoint_for_cache(
         raise ModelingError("cache_native_dtype_required")
     native_dtype = orig_native
     raw_kv = _declared_kv_tag(model, plan=Slot.of(plan)).upper().replace("-", "_")
-    kv_scale = str(
-        entry_value(model.metadata, "kv_scale_dtype").value_or("")
-        or (entry_value(quant.source, "kv_scale_dtype").value_or("") if quant is not None else "")
-        or ""
+    kv_scale = (
+        model.cache_policy.kv_scale_dtype
+        or (_source_str(quant.source, "kv_scale_dtype") if quant is not None else "")
     ).strip().lower()
     if raw_kv in {"", "AUTO", "NONE"}:
         kv_tag = "FLOAT"
@@ -1073,7 +1078,7 @@ def resolve_layer_cache_abis(
         native_layer = int(plan.index)
     block = int(runtime.value.kv_block_size if runtime.present else DEFAULT_CACHE_PAGE_BLOCK)
     interleave = int(cp_interleave(runtime)) if runtime.present else block
-    kda_axis_raw = str(entry_value(runtime.value.metadata, "kda_parallel_axis").value_or("")).lower() if runtime.present else ""
+    kda_axis_raw = runtime.value.sharding_overrides.kda_parallel_axis if runtime.present else ""
     kda_axis: Literal["tp", "tp_x_pcp"] = "tp" if kda_axis_raw == "tp" else "tp_x_pcp"
     target_scope = "draft" if scope in {"draft", "mtp", "dspark", "standalone_draft"} else "target"
     scoped_plan = plan if plan.scope == target_scope else replace(plan, scope=target_scope)
@@ -1177,8 +1182,7 @@ def _packed_mla_payload_dtype(raw_kv: str) -> str:
 
 def with_packed_mla_cache(model: ModelSpec, rope: int) -> ModelSpec:
     """Install the selected source's mixed row ABI in capacity accounting."""
-    from dataclasses import replace
-    regions = dict(config_mapping(entry_value(model.metadata, "cache_representations").value_or(JsonNull.NULL)))
+    policy = model.cache_policy
     quant = model.quant.value if model.quant.present else None
     raw_kv = str(
         (quant.kv_dtype if quant is not None else "")
@@ -1186,16 +1190,25 @@ def with_packed_mla_cache(model: ModelSpec, rope: int) -> ModelSpec:
         or ""
     ).strip().lower()
     global_packed_dtype = _packed_mla_payload_dtype(raw_kv)
-    declaration: JsonObject = {"dtype": global_packed_dtype, "group_size": C8_MLA_SCALE_GROUP, "scale_dtype": C8_MLA_SCALE_DTYPE,
-                   "suffix_elements": rope, "suffix_dtype": C8_MLA_ROTARY_DTYPE}
-    if "mla_kv" in regions and regions["mla_kv"] != declaration:
-        raise ModelingError("packed_mla_cache_conflicts_with_declared_representation")
-    regions["mla_kv"] = declaration
-    raw_layer_regions = entry_value(model.metadata, "layer_cache_representations").value_or(JsonNull.NULL)
-    layer_regions: dict[str, JsonObject] = (
-        {str(k): dict(v) for k, v in raw_layer_regions.items() if isinstance(v, dict)}
-        if isinstance(raw_layer_regions, dict) else {}
+    global_spec = CacheRegionFormatSpec(
+        region_key="mla_kv",
+        dtype=global_packed_dtype,
+        group_size=C8_MLA_SCALE_GROUP,
+        scale_dtype=C8_MLA_SCALE_DTYPE,
+        suffix_elements=rope,
+        suffix_dtype=C8_MLA_ROTARY_DTYPE,
     )
+    existing_global = policy.region_spec("mla_kv")
+    if existing_global.present and (
+        cache_region_spec_to_legacy_dict(existing_global.value)
+        != cache_region_spec_to_legacy_dict(global_spec)
+    ):
+        raise ModelingError("packed_mla_cache_conflicts_with_declared_representation")
+    new_policy = policy.with_region(global_spec)
+    layer_regions: dict[int, dict[str, CacheRegionFormatSpec]] = {
+        entry.layer_index: {spec.region_key: spec for spec in entry.regions}
+        for entry in policy.layer_cache_representations
+    }
     updated_layers = False
     for plan in model.layer_plans:
         if plan.attention != "mla":
@@ -1209,29 +1222,43 @@ def with_packed_mla_cache(model: ModelSpec, rope: int) -> ModelSpec:
         ).strip().lower()
         layer_rope = int(plan.qk_rope_head_dim or rope)
         if plan.scope in _DRAFT_CACHE_SCOPES and layer_kv in _UNPACKED_DRAFT_MLA_DTYPES:
-            layer_decl: JsonObject = (
-                {"dtype": "bf16"}
+            layer_spec = (
+                CacheRegionFormatSpec(region_key="mla_kv", dtype="bf16")
                 if layer_kv == "bf16"
-                else {"dtype": NOPE_BLOCK_PAYLOAD_DTYPE, "group_size": NOPE_BLOCK_QUANT_TILE,
-                      "scale_dtype": NOPE_BLOCK_SCALE_DTYPE, "suffix_elements": layer_rope,
-                      "suffix_dtype": C8_MLA_ROTARY_DTYPE}
+                else CacheRegionFormatSpec(
+                    region_key="mla_kv",
+                    dtype=NOPE_BLOCK_PAYLOAD_DTYPE,
+                    group_size=NOPE_BLOCK_QUANT_TILE,
+                    scale_dtype=NOPE_BLOCK_SCALE_DTYPE,
+                    suffix_elements=layer_rope,
+                    suffix_dtype=C8_MLA_ROTARY_DTYPE,
+                )
             )
         else:
             layer_packed_dtype = _packed_mla_payload_dtype(layer_kv)
             if layer_packed_dtype == global_packed_dtype and layer_rope == rope:
                 continue
-            layer_decl = {**declaration, "dtype": layer_packed_dtype, "suffix_elements": layer_rope}
-        lkey = str(plan.index)
-        entry = dict(layer_regions.get(lkey, {}))
-        if "mla_kv" in entry and entry["mla_kv"] != layer_decl:
+            layer_spec = replace(global_spec, dtype=layer_packed_dtype, suffix_elements=layer_rope)
+        entry_map: dict[str, CacheRegionFormatSpec] = {}
+        if plan.index in layer_regions:
+            entry_map = layer_regions[plan.index]
+        if "mla_kv" in entry_map and (
+            cache_region_spec_to_legacy_dict(entry_map["mla_kv"])
+            != cache_region_spec_to_legacy_dict(layer_spec)
+        ):
             raise ModelingError("packed_mla_cache_conflicts_with_declared_representation")
-        entry["mla_kv"] = layer_decl
-        layer_regions[lkey] = entry
+        layer_regions[plan.index] = {**entry_map, "mla_kv": layer_spec}
         updated_layers = True
-    updates: JsonObject = {"cache_representations": regions}
     if updated_layers:
-        updates["layer_cache_representations"] = {key: value for key, value in layer_regions.items()}
-    return replace(model, metadata=replace_declarations(model.metadata, updates))
+        layer_entries = tuple(
+            LayerCacheRegionEntry(
+                layer_index=idx,
+                regions=tuple(layer_regions[idx][key] for key in sorted(layer_regions[idx])),
+            )
+            for idx in sorted(layer_regions)
+        )
+        new_policy = replace(new_policy, layer_cache_representations=layer_entries)
+    return replace(model, cache_policy=new_policy)
 
 
 HEAD_WIDTH = 512

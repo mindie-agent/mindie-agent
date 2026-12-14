@@ -45,18 +45,15 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.workload_distribution import HandoffDemand
 from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
 from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.case import Software, SparseKvOffloadBudgetSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.hardware_links import disjoint_destination_rank_offset
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
     PlainJsonValue,
     plain_json_object,
     project_json,
-    wire_array,
-    wire_integer,
     wire_mapping,
 )
 from mindie_agent.sim.schema.model import ModelSpec
@@ -328,8 +325,7 @@ class PdExpectedDemand:
 
 
 def _spec_method_from_runtime(runtime: Software) -> str:
-    method = declared_field(runtime.metadata, "spec_method")
-    return method.value.strip().lower() if method.present and isinstance(method.value, str) else ""
+    return runtime.speculative_input.spec_method.strip().lower()
 
 
 def _resolve_active_draft_handoff(
@@ -461,20 +457,21 @@ def _handoff_rank_views(
     return result
 
 
+_EMPTY_SPARSE_OFFLOAD_BUDGET = SparseKvOffloadBudgetSpec()
+
+
 def _sparse_offload_params(decode_mem: Memory, tokens: int) -> tuple[bool, set[int], int]:
-    declared = declared_field(decode_mem.case.runtime.metadata, "sparse_kv_offload")
-    sparse = declared.value if declared.present else None
-    if not isinstance(sparse, dict) or not sparse:
+    budget_slot = decode_mem.case.runtime.execution_overrides.sparse_kv_offload_budget
+    if not budget_slot.present:
         return False, set(), 0
-    options = sparse.get("options")
-    if isinstance(options, dict) and options.get("keep_device_kv_cache"):
+    budget = budget_slot.value
+    if budget == _EMPTY_SPARSE_OFFLOAD_BUDGET:
         return False, set(), 0
-    offload_layers = {
-        wire_integer(layer, "pd_offload_layer_invalid")
-        for layer in wire_array(sparse.get("offload_layers", []), "pd_offload_layers_invalid")
-    }
-    use_copy_sfa = not isinstance(options, dict) or bool(options.get("use_fused_copy_sfa", True))
-    topk_buffer = wire_integer(sparse.get("topk_buffer_size", 0), "pd_offload_topk_buffer_invalid")
+    if budget.options.present and budget.options.value.keep_device_kv_cache.value_or(False):
+        return False, set(), 0
+    offload_layers = set(budget.offload_layers)
+    use_copy_sfa = not budget.options.present or budget.options.value.use_fused_copy_sfa.value_or(True)
+    topk_buffer = budget.topk_buffer_size
     hot_tokens = min(int(tokens), topk_buffer) if use_copy_sfa and topk_buffer > 0 else 0
     return True, offload_layers, hot_tokens
 

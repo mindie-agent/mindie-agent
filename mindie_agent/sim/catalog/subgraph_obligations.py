@@ -16,8 +16,15 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
 from math import ceil, prod
+from typing import Literal
 
+from mindie_agent.contracts.abi_registry.hccl_mc2 import (
+    DISPATCH_FFN_COMBINE,
+    DISPATCH_FFN_COMBINE_BF16,
+    DISPATCH_FFN_COMBINE_W4A8,
+)
 from mindie_agent.contracts.abi_registry.symbols import CANN_ENTRY_PREFIX
+from mindie_agent.sim.ir import leaf_specs
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     ModelingError,
@@ -26,31 +33,12 @@ from mindie_agent.sim.ir.bindings import (
     domain_id_text,
     parse_dtype_code,
 )
+from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
-    ROTARY_COEFFICIENT_PORTS,
-    ROTARY_KEY_PORTS,
-    ROTARY_PRECOMPUTE_ABI,
     MatrixKernelSpec,
     MoeDispatchKernelSpec,
     RotaryParams,
-    RouterTopkMode,
     SpecializedVectorAbi,
-    attention_matrix_work,
-    declared_vector_arithmetic,
-    gdn_gate_work,
-    gelu_work,
-    group_quant_work,
-    kda_gate_work,
-    prolog_projection_work,
-    prolog_vector_work,
-    reduction_sum_work,
-    rms_work,
-    rotary_geometry_work,
-    rotary_key_head_count,
-    router_topk_work,
-    sequence_right_pad_work,
-    split_qkv_rotary_work,
-    visible_sequence_pairs,
 )
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph, LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
@@ -82,8 +70,6 @@ from mindie_agent.sim.ir.subgraph_conservation import (
     tensor_address_runs,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.step import RankOps
 
 from .checkpoint_reader import bits_per_elem
 from .projection_roles import LinearRole
@@ -100,20 +86,97 @@ _FUSED_NORM_QUANT = frozenset({"rmsnorm_quant", "add_rmsnorm_quant"})
 _CACHE_WORK_FAMILIES = frozenset({"cache_store", "kv_store", "scatter_pa_kv_cache", "kv_cache_write", "kv_compress", "kv_compress_epilog", "indexer_quant_cache"})
 _PRECISION_FAMILIES = frozenset({"cast", "quantize", "dequantize", "rmsnorm_quant", "add_rmsnorm_quant", "swiglu_quant", "dequant_swiglu_quant"})
 _PACKED_SCALE_FORMATS = frozenset({"e8m0", "fp8_e8m0", "ue8m0"})
+_ARCH22_DISPATCH_FFN_SYMBOLS = frozenset({Slot.of(SymbolName(DISPATCH_FFN_COMBINE)), Slot.of(SymbolName(DISPATCH_FFN_COMBINE_BF16)), Slot.of(SymbolName(DISPATCH_FFN_COMBINE_W4A8))})
+_SPLIT_QKV_SYMBOLS = frozenset({"split_qkv_rmsnorm_mrope_kernel", "split_qkv_rmsnorm_rope_kernel", "split_qkv_rmsnorm_rope_simt_kernel"})
+_SPLIT_QKV_ROPE_IMPLS = frozenset({"split_qkv_rmsnorm_mrope_fused", "split_qkv_rmsnorm_rope_fused"})
+_EMBEDDING_ROLES = frozenset({Slot.of("vocab"), Slot.of("markov")})
+_RIGHT_PAD_VIEW: Literal["right_padding_then_shard_view"] = "right_padding_then_shard_view"
 _MX_SCALE_GROUP = 32
 _MX_SCALE_PACK = 2
 _BITS_PER_BYTE = 8
 _BYTE_ROUND_UP = _BITS_PER_BYTE - 1
+_MATRIX_RANK = 3
+_PAIR_RANK = 2
+
+
+def _node_family(node: LogicalOpNode) -> str:
+    return node.semantic_kind
+
+
+def _node_dtype(node: LogicalOpNode) -> str:
+    if node.logical_outputs:
+        return node.logical_outputs[0].dtype.value
+    if node.quant.output_dtype.present:
+        return node.quant.output_dtype.value.value
+    return node.quant.output_format.value if node.quant.output_format.present else (node.logical_inputs[0].dtype.value if node.logical_inputs else "")
+
+
+def _node_shape(node: LogicalOpNode) -> tuple[int, ...]:
+    if node.logical_outputs and node.logical_outputs[0].shape:
+        return node.logical_outputs[0].shape
+    if node.ports.tensor_outputs and node.ports.tensor_outputs[0].shape.present:
+        return node.ports.tensor_outputs[0].shape.value
+    if node.ports.output_layout.present and node.ports.output_layout.value.shape.present:
+        return node.ports.output_layout.value.shape.value
+    if node.ports.output_shape.present:
+        return node.ports.output_shape.value
+    if node.logical_inputs and node.logical_inputs[0].shape:
+        return node.logical_inputs[0].shape
+    return node.ports.tensor_inputs[0].shape.value if node.ports.tensor_inputs and node.ports.tensor_inputs[0].shape.present else node.ports.input_shape.value_or(())
+
+
+def _node_input_shape(node: LogicalOpNode) -> tuple[int, ...]:
+    pts, src = node.ports.tensor_inputs, node.ports.source_layout
+    if pts and pts[0].shape.present:
+        return pts[0].shape.value
+    if src.present and src.value.shape.present:
+        return src.value.shape.value
+    return node.ports.input_shape.value if node.ports.input_shape.present else (node.logical_inputs[0].shape if node.logical_inputs else ())
+
+
+def _node_matrix_shape(node: LogicalOpNode) -> tuple[int, ...]:
+    if node.execution.matrix.present and node.execution.matrix.value.matrix_shape.present:
+        return node.execution.matrix.value.matrix_shape.value
+    if node.logical_attrs.matrix_geometry.present:
+        geo = node.logical_attrs.matrix_geometry.value
+        return (geo.m, geo.n, geo.k)
+    out_shape, in_shape = _node_shape(node), _node_input_shape(node)
+    return (out_shape[0], out_shape[1], in_shape[-1]) if len(out_shape) == _PAIR_RANK and len(in_shape) >= _PAIR_RANK else ()
+
+
+def _node_contraction_source_id(node: LogicalOpNode) -> str:
+    fusion = node.execution.fusion
+    typed = fusion.fusion_boundary if fusion.fusion_boundary.present else fusion.transform_boundary
+    if typed.present and typed.value.replaced_occurrences:
+        return tuple(dict.fromkeys(typed.value.replaced_occurrences, False))[-1]
+    return tuple(dict.fromkeys(fusion.fusion_semantic_ids, False))[-1] if fusion.fusion_semantic_ids else node.op_id
+
+
+def _is_split_qkv_rope_node(node: LogicalOpNode) -> bool:
+    lowering = node.execution.lowering
+    native_impl, boundary = lowering.native_implementation, node.execution.fusion.fusion_boundary
+    return (
+        (lowering.native_kind.present and lowering.native_kind.value.value in _SPLIT_QKV_SYMBOLS)
+        or (native_impl.present and native_impl.value.abi_id.value_or("") in _SPLIT_QKV_SYMBOLS)
+        or (boundary.present and boundary.value.implementation.text_or("") in _SPLIT_QKV_ROPE_IMPLS)
+        or any(kind.value in _SPLIT_QKV_SYMBOLS for kind in lowering.native_kinds)
+    )
+
+
+def _is_dynamic_quantize_node(node: LogicalOpNode, src_family: str) -> bool:
+    return (
+        src_family == "quantize" and node.quant.activation_group_size.present
+        and "swiglu" not in node.execution.fusion.member_recipes and "situ" not in node.execution.fusion.member_recipes
+        and (node.quant.activation_scale_format.present or node.ports.primary_output == Slot.of(PortName("payload")) or any(o.name.rsplit(".", 1)[-1] == "activation_scales" for o in node.logical_outputs))
+    )
 
 
 def select_component_exit_publication(
-    nodes: list[LogicalOpNode], exit_port: PortName, exit_shape: tuple[int, ...], *,
-    draft: bool, exit_id: str,
+    nodes: list[LogicalOpNode], exit_port: PortName, exit_shape: tuple[int, ...], *, draft: bool, exit_id: str,
 ) -> tuple[int, TensorSpec] | None:
     """Find the component's published output, adding the valid view of a captured residual."""
     if exit_port.value == "logits":
-        role = "draft_logits" if draft else "logits"
-        publication = None
+        role, publication = ("draft_logits" if draft else "logits"), None
         for index, node in enumerate(nodes):
             if (node.role == "draft") != draft or not node.is_component_exit:
                 continue
@@ -126,10 +189,8 @@ def select_component_exit_publication(
             if projection != role:
                 continue
             views = tuple(view for view in attrs.source_views if view.port == exit_port)
-            output_names = {exit_port.value, f"{node.op_id}.{exit_port.value}"}
-            outputs = tuple(output for output in node.logical_outputs if output.name in output_names)
-            if (len(views) != 1 or len(outputs) != 1
-                    or not _matches_logits_exit_box(views[0], outputs[0], exit_shape)):
+            outputs = tuple(o for o in node.logical_outputs if o.name in {exit_port.value, f"{node.op_id}.{exit_port.value}"})
+            if len(views) != 1 or len(outputs) != 1 or not _matches_logits_exit_box(views[0], outputs[0], exit_shape):
                 raise ModelingError(f"source_logits_exit_box_mismatch:{exit_id}:{node.op_id}")
             if publication is not None:
                 raise ModelingError(f"source_logits_exit_duplicate:{exit_id}:{publication[0]}:{node.op_id}")
@@ -137,21 +198,17 @@ def select_component_exit_publication(
         if publication is None:
             raise ModelingError(f"source_logits_exit_missing:{exit_id}:{role}")
         return publication
-
-    matching = ((index, nodes[index]) for index in range(len(nodes) - 1, -1, -1)
-                if (nodes[index].role == "draft") == draft)
+    matching = ((i, nodes[i]) for i in range(len(nodes) - 1, -1, -1) if (nodes[i].role == "draft") == draft)
     last = next(matching, None)
     if last is None:
         return None
     index, node = last
-    if exit_port.value == "hidden_states" and len(exit_shape) == 2 and node.logical_outputs:
+    if exit_port.value == "hidden_states" and len(exit_shape) == _PAIR_RANK and node.logical_outputs:
         abi = node.logical_attrs.abi
         captured_rows = abi.value.graph_physical_query_rows.value_or(0) if abi.present else 0
-        captured_shape = (captured_rows, exit_shape[1])
-        output = node.logical_outputs[0]
+        captured_shape, output = (captured_rows, exit_shape[1]), node.logical_outputs[0]
         if captured_rows > exit_shape[0] and output.shape in (captured_shape, (prod(captured_shape),)):
-            valid = replace(output, name=f"{output.name}.valid", shape=exit_shape,
-                            logical_bytes=output.logical_bytes * exit_shape[0] // captured_rows)
+            valid = replace(output, name=f"{output.name}.valid", shape=exit_shape, logical_bytes=output.logical_bytes * exit_shape[0] // captured_rows)
             nodes[index] = replace(node, logical_outputs=(*node.logical_outputs, valid), is_component_exit=True)
             return index, valid
     for index, node in chain((last,), matching):
@@ -162,17 +219,16 @@ def select_component_exit_publication(
 
 
 def _matches_logits_exit_box(view: TensorGeometry, output: TensorSpec, shape: tuple[int, ...]) -> bool:
-    if len(shape) != 2 or view.shape.value_or(()) != shape or output.shape != shape or not view.layout.present:
+    if len(shape) != _PAIR_RANK or view.shape.value_or(()) != shape or output.shape != shape or not view.layout.present:
         return False
     layout = view.layout.value
     storage = layout.storage_shape.value_or(())
-    if len(storage) != 2:
+    if len(storage) != _PAIR_RANK:
         return False
     rows, vocab = shape
     storage_rows, storage_vocab = storage
     return (
-        0 <= rows <= storage_rows and 0 < vocab <= storage_vocab
-        and view.dtype.text_or("") == output.dtype
+        0 <= rows <= storage_rows and 0 < vocab <= storage_vocab and view.dtype.text_or("") == output.dtype
         and layout.shape.value_or(()) == shape and layout.strides == (storage_vocab, 1) and layout.offset == 0
         and layout.storage_elements.value_or(prod(storage)) == prod(storage)
         and output.logical_bytes == (rows * vocab * bits_per_elem(output.dtype) + _BYTE_ROUND_UP) // _BITS_PER_BYTE
@@ -187,10 +243,8 @@ def _operand_box(name: str, shape: tuple[int, ...], views: Sequence[TensorGeomet
         full_shape = layout.storage_shape.value_or(())
         if not full_shape or len(full_shape) != len(shape) or min(full_shape) <= 0:
             continue
-        strides = tuple(prod(full_shape[index + 1:]) for index in range(len(shape)))
-        if layout.strides and layout.strides != strides:
-            continue
-        if not 0 <= layout.offset < prod(full_shape):
+        strides = tuple(prod(full_shape[i + 1:]) for i in range(len(shape)))
+        if (layout.strides and layout.strides != strides) or not 0 <= layout.offset < prod(full_shape):
             continue
         starts = tuple(layout.offset // stride % extent for stride, extent in zip(strides, full_shape, strict=True))
         bounds = tuple((start, start + extent) for start, extent in zip(starts, shape, strict=True))
@@ -199,225 +253,201 @@ def _operand_box(name: str, shape: tuple[int, ...], views: Sequence[TensorGeomet
     return (), ()
 
 
-def _attention_work(source: OpSpec) -> tuple[int | None, int, int, int]:
-    attention = source.execution.attention
-    local = source.local_shape
-    call = attention.attention_contract
+def _attention_work_node(node: LogicalOpNode) -> tuple[int | None, int, int, int]:
+    attention, local = node.execution.attention, _node_shape(node)
+    call, traffic = attention.attention_contract, attention.attention_traffic_plan
     geometry = call.value.geometry if call.present else None
-    traffic = attention.attention_traffic_plan
-    pairs = attention.local_pairs if attention.local_pairs.present else traffic.value.local_pairs if traffic.present else EMPTY_SLOT
-    if not pairs.present:
-        pairs = attention.attention_score_pairs
-    heads = attention.heads.value_or(geometry.num_q_heads if geometry is not None else local[2] if len(local) >= 4 else 0)
-    qk = attention.head_dim.value_or(geometry.head_dim if geometry is not None else local[3] if len(local) >= 4 else 0)
-    pv = attention.v_head_dim.value_or(attention.value_head_dim.value_or(
-        geometry.v_head_dim if geometry is not None else local[4] if len(local) >= 5 else qk,
-    ))
+    pairs = attention.local_pairs if attention.local_pairs.present else traffic.value.local_pairs if traffic.present else attention.attention_score_pairs
+    q_port = next((p.shape.value for p in node.ports.tensor_inputs if p.shape.present and p.port.value in {"q", "query"}), ()) or next((t.shape for t in node.logical_inputs if t.shape and t.name.rsplit(".", 1)[-1] in {"q", "query"}), ())
+    out_port = node.ports.tensor_outputs[0].shape.value if node.ports.tensor_outputs and node.ports.tensor_outputs[0].shape.present else (node.logical_outputs[0].shape if node.logical_outputs else ())
+    heads = attention.heads.value_or(geometry.num_q_heads if geometry is not None else local[2] if len(local) >= 4 else q_port[-2] if len(q_port) >= _MATRIX_RANK else out_port[-2] if len(out_port) >= _MATRIX_RANK else 0)
+    qk = attention.head_dim.value_or(geometry.head_dim if geometry is not None else local[3] if len(local) >= 4 else q_port[-1] if q_port else 0)
+    pv = attention.v_head_dim.value_or(attention.value_head_dim.value_or(geometry.v_head_dim if geometry is not None else local[4] if len(local) >= 5 else out_port[-1] if out_port else qk))
     if geometry is not None:
         qk, pv = geometry.arithmetic_widths()
     elif attention.kv_lora_rank.present and attention.rotary_dim.present and not attention.unabsorbed_mla_prefill.value_or(False):
-        pv = attention.kv_lora_rank.value
-        qk = pv + attention.rotary_dim.value
+        pv, qk = attention.kv_lora_rank.value, attention.kv_lora_rank.value + attention.rotary_dim.value
     pair_count = pairs.value if pairs.present else geometry.visible_pairs() if geometry is not None else None
-    if pair_count is None and attention.sequences and not source.flops and not source.matrix_flops_typed:
-        pair_count = sum(visible_sequence_pairs(
-            sequence.query, sequence.context, causal=not attention.noncausal.value_or(False),
-            limit=attention.sel_topk.value_or(0) or sequence.context,
-        ) for sequence in attention.sequences)
+    rw = node.execution.lowering.resource_work
+    has_flops = rw.present and any(f > 0 for _, f in rw.value.aic_flops)
+    if pair_count is None and attention.sequences and not has_flops:
+        pair_count = sum(leaf_specs.visible_sequence_pairs(seq.query, seq.context, causal=not attention.noncausal.value_or(False), limit=attention.sel_topk.value_or(0) or seq.context) for seq in attention.sequences)
     return pair_count if heads > 0 else None, heads, qk, pv
 
 
-def _source_matrix_flops(source: OpSpec, family: str) -> float:
-    if source.flops > 0:
-        return source.flops
-    mega = source.execution.moe.megamoe_geometry
+def _attention_work(source: LogicalOpNode) -> tuple[int | None, int, int, int]:
+    return _attention_work_node(source)
+
+
+def _node_group_rows(node: LogicalOpNode) -> tuple[int, ...]:
+    if rows := node.execution.lowering.matrix_group_rows or node.sharding.group_rows:
+        return rows
+    if (matrix := node.execution.matrix).present:
+        decl = matrix.value
+        grouped_rows = decl.grouped.value.group_rows if decl.grouped.present else ()
+        if rows := grouped_rows or decl.expert_rows.value_or(()) or decl.rows_by_expert.value_or(()):
+            return rows
+    routing = node.execution.moe.routing_realization
+    return routing.value.per_expert_token_counts if routing.present else ()
+
+
+def _node_matrix_flops(node: LogicalOpNode, family: str) -> float:
+    rw = node.execution.lowering.resource_work
+    if rw.present and (aic := sum(f for _, f in rw.value.aic_flops)) > 0:
+        return aic
+    mega = node.execution.moe.megamoe_geometry
     if mega.present:
-        return mega.value.projection_flops(
-            mega.value.base.width.value_or(source.local_shape[-1] if source.local_shape else 0),
-            ungated=source.execution.pointwise.activation.text_or("") in {"gelu", "gelu_tanh"},
-            mode_one=source.recipe == "mega_moe",
-        )
-    if family == "dequant_swiglu_quant" or source.family == "dequant_swiglu_quant":
+        shape, lowering = _node_shape(node), node.execution.lowering
+        mode_one = lowering.aclnn_symbol in _ARCH22_DISPATCH_FFN_SYMBOLS or mega.value.base.effective_enable_fused_mc2 == Slot.of(1) or mega.value.base.physical_rows.present
+        return mega.value.projection_flops(mega.value.base.width.value_or(shape[-1] if shape else 0), ungated=node.execution.pointwise.activation.text_or("") in {"gelu", "gelu_tanh"}, mode_one=mode_one)
+    src_family = _node_family(node)
+    if family == "dequant_swiglu_quant" or src_family == "dequant_swiglu_quant":
         return 0.0
     if family == "mla_prolog":
-        return sum(phase.flops.value_or(0.0) for phase in source.execution.fusion.fusion_phases)
-    if len(source.local_shape) == 3 and (
-        family in _MATRIX_FAMILIES or family.endswith("_projection")
-        or source.execution.lowering.program_kind.text_or("") == "matmul"
-    ):
-        rows, cols, reduction = source.local_shape
-        group_rows = _source_group_rows(source)
+        return sum(phase.flops.value_or(0.0) for phase in node.execution.fusion.fusion_phases)
+    mshape = _node_matrix_shape(node)
+    if len(mshape) == _MATRIX_RANK and (family in _MATRIX_FAMILIES or family.endswith("_projection") or node.execution.lowering.program_kind.text_or("") == "matmul"):
+        rows, cols, reduction = mshape
+        group_rows = _node_group_rows(node)
         routed_rows = float(sum(group_rows) if group_rows else rows)
         if not group_rows and family in _GROUPED_MATRIX_FAMILIES:
-            routed_rows = source.execution.token_work.expected_rows.value_or(routed_rows)
+            routed_rows = node.execution.token_work.expected_rows.value_or(routed_rows)
         return 2 * routed_rows * cols * reduction
     return 0.0
 
 
-def _source_group_rows(source: OpSpec) -> tuple[int, ...]:
-    if rows := source.execution.lowering.matrix_group_rows or source.sharding.group_rows:
-        return rows
-    if (matrix := source.execution.matrix).present:
-        declaration = matrix.value
-        grouped_rows = declaration.grouped.value.group_rows if declaration.grouped.present else ()
-        if rows := grouped_rows or declaration.expert_rows.value_or(()) or declaration.rows_by_expert.value_or(()):
-            return rows
-    routing = source.execution.moe.routing_realization
-    return routing.value.per_expert_token_counts if routing.present else ()
-
-
-def _normalization_work(source: OpSpec) -> tuple[int, int, int] | None:
-    if source.recipe in {"split_qkv_rmsnorm_mrope_fused", "split_qkv_rmsnorm_rope_fused"}:
-        attention = source.execution.attention
+def _normalization_work_node(node: LogicalOpNode) -> tuple[int, int, int] | None:
+    if _is_split_qkv_rope_node(node):
+        attention = node.execution.attention
         head = attention.head_dim.value_or(attention.rotary_dim.value_or(0))
         rotary_width = attention.rotary_dim.value_or(head)
-        qk = {port.port.value: port.shape.value for port in source.ports.tensor_outputs if port.shape.present}
+        qk = {p.port.value: p.shape.value for p in node.ports.tensor_outputs if p.shape.present} or {t.name.rsplit(".", 1)[-1]: t.shape for t in node.logical_outputs if t.shape}
         if head <= 0 or not 0 < rotary_width <= head or not qk.get("query") or not qk.get("key"):
             return None
         heads, remaining = divmod(prod(qk["query"][1:]) + prod(qk["key"][1:]), head)
         if remaining:
             return None
-        rows, capture = qk["query"][0], source.capture
+        rows, capture = qk["query"][0], node.capture
         if capture.present and capture.value.graph_physical_query_rows.value_or(-1) == rows:
             rows = capture.value.graph_active_query_rows.value_or(rows)
-        alu, reduction, sfu, casts = split_qkv_rotary_work(
+        alu, reduction, sfu, casts = leaf_specs.split_qkv_rotary_work(
             rows, heads, head, rotary_width, rows * prod(qk["gate"][1:]) if "gate" in qk else 0,
-            bias=source.execution.pointwise.norm_has_bias.value_or(False),
-            narrow=bits_per_elem(source.dtype) < bits_per_elem("fp32"),
+            bias=node.execution.pointwise.norm_has_bias.value_or(False), narrow=bits_per_elem(_node_dtype(node)) < bits_per_elem("fp32"),
         )
         return alu + casts, reduction, sfu
-    if source.family not in _NORM_FAMILIES | _FUSED_NORM_QUANT or not source.local_shape:
+    src_family, shape = _node_family(node), _node_shape(node)
+    if src_family not in _NORM_FAMILIES | _FUSED_NORM_QUANT or not shape:
         return None
-    pointwise = source.execution.pointwise
-    width = pointwise.reduction_width.value_or(source.local_shape[-1])
-    elements = prod(source.local_shape)
+    pw = node.execution.pointwise
+    width, elements = pw.reduction_width.value_or(shape[-1]), prod(shape)
     if width <= 0 or elements % width:
         return None
-    return rms_work(
-        elements // width, width, weighted=pointwise.norm_has_weight.value_or(True),
-        bias=pointwise.norm_has_bias.value_or(False), residual=source.family in {"add_rmsnorm", "add_rmsnorm_quant"},
-        weight_offset=source.family == SpecializedVectorAbi.UNIT_OFFSET_RMS or bool(pointwise.norm_weight_offset.value_or(0.0)),
-        layernorm=source.family == "layernorm",
+    return leaf_specs.rms_work(
+        elements // width, width, weighted=pw.norm_has_weight.value_or(True), bias=pw.norm_has_bias.value_or(False),
+        residual=src_family in {"add_rmsnorm", "add_rmsnorm_quant"},
+        weight_offset=src_family == SpecializedVectorAbi.UNIT_OFFSET_RMS or bool(pw.norm_weight_offset.value_or(0.0)),
+        layernorm=src_family == "layernorm",
     )
 
 
-def _source_rotary_arithmetic(source: OpSpec, dtype: str) -> tuple[int, int]:
-    attention, lowering = source.execution.attention, source.execution.lowering
+def _node_rotary_arithmetic(node: LogicalOpNode, dtype: str) -> tuple[int, int]:
+    attention, lowering = node.execution.attention, node.execution.lowering
     native = lowering.native_implementation
-    abi = next((slot.value.value for slot in (lowering.aclnn_symbol, lowering.native_kind) if slot.present), "")
-    abi = abi or lowering.abi_id.value_or("") or (native.value.abi_id.value_or("") if native.present else "")
-    abi = abi.removeprefix(CANN_ENTRY_PREFIX)
-    shape = attention.prefill_rotary_shape.value_or(source.local_shape)
+    abi = next((s.value.value for s in (lowering.aclnn_symbol, lowering.native_kind) if s.present), "")
+    abi = (abi or lowering.abi_id.value_or("") or (native.value.abi_id.value_or("") if native.present else "")).removeprefix(CANN_ENTRY_PREFIX)
+    shape = attention.prefill_rotary_shape.value_or(_node_shape(node))
     head_dim = attention.head_dim.value_or(shape[-1])
-    width, heads = attention.rotary_dim.value_or(head_dim), attention.heads.value_or(shape[-2] if len(shape) >= 3 else 1)
-    rope = source.semantics.value if source.semantics.present and isinstance(source.semantics.value, RotaryPositionalSemantics) else None
+    width, heads = attention.rotary_dim.value_or(head_dim), attention.heads.value_or(shape[-2] if len(shape) >= _MATRIX_RANK else 1)
+    rope = node.semantics.value if node.semantics.present and isinstance(node.semantics.value, RotaryPositionalSemantics) else None
     params = attention.rope_parameters.value_or(RotaryParams(
-        width, width, heads, head_dim,
-        partial_inplace=source.execution.fusion.fusion_role.text_or("") == "inplace_partial_rotary_mul",
+        width, width, heads, head_dim, partial_inplace=node.execution.fusion.fusion_role.text_or("") == "inplace_partial_rotary_mul",
         interleaved=rope is not None and rope.rope_variant == "interleaved_1d",
         coefficient_sections=rope.section_dims if rope and rope.rope_variant == "mrope_3d" else (),
     ))
-    inputs = source.ports.tensor_inputs or (native.value.inputs if native.present else ())
-    rows = prod(shape[:-1])
-    tokens = rows if abi == ROTARY_PRECOMPUTE_ABI else params.token_rows(rows, shape[-1], abi)
-    key = next((prod(port.shape.value) for port in inputs if port.port.value in ROTARY_KEY_PORTS and port.shape.present), 0)
-    coefficients = next((port.dtype.text_or(params.coefficient_dtype) for port in inputs
-                         if port.port.value in ROTARY_COEFFICIENT_PORTS), params.coefficient_dtype)
-    output = source.quant.output_dtype.text_or(source.quant.output_format.text_or(dtype))
-    return rotary_geometry_work(
-        params, tokens, params.num_heads, rotary_key_head_count(params, tokens, key, abi),
+    inputs, rows = node.ports.tensor_inputs or (native.value.inputs if native.present else ()), prod(shape[:-1])
+    tokens = rows if abi == leaf_specs.ROTARY_PRECOMPUTE_ABI else params.token_rows(rows, shape[-1], abi)
+    key = next((prod(p.shape.value) for p in inputs if p.port.value in leaf_specs.ROTARY_KEY_PORTS and p.shape.present), 0)
+    coeffs = next((p.dtype.text_or(params.coefficient_dtype) for p in inputs if p.port.value in leaf_specs.ROTARY_COEFFICIENT_PORTS), params.coefficient_dtype)
+    output = node.quant.output_dtype.text_or(node.quant.output_format.text_or(dtype))
+    return leaf_specs.rotary_geometry_work(
+        params, tokens, params.num_heads, leaf_specs.rotary_key_head_count(params, tokens, key, abi),
         bits_per_elem(dtype) / _BITS_PER_BYTE, bits_per_elem(output) / _BITS_PER_BYTE,
-        bits_per_elem(coefficients) / _BITS_PER_BYTE, bits_per_elem("fp32") / _BITS_PER_BYTE, abi,
+        bits_per_elem(coeffs) / _BITS_PER_BYTE, bits_per_elem("fp32") / _BITS_PER_BYTE, abi,
     )
 
 
-def _source_vector_arithmetic(source: OpSpec, dtype: str) -> tuple[int, int, int, int] | None:
-    shape = source.local_shape
-    call = source.execution.attention.attention_contract
+def _node_vector_arithmetic(node: LogicalOpNode, dtype: str) -> tuple[int, int, int, int] | None:
+    shape, src_family, call = _node_shape(node), _node_family(node), node.execution.attention.attention_contract
     if call.present and call.value.geometry.prolog.present:
-        return (*prolog_vector_work(call.value.geometry), 0)
-    if is_shared_dequant_swiglu(source.execution.matrix):
-        return (*shared_dequant_swiglu_work(*shape), 0)
-    if (norm := _normalization_work(source)) is not None:
+        return (*leaf_specs.prolog_vector_work(call.value.geometry), 0)
+    if is_shared_dequant_swiglu(node.execution.matrix):
+        return (*shared_dequant_swiglu_work(*(_node_matrix_shape(node) or shape)), 0)
+    if (norm := _normalization_work_node(node)) is not None:
         alu, reduction, sfu = norm
-        if source.family in _FUSED_NORM_QUANT:
-            active = source.execution.token_work.expected_rows.value_or(float(prod(shape[:-1])))
-            quant_alu, quant_reduce = group_quant_work(active, shape[-1], source.quant.activation_group_size.value_or(0))
+        if src_family in _FUSED_NORM_QUANT:
+            quant_alu, quant_reduce = leaf_specs.group_quant_work(node.execution.token_work.expected_rows.value_or(float(prod(shape[:-1]))), shape[-1], node.quant.activation_group_size.value_or(0))
             alu, reduction = alu + quant_alu, reduction + quant_reduce
         return alu, reduction, sfu, 0
-    kernels = source.execution.kernels.value_or(KernelExecutionDeclarations())
-    if (work := declared_vector_arithmetic(kernels.compression_pool, kernels.candidate_merge, kernels.recurrent,
-                                           kernels.hyper_connection, kernels.diffusion, kernels.routing)) is not None:
+    kernels = node.execution.kernels.value_or(KernelExecutionDeclarations())
+    if (work := leaf_specs.declared_vector_arithmetic(kernels.compression_pool, kernels.candidate_merge, kernels.recurrent, kernels.hyper_connection, kernels.diffusion, kernels.routing)) is not None:
         return work
-    activation = source.execution.pointwise.activation
-    if source.family in {"activation", "gelu"} and activation.present and activation.value in {"gelu", "gelu_tanh"}:
-        alu, sfu = gelu_work(prod(shape), activation.value)
+    act = node.execution.pointwise.activation
+    if src_family in {"activation", "gelu"} and act.present and act.value in {"gelu", "gelu_tanh"}:
+        alu, sfu = leaf_specs.gelu_work(prod(shape), "gelu" if act.value == "gelu" else "gelu_tanh")
         return alu, 0, sfu, 0
-    if source.family == "gdn_gating":
-        inputs = {port.port.value: port.dtype.text_or(dtype) for port in source.ports.tensor_inputs}
-        outputs = {port.port.value: port.dtype.text_or(dtype) for port in source.ports.tensor_outputs}
-        alu, sfu, casts = gdn_gate_work(
-            prod(shape), inputs.get("alpha") or inputs.get("a") or dtype,
-            inputs.get("beta") or inputs.get("b") or dtype,
-            outputs.get("bf16_beta") or outputs.get("activation_beta") or dtype,
-        )
+    if src_family == "gdn_gating":
+        ins = {p.port.value: p.dtype.text_or(dtype) for p in node.ports.tensor_inputs}
+        outs = {p.port.value: p.dtype.text_or(dtype) for p in node.ports.tensor_outputs}
+        alu, sfu, casts = leaf_specs.gdn_gate_work(prod(shape), ins.get("alpha") or ins.get("a") or dtype, ins.get("beta") or ins.get("b") or dtype, outs.get("bf16_beta") or outs.get("activation_beta") or dtype)
         return alu + casts, 0, sfu, 0
-    if source.recipe == "delta_gates" and source.execution.recurrent.dk.present:
-        alu, sfu = kda_gate_work(shape[0], shape[1], shape[2])
+    if src_family == "elementwise" and node.execution.recurrent.dk.present and len(shape) == _MATRIX_RANK:
+        alu, sfu = leaf_specs.kda_gate_work(shape[0], shape[1], shape[2])
         return alu, 0, sfu, 0
-    if source.recipe == "dynamic_quantize" and source.quant.activation_group_size.present:
-        active_rows = source.execution.token_work.expected_rows.value_or(float(prod(shape[:-1])))
-        return (*group_quant_work(active_rows, shape[-1], source.quant.activation_group_size.value), 0, 0)
-    if source.recipe == "sequence_parallel_right_pad" and source.ports.target_layout.present:
-        input_rows, width = source.ports.input_shape.value
-        return sequence_right_pad_work(input_rows, source.ports.target_layout.value.storage_shape.value[0], width), 0, 0, 0
-    if source.recipe in {"router_group_score_top2", "router_group_topk", "router_expert_topk"}:
+    if _is_dynamic_quantize_node(node, src_family):
+        return (*leaf_specs.group_quant_work(node.execution.token_work.expected_rows.value_or(float(prod(shape[:-1]))), shape[-1], node.quant.activation_group_size.value), 0, 0)
+    if src_family == "pad" and node.ports.target_layout.present and (node.ports.materialization.text_or("") == _RIGHT_PAD_VIEW or node.ports.materialization_reason.text_or("") == _RIGHT_PAD_VIEW):
+        input_rows, width = _node_input_shape(node)
+        return leaf_specs.sequence_right_pad_work(input_rows, node.ports.target_layout.value.storage_shape.value[0], width), 0, 0, 0
+    if node.execution.moe.router_topk_mode.present and len(shape) == _PAIR_RANK:
         rows, selected = shape
-        mode: RouterTopkMode = ("group_score" if source.recipe == "router_group_score_top2" else
-                                "group_topk" if source.recipe == "router_group_topk" else "expert_topk")
-        return 0, 0, 0, router_topk_work(rows, prod(source.ports.input_shape.value[1:]), selected, mode)
-    if source.recipe in {"embedding", "markov_embedding"}:
+        return 0, 0, 0, leaf_specs.router_topk_work(rows, prod(_node_input_shape(node)[1:]), selected, node.execution.moe.router_topk_mode.value)
+    if src_family == "embedding" and node.execution.token_work.embedding_role in _EMBEDDING_ROLES:
         return (prod(shape[:-1]) if shape else 0), 0, 0, 0
-    if source.family == "sigmoid":
+    if src_family == "sigmoid":
         return 0, 0, (prod(shape) if shape else 0), 0
-    if source.recipe == "clipped_swiglu_sigmoid":
-        alpha = (source.semantics.value.activation.alpha
-                 if source.semantics.present and isinstance(source.semantics.value, NormPointwiseSemantics) else 1.0)
+    if node.execution.pointwise.clipped_swiglu_stage == Slot.of("gate_sigmoid"):
+        alpha = node.semantics.value.activation.alpha if node.semantics.present and isinstance(node.semantics.value, NormPointwiseSemantics) else 1.0
         return (prod(shape) * (1 + (alpha != 1.0)) if shape else 0), 0, (prod(shape) if shape else 0), 0
     return None
 
 
-def _work_entry(owner: OccurrenceKey, source: OpSpec, node: LogicalOpNode | None) -> SubgraphDemandEntry | None:
+def _source_vector_arithmetic(source: LogicalOpNode, dtype: str) -> tuple[int, int, int, int] | None:
+    return _node_vector_arithmetic(source, dtype)
+
+
+def _work_entry_node(owner: OccurrenceKey, node: LogicalOpNode, graph_node: LogicalOpNode | None) -> SubgraphDemandEntry | None:
     replica, stage, die, _ = owner
-    op_id = source.op_id
-    family = node.semantic_kind if node is not None else source.execution.fusion.fusion_role.text_or(source.family)
-    phases, matrix = source.execution.fusion.fusion_phases, source.matrix_flops_typed
-    dtype = source.quant.compute_dtype.text_or(source.quant.compute_format.text_or(source.dtype))
-    if matrix:
-        matrix_terms = tuple((item.dtype.value, item.flops) for item in matrix)
+    op_id, src_family, src_dtype = node.op_id, _node_family(node), _node_dtype(node)
+    family = graph_node.semantic_kind if graph_node is not None else node.execution.fusion.fusion_role.text_or(src_family)
+    phases, rw = node.execution.fusion.fusion_phases, node.execution.lowering.resource_work
+    dtype = node.quant.compute_dtype.text_or(node.quant.compute_format.text_or(src_dtype))
+    if rw.present and rw.value.aic_flops:
+        matrix_terms: tuple[tuple[str, float], ...] = tuple((prec, flops) for prec, flops in rw.value.aic_flops)
     else:
-        declared_flops = _source_matrix_flops(source, family)
-        call = source.execution.attention.attention_contract
-        if not declared_flops and call.present and call.value.geometry.prolog.present:
-            matrix_terms = prolog_projection_work(call.value.geometry, dtype or call.value.geometry.query_dtype)
-        else:
-            matrix_terms = ((dtype, declared_flops),)
+        declared_flops, call = _node_matrix_flops(node, family), node.execution.attention.attention_contract
+        matrix_terms = leaf_specs.prolog_projection_work(call.value.geometry, dtype or call.value.geometry.query_dtype) if not declared_flops and call.present and call.value.geometry.prolog.present else ((dtype, declared_flops),)
     work: list[SemanticWorkItem] = []
 
-    def add(kind: SemanticWorkKind, dtype: str | DTypeCode, amount: int) -> None:
+    def add(kind: SemanticWorkKind, item_dtype: str | DTypeCode, amount: int) -> None:
         if amount:
-            work.append(SemanticWorkItem(f"{op_id}:{kind}:{dtype}", kind, parse_dtype_code(dtype), amount,
-                                         ("cube",) if kind in CUBE_WORK_KINDS else ("aiv_simd", "aiv_simt"),
-                                         replica=replica, pp_stage=stage, die=die))
+            work.append(SemanticWorkItem(f"{op_id}:{kind}:{item_dtype}", kind, parse_dtype_code(item_dtype), amount, ("cube",) if kind in CUBE_WORK_KINDS else ("aiv_simd", "aiv_simt"), replica=replica, pp_stage=stage, die=die))
 
-    is_attention = family != "mla_prolog" and (
-        family in _ATTENTION_FAMILIES or source.family in _ATTENTION_FAMILIES
-    )
-    is_indexer = family in _INDEXER_FAMILIES or source.family in _INDEXER_FAMILIES
-    kernels = source.execution.kernels.value_or(KernelExecutionDeclarations())
+    is_attention = family != "mla_prolog" and (family in _ATTENTION_FAMILIES or src_family in _ATTENTION_FAMILIES)
+    is_indexer = family in _INDEXER_FAMILIES or src_family in _INDEXER_FAMILIES
+    kernels = node.execution.kernels.value_or(KernelExecutionDeclarations())
     scorer = kernels.sparse_indexer
     pooled = scorer.present and scorer.value.pool_indexer.present
-    pairs, heads, qk, pv = _attention_work(source) if is_attention else (None, 0, 0, 0)
+    pairs, heads, qk, pv = _attention_work_node(node) if is_attention else (None, 0, 0, 0)
     if pooled:
         spec = scorer.value
         pool_qk, head_work, sort_work, publication = spec.pool_indexer.value.arithmetic(spec.index_heads, spec.index_dim)
@@ -426,7 +456,7 @@ def _work_entry(owner: OccurrenceKey, source: OpSpec, node: LogicalOpNode | None
         add("sort_topk", spec.query_dtype, sort_work)
         add("vector_alu", spec.output_dtype, publication)
     elif is_attention and pairs is not None and qk > 0 and pv > 0 and len(matrix_terms) == 1:
-        qk_ops, pv_ops = attention_matrix_work(pairs, heads, qk, pv)
+        qk_ops, pv_ops = leaf_specs.attention_matrix_work(pairs, heads, qk, pv)
         add("attention_qk", matrix_terms[0][0], qk_ops)
         add("attention_pv", matrix_terms[0][0], pv_ops)
     else:
@@ -440,103 +470,95 @@ def _work_entry(owner: OccurrenceKey, source: OpSpec, node: LogicalOpNode | None
                 add("attention_pv", precision, amount - qk_ops)
             else:
                 add("attention_qk" if is_indexer else "matrix_mac", precision, amount)
-    vector = 0.0 if pooled else source.vector_ops
-    attention = source.execution.attention
+    raw_vec = rw.value.aiv_ops if rw.present else 0.0
+    raw_mte3 = rw.value.mte3_bytes if rw.present else 0.0
+    vector, attention = (0.0 if pooled else raw_vec), node.execution.attention
     cache = attention.cache_format
-    if (source.family in _CACHE_WORK_FAMILIES and attention.cache_visible.value_or(False) and
-            (cache.value.dtype.value == source.dtype and not cache.value.group_size.value_or(0)
-             if cache.present else source.family == "cache_store" and vector == source.mte3_bytes)):
+    if src_family in _CACHE_WORK_FAMILIES and attention.cache_visible.value_or(False) and (cache.value.dtype.value == src_dtype and not cache.value.group_size.value_or(0) if cache.present else src_family == "cache_store" and vector == raw_mte3):
         vector = 0.0
     if family == "mla_prolog" and phases:
         vector = max(vector, sum(phase.vector_ops.value_or(0.0) for phase in phases))
-    if source.quant.matrix_epilogue.present and len(source.local_shape) == 3:
-        rows, cols, _ = source.local_shape
-        epilogue = rows * cols * source.quant.matrix_epilogue.value.operations_per_output
-        add("matrix_epilogue", source.quant.output_format.text_or(source.dtype), round(epilogue))
+    mshape = _node_matrix_shape(node)
+    if node.quant.matrix_epilogue.present and len(mshape) == _MATRIX_RANK:
+        epilogue = mshape[0] * mshape[1] * node.quant.matrix_epilogue.value.operations_per_output
+        add("matrix_epilogue", node.quant.output_format.text_or(src_dtype), round(epilogue))
         vector = max(0.0, vector - epilogue)
-    vector_kind: SemanticWorkKind = "vector_alu"
-    if family in _REDUCTION_FAMILIES or source.family in _REDUCTION_FAMILIES or is_attention:
-        vector_kind = "vector_reduce"
-    elif family in _SFU_FAMILIES:
-        vector_kind = "vector_sfu"
-    elif family in _SORT_FAMILIES or is_indexer:
-        vector_kind = "sort_topk"
-    vector_dtype = source.quant.input_dtype.text_or(source.quant.input_format.text_or(source.dtype))
-    if is_shared_dequant_swiglu(source.execution.matrix):
+    vector_kind: SemanticWorkKind = "vector_reduce" if family in _REDUCTION_FAMILIES or src_family in _REDUCTION_FAMILIES or is_attention else "vector_sfu" if family in _SFU_FAMILIES else "sort_topk" if family in _SORT_FAMILIES or is_indexer else "vector_alu"
+    vector_dtype = node.quant.input_dtype.text_or(node.quant.input_format.text_or(src_dtype))
+    if is_shared_dequant_swiglu(node.execution.matrix):
         vector_dtype = "fp32"
-    if (source.semantics.present and isinstance(source.semantics.value, VectorSemantics)
-            and not kernels.hyper_connection.present and source.family not in _MATRIX_FAMILIES):
-        for (kind, term_dtype), amount in vector_semantic_work(source.semantics.value.terms).items():
+    shape = _node_shape(node)
+    if node.semantics.present and isinstance(node.semantics.value, VectorSemantics) and not kernels.hyper_connection.present and src_family not in _MATRIX_FAMILIES:
+        for (kind, term_dtype), amount in vector_semantic_work(node.semantics.value.terms).items():
             add(kind, term_dtype, amount)
-    elif source.family == "reduce" and source.execution.pointwise.reduction_width.present:
-        add("vector_reduce", vector_dtype, reduction_sum_work(prod(source.local_shape), source.execution.pointwise.reduction_width.value))
-    elif (arithmetic := _source_vector_arithmetic(source, vector_dtype)) is not None:
+    elif src_family == "reduce" and node.execution.pointwise.reduction_width.present:
+        add("vector_reduce", vector_dtype, leaf_specs.reduction_sum_work(prod(shape), node.execution.pointwise.reduction_width.value))
+    elif (arithmetic := _node_vector_arithmetic(node, vector_dtype)) is not None:
         alu, reduction, special, sort = arithmetic
         add("vector_alu", vector_dtype, alu)
         add("vector_reduce", vector_dtype, reduction)
         add("vector_sfu", vector_dtype, special)
         add("sort_topk", vector_dtype, sort)
-    elif source.local_shape and (source.execution.attention.prefill_rotary_shape.present or
-                                 source.family in {"rotary", "rotary_embedding", "inplace_partial_rotary_mul"}):
-        alu, sfu = _source_rotary_arithmetic(source, vector_dtype)
+    elif shape and (node.execution.attention.prefill_rotary_shape.present or src_family in {"rotary", "rotary_embedding", "inplace_partial_rotary_mul"}):
+        alu, sfu = _node_rotary_arithmetic(node, vector_dtype)
         add("vector_alu", vector_dtype, alu)
         add("vector_sfu", vector_dtype, sfu)
     else:
         add(vector_kind, vector_dtype, round(vector))
     if not work:
         return None
-    aic = sum(item.logical_ops for item in work if item.kind in MATRIX_WORK_KINDS)
-    aiv = sum(item.logical_ops for item in work if item.kind not in CUBE_WORK_KINDS)
-    role = "cache_epilogue" if source.family in _CACHE_WORK_FAMILIES and not aic else "compute"
-    return SubgraphDemandEntry(*owner, f"{op_id}:{role}", required_aic_flops=aic, required_aiv_ops=aiv,
-                               semantic_work=tuple(work))
+    aic, aiv = sum(i.logical_ops for i in work if i.kind in MATRIX_WORK_KINDS), sum(i.logical_ops for i in work if i.kind not in CUBE_WORK_KINDS)
+    role = "cache_epilogue" if src_family in _CACHE_WORK_FAMILIES and not aic else "compute"
+    return SubgraphDemandEntry(*owner, f"{op_id}:{role}", required_aic_flops=aic, required_aiv_ops=aiv, semantic_work=tuple(work))
 
 
-def _operand_entries(
-    kernel: PhysicalKernelOp, node: LogicalOpNode | None, source: OpSpec | None,
-) -> Iterable[SubgraphDemandEntry]:
+def _operand_entries(kernel: PhysicalKernelOp, node: LogicalOpNode | None, source: LogicalOpNode | None) -> Iterable[SubgraphDemandEntry]:
     src_type: DTypeCode | None = parse_dtype_code(kernel.input_ports[0].dtype) if kernel.input_ports else None
     spec = kernel.spec
-    active_rows = None
+    dispatch = spec if isinstance(spec, MoeDispatchKernelSpec) and spec.stage == "dispatch" else None
+    group_count = None
+    if isinstance(spec, MatrixKernelSpec) and spec.grouped.present:
+        grouped = spec.grouped.value
+        group_rows = grouped.group_rows or (grouped.routing.value.per_expert_token_counts if grouped.routing.present else ())
+        group_count = sum(group_rows) if group_rows else spec.m
     for direction, ports, tensors, views in (
-        ("input", kernel.input_ports, node.logical_inputs if node is not None else (),
-         source.ports.tensor_inputs if source is not None else ()),
-        ("output", kernel.output_ports, node.logical_outputs if node is not None else (),
-         source.ports.tensor_outputs if source is not None else ()),
+        ("input", kernel.input_ports, node.logical_inputs if node is not None else (), source.ports.tensor_inputs if source is not None else ()),
+        ("output", kernel.output_ports, node.logical_outputs if node is not None else (), source.ports.tensor_outputs if source is not None else ()),
     ):
-        logical = {tensor.name: tensor for tensor in tensors}
+        logical = {t.name: t for t in tensors}
         views_by_port: dict[str, list[TensorGeometry]] = {}
         for view in views:
             views_by_port.setdefault(view.port.value, []).append(view)
         for index, port in enumerate(ports):
-            if port.port_name in views_by_port:
-                box, full_shape = _operand_box(port.port_name, port.logical_shape, views_by_port[port.port_name])
-            else:
-                box, full_shape = (), ()
-            scale_port = port
-            rows = port.logical_shape[0] if port.logical_shape else 0
-            if (direction == "output" and isinstance(spec, MoeDispatchKernelSpec) and spec.stage == "dispatch"
-                    and spec.routing.present):
-                rows = min(rows, spec.routing.value.local_received_tokens)
-            if (direction == "input" and isinstance(spec, MatrixKernelSpec) and spec.grouped.present
-                    and port.scale_plane == "per_token_fp32" and port.scale_shape[:1] == port.logical_shape[:1]):
-                if active_rows is None:
-                    grouped = spec.grouped.value
-                    group_rows = grouped.group_rows
-                    if not group_rows and grouped.routing.present:
-                        group_rows = grouped.routing.value.per_expert_token_counts
-                    active_rows = sum(group_rows) if group_rows else spec.m
-                rows = min(rows, active_rows)
-            if port.logical_shape and port.scale_shape and rows != port.logical_shape[0]:
-                scale_port = replace(
-                    port, logical_shape=(rows, *port.logical_shape[1:]),
-                    scales=replace(port.scales, shape=(rows, *port.scale_shape[1:])),
-                )
+            box, full_shape = _operand_box(port.port_name, port.logical_shape, views_by_port[port.port_name]) if port.port_name in views_by_port else ((), ())
+            scale_port, rows = port, port.logical_shape[0] if port.logical_shape else 0
+            dispatch_output = direction == "output" and dispatch is not None
+            if direction == "output" and dispatch is not None and dispatch.routing.present:
+                rows = min(rows, dispatch.routing.value.local_received_tokens)
+            # Dispatch reserves enough rows for the largest EP receive. Its
+            # scale writes and the corresponding grouped reads address live
+            # rows only. The allocation is checked separately on the full port.
+            dispatch_scales = (
+                dispatch_output and len(port.logical_shape) == 2 and port.scales.bound_port
+                and port.scale_plane in {"per_token_fp32", "e8m0_block1x32"}
+                and port.scale_shape[:1] == port.physical_shape[:1]
+            )
+            grouped_input = (
+                direction == "input" and group_count is not None
+                and len(port.logical_shape) == 2 and port.scale_plane in {"per_token_fp32", "e8m0_block1x32"}
+                and bool(port.scale_shape) and (port.scale_shape[0] == rows
+                    or (bool(port.scales.bound_port) and port.scale_shape[:1] == port.physical_shape[:1]))
+            )
+            if grouped_input and group_count is not None:
+                rows = min(rows, group_count)
+            if port.logical_shape and port.scale_shape and (
+                rows != port.logical_shape[0] or ((grouped_input or dispatch_scales) and rows != port.scale_shape[0])
+            ):
+                scale_port = replace(port, logical_shape=(rows, *port.logical_shape[1:]), scales=replace(port.scales, shape=(rows, *port.scale_shape[1:])))
             scale = invocation_tensor_scale_demand(spec, scale_port, box=box, full_shape=full_shape)
             if direction == "input" and not scale.present:
                 scale = implicit_weight_scale_demand(kernel, port, box=box, full_shape=full_shape)
-            tensor = logical.get(port.port_name)
-            port_dtype = parse_dtype_code(port.dtype)
+            tensor, port_dtype = logical.get(port.port_name), parse_dtype_code(port.dtype)
             transitions: dict[PrecisionTransition, None] = {}
             if tensor is not None and tensor.dtype != port_dtype:
                 transitions[PrecisionTransition(tensor.dtype, port_dtype)] = None
@@ -544,244 +566,181 @@ def _operand_entries(
                 transitions[PrecisionTransition(src_type, port_dtype)] = None
             yield SubgraphDemandEntry(
                 *kernel.subgraph_source_key, f"{kernel.occurrence_key[-1]}:{direction}:{index}:{port.port_name}",
-                required_payload_bytes=tensor.logical_bytes if tensor is not None
-                and tensor.dtype == port_dtype and tensor.shape == port.logical_shape else port.payload_bytes,
-                required_scale_bytes=scale.value.required_physical_scale_bytes if scale.present else 0,
-                scale_demands=scale.entries, address_runs=tensor_address_runs(
-                    bits_per_elem(port.dtype), port.payload_bytes, box, full_shape,
-                ),
-                precision_transitions=tuple(transitions),
+                required_payload_bytes=tensor.logical_bytes if tensor is not None and tensor.dtype == port_dtype and tensor.shape == port.logical_shape else port.payload_bytes,
+                required_scale_bytes=scale.value.required_physical_scale_bytes if scale.present else 0, scale_demands=scale.entries,
+                address_runs=tensor_address_runs(bits_per_elem(port.dtype), port.payload_bytes, box, full_shape), precision_transitions=tuple(transitions),
             )
 
 
-def _source_scale_entries(source: OpSpec, owner: OccurrenceKey) -> Iterable[SubgraphDemandEntry]:
-    quant = source.quant
-    weight_bytes = ceil(quant.weight_scale_bytes.value_or(0.0))
-    logical_weight_bytes = weight_bytes
-    weight_format = quant.weight_scale_format.text_or("")
-    weight_domain = "shard_local_requant"
-    group, pack = quant.scale_group.value_or(0), 1
-    group_rows = _source_group_rows(source)
-    if quant.weight_storage_format.present and len(source.local_shape) == 3 and source.local_shape[0]:
+def _node_scale_entries(node: LogicalOpNode, owner: OccurrenceKey) -> Iterable[SubgraphDemandEntry]:
+    quant = node.quant
+    weight_bytes = logical_weight_bytes = ceil(quant.weight_scale_bytes.value_or(0.0))
+    weight_format, weight_domain, group, pack = quant.weight_scale_format.text_or(""), "shard_local_requant", quant.scale_group.value_or(0), 1
+    group_rows, mshape = _node_group_rows(node), _node_matrix_shape(node)
+    if quant.weight_storage_format.present and len(mshape) == _MATRIX_RANK and mshape[0]:
         fmt = quant.weight_storage_format.value
         if fmt.scale_elem_bits:
-            _, cols, reduction = source.local_shape
-            shape: tuple[int, ...] = (cols, reduction)
-            if group_rows:
-                shape = (sum(rows > 0 for rows in group_rows), *shape)
+            shape: tuple[int, ...] = (sum(r > 0 for r in group_rows), mshape[1], mshape[2]) if group_rows else (mshape[1], mshape[2])
             _, physical, _ = fmt.physical_bytes(shape)
             _, logical_weight_bytes, _ = replace(fmt, scale_pack_multiple=1).physical_bytes(shape)
             weight_bytes = max(weight_bytes, physical)
             weight_format = fmt.scale_dtype.value if isinstance(fmt.scale_dtype, DTypeCode) else fmt.scale_dtype
-            weight_domain = fmt.scale_domain
-            group, pack = fmt.group_shape[-1], fmt.scale_pack_multiple
+            weight_domain, group, pack = fmt.scale_domain, fmt.group_shape[-1], fmt.scale_pack_multiple
     elif weight_format not in {"", "none"} and quant.weight_scale_shape.present:
         shape = quant.weight_scale_shape.value
         if group_rows and len(shape) > 1 and shape[0] == len(group_rows):
-            shape = (sum(rows > 0 for rows in group_rows), *shape[1:])
-        bits = prod(shape) * bits_per_elem(weight_format)
-        weight_bytes = (bits + _BYTE_ROUND_UP) // _BITS_PER_BYTE
-        logical_weight_bytes = weight_bytes
+            shape = (sum(r > 0 for r in group_rows), *shape[1:])
+        weight_bytes = logical_weight_bytes = (prod(shape) * bits_per_elem(weight_format) + _BYTE_ROUND_UP) // _BITS_PER_BYTE
         if weight_format in _PACKED_SCALE_FORMATS:
-            block = source.precision_abi.value.weight_block if source.precision_abi.present else ()
+            block = quant.weight_block.value_or(())
             group, pack = block[-1] if block else _MX_SCALE_GROUP, _MX_SCALE_PACK
     elif quant.matrix_epilogue.present and weight_format not in _PACKED_SCALE_FORMATS:
-        weight_bytes = ceil(quant.matrix_epilogue.value.column_scale_bytes)
-        logical_weight_bytes = weight_bytes
-    elif source.precision_abi.present and len(source.local_shape) == 3:
-        precision = source.precision_abi.value
-        rows, cols, reduction = source.local_shape
-        scale_dtype = precision.weight_scale_dtype
-        if min(rows, cols, reduction) > 0 and scale_dtype not in {"", "none"}:
+        weight_bytes = logical_weight_bytes = ceil(quant.matrix_epilogue.value.column_scale_bytes)
+    elif len(mshape) == _MATRIX_RANK and weight_format not in {"", "none"}:
+        rows, cols, reduction = mshape
+        scale_dtype = weight_format
+        if min(rows, cols, reduction) > 0:
             packed = scale_dtype in _PACKED_SCALE_FORMATS
-            block_rows, block_cols = precision.weight_block or (1, _MX_SCALE_GROUP if packed else reduction)
-            experts = sum(count > 0 for count in group_rows) if group_rows else 1
-            pack = _MX_SCALE_PACK if packed else 1
-            logical_weight_bytes, weight_bytes = projection_scale_bytes(
-                experts, cols, reduction, block_rows, block_cols, bits_per_elem(scale_dtype), pack,
-            )
-            weight_format, group = scale_dtype, block_cols
-            weight_domain = "global_pre_shard" if packed else "shard_local_requant"
+            wb = quant.weight_block.value_or(())
+            block_rows, block_cols = (wb[0], wb[1]) if len(wb) == _PAIR_RANK else (1, _MX_SCALE_GROUP if packed else reduction)
+            experts, pack = (sum(c > 0 for c in group_rows) if group_rows else 1), (_MX_SCALE_PACK if packed else 1)
+            logical_weight_bytes, weight_bytes = projection_scale_bytes(experts, cols, reduction, block_rows, block_cols, bits_per_elem(scale_dtype), pack)
+            weight_format, group, weight_domain = scale_dtype, block_cols, ("global_pre_shard" if packed else "shard_local_requant")
         elif not min(rows, cols, reduction):
             weight_bytes = 0
     if weight_bytes:
-        yield SubgraphDemandEntry(
-            *owner, f"{source.op_id}:weight_scale", required_scale_bytes=weight_bytes,
-            scale_demands=(SubgraphScaleDemand(
-                "weight", weight_format, weight_domain, logical_weight_bytes, weight_bytes, group, pack,
-                address_runs=active_group_scale_runs(group_rows, weight_bytes),
-            ),),
-        )
-    activation_format = quant.activation_scale_format.text_or(quant.scale_format.text_or(""))
-    activation_shape = quant.activation_scale_shape.value_or(())
-    activation_bytes = ceil(quant.activation_scale_bytes.value_or(0.0))
-    if activation_format and activation_shape:
-        bits = bits_per_elem(activation_format)
-        activation_bytes = max(activation_bytes, (prod(activation_shape) * bits + _BYTE_ROUND_UP) // _BITS_PER_BYTE)
-    packed_activation = activation_format in _PACKED_SCALE_FORMATS
-    if activation_bytes:
-        yield SubgraphDemandEntry(
-            *owner, f"{source.op_id}:activation_scale", required_scale_bytes=activation_bytes,
-            scale_demands=(SubgraphScaleDemand(
-                "activation", activation_format, "shard_local_requant", activation_bytes, activation_bytes,
-                quant.activation_group_size.value_or(_MX_SCALE_GROUP if packed_activation else 0),
-                _MX_SCALE_PACK if packed_activation else 1,
-            ),),
-        )
+        yield SubgraphDemandEntry(*owner, f"{node.op_id}:weight_scale", required_scale_bytes=weight_bytes, scale_demands=(SubgraphScaleDemand("weight", weight_format, weight_domain, logical_weight_bytes, weight_bytes, group, pack, address_runs=active_group_scale_runs(group_rows, weight_bytes)),))
+    act_fmt = quant.activation_scale_format.text_or(quant.scale_format.text_or(""))
+    act_shape, act_bytes = quant.activation_scale_shape.value_or(()), ceil(quant.activation_scale_bytes.value_or(0.0))
+    if act_fmt and act_shape:
+        act_bytes = max(act_bytes, (prod(act_shape) * bits_per_elem(act_fmt) + _BYTE_ROUND_UP) // _BITS_PER_BYTE)
+    packed_act = act_fmt in _PACKED_SCALE_FORMATS
+    if act_bytes:
+        yield SubgraphDemandEntry(*owner, f"{node.op_id}:activation_scale", required_scale_bytes=act_bytes, scale_demands=(SubgraphScaleDemand("activation", act_fmt, "shard_local_requant", act_bytes, act_bytes, quant.activation_group_size.value_or(_MX_SCALE_GROUP if packed_act else 0), _MX_SCALE_PACK if packed_act else 1),))
 
 
-def _source_precision_transitions(source: OpSpec, node: LogicalOpNode) -> tuple[PrecisionTransition, ...]:
-    inputs: dict[str, DTypeCode] = {
-        view.port.value: view.dtype.value for view in source.ports.tensor_inputs if view.dtype.present
-    }
-    for tensor in node.logical_inputs:
-        inputs.setdefault(tensor.name.rsplit(".", 1)[-1], tensor.dtype)
-    transitions: dict[PrecisionTransition, None] = {
-        PrecisionTransition(inputs[req.port.value], req.dtype): None
-        for req in source.port_precision_reqs
-        if req.port.value in inputs and inputs[req.port.value] != req.dtype
-    }
-    if is_shared_dequant_swiglu(source.execution.matrix):
-        return tuple(transitions | {PrecisionTransition(DTypeCode.INT32, DTypeCode.FP32): None, PrecisionTransition(DTypeCode.FP32, DTypeCode.INT8): None})
-    if source.family in _PRECISION_FAMILIES:
-        quant = source.quant
-        input_dtype = node.logical_inputs[0].dtype.value if node.logical_inputs else source.dtype
-        output_dtype = node.logical_outputs[0].dtype.value if node.logical_outputs else source.dtype
-        src = quant.input_dtype.text_or(quant.input_format.text_or(input_dtype))
-        dst = quant.output_dtype.text_or(quant.output_format.text_or(output_dtype))
+def _node_precision_transitions(node: LogicalOpNode, graph_node: LogicalOpNode) -> tuple[PrecisionTransition, ...]:
+    if is_shared_dequant_swiglu(node.execution.matrix):
+        return (PrecisionTransition(DTypeCode.INT32, DTypeCode.FP32), PrecisionTransition(DTypeCode.FP32, DTypeCode.INT8))
+    transitions: dict[PrecisionTransition, None] = {}
+    src_family, src_dtype = _node_family(node), _node_dtype(node)
+    if src_family in _PRECISION_FAMILIES:
+        q = node.quant
+        in_dt = graph_node.logical_inputs[0].dtype.value if graph_node.logical_inputs else src_dtype
+        out_dt = graph_node.logical_outputs[0].dtype.value if graph_node.logical_outputs else src_dtype
+        src, dst = q.input_dtype.text_or(q.input_format.text_or(in_dt)), q.output_dtype.text_or(q.output_format.text_or(out_dt))
         if src and dst and src != dst:
             transitions[PrecisionTransition(parse_dtype_code(src), parse_dtype_code(dst))] = None
-    if source.quant.matrix_epilogue.present and source.precision_abi.present:
-        precision = source.precision_abi.value
-        if precision.accum_dtype and precision.output_dtype and precision.accum_dtype != precision.output_dtype:
-            transitions[PrecisionTransition(parse_dtype_code(precision.accum_dtype), parse_dtype_code(precision.output_dtype))] = None
+    if node.quant.matrix_epilogue.present:
+        accum = node.quant.accum_dtype.text_or("")
+        out_dt = node.quant.output_dtype.text_or(node.quant.output_format.text_or(""))
+        if accum and out_dt and accum != out_dt:
+            transitions[PrecisionTransition(parse_dtype_code(accum), parse_dtype_code(out_dt))] = None
     return tuple(transitions)
 
 
-def _source_boundary_entries(
-    owner: OccurrenceKey, source: OpSpec, node: LogicalOpNode, *, published: frozenset[str],
-) -> Iterable[SubgraphDemandEntry]:
-    alias = not source.ports.materialized.value_or(False) and (
-        source.ports.alias_of.present or source.family in {"alias", "view", "slice_view", "tensor_view"}
+def _node_boundary_entries(owner: OccurrenceKey, node: LogicalOpNode, graph_node: LogicalOpNode, *, published: frozenset[str]) -> Iterable[SubgraphDemandEntry]:
+    alias = not node.ports.materialized.value_or(False) and (
+        node.ports.alias_of.present or _node_family(node) in {"alias", "view", "slice_view", "tensor_view"}
     )
-    if not (alias or published or node.is_component_exit):
+    if not (alias or published or graph_node.is_component_exit):
         return
-    output_names = {output.name for output in node.logical_outputs}
-    for output in node.logical_outputs:
-        name = output.name.removeprefix(f"{source.op_id}.")
-        exit_needed = output.name in published if published else node.is_component_exit
-        roles = tuple(role for role, needed in (("alias", alias), ("exit", exit_needed)) if needed)
-        runs = source_output_address_runs(source, name, output.shape, output.dtype, output.logical_bytes)
+    output_names = {o.name for o in graph_node.logical_outputs}
+    for output in graph_node.logical_outputs:
+        name = output.name.removeprefix(f"{node.op_id}.")
+        exit_needed = output.name in published if published else graph_node.is_component_exit
+        runs = source_output_address_runs(node, name, output.shape, output.dtype, output.logical_bytes)
         valid_prefix = output.name.endswith(".valid") and output.name.removesuffix(".valid") in output_names
-        for role in roles:
-            yield SubgraphDemandEntry(
-                *owner, f"{source.op_id}:{role}:{name}", required_payload_bytes=output.logical_bytes,
-                address_runs=runs, payload_dtype=output.dtype, payload_shape=Slot.of(output.shape),
-                bound_output_port=name.removesuffix(".valid") if valid_prefix else "",
-                payload_prefix_view=valid_prefix,
-            )
+        for role in tuple(r for r, needed in (("alias", alias), ("exit", exit_needed)) if needed):
+            yield SubgraphDemandEntry(*owner, f"{node.op_id}:{role}:{name}", required_payload_bytes=output.logical_bytes, address_runs=runs, payload_dtype=output.dtype, payload_shape=Slot.of(output.shape), bound_output_port=name.removesuffix(".valid") if valid_prefix else "", payload_prefix_view=valid_prefix)
 
 
-def source_output_address_runs(
-    source: OpSpec, name: str, shape: tuple[int, ...], dtype: str, payload_bytes: int,
-) -> tuple[RegionAddressRun, ...]:
-    views = (*source.ports.tensor_outputs, *source.ports.source_views)
-    box, full_shape = _operand_box(name, shape, views)
+def source_output_address_runs(source: LogicalOpNode, name: str, shape: tuple[int, ...], dtype: str, payload_bytes: int) -> tuple[RegionAddressRun, ...]:
+    box, full_shape = _operand_box(name, shape, (*source.ports.tensor_outputs, *source.ports.source_views, *source.logical_attrs.source_views))
     return tensor_address_runs(bits_per_elem(dtype), payload_bytes, box, full_shape)
 
 
+_RankSource = tuple[int, Sequence[LogicalOpNode]]
+
+
+def _iter_rank_sources(sources: Sequence[_RankSource]) -> Iterable[tuple[int, LogicalOpNode]]:
+    for replica, nodes in sources:
+        for node in nodes:
+            yield replica, node
+
+
 def freeze_pre_contraction_demand(
-    graph: LogicalModelGraph, sources: Sequence[RankOps], *,
-    die_by_replica_stage: Mapping[tuple[int, int], int],
+    graph: LogicalModelGraph, sources: Sequence[_RankSource], *, die_by_replica_stage: Mapping[tuple[int, int], int],
     contracted_nodes: Mapping[tuple[int, str], LogicalOpNode] | None = None,
-    fused_members: frozenset[tuple[int, str]] = frozenset(),
-    prolog_members: frozenset[tuple[int, str]] = frozenset(),
+    fused_members: frozenset[tuple[int, str]] = frozenset(), prolog_members: frozenset[tuple[int, str]] = frozenset(),
 ) -> SubgraphDemandLedger:
     """Commit admitted source roles before lowering, using the compiler's topology owners."""
     logical = {(replica, node.op_id): node for replica, nodes in graph.nodes_by_rank for node in nodes}
     published: dict[tuple[int, str], set[str]] = {}
     for occurrence, name, _, _, _ in graph.published_outputs:
         published.setdefault(occurrence, set()).add(name)
-    entries: list[SubgraphDemandEntry] = []
-    recovered = contracted_nodes or {}
-    for rank in sources:
-        for source in rank.ops:
-            source_key = rank.replica, source.op_id
-            node = recovered.get(source_key) or logical.get(source_key)
-            die = die_by_replica_stage.get((rank.replica, source.stage))
-            if node is None or die is None:
-                raise ModelingError(f"subgraph_demand_source_unbound:{source_key}:{source.stage}")
-            owner = rank.replica, source.stage, die, source.op_id
-            if (work := _work_entry(owner, source, node)) is not None:
-                entries.append(work)
-            entries.extend(
-                _bind_prolog_scale_role(source, item) if source_key in prolog_members else
-                _bind_fused_scale_role(source, item) if source_key in fused_members else item
-                for item in _source_scale_entries(source, owner)
-            )
-            if transitions := _source_precision_transitions(source, node):
-                entries.append(SubgraphDemandEntry(*owner, f"{source.op_id}:precision", precision_transitions=transitions))
-            entries.extend(_source_boundary_entries(owner, source, node, published=frozenset(published.get(source_key) or ())))
+    entries, recovered = list[SubgraphDemandEntry](), contracted_nodes or {}
+    for replica, source in _iter_rank_sources(sources):
+        source_key = replica, source.op_id
+        node, die = recovered.get(source_key) or logical.get(source_key), die_by_replica_stage.get((replica, source.stage))
+        if node is None or die is None:
+            raise ModelingError(f"subgraph_demand_source_unbound:{source_key}:{source.stage}")
+        owner = replica, source.stage, die, source.op_id
+        if (work := _work_entry_node(owner, source, node)) is not None:
+            entries.append(work)
+        entries.extend(
+            _bind_prolog_scale_role(source.op_id, item) if source_key in prolog_members
+            else _bind_fused_scale_role(source.op_id, item) if source_key in fused_members else item
+            for item in _node_scale_entries(source, owner)
+        )
+        if transitions := _node_precision_transitions(source, node):
+            entries.append(SubgraphDemandEntry(*owner, f"{source.op_id}:precision", precision_transitions=transitions))
+        entries.extend(_node_boundary_entries(owner, source, node, published=frozenset(published.get(source_key) or ())))
     return SubgraphDemandLedger.from_entries(tuple(entries))
 
 
-def _bind_fused_scale_role(source: OpSpec, entry: SubgraphDemandEntry) -> SubgraphDemandEntry:
+def _bind_fused_scale_role(op_id: str, entry: SubgraphDemandEntry) -> SubgraphDemandEntry:
     operand, = entry.scale_demands
-    member = source.op_id.rsplit(".", 1)[-1]
-    if operand.role == "weight":
-        bindings = {"expert_up": "weight1", "expert_down": "weight2", "gate_up": "shared_weight1", "down": "shared_weight2"}
-    else:
-        bindings = {"pack": "dispatch_source", "quantize": "dispatch_source", "dispatch": "dispatch_received",
-                    "expert_up": "dispatch_received", "expert_down": "down_activation", "gate_up": "shared_activation",
-                    "down": "shared_down_activation"}
+    member = op_id.rsplit(".", 1)[-1]
+    bindings = {"expert_up": "weight1", "expert_down": "weight2", "gate_up": "shared_weight1", "down": "shared_weight2"} if operand.role == "weight" else {"pack": "dispatch_source", "quantize": "dispatch_source", "dispatch": "dispatch_received", "expert_up": "dispatch_received", "expert_down": "down_activation", "gate_up": "shared_activation", "down": "shared_down_activation"}
     binding = bindings.get(member)
     return replace(entry, scale_demands=(replace(operand, binding=Slot.of(PortName(binding))),)) if binding else entry
 
 
-def _bind_prolog_scale_role(source: OpSpec, entry: SubgraphDemandEntry) -> SubgraphDemandEntry:
+def _bind_prolog_scale_role(op_id: str, entry: SubgraphDemandEntry) -> SubgraphDemandEntry:
     operand, = entry.scale_demands
-    member = source.op_id.rsplit(".", 1)[-1]
-    if operand.role == "weight":
-        bindings = {"q_a": "weight_dq", "kv_a": "weight_dkv_kr", "q_b": "weight_uq_qr"}
-        binding = bindings.get(member)
-    else:
-        binding = "token_x" if member in {"q_a", "kv_a"} else "query_norm_out"
+    member = op_id.rsplit(".", 1)[-1]
+    binding = {"q_a": "weight_dq", "kv_a": "weight_dkv_kr", "q_b": "weight_uq_qr"}.get(member) if operand.role == "weight" else ("token_x" if member in {"q_a", "kv_a"} else "query_norm_out")
     return replace(entry, scale_demands=(replace(operand, binding=Slot.of(PortName(binding))),)) if binding else entry
 
 
-def derive_subgraph_demand_ledger(
-    graph: LogicalModelGraph, sources: Sequence[RankOps], kernels: Iterable[PhysicalKernelOp],
-) -> SubgraphDemandLedger:
-    """Bind independent executable-source work and the legacy physical operand ledger."""
+def derive_subgraph_demand_ledger(graph: LogicalModelGraph, sources: Sequence[_RankSource], kernels: Iterable[PhysicalKernelOp]) -> SubgraphDemandLedger:
+    """Bind independent executable-source work and the physical operand ledger."""
     logical = {(replica, node.op_id): node for replica, nodes in graph.nodes_by_rank for node in nodes}
-    executable = {(rank.replica, op.stage, op.op_id): op for rank in sources for op in rank.ops}
-    bound = {(replica, stage, op_id): kernel for kernel in kernels
-             for replica, stage, _, op_id in (kernel.occurrence_key,)}
+    executable = {(replica, node.stage, node.op_id): node for replica, node in _iter_rank_sources(sources)}
+    bound = {(replica, stage, op_id): kernel for kernel in kernels for replica, stage, _, op_id in (kernel.occurrence_key,)}
     if missing := executable.keys() - bound.keys():
         raise ModelingError(f"subgraph_demand_source_unbound:{min(missing)}")
     entries: list[SubgraphDemandEntry] = []
     for (replica, stage, op_id), kernel in bound.items():
         source_id = kernel.subgraph_source_key[-1]
-        source = executable.get((replica, stage, op_id))
-        node = logical.get((replica, op_id))
-        if source is not None:
-            owner = replica, stage, kernel.occurrence_key[2], source.contraction_source_ids[-1]
-            if (work := _work_entry(owner, source, node)) is not None:
+        source_node = executable.get((replica, stage, op_id))
+        if source_node is not None:
+            owner = replica, stage, kernel.occurrence_key[2], _node_contraction_source_id(source_node)
+            if (work := _work_entry_node(owner, source_node, logical.get((replica, op_id)))) is not None:
                 entries.append(work)
-        entries.extend(_operand_entries(kernel, logical.get((replica, source_id)), source))
+        entries.extend(_operand_entries(kernel, logical.get((replica, source_id)), source_node))
     return SubgraphDemandLedger.from_entries(tuple(entries))
 
 
-def bind_implicit_weight_scale_declaration(kernel: PhysicalKernelOp, source: OpSpec) -> PhysicalKernelOp:
+def bind_implicit_weight_scale_declaration(kernel: PhysicalKernelOp, source: LogicalOpNode) -> PhysicalKernelOp:
     """Record the matrix ABI's separately packed scale bytes on the invocation."""
     weight = next((port for port in kernel.input_ports if port.port_name == "weight"), None)
     if weight is None:
         return kernel
     box, full_shape = _operand_box(weight.port_name, weight.logical_shape, source.ports.tensor_inputs)
     demand = implicit_weight_scale_demand(kernel, weight, box=box, full_shape=full_shape)
-    if not demand.present:
-        return kernel
-    return replace(kernel, implicit_weight_scale_bytes=demand.value.required_physical_scale_bytes)
+    return replace(kernel, implicit_weight_scale_bytes=demand.value.required_physical_scale_bytes) if demand.present else kernel
 
 
 _RankKernels = tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...]
@@ -789,22 +748,15 @@ _RankKernels = tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...]
 
 def project_subgraph_demand(
     ledger: Slot[SubgraphDemandLedger], original: _RankKernels, retained: _RankKernels, *,
-    lineage_remap: Mapping[OccurrenceKey, OccurrenceKey] | None = None,
-    output_remap: Mapping[tuple[OccurrenceKey, str], str] | None = None,
+    lineage_remap: Mapping[OccurrenceKey, OccurrenceKey] | None = None, output_remap: Mapping[tuple[OccurrenceKey, str], str] | None = None,
 ) -> Slot[SubgraphDemandLedger]:
     """Carry source work and surviving operand obligations through an executable projection."""
     if not ledger.present:
         return EMPTY_SLOT
-    remap = lineage_remap or {}
-    outputs = output_remap or {}
+    remap, outputs = lineage_remap or {}, output_remap or {}
     live = {kernel.occurrence_key: kernel for _, kernels in retained for kernel in kernels}
-    target_indices = {
-        (key, direction): {port.port_name: index for index, port in enumerate(ports)}
-        for key in set(remap.values()) if (kernel := live.get(key)) is not None
-        for direction, ports in (("input", kernel.input_ports), ("output", kernel.output_ports))
-    }
-    by_role = {((entry.replica, entry.pp_stage, entry.die, entry.source_id), entry.semantic_role): entry
-               for entry in ledger.value.entries}
+    target_indices = {(key, direction): {p.port_name: i for i, p in enumerate(ports)} for key in set(remap.values()) if (kernel := live.get(key)) is not None for direction, ports in (("input", kernel.input_ports), ("output", kernel.output_ports))}
+    by_role = {((e.replica, e.pp_stage, e.die, e.source_id), e.semantic_role): e for e in ledger.value.entries}
     projected: list[SubgraphDemandEntry] = []
     for _, kernels in original:
         for kernel in kernels:
@@ -813,12 +765,8 @@ def project_subgraph_demand(
             target = live.get(remap[occurrence] if contracted else occurrence)
             if target is None:
                 continue
-            old_id, new_id = occurrence[-1], target.occurrence_key[-1]
-            source_id = target.subgraph_source_key[-1]
-            work = by_role.get((kernel.subgraph_source_key, f"{old_id}:compute"))
-            if work is None:
-                work = by_role.get((kernel.subgraph_source_key, f"{old_id}:cache_epilogue"))
-            if work is not None:
+            old_id, new_id, source_id = occurrence[-1], target.occurrence_key[-1], target.subgraph_source_key[-1]
+            if (work := by_role.get((kernel.subgraph_source_key, f"{old_id}:compute")) or by_role.get((kernel.subgraph_source_key, f"{old_id}:cache_epilogue"))) is not None:
                 projected.append(replace(work, source_id=source_id))
             for direction, ports in (("input", kernel.input_ports), ("output", kernel.output_ports)):
                 indices = target_indices[target.occurrence_key, direction] if contracted else {}
@@ -831,14 +779,10 @@ def project_subgraph_demand(
                             name = outputs[occurrence, name]
                         else:
                             continue
-                    if contracted and name not in indices:
-                        continue
-                    role = f"{old_id}:{direction}:{index}:{port.port_name}"
-                    if (entry := by_role.get((kernel.subgraph_source_key, role))) is not None:
-                        projected.append(replace(
-                            entry, source_id=source_id,
-                            semantic_role=f"{new_id}:{direction}:{indices[name] if contracted else index}:{name}",
-                        ))
+                        if name not in indices:
+                            continue
+                    if (entry := by_role.get((kernel.subgraph_source_key, f"{old_id}:{direction}:{index}:{port.port_name}"))) is not None:
+                        projected.append(replace(entry, source_id=source_id, semantic_role=f"{new_id}:{direction}:{indices[name] if contracted else index}:{name}"))
     return Slot.of(SubgraphDemandLedger.from_entries(tuple(projected)))
 
 
@@ -851,11 +795,8 @@ def project_frozen_subgraph_demand(
     """Project source roles through an explicitly scoped executable boundary."""
     if not ledger.present:
         return EMPTY_SLOT
-    previous = dict(ledger.value.lineage)
-    prior_kernels = {kernel.occurrence_key for _, kernels in original for kernel in kernels}
-    candidates: dict[OccurrenceKey, OccurrenceKey] = {}
-    ambiguous: set[OccurrenceKey] = set()
-    live = {kernel.occurrence_key for _, kernels in retained for kernel in kernels}
+    previous, prior_kernels = dict(ledger.value.lineage), {k.occurrence_key for _, ks in original for k in ks}
+    candidates, ambiguous, live = dict[OccurrenceKey, OccurrenceKey](), set[OccurrenceKey](), {k.occurrence_key for _, ks in retained for k in ks}
     for _, kernels in retained:
         for kernel in kernels:
             replica, stage, die, _ = kernel.occurrence_key
@@ -864,10 +805,7 @@ def project_frozen_subgraph_demand(
                 if key in candidates and candidates[key] != kernel.occurrence_key:
                     ambiguous.add(key)
                 candidates[key] = kernel.occurrence_key
-    projected = []
-    bindings: dict[OccurrenceKey, OccurrenceKey] = {}
-    explicit = lineage_remap or {}
-    port_aliases = output_remap or {}
+    projected, bindings, explicit, port_aliases = list[SubgraphDemandEntry](), dict[OccurrenceKey, OccurrenceKey](), lineage_remap or {}, output_remap or {}
     for entry in ledger.value.entries:
         owner = entry.replica, entry.pp_stage, entry.die
         if owner in exclude_owners:

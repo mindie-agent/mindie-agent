@@ -314,6 +314,9 @@ def test_w2_patrol_001_machines_v2_schema_and_container_resolution(tmp_path: Pat
     assert sp_map.container_mode is ContainerMode.DOCKER_EXEC
     assert sp_map.container_name == "exp_sidecar"
     assert sp_map.default_python == "/usr/local/bin/python3"
+    assert resolve_target("pinned-a3-host/sidecar-ctr", machines_path=mpath2) == sp_map
+    assert resolve_target("pinned-a3-host/other", machines_path=mpath2).container_name == "other"
+    assert resolve_target("pinned-a3-host", machines_path=mpath2).container_mode is ContainerMode.NONE
 
     sp_bare_ctr = resolve_target("sidecar-ctr", machines_path=mpath2)
     assert sp_bare_ctr.host == "192.0.2.11" and sp_bare_ctr.container_name == "exp_sidecar"

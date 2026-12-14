@@ -25,6 +25,10 @@ inherits_from:
 - unit-vllm-ascend-verification-and-state-parity-gates
 provenance:
   evidence_refs:
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/attention/attention_v1.py#L661-L697
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/attention/attention_v1.py#L894-L935
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/attention/attention_v1.py#L975-L1096
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/attention/fa_v1.py#L102-L154
   - https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/model/model-infer-superkernel/SKILL.md#L12-L158
   - https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/model/model-infer-kvcache/SKILL.md#L34-L275
   - https://gitcode.com/cann/cann-recipes-infer/blob/3c9266727c2a25bd17d503ad37d189a134ff364b/executor/utils/common_utils.py#L59-L64
@@ -35,7 +39,7 @@ provenance:
   source_locator: cann/cannbot-skills:f305e200aa4b1e1fed73cd21ff1f083b8df25a1e:model/model-infer-kvcache/SKILL.md
   source_type: cannbot_skill_and_source_contract
   supersedes: []
-revision: 1
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: Atlas A3 SuperKernel binary fusion scope and Paged Attention TND/TND_NTD KV-cache contract SOP
@@ -89,6 +93,7 @@ Use this SOP when configuring Atlas A3 (`Ascend910_93`) SuperKernel operator bin
    - `slot_mapping` (`int32`, 1D packed token length) addresses **cache writes** (`npu_scatter_nd_update_` for MHA/GQA/SWA or `npu_kv_rmsnorm_rope_cache` / `npu_mla_prolog_v3` for MLA):
      $$\text{slot}(b, \text{seq\_pos}) = \text{block\_table}[b, \lfloor\text{seq\_pos} / \text{block\_size}\rfloor] \times \text{block\_size} + (\text{seq\_pos} \bmod \text{block\_size})$$
    - `block_table` (`[batch_size, max_blocks_per_seq]`, `int32`) addresses **FA cache reads**. In multi-attention-type models (`FullAttention` + `SlidingWindow`), index both dicts by `self.attn_type` (`block_table[self.attn_type]`, `slot_mapping[self.attn_type]`).
+   - For a conventional dense page list, validate each mapped page up to the logical KV length. A scheduler allocation may have spare columns. When packing the device row, fill unused slots with an allocated dummy page according to the operator contract. Check that changes to batch size and sequence lengths cannot expose stale mappings from an earlier step.
 2. **Keep `kv_len` read-only across layers within a step**:
    - `kv_len` is owned by the runner/scheduler and passed identically to every Transformer layer during a step; increment `kv_len += 1` only once after the full decode step completes. Mutating `kv_len` inside an attention layer shifts write slots across layers and silently corrupts prefill/decode outputs.
 
@@ -104,16 +109,17 @@ Use this SOP when configuring Atlas A3 (`Ascend910_93`) SuperKernel operator bin
    | Query heads | `num_heads` | `num_query_heads` | Must match per-rank Q head count |
    | KV heads | `num_key_value_heads` | `num_key_value_heads` | Must equal `1` on MLA absorb path |
    | Query sequence lengths | `actual_seq_lengths` | `actual_seq_qlen` | Under `TND`, pass cumulative `actual_seq_lengths_cu_q` |
-   | KV sequence lengths | `actual_seq_lengths_kv` | `actual_seq_kvlen` | Under `TND` prefill pass cumulative `cu_kv`; under decode pass direct per-request `kv_len` |
+   | KV sequence lengths | `actual_seq_lengths_kv` | `actual_seq_kvlen` | Packed TND KV uses cumulative end offsets. Paged KV uses per-request lengths, including cache-hit and chunked prefill |
    | Quantized KV scales | `antiquant_mode` / `antiquant_scale` | `dequant_scale_key` / `dequant_scale_value` + `query_quant_mode` | Never cross-wire v1/v2 quant kwargs |
 
 2. **Match physical KV tensor views to `input_layout`**:
    - **Standard MHA/GQA (`input_layout="TND"`)**: Reshape 4D `[bn, bs, num_kv_heads_per_rank, head_dim]` cache to 3D `[bn, bs, num_kv_heads_per_rank * head_dim]` before passing to FA; keep Q as 3D `[TotalTokens, N, D]`.
    - **MLA Absorb (`input_layout="TND_NTD"`, `is_mla_backend=True`)**: Latent KV is not sharded along `attn_tp_size`. Write `nope_cache` and `rope_cache` (`rope_dim = 64`, `query_dim` in `{128, 512}`) with `cache_mode="PA_NZ"` and view physical caches as 5D Fractal NZ `[bn, 1, D // NZ_DIM, bs, NZ_DIM]` (`NZ_DIM = 16` for BF16/FP16, `32` for INT8) before calling FA.
-3. **Enforce `sparse_mode` and `[2048, 2048]` boolean `atten_mask` invariants**:
-   - When `sparse_mode` is `3` (causal) or `4` (sliding-window band), `atten_mask` must be a compressed `[2048, 2048]` tensor of `torch.bool` (or `int8`/`uint8`, never float), regardless of `max_position_embeddings`.
-   - **Standard LLM TND PA**: Use `sparse_mode=3` with the `[2048, 2048]` causal mask for both Prefill and Decode.
-   - **SlidingWindow layers**: Keep `sparse_mode=4`, `pre_tokens=sliding_window`, `next_tokens=0` in both Prefill and Decode; never relax Decode to `sparse_mode=0`.
+3. **Match the mask to the active attention path.** In vLLM-Ascend `d201b447`, `W` denotes a positive `sliding_window`.
+   - **TND FIA without sinks** in `attention_v1.py` uses `_get_fia_mask_params` for graph capture and the corresponding branches in `forward_fused_infer_attention` for eager execution. Without a window, causal attention uses `sparse_mode=3` and non-causal attention uses mode 0 without a mask. With a window, both use mode 4. Set `(pre_tokens, next_tokens)` to `(W, 0)` for causal attention and `(W - 1, W - 1)` for non-causal attention. The compressed mask is a template. Both offsets determine the visible band.
+   - **FIA v2 with sinks** in `forward_fused_infer_attention` uses mode 4 and `(W, 0)` for a window. This branch does not select symmetric offsets from the causal flag.
+   - **FlashAttn** in `fa_v1.py` uses `mask_mode=4` with `(win_left, win_right)` set to `(W - 1, 0)` for a causal window or `(W - 1, W - 1)` for a non-causal window. Pass the same attributes to `flash_attn_metadata` and `flash_attn`.
+   - For FIA modes 3 and 4, use the supported compressed `[2048, 2048]` `atten_mask` (`torch.bool` or supported `int8`/`uint8`, never float).
    - **MLA Absorb**: Use `sparse_mode=3` + causal mask in Prefill, and switch to `sparse_mode=0` + `atten_mask=None` in single-token Decode (`q_len=1`).
 
 ## Verification & Rollback

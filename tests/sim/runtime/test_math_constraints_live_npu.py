@@ -18,6 +18,7 @@ from mindie_agent.contracts.stage_e_admission import STAGE_E_ACTIVE_SKUS, Simula
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.comm_group_algebra import RankLatticeSpec, validate_fine_grained_tp_groups
 from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec
+from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.speculative import SpeculativeSpec
@@ -114,10 +115,10 @@ def test_math_constraints_on_live_sku() -> None:
     }
     kernel = next(
         kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
-        if kernel.declared_work.total_aic_flops > 0
+        if kernel.spec.kind == "matrix" and kernel_work_totals(kernel)[0] > 0
         and (*kernel.subgraph_source_key, f"{kernel.occurrence_key[-1]}:compute") in positive
     )
-    erased = replace(kernel, declared_work=replace(kernel.declared_work, aic_flops=()))
+    erased = replace(kernel, spec=replace(kernel.spec, m=0))
     mutated = replace(plan, kernels_by_rank=tuple(
         (rank, tuple(erased if item.occurrence_key == kernel.occurrence_key else item for item in kernels))
         for rank, kernels in plan.kernels_by_rank

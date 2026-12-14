@@ -12,14 +12,22 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import CandidateMergeParams, CandidateMergeRoute
-from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpShardingContract
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.op_contracts import (
+    ControlEdgeRecord,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+)
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
@@ -53,35 +61,31 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     SHARDED_SCORE_BITS_FP32,
     _is_a5_runtime,
 )
-from mindie_agent.sim.prediction.values.rewrite import set_input_ports as _set_input_ports
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.frontend.mla_head_builders import build_resource_work
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    strip_legacy_port_shapes,
+)
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    SsaBridgePhase,
+)
+from mindie_agent.sim.prediction.values.rewrite import set_input_ports_logical
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Device
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
-    from mindie_agent.sim.schema.operators import OpSpec
 
-    class _IndexerWorkBuilder(Protocol):
-        ops: list[OpSpec]
-
-        def work(
-            self, name: str, deps: tuple[str, ...], shape: tuple[int, ...], /, *,
-            family: str, dtype: str, flops: float = 0, vector: float = 0,
-            read: float = 0, write: float = 0, hbm_read: float | None = None,
-            recipe: str | None = None, ports: OpPortContract = ..., execution: OpExecutionContract = ...,
-        ) -> str: ...
+_INDEXER_FAMILIES = frozenset({"indexer", "sparse_indexer"})
+_FLOAT_DTYPES = frozenset({DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32})
+_PACKED_WORDS = 2
 
 
-    class _CandidateBuilder(_IndexerWorkBuilder, Protocol):
-        def communicate(
-            self, name: str, deps: tuple[str, ...], volume: float, family: str, axis: str, *,
-            dtype: str, shape: tuple[int, ...], sharding: OpShardingContract,
-        ) -> str: ...
-
-
-set_input_ports: Callable[[OpSpec, tuple[dict[str, str], ...]], OpSpec] = _set_input_ports
+def _logical_role(phase: SsaBridgePhase) -> LogicalRole:
+    return "draft" if phase == "draft_prefill" else "denoise" if phase == "denoise_step" else phase
 
 
 def _candidate_execution(
@@ -106,7 +110,7 @@ def _candidate_ports(
 
 def _packed_candidate_output(tile_rows: int, index_topk: int) -> tuple[TensorGeometry, ...]:
     return (TensorGeometry(
-        PortName("output"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((tile_rows, index_topk, 2)),
+        PortName("output"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((tile_rows, index_topk, _PACKED_WORDS)),
     ),)
 
 
@@ -124,120 +128,6 @@ def _machine_vector_cores(machine: Hardware | None) -> int | None:
         if u_aiv > 0:
             return u_aiv
     return machine.units("vector") if isinstance(machine, Device) else None
-
-
-def _emit_unfused_presorted_pack(
-    b: _IndexerWorkBuilder, *, deps: tuple[str, ...], suffix: str, tile_rows: int, index_topk: int,
-    is_a5: bool, score_port: str, raw_cand_bytes: int, log_k: float,
-) -> str:
-    """Emit ordered 6-kernel (A5) or 8-kernel (A3 + 2 Cast) presorted local pack sequence.
-
-    Matches ``vllm_ascend/ops/triton/sharded_indexer.py:438-470, 520-539``:
-    ``_prepare_local_sort_inputs -> Sort -> [Cast ->] GatherElements[V2]
-    -> Sort -> [Cast ->] GatherElements[V2] -> _pack_candidates``.
-    """
-    tile_elems = tile_rows * index_topk
-    gather_kernel = "GatherElements" if is_a5 else "GatherElementsV2"
-    idx_bytes = INT64_BYTES if is_a5 else INT32_BYTES
-    prep = b.work(
-        f"candidate_sort_prepare{suffix}", deps, (tile_rows, index_topk),
-        vector=tile_elems * SHARDED_PREPARE_VECTOR_OPS,
-        read=tile_elems * raw_cand_bytes,
-        write=tile_elems * CANDIDATE_BYTES,
-        family="elementwise", dtype="fp32",
-        execution=_candidate_execution("_prepare_local_sort_inputs"),
-        ports=replace(_candidate_ports(control_deps=deps[1:]), output_count=Slot.of(2)),
-    )
-    prep_op = replace(b.ops[-1], returns=("keys", "values"))
-    b.ops[-1] = set_input_ports(prep_op, (
-        {"op": deps[0], "output": "output", "source_op": deps[0]},
-        {"op": deps[0], "output": score_port, "source_op": deps[0]},
-    ))
-    shape = (tile_rows, index_topk)
-    sort_ids, id_idx_dep = _emit_candidate_sort(
-        b, prep, "keys", "ids", suffix, shape, log_k, is_a5,
-    )
-    gather_scores = b.work(
-        f"candidate_gather_scores{suffix}", (prep, id_idx_dep), (tile_rows, index_topk),
-        vector=tile_elems * SHARDED_GATHER_VECTOR_OPS,
-        read=tile_elems * (FP32_BYTES + idx_bytes),
-        write=tile_elems * FP32_BYTES,
-        family="elementwise", dtype="fp32", recipe="candidate_gather_scores",
-        execution=_candidate_execution(gather_kernel),
-    )
-    b.ops[-1] = set_input_ports(b.ops[-1], (
-        {"op": prep, "output": "values", "source_op": prep},
-        {"op": id_idx_dep, "output": "indices", "source_op": id_idx_dep},
-    ))
-    sort_scores, score_idx_dep = _emit_candidate_sort(
-        b, gather_scores, "output", "scores", suffix, shape, log_k, is_a5,
-    )
-    gather_ids = b.work(
-        f"candidate_gather_ids{suffix}", (sort_ids, score_idx_dep), (tile_rows, index_topk),
-        vector=tile_elems * SHARDED_GATHER_VECTOR_OPS,
-        read=tile_elems * (FP32_BYTES + idx_bytes),
-        write=tile_elems * FP32_BYTES,
-        family="elementwise", dtype="fp32", recipe="candidate_gather_ids",
-        execution=_candidate_execution(gather_kernel),
-    )
-    b.ops[-1] = set_input_ports(b.ops[-1], (
-        {"op": sort_ids, "output": "values", "source_op": sort_ids},
-        {"op": score_idx_dep, "output": "indices", "source_op": score_idx_dep},
-    ))
-    pack_seq = (
-        ("_prepare_local_sort_inputs", "Sort", "GatherElements",
-         "Sort", "GatherElements", "_pack_candidates")
-        if is_a5 else
-        ("_prepare_local_sort_inputs", "Sort", "Cast", "GatherElementsV2",
-         "Sort", "Cast", "GatherElementsV2", "_pack_candidates")
-    )
-    return b.work(
-        f"candidate_pack{suffix}", (gather_ids, sort_scores), (tile_rows, index_topk),
-        vector=tile_elems * SHARDED_PACK_VECTOR_OPS,
-        read=tile_elems * CANDIDATE_BYTES,
-        write=tile_elems * CANDIDATE_BYTES,
-        family="elementwise", dtype="int32", recipe="candidate_pack",
-        execution=_candidate_execution("_pack_candidates", kernels=pack_seq),
-        ports=_candidate_ports(tensor_outputs=_packed_candidate_output(tile_rows, index_topk)),
-    )
-
-
-def _emit_candidate_sort(
-    b: _IndexerWorkBuilder, source: str, source_output: str, key: str, suffix: str,
-    shape: tuple[int, ...], log_k: float, is_a5: bool,
-) -> tuple[str, str]:
-    elements = math.prod(shape)
-    sort = b.work(
-        f"candidate_sort_{key}{suffix}", (source,), shape,
-        vector=elements * log_k, read=elements * FP32_BYTES,
-        write=elements * (FP32_BYTES + INT64_BYTES), family="topk", dtype="fp32",
-        recipe="candidate_sort",
-        execution=_candidate_execution("Sort"),
-        ports=OpPortContract(
-            primary_output=Slot.of(PortName("values")),
-            tensor_outputs=(
-                TensorGeometry(PortName("values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(shape)),
-                TensorGeometry(PortName("indices"), dtype=Slot.of(DTypeCode.INT64), shape=Slot.of(shape)),
-            ),
-        ),
-    )
-    b.ops[-1] = set_input_ports(replace(b.ops[-1], returns=("values", "indices")), (
-        {"op": source, "output": source_output, "source_op": source},
-    ))
-    if is_a5:
-        return sort, sort
-    cast = b.work(
-        f"candidate_sort_cast{'_scores' if key == 'scores' else ''}{suffix}", (sort,), shape,
-        vector=elements, read=elements * INT64_BYTES, write=elements * INT32_BYTES,
-        dtype="int32", family="cast", recipe="candidate_sort_cast",
-        execution=_candidate_execution("Cast"),
-        ports=OpPortContract(primary_output=Slot.of(PortName("indices"))),
-    )
-    cast_op = b.ops[-1]
-    b.ops[-1] = set_input_ports(cast_op.with_quant(replace(
-        cast_op.quant, input_dtype=Slot.of(DTypeCode.INT64), output_dtype=Slot.of(DTypeCode.INT32),
-    )), ({"op": sort, "output": "indices", "source_op": sort},))
-    return sort, cast
 
 
 def _candidate_merge_geometry(
@@ -260,206 +150,448 @@ def _candidate_merge_geometry(
     return CandidateMergeParams(tile_rows, index_topk, eff_dcp, route, not is_a5)
 
 
-def _sharded_indexer_key_scale(b: _IndexerWorkBuilder, deps: tuple[str, ...]) -> str | None:
-    query_id, _, key_id = deps[:3]
-    by_id = {item.op_id: item for item in b.ops}
-    query = by_id.get(query_id)
-    key = by_id.get(key_id)
-    if query is None or key is None or query.dtype != "int8" or key.dtype != "int8":
+def _is_quant_lightning_indexer_node(node: LogicalOpNode) -> bool:
+    if node.semantic_kind not in _INDEXER_FAMILIES:
+        return False
+    if node.execution.lowering.native_kind == Slot.of(SymbolName(cann_symbols.QuantLightningIndexerV2)):
+        return True
+    if node.execution.kernels.present and node.execution.kernels.value.sparse_indexer.present:
+        return node.execution.kernels.value.sparse_indexer.value.query_dtype not in _FLOAT_DTYPES
+    return node_primary_dtype(node) not in _FLOAT_DTYPES
+
+
+def sharded_indexer_key_scale_logical(nodes: Sequence[LogicalOpNode], deps: tuple[str, ...]) -> str | None:
+    """Resolve the cached INT8 index-scale store producer purely from SSA node contracts."""
+    if len(deps) < 3:
         return None
-    key_scale = next((dep for dep in key.deps
-                      if dep in by_id and by_id[dep].recipe == "index_scale_store"), None)
+    query_id, _, key_id = deps[:3]
+    by_id = {item.op_id: item for item in nodes}
+    query, key = by_id.get(query_id), by_id.get(key_id)
+    if (
+        query is None or key is None
+        or node_primary_dtype(query) != DTypeCode.INT8
+        or node_primary_dtype(key) != DTypeCode.INT8
+    ):
+        return None
+    key_scale = next(
+        (dep for dep in key.data_deps
+         if dep in by_id and by_id[dep].execution.attention.cache_kind == Slot.of("index_scale_store")),
+        None,
+    )
     if (key_scale is None or key_scale in deps
-            or not any(value["output"] == "index_scales" for value in produced_values(query))):
+            or not any(value["output"] == "index_scales" for value in produced_values_logical(query))):
         return None
     return key_scale
 
 
-def _bind_sharded_indexer_ports(b: _IndexerWorkBuilder, op: OpSpec) -> OpSpec:
-    """Expose the query and cached descales carried by the INT8 indexer caller."""
-    if op.recipe != "quant_lightning_indexer":
-        return op
-    key_scale = _sharded_indexer_key_scale(b, op.deps)
+def bind_sharded_indexer_ports_logical(nodes: Sequence[LogicalOpNode], node: LogicalOpNode) -> LogicalOpNode:
+    """Expose query and cached descales carried by the INT8 quantized indexer SSA node."""
+    if not _is_quant_lightning_indexer_node(node):
+        return node
+    key_scale = sharded_indexer_key_scale_logical(nodes, node.data_deps)
     if key_scale is None:
-        return op
-    query_id = op.deps[0]
-    return set_input_ports(replace(
-        op, deps=(*op.deps, key_scale),
-    ), (
-        {"op": query_id, "output": "payload", "source_op": query_id},
-        {"op": query_id, "output": "index_scales", "source_op": query_id},
-    ))
+        return node
+    query_id = node.data_deps[0]
+    return set_input_ports_logical(
+        replace(node, data_deps=(*node.data_deps, key_scale)),
+        (
+            {"op": query_id, "output": "payload", "source_op": query_id},
+            {"op": query_id, "output": "index_scales", "source_op": query_id},
+        ),
+    )
 
 
-def _bind_mxfp4_indexer_ports(
-    b: _IndexerWorkBuilder, indexer_id: str, query_id: str, cache_id: str, rows: int, topk: int,
-) -> None:
-    by_id = {op.op_id: op for op in b.ops}
+def bind_mxfp4_indexer_ports_logical(
+    nodes: Sequence[LogicalOpNode], indexer_id: str, query_id: str, cache_id: str, rows: int, topk: int,
+) -> tuple[LogicalOpNode, ...]:
+    """Bind MXFP4 quantized indexer query/cache payload+scale input ports purely on SSA nodes."""
+    by_id = {node.op_id: node for node in nodes}
     indexer = by_id[indexer_id]
     cache = by_id.get(cache_id)
-    if (indexer.recipe != "quant_lightning_indexer" or cache is None
+    if (indexer.semantic_kind not in _INDEXER_FAMILIES or cache is None
             or cache.execution.lowering.native_kind != Slot.of(SymbolName(MXFP4_INDEXER_NATIVE_KIND))):
-        return
-    position = b.ops.index(indexer)
+        return tuple(nodes)
     out_port = indexer.ports.primary_output.value_or(PortName("output"))
     tensor_outputs = (
         indexer.ports.tensor_outputs
         if indexer.ports.tensor_outputs
         else (TensorGeometry(out_port, dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((rows, topk))),)
     )
-    b.ops[position] = set_input_ports(replace(
-        indexer, ports=replace(indexer.ports, tensor_outputs=tensor_outputs),
-        quant=replace(indexer.quant, output_format=Slot.of("int32")),
-    ), (
-        {"op": query_id, "output": "payload", "source_op": query_id},
-        {"op": query_id, "output": "index_scales", "source_op": query_id},
-        {"op": cache_id, "output": "output", "source_op": cache_id},
-        {"op": cache_id, "output": "index_scales", "source_op": cache_id},
-    ))
+    updated = set_input_ports_logical(
+        replace(
+            indexer,
+            ports=replace(strip_legacy_port_shapes(indexer.ports), tensor_outputs=tensor_outputs),
+            quant=replace(indexer.quant, output_format=Slot.of(DTypeCode.INT32)),
+        ),
+        (
+            {"op": query_id, "output": "payload", "source_op": query_id},
+            {"op": query_id, "output": "index_scales", "source_op": query_id},
+            {"op": cache_id, "output": "output", "source_op": cache_id},
+            {"op": cache_id, "output": "index_scales", "source_op": cache_id},
+        ),
+    )
+    return tuple(updated if node.op_id == indexer_id else node for node in nodes)
 
 
-def _emit_sharded_candidate_merge(
-    b: _CandidateBuilder, topk: str, *, valid: int, index_topk: int, eff_dcp: int,
+def _emit_candidate_sort_logical(
+    ssa: LogicalGraphBuilder, source_id: str, source_output: str, key: str, suffix: str,
+    shape: tuple[int, int], is_a5: bool,
+    patches: dict[str, tuple[tuple[str, ...], OpPortContract, OpQuantContract | None, OpExecutionContract, tuple[TensorSpec, ...] | None, tuple[dict[str, str], ...]]],
+) -> tuple[str, str]:
+    sort_in = ssa.input("x", shape, DTypeCode.FP32)
+    (sort_val,) = ssa.native_vector(
+        ((PortName("x"), sort_in),), family=OpFamilyId("topk"), output_dtype=Slot.of(DTypeCode.FP32),
+        extra_deps=(NodeId(source_id),), name=f"candidate_sort_{key}{suffix}",
+    )
+    sort_id = sort_val.producer
+    elems = math.prod(shape)
+    patches[sort_id] = (
+        (source_id,),
+        OpPortContract(
+            primary_output=Slot.of(PortName("values")),
+            tensor_outputs=(
+                TensorGeometry(PortName("values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(shape)),
+                TensorGeometry(PortName("indices"), dtype=Slot.of(DTypeCode.INT64), shape=Slot.of(shape)),
+            ),
+        ),
+        None,
+        _candidate_execution("Sort"),
+        (
+            TensorSpec("values", shape, DTypeCode.FP32, elems * FP32_BYTES),
+            TensorSpec("indices", shape, DTypeCode.INT64, elems * INT64_BYTES),
+        ),
+        ({"op": source_id, "output": source_output, "source_op": source_id},),
+    )
+    if is_a5:
+        return sort_id, sort_id
+    cast_in = ssa.input("x", shape, DTypeCode.INT64)
+    (cast_val,) = ssa.native_vector(
+        ((PortName("x"), cast_in),), family=OpFamilyId("cast"), output_dtype=Slot.of(DTypeCode.INT32),
+        extra_deps=(NodeId(sort_id),), name=f"candidate_sort_cast{'_scores' if key == 'scores' else ''}{suffix}",
+    )
+    cast_id = cast_val.producer
+    patches[cast_id] = (
+        (sort_id,),
+        OpPortContract(primary_output=Slot.of(PortName("indices"))),
+        OpQuantContract(input_dtype=Slot.of(DTypeCode.INT64), output_dtype=Slot.of(DTypeCode.INT32)),
+        _candidate_execution("Cast"),
+        None,
+        ({"op": sort_id, "output": "indices", "source_op": sort_id},),
+    )
+    return sort_id, cast_id
+
+
+def emit_sharded_candidate_merge_logical(
+    nodes: Sequence[LogicalOpNode], topk: str, *, prefix: str, stage: int, layer: int,
+    requests: tuple[str, ...], phase: SsaBridgePhase, valid: int, index_topk: int, eff_dcp: int,
     runtime: Software | None, machine: Hardware | None,
     score_rows: float | None = None, return_local: bool = True,
-) -> str:
-    """Emit executable per-tile sharded-indexer pack -> AllGather -> merge.
-
-    Matches upstream ``sharded_indexer.py:36-65`` and ``ops/triton/sharded_indexer.py:186-656``:
-      * ``valid <= 0`` returns immediately with zero tiles, zero AllGathers, zero Casts.
-      * Presorting and fused merge (``_merge_owner_prefix`` for local output /
-        ``_merge_candidates`` otherwise) are enabled only when ``index_topk == 2048``.
-      * Fused local sort executes ``ceil((20 + score_bits) / 13)`` radix passes
-        (3 passes for BF16, 4 passes for FP32).
-      * Unfused presorted tiles expand into the explicit 6-kernel A5 (8-kernel A3 with
-        2 Casts) sequence: prepare -> sort -> gather -> sort -> gather -> pack.
-      * Every tile reads ``(ids, scores)`` from ``topk``; empty owner-prefix ranks
-        read only their local ``8K`` packed slice without probing peers; non-presorted
-        merges account for ``_unpack_candidates`` scratch write/read traffic.
-    """
+) -> tuple[tuple[LogicalOpNode, ...], LogicalOpNode | None, str]:
+    """Emit pure SSA per-tile sharded-indexer pack -> AllGather -> merge ``LogicalOpNode`` sequence."""
     n_valid = int(valid)
     if n_valid <= 0:
-        return topk
+        return (), None, topk
     is_a5 = _is_a5_runtime(runtime, machine)
     r_tile = sharded_indexer_tile_rows(eff_dcp, index_topk)
     cand_tiles = sharded_candidate_allgather_tiles(n_valid, eff_dcp, index_topk)
     if cand_tiles <= 0:
-        return topk
-    for position, op in enumerate(b.ops):
-        if op.op_id != topk:
-            continue
-        outputs = {tensor.port.value: tensor for tensor in op.ports.tensor_outputs}
-        scores = outputs.get("candidate_scores") or outputs.get("sparse_values")
-        if scores is None or not scores.dtype.present:
-            raise ModelingError(f"sharded_candidate_scores_required:{topk}")
-        score_dtype = scores.dtype.value
-        if score_dtype not in {DTypeCode.BF16, DTypeCode.FP32}:
-            raise ModelingError(f"sharded_candidate_scores_dtype_unsupported:{topk}:{score_dtype}")
-        score_port = scores.port.value
-        score_bytes = BF16_BYTES if score_dtype == DTypeCode.BF16 else FP32_BYTES
-        shape = (n_valid, index_topk)
-        output_ports = tuple(
-            replace(tensor, shape=Slot.of(shape), storage_bytes=Slot.of(n_valid * index_topk * score_bytes))
-            if tensor.port == scores.port
-            else (tensor if tensor.shape.present else replace(tensor, shape=Slot.of(shape)))
-            for tensor in op.ports.tensor_outputs
-        )
-        b.ops[position] = _bind_sharded_indexer_ports(b, replace(
-            op, returns=tuple(dict.fromkeys((*op.returns, scores.port.value), False)),
-            ports=replace(op.ports, tensor_outputs=output_ports),
-            quant=replace(op.quant, output_dtype=Slot.of(DTypeCode.INT32)),
-        ))
-        break
-    else:
+        return (), None, topk
+    topk_node = next((node for node in nodes if node.op_id == topk), None)
+    if topk_node is None:
         raise ModelingError(f"sharded_candidate_producer_required:{topk}")
+    outputs = {tensor.port.value: tensor for tensor in topk_node.ports.tensor_outputs}
+    scores = outputs.get("candidate_scores") or outputs.get("sparse_values")
+    if scores is None or not scores.dtype.present:
+        raise ModelingError(f"sharded_candidate_scores_required:{topk}")
+    score_dtype = scores.dtype.value
+    if score_dtype not in {DTypeCode.BF16, DTypeCode.FP32}:
+        raise ModelingError(f"sharded_candidate_scores_dtype_unsupported:{topk}:{score_dtype}")
+    score_port = scores.port.value
+    score_bytes = BF16_BYTES if score_dtype == DTypeCode.BF16 else FP32_BYTES
+    shape = (n_valid, index_topk)
+    output_ports = tuple(
+        replace(tensor, shape=Slot.of(shape), storage_bytes=Slot.of(n_valid * index_topk * score_bytes))
+        if tensor.port == scores.port
+        else (tensor if tensor.shape.present else replace(tensor, shape=Slot.of(shape)))
+        for tensor in topk_node.ports.tensor_outputs
+    )
+    score_spec = TensorSpec(score_port, shape, score_dtype, n_valid * index_topk * score_bytes)
+    existing_out_names = {spec.name for spec in topk_node.logical_outputs}
+    updated_outputs = (
+        topk_node.logical_outputs
+        if score_port in existing_out_names
+        else (*topk_node.logical_outputs, score_spec)
+    )
+    updated_topk = bind_sharded_indexer_ports_logical(
+        nodes,
+        replace(
+            topk_node,
+            logical_outputs=updated_outputs,
+            ports=replace(strip_legacy_port_shapes(topk_node.ports), tensor_outputs=output_ports),
+            quant=replace(topk_node.quant, output_dtype=Slot.of(DTypeCode.INT32)),
+        ),
+    )
     vector_cores = _machine_vector_cores(machine)
     presorted = int(index_topk) == SHARDED_FUSED_SORT_TOPK
-    raw_cand_bytes = INT32_BYTES + score_bytes
-    score_bits = SHARDED_SCORE_BITS_BF16 if score_dtype == DTypeCode.BF16 else SHARDED_SCORE_BITS_FP32
-    radix_passes = math.ceil((SHARDED_RADIX_ID_BITS + score_bits) / SHARDED_RADIX_DIGIT_BITS)
-    log_k = math.log2(max(MIN_LOG_TOPK, index_topk))
     empty_local_shard = score_rows is not None and float(score_rows) <= 0.0
+    gather_kernel = "GatherElements" if is_a5 else "GatherElementsV2"
+    pack_seq = (
+        ("_prepare_local_sort_inputs", "Sort", "GatherElements",
+         "Sort", "GatherElements", "_pack_candidates")
+        if is_a5 else
+        ("_prepare_local_sort_inputs", "Sort", "Cast", "GatherElementsV2",
+         "Sort", "Cast", "GatherElementsV2", "_pack_candidates")
+    )
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    patches: dict[
+        str,
+        tuple[
+            tuple[str, ...],
+            OpPortContract,
+            OpQuantContract | None,
+            OpExecutionContract,
+            tuple[TensorSpec, ...] | None,
+            tuple[dict[str, str], ...],
+        ],
+    ] = {}
+    sharding_patches: dict[str, tuple[str, OpShardingContract]] = {}
     remaining = n_valid
-    dep = topk
     last_merge = topk
     for tile_idx in range(cand_tiles):
         tile_rows = min(r_tile, remaining)
         remaining -= tile_rows
-        tile_elems = tile_rows * index_topk
+        tile_shape = (tile_rows, index_topk)
         tile_fused_sort = presorted and return_local and sharded_fused_sort_eligible(
             world_size=eff_dcp, topk=index_topk, rows=tile_rows, vector_cores=vector_cores,
         )
         suffix = "" if tile_idx == 0 else f"_t{tile_idx}"
-        tile_deps: tuple[str, ...] = (dep,) if tile_idx == 0 else (dep, last_merge)
-        if not presorted:
+        tile_deps: tuple[str, ...] = (topk,) if tile_idx == 0 else (topk, last_merge)
+        if not presorted or tile_fused_sort:
             merge_kernels: tuple[str, ...] = (
-                ("_unpack_candidates", "Sort", "GatherElements", "Sort", "GatherElements", "_select_local_candidates")
-                if is_a5 else
-                ("_unpack_candidates", "Sort", "Cast", "GatherElementsV2", "Sort", "Cast", "GatherElementsV2", "_select_local_candidates")
+                (
+                    ("_unpack_candidates", "Sort", "GatherElements", "Sort", "GatherElements", "_select_local_candidates")
+                    if is_a5 else
+                    ("_unpack_candidates", "Sort", "Cast", "GatherElementsV2", "Sort", "Cast", "GatherElementsV2", "_select_local_candidates")
+                )
+                if not presorted
+                else (("_merge_owner_prefix",) if return_local else ("_merge_candidates",))
             )
-            gather_dep = b.work(
-                f"candidate_pack{suffix}", tile_deps, (tile_rows, index_topk),
-                vector=tile_elems * SHARDED_PACK_VECTOR_OPS,
-                read=tile_elems * raw_cand_bytes,
-                write=tile_elems * CANDIDATE_BYTES,
-                family="elementwise", dtype="int32", recipe="candidate_pack",
-                execution=_candidate_execution("_pack_candidates", fused_sort=False),
-                ports=_candidate_ports(
-                    control_deps=tile_deps[1:],
-                    tensor_outputs=_packed_candidate_output(tile_rows, index_topk),
+            pack_kernel = "_pack_sorted_candidates" if tile_fused_sort else "_pack_candidates"
+            (pack_val,) = ssa.native_vector(
+                ((PortName("x"), ssa.input("x", tile_shape, DTypeCode.INT32)),),
+                family=OpFamilyId("elementwise"), output_dtype=Slot.of(DTypeCode.INT32),
+                extra_deps=tuple(NodeId(dep) for dep in tile_deps), name=f"candidate_pack{suffix}",
+            )
+            patches[pack_val.producer] = (
+                tile_deps,
+                _candidate_ports(control_deps=tile_deps[1:], tensor_outputs=_packed_candidate_output(tile_rows, index_topk)),
+                None,
+                _candidate_execution(pack_kernel, fused_sort=tile_fused_sort),
+                None,
+                (
+                    {"op": topk, "output": "output", "source_op": topk},
+                    {"op": topk, "output": score_port, "source_op": topk},
                 ),
             )
-        elif tile_fused_sort:
-            merge_kernels = ("_merge_owner_prefix",) if return_local else ("_merge_candidates",)
-            per_pass_ops = (
-                SHARDED_FUSED_SORT_BITONIC_HALF * log_k * (log_k + 1.0)
-                + SHARDED_RADIX_GATHER_STREAMS * SHARDED_GATHER_VECTOR_OPS
-            )
-            radix_ops = tile_elems * (radix_passes * per_pass_ops + SHARDED_PACK_VECTOR_OPS)
-            gather_dep = b.work(
-                f"candidate_pack{suffix}", tile_deps, (tile_rows, index_topk),
-                vector=radix_ops,
-                read=tile_elems * raw_cand_bytes,
-                write=tile_elems * CANDIDATE_BYTES,
-                family="elementwise", dtype="int32", recipe="candidate_pack",
-                execution=_candidate_execution("_pack_sorted_candidates", fused_sort=True),
-                ports=_candidate_ports(
-                    control_deps=tile_deps[1:],
-                    tensor_outputs=_packed_candidate_output(tile_rows, index_topk),
-                ),
-            )
+            gather_dep_val = pack_val
         else:
             merge_kernels = ("_merge_owner_prefix",) if return_local else ("_merge_candidates",)
-            gather_dep = _emit_unfused_presorted_pack(
-                b, deps=tile_deps, suffix=suffix,
-                tile_rows=tile_rows, index_topk=index_topk,
-                is_a5=is_a5, score_port=score_port,
-                raw_cand_bytes=raw_cand_bytes, log_k=log_k,
+            (prep_val,) = ssa.native_vector(
+                ((PortName("x"), ssa.input("x", tile_shape, DTypeCode.FP32)),),
+                family=OpFamilyId("elementwise"), output_dtype=Slot.of(DTypeCode.FP32),
+                extra_deps=tuple(NodeId(dep) for dep in tile_deps), name=f"candidate_sort_prepare{suffix}",
             )
-        if not presorted or tile_fused_sort:
-            b.ops[-1] = set_input_ports(b.ops[-1], (
-                {"op": topk, "output": "output", "source_op": topk},
-                {"op": topk, "output": score_port, "source_op": topk},
-            ))
-        gathered = b.communicate(
-            f"candidate_gather{suffix}", (gather_dep,),
-            tile_elems * CANDIDATE_BYTES * (eff_dcp - 1),
-            "allgather", "cp", dtype="int32", shape=(eff_dcp, tile_rows, index_topk, 2),
-            sharding=OpShardingContract(comm_group_size=Slot.of(eff_dcp), dcp_degree=Slot.of(eff_dcp)),
+            prep_id = prep_val.producer
+            elems = tile_rows * index_topk
+            patches[prep_id] = (
+                tile_deps,
+                replace(_candidate_ports(control_deps=tile_deps[1:]), output_count=Slot.of(2)),
+                None,
+                _candidate_execution("_prepare_local_sort_inputs"),
+                (
+                    TensorSpec("keys", tile_shape, DTypeCode.FP32, elems * FP32_BYTES),
+                    TensorSpec("values", tile_shape, DTypeCode.FP32, elems * FP32_BYTES),
+                ),
+                (
+                    {"op": tile_deps[0], "output": "output", "source_op": tile_deps[0]},
+                    {"op": tile_deps[0], "output": score_port, "source_op": tile_deps[0]},
+                ),
+            )
+            sort_ids, id_idx_dep = _emit_candidate_sort_logical(
+                ssa, prep_id, "keys", "ids", suffix, tile_shape, is_a5, patches,
+            )
+            (gather_scores_val,) = ssa.native_vector(
+                ((PortName("x"), ssa.input("x", tile_shape, DTypeCode.FP32)),),
+                family=OpFamilyId("elementwise"), output_dtype=Slot.of(DTypeCode.FP32),
+                extra_deps=(NodeId(prep_id), NodeId(id_idx_dep)), name=f"candidate_gather_scores{suffix}",
+            )
+            patches[gather_scores_val.producer] = (
+                (prep_id, id_idx_dep),
+                OpPortContract(),
+                None,
+                _candidate_execution(gather_kernel),
+                None,
+                (
+                    {"op": prep_id, "output": "values", "source_op": prep_id},
+                    {"op": id_idx_dep, "output": "indices", "source_op": id_idx_dep},
+                ),
+            )
+            sort_scores, score_idx_dep = _emit_candidate_sort_logical(
+                ssa, gather_scores_val.producer, "output", "scores", suffix, tile_shape, is_a5, patches,
+            )
+            (gather_ids_val,) = ssa.native_vector(
+                ((PortName("x"), ssa.input("x", tile_shape, DTypeCode.FP32)),),
+                family=OpFamilyId("elementwise"), output_dtype=Slot.of(DTypeCode.FP32),
+                extra_deps=(NodeId(sort_ids), NodeId(score_idx_dep)), name=f"candidate_gather_ids{suffix}",
+            )
+            patches[gather_ids_val.producer] = (
+                (sort_ids, score_idx_dep),
+                OpPortContract(),
+                None,
+                _candidate_execution(gather_kernel),
+                None,
+                (
+                    {"op": sort_ids, "output": "values", "source_op": sort_ids},
+                    {"op": score_idx_dep, "output": "indices", "source_op": score_idx_dep},
+                ),
+            )
+            (pack_val,) = ssa.native_vector(
+                ((PortName("x"), ssa.input("x", tile_shape, DTypeCode.INT32)),),
+                family=OpFamilyId("elementwise"), output_dtype=Slot.of(DTypeCode.INT32),
+                extra_deps=(NodeId(gather_ids_val.producer), NodeId(sort_scores)), name=f"candidate_pack{suffix}",
+            )
+            patches[pack_val.producer] = (
+                (gather_ids_val.producer, sort_scores),
+                _candidate_ports(tensor_outputs=_packed_candidate_output(tile_rows, index_topk)),
+                None,
+                _candidate_execution("_pack_candidates", kernels=pack_seq),
+                None,
+                (),
+            )
+            gather_dep_val = pack_val
+        gather_in = ssa.input(
+            f"gather_in{suffix}", (1, tile_rows, index_topk, _PACKED_WORDS), DTypeCode.INT32,
+            producer=NodeId(gather_dep_val.producer),
+        )
+        gathered_val = ssa.collective(
+            gather_in, kind="allgather", axis="cp", group_size=eff_dcp,
+            name=f"candidate_gather{suffix}",
+        )
+        sharding_patches[gathered_val.producer] = (
+            gather_dep_val.producer,
+            OpShardingContract(
+                comm_group_size=Slot.of(eff_dcp), dcp_degree=Slot.of(eff_dcp),
+                wire_bytes=Slot.of(float(tile_rows * index_topk * CANDIDATE_BYTES * max(0, eff_dcp - 1))),
+            ),
         )
         merge_geometry = _candidate_merge_geometry(
             tile_rows=tile_rows, index_topk=index_topk, eff_dcp=eff_dcp,
             presorted=presorted, return_local=return_local, empty_local_shard=empty_local_shard,
             is_a5=is_a5,
         )
-        merge_read_bytes, merge_write_bytes, merge_vec_ops = merge_geometry.work()
-        last_merge = b.work(
-            f"candidate_merge{suffix}", (gathered,), (tile_rows, index_topk),
-            vector=merge_vec_ops, read=merge_read_bytes, write=merge_write_bytes,
-            dtype="int32", family="topk",
-            execution=replace(
+        (merge_val,) = ssa.native_vector(
+            ((PortName("x"), ssa.input("x", tile_shape, DTypeCode.INT32)),),
+            family=OpFamilyId("topk"), output_dtype=Slot.of(DTypeCode.INT32),
+            extra_deps=(NodeId(gathered_val.producer),), name=f"candidate_merge{suffix}",
+        )
+        patches[merge_val.producer] = (
+            (gathered_val.producer,),
+            OpPortContract(),
+            None,
+            replace(
                 _candidate_execution(merge_kernels[0], kernels=merge_kernels, fused_sort=tile_fused_sort),
                 kernels=Slot.of(KernelExecutionDeclarations(candidate_merge=Slot.of(merge_geometry))),
             ),
+            None,
+            (),
         )
-    return last_merge
+        last_merge = merge_val.producer
+    raw_cand_bytes = INT32_BYTES + score_bytes
+    idx_bytes = INT64_BYTES if is_a5 else INT32_BYTES
+    score_bits = SHARDED_SCORE_BITS_BF16 if score_dtype == DTypeCode.BF16 else SHARDED_SCORE_BITS_FP32
+    radix_passes = math.ceil((SHARDED_RADIX_ID_BITS + score_bits) / SHARDED_RADIX_DIGIT_BITS)
+    log_k = math.log2(max(MIN_LOG_TOPK, index_topk))
+    prefix_dot = f"{prefix}."
+    emitted: list[LogicalOpNode] = []
+    for node in ssa.emit_logical_nodes():
+        if node.op_id in patches:
+            p_deps, p_ports, p_quant, p_exec, p_outs, p_in_ports = patches[node.op_id]
+            ctrl = tuple(edge.predecessor.value for edge in p_ports.control_edges.value_or(()))
+            node = replace(
+                node,
+                data_deps=p_deps,
+                control_deps=ctrl,
+                logical_outputs=p_outs if p_outs is not None else node.logical_outputs,
+                ports=p_ports,
+                quant=p_quant if p_quant is not None else node.quant,
+                execution=p_exec,
+            )
+            if p_in_ports:
+                node = set_input_ports_logical(node, p_in_ports)
+            stem = node.op_id[len(prefix_dot):] if node.op_id.startswith(prefix_dot) else node.op_id
+            rw: ResourceWorkTerms | None = None
+            if stem.startswith("candidate_pack"):
+                t_rows = node.logical_outputs[0].shape[0]
+                t_elems = t_rows * index_topk
+                if node.execution.lowering.kernel == Slot.of(SymbolName("_pack_sorted_candidates")):
+                    per_pass = (
+                        SHARDED_FUSED_SORT_BITONIC_HALF * log_k * (log_k + 1.0)
+                        + SHARDED_RADIX_GATHER_STREAMS * SHARDED_GATHER_VECTOR_OPS
+                    )
+                    vec = float(t_elems * (radix_passes * per_pass + SHARDED_PACK_VECTOR_OPS))
+                    r_b, w_b = float(t_elems * raw_cand_bytes), float(t_elems * CANDIDATE_BYTES)
+                elif len(node.execution.lowering.native_kinds) > 1:
+                    vec = float(t_elems * SHARDED_PACK_VECTOR_OPS)
+                    r_b = w_b = float(t_elems * CANDIDATE_BYTES)
+                else:
+                    vec = float(t_elems * SHARDED_PACK_VECTOR_OPS)
+                    r_b, w_b = float(t_elems * raw_cand_bytes), float(t_elems * CANDIDATE_BYTES)
+                rw = build_resource_work(aiv_ops=vec, mte2_aiv_bytes=r_b, write_bytes=w_b, hbm_read_bytes=r_b, hbm_write_bytes=w_b)
+            elif stem.startswith("candidate_sort_prepare"):
+                t_elems = math.prod(node.logical_outputs[0].shape)
+                r_b, w_b = float(t_elems * raw_cand_bytes), float(t_elems * CANDIDATE_BYTES)
+                rw = build_resource_work(
+                    aiv_ops=float(t_elems * SHARDED_PREPARE_VECTOR_OPS),
+                    mte2_aiv_bytes=r_b, write_bytes=w_b, hbm_read_bytes=r_b, hbm_write_bytes=w_b,
+                )
+            elif stem.startswith("candidate_sort_cast"):
+                t_elems = math.prod(node.logical_outputs[0].shape)
+                r_b, w_b = float(t_elems * INT64_BYTES), float(t_elems * INT32_BYTES)
+                rw = build_resource_work(aiv_ops=float(t_elems), mte2_aiv_bytes=r_b, write_bytes=w_b, hbm_read_bytes=r_b, hbm_write_bytes=w_b)
+            elif stem.startswith("candidate_sort_"):
+                t_elems = math.prod(node.logical_outputs[0].shape)
+                r_b, w_b = float(t_elems * FP32_BYTES), float(t_elems * (FP32_BYTES + INT64_BYTES))
+                rw = build_resource_work(aiv_ops=float(t_elems * log_k), mte2_aiv_bytes=r_b, write_bytes=w_b, hbm_read_bytes=r_b, hbm_write_bytes=w_b)
+            elif stem.startswith(("candidate_gather_scores", "candidate_gather_ids")):
+                t_elems = math.prod(node.logical_outputs[0].shape)
+                r_b, w_b = float(t_elems * (FP32_BYTES + idx_bytes)), float(t_elems * FP32_BYTES)
+                rw = build_resource_work(
+                    aiv_ops=float(t_elems * SHARDED_GATHER_VECTOR_OPS),
+                    mte2_aiv_bytes=r_b, write_bytes=w_b, hbm_read_bytes=r_b, hbm_write_bytes=w_b,
+                )
+            elif stem.startswith("candidate_merge"):
+                geom = node.execution.kernels.value.candidate_merge.value
+                m_r, m_w, m_v = geom.work()
+                rw = build_resource_work(
+                    aiv_ops=float(m_v), mte2_aiv_bytes=float(m_r), write_bytes=float(m_w),
+                    hbm_read_bytes=float(m_r), hbm_write_bytes=float(m_w),
+                )
+            if rw is not None:
+                node = replace(
+                    node,
+                    execution=replace(node.execution, lowering=replace(node.execution.lowering, resource_work=Slot.of(rw))),
+                )
+        elif node.op_id in sharding_patches:
+            p_dep, s_extra = sharding_patches[node.op_id]
+            node = replace(
+                node,
+                data_deps=(p_dep,),
+                sharding=replace(
+                    node.sharding, comm_group_size=s_extra.comm_group_size,
+                    dcp_degree=s_extra.dcp_degree, wire_bytes=s_extra.wire_bytes,
+                ),
+            )
+        emitted.append(node)
+    return tuple(emitted), updated_topk, last_merge

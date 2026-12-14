@@ -19,7 +19,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -36,6 +36,8 @@ from mindie_agent.sim.ir.bindings import (
     PortName,
     parse_dtype_code,
 )
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     ControlEdgeRecord,
     OpPortContract,
@@ -43,51 +45,33 @@ from mindie_agent.sim.ir.op_contracts import (
     PortBindingRecord,
 )
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
+from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+)
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 if TYPE_CHECKING:
-    from .lowering import Builder
+    from .lowering import BuilderCoordinates
 
 
 _DTYPE_CANONICAL = {
-    "float32": "fp32",
-    "bfloat16": "bf16",
-    "float16": "fp16",
-    "hif8": "hifloat8",
-    "e8m0": "fp8_e8m0",
-    "mx_fp8": "mxfp8",
-    "mxfp8_e4m3": "mxfp8",
-    "mx_fp4": "mxfp4",
-    "mxfp4_e2m1": "mxfp4",
+    "float32": "fp32", "bfloat16": "bf16", "float16": "fp16", "hif8": "hifloat8",
+    "e8m0": "fp8_e8m0", "mx_fp8": "mxfp8", "mxfp8_e4m3": "mxfp8", "mx_fp4": "mxfp4", "mxfp4_e2m1": "mxfp4",
 }
 _INT_RANK = {
-    "int4": (True, 4),
-    "w4a8": (True, 4),
-    "int8": (True, 8),
-    "w8a8": (True, 8),
-    "uint8": (False, 8),
-    "int32": (True, 32),
-    "int64": (True, 64),
+    "int4": (True, 4), "w4a8": (True, 4), "int8": (True, 8), "w8a8": (True, 8),
+    "uint8": (False, 8), "int32": (True, 32), "int64": (True, 64),
 }
 _INT_BY_SIGNED_WIDTH = {4: "int4", 8: "int8", 32: "int32", 64: "int64"}
 _NON_PROMOTING_DTYPES = frozenset({
-    "fp4", "fp4_e2m1", "mxfp4",
-    "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_e8m0", "hifloat8", "mxfp8",
+    "fp4", "fp4_e2m1", "mxfp4", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_e8m0", "hifloat8", "mxfp8",
 })
-_FLOAT_BITS = {
-    "fp16": (5, 10),
-    "bf16": (8, 7),
-    "fp32": (8, 23),
-}
-_STANDARD_FLOATS = (
-    ("fp16", _FLOAT_BITS["fp16"]),
-    ("bf16", _FLOAT_BITS["bf16"]),
-    ("fp32", _FLOAT_BITS["fp32"]),
-)
+_FLOAT_BITS = {"fp16": (5, 10), "bf16": (8, 7), "fp32": (8, 23)}
+_STANDARD_FLOATS = (("fp16", _FLOAT_BITS["fp16"]), ("bf16", _FLOAT_BITS["bf16"]), ("fp32", _FLOAT_BITS["fp32"]))
 _SIGNED_INT_FOR_MIXED_UINT8 = 32
 
 
@@ -97,12 +81,12 @@ def affine_index(layout: TensorLayout, dtype: str) -> BitAffineIndexMap:
                              tuple(stride * width for stride in layout.strides), width)
 
 
-def affine_result(op: OpSpec, realization: AffinePortRealization) -> OpSpec:
-    """Publish the result of the port transfer as a zero-kernel value."""
+def affine_result(node: LogicalOpNode, realization: AffinePortRealization) -> LogicalOpNode:
+    """Publish one zero-kernel affine port transfer on a pure SSA ``LogicalOpNode``."""
     return replace(
-        op, family="view", layout="ND", vector_ops=0, hbm_bytes=0, mte2_bytes=0, mte3_bytes=0,
-        ports=replace(op.ports, source_layout=EMPTY_SLOT, materialized=Slot.of(False),
-                      affine_realizations=(realization,)),
+        node, semantic_kind="view", logical_attrs=replace(node.logical_attrs, view=EMPTY_SLOT),
+        execution=replace(node.execution, lowering=replace(node.execution.lowering, resource_work=EMPTY_SLOT)),
+        ports=replace(node.ports, source_layout=EMPTY_SLOT, materialized=Slot.of(False), affine_realizations=(realization,)),
     )
 
 
@@ -154,9 +138,172 @@ def _promote_dtypes(dtypes: tuple[str, ...]) -> str:
     return "bool"
 
 
-class TensorLowering:
-    def __init__(self, builder: Builder, contracts: Mapping[str, Mapping[str, str]] | None = None) -> None:
-        self.builder = builder
+def _realize_unary_logical(
+    node: LogicalOpNode, source: TensorValue, destination: TensorValue | None, *,
+    materialize_as_strided: bool, producer_nodes: Sequence[LogicalOpNode],
+    write_versions: dict[tuple[str, str], tuple[str, int]],
+) -> tuple[LogicalOpNode, tuple[LogicalOpNode, ...]]:
+    producer = next((item for item in reversed(producer_nodes) if item.op_id == source.producer), None)
+    if producer is None:
+        return node, ()
+    outputs = produced_values_logical(producer)
+    port = next((v for v in outputs if str(v["output"]) == str(source.output)), outputs[0] if source.output == 0 and outputs else None)
+    if port is None or "layout" not in port or not source.layout.elements:
+        return node, ()
+    parent, dense = port["layout"], TensorLayout.contiguous(source.layout.storage_shape)
+    if tuple(parent["shape"]) != dense.shape or tuple(parent["strides"]) != dense.strides or parent["offset"] != 0:
+        return node, ()
+    if not producer.ports.tensor_outputs and producer.ports.output_layout.present:
+        ol = producer.ports.output_layout.value
+        if (ol.strides and ol.strides != dense.strides) or ol.offset != 0:
+            return node, ()
+    op_dtype = node_primary_dtype(node).value
+    if _canonical_dtype(source.dtype) != _canonical_dtype(port["dtype"]) or (
+        _canonical_dtype(source.dtype) != _canonical_dtype(op_dtype) and (destination is not None or not source.layout.is_contiguous)
+    ):
+        return node, ()
+    source_port = str(port["output"])
+    node = replace(node, ports=replace(
+        node.ports, source_output=Slot.of(PortName(source_port)),
+        input_bindings=Slot.of((PortBindingRecord(NodeId(source.producer), PortName(source_port)),)),
+    ))
+    if destination is not None and not destination.producer and node.ports.published_call_output.present:
+        output, = node.ports.tensor_outputs
+        return replace(node, ports=replace(node.ports, tensor_outputs=(replace(output, data_version=Slot.of(destination.state_version.value_or(0) + 1)),))), ()
+    realization = AffinePortRealization(
+        source_port, Slot.of(affine_index(source.layout, source.dtype)),
+        required_dtype=_port_dtype(port["dtype"]) if _canonical_dtype(source.dtype) == _canonical_dtype(op_dtype) else _port_dtype(op_dtype),
+        intent="dense_copy", materialize_as_strided=materialize_as_strided,
+    )
+    if destination is None:
+        return affine_result(node, realization), ()
+    if destination.producer == source.producer:
+        return node, ()
+    prior = write_versions.get((destination.producer, str(destination.output)))
+    previous, version = prior if prior is not None else ("", destination.state_version.value_or(0))
+    target_id, target_port = node.op_id + ".destination", PortName("destination")
+    target_layout = TensorLayout.contiguous(destination.layout.storage_shape or destination.layout.shape)
+    target = TensorGeometry(
+        target_port, Slot.of(destination.dtype), Slot.of(target_layout.shape),
+        Slot.of(_layout_declaration(target_layout)), data_version=Slot.of(version),
+    )
+    destination_deps = (destination.producer,) if destination.producer else ()
+    destination_ports = OpPortContract(
+        source_output=Slot.of(PortName(str(destination.output) if destination.output != 0 else "output")) if destination_deps else EMPTY_SLOT,
+        control_edges=Slot.of((ControlEdgeRecord(NodeId(previous)),)) if previous else EMPTY_SLOT,
+        tensor_outputs=(target,), materialized=Slot.of(False),
+    )
+    target_bytes = round(target_layout.elements * dtype_bytes(destination.dtype))
+    target_node = replace(
+        node, op_id=target_id, semantic_kind="view" if destination_deps else "barrier",
+        data_deps=(*destination_deps, previous) if previous else destination_deps,
+        control_deps=(previous,) if previous else (),
+        logical_outputs=(TensorSpec(target_port.value, target_layout.shape, destination.dtype, target_bytes),),
+        ports=destination_ports,
+        execution=replace(node.execution, lowering=replace(
+            node.execution.lowering, implementation=Slot.of("caller_output_storage"), resource_work=EMPTY_SLOT,
+        )),
+    )
+    if destination.producer:
+        write_versions[destination.producer, str(destination.output)] = node.op_id, version + 1
+    output, = node.ports.tensor_outputs
+    node = replace(
+        node, data_deps=(source.producer, target_id), control_deps=(target_id,),
+        ports=replace(
+            node.ports, control_edges=Slot.of((ControlEdgeRecord(NodeId(target_id)),)),
+            tensor_outputs=(replace(output, data_version=Slot.of(version + 1)),),
+        ),
+    )
+    realized = affine_result(node, replace(
+        realization, intent="view_write", destination=Slot.of(affine_index(destination.layout, destination.dtype)),
+        write_target=Slot.of(AffinePortReference(target_id, target_port.value, Slot.of(version))),
+    ))
+    return realized, (target_node,)
+
+
+def _build_materialization_logical(
+    *, prefix: str, common: BuilderCoordinates, name: str, values: tuple[TensorValue, ...],
+    shape: tuple[int, ...], read: float, write: float, vector: float, dtype: DTypeCode,
+    reason: str, target_layout: TensorLayout, destination: TensorValue | None = None,
+    materialize_as_strided: bool = False, producer_nodes: Sequence[LogicalOpNode] = (),
+    write_versions: dict[tuple[str, str], tuple[str, int]],
+) -> tuple[LogicalOpNode, tuple[LogicalOpNode, ...], op_enums.MaterializationReason]:
+    target, source = _layout_declaration(target_layout), values[0]
+    operands = values if destination is None else (*values, destination)
+    deps = tuple({value.producer: None for value in operands if value.producer})
+    output = PortName(str(destination.output)) if destination is not None else PortName("0")
+    caller_port = output.value.removeprefix("caller:") if output.value.startswith("caller:") else ""
+    match reason:
+        case ("caller_owned_output" | "concatenate" | "split_qkv_native_output" | "pad" | "alignment"
+              | "layout_conversion" | "materialize" | "clone" | "token_slice" | "group_list"
+              | "physical_padding" | "fla_BSN_to_BNS"):
+            materialization: op_enums.MaterializationReason = reason
+        case _:
+            materialization = "layout_conversion"
+    ports = OpPortContract(
+        source_layout=Slot.of(_layout_declaration(source.layout)) if len(values) == 1 else EMPTY_SLOT,
+        target_layout=Slot.of(target),
+        source_output=Slot.of(PortName(str(source.output))) if len(values) == 1 else EMPTY_SLOT,
+        input_bindings=Slot.of(tuple(PortBindingRecord(NodeId(v.producer), PortName(str(v.output))) for v in values if v.producer)),
+        source_views=tuple(_tensor_geometry(v) for v in values),
+        tensor_outputs=(TensorGeometry(
+            output, dtype=Slot.of(dtype), shape=Slot.of(shape), layout=Slot.of(target),
+            producer=Slot.of(NodeId(destination.producer)) if destination is not None and destination.producer else EMPTY_SLOT,
+        ),),
+        materialization_reason=Slot.of(materialization),
+        published_call_output=Slot.of(PortName(caller_port)) if caller_port else EMPTY_SLOT,
+    )
+    quant = OpQuantContract(
+        input_format=Slot.of(op_enums.parse_numeric_format(_canonical_dtype(source.dtype))) if len(values) == 1 else EMPTY_SLOT,
+        output_format=Slot.of(op_enums.parse_numeric_format(_canonical_dtype(dtype))),
+    )
+    match common["phase"]:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            ssa_role: LogicalRole = common["phase"]
+        case "draft_prefill":
+            ssa_role = "draft"
+        case "denoise_step":
+            ssa_role = "denoise"
+        case "primitive":
+            ssa_role = "decode"
+        case other:
+            raise ModelingError(f"unsupported_ssa_logical_role:{other}")
+    rw_terms = ResourceWorkTerms(
+        aiv_ops=float(vector), mte2_aiv_bytes=float(read), mte3_bytes=float(write),
+        hbm_read_bytes=float(read), hbm_write_bytes=float(write),
+    )
+    node = LogicalOpNode(
+        op_id=f"{prefix}.{name}", semantic_kind="tensor_copy", layer_idx=common["layer"],
+        role=ssa_role, logical_inputs=(),
+        logical_outputs=(TensorSpec(output.value, shape, dtype, round(target_layout.elements * dtype_bytes(dtype))),),
+        data_deps=deps, control_deps=(), quant_role="tensor_copy", ports=ports, quant=quant,
+        execution=replace(EMPTY_OP_EXECUTION_CONTRACT, lowering=replace(
+            EMPTY_OP_EXECUTION_CONTRACT.lowering, implementation=Slot.of(name), resource_work=Slot.of(rw_terms),
+        )),
+        stage=common["stage"], requests=common["requests"],
+    )
+    aux_nodes: tuple[LogicalOpNode, ...] = ()
+    if (len(values) == 1 and source.producer
+            and (materialize_as_strided or len(source.layout.shape) == len(source.layout.storage_shape))
+            and target_layout.shape == source.layout.shape):
+        node, aux_nodes = _realize_unary_logical(
+            node, source, destination, materialize_as_strided=materialize_as_strided,
+            producer_nodes=producer_nodes, write_versions=write_versions,
+        )
+    return node, aux_nodes, materialization
+
+
+class LogicalTensorLowering:
+    """Pure SSA tensor view and materialization emitter directly onto ``list[LogicalOpNode]``."""
+
+    def __init__(
+        self, nodes: list[LogicalOpNode], *, prefix: str, common: BuilderCoordinates,
+        activation_dtype: str, contracts: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> None:
+        self.nodes = nodes
+        self.prefix = prefix
+        self.common = common
+        self.activation_dtype = activation_dtype
         self.contracts = contracts or {}
         self.copies: dict[tuple[TensorValue, DTypeCode], TensorValue] = {}
         self.write_versions: dict[tuple[str, str], tuple[str, int]] = {}
@@ -165,7 +312,7 @@ class TensorLowering:
         self, producer: str, shape: Iterable[int], dtype: str | DTypeCode | None = None, *, output: str | int = 0,
     ) -> TensorValue:
         return TensorValue(
-            producer, _port_dtype(dtype if dtype is not None else self.builder.model.activation_dtype),
+            producer, _port_dtype(dtype if dtype is not None else self.activation_dtype),
             TensorLayout.contiguous(shape), output,
         )
 
@@ -203,7 +350,10 @@ class TensorLowering:
         return result
 
     def require(self, value: TensorValue, consumer: str, argument: str, *, name: str) -> TensorValue:
-        contract = self.contracts.get(consumer, {}).get(argument, "strided")
+        contract = (
+            self.contracts[consumer][argument]
+            if consumer in self.contracts and argument in self.contracts[consumer] else "strided"
+        )
         if contract == "strided" or contract == "contiguous" and value.layout.is_contiguous:
             return value
         if contract != "contiguous":
@@ -220,7 +370,7 @@ class TensorLowering:
             dtype=destination.dtype, reason="caller_owned_output", target_layout=destination.layout,
             destination=destination,
         )
-        result = self.builder.ops[-1]
+        result = self.nodes[-1]
         version = result.ports.tensor_outputs[0].data_version
         return replace(destination, producer=producer,
                        state_version=Slot.of(version.value) if version.present and isinstance(version.value, int)
@@ -250,130 +400,16 @@ class TensorLowering:
         target_layout: TensorLayout, destination: TensorValue | None = None,
         materialize_as_strided: bool = False,
     ) -> str:
-        target = _layout_declaration(target_layout)
-        operands = values if destination is None else (*values, destination)
-        deps = tuple({value.producer: None for value in operands if value.producer})
-        source = values[0]
-        output = PortName(str(destination.output)) if destination is not None else PortName("0")
-        caller_port = output.value.removeprefix("caller:") if output.value.startswith("caller:") else ""
-        match reason:
-            case ("caller_owned_output" | "concatenate" | "split_qkv_native_output" | "pad"
-                  | "alignment" | "layout_conversion" | "materialize" | "clone" | "token_slice"
-                  | "group_list" | "physical_padding" | "fla_BSN_to_BNS"):
-                materialization: op_enums.MaterializationReason = reason
-            case _:
-                materialization = "layout_conversion"
-        ports = OpPortContract(
-            source_layout=Slot.of(_layout_declaration(source.layout)) if len(values) == 1 else EMPTY_SLOT,
-            target_layout=Slot.of(target),
-            source_output=Slot.of(PortName(str(source.output))) if len(values) == 1 else EMPTY_SLOT,
-            input_bindings=Slot.of(tuple(
-                PortBindingRecord(NodeId(value.producer), PortName(str(value.output)))
-                for value in values if value.producer
-            )),
-            source_views=tuple(_tensor_geometry(value) for value in values),
-            tensor_outputs=(TensorGeometry(
-                output, dtype=Slot.of(dtype), shape=Slot.of(shape), layout=Slot.of(target),
-                producer=Slot.of(NodeId(destination.producer)) if destination is not None and destination.producer else EMPTY_SLOT,
-            ),),
-            materialization_reason=Slot.of(materialization),
-            published_call_output=Slot.of(PortName(caller_port)) if caller_port else EMPTY_SLOT,
+        node, aux_nodes, _ = _build_materialization_logical(
+            prefix=self.prefix, common=self.common, name=name, values=values, shape=shape,
+            read=read, write=write, vector=vector, dtype=dtype, reason=reason,
+            target_layout=target_layout, destination=destination,
+            materialize_as_strided=materialize_as_strided, producer_nodes=self.nodes,
+            write_versions=self.write_versions,
         )
-        op = OpSpec(
-            precision_abi=EMPTY_SLOT,
-            op_id=self.builder.prefix + "." + name, deps=deps, recipe=name, family="tensor_copy",
-            semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-            vector_ops=vector, hbm_bytes=read + write, mte2_bytes=read, mte3_bytes=write,
-            dtype=dtype.value, ports=ports, quant=OpQuantContract(
-                input_format=Slot.of(op_enums.parse_numeric_format(_canonical_dtype(source.dtype)))
-                if len(values) == 1 else EMPTY_SLOT,
-                output_format=Slot.of(op_enums.parse_numeric_format(_canonical_dtype(dtype))),
-            ),
-            notes=(reason,) if reason != materialization else (),
-            **self.builder.common,
-        )
-        if (len(values) == 1 and source.producer
-                and (materialize_as_strided or len(source.layout.shape) == len(source.layout.storage_shape))
-                and target_layout.shape == source.layout.shape):
-            op = self._realize_unary(op, source, destination, materialize_as_strided=materialize_as_strided)
-        return self.builder.add(op)
-
-    def _realize_unary(
-        self, op: OpSpec, source: TensorValue, destination: TensorValue | None, *, materialize_as_strided: bool,
-    ) -> OpSpec:
-        producer = next((item for item in reversed(self.builder.ops) if item.op_id == source.producer), None)
-        if producer is None:
-            return op
-        outputs = produced_values(producer)
-        port = next((value for value in outputs if str(value["output"]) == str(source.output)),
-                    outputs[0] if source.output == 0 and outputs else None)
-        if port is None or "layout" not in port or not source.layout.elements:
-            return op
-        parent = port["layout"]
-        dense = TensorLayout.contiguous(source.layout.storage_shape)
-        if (tuple(parent["shape"]) != dense.shape or tuple(parent["strides"]) != dense.strides
-                or parent["offset"] != 0):
-            return op
-        if _canonical_dtype(source.dtype) != _canonical_dtype(port["dtype"]):
-            return op
-        if _canonical_dtype(source.dtype) != _canonical_dtype(op.dtype) and (
-            destination is not None or not source.layout.is_contiguous
-        ):
-            return op
-        source_port = str(port["output"])
-        op = op.with_ports(replace(
-            op.ports, source_output=Slot.of(PortName(source_port)),
-            input_bindings=Slot.of((PortBindingRecord(NodeId(source.producer), PortName(source_port)),)),
-        ))
-        if destination is not None and not destination.producer and op.ports.published_call_output.present:
-            output, = op.ports.tensor_outputs
-            version = destination.state_version.value_or(0) + 1
-            return op.with_ports(replace(
-                op.ports, tensor_outputs=(replace(output, data_version=Slot.of(version)),),
-            ))
-        realization = AffinePortRealization(
-            source_port, Slot.of(affine_index(source.layout, source.dtype)),
-            required_dtype=_port_dtype(port["dtype"]) if _canonical_dtype(source.dtype) == _canonical_dtype(op.dtype) else _port_dtype(op.dtype),
-            intent="dense_copy",
-            materialize_as_strided=materialize_as_strided,
-        )
-        if destination is None:
-            return affine_result(op, realization)
-        if destination.producer == source.producer:
-            return op
-        prior = self.write_versions.get((destination.producer, str(destination.output)))
-        previous, version = prior if prior is not None else ("", destination.state_version.value_or(0))
-        target_id = op.op_id + ".destination"
-        target_port = PortName("destination")
-        target_layout = TensorLayout.contiguous(destination.layout.storage_shape or destination.layout.shape)
-        target = TensorGeometry(
-            target_port, Slot.of(destination.dtype),
-            Slot.of(target_layout.shape), Slot.of(_layout_declaration(target_layout)), data_version=Slot.of(version),
-        )
-        destination_deps = (destination.producer,) if destination.producer else ()
-        destination_ports = OpPortContract(
-            source_output=Slot.of(PortName(str(destination.output) if destination.output != 0 else "output"))
-            if destination_deps else EMPTY_SLOT,
-            control_edges=Slot.of((ControlEdgeRecord(NodeId(previous)),)) if previous else EMPTY_SLOT,
-            tensor_outputs=(target,), materialized=Slot.of(False),
-        )
-        self.builder.add(replace(
-            op, op_id=target_id, family="view" if destination_deps else "barrier", recipe="caller_output_storage",
-            deps=(*destination_deps, previous) if previous else destination_deps,
-            local_shape=target_layout.shape, ports=destination_ports,
-            hbm_bytes=0, mte2_bytes=0, mte3_bytes=0, vector_ops=0,
-        ))
-        if destination.producer:
-            self.write_versions[destination.producer, str(destination.output)] = op.op_id, version + 1
-        output, = op.ports.tensor_outputs
-        op = replace(op, deps=(source.producer, target_id), ports=replace(
-            op.ports, control_edges=Slot.of((ControlEdgeRecord(NodeId(target_id)),)),
-            tensor_outputs=(replace(output, data_version=Slot.of(version + 1)),),
-        ))
-        return affine_result(op, replace(
-            realization, intent="view_write", destination=Slot.of(affine_index(destination.layout, destination.dtype)),
-            write_target=Slot.of(AffinePortReference(target_id, target_port.value, Slot.of(version))),
-        ))
+        self.nodes.extend(aux_nodes)
+        self.nodes.append(node)
+        return node.op_id
 
     def reshape(self, value: TensorValue, shape: Iterable[int], *, name: str) -> TensorValue:
         view = value.layout.reshape_view(shape)
@@ -384,30 +420,19 @@ class TensorLowering:
 
 
 def _layout_declaration(layout: TensorLayout) -> TensorLayoutDeclaration:
-    return TensorLayoutDeclaration(
-        shape=Slot.of(layout.shape), strides=layout.strides, offset=layout.offset,
-        storage_shape=Slot.of(layout.storage_shape),
-    )
+    return TensorLayoutDeclaration(shape=Slot.of(layout.shape), strides=layout.strides, offset=layout.offset, storage_shape=Slot.of(layout.storage_shape))
 
 
 def _port_dtype(dtype: str | DTypeCode) -> DTypeCode:
     if isinstance(dtype, DTypeCode):
         return dtype
     canonical = _canonical_dtype(dtype)
-    match canonical:
-        case "w8a8":
-            return DTypeCode.INT8
-        case "w4a8":
-            return DTypeCode.INT4
-        case _:
-            return parse_dtype_code(canonical)
+    return DTypeCode.INT8 if canonical == "w8a8" else (DTypeCode.INT4 if canonical == "w4a8" else parse_dtype_code(canonical))
 
 
 def _tensor_geometry(value: TensorValue) -> TensorGeometry:
     port = PortName(str(value.output))
     return TensorGeometry(
-        port, dtype=Slot.of(value.dtype),
-        shape=Slot.of(value.layout.shape), layout=Slot.of(_layout_declaration(value.layout)),
-        producer=Slot.of(NodeId(value.producer)) if value.producer else EMPTY_SLOT,
-        producer_port=Slot.of(port),
+        port, dtype=Slot.of(value.dtype), shape=Slot.of(value.layout.shape), layout=Slot.of(_layout_declaration(value.layout)),
+        producer=Slot.of(NodeId(value.producer)) if value.producer else EMPTY_SLOT, producer_port=Slot.of(port),
     )

@@ -30,10 +30,10 @@ from mindie_agent.sim.prediction.frontend.mla_view_geometry import (
     _window_unique_rows,
     stack_compressor_kind,
 )
-from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.model_types import cache_region_spec_to_legacy_dict
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.ir.total_values import JsonValue
+    from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
@@ -147,7 +147,10 @@ def attention_tensor_view(
     if (plan.mla_variant == "latent_mqa" and plan.cache_kind == "window_compressed"
             and plan.head_dim == plan.qk_nope_head_dim + plan.qk_rope_head_dim):
         query = (view.q_len, heads, plan.head_dim)
-        regions = declared_field(model.metadata, "cache_representations").value_or({})
+        regions: JsonObject = {
+            spec.region_key: cache_region_spec_to_legacy_dict(spec)
+            for spec in model.cache_policy.cache_representations
+        }
         # The compressor variant and the hardware generation, not a model name,
         # select the native sparse-MLA operator family.
         compressor_kind = stack_compressor_kind(model, plan)

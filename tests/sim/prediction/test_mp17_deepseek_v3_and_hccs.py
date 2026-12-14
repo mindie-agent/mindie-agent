@@ -28,7 +28,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     SparseIndexerKernelSpec,
 )
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, implicit_weight_scale_demand
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
     _resolve_automatic_mla_preprocess_mode,
 )
@@ -37,7 +37,11 @@ from mindie_agent.sim.prediction.operators.matrix.dense_leaf import DenseMatrixL
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_host_v2 import source_dispatch
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.case import (
+    RuntimeExecutionOverrides,
+    RuntimeStackContext,
+    Software,
+)
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from tests.profiler.live_npu_bench_support import require_live_npu
@@ -55,7 +59,10 @@ def test_a3_static_mla_preprocess_selects_mlapo():
         "admission_mode": _PROBE, "layers": 1, "quant": "w8a8", "tp": 8, "ep": 1,
     })
     plan = case.model.layer_plans[0]
-    runtime = Software(metadata=(("arch_family", "A3"), ("enable_mlapo", True)))
+    runtime = Software(
+        stack_context=RuntimeStackContext(target_arch="A3"),
+        execution_overrides=RuntimeExecutionOverrides(enable_mlapo=Slot.of(True)),
+    )
     registry = resolve_abi_registry()
     (preprocess,) = registry.lookup("MlaPreprocess", "A3")
     (norm,) = registry.lookup("AddRmsNormBias", "A3")
@@ -127,14 +134,28 @@ def test_a3_switched_hccs_small_allreduce_pulls_every_rank():
     assert {term.counter_id: term.amount for term in stages["exchange.0"].deliveries} == {
         "hccl_tx_bytes": peers * payload, "hccl_rx_bytes": peers * payload,
     }
-    endpoint_rate = op.hccl_group.value.effective_rank_peak_gbps * tier.service_bw_gbps / tier.physical_peak_gbps
-    hop = tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us
-    assert stages["exchange.0"].latency_ms * 1000 >= peers * payload / (endpoint_rate * 1000) + hop
-    collective_rate = hw.primitive_band("P18_hccl_collective_band", "link_bytes_per_s").value
-    direct_rate = hw.primitive_band("P19_direct_peer_window", "peer_bytes_per_s").value
-    assert stages["exchange.0"].latency_ms * 1000 == pytest.approx(peers * payload * 1e6 / collective_rate + hop)
-    assert stages["exchange.0"].latency_ms * 1000 > peers * payload * 1e6 / direct_rate + hop
-    assert leaf.total_work.total_aiv_ops == peers * payload // 2
+    exchange, reduce = stages["exchange.0"], stages["reduce.0"]
+    assert exchange.coupled
+    assert exchange.latency_ms * 1000 == pytest.approx(tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us)
+    # A switched port is shared by all peers. Sealed P18 AIV collective
+    # observations cap the switched cut below nominal tier service bandwidth.
+    from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
+        bind_collective_service,
+        resolve_fabric_route,
+    )
+
+    bound = bind_collective_service(hw, resolve_fabric_route(hw, op.hccl_group.value, local_die=0), "aiv", "allreduce")
+    assert bound.endpoint_service_gbps < tier.service_bw_gbps
+    cap = next(c.max_rate for c in exchange.caps if c.pipe == "hccl")
+    assert cap == pytest.approx(bound.endpoint_service_gbps * 1e6)
+    assert {w.pipe: w.amount for w in exchange.work.extended} == {
+        "hccl_tx": peers * payload, "hccl_rx": peers * payload,
+    }
+    assert not leaf.total_work.total_aiv_ops
+    assert {d.counter_id: d.amount for d in reduce.deliveries} == {"hccl_reduce_elements": peers * payload // 2}
+    assert reduce.work.hbm_write_bytes == peers * payload
+    atomic = hw.primitive_band("P04_mte3_store", "atomic_rmw_bytes_per_s").value
+    assert next(c.max_rate for c in reduce.caps if c.pipe == "hbm_w") == atomic / 1000
 
 
 def test_a5_transpose_batchmatmul_reads_activation_and_implicit_weight_scales():

@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
@@ -26,6 +27,7 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import NodeId
 from mindie_agent.sim.ir.leaf_specs import grouped_cache_conversion_work
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import CacheRepresentation
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -33,10 +35,15 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     FragmentSemantics,
 )
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.frontend.mla_head_builders import build_resource_work
 from mindie_agent.sim.prediction.operators.mla_prolog.leaf import ABI_V3_NZ, ABI_V4_NZ
 from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import (
     HOST_ADAPTER_REPOSITORY,
     HOST_ADAPTER_SOURCE,
+)
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    SsaBridgePhase,
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
@@ -57,12 +64,10 @@ from mindie_agent.sim.schema.subgraphs import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-    from typing import NotRequired, Protocol, TypedDict
+    from typing import NotRequired, TypedDict
 
     from mindie_agent.sim.ir.total_values import JsonValue
-    from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
+    from mindie_agent.sim.schema.model_types import LayerPlan
 
     _PackedSource = dict[str, str | dict[str, str]]
 
@@ -93,17 +98,6 @@ if TYPE_CHECKING:
         query_groups: int
         query_format: str
         query_group_size: int
-
-    class _PackedStoreBuilder(Protocol):
-        ops: list[OpSpec]
-
-        @property
-        def quant(self) -> QuantSpec | None: ...
-
-        def work(
-            self, name: str, deps: Iterable[str], shape: tuple[int, ...], /, *,
-            family: str, dtype: str, read: float, write: float, vector: float,
-        ) -> str: ...
 
     class _PackedDeclaration(TypedDict):
         latent_rank: int
@@ -352,49 +346,95 @@ def packed_contract(
     )
 
 
-def store(
-    builder: _PackedStoreBuilder, name: str, deps: Iterable[str], rows: int, plan: LayerPlan,
-    query_format: str = INT8_QUERY_FORMAT, *, cache_dtype: str | None = None,
-) -> str:
-    resolved_cache_dtype = (
-        cache_dtype if cache_dtype is not None
-        else builder.quant.kv_dtype if builder.quant is not None else None
+def _logical_role(phase: SsaBridgePhase) -> LogicalRole:
+    if phase == "draft_prefill":
+        return "draft"
+    if phase == "denoise_step":
+        return "denoise"
+    return phase
+
+
+def store_logical(
+    *,
+    prefix: str,
+    name: str,
+    deps: Sequence[str],
+    rows: int,
+    plan: LayerPlan,
+    stage: int = 0,
+    layer: int = 0,
+    requests: tuple[str, ...] = (),
+    phase: SsaBridgePhase = "decode",
+    query_format: str = INT8_QUERY_FORMAT,
+    cache_dtype: str | None = None,
+) -> LogicalOpNode:
+    """Emit the packed MLA KV-cache store strictly as a pure SSA ``LogicalOpNode``."""
+    cache = view(
+        plan.kv_lora_rank, plan.qk_rope_head_dim,
+        query_format=query_format, cache_dtype=cache_dtype,
     )
+    if type(rows) is not int or isinstance(rows, bool) or rows < 0:
+        raise ModelingError('mla_prolog_packed_requires_nonnegative_rows')
+    latent_dt = DTypeCode(cache['latent_dtype'])
+    packed_cache = CacheRepresentation(
+        region=name,
+        dtype=latent_dt,
+        scale_dtype=Slot.of(DTypeCode(cache['scale_dtype'])),
+        suffix_dtype=Slot.of(DTypeCode(cache['rope_dtype'])),
+        group_size=Slot.of(cache['group_size']),
+        suffix_elements=Slot.of(plan.qk_rope_head_dim),
+        row_bytes=Slot.of(cache['row_bytes']),
+        layout=Slot.of(op_enums.parse_tensor_layout(cache['layout'])),
+    )
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase),
+        stage=stage, requests=requests,
+    )
+    x_val = ssa.input("x", (rows, cache['row_bytes']), latent_dt)
+    ssa.cache_store(
+        x_val,
+        kind="cache_store",
+        cache_format=Slot.of(packed_cache),
+        cache_kind=Slot.of("mla"),
+        row_bytes=Slot.of(cache['row_bytes']),
+        output_dtype=Slot.of(latent_dt),
+        name=name,
+    )
+    (node,) = ssa.emit_logical_nodes(stage=stage, requests=requests, phase=phase)
     spec = _packed_plan(
-        plan=plan, rows=rows, query_format=query_format, cache_dtype=resolved_cache_dtype,
+        plan=plan, rows=rows, query_format=query_format, cache_dtype=cache_dtype,
     )
-    cache = spec['cache']
-    result = builder.work(
-        name, deps, (rows, cache['row_bytes']), family='cache_store', dtype=cache['latent_dtype'],
-        read=spec['read'], write=spec['write'], vector=spec['vector'],
+    rw = build_resource_work(
+        aiv_ops=float(spec['vector']),
+        mte2_aiv_bytes=float(spec['read']),
+        write_bytes=float(spec['write']),
+        hbm_read_bytes=max(0.0, float(spec['hbm']) - float(spec['write'])),
+        hbm_write_bytes=float(spec['write']),
     )
-    op = builder.ops[-1]
-    op = replace(
-        op,
-        quant=replace(op.quant, input_dtype=Slot.of(DTypeCode.BF16)),
-    )
-    builder.ops[-1] = op.with_execution(replace(
-        op.execution,
-        attention=replace(
-            op.execution.attention,
-            cache_kind=Slot.of("mla"),
-            cache_visible=Slot.of(True),
-            packed_cache=Slot.of(CacheRepresentation(
-                region=name,
-                dtype=DTypeCode(cache['latent_dtype']),
-                scale_dtype=Slot.of(DTypeCode(cache['scale_dtype'])),
-                suffix_dtype=Slot.of(DTypeCode(cache['rope_dtype'])),
-                group_size=Slot.of(cache['group_size']),
-                suffix_elements=Slot.of(plan.qk_rope_head_dim),
-                row_bytes=Slot.of(cache['row_bytes']),
-                layout=Slot.of(op_enums.parse_tensor_layout(cache['layout'])),
-            )),
-            cache_producer=Slot.of(NodeId('analytic_tile128_quantization_and_packed_scatter')),
+    return replace(
+        node,
+        data_deps=tuple(deps),
+        quant=replace(node.quant, input_dtype=Slot.of(DTypeCode.BF16)),
+        execution=replace(
+            node.execution,
+            attention=replace(
+                node.execution.attention,
+                cache_kind=Slot.of("mla"),
+                cache_visible=Slot.of(True),
+                packed_cache=Slot.of(packed_cache),
+                cache_producer=Slot.of(NodeId('analytic_tile128_quantization_and_packed_scatter')),
+            ),
+            moe=replace(node.execution.moe, shared_owner=Slot.of(False)),
+            lowering=replace(
+                node.execution.lowering,
+                source=Slot.of(_PACKED_SOURCE),
+                resource_work=Slot.of(rw),
+            ),
         ),
-        moe=replace(op.execution.moe, shared_owner=Slot.of(False)),
-        lowering=replace(op.execution.lowering, source=Slot.of(_PACKED_SOURCE)),
-    ))
-    return result
+    )
+
+
+_store_logical = store_logical
 
 
 def validate_view(declaration: _PackedDeclaration) -> None:

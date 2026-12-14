@@ -245,3 +245,5 @@ def test_idle_dp_rank_auto_step_reports_zero_complete_forwards(tmp_path):
     assert report["complete_forward_count"] == 0
     assert report["unsliceable_reason"] == "no_complete_layer"
     assert report["window_provenance"]["selection_basis"] == "no_complete_layer"
+    assert report["degraded"] is True
+    assert any(item["code"] == "no_complete_layer" for item in report["degradation_reasons"])

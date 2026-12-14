@@ -55,7 +55,6 @@ from mindie_agent.sim.prediction.sharding.routing import (
     select_realization,
 )
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.stack import ManifestBinding
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
@@ -180,11 +179,18 @@ def _cursor_oracle(geometry, experts, top_k):
     )
 
 
+def _row_assignment_ledger(row):
+    if row.logical_op.present and row.logical_op.value.execution.moe.assignment_ledger.present:
+        return row.logical_op.value.execution.moe.assignment_ledger.value
+    return None
+
+
 def _physical_routing(evaluation):
     assert isinstance(evaluation, OriginStepEvaluation)
     return tuple(
-        (row, row.op_spec.value.execution.moe.assignment_ledger.value)
-        for row in evaluation.operators if row.op_spec.present and row.op_spec.value.execution.moe.assignment_ledger.present
+        (row, ledger)
+        for row in evaluation.operators
+        if (ledger := _row_assignment_ledger(row)) is not None
     )
 
 
@@ -204,7 +210,7 @@ def test_all_frozen_force_eplb_eager_ids(hw, dp, tp, ep, concurrency, prompt, ea
         "concurrency": concurrency, "enable_force_eplb": True, **eager,
     })
     layer = case.model.layer_plans[0]
-    assert declared_field(case.runtime.metadata, "moe_comm_mode").value == "mc2"
+    assert case.runtime.sharding_overrides.moe_comm_mode == "mc2"
     request = StepRequest("decode", tokens=1, context=prompt, sequences=(concurrency // dp,) * dp, scope="model", admission_mode=_PROBE)
     evaluation = evaluate_step(case, request)
     assert evaluation.admission_mode == _PROBE
@@ -246,7 +252,7 @@ def test_p4_b_composes_force_eplb_across_pipeline_stages():
         "output_tokens": 32, "concurrency": 4,
     })
     assert case.runtime.parallel.pp == 2
-    assert declared_field(case.runtime.metadata, "force_eplb_transport").value == "mc2"
+    assert case.runtime.sharding_overrides.force_eplb_transport == "mc2"
 
 
 def test_force_eplb_explicit_allgather():
@@ -255,7 +261,7 @@ def test_force_eplb_explicit_allgather():
         "dp": 2, "ep": 2, "layers": 1, "enable_force_eplb": True,
         "raw_eager": True, "moe_comm_mode": "allgather",
     })
-    assert declared_field(case.runtime.metadata, "force_eplb_transport").value == "allgather"
+    assert case.runtime.sharding_overrides.force_eplb_transport == "allgather"
     source = select_realization(case.runtime, case.model.layer_plans[0], phase="decode", tokens=1, valid_tokens=1)
     assert isinstance(source, SourceForceEplb)
     assert source.transport == source.caller_mode == "allgather"
@@ -273,8 +279,8 @@ def test_a5_force_eplb_dp_ep_communicator():
         "prompt_tokens": 4096, "output_tokens": 32,
     }
     case = compose_case("deepseek-v4.1-flash", _A5, options={**options, "admission_mode": _PROBE})
-    assert declared_field(case.runtime.metadata, "force_eplb_mode").value == "dp_ep"
-    assert declared_field(case.runtime.metadata, "force_eplb_transport").value == "mc2"
+    assert case.runtime.sharding_overrides.force_eplb_mode == "dp_ep"
+    assert case.runtime.sharding_overrides.force_eplb_transport == "mc2"
     with pytest.raises(ModelingError, match="force_eplb_requires_compatible_communicator"):
         compose_case("deepseek-v4.1-flash", _A5, options={"admission_mode": _PROBE, **options, "ep": 1})
 

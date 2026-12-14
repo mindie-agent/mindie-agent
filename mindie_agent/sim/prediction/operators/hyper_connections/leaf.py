@@ -9,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 
-"""Typed execution programs for rank-local hyper-connections."""
+"""[Role] Build rank-local hyper-connection programs and intermediate storage lifetimes."""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ from math import ceil, isqrt, prod
 from typing import Literal, NotRequired, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import DieMicroarchSpec, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -49,6 +50,7 @@ from mindie_agent.sim.ir.leaf_program import (
     WavePhaseSpec,
 )
 from mindie_agent.sim.ir.leaf_specs import (
+    AttnResParams,
     HyperConnKernelSpec,
     MhcParams,
     hyper_connection_gate_mix_work,
@@ -70,7 +72,10 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.operators import Work
+from mindie_agent.sim.schema.physical_mechanisms import DAV_3510_PRESET
 from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
+
+from .residual_geometry import RESIDUAL_SLOT_BYTES, residual_grid
 
 FP32_BYTES = 4
 _POST_D_TILE = 2048
@@ -145,8 +150,16 @@ def post_buffer_bytes(view: _PostStorageView, *, tile: int = _POST_D_TILE) -> fl
 
 
 # Caller citations used when projecting source evidence.
-_CALLER_CSRC_ATTENTION_ATTN_RES_FWD_CALLER = SourceRef('', '', 'vllm-ascend/csrc/attention/attn_res_fwd', '')
-_CALLER_CSRC_MOE_HC_PRE = SourceRef('', '', 'vllm-ascend/csrc/moe/hc_pre', '')
+_ATTN_RES_FWD_KERNEL = SourceRef(
+    "vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    "csrc/attention/attn_res_fwd/op_kernel/attn_res_fwd_apt.cpp",
+    "3411733e34c104833f56a7982fcdcb2c87f5d62573f2d3377625f44cd263f692",
+)
+_CALLER_CSRC_MOE_HC_PRE = SourceRef(
+    "vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    "csrc/moe/hc_pre/op_kernel/hc_pre.cpp",
+    "f82d059c1721f56271ecedc65b0ceb69cb24705a9c201dad33e58ccd6d5cdbf8",
+)
 
 _NO_WORK = ResourceWorkTerms()
 _ATTN_RES_FUSION = "attn_res_prefix_fusion"
@@ -181,6 +194,88 @@ _HC_SINKHORN_SOFTMAX_DEPS = 16
 _HC_PRE_POST_GATE_DEPS = 14
 _HC_CV_LOOP_K_SIZE = 1024
 _HC_PAIRED_SYNC_DIRECTIONS = 2
+# TextGatedResidual tiling & split-K geometry (ops-transformer/mhc/text_gated_residual).
+_TGR_SMALL_M_THRESH_A5 = 896
+_TGR_SMALL_M_THRESH_A2 = 1024
+_TGR_A5_TUNED_SMALL_M_GATE = 1216
+_TGR_A5_TUNED_SMALL_M_NO_GATE = 1280
+_TGR_A2_TUNED_SMALL_M_MAX = 8192
+_TGR_A2_TUNED_FULLB_M_MAX = 384
+_TGR_A2_FULLB_M_MAX = 512
+_TGR_TUNED_MIN_AIC = 16
+_TGR_TUNED_D = 10240
+_TGR_TUNED_R = 320
+_TGR_TUNED_C = 4
+_TGR_TUNED_H = 2560
+_TGR_K_ALIGN = 32
+_TGR_GATE_PARTIAL_COLS_ALIGN = 32
+_TGR_A2_WS_ALIGN = 16
+_TGR_A5_MAX_SPLITK = 14
+_TGR_A5_A1B4_M_MAX = 512
+_TGR_A5_A1B4_N4K_M_MAX = 64
+_TGR_A5_A1B4_RESERVE_MIN_AIC = 24
+_TGR_A5_A1B4_N_TILES = 4
+_TGR_A5_A1B4_MIN_SPLIT = 4
+_TGR_A5_DOWN_TILE_N = 160
+_TGR_A5_DOWN_TILE_M_SMALL = 128
+_TGR_A5_DOWN_TILE_M_LARGE = 256
+_TGR_A5_GATE_TILE_M = 128
+_TGR_A5_C1_TILE_NH = 96
+_TGR_A5_C1_TM_SMALL = 128
+_TGR_A5_C1_TM_LARGE = 256
+_TGR_A5_C1_LK_SMALL = 128
+_TGR_A5_C1_L0K_SMALL = 32
+_TGR_A5_C1_LK_LARGE = 320
+_TGR_A5_C1_L0K_LARGE = 64
+_TGR_A5_C1_PINGPONG_SLOTS = 2
+_TGR_A5_C1_EMIT_FLAG_BASE = 5
+_TGR_A5_C1_RELEASE_FLAG_BASE = 7
+_TGR_A2_FULLB_SPLITK = 10
+_TGR_A2_SMALL_L1N0 = 64
+_TGR_A2_SMALL_C0_M = 32
+_TGR_A2_L1N1 = 256
+_TGR_A2_C1_L1M = 128
+_TGR_A2_C1_L1K = 320
+_TGR_MTASK_LARGE = 128
+_TGR_MTASK_MEDIUM = 64
+_TGR_MTASK_SMALL = 32
+_TGR_ROW_GRAIN_BYTES = 32
+_TGR_MAX_ROW_GRAIN = 32
+_TGR_SUBBLOCK_PAIR = 2
+_TGR_SUBBLOCK_SINGLE = 1
+_TGR_C0_PINGPONG_SLOTS = 2
+_TGR_RING_XN_SLOTS = 3
+_TGR_RING_DOWN_SLOTS = 2
+_TGR_V2_STRIPE_ROWS = 16
+_TGR_V2_ACC_MAX_ROWS = 128
+_TGR_V2_TEMP_BUFFERS = 3
+_TGR_V2_CHANNEL_OPS_PER_ELEM = 6
+_TGR_V2_PIPE_V_BARRIERS_BASE = 9
+_TGR_V2_PIPE_V_BARRIERS_FIRST_CHANNEL = 10
+_TGR_SPLITK_REDUCE_UB_BYTES = 192 * 1024
+_HC_PRE_PAIR_RANK = 2
+_HC_PRE_TENSOR_RANK = 3
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return _ceil_div(value, alignment) * alignment
+
+
+def _fits_l2(arch: DieMicroarchSpec, size: int) -> bool:
+    return _align_up(size, arch.l2_sector_bytes) <= arch.l2_bytes * arch.l2_effective_fraction
+
+
+def _invocation_floor_ms(arch: DieMicroarchSpec, *, has_matrix: bool) -> float:
+    floors = dict(arch.invocation_floors_ms)
+    if has_matrix:
+        if "mix" in floors:
+            return floors["mix"]
+        if "cube" in floors:
+            return floors["cube"]
+        return 0.0
+    if "vector" in floors:
+        return floors["vector"]
+    return 0.0
 
 
 def _ceil_div(n: int, d: int) -> int:
@@ -253,24 +348,35 @@ class _Schedule:
 
     def stage(self, name: str, *, work: ResourceWorkTerms = _NO_WORK,
               accesses: tuple[DirectionalHbmAccess, ...] = (), latency_ms: float = 0.0,
-              placement: tuple[PipePlacement, ...] = ()) -> None:
-        if self.stages:
+              placement: tuple[PipePlacement, ...] = (),
+              caps: tuple[PipeCapTerm, ...] = (),
+              after: tuple[str, ...] | None = None) -> None:
+        if after is not None:
+            for src in after:
+                self.edges.append(SyncEdge(src, name))
+        elif self.stages:
             self.edges.append(SyncEdge(self.stages[-1].stage_id, name))
-        caps = tuple(
-            PipeCapTerm(pipe, self.arch.chip_pipe_rate(pipe) / 1e3, rate_scope="chip_total")
-            for pipe, used in (
-                ("mte1", bool(work.mte1_bytes)),
-                ("fixpipe", bool(work.fixpipe_bytes) or any(access.copy_pipe == "fixpipe" for access in accesses)),
-            )
-            if used
+        pipe_uses: tuple[tuple[PipeName, bool], ...] = (
+            ("mte1", bool(work.mte1_bytes)),
+            ("fixpipe", bool(work.fixpipe_bytes) or any(access.copy_pipe == "fixpipe" for access in accesses)),
+        )
+        all_caps = (
+            *tuple(
+                PipeCapTerm(pipe, self.arch.chip_pipe_rate(pipe) / 1e3, rate_scope="chip_total")
+                for pipe, used in pipe_uses
+                if used
+            ),
+            *caps,
         )
         self.stages.append(LeafStageSpec(name, work, latency_ms=latency_ms, stream_id=self.stream_id,
-                                         caps=caps, hbm_accesses=accesses, placement=placement))
+                                         caps=all_caps, hbm_accesses=accesses, placement=placement))
 
     def move(self, name: str, *sizes: int, pipe: PipeName = "mte2_aiv",
              direction: Literal["read", "write"] = "read", resident: bool = False,
              owners: tuple[int, ...] = (), latency_ms: float = 0.0,
-             operand_ports: tuple[Slot[PortName], ...] = ()) -> None:
+             operand_ports: tuple[Slot[PortName], ...] = (),
+             caps: tuple[PipeCapTerm, ...] = (),
+             after: tuple[str, ...] | None = None) -> None:
         resident = resident and any(pipe == "l2" for pipe, _ in self.arch.pipe_rates_per_s)
         sector = self.arch.l2_sector_bytes
         burst = self.arch.hbm_burst_granule_bytes
@@ -287,38 +393,54 @@ class _Schedule:
                 ))
         if accesses:
             self.stage(name, accesses=tuple(accesses), latency_ms=latency_ms,
-                       placement=(PipePlacement(pipe, owners),) if owners else ())
+                       placement=(PipePlacement(pipe, owners),) if owners else (), caps=caps, after=after)
 
-    def vector(self, name: str, ops: int, *, owners: tuple[int, ...] = (), latency_ms: float = 0.0) -> None:
+    def vector(self, name: str, ops: int, *, owners: tuple[int, ...] = (), latency_ms: float = 0.0,
+               after: tuple[str, ...] | None = None) -> None:
         if ops:
             self.stage(name, work=ResourceWorkTerms(aiv_ops=ops, aiv_ops_by_dtype=(("fp32", ops),)),
-                       latency_ms=latency_ms, placement=(PipePlacement("aiv", owners),) if owners else ())
+                       latency_ms=latency_ms, placement=(PipePlacement("aiv", owners),) if owners else (),
+                       after=after)
 
     def matrix(self, name: str, rows: int, k: int, n: int, storage: _Storage, precision: ComputePrecision,
                *, weight_storage: _Storage | None = None, splits: int = 1, extra_column: bool = False,
                operand_loaded: bool = False, operand_port: Slot[PortName] = EMPTY_SLOT,
-               weight_port: Slot[PortName] = EMPTY_SLOT) -> None:
+               weight_port: Slot[PortName] = EMPTY_SLOT, owners: tuple[int, ...] = (),
+               k_padded: int = 0, operand_reuses: int = 1,
+               read_caps: tuple[PipeCapTerm, ...] = (),
+               after: tuple[str, ...] | None = None) -> None:
+        effective_k = max(k, k_padded)
         operand = storage.tensor(rows, k)
         weights = (weight_storage or storage).tensor(n, k)
+        operand_l1 = storage.tensor(rows, effective_k)
+        weights_l1 = (weight_storage or storage).tensor(n, effective_k)
         self.move(f"{name}_inputs", 0 if operand_loaded else operand, weights, pipe="mte2_aic",
-                  operand_ports=(operand_port, weight_port))
+                  owners=owners, operand_ports=(operand_port, weight_port), caps=read_caps, after=after)
         if storage.bits < 16 and precision == "bf16":
-            self.vector(f"{name}_dequant", (rows + n) * k)
-            operand, weights = 2 * rows * k, 2 * n * k
+            self.vector(f"{name}_dequant", (rows + n) * effective_k)
+            operand_l1, weights_l1 = 2 * rows * effective_k, 2 * n * effective_k
+        placement = (PipePlacement("aic", owners), PipePlacement("mte1", owners)) if owners else ()
         self.stage(name, work=ResourceWorkTerms(
-            aic_flops=((precision, 2 * rows * k * n),), mte1_bytes=operand + weights,
-        ))
+            aic_flops=((precision, 2 * rows * effective_k * n),),
+            mte1_bytes=operand_l1 * operand_reuses + weights_l1,
+        ), placement=placement)
         if extra_column:
-            self.vector(f"{name}_sum_squares", rows * (2 * k - splits))
+            self.vector(f"{name}_sum_squares", rows * (2 * effective_k - splits))
 
     def materialize(self, name: str, size: int, *, from_cube: bool = False,
-                    consumer_pipe: PipeName = "mte2_aiv") -> None:
+                    consumer_pipe: PipeName = "mte2_aiv",
+                    writers: tuple[int, ...] = (), readers: tuple[int, ...] = ()) -> None:
         self.workspace = max(self.workspace, size)
-        self.move(f"{name}_store", size, pipe="fixpipe" if from_cube else "mte3", direction="write")
-        resident = _ceil_div(size, self.arch.l2_sector_bytes) * self.arch.l2_sector_bytes <= (
-            self.arch.l2_bytes * self.arch.l2_effective_fraction
-        )
-        self.move(f"{name}_reload", size, pipe=consumer_pipe, resident=resident)
+        self.move(f"{name}_store", size, pipe="fixpipe" if from_cube else "mte3", direction="write",
+                  owners=writers)
+        resident = _fits_l2(self.arch, size)
+        self.move(f"{name}_reload", size, pipe=consumer_pipe, resident=resident, owners=readers)
+
+
+def _aic_owners(op: PhysicalKernelOp, schedule: _Schedule, grid: int) -> tuple[int, ...]:
+    stream = op.stream_overlap.value if op.stream_overlap.present else None
+    available = (stream.aic_core_partition if stream else ()) or tuple(range(schedule.arch.aic_count))
+    return available[:grid]
 
 
 def _aiv_owners(op: PhysicalKernelOp, schedule: _Schedule, grid: int) -> tuple[int, ...]:
@@ -327,11 +449,8 @@ def _aiv_owners(op: PhysicalKernelOp, schedule: _Schedule, grid: int) -> tuple[i
     return available[:grid]
 
 
-def _captured_issue(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> None:
-    # Eager STARS pacing is charged by the evaluator. Graph replay has one
-    # host submission but each captured Triton grid still issues on device.
-    if op.capture_mode != "eager" and hw.dispatch_envelope.present:
-        schedule.stage("aiv_grid_issue", latency_ms=hw.dispatch_envelope.value.aiv_first_issue_ms)
+def _reg_base(hw: ResolvedHardwareEnv) -> bool:
+    return hw.arch_preset == DAV_3510_PRESET or (not hw.arch_preset and hw.soc_arch == "A5")
 
 
 def _triton_mix(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> bool:
@@ -369,7 +488,6 @@ def _triton_mix(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareE
     tiles = _ceil_div(width, tile)
     programs = rows * tiles * (1 if gate_mix else streams)
     owners = _aiv_owners(op, schedule, programs)
-    _captured_issue(schedule, op, hw)
     if gate_mix:
         # hc.py:165-186 loads a gate and value for each stream, then
         # reduces the sigmoid-weighted streams in FP32 before the store.
@@ -431,7 +549,6 @@ def _native_post_membase(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperC
     owners = _aiv_owners(op, schedule, rows)
     view: _PostStorageView = {"hc": streams, "dtype": spec.dtype}
     schedule.ub = int(post_buffer_bytes(view))
-    _captured_issue(schedule, op, hw)
     load_flag = (hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(0.0)) / 1e6
     store_flag = (hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0)) / 1e6
     pipe_barrier = (hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns").value_or(0.0)) / 1e6
@@ -487,7 +604,6 @@ def _split_sinkhorn(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardw
     if iterations <= 0:
         return False
     owners = _aiv_owners(op, schedule, rows)
-    _captured_issue(schedule, op, hw)
     schedule.move("sinkhorn_inputs", mixes.payload_bytes, owners=owners, operand_ports=(_port_at(schedule.inputs, 0),))
     # Stable row softmax, then a column pass and alternating row/column
     # passes. The coefficient block stays in UB throughout.
@@ -545,12 +661,41 @@ def _hc_pre_serial_ms(
     return part1_sync_ms, sinkhorn_ms
 
 
+def _hc_pre_rows(op: PhysicalKernelOp, spec: HyperConnKernelSpec) -> int:
+    """Resolve explicit ``[M, C, H]`` token rows from producer input without double-dividing ``C``."""
+    params = spec.mhc.value if spec.mhc.present else None
+    if params is None:
+        return spec.tokens
+    streams, hidden = params.hc_mult, spec.hidden_size
+    if streams < 1 or hidden < 1:
+        return spec.tokens
+    if op.input_ports and op.input_ports[0].logical_shape:
+        shape = op.input_ports[0].logical_shape
+    elif op.inputs and op.inputs[0].logical_shape:
+        shape = op.inputs[0].logical_shape
+    else:
+        return spec.tokens
+    expanded = streams * hidden
+    if len(shape) >= _HC_PRE_TENSOR_RANK and shape[-_HC_PRE_PAIR_RANK:] == (streams, hidden):
+        rows = prod(shape[:-_HC_PRE_PAIR_RANK])
+    elif len(shape) >= _HC_PRE_PAIR_RANK and shape[-1] in {expanded, hidden}:
+        rows = prod(shape[:-1])
+    elif len(shape) == 1 and shape[0] % expanded == 0:
+        rows = shape[0] // expanded
+    else:
+        rows = spec.tokens
+    return rows if rows > 0 else spec.tokens
+
+
 def _mhc(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperConnKernelSpec, storage: _Storage,
          precision: ComputePrecision, implementation: str, hw: ResolvedHardwareEnv) -> None:
     params = spec.mhc.value if spec.mhc.present else None
     if params is None or params.hc_mult < 1 or params.split_k < 1 or params.sinkhorn_iters < 0:
         raise ValueError("hyper_connections_invalid_mhc_params")
-    t, h, c, s = spec.tokens, spec.hidden_size, params.hc_mult, params.split_k
+    precomputed = spec.variant in {"mhc_sinkhorn", "mhc_pre_mix"} or implementation in {_TILEKERNELS_PRE, "_hc_gate_mix_kernel"}
+    native_pre = (implementation in _NATIVE_PRE or spec.variant == "mhc_fused_native") and not precomputed
+    t = _hc_pre_rows(op, spec) if native_pre else spec.tokens
+    h, c, s = spec.hidden_size, params.hc_mult, params.split_k
     x, y = storage.tensor(t * c, h), storage.tensor(t, h)
     post_bytes, comb_bytes = FP32_BYTES * t * c, FP32_BYTES * t * c * c
     result_port = schedule.output_port("y", "out", "output", "hidden_states")
@@ -572,11 +717,7 @@ def _mhc(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperConnKernelSpec, s
     if not 1 <= s <= k or mix < c * (c + 2):
         raise ValueError("hyper_connections_invalid_mhc_projection")
     partials = 4 * t * s * (mix + 1)
-    precomputed = spec.variant in {"mhc_sinkhorn", "mhc_pre_mix"} or implementation in {_TILEKERNELS_PRE, "_hc_gate_mix_kernel"}
-    native_pre = implementation in _NATIVE_PRE and not precomputed
     residual_port = schedule.input_port("residual", "x", "input", "hidden_states")
-    if native_pre:
-        _captured_issue(schedule, op, hw)
     if precomputed:
         schedule.move("precomputed_projection", partials,
                       operand_ports=(schedule.input_port("partials", "projection", "mixes"),))
@@ -616,9 +757,9 @@ def _mhc(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperConnKernelSpec, s
 def _native_pre_membase(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperConnKernelSpec,
                         storage: _Storage, hw: ResolvedHardwareEnv) -> None:
     params = spec.mhc.value
-    rows, width, streams, mixed = spec.tokens, spec.hidden_size, params.hc_mult, params.n_mix
-    _, coefficient_ops, mix_ops = hc_pre_arithmetic(spec)
-    _captured_issue(schedule, op, hw)
+    rows = _hc_pre_rows(op, spec)
+    width, streams, mixed = spec.hidden_size, params.hc_mult, params.n_mix
+    _, coefficient_ops, mix_ops = hc_pre_arithmetic(replace(spec, tokens=rows))
     # The membase cube consumes an FP32 GM workspace produced by paired
     # vector cores. The register-based kernel feeds its cube directly.
     elements = rows * width * streams
@@ -642,6 +783,114 @@ def _native_pre_membase(schedule: _Schedule, op: PhysicalKernelOp, spec: HyperCo
                   rows * streams * streams * FP32_BYTES, pipe="mte3", direction="write",
                   operand_ports=(schedule.output_port("output", "y"), schedule.output_port("post"),
                                  schedule.output_port("comb", "comb_frag")))
+
+
+def _sync_vectors(schedule: _Schedule, hw: ResolvedHardwareEnv, name: str) -> None:
+    latency = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
+    if latency:
+        schedule.stage(name, latency_ms=latency / NS_PER_MS)
+
+
+def _slot_exchange(
+    schedule: _Schedule, hw: ResolvedHardwareEnv, name: str, slots: int,
+    writers: tuple[int, ...], readers: tuple[int, ...], *, fanout: int = 1,
+) -> None:
+    """Exchange scalar slots through GM, including every consumer's MTE2 request."""
+    nbytes = slots * RESIDUAL_SLOT_BYTES
+    schedule.move(f"{name}_store", nbytes, pipe="mte3", direction="write", owners=writers)
+    _sync_vectors(schedule, hw, f"{name}_sync")
+    fits = schedule.workspace <= schedule.arch.l2_effective_fraction * schedule.arch.l2_bytes
+    schedule.move(f"{name}_reload", nbytes * fanout, owners=readers, resident=fits)
+
+
+def _native_attn_res(
+    schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: HyperConnKernelSpec,
+    storage: _Storage, params: AttnResParams,
+) -> None:
+    """Project AttnResFwd's prefix, bank and materialization aliases at the kernel boundary."""
+    t, h = spec.tokens, spec.hidden_size
+    history = params.valid_history
+    rows = history + 1
+    if params.need_backward or storage.bits != 16 or params.token_stride < h * params.capacity:
+        raise ValueError("hyper_connections_invalid_attn_res_forward")
+    chain = {"prefix_out", "hidden_states", "materialized"}
+    if not chain.issubset(p.port_name for p in schedule.outputs):
+        raise ValueError("hyper_connections_attn_res_chain_outputs_missing")
+    all_cores = _aiv_owners(op, schedule, schedule.arch.aiv_count)
+    grid = residual_grid(t, h, len(all_cores), schedule.arch.ub_bytes, _reg_base(hw), params)
+    schedule.ub, schedule.workspace = grid.scratch, grid.workspace
+    workers = all_cores[:grid.workers]
+    # Whole-row groups keep the leader's BF16 prefix for their second pass.
+    output = (tuple(workers[i * len(workers) // t] for i in range(t))
+              if grid.cooperative and not grid.split_hidden else workers[:t * grid.output_splits])
+    score_owners = workers[:t * rows * grid.score_splits]
+    prefix_owners = workers if grid.split_hidden else output
+    add, bypass, score, mix, norm = params.arithmetic(t, h)
+    row = storage.tensor(1, h)
+    payload = row * t
+    prefix = schedule.input_port("prefix_sum", "activation")
+    addend = schedule.input_port("addend")
+    bank = schedule.input_port("block_residual", "history")
+    bank_out = schedule.output_port("block_residual")
+    raw = schedule.output_port("prefix_out")
+    if not prefix.present or params.fuse_add != addend.present or (history and not bank.present):
+        raise ValueError("hyper_connections_attn_res_chain_operand_missing")
+    if bank_out.present and history >= params.capacity:
+        raise ValueError("hyper_connections_attn_res_bank_overflow")
+    schedule.move("prefix_inputs", payload, payload * params.fuse_add, owners=prefix_owners,
+                  operand_ports=(prefix, addend))
+    schedule.vector("prefix_add", add, owners=prefix_owners)
+    # Resident and reload kernels use the prefix queue for both stores.
+    # Cooperative workers only publish a distinct prefix when fusedAdd is set.
+    publish = params.fuse_add or (bank_out.present and not grid.cooperative)
+    schedule.move("publish_prefix", payload * publish, payload * bank_out.present,
+                  direction="write", pipe="mte3", owners=prefix_owners, operand_ports=(raw, bank_out))
+    if history:
+        schedule.move("history_inputs", history * payload, owners=score_owners, operand_ports=(bank,))
+        proj = schedule.input_port("proj_weight")
+        weight = schedule.input_port("norm_weight")
+        copies = t * rows if grid.split_hidden else len(score_owners)
+        fits = (history * payload + 2 * row) <= schedule.arch.l2_effective_fraction * schedule.arch.l2_bytes
+        schedule.move("score_weights", row, row, owners=score_owners, operand_ports=(proj, weight))
+        schedule.move("shared_score_weights", row * (copies - 1), row * (copies - 1), owners=score_owners,
+                      resident=fits, operand_ports=(proj, weight))
+        if grid.split_hidden:
+            partials = t * rows * grid.score_splits
+            _slot_exchange(schedule, hw, "candidate_rms", partials, score_owners, score_owners, fanout=grid.score_splits)
+            if partials > len(workers):
+                # A worker with several slices no longer owns its first slice in UB.
+                schedule.move("score_slice_reload", payload, payload * params.fuse_add, payload * history,
+                              copies * row, copies * row, owners=score_owners, resident=fits,
+                              operand_ports=(prefix, addend, bank, proj, weight))
+        schedule.vector("history_scores", score, owners=score_owners)
+        if grid.cooperative:
+            # A token-group leader retains its local scores, so only the
+            # other lanes publish scalar slots. The allocation covers all rows.
+            own = _ceil_div(rows, grid.group_size) if grid.group_size else 0
+            slots = t * (rows - own) * grid.score_splits
+            _slot_exchange(schedule, hw, "history_scores", slots, score_owners, output, fanout=grid.output_splits)
+            if grid.split_hidden or (not grid.group_size and t * rows > grid.workers):
+                schedule.move("prefix_reload", payload, owners=output, resident=fits,
+                              operand_ports=(raw if params.fuse_add else prefix,))
+        schedule.move("history_reloads", (history - grid.cached_history) * payload, owners=output, resident=fits,
+                      operand_ports=(bank,))
+        schedule.vector("history_mix", mix, owners=output)
+    else:
+        schedule.vector("prefix_bypass", bypass, owners=output)
+    if params.save_materialized:
+        schedule.move("materialized", payload, pipe="mte3", direction="write", owners=output,
+                      operand_ports=(schedule.output_port("materialized"),))
+    if params.output_norm:
+        if grid.split_hidden:
+            _slot_exchange(schedule, hw, "output_rms", t * grid.output_splits, output, output, fanout=grid.output_splits)
+        gamma = schedule.input_port("output_norm_weight")
+        gamma_count = len(output) if grid.cache_gamma else t
+        schedule.move("output_norm_weights", row, owners=output, operand_ports=(gamma,))
+        schedule.move("output_norm_weight_reuse", (gamma_count - 1) * row, owners=output, resident=True,
+                      operand_ports=(gamma,))
+        schedule.vector("output_norm", norm, owners=output)
+    schedule.move("prefix_output", payload, pipe="mte3", direction="write", owners=output,
+                  operand_ports=(schedule.output_port("hidden_states"),))
 
 
 def _attn_res(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage, fused: bool) -> None:
@@ -702,36 +951,1080 @@ def _attn_res(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
                   operand_ports=(schedule.output_port("hidden_states", "output", "y"),))
 
 
-def _text_gate(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage,
-               precision: ComputePrecision) -> None:
+@dataclass(frozen=True, slots=True)
+class _TextGateTiling:
+    small_m: bool
+    is_a5: bool
+    is_tuned: bool
+    a1b4_small: bool
+    a2_fullb: bool
+    used_aic: int
+    m_task: int
+    down_tile_m: int
+    down_tile_n: int
+    down_split_k: int
+    gate_split_k: int
+    down_n_tiles: int
+    down_aics: int
+    gate_aics: int
+    gate_aic_offset: int
+    c1_stripes: int
+    c1_aics: int
+    down_k_padded: int
+    gate_k_padded: int
+    single_aiv: bool
+    fused_reduce_v1: bool
+    gate_ws_cols: int
+    workspace_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _TgrSyncLatencies:
+    aiv_sync_ms: float
+    cv_sync_ms: float
+    mte2_v_ms: float
+    v_mte3_ms: float
+    pipe_v_ms: float
+    pipe_all_ms: float
+
+
+def _row_aiv_owners(rows: int, row_bytes: int, pool: tuple[int, ...]) -> tuple[int, ...]:
+    grain = 1
+    while row_bytes > 0 and ((row_bytes * grain) & (_TGR_ROW_GRAIN_BYTES - 1)) != 0 and grain < _TGR_MAX_ROW_GRAIN:
+        grain *= 2
+    return pool[:max(1, min(len(pool), _ceil_div(rows, grain)))]
+
+
+def _tgr_dim_tiles(total: int, tile: int) -> tuple[int, ...]:
+    return tuple(min(tile, total - offset) for offset in range(0, total, tile))
+
+
+def _tgr_splitk_tile_ks(d: int, split_k: int) -> tuple[int, ...]:
+    """Partition ``d`` across ``split_k`` tiles via ``divmod(k_blocks, split_k)`` without over-ceiling."""
+    if split_k <= 1:
+        return (d,)
+    k_blocks = max(1, _ceil_div(d, _TGR_K_ALIGN))
+    q, rem = divmod(k_blocks, split_k)
+    tiles: list[int] = []
+    consumed = 0
+    for idx in range(split_k):
+        nominal = (q + int(idx < rem)) * _TGR_K_ALIGN
+        actual = min(nominal, max(0, d - consumed))
+        if actual > 0:
+            tiles.append(actual)
+            consumed += actual
+    return tuple(tiles) if tiles else (d,)
+
+
+def _tgr_sync_latencies_ms(hw: ResolvedHardwareEnv, *, single_aiv: bool) -> _TgrSyncLatencies:
+    """Resolve P12 intracore and P13 cross-core sync latencies from sealed hardware bands."""
+    aiv_sync_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / NS_PER_MS
+    paired_band = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns")
+    if _reg_base(hw) and not single_aiv:
+        intra_band = hw.primitive_band("P13_crosscore_sync", "mode4_intra_block_ns")
+        cv_sync_ms = (intra_band.value if intra_band.found else paired_band.value_or(0.0)) / NS_PER_MS
+    else:
+        cv_sync_ms = paired_band.value_or(0.0) / NS_PER_MS
+    flag_default_ns = hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(0.0)
+    mte2_v_band = hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns")
+    mte2_v_ms = (mte2_v_band.value if mte2_v_band.found else flag_default_ns) / NS_PER_MS
+    v_mte3_band = hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns")
+    v_mte3_ms = (v_mte3_band.value if v_mte3_band.found else flag_default_ns) / NS_PER_MS
+    pipe_v_band = hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns")
+    pipe_v_ns = pipe_v_band.value if pipe_v_band.found else flag_default_ns
+    pipe_v_ms = pipe_v_ns / NS_PER_MS
+    pipe_all_band = hw.primitive_band("P12_intracore_flag", "pipe_all_barrier_ns")
+    pipe_all_ms = (pipe_all_band.value if pipe_all_band.found else pipe_v_ns) / NS_PER_MS
+    return _TgrSyncLatencies(aiv_sync_ms, cv_sync_ms, mte2_v_ms, v_mte3_ms, pipe_v_ms, pipe_all_ms)
+
+
+def _tgr_aic_read_caps(
+    hw: ResolvedHardwareEnv,
+    arch: DieMicroarchSpec,
+    active_aics: int,
+    cohort_aics: int,
+) -> tuple[PipeCapTerm, ...]:
+    """Intersect effective-owner P01 AIC read bandwidth with chip total BW cap without double-counting."""
+    active = max(1, min(arch.aic_count, active_aics))
+    cohort = max(1, min(active, cohort_aics))
+    share = cohort / active
+    nominal_mte2 = arch.chip_pipe_rate("mte2_aic", active_units=Slot.of(active))
+    warm = hw.warm_aic_mte2_bw(active)
+    if warm.found:
+        warm_mte2_bps = min(nominal_mte2, warm.value)
+    else:
+        hit_band = hw.primitive_band("P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core")
+        warm_mte2_bps = min(nominal_mte2, hit_band.value * active) if hit_band.found else nominal_mte2
+    nominal_hbm_r = arch.hbm_read_gbps * 1e9
+    hbm_r_bps = min(
+        nominal_hbm_r,
+        hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(nominal_hbm_r),
+    )
+    cold = hw.cold_aic_hbm_bw(active)
+    if cold.found:
+        cold_hbm_bps = min(hbm_r_bps, cold.value)
+    else:
+        aic_dram = next((rate for mode, rate in arch.service_mode_rates_per_s if mode == "mte2_aic_dram"), 0.0)
+        cold_hbm_bps = min(hbm_r_bps, aic_dram) if aic_dram > 0.0 else hbm_r_bps
+    cold_hbm_bps = min(cold_hbm_bps, warm_mte2_bps)
+    cohort_hbm_bps = cold_hbm_bps * share
+    cohort_mte2_bps = warm_mte2_bps * share
+    if cohort < active:
+        cohort_cold = hw.cold_aic_hbm_bw(cohort)
+        if cohort_cold.found:
+            cohort_hbm_bps = min(cohort_hbm_bps, min(hbm_r_bps, cohort_cold.value))
+        cohort_warm = hw.warm_aic_mte2_bw(cohort)
+        if cohort_warm.found:
+            cohort_mte2_bps = min(cohort_mte2_bps, cohort_warm.value)
+        cohort_hbm_bps = min(cohort_hbm_bps, cohort_mte2_bps)
+    caps: list[PipeCapTerm] = []
+    if cohort_hbm_bps > 0.0:
+        caps.append(PipeCapTerm("hbm_r", cohort_hbm_bps / MS_PER_SECOND, rate_scope="chip_total"))
+    if cohort_mte2_bps > 0.0:
+        caps.append(PipeCapTerm("mte2_aic", cohort_mte2_bps / MS_PER_SECOND, rate_scope="chip_total"))
+    return tuple(caps)
+
+
+def _text_gate_tiling_a5_small(
+    m: int, h: int, d: int, r: int, has_gate: bool, is_bf16: bool, is_tuned: bool,
+    storage: _Storage, aic_num: int, k_blocks: int, gate_ws_cols: int,
+) -> _TextGateTiling:
+    used_aic = max(1, aic_num)
+    a1b4_small = is_tuned and is_bf16 and (
+        m <= _TGR_A5_A1B4_M_MAX or (not has_gate and m < _TGR_SMALL_M_THRESH_A5)
+    )
+    n4k_reserve = (
+        used_aic // _TGR_A5_A1B4_N_TILES
+        if (has_gate and used_aic >= _TGR_A5_A1B4_RESERVE_MIN_AIC) else 0
+    )
+    n4k_split = (used_aic - n4k_reserve) // _TGR_A5_A1B4_N_TILES
+    use_a1b4_n4k = a1b4_small and m <= _TGR_A5_A1B4_N4K_M_MAX and n4k_split >= _TGR_A5_A1B4_MIN_SPLIT
+    if use_a1b4_n4k:
+        down_tile_m = m
+        down_tile_n = max(1, _ceil_div(r, _TGR_A5_A1B4_N_TILES))
+        down_split_k = min(n4k_split, k_blocks)
+        gate_split_k = down_split_k if has_gate else 0
+        down_n_tiles = _TGR_A5_A1B4_N_TILES
+        down_aics = min(used_aic, down_n_tiles * down_split_k)
+        gate_aic_offset = down_aics if (has_gate and n4k_reserve > 0 and used_aic > down_aics) else 0
+        gate_aics = (
+            min(used_aic - gate_aic_offset, gate_split_k) if gate_aic_offset
+            else (min(used_aic, gate_split_k) if has_gate else 0)
+        )
+        single_aiv = m < used_aic
+        fused_reduce_v1 = True
+        ws_split_k = down_split_k
+    else:
+        down_tile_m = _TGR_A5_DOWN_TILE_M_SMALL if m <= _TGR_A5_DOWN_TILE_M_LARGE else _TGR_A5_DOWN_TILE_M_LARGE
+        down_tile_n = _TGR_A5_DOWN_TILE_N
+        down_n_tiles = _ceil_div(r, down_tile_n)
+        down_mn = _ceil_div(m, down_tile_m) * down_n_tiles
+        down_split_k = max(1, min(_TGR_A5_MAX_SPLITK, k_blocks, used_aic // down_mn))
+        down_aics = min(used_aic, down_mn * down_split_k)
+        if has_gate:
+            gate_mn = _ceil_div(m, _TGR_A5_GATE_TILE_M)
+            gate_split_k = max(1, min(_TGR_A5_MAX_SPLITK, k_blocks, used_aic // gate_mn))
+            gate_aics = min(used_aic, gate_mn * gate_split_k)
+        else:
+            gate_split_k = 0
+            gate_aics = 0
+        gate_aic_offset = 0
+        single_aiv = False
+        fused_reduce_v1 = False
+        ws_split_k = _TGR_A5_MAX_SPLITK
+    c1_stripes = _ceil_div(h, _TGR_A5_C1_TILE_NH)
+    c1_aics = max(1, min(used_aic, c1_stripes))
+    raw_cols = r + gate_ws_cols
+    workspace_bytes = (
+        storage.tensor(m, d) + storage.tensor(m, r)
+        + _TGR_C0_PINGPONG_SLOTS * storage.tensor(m, raw_cols)
+        + _TGR_C0_PINGPONG_SLOTS * m * raw_cols * FP32_BYTES * ws_split_k
+        + storage.tensor(m, d)
+    )
+    return _TextGateTiling(
+        True, True, is_tuned and is_bf16, use_a1b4_n4k, False,
+        used_aic, m, down_tile_m, down_tile_n, down_split_k, gate_split_k, down_n_tiles,
+        down_aics, gate_aics, gate_aic_offset, c1_stripes, c1_aics,
+        d, d if has_gate else 0,
+        single_aiv, fused_reduce_v1, gate_ws_cols, workspace_bytes,
+    )
+
+
+def _text_gate_tiling_a2_small(
+    m: int, d: int, r: int, c: int, has_gate: bool, is_bf16: bool, is_tuned: bool,
+    storage: _Storage, aic_num: int, k_blocks: int, gate_ws_cols: int,
+) -> _TextGateTiling:
+    fullb_max_m = _TGR_A2_TUNED_FULLB_M_MAX if (is_bf16 and has_gate) else _TGR_A2_FULLB_M_MAX
+    a2_fullb = is_tuned and m <= fullb_max_m
+    c1_stripes = _ceil_div(d, _TGR_A2_L1N1)
+    if a2_fullb:
+        m_task = _TGR_MTASK_LARGE if m > _TGR_MTASK_LARGE else _TGR_MTASK_MEDIUM
+        used_aic = max(1, aic_num)
+        down_tile_m = m_task
+        down_tile_n = _TGR_A5_DOWN_TILE_N
+        down_split_k = min(_TGR_A2_FULLB_SPLITK, k_blocks)
+        gate_split_k = down_split_k if has_gate else 0
+        down_n_tiles = _ceil_div(r, down_tile_n)
+        down_aics = min(used_aic, down_split_k * down_n_tiles)
+        gate_aics = min(used_aic, gate_split_k) if has_gate else 0
+        gate_aic_offset = 0
+        single_aiv = m <= _TGR_A5_A1B4_N4K_M_MAX and m < used_aic
+        fused_reduce_v1 = True
+        ws_split_k = down_split_k
+    else:
+        if m >= _TGR_MTASK_LARGE:
+            m_task = _align_up(_ceil_div(m, _TGR_SUBBLOCK_PAIR), _TGR_MTASK_SMALL)
+        elif m >= _TGR_MTASK_MEDIUM:
+            m_task = _TGR_MTASK_LARGE
+        else:
+            m_task = _TGR_MTASK_SMALL
+        n_concat = r + (c if has_gate else 0)
+        n_slice_c0 = _ceil_div(n_concat, _TGR_A2_SMALL_L1N0)
+        c0_loops = n_slice_c0 * _ceil_div(m_task, _TGR_A2_SMALL_C0_M)
+        used_aic = max(1, min(aic_num, max(c0_loops, c1_stripes)))
+        down_tile_m = _TGR_A2_SMALL_C0_M
+        down_tile_n = _TGR_A2_SMALL_L1N0
+        down_split_k = 1
+        gate_split_k = 1 if has_gate else 0
+        down_n_tiles = _ceil_div(r, down_tile_n)
+        m_tiles = _ceil_div(min(m, m_task), down_tile_m)
+        down_aics = max(1, min(used_aic, m_tiles * down_n_tiles))
+        if has_gate and used_aic > down_aics:
+            gate_aic_offset = down_aics
+            gate_aics = max(1, min(used_aic - gate_aic_offset, m_tiles))
+        else:
+            gate_aic_offset = 0
+            gate_aics = max(1, min(used_aic, m_tiles)) if has_gate else 0
+        single_aiv = False
+        fused_reduce_v1 = False
+        ws_split_k = 1
+    c1_aics = max(1, min(used_aic, c1_stripes))
+    n_ws = _align_up(r + (c if has_gate else 0), _TGR_A2_WS_ALIGN)
+    splitk_ws = (
+        _TGR_C0_PINGPONG_SLOTS * m_task * n_ws * FP32_BYTES * ws_split_k
+        if ws_split_k > 1 else 0
+    )
+    workspace_bytes = (
+        storage.tensor(m, d) + storage.tensor(m, r)
+        + _TGR_C0_PINGPONG_SLOTS * m_task * (r + (c if has_gate else 0)) * FP32_BYTES
+        + splitk_ws
+        + storage.tensor(m, d)
+    )
+    return _TextGateTiling(
+        True, False, is_tuned and is_bf16 and has_gate, False, a2_fullb,
+        used_aic, m_task, down_tile_m, down_tile_n, down_split_k, gate_split_k, down_n_tiles,
+        down_aics, gate_aics, gate_aic_offset, c1_stripes, c1_aics,
+        d, d if has_gate else 0,
+        single_aiv, fused_reduce_v1, gate_ws_cols, workspace_bytes,
+    )
+
+
+def _text_gate_tiling(
+    spec: HyperConnKernelSpec, storage: _Storage, hw: ResolvedHardwareEnv, aic_num: int,
+) -> _TextGateTiling:
+    params = spec.text_gated.value
+    m, h, d, r, c = spec.tokens, spec.hidden_size, params.d_dim, params.rank, params.hc_mult
+    has_gate = params.has_gate
+    is_a5 = _reg_base(hw)
+    is_bf16 = spec.dtype in {"bf16", "bfloat16"}
+    is_tuned = (
+        aic_num >= _TGR_TUNED_MIN_AIC and d == _TGR_TUNED_D and r == _TGR_TUNED_R
+        and c == _TGR_TUNED_C and h == _TGR_TUNED_H
+    )
+    if is_a5:
+        a5_tuned = is_tuned and is_bf16
+        small_thresh = (
+            (_TGR_A5_TUNED_SMALL_M_GATE if has_gate else _TGR_A5_TUNED_SMALL_M_NO_GATE) + 1
+            if a5_tuned else _TGR_SMALL_M_THRESH_A5
+        )
+    else:
+        a2_tuned = is_tuned and is_bf16 and has_gate
+        small_thresh = (_TGR_A2_TUNED_SMALL_M_MAX + 1) if a2_tuned else _TGR_SMALL_M_THRESH_A2
+
+    k_blocks = max(1, _ceil_div(d, _TGR_K_ALIGN))
+    gate_ws_cols = _align_up(c, _TGR_GATE_PARTIAL_COLS_ALIGN) if (is_a5 and has_gate) else (c if has_gate else 0)
+    if m < small_thresh:
+        if is_a5:
+            return _text_gate_tiling_a5_small(
+                m, h, d, r, has_gate, is_bf16, is_tuned, storage, aic_num, k_blocks, gate_ws_cols,
+            )
+        return _text_gate_tiling_a2_small(
+            m, d, r, c, has_gate, is_bf16, is_tuned, storage, aic_num, k_blocks, gate_ws_cols,
+        )
+
+    m_task = _TGR_MTASK_LARGE
+    if _ceil_div(m, m_task) < aic_num:
+        m_task = _TGR_MTASK_MEDIUM
+    task_num = _ceil_div(m, m_task)
+    used_aic = max(1, min(aic_num, task_num))
+    c0_cols = (_align_up(r, _TGR_K_ALIGN) + gate_ws_cols) if is_a5 else (r + (c if has_gate else 0))
+    c0_rows = _TGR_MTASK_LARGE if is_a5 else m_task
+    c0_slot = storage.tensor(c0_rows, c0_cols) if is_a5 else c0_rows * c0_cols * FP32_BYTES
+    workspace_bytes = (
+        used_aic * _TGR_RING_XN_SLOTS * storage.tensor(m_task, d)
+        + used_aic * _TGR_RING_DOWN_SLOTS * storage.tensor(m_task, r)
+        + used_aic * _TGR_C0_PINGPONG_SLOTS * c0_slot
+        + storage.tensor(m, d)
+    )
+    return _TextGateTiling(
+        False, is_a5, False, False, False,
+        used_aic, m_task, m_task, r, 1, 1 if has_gate else 0, 1,
+        used_aic, used_aic if has_gate else 0, 0, used_aic, used_aic,
+        d, d if has_gate else 0, False, False, gate_ws_cols, workspace_bytes,
+    )
+
+
+def _emit_tgr_aic_cohort(
+    schedule: _Schedule,
+    prefix: str,
+    owners: tuple[int, ...],
+    *,
+    x_bytes: int,
+    w_bytes: int,
+    flops: int,
+    mte1_bytes: int,
+    fix_bytes: int,
+    x_resident: bool,
+    w_port: Slot[PortName],
+    caps: tuple[PipeCapTerm, ...],
+    precision: ComputePrecision,
+    storage: _Storage,
+    dequant_elems: int,
+    after: tuple[str, ...] | None,
+) -> str:
+    """Emit one AIC cohort's GM loads, optional A2 dequant, Cube matmul, and Fixpipe store."""
+    w_after = after
+    if x_bytes > 0:
+        schedule.move(
+            f"{prefix}_x_reload", x_bytes, pipe="mte2_aic",
+            resident=x_resident, owners=owners, caps=caps, after=after,
+        )
+        w_after = None
+    schedule.move(
+        f"{prefix}_w_read", w_bytes, pipe="mte2_aic",
+        owners=owners, operand_ports=(w_port,), caps=caps, after=w_after,
+    )
+    eff_mte1 = mte1_bytes
+    if storage.bits < 16 and precision == "bf16" and dequant_elems > 0:
+        schedule.vector(f"{prefix}_dequant", dequant_elems)
+        eff_mte1 = 2 * dequant_elems
+    placement = (PipePlacement("aic", owners), PipePlacement("mte1", owners)) if owners else ()
+    schedule.stage(
+        f"{prefix}_matmul",
+        work=ResourceWorkTerms(aic_flops=((precision, flops),), mte1_bytes=eff_mte1),
+        placement=placement,
+    )
+    store_name = f"{prefix}_store"
+    schedule.move(store_name, fix_bytes, pipe="fixpipe", direction="write", owners=owners)
+    return store_name
+
+
+def _text_gate_a5_c0_small(
+    schedule: _Schedule,
+    hw: ResolvedHardwareEnv,
+    tiling: _TextGateTiling,
+    storage: _Storage,
+    precision: ComputePrecision,
+    *,
+    t: int,
+    d: int,
+    r: int,
+    gates: int,
+    aic_pool: tuple[int, ...],
+    v0_tail: str,
+    x_c0_resident: bool,
+    w_down_port: Slot[PortName],
+    w_gate_port: Slot[PortName],
+) -> tuple[list[str], int, int]:
+    """Emit A5 small-M C0 down+gate cohorts with exact divmod split-K and owner-local dependencies."""
+    pool = aic_pool[:tiling.used_aic]
+    m_tiles = (t,) if tiling.a1b4_small else _tgr_dim_tiles(t, tiling.down_tile_m)
+    n_tiles = _tgr_dim_tiles(r, tiling.down_tile_n)
+    down_k_tiles = _tgr_splitk_tile_ks(d, tiling.down_split_k)
+    down_tasks = [(am, an, ak) for am in m_tiles for an in n_tiles for ak in down_k_tiles]
+
+    per_owner_down: dict[int, list[tuple[int, int, int]]] = {}
+    for task_idx, task in enumerate(down_tasks):
+        owner = pool[task_idx % len(pool)]
+        if owner not in per_owner_down:
+            per_owner_down[owner] = []
+        per_owner_down[owner].append(task)
+
+    down_groups: dict[tuple[int, int, int, int, int, int], list[int]] = {}
+    for owner, tasks in per_owner_down.items():
+        x_core = sum(storage.tensor(am, ak) for am, _, ak in tasks)
+        w_core = sum(storage.tensor(an, ak) for _, an, ak in tasks)
+        flops_core = sum(2 * am * ak * an for am, an, ak in tasks)
+        mte1_core = x_core + w_core
+        fix_core = sum(
+            am * an * FP32_BYTES if tiling.down_split_k > 1 else storage.tensor(am, an)
+            for am, an, _ in tasks
+        )
+        dq_core = sum((am + an) * ak for am, an, ak in tasks)
+        key = (x_core, w_core, flops_core, mte1_core, fix_core, dq_core)
+        if key not in down_groups:
+            down_groups[key] = []
+        down_groups[key].append(owner)
+
+    active_down = len(per_owner_down)
+    gate_disjoint = bool(gates) and tiling.gate_aic_offset > 0
+    active_c0 = active_down + (tiling.gate_aics if gate_disjoint else 0)
+    owner_down_tail: dict[int, str] = {}
+    down_tails: list[str] = []
+    for idx, (key, owners_list) in enumerate(down_groups.items()):
+        x_core, w_core, flops_core, mte1_core, fix_core, dq_core = key
+        owners = tuple(owners_list)
+        cnt = len(owners)
+        caps = _tgr_aic_read_caps(hw, schedule.arch, active_c0, cnt)
+        tail = _emit_tgr_aic_cohort(
+            schedule, f"down_c{idx}", owners,
+            x_bytes=x_core * cnt, w_bytes=w_core * cnt, flops=flops_core * cnt,
+            mte1_bytes=mte1_core * cnt, fix_bytes=fix_core * cnt,
+            x_resident=x_c0_resident, w_port=w_down_port, caps=caps,
+            precision=precision, storage=storage, dequant_elems=dq_core * cnt,
+            after=(v0_tail,),
+        )
+        down_tails.append(tail)
+        for owner in owners:
+            owner_down_tail[owner] = tail
+
+    down_partial_bytes = (
+        tiling.down_split_k * t * r * FP32_BYTES if tiling.down_split_k > 1 else storage.tensor(t, r)
+    )
+    gate_partial_bytes = 0
+    if not gates:
+        return down_tails, down_partial_bytes, gate_partial_bytes
+
+    gate_m_tiles = (t,) if tiling.a1b4_small else _tgr_dim_tiles(t, _TGR_A5_GATE_TILE_M)
+    gate_k_tiles = _tgr_splitk_tile_ks(d, tiling.gate_split_k)
+    gate_tasks = [(gm, gk) for gm in gate_m_tiles for gk in gate_k_tiles]
+    gate_pool = pool[tiling.gate_aic_offset:] if gate_disjoint else pool
+    per_owner_gate: dict[int, list[tuple[int, int]]] = {}
+    for task_idx, gtask in enumerate(gate_tasks):
+        owner = gate_pool[task_idx % len(gate_pool)]
+        if owner not in per_owner_gate:
+            per_owner_gate[owner] = []
+        per_owner_gate[owner].append(gtask)
+
+    gate_groups: dict[tuple[str, int, int, int, int, int, int], list[int]] = {}
+    for owner, gtasks in per_owner_gate.items():
+        pred = owner_down_tail[owner] if (not gate_disjoint and owner in owner_down_tail) else v0_tail
+        gx_core = sum(storage.tensor(gm, gk) for gm, gk in gtasks)
+        gw_core = sum(storage.tensor(gates, gk) for _, gk in gtasks)
+        gflops_core = sum(2 * gm * gk * gates for gm, gk in gtasks)
+        gmte1_core = gx_core + gw_core
+        gfix_core = sum(
+            gm * tiling.gate_ws_cols * FP32_BYTES if tiling.gate_split_k > 1 else storage.tensor(gm, gates)
+            for gm, _ in gtasks
+        )
+        gdq_core = sum((gm + gates) * gk for gm, gk in gtasks)
+        gkey = (pred, gx_core, gw_core, gflops_core, gmte1_core, gfix_core, gdq_core)
+        if gkey not in gate_groups:
+            gate_groups[gkey] = []
+        gate_groups[gkey].append(owner)
+
+    active_gate = active_c0 if gate_disjoint else len(per_owner_gate)
+    consumed_down_tails: set[str] = set()
+    gate_tails: list[str] = []
+    for idx, (gkey, owners_list) in enumerate(gate_groups.items()):
+        pred, gx_core, gw_core, gflops_core, gmte1_core, gfix_core, gdq_core = gkey
+        owners = tuple(owners_list)
+        cnt = len(owners)
+        caps = _tgr_aic_read_caps(hw, schedule.arch, active_gate, cnt)
+        tail = _emit_tgr_aic_cohort(
+            schedule, f"gate_c{idx}", owners,
+            x_bytes=gx_core * cnt, w_bytes=gw_core * cnt, flops=gflops_core * cnt,
+            mte1_bytes=gmte1_core * cnt, fix_bytes=gfix_core * cnt,
+            x_resident=x_c0_resident, w_port=w_gate_port, caps=caps,
+            precision=precision, storage=storage, dequant_elems=gdq_core * cnt,
+            after=(pred,),
+        )
+        gate_tails.append(tail)
+        if pred != v0_tail:
+            consumed_down_tails.add(pred)
+
+    gate_partial_bytes = (
+        tiling.gate_split_k * t * tiling.gate_ws_cols * FP32_BYTES
+        if tiling.gate_split_k > 1 else storage.tensor(t, gates)
+    )
+    c0_tails = [tail for tail in down_tails if tail not in consumed_down_tails] + gate_tails
+    return c0_tails, down_partial_bytes, gate_partial_bytes
+
+
+def _text_gate_a2_c0_small(
+    schedule: _Schedule,
+    hw: ResolvedHardwareEnv,
+    tiling: _TextGateTiling,
+    storage: _Storage,
+    precision: ComputePrecision,
+    *,
+    t: int,
+    d: int,
+    r: int,
+    gates: int,
+    aic_pool: tuple[int, ...],
+    v0_tail: str,
+    x_c0_resident: bool,
+    w_down_port: Slot[PortName],
+    w_gate_port: Slot[PortName],
+) -> tuple[list[str], int, int]:
+    """Emit A3 non-specialized small-M C0: ``ceil(R/64)`` down tiles + independent gate tail tile."""
+    pool = aic_pool[:tiling.used_aic]
+    m_tiles = _tgr_dim_tiles(t, _TGR_A2_SMALL_C0_M)
+    down_n_tiles = _tgr_dim_tiles(r, _TGR_A2_SMALL_L1N0)
+    all_tasks: list[tuple[bool, int, int]] = []
+    for am in m_tiles:
+        for an in down_n_tiles:
+            all_tasks.append((False, am, an))
+        if gates:
+            all_tasks.append((True, am, gates))
+
+    wave_size = len(pool)
+    prev_wave_tails: tuple[str, ...] = (v0_tail,)
+    for wave_idx, offset in enumerate(range(0, len(all_tasks), wave_size)):
+        wave_tasks = all_tasks[offset:offset + wave_size]
+        active_wave = len(wave_tasks)
+        down_groups: dict[tuple[int, int], list[int]] = {}
+        gate_groups: dict[tuple[int, int], list[int]] = {}
+        for slot_idx, (is_gate, am, an) in enumerate(wave_tasks):
+            owner = pool[slot_idx]
+            target = gate_groups if is_gate else down_groups
+            key = (am, an)
+            if key not in target:
+                target[key] = []
+            target[key].append(owner)
+        wave_tails: list[str] = []
+        for idx, ((am, an), owners_list) in enumerate(down_groups.items()):
+            owners = tuple(owners_list)
+            cnt = len(owners)
+            caps = _tgr_aic_read_caps(hw, schedule.arch, active_wave, cnt)
+            x_tile = storage.tensor(am, d) * cnt
+            w_tile = storage.tensor(an, d) * cnt
+            tail = _emit_tgr_aic_cohort(
+                schedule, f"a2_c0_w{wave_idx}_down_{idx}", owners,
+                x_bytes=x_tile, w_bytes=w_tile, flops=2 * am * d * an * cnt,
+                mte1_bytes=x_tile + w_tile, fix_bytes=storage.tensor(am, an) * cnt,
+                x_resident=x_c0_resident, w_port=w_down_port, caps=caps,
+                precision=precision, storage=storage, dequant_elems=(am + an) * d * cnt,
+                after=prev_wave_tails,
+            )
+            wave_tails.append(tail)
+        for idx, ((am, an), owners_list) in enumerate(gate_groups.items()):
+            owners = tuple(owners_list)
+            cnt = len(owners)
+            caps = _tgr_aic_read_caps(hw, schedule.arch, active_wave, cnt)
+            x_tile = storage.tensor(am, d) * cnt
+            w_tile = storage.tensor(an, d) * cnt
+            tail = _emit_tgr_aic_cohort(
+                schedule, f"a2_c0_w{wave_idx}_gate_{idx}", owners,
+                x_bytes=x_tile, w_bytes=w_tile, flops=2 * am * d * an * cnt,
+                mte1_bytes=x_tile + w_tile, fix_bytes=storage.tensor(am, an) * cnt,
+                x_resident=x_c0_resident, w_port=w_gate_port, caps=caps,
+                precision=precision, storage=storage, dequant_elems=(am + an) * d * cnt,
+                after=prev_wave_tails,
+            )
+            wave_tails.append(tail)
+        prev_wave_tails = tuple(wave_tails)
+    return list(prev_wave_tails), storage.tensor(t, r), (storage.tensor(t, gates) if gates else 0)
+
+
+def _text_gate_splitk_reduce(
+    schedule: _Schedule, tiling: _TextGateTiling, storage: _Storage,
+    t: int, r: int, gates: int, act_bytes: int, gate_bytes: int,
+    down_partial_bytes: int, gate_partial_bytes: int,
+    launched_aivs: tuple[int, ...], v1_owners: tuple[int, ...],
+    sync: _TgrSyncLatencies,
+    ws_reduce_down: int, ws_reduce_gate: int, ws_v1_raw: int,
+) -> None:
+    need_down_reduce = tiling.down_split_k > 1
+    need_gate_reduce = bool(gates) and tiling.gate_split_k > 1
+    if not need_down_reduce and not need_gate_reduce:
+        raw_bytes = act_bytes + gate_bytes
+        schedule.move("down_output_reload", raw_bytes, pipe="mte2_aiv",
+                      resident=_fits_l2(schedule.arch, ws_v1_raw), owners=v1_owners)
+        return
+    if need_down_reduce:
+        reduce_down_owners = (
+            v1_owners if tiling.fused_reduce_v1
+            else launched_aivs[:max(1, min(len(launched_aivs), _ceil_div(t * r, _TGR_K_ALIGN)))]
+        )
+        max_elems_chunk = max(1, _TGR_SPLITK_REDUCE_UB_BYTES // (FP32_BYTES * (tiling.down_split_k + 1)))
+        down_waves = max(1, _ceil_div(t * r, len(reduce_down_owners) * max_elems_chunk))
+        schedule.move("splitk_down_partials_reload", down_partial_bytes, pipe="mte2_aiv",
+                      resident=_fits_l2(schedule.arch, ws_reduce_down), owners=reduce_down_owners)
+        schedule.vector(
+            "splitk_down_reduce", t * r * tiling.down_split_k, owners=reduce_down_owners,
+            latency_ms=down_waves * (sync.mte2_v_ms + (tiling.down_split_k - 1) * sync.pipe_v_ms),
+        )
+        if not tiling.fused_reduce_v1:
+            schedule.move(
+                "splitk_down_reduced_store", act_bytes, pipe="mte3", direction="write",
+                owners=reduce_down_owners,
+                latency_ms=down_waves * sync.v_mte3_ms + sync.pipe_all_ms,
+            )
+    if need_gate_reduce:
+        reduce_gate_owners = _row_aiv_owners(t, storage.tensor(1, gates), launched_aivs)
+        gate_waves = _ceil_div(t, len(reduce_gate_owners))
+        schedule.move("splitk_gate_partials_reload", gate_partial_bytes, pipe="mte2_aiv",
+                      resident=_fits_l2(schedule.arch, ws_reduce_gate), owners=reduce_gate_owners)
+        schedule.vector(
+            "splitk_gate_reduce", t * gates * tiling.gate_split_k, owners=reduce_gate_owners,
+            latency_ms=gate_waves * (sync.mte2_v_ms + (tiling.gate_split_k - 1) * sync.pipe_v_ms),
+        )
+        if not tiling.fused_reduce_v1:
+            schedule.move(
+                "splitk_gate_reduced_store", gate_bytes, pipe="mte3", direction="write",
+                owners=reduce_gate_owners,
+                latency_ms=gate_waves * sync.v_mte3_ms + sync.pipe_all_ms,
+            )
+    if not tiling.fused_reduce_v1:
+        if sync.aiv_sync_ms > 0.0:
+            schedule.stage("splitk_reduce_sync", latency_ms=sync.aiv_sync_ms)
+        raw_bytes = act_bytes + gate_bytes
+        schedule.move("down_output_reload", raw_bytes, pipe="mte2_aiv",
+                      resident=_fits_l2(schedule.arch, ws_v1_raw), owners=v1_owners)
+
+
+def _text_gate_a5_c1_epilogue(
+    schedule: _Schedule,
+    hw: ResolvedHardwareEnv,
+    tiling: _TextGateTiling,
+    storage: _Storage,
+    precision: ComputePrecision,
+    *,
+    t: int,
+    h: int,
+    r: int,
+    channels: int,
+    aic_pool: tuple[int, ...],
+    launched_aivs: tuple[int, ...],
+    subblocks: int,
+    v1_tail: str,
+    sync: _TgrSyncLatencies,
+    small_sync_ms: float,
+    act_c1_resident: bool,
+    c1_slot_resident: bool,
+    v0_to_v2_resident: bool,
+    w_up_port: Slot[PortName],
+    mixed_port: Slot[PortName],
+) -> None:
+    """Emit A5 small-M C1+V2 2-slot ping-pong (``slot = c & 1``) across ``NH=96`` stripes."""
+    small_tile = t <= _TGR_A5_C1_TM_SMALL
+    tm = _TGR_A5_C1_TM_SMALL if small_tile else _TGR_A5_C1_TM_LARGE
+    act_resident_l1 = (not small_tile) and r <= _TGR_A5_C1_LK_LARGE
+    m_tiles = _tgr_dim_tiles(t, tm)
+    h_stripes = _tgr_dim_tiles(h, _TGR_A5_C1_TILE_NH)
+    stripe_tasks = [(am, an) for am in m_tiles for an in h_stripes]
+    pool = aic_pool[:tiling.used_aic]
+
+    per_cid: dict[int, list[tuple[int, int]]] = {}
+    for idx, task in enumerate(stripe_tasks):
+        cid = idx % len(pool)
+        if cid not in per_cid:
+            per_cid[cid] = []
+        per_cid[cid].append(task)
+
+    cohorts: dict[tuple[int, int, int, int], list[int]] = {}
+    for cid, tasks in per_cid.items():
+        am_sum = sum(am for am, _ in tasks)
+        elems_core = sum(am * an for am, an in tasks)
+        an_sum = sum(an for _, an in tasks)
+        max_am = max(am for am, _ in tasks)
+        key = (am_sum, an_sum, elems_core, max_am)
+        if key not in cohorts:
+            cohorts[key] = []
+        cohorts[key].append(cid)
+
+    active_c1 = len(per_cid)
+    drain_tails: list[str] = []
+    for cohort_idx, (key, cid_list) in enumerate(cohorts.items()):
+        am_sum, an_sum, elems_core, max_am = key
+        cube_owners = tuple(pool[cid] for cid in cid_list)
+        cnt = len(cube_owners)
+        active_sub = max(1, min(max_am, subblocks))
+        vec_list = [
+            launched_aivs[cid * subblocks + sub]
+            for cid in cid_list
+            for sub in range(active_sub)
+            if cid * subblocks + sub < len(launched_aivs)
+        ]
+        vec_owners = tuple(vec_list) if vec_list else launched_aivs[:1]
+        c1_caps = _tgr_aic_read_caps(hw, schedule.arch, active_c1, cnt)
+
+        pfx = f"c1_s{cohort_idx}"
+        act_slice = storage.tensor(am_sum, r) * cnt
+        w_up_slice = storage.tensor(an_sum, r) * cnt
+        up_slice = storage.tensor(elems_core, 1) * cnt
+        up_flops = 2 * elems_core * r * cnt
+        up_mte1 = act_slice + w_up_slice
+        rows_per_aiv = max(1, _ceil_div(am_sum, active_sub))
+        v2_stripes = _ceil_div(rows_per_aiv, _TGR_V2_STRIPE_ROWS)
+
+        prev_cube_done: str | None = None
+        prev_aiv_done: str | None = None
+        slot_release: dict[int, str] = {}
+        for ch in range(channels):
+            slot = ch & 1
+            emit_flag = _TGR_A5_C1_EMIT_FLAG_BASE + slot
+            release_flag = _TGR_A5_C1_RELEASE_FLAG_BASE + slot
+            cube_deps: list[str] = [v1_tail if prev_cube_done is None else prev_cube_done]
+            if slot in slot_release and slot_release[slot] not in cube_deps:
+                cube_deps.append(slot_release[slot])
+            cube_after = tuple(cube_deps)
+
+            need_act_reload = (ch == 0) or (not act_resident_l1)
+            w_after: tuple[str, ...] | None = cube_after
+            if need_act_reload:
+                schedule.move(
+                    f"{pfx}_c{ch}_act_reload", act_slice, pipe="mte2_aic",
+                    resident=act_c1_resident, owners=cube_owners, caps=c1_caps, after=cube_after,
+                )
+                w_after = None
+            schedule.move(
+                f"{pfx}_c{ch}_w_up_read", w_up_slice, pipe="mte2_aic",
+                owners=cube_owners, operand_ports=(w_up_port,), caps=c1_caps, after=w_after,
+            )
+            schedule.stage(
+                f"{pfx}_c{ch}_up_matmul",
+                work=ResourceWorkTerms(aic_flops=((precision, up_flops),), mte1_bytes=up_mte1),
+                placement=(PipePlacement("aic", cube_owners), PipePlacement("mte1", cube_owners)),
+            )
+            schedule.move(
+                f"{pfx}_c{ch}_up_store", up_slice, pipe="fixpipe", direction="write", owners=cube_owners,
+            )
+            emit_stage = f"{pfx}_c{ch}_emit_f{emit_flag}"
+            schedule.stage(emit_stage, latency_ms=sync.pipe_all_ms + sync.cv_sync_ms)
+            prev_cube_done = emit_stage
+
+            aiv_after = (emit_stage,) if prev_aiv_done is None else (emit_stage, prev_aiv_done)
+            schedule.move(
+                f"{pfx}_c{ch}_up_reload", up_slice, pipe="mte2_aiv",
+                resident=c1_slot_resident, owners=vec_owners, after=aiv_after,
+            )
+            schedule.move(
+                f"{pfx}_c{ch}_xn_reload", up_slice, pipe="mte2_aiv",
+                resident=v0_to_v2_resident, owners=vec_owners,
+            )
+            pipe_v_barriers = (
+                _TGR_V2_PIPE_V_BARRIERS_FIRST_CHANNEL if ch == 0 else _TGR_V2_PIPE_V_BARRIERS_BASE
+            )
+            v2_intracore_ms = v2_stripes * (sync.mte2_v_ms + pipe_v_barriers * sync.pipe_v_ms)
+            mix_ops = elems_core * cnt * (
+                _TGR_V2_CHANNEL_OPS_PER_ELEM + int(ch == channels - 1)
+            )
+            schedule.vector(f"{pfx}_c{ch}_v2_mix", mix_ops, owners=vec_owners, latency_ms=v2_intracore_ms)
+            if ch == channels - 1:
+                schedule.move(
+                    f"{pfx}_text_output", up_slice, pipe="mte3", direction="write",
+                    owners=vec_owners, latency_ms=v2_stripes * sync.v_mte3_ms,
+                    operand_ports=(mixed_port,),
+                )
+            release_stage = f"{pfx}_c{ch}_release_f{release_flag}"
+            schedule.stage(release_stage, latency_ms=v2_stripes * sync.pipe_all_ms + sync.cv_sync_ms)
+            slot_release[slot] = release_stage
+            prev_aiv_done = release_stage
+
+        drain_deps = tuple(slot_release[s] for s in sorted(slot_release))
+        drain_stage = f"{pfx}_slot_drain"
+        schedule.stage(drain_stage, latency_ms=sync.pipe_all_ms, after=drain_deps)
+        drain_tails.append(drain_stage)
+
+    if small_sync_ms > 0.0:
+        schedule.stage("epilogue_sync_all", latency_ms=small_sync_ms, after=tuple(drain_tails))
+    elif len(drain_tails) > 1:
+        schedule.stage("c1_epilogue_join", after=tuple(drain_tails))
+
+
+def _text_gate_a2_c1_small(
+    schedule: _Schedule,
+    hw: ResolvedHardwareEnv,
+    tiling: _TextGateTiling,
+    storage: _Storage,
+    precision: ComputePrecision,
+    *,
+    t: int,
+    h: int,
+    d: int,
+    r: int,
+    mixing: int,
+    aic_pool: tuple[int, ...],
+    launched_aivs: tuple[int, ...],
+    subblocks: int,
+    v1_tail: str,
+    sync: _TgrSyncLatencies,
+    small_sync_ms: float,
+    act_c1_resident: bool,
+    c1_v2_resident: bool,
+    v0_to_v2_resident: bool,
+    w_up_port: Slot[PortName],
+    mixed_port: Slot[PortName],
+) -> None:
+    """Emit A3 non-specialized small-M C1 wave schedule (``ceil(D/256)`` tiles) + V2 epilogue."""
+    pool = aic_pool[:tiling.used_aic]
+    m_tiles = _tgr_dim_tiles(t, _TGR_A2_C1_L1M)
+    n_tiles = _tgr_dim_tiles(d, _TGR_A2_L1N1)
+    c1_tasks = [(am, an) for am in m_tiles for an in n_tiles]
+    act_l1_resident = t <= _TGR_A2_C1_L1M and r <= _TGR_A2_C1_L1K
+
+    wave_size = len(pool)
+    prev_tails: tuple[str, ...] = (v1_tail,)
+    for wave_idx, offset in enumerate(range(0, len(c1_tasks), wave_size)):
+        wave_tasks = c1_tasks[offset:offset + wave_size]
+        active_wave = len(wave_tasks)
+        groups: dict[tuple[int, int], list[int]] = {}
+        for slot_idx, key in enumerate(wave_tasks):
+            if key not in groups:
+                groups[key] = []
+            groups[key].append(pool[slot_idx])
+        wave_tails: list[str] = []
+        for idx, ((am, an), owners_list) in enumerate(groups.items()):
+            owners = tuple(owners_list)
+            cnt = len(owners)
+            caps = _tgr_aic_read_caps(hw, schedule.arch, active_wave, cnt)
+            need_act = (wave_idx == 0) or (not act_l1_resident)
+            act_slice = storage.tensor(am, r) * cnt
+            w_slice = storage.tensor(an, r) * cnt
+            tail = _emit_tgr_aic_cohort(
+                schedule, f"a2_c1_w{wave_idx}_g{idx}", owners,
+                x_bytes=act_slice if need_act else 0, w_bytes=w_slice,
+                flops=2 * am * r * an * cnt, mte1_bytes=act_slice + w_slice,
+                fix_bytes=storage.tensor(am, an) * cnt,
+                x_resident=act_c1_resident, w_port=w_up_port, caps=caps,
+                precision=precision, storage=storage, dequant_elems=(am + an) * r * cnt,
+                after=prev_tails,
+            )
+            wave_tails.append(tail)
+        prev_tails = tuple(wave_tails)
+
+    if sync.cv_sync_ms > 0.0:
+        schedule.stage("c1_v2_sync", latency_ms=sync.cv_sync_ms, after=prev_tails)
+    elif len(prev_tails) > 1:
+        schedule.stage("c1_v2_join", after=prev_tails)
+
+    v2_owners = launched_aivs[:max(1, min(len(launched_aivs), tiling.c1_aics * min(t, subblocks)))]
+    x_bytes = storage.tensor(t, d)
+    schedule.move("up_output_reload", x_bytes, pipe="mte2_aiv", resident=c1_v2_resident, owners=v2_owners)
+    schedule.move("normalized_input_for_mix", x_bytes, pipe="mte2_aiv", resident=v0_to_v2_resident, owners=v2_owners)
+    schedule.vector("gated_reduction", mixing, owners=v2_owners)
+    schedule.move("text_output", storage.tensor(t, h), pipe="mte3", direction="write",
+                  owners=v2_owners, operand_ports=(mixed_port,))
+    if small_sync_ms > 0.0:
+        schedule.stage("epilogue_sync_all", latency_ms=small_sync_ms)
+
+
+def _text_gate_ring_c0(
+    schedule: _Schedule,
+    hw: ResolvedHardwareEnv,
+    tiling: _TextGateTiling,
+    storage: _Storage,
+    precision: ComputePrecision,
+    *,
+    t: int,
+    d: int,
+    r: int,
+    gates: int,
+    x: int,
+    act_bytes: int,
+    gate_bytes: int,
+    aic_pool: tuple[int, ...],
+    v0_tail: str,
+    x_c0_resident: bool,
+    w_down_port: Slot[PortName],
+    w_gate_port: Slot[PortName],
+) -> tuple[list[str], int, int]:
+    """Emit large-M ring or A3 fullB C0 down+gate projections with effective-owner P01 read caps."""
+    down_owners = aic_pool[:tiling.down_aics]
+    down_caps = _tgr_aic_read_caps(hw, schedule.arch, len(down_owners), len(down_owners))
+    schedule.move("normalized_input_reload", x * tiling.down_n_tiles, pipe="mte2_aic",
+                  resident=x_c0_resident, owners=down_owners, caps=down_caps, after=(v0_tail,))
+    schedule.matrix("down_projection", t, d, r, storage, precision,
+                    splits=tiling.down_split_k, operand_loaded=True, weight_port=w_down_port,
+                    owners=down_owners, k_padded=tiling.down_k_padded,
+                    operand_reuses=tiling.down_n_tiles, read_caps=down_caps)
+    down_partial_bytes = (
+        tiling.down_split_k * t * r * FP32_BYTES if tiling.down_split_k > 1 else act_bytes
+    )
+    schedule.move(
+        "splitk_down_partials_store" if tiling.down_split_k > 1 else "down_output_store",
+        down_partial_bytes, pipe="fixpipe", direction="write", owners=down_owners,
+    )
+    c0_tails = [schedule.stages[-1].stage_id]
+
+    gate_partial_bytes = 0
+    if gates:
+        gate_owners = aic_pool[tiling.gate_aic_offset:tiling.gate_aic_offset + tiling.gate_aics]
+        gate_caps = _tgr_aic_read_caps(hw, schedule.arch, len(gate_owners), len(gate_owners))
+        gate_after = (v0_tail,) if tiling.gate_aic_offset > 0 else None
+        schedule.move("gate_input_reload", x, pipe="mte2_aic", resident=x_c0_resident,
+                      owners=gate_owners, caps=gate_caps, after=gate_after)
+        schedule.matrix("gate_projection", t, d, gates, storage, precision,
+                        splits=tiling.gate_split_k, operand_loaded=True, weight_port=w_gate_port,
+                        owners=gate_owners, k_padded=tiling.gate_k_padded, read_caps=gate_caps)
+        gate_partial_bytes = (
+            tiling.gate_split_k * t * tiling.gate_ws_cols * FP32_BYTES
+            if tiling.gate_split_k > 1 else gate_bytes
+        )
+        schedule.move(
+            "splitk_gate_partials_store" if tiling.gate_split_k > 1 else "gate_output_store",
+            gate_partial_bytes, pipe="fixpipe", direction="write", owners=gate_owners,
+        )
+        if tiling.gate_aic_offset > 0:
+            c0_tails.append(schedule.stages[-1].stage_id)
+        else:
+            c0_tails = [schedule.stages[-1].stage_id]
+    return c0_tails, down_partial_bytes, gate_partial_bytes
+
+
+def _text_gate(schedule: _Schedule, op: PhysicalKernelOp, hw: ResolvedHardwareEnv,
+               spec: HyperConnKernelSpec, storage: _Storage, precision: ComputePrecision) -> None:
     params = spec.text_gated.value if spec.text_gated.present else None
     if params is None or min(params.hc_mult, params.d_dim, params.rank) < 1:
         raise ValueError("hyper_connections_invalid_text_gate_params")
-    t, h, d, r = spec.tokens, spec.hidden_size, params.d_dim, params.rank
+    t, h, d, r, c = spec.tokens, spec.hidden_size, params.d_dim, params.rank, params.hc_mult
     _, norm_work, activation, mixing, gates = text_gated_arithmetic(spec)
+    aic_pool = _aic_owners(op, schedule, schedule.arch.aic_count)
+    aiv_pool = _aiv_owners(op, schedule, schedule.arch.aiv_count)
+    tiling = _text_gate_tiling(spec, storage, hw, len(aic_pool))
+    subblocks = _TGR_SUBBLOCK_SINGLE if tiling.single_aiv else _TGR_SUBBLOCK_PAIR
+    launched_aivs = aiv_pool[:max(1, min(len(aiv_pool), tiling.used_aic * subblocks))]
+    sync = _tgr_sync_latencies_ms(hw, single_aiv=tiling.single_aiv)
+    small_sync_ms = sync.aiv_sync_ms if tiling.small_m else 0.0
+
     x = storage.tensor(t, d)
+    act_bytes = storage.tensor(t, r)
+    gate_bytes = storage.tensor(t, gates)
+    w_down_bytes = storage.tensor(r, d)
+    w_gate_bytes = storage.tensor(gates, d)
+    w_up_bytes = storage.tensor(d, r)
+    x_c0_resident = _fits_l2(schedule.arch, x + w_down_bytes + w_gate_bytes)
+
+    schedule.workspace = max(schedule.workspace, tiling.workspace_bytes)
+    nh = min(h, _TGR_A5_C1_TILE_NH)
+    stripe_rows = min(t, _TGR_V2_STRIPE_ROWS)
+    v2_ub = (
+        min(t, _TGR_V2_ACC_MAX_ROWS) * nh * FP32_BYTES
+        + _TGR_V2_TEMP_BUFFERS * (storage.tensor(stripe_rows, nh) + stripe_rows * nh * FP32_BYTES)
+    )
+    schedule.ub = max(schedule.ub, min(schedule.arch.ub_bytes, v2_ub))
+
     x_port = schedule.input_port("x", "input", "hidden_states")
+    gamma_port = schedule.input_port("gamma", "norm_weight")
+    w_down_port = schedule.input_port("w_down", "down_weight")
+    w_gate_port = schedule.input_port("w_gate")
+    w_up_port = schedule.input_port("w_up", "up_weight")
+    mixed_port = schedule.output_port("mixed", "y", "output")
+    inject_port = schedule.output_port("inject", "gate", "gates")
+
+    # Stage 1: input/residual load -> RMSNorm (V0) -> publish normalized_input -> P13 sync.
+    v0_owners = _row_aiv_owners(t, storage.tensor(1, d), launched_aivs)
     schedule.move("text_input", x, FP32_BYTES * d * int(params.has_gamma),
-                  operand_ports=(x_port, schedule.input_port("gamma", "norm_weight")))
-    schedule.vector("input_rms", sum(norm_work))
-    schedule.materialize("normalized_input", x, consumer_pipe="mte2_aic")
-    schedule.matrix("down_projection", t, d, r, storage, precision, operand_loaded=True,
-                    weight_port=schedule.input_port("w_down", "down_weight"))
+                  owners=v0_owners, operand_ports=(x_port, gamma_port))
+    schedule.vector("input_rms", sum(norm_work), owners=v0_owners)
+    schedule.move("normalized_input_store", x, pipe="mte3", direction="write", owners=v0_owners)
+    if small_sync_ms + sync.cv_sync_ms > 0.0:
+        schedule.stage("v0_sync_all" if tiling.small_m else "v0_sync",
+                       latency_ms=small_sync_ms + sync.cv_sync_ms)
+    v0_tail = schedule.stages[-1].stage_id
+
+    # Stage 2 & 3: C0 down + gate projection -> partial/raw publication (GM workspace).
+    if tiling.small_m and tiling.is_a5:
+        c0_tails, down_partial_bytes, gate_partial_bytes = _text_gate_a5_c0_small(
+            schedule, hw, tiling, storage, precision,
+            t=t, d=d, r=r, gates=gates, aic_pool=aic_pool, v0_tail=v0_tail,
+            x_c0_resident=x_c0_resident, w_down_port=w_down_port, w_gate_port=w_gate_port,
+        )
+    elif tiling.small_m and not tiling.a2_fullb:
+        c0_tails, down_partial_bytes, gate_partial_bytes = _text_gate_a2_c0_small(
+            schedule, hw, tiling, storage, precision,
+            t=t, d=d, r=r, gates=gates, aic_pool=aic_pool, v0_tail=v0_tail,
+            x_c0_resident=x_c0_resident, w_down_port=w_down_port, w_gate_port=w_gate_port,
+        )
+    else:
+        c0_tails, down_partial_bytes, gate_partial_bytes = _text_gate_ring_c0(
+            schedule, hw, tiling, storage, precision,
+            t=t, d=d, r=r, gates=gates, x=x, act_bytes=act_bytes, gate_bytes=gate_bytes,
+            aic_pool=aic_pool, v0_tail=v0_tail, x_c0_resident=x_c0_resident,
+            w_down_port=w_down_port, w_gate_port=w_gate_port,
+        )
+
+    # Stage 4: cross-core reduction (P13 SyncAll / barrier) + V1 activation/gating.
+    c0_sync_ms = sync.cv_sync_ms + small_sync_ms
+    if c0_sync_ms > 0.0:
+        schedule.stage("splitk_c0_sync" if tiling.down_split_k > 1 else "c0_sync",
+                       latency_ms=c0_sync_ms, after=tuple(c0_tails))
+    elif len(c0_tails) > 1:
+        schedule.stage("c0_join", after=tuple(c0_tails))
+
+    ws_reduce_down = down_partial_bytes + w_down_bytes + w_gate_bytes
+    ws_reduce_gate = gate_partial_bytes + down_partial_bytes + w_gate_bytes
+    ws_v1_raw = act_bytes + gate_bytes
+    v1_row_cols = gates if gates else r
+    v1_owners = _row_aiv_owners(t, storage.tensor(1, v1_row_cols), launched_aivs)
+    _text_gate_splitk_reduce(
+        schedule, tiling, storage, t, r, gates, act_bytes, gate_bytes,
+        down_partial_bytes, gate_partial_bytes, launched_aivs, v1_owners,
+        sync, ws_reduce_down, ws_reduce_gate, ws_v1_raw,
+    )
+
+    schedule.vector("down_activation", activation, owners=v1_owners)
+    schedule.move("activated_lowrank_store", act_bytes, pipe="mte3", direction="write", owners=v1_owners)
     if gates:
-        schedule.matrix("gate_projection", t, d, gates, storage, precision, operand_loaded=True,
-                        weight_port=schedule.input_port("w_gate"))
-    schedule.materialize("down_output", storage.tensor(t, r + gates), from_cube=True)
-    schedule.vector("down_activation", activation)
-    schedule.materialize("activated_lowrank", storage.tensor(t, r), consumer_pipe="mte2_aic")
-    schedule.matrix("up_projection", t, r, d, storage, precision, operand_loaded=True,
-                    weight_port=schedule.input_port("w_up", "up_weight"))
-    schedule.materialize("up_output", x, from_cube=True)
-    schedule.move("normalized_input_for_mix", x, resident=x <= schedule.arch.l2_bytes * schedule.arch.l2_effective_fraction)
-    schedule.vector("gated_reduction", mixing)
-    schedule.move("text_output", storage.tensor(t, h), storage.tensor(t, gates),
-                  pipe="mte3", direction="write", operand_ports=(
-                      schedule.output_port("mixed", "y", "output"), schedule.output_port("inject", "gate", "gates"),
-                  ))
+        schedule.move("inject_output", gate_bytes, pipe="mte3", direction="write",
+                      owners=v1_owners, operand_ports=(inject_port,))
+    if small_sync_ms + sync.cv_sync_ms > 0.0:
+        schedule.stage("v1_sync_all" if tiling.small_m else "v1_sync",
+                       latency_ms=small_sync_ms + sync.cv_sync_ms)
+    v1_tail = schedule.stages[-1].stage_id
+
+    # Stage 5: up-projection (C1) -> vector gating/weighted sum (V2) -> output publication.
+    act_c1_resident = _fits_l2(schedule.arch, act_bytes + w_up_bytes)
+    c1_slot_resident = _fits_l2(schedule.arch, _TGR_A5_C1_PINGPONG_SLOTS * storage.tensor(t, h) + storage.tensor(h, r))
+    c1_v2_resident = _fits_l2(schedule.arch, x + w_up_bytes)
+    v0_to_v2_resident = _fits_l2(
+        schedule.arch, x + w_down_bytes + w_gate_bytes + w_up_bytes + down_partial_bytes + gate_partial_bytes + act_bytes,
+    )
+
+    if tiling.small_m and tiling.is_a5:
+        _text_gate_a5_c1_epilogue(
+            schedule, hw, tiling, storage, precision,
+            t=t, h=h, r=r, channels=c, aic_pool=aic_pool, launched_aivs=launched_aivs,
+            subblocks=subblocks, v1_tail=v1_tail, sync=sync, small_sync_ms=small_sync_ms,
+            act_c1_resident=act_c1_resident, c1_slot_resident=c1_slot_resident,
+            v0_to_v2_resident=v0_to_v2_resident, w_up_port=w_up_port, mixed_port=mixed_port,
+        )
+        return
+    if tiling.small_m and not tiling.a2_fullb:
+        _text_gate_a2_c1_small(
+            schedule, hw, tiling, storage, precision,
+            t=t, h=h, d=d, r=r, mixing=mixing, aic_pool=aic_pool, launched_aivs=launched_aivs,
+            subblocks=subblocks, v1_tail=v1_tail, sync=sync, small_sync_ms=small_sync_ms,
+            act_c1_resident=act_c1_resident, c1_v2_resident=c1_v2_resident,
+            v0_to_v2_resident=v0_to_v2_resident, w_up_port=w_up_port, mixed_port=mixed_port,
+        )
+        return
+
+    c1_owners = aic_pool[:tiling.c1_aics]
+    c1_caps = _tgr_aic_read_caps(hw, schedule.arch, len(c1_owners), len(c1_owners))
+    v2_owners = (
+        launched_aivs[:max(1, min(len(launched_aivs), tiling.c1_aics * min(t, subblocks)))]
+        if tiling.small_m else launched_aivs
+    )
+    act_broadcast = tiling.c1_aics if tiling.small_m else 1
+    schedule.move("activated_lowrank_reload", act_bytes * act_broadcast, pipe="mte2_aic",
+                  resident=act_c1_resident, owners=c1_owners, caps=c1_caps)
+    schedule.matrix("up_projection", t, r, d, storage, precision,
+                    operand_loaded=True, weight_port=w_up_port, owners=c1_owners,
+                    operand_reuses=act_broadcast, read_caps=c1_caps)
+    schedule.move("up_output_store", x, pipe="fixpipe", direction="write", owners=c1_owners)
+    if sync.cv_sync_ms > 0.0:
+        schedule.stage("c1_v2_sync", latency_ms=sync.cv_sync_ms)
+    schedule.move("up_output_reload", x, pipe="mte2_aiv", resident=c1_v2_resident, owners=v2_owners)
+    schedule.move("normalized_input_for_mix", x, pipe="mte2_aiv", resident=v0_to_v2_resident, owners=v2_owners)
+    schedule.vector("gated_reduction", mixing, owners=v2_owners)
+    schedule.move("text_output", storage.tensor(t, h), pipe="mte3", direction="write",
+                  owners=v2_owners, operand_ports=(mixed_port,))
+    if small_sync_ms > 0.0:
+        schedule.stage("epilogue_sync_all", latency_ms=small_sync_ms)
 
 
 def _engram(schedule: _Schedule, spec: HyperConnKernelSpec, storage: _Storage) -> None:
@@ -889,9 +2182,12 @@ class HyperConnectionsLeaf:
             storage, precision = _precision(spec.dtype, hw)
             match spec.variant:
                 case "attn_res_prefix":
-                    _attn_res(schedule, spec, storage, _ATTN_RES_FUSION in abi.active_feature_flags)
+                    if spec.attn_res.present and spec.attn_res.value.fused_chain:
+                        _native_attn_res(schedule, op, hw, spec, storage, spec.attn_res.value)
+                    else:
+                        _attn_res(schedule, spec, storage, _ATTN_RES_FUSION in abi.active_feature_flags)
                 case "text_gated_residual":
-                    _text_gate(schedule, spec, storage, precision)
+                    _text_gate(schedule, op, hw, spec, storage, precision)
                 case "engram_gate":
                     _engram(schedule, spec, storage)
                 case _:
@@ -918,7 +2214,8 @@ def _program(
         # The AIC signals Fixpipe at the producer boundary.
         flag_ns = hw.primitive_band("P12_intracore_flag", "flag_m_fix_ns")
         if flag_ns.found:
-            schedule.stages = [replace(stage, latency_ms=flag_ns.value / 1e6)
+            flag_ms = flag_ns.value / NS_PER_MS
+            schedule.stages = [replace(stage, latency_ms=max(stage.latency_ms, flag_ms))
                                if stage.work.fixpipe_bytes or any(a.copy_pipe == "fixpipe" for a in stage.hbm_accesses)
                                else stage for stage in schedule.stages]
     stage_runs = (
@@ -948,7 +2245,7 @@ def _program(
         mte3_bytes=copy_bytes("mte3") + sum(stage.work.mte3_bytes * count for stage, count in stage_runs),
     )
     read_us, write_us = read / (arch.hbm_read_gbps * 1000), write / (arch.hbm_write_gbps * 1000)
-    hbm = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
+    hbm = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
     cube = sum(n / (hw.native_cube_peak_tflops(dtype) * 1e6) for dtype, n in matrix)
     compute = max(cube, work.vector_time_us(dict(hw.vector_peaks_tflops)))
     if fixpipe:
@@ -963,9 +2260,7 @@ def _program(
         "MIX" if matrix else "AIV", capture, TheoreticalLowerBound(compute, hbm, 0, l_star_us=max(compute, hbm)),
         hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
     )
-    minimum_ms = next((ms for role, ms in arch.invocation_floors_ms if role == "cube"), 0.0) if (
-        stage_runs and abi.implementation_id in _NATIVE_PRE and matrix
-    ) else 0.0
+    minimum_ms = _invocation_floor_ms(arch, has_matrix=bool(matrix)) if stage_runs else 0.0
     kind: Literal["parallel_branches", "periodic_waves", "dag"] = "parallel_branches" if branches else "periodic_waves" if waves else "dag"
     return LeafExecutionProgram(
         op.occurrence_key, op.family, abi.implementation_id, kind, work, lineage,
@@ -1734,12 +3029,12 @@ def _reg_base_a5_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> Slot[
     chain_ms = _hc_pre_serial_ms(hw, arch, 1, spec.hidden_size, params.hc_mult, params.sinkhorn_iters,
                                  aiv, arch22_membase=False)[1] if native_pre else 0.0
     lower = _SourceLowering(schedule, aic, aiv if len(aiv) > 1 else aiv * 2, flag_ns / NS_PER_MS, chain_ms)
-    token_count = spec.tokens
+    token_count = _hc_pre_rows(op, spec) if native_pre else spec.tokens
     view: _HcView = {"tokens": token_count, "hidden": spec.hidden_size, "hc": params.hc_mult,
                      "dtype": "bf16"}
     if spec.variant == "mhc_post_mix" or implementation in _NATIVE_POST:
         coeff_dtypes = {port.dtype for port in op.input_ports if port.port_name in {"post", "comb"}}
-        if coeff_dtypes - {"fp32", "float32"}:
+        if coeff_dtypes - {DTypeCode.FP32}:
             return EMPTY_SLOT
         if implementation in _NATIVE_POST and len(op.inputs) >= _HC_POST_DATA_PORTS and op.outputs:
             # Eager HcPost publishes a flat residual allocation. X carries
@@ -1771,7 +3066,6 @@ def _reg_base_a5_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> Slot[
                 )))
         return Slot.of(_program(op, hw, schedule, branches=tuple(branches)))
 
-    _captured_issue(schedule, op, hw)
     view["mixed"] = params.n_mix or MIXED_COEFFS
     tiling = pre_geometry(view, geometry)
     schedule.ub = max(tiling.first_ub, tiling.second_ub)
@@ -1792,6 +3086,6 @@ HYPER_CONNECTIONS_DESCRIPTOR = LeafKernelDescriptor(
         *_TRITON_COMBINE, cann_symbols.Mean,
     }),
     HyperConnectionsLeaf(), frozenset({_ATTN_RES_FUSION}),
-    upstream_sources=(_CALLER_CSRC_MOE_HC_PRE.relative_path, _CALLER_CSRC_ATTENTION_ATTN_RES_FWD_CALLER.relative_path,
+    upstream_sources=(_CALLER_CSRC_MOE_HC_PRE.relative_path, _ATTN_RES_FWD_KERNEL.relative_path,
                       "ops-transformer/mhc/text_gated_residual"),
 )

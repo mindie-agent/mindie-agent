@@ -498,7 +498,7 @@ def run_live_hccl_probe(
 ) -> dict[str, Any]:
     """Run one admitted local collective sweep and export its rank-0 evidence."""
     from .env_fingerprint import probe_cann_version, probe_driver_version
-    from .fabric_probe import _hccl_driver_caps, validate_plan
+    from .fabric_probe import _hccl_hardware_caps, validate_plan
     from .fabric_probe_fit import fit_p18_hccl_curves
 
     validated = validate_plan(plan)
@@ -543,8 +543,7 @@ def run_live_hccl_probe(
     declared_driver = driver_version if driver_version is not None else validated.get("driver_version")
     version = observed_driver or declared_driver or probe_driver_version()
     declared_sku = sku if sku is not None else validated.get("sku")
-    caps = _hccl_driver_caps(declared_sku, declared_driver)
-    caps.update(_hccl_driver_caps(declared_sku, version))
+    caps = _hccl_hardware_caps(declared_sku)
     smi_devices: tuple[Any, ...] = ()
     if precheck is not None:
         info = parse_npu_smi_info((out / "npu_smi_precheck.txt").read_text(encoding="utf-8"))
@@ -552,15 +551,15 @@ def run_live_hccl_probe(
         pairs = {(die.npu_id, die.chip_id) for die in precheck.dies}
         if any(detect_chip_family(row.soc_name) == "A5" for row in info.devices
                if (row.npu_id, row.chip_id) in pairs):
-            caps.update(_hccl_driver_caps("A5", version))
+            caps.update(_hccl_hardware_caps("A5"))
     verified_topo = _probe_live_topology(dies, out, smi_devices=smi_devices)
-    if "driver_caps_applied" in validated:
-        for op, maximum in validated["driver_caps_applied"].items():
+    if "hardware_caps_applied" in validated:
+        for op, maximum in validated["hardware_caps_applied"].items():
             caps[op] = min(maximum, caps[op]) if op in caps else maximum
     cases = _live_cases(validated, caps)
     receipt: dict[str, Any] = {
         "schema_version": "mindie-live-hccl-probe/1", "status": "failed",
-        "world_size": world, "devices": list(dies), "driver_caps_applied": caps,
+        "world_size": world, "devices": list(dies), "hardware_caps_applied": caps,
         "driver_version": version, "aic_metrics": "PipeUtilization",
         "aicpu_isolation": validated.get("aicpu_isolation") is True,
         "planned_cases": cases,

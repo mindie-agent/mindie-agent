@@ -33,6 +33,7 @@ from mindie_agent.sim.ir.leaf_program import (
 )
 from mindie_agent.sim.ir.leaf_specs import MLA_PROLOG_ROTARY_PASSES
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.operators.matrix.dense_leaf import matrix_load_cap
 from mindie_agent.sim.prediction.runtime.memory_physics import (
     AddressRun,
     AddressRunPlan,
@@ -44,9 +45,6 @@ from mindie_agent.sim.schema.operators import (
     Work,
     operator_choice,
 )
-
-_CALLER_ASCEND_CALLER_REPOSITORY = SourceRef('vllm-ascend', '', '', '')
-
 
 _SCATTER_CACHE_SIGNATURE = lookup_abi_signature(name="ScatterPaKvCache")
 if _SCATTER_CACHE_SIGNATURE is None:
@@ -62,8 +60,7 @@ HOST_ADAPTER_SOURCE = SourceRef(
 )
 
 
-HOST_ADAPTER_REPOSITORY = _CALLER_ASCEND_CALLER_REPOSITORY.repository
-
+HOST_ADAPTER_REPOSITORY = HOST_ADAPTER_SOURCE.repository.rsplit("/", 1)[-1]
 
 
 FRACTAL_MN = 16
@@ -174,6 +171,7 @@ class _GmAllocation:
     plan: AddressRunPlan
     port: Slot[PortName]
     logical_bytes: int
+    backing: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +190,18 @@ class _DemandCounter:
 
 
 @dataclass(frozen=True, slots=True)
+class _MatrixPanel:
+    rows: int
+    cols: int
+    reduction: int
+    heads: int
+    dtype: ComputePrecision
+    l0a_bytes: int
+    l0b_bytes: int
+    scale_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class _DemandFields:
     owner: int
     axis: str
@@ -200,6 +210,7 @@ class _DemandFields:
     gm_transfer: _GmTransfer | None = None
     rmsnorm_rows: int = 0
     rmsnorm_width: int = 0
+    panel: Slot[_MatrixPanel] = EMPTY_SLOT
 
 
 class _Demand(_DemandFields):
@@ -208,10 +219,10 @@ class _Demand(_DemandFields):
     def __init__(
         self, owner: int, axis: str, work: Work, audit: tuple[tuple[str, int | str], ...] | None = None,
         gm_transfer: _GmTransfer | None = None, rmsnorm_rows: int = 0, rmsnorm_width: int = 0,
-        *, audit_entries: tuple[_DemandCounter, ...] = (),
+        *, audit_entries: tuple[_DemandCounter, ...] = (), panel: Slot[_MatrixPanel] = EMPTY_SLOT,
     ) -> None:
         entries = audit_entries if audit is None else tuple(_DemandCounter(key, value) for key, value in audit)
-        super().__init__(owner, axis, work, entries, gm_transfer, rmsnorm_rows, rmsnorm_width)
+        super().__init__(owner, axis, work, entries, gm_transfer, rmsnorm_rows, rmsnorm_width, panel)
 
     @property
     def audit(self) -> tuple[tuple[str, int | str], ...]:
@@ -242,7 +253,7 @@ def _transfer_operands(
         total_logical += logical
         aligned += addresses.aligned_copy_bytes()
         if gm:
-            address_plans.append(_GmAllocation(addresses, operand.port, logical))
+            address_plans.append(_GmAllocation(addresses, operand.port, logical, operand.backing))
             sectors += addresses.dram_sector_and_service()[0]
     work: dict[str, float] = {pipe: aligned}
     if gm:
@@ -290,9 +301,14 @@ class _Chunk:
     phases: tuple[_Phase, ...]
     workspace_bytes: int
     qb_ub_slots: tuple[tuple[int, int], ...] = ()
+    stream_heads: bool = False
 
 
 ABI_DSL = "tilelang_dsl.attn_prologue"
+ABI_MLAPO = "aclnnMlaPreprocess"
+_FLOPS_PER_TFLOP = 1e12
+_MX_QA_BASE_N = 64
+_MX_QCQR_BASE_N = 128
 
 WEIGHT_QUANT_BF16 = 0
 WEIGHT_QUANT_INT8 = 2
@@ -377,6 +393,8 @@ class PrologContract:
     tile_size: int = C8_BLOCK_SIZE
     emit_query_norm_out: bool = True
     dsl_d_width: int = 0
+    qa_split_parts: int = 1
+    kva_width: int = 0
 
     @property
     def is_dsl(self) -> bool:
@@ -445,6 +463,12 @@ def _products(c: PrologContract) -> tuple[_Product, ...]:
     rope, heads = c.qk_rope_head_dim, c.num_heads
     kv_width = c.dsl_d_width if c.is_dsl else c.kv_lora_rank + rope
     q_width = c.dsl_d_width if c.is_dsl else c.qk_nope_head_dim + rope
+    if c.abi == ABI_MLAPO:
+        return (
+            ("mm1_wdqkv", c.q_lora_rank + kv_width, c.hidden_size, 1, c.precision),
+            ("mm2_wuq", heads * q_width, c.q_lora_rank, 1, c.precision),
+            ("mm3_wuk", c.kv_lora_rank, c.qk_nope_head_dim, heads, "bf16"),
+        )
     mm1, mm2, mm3 = (("mm1_wqa", "mm2_wkv", "mm3_wqb") if c.is_dsl
                      else ("mm1_cq", "mm2_ckv_kr", "mm3_qc_qr"))
     products = (
@@ -532,32 +556,65 @@ def _native_workspace_bytes(c: PrologContract, step_rows: int, *, split_m: bool)
     return step_rows * per_row + scale_bytes
 
 
+_CQ_REUSE_WINDOW = frozenset({
+    "mm1_cq_fixpipe_gm", "mm2_ckv_kr_mte2_aic", "mm2_ckv_kr_fixpipe_gm", "cq_norm_mte2_aiv",
+    "cq_norm_mte3_gm", "cq_scale_mte3_gm", "cq_scale_mte2_aiv", "kv_cache_mte2_aiv", "kv_cache_mte3_gm", "dequant1_mte3_gm",
+})
+_CQ_ACT_CONSUMERS = frozenset({"mm3_qc_qr_mte2_aic", "mm2_wuq_mte2_aic"})
+_CQ_HIT_ALL, _CQ_HIT_ACT, _SHARED_BACKINGS = frozenset({"*"}), frozenset({"act"}), frozenset({"weight", "weight_scale"})
+
+
+def _cq_window_fits_l2(chunk: _Chunk, arch: DieMicroarchSpec, concurrent_branches: int) -> bool:
+    """Return whether the mm1->cq_norm->mm3 c_q reuse window fits in effective L2."""
+    if not arch.l2_bytes:
+        return False
+    sector = Slot.of(arch.l2_sector_bytes)
+    shared = private = 0
+    for phase in chunk.phases:
+        if phase.name not in _CQ_REUSE_WINDOW:
+            continue
+        for demand in phase.demands:
+            if (gm := demand.gm_transfer) is None:
+                continue
+            is_param = gm.tensor.endswith("_params")
+            for alloc in gm.allocations:
+                sectors, _ = replace(alloc.plan, sector_bytes=sector, hbm_burst_granule_bytes=arch.hbm_burst_granule_bytes).dram_sector_and_service()
+                footprint = _align(sectors * gm.repeats, arch.l2_line_bytes)
+                if is_param or alloc.backing in _SHARED_BACKINGS:
+                    shared += footprint
+                else:
+                    private += footprint
+    return shared + private * concurrent_branches <= arch.l2_bytes * arch.l2_effective_fraction
+
+
 def _leaf_stage(
     name: str, demand: _Demand, arch: DieMicroarchSpec, die: int, rates: _LeafRates,
-    *, matrix_owners: int,
+    *, matrix_owners: int, l2_hit_backings: frozenset[str] = frozenset(),
 ) -> tuple[LeafStageSpec, ResourceWorkTerms]:
-    work = demand.work
-    gm = demand.gm_transfer
+    work, gm = demand.work, demand.gm_transfer
     access: tuple[DirectionalHbmAccess, ...] = ()
-    read = write = 0.0
+    read = write = l2_hit = 0.0
     if gm is not None:
         bypass = not arch.l2_bytes
-        totals: dict[Slot[PortName], tuple[int, int, int, float]] = {}
+        totals: dict[tuple[Slot[PortName], bool], tuple[int, int, int, float]] = {}
         for allocation in gm.allocations:
             plan = replace(
                 allocation.plan, sector_bytes=Slot.of(arch.hbm_burst_granule_bytes if bypass else arch.l2_sector_bytes),
                 hbm_burst_granule_bytes=arch.hbm_burst_granule_bytes,
             )
             sectors, service = plan.dram_sector_and_service()
-            logical, aligned, misses, dram = totals.get(allocation.port, (0, 0, 0, 0.0))
-            totals[allocation.port] = (
-                logical + allocation.logical_bytes, aligned + plan.aligned_copy_bytes(), misses + sectors, dram + service,
-            )
+            key = (allocation.port, (not bypass) and (allocation.backing in l2_hit_backings or "*" in l2_hit_backings))
+            logical, aligned, misses, dram = (0, 0, 0, 0.0)
+            if key in totals:
+                logical, aligned, misses, dram = totals[key]
+            totals[key] = (logical + allocation.logical_bytes, aligned + plan.aligned_copy_bytes(), misses + sectors, dram + service)
         access = tuple(DirectionalHbmAccess(
-            die, gm.direction, logical * gm.repeats, aligned * gm.repeats, 0, sectors * gm.repeats,
-            sectors * gm.repeats, round(service * gm.repeats), gm.pipe, l2_bypass=bypass, operand_port=port,
-        ) for port, (logical, aligned, sectors, service) in totals.items())
-        service = sum(item.dram_service_bytes for item in access)
+            die, gm.direction, logical * gm.repeats, aligned * gm.repeats,
+            sectors * gm.repeats if is_hit else 0, 0 if is_hit else sectors * gm.repeats,
+            sectors * gm.repeats, 0 if is_hit else round(service * gm.repeats),
+            gm.pipe, l2_bypass=bypass, operand_port=port,
+        ) for (port, is_hit), (logical, aligned, sectors, service) in totals.items())
+        service, l2_hit = sum(item.dram_service_bytes for item in access), float(sum(item.hit_bytes for item in access))
         read, write = (service, 0.0) if gm.direction == "read" else (0.0, service)
     resources = work.resources
     vector = resources.get("vector", 0)
@@ -569,16 +626,17 @@ def _leaf_stage(
         aiv_ops_by_dtype=(("fp32", vector),) if vector else (),
         mte1_bytes=resources.get("mte1", 0), mte2_aic_bytes=resources.get("mte2_aic", 0),
         mte2_aiv_bytes=resources.get("mte2_aiv", 0), mte3_bytes=resources.get("mte3", 0),
-        fixpipe_bytes=resources.get("fixpipe", 0), hbm_read_bytes=read, hbm_write_bytes=write,
+        fixpipe_bytes=resources.get("fixpipe", 0), hbm_read_bytes=read, hbm_write_bytes=write, l2_bytes=l2_hit,
     )
     stage_work = total
     if gm is not None:
-        # The directional access supplies the copy pipe and DRAM service to the scheduler.
+        # The directional access supplies the copy pipe, L2 hit, and DRAM service to the scheduler.
         stage_work = replace(
             total, mte2_aic_bytes=0 if gm.pipe == "mte2_aic" else total.mte2_aic_bytes,
             mte2_aiv_bytes=0 if gm.pipe == "mte2_aiv" else total.mte2_aiv_bytes,
             mte3_bytes=0 if gm.pipe == "mte3" else total.mte3_bytes,
             fixpipe_bytes=0 if gm.pipe == "fixpipe" else total.fixpipe_bytes,
+            l2_bytes=0,
         )
     pipe_work: tuple[tuple[PipeName, float], ...] = (
         ("aic", total.total_aic_flops), ("aiv", vector), ("mte1", total.mte1_bytes),
@@ -587,12 +645,22 @@ def _leaf_stage(
     )
     pipes = tuple(pipe for pipe, amount in pipe_work if amount)
     caps = tuple(cap for cap in rates.copy_caps if cap.pipe in pipes)
-    if gm is not None and rates.hardware.soc_arch == "A5":
-        if gm.pipe == "mte2_aic" and (cold := rates.cold_matrix_cap(gm, demand, matrix_owners, bypass)) is not None:
+    if total.mte1_bytes:
+        panel = demand.panel.value
+        cap = matrix_load_cap(rates.hardware, arch, 1, a_bytes=panel.l0a_bytes, b_bytes=panel.l0b_bytes,
+                              transpose_b=True, scale_bytes=panel.scale_bytes)
+        caps = tuple(term for term in caps if term.pipe != "mte1") + (cap,)
+    if gm is not None:
+        cold_bw = rates.cold_matrix_bw(gm, demand, matrix_owners, bypass) if gm.pipe == "mte2_aic" else None
+        if cold_bw is not None:
+            hot = next((cap.max_rate for cap in rates.copy_caps if cap.pipe == "mte2_aic"), float("inf"))
+            cold = PipeCapTerm("mte2_aic", min(hot, cold_bw / (matrix_owners * MS_PER_SECOND)), "per_aic")
             caps = tuple(cap for cap in caps if cap.pipe != gm.pipe) + (cold,)
         hbm = rates.hbm_read if gm.direction == "read" else rates.hbm_write
+        if cold_bw is not None and gm.direction == "read":
+            hbm = cold_bw if hbm is None else min(hbm, cold_bw)
         if hbm is not None:
-            pipe = "hbm_r" if gm.direction == "read" else "hbm_w"
+            pipe: PipeName = "hbm_r" if gm.direction == "read" else "hbm_w"
             caps += (PipeCapTerm(pipe, hbm / MS_PER_SECOND),)
     if work.matrix:
         dtype, = work.matrix
@@ -637,34 +705,37 @@ class _LeafRates:
             ("fixpipe", measured_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic"), "per_aic"),
             ("mte3", measured_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv"), "per_aiv"),
         )
+        latencies: tuple[tuple[PrimitiveId, str], ...] = (
+            ("P02_load_data", "setup_ns"), ("P12_intracore_flag", "flag_ns"),
+            ("P13_crosscore_sync", "mode2_paired_ns"), ("P13_crosscore_sync", "mode0_aiv_barrier_ns"),
+            ("P13_crosscore_sync", "mode0_aic_barrier_ns"), ("P12_intracore_flag", "flag_mte2_v_ns"),
+            ("P12_intracore_flag", "flag_v_mte3_ns"), ("P12_intracore_flag", "flag_m_fix_ns"),
+        )
         return cls(
             tuple(PipeCapTerm(pipe, rate / MS_PER_SECOND, rate_scope=scope)
                   for pipe, rate, scope in measured if rate is not None),
             measured_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv"),
             measured_band("P09_vec_reduce_cast", "vec_reduce_ops_per_s_per_aiv"),
             measured_band("P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv"),
-            hw,
-            measured_band("P01_datacopy", "hbm_read_bytes_per_s"),
-            measured_band("P01_datacopy", "hbm_write_bytes_per_s"),
-            hw.primitive_band("P02_load_data", "setup_ns").value_or(0.0),
-            hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(0.0),
-            hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0),
-            hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0),
-            hw.primitive_band("P13_crosscore_sync", "mode0_aic_barrier_ns").value_or(0.0),
-            hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(0.0),
-            hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0),
-            hw.primitive_band("P12_intracore_flag", "flag_m_fix_ns").value_or(0.0),
+            hw, measured_band("P01_datacopy", "hbm_read_bytes_per_s"), measured_band("P01_datacopy", "hbm_write_bytes_per_s"),
+            *(hw.primitive_band(prim, metric).value_or(0.0) for prim, metric in latencies),
         )
 
     def cube_cap(self, dtype: str) -> PipeCapTerm | None:
         band = self.hardware.primitive_band("P06_mmad", "cube_only_rate", mode=dtype)
-        return PipeCapTerm("aic", band.value / MS_PER_SECOND, "per_aic") if band.found else None
-
-    def cold_matrix_cap(self, gm: _GmTransfer, demand: _Demand, owners: int, bypass: bool) -> PipeCapTerm | None:
-        if self.hbm_read is None:
+        if not band.found:
             return None
-        tile = {entry.name: entry.value for entry in demand.audit_entries}
-        k, rows, dtype = int(tile["reduction"]), int(tile["rows"]), str(tile["dtype"])
+        # The engine schedules normalized chip time. Each demand already
+        # owns one Cube, and P06 carries FLOP/s for this single core.
+        chip = self.hardware.native_cube_peak_tflops(dtype) * _FLOPS_PER_TFLOP
+        return PipeCapTerm("aic", band.value / chip)
+
+    def cold_matrix_bw(self, gm: _GmTransfer, demand: _Demand, owners: int, bypass: bool) -> float | None:
+        cold_lookup = self.hardware.cold_aic_hbm_bw(owners)
+        if not cold_lookup.found and self.hbm_read is None:
+            return None
+        panel = demand.panel.value
+        k, rows, dtype = panel.reduction, panel.rows, panel.dtype
         _, base_k, steps = _a5_matrix_tile(gm.tensor, rows, k, dtype)
         element_bytes = BF16_BYTES if dtype == "bf16" else 1
         # NZ weight panels transfer one C0 group per burst, separated by full K.
@@ -677,9 +748,8 @@ class _LeafRates:
             return abs(point.row_bytes - row_bytes), abs(point.stride_bytes - stride_bytes)
 
         point = min(points, key=distance, default=None) if row_bytes < stride_bytes else None
-        bandwidth = min(self.hbm_read, point.bps_p50) if point is not None else self.hbm_read
-        hot = next((cap.max_rate for cap in self.copy_caps if cap.pipe == "mte2_aic"), float("inf"))
-        return PipeCapTerm("mte2_aic", min(hot, bandwidth / (owners * MS_PER_SECOND)), "per_aic")
+        cold = cold_lookup.value if cold_lookup.found else float(self.hbm_read or 0.0)
+        return min(cold, point.bps_p50) if point is not None else cold
 
     def vector_cap(self, demand: _Demand, ops: float) -> PipeCapTerm | None:
         if self.alu is None:
@@ -697,8 +767,6 @@ class _LeafRates:
         return PipeCapTerm("aiv", ops / seconds / MS_PER_SECOND, rate_scope="per_aiv")
 
     def phase_latency_ms(self, phase: _Phase) -> float:
-        if self.hardware.soc_arch != "A5":
-            return 0.0
         name = phase.name
         latency = 0.0
         if name.endswith("_mte1"):
@@ -721,9 +789,13 @@ def _a5_matrix_tile(name: str, rows: int, reduction: int, dtype: str) -> tuple[i
     element_bytes = BF16_BYTES if dtype == "bf16" else 1
     base_n, base_k = A5_PROJECTION_BASE_N, A5_PROJECTION_BASE_K_BYTES // element_bytes
     steps = A5_PROJECTION_L1_K_STEPS
-    if name == "mm3_qc_qr":
+    if name == "mm1_cq" and dtype == "mxfp8":
+        base_n = _MX_QA_BASE_N
+    elif name == "mm3_qc_qr":
         base_k = A5_QCQR_BASE_K_BYTES // element_bytes
-        if rows <= A5_QCQR_WIDE_MAX_ROWS:
+        if dtype == "mxfp8":
+            base_n = _MX_QCQR_BASE_N
+        elif rows <= A5_QCQR_WIDE_MAX_ROWS:
             base_n = A5_QCQR_WIDE_BASE_N
     elif name == "mm4_w_uk":
         base_k = A5_QN_NARROW_K if reduction > A5_QN_BASE_K and reduction % A5_QN_BASE_K else A5_QN_BASE_K
@@ -732,74 +804,89 @@ def _a5_matrix_tile(name: str, rows: int, reduction: int, dtype: str) -> tuple[i
 
 
 def _a5_l0_tiles(name: str, demand: _Demand) -> int:
-    tile = {entry.name: entry.value for entry in demand.audit_entries}
-    cols, reduction = int(tile["cols"]), int(tile["reduction"])
-    base_n, base_k, _ = _a5_matrix_tile(name, int(tile["rows"]), reduction, str(tile["dtype"]))
-    return ceil_div(cols, base_n) * ceil_div(reduction, base_k) * int(tile["heads"])
+    panel = demand.panel.value
+    base_n, base_k, _ = _a5_matrix_tile(name, panel.rows, panel.reduction, panel.dtype)
+    return ceil_div(panel.cols, base_n) * ceil_div(panel.reduction, base_k) * panel.heads
 
 
 def _leaf_wave(chunk: _Chunk, arch: DieMicroarchSpec, die: int, rates: _LeafRates,
-               wave_id: int, *, reuse_cq: bool) -> tuple[TileWaveSpec, list[tuple[LeafStageSpec, ResourceWorkTerms, int]]]:
+               wave_id: int, *, reuse_cq: bool, concurrent_branches: int = 1,
+               ) -> tuple[TileWaveSpec, list[tuple[LeafStageSpec, ResourceWorkTerms, int]]]:
     stages = []
     edges = []
     totals: list[tuple[LeafStageSpec, ResourceWorkTerms, int]] = []
-    cq_reads = []
-    a5 = rates.hardware.soc_arch == "A5"
-    if a5:
-        # The AIC submits Cq then Ckv/Kr, while the AIV normalizes Cq.
-        # The AIV finishes the cache scatter before consuming Qc/Qr.
-        handoffs = {
-            "cq_norm_mte2_aiv": ("mm1_cq_fixpipe_gm", rates.paired_ns + rates.vector_barrier_ns),
-            "kv_cache_mte2_aiv": ("mm2_ckv_kr_fixpipe_gm", rates.paired_ns + rates.vector_barrier_ns),
-            "mm3_qc_qr_mte2_aic": ("cq_norm_mte3_gm", rates.paired_ns + rates.vector_barrier_ns),
-            "query_rope_mte2_aiv": ("mm3_qc_qr_fixpipe_gm", rates.paired_ns),
-            "mm4_w_uk_mte2_aic": ("mm3_qc_qr_fixpipe_gm", rates.cube_barrier_ns),
-        }
-        ordered = {
-            "mm2_ckv_kr_mte2_aic": "mm1_cq_fixpipe_gm",
-            "mm3_qc_qr_mte2_aic": "mm2_ckv_kr_fixpipe_gm",
-            "kv_cache_mte2_aiv": "cq_norm_mte3_gm",
-            "query_rope_mte2_aiv": "kv_cache_mte3_gm",
-            "qc_dequant_mte2_aiv": "kv_cache_mte3_gm",
-        }
+    cq_fits = reuse_cq and _cq_window_fits_l2(chunk, arch, concurrent_branches)
+    names_present = {phase.name for phase in chunk.phases}
+    cq_ready = "cq_scale_mte2_aiv" if "cq_scale_mte2_aiv" in names_present else "cq_norm_mte3_gm"
+    # V3/V4 use the same physical handoffs on Arch22 and Arch35. The latter
+    # has a faster paired path. MLAPO consumes both dequantized matrices.
+    cross = rates.paired_ns + rates.vector_barrier_ns
+    handoffs = {
+        "mm1_cq_mte2_aic": ("zero_workspace_mte3_gm", rates.paired_ns),
+        "cq_norm_mte2_aiv": ("mm1_cq_fixpipe_gm", cross), "kv_cache_mte2_aiv": ("mm2_ckv_kr_fixpipe_gm", cross),
+        "mm3_qc_qr_mte2_aic": (cq_ready, cross), "query_rope_mte2_aiv": ("mm3_qc_qr_fixpipe_gm", rates.paired_ns),
+        "qc_dequant_mte2_aiv": ("mm3_qc_qr_fixpipe_gm", rates.paired_ns),
+        "mm4_w_uk_mte2_aic": (("qc_dequant_mte3_gm", rates.paired_ns) if chunk.stream_heads
+                              else ("mm3_qc_qr_fixpipe_gm", rates.cube_barrier_ns)),
+        "query_quant_mte2_aiv": ("mm4_w_uk_fixpipe_gm", rates.paired_ns),
+        "mm1_wdqkv_mte2_aic": ("quant1_mte3_gm", cross), "dequant1_mte2_aiv": ("mm1_wdqkv_fixpipe_gm", cross),
+        "mm2_wuq_mte2_aic": ("cq_norm_mte3_gm", cross), "dequant2_mte2_aiv": ("mm2_wuq_fixpipe_gm", cross),
+        "mm3_wuk_mte2_aic": ("dequant2_mte3_gm", cross),
+    }
+    ordered = {
+        "mm2_ckv_kr_mte2_aic": "mm1_cq_fixpipe_gm", "mm3_qc_qr_mte2_aic": "mm2_ckv_kr_fixpipe_gm",
+        "kv_cache_mte2_aiv": "cq_norm_mte3_gm", "query_rope_mte2_aiv": "kv_cache_mte3_gm",
+        "qc_dequant_mte2_aiv": "kv_cache_mte3_gm",
+    }
+    # After the third MMAD the two AIV sub-blocks consume and publish their
+    # own head strip. MM4 can start as soon as that pair is complete.
+    streamed = {
+        "mm3_qc_qr_fixpipe_gm": "mm3_qc_qr_cube", "qc_dequant_mte2_aiv": "mm3_qc_qr_fixpipe_gm",
+        "qc_dequant_vector": "qc_dequant_mte2_aiv", "qc_dequant_mte3_gm": "qc_dequant_vector",
+        "mm4_w_uk_mte2_aic": "qc_dequant_mte3_gm", "mm4_w_uk_mte1": "mm4_w_uk_mte2_aic",
+        "mm4_w_uk_cube": "mm4_w_uk_mte1",
+    } if chunk.stream_heads else {}
+    phase_latency = {p.name: rates.phase_latency_ms(p) for p in chunk.phases}
     for phase in chunk.phases:
-        dependencies = phase.after
-        if a5:
-            if phase.name in ordered:
-                dependencies += (ordered[phase.name],)
-            if phase.name in handoffs:
-                src, latency = handoffs[phase.name]
-                if src in dependencies and latency:
-                    fence = f"{phase.name}:handoff"
-                    stages.append(LeafStageSpec(fence, latency_ms=latency / NS_PER_MS))
-                    edges.append(SyncEdge(src, fence, "control"))
-                    dependencies = tuple(fence if dep == src else dep for dep in dependencies)
+        dependencies = phase.after + ((ordered[phase.name],) if ordered.get(phase.name) in names_present else ())
+        local = streamed.get(phase.name)
+        if local:
+            dependencies = tuple(dep for dep in dependencies if dep != local)
+        if phase.name in handoffs:
+            src, latency = handoffs[phase.name]
+            if src in dependencies and latency:
+                fence = f"{phase.name}:handoff"
+                stages.append(LeafStageSpec(fence, latency_ms=latency / NS_PER_MS))
+                edges.append(SyncEdge(src, fence, "control"))
+                dependencies = tuple(fence if dep == src else dep for dep in dependencies)
         names = []
+        active_owners = len(phase.demands) * concurrent_branches
         for demand_id, demand in enumerate(phase.demands):
-            stage, work = _leaf_stage(f"{phase.name}:{demand_id}", demand, arch, die, rates,
-                                      matrix_owners=len(phase.demands))
             gm = demand.gm_transfer
-            if reuse_cq and phase.name == "cq_norm_mte2_aiv" and gm is not None and gm.tensor == "cq_norm":
-                cq_reads.append((len(stages), len(totals)))
+            hits = (
+                _CQ_HIT_ALL if cq_fits and gm is not None and (
+                    (phase.name == "cq_norm_mte2_aiv" and gm.tensor == "cq_norm")
+                    or (phase.name == "cq_scale_mte2_aiv" and gm.tensor == "cq_scale")
+                ) else _CQ_HIT_ACT if cq_fits and gm is not None and phase.name in _CQ_ACT_CONSUMERS else frozenset()
+            )
+            stage, work = _leaf_stage(f"{phase.name}:{demand_id}", demand, arch, die, rates,
+                                      matrix_owners=active_owners, l2_hit_backings=hits)
+            if local:
+                upstream: tuple[int, ...] = (
+                    (demand_id // 2,) if phase.name == "qc_dequant_mte2_aiv"
+                    else (2 * demand_id, 2 * demand_id + 1) if phase.name == "mm4_w_uk_mte2_aic" else (demand_id,)
+                )
+                delay = phase_latency[local] + (handoffs[phase.name][1] / NS_PER_MS if phase.name in handoffs else 0.0)
+                target = f"{stage.stage_id}:handoff" if delay else stage.stage_id
+                if delay:
+                    stages.append(LeafStageSpec(target, latency_ms=delay))
+                    edges.append(SyncEdge(target, stage.stage_id, "control"))
+                edges.extend(SyncEdge(f"{local}:{idx}", target) for idx in upstream)
             stages.append(stage)
             names.append(stage.stage_id)
             edges.extend(SyncEdge(dep, stage.stage_id) for dep in dependencies)
             totals.append((stage, work, chunk.count))
-        stages.append(LeafStageSpec(phase.name, latency_ms=rates.phase_latency_ms(phase)))
+        stages.append(LeafStageSpec(phase.name, latency_ms=phase_latency[phase.name]))
         edges.extend(SyncEdge(dep, phase.name) for dep in (names or dependencies))
-    # Split-N BF16 writes the complete Cq slab before any normalization read.
-    # A line-rounded upper bound for the entire batch proves retention without
-    # inferring aliases between unrelated workloads or between wave iterations.
-    sector_line_ratio = ceil_div(arch.l2_line_bytes, arch.l2_sector_bytes)
-    working_set = sum(access.sector_bytes * sector_line_ratio for stage in stages for access in stage.hbm_accesses)
-    if cq_reads and working_set <= arch.l2_bytes * arch.l2_effective_fraction:
-        for stage_idx, total_idx in cq_reads:
-            stage = stages[stage_idx]
-            access, = stage.hbm_accesses
-            hit = replace(access, hit_bytes=access.sector_bytes, miss_bytes=0, dram_service_bytes=0)
-            stage = replace(stage, work=replace(stage.work, hbm_read_bytes=0), hbm_accesses=(hit,))
-            _, work, count = totals[total_idx]
-            stages[stage_idx] = stage
-            totals[total_idx] = (stage, replace(work, hbm_read_bytes=0, l2_bytes=hit.hit_bytes), count)
     wave_phase = WavePhaseSpec("step_batch", tuple(stages), tuple(edges), chunk.count)
     return TileWaveSpec(wave_id, (0,), (wave_phase,), slots_depth=1), totals

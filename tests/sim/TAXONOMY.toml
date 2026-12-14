@@ -125,7 +125,6 @@ tier = "tier0"
 owns = [
   "mindie_sim/schema/parallel.py",
   "mindie_sim/prediction/frontend/ports.py",
-  "mindie_sim/prediction/sharding/ffn_rules.py",
   "mindie_sim/prediction/sharding/sequence_parallel.py",
   "mindie_sim/prediction/sharding/local_tp.py",
   "mindie_sim/prediction/operators/moe_transport/moe_transport_exchange.py",

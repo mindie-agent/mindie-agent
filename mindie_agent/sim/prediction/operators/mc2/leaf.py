@@ -14,7 +14,7 @@
   ``tp_mc2`` while preserving the live ``contract()`` / ``native_peer_bytes()`` ->
   ``dispatch_plan()`` / ``combine_plan()`` chain and public exports.
 [Invariants] Bound row geometry, directional wire exchanges, and work conservation
-  to the declared rank domain; zero ``op.declared_work`` reads.
+  to the declared rank domain; zero pre-baked cost-scalar reads.
 [Timeouts & Locks] Bounded in-memory calculations with no locks.
 [Side-Effect Policy] Return immutable scheduling, protocol, and feasibility records.
 """
@@ -33,6 +33,7 @@ from mindie_agent.contracts.abi_registry.hccl_mc2 import (
     DISPATCH_FFN_COMBINE_BF16_KERNEL,
     DISPATCH_FFN_COMBINE_W4A8,
 )
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
@@ -52,7 +53,7 @@ from mindie_agent.sim.ir.leaf_program import (
 )
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 
@@ -89,7 +90,6 @@ from .ep_dispatch_combine import (
 )
 from .megamoe import (
     MEGAMOE_BUFFERS,
-    _expert_stages,
     build_dispatch_ffn_bf16_program,
     build_megamoe_program,
     canonical_megamoe_activation,
@@ -121,7 +121,11 @@ EXPAND_IDX_VALUES_PER_ROW: Final[int] = TRIPLE_META_BYTES // INT32_BYTES
 COMBINE_FLAG_ELEMS_PER_BLOCK: Final[int] = FRAME_FLAG_BYTES // INT32_BYTES
 COMBINE_FLAG_MASK_LANES: Final[int] = 64
 MIN_PROTOCOL_AIV_OWNERS: Final[int] = 2
-_CALLER_OPS_FUSED_MOE: Final[SourceRef] = SourceRef("", "", "vllm-ascend/vllm_ascend/ops/fused_moe", "")
+_CALLER_MOE_COMM_METHOD: Final[SourceRef] = SourceRef(
+    "vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    "vllm_ascend/ops/fused_moe/moe_comm_method.py",
+    "59ae754976a0c54b353ca8fcfd7a366490bb637fdcebe04e8d24c8f8f94588f3",
+)
 
 _DISPATCH_FFN_BF16_SYMBOLS: Final[frozenset[str]] = frozenset({DISPATCH_FFN_COMBINE_BF16, DISPATCH_FFN_COMBINE_BF16_KERNEL})
 _DISPATCH_FFN_QUANT_SYMBOLS: Final[frozenset[str]] = frozenset({
@@ -571,7 +575,7 @@ def _combine_weighted_tail(
         )),
         ProtocolPhase(clear.name, ("weighted_reduce",), clear.owner_domain, clear.ownership, clear.work, clear.details, clear.owner_basis),
         _staged("publish_output", ("clear_data_flags",), recv_cores, "contiguous_output_tokens_after_FP32_accumulation_and_flag_release", (
-            ("cast", (("vector", source_tokens * layout.width),)), ("write_output", _write(source_tokens * layout.payload_bytes)),
+            ("cast", (("vector", source_tokens * layout.width),)), ("write_output", _write(source_tokens * layout.materialized_bytes)),
         ), owner_basis="output_tokens"),
     )
 
@@ -648,6 +652,7 @@ class Mc2ProtocolDeclaration:
     route_matrix: tuple[tuple[int, ...], ...] = ()
     route_matrix_bytes: tuple[tuple[float, ...], ...] = ()
     route_reverse: bool = False
+    comm_quant_mode: int = 0
 
 
 def contract(declaration: Mc2ProtocolDeclaration, aiv_count: int) -> ProtocolPlan:
@@ -667,7 +672,7 @@ def contract(declaration: Mc2ProtocolDeclaration, aiv_count: int) -> ProtocolPla
             has_smooth_scale=declaration.has_smooth_scale,
         )
     return combine_plan(
-        combine_layout(declaration.width, dtype=declaration.dtype),
+        combine_layout(declaration.width, dtype=declaration.dtype, comm_quant_mode=declaration.comm_quant_mode),
         source_assignments=declaration.source_assignments, received_assignments=declaration.received_assignments,
         experts=declaration.experts, ep=declaration.ep, aiv_count=aiv_count,
         source_tokens=declaration.source_tokens.value if declaration.source_tokens.present else None,
@@ -712,9 +717,17 @@ def _sum_work(stages: Sequence[LeafStageSpec]) -> ResourceWorkTerms:
         mte1_bytes=sum(w.mte1_bytes for w in work), mte2_aic_bytes=sum(w.mte2_aic_bytes for w in work),
         mte2_aiv_bytes=sum(w.mte2_aiv_bytes for w in work), mte3_bytes=sum(w.mte3_bytes for w in work),
         fixpipe_bytes=sum(w.fixpipe_bytes for w in work), hbm_read_bytes=sum(w.hbm_read_bytes for w in work),
-        hbm_write_bytes=sum(w.hbm_write_bytes for w in work), l2_bytes=sum(w.l2_bytes for w in work),
-        hccl_bytes=sum(w.hccl_bytes + sum(t.amount for t in w.extended if t.fabric.present) for w in work),
+        hbm_write_bytes=sum(w.hbm_write_bytes for w in work),
+        l2_bytes=sum(w.l2_bytes for w in work) + sum(a.hit_bytes for stage in stages for a in stage.hbm_accesses),
+        hccl_bytes=sum(
+            w.hccl_bytes + max(
+                sum(t.amount for t in w.extended if t.fabric.present and t.pipe == "hccl_tx"),
+                sum(t.amount for t in w.extended if t.fabric.present and t.pipe == "hccl_rx"),
+            )
+            for w in work
+        ),
         aicpu_ms=sum(w.aicpu_ms for w in work),
+        extended=tuple(t for w in work for t in w.extended if not t.fabric.present),
     )
 
 
@@ -733,7 +746,7 @@ def _lineage(
     read = total.hbm_read_bytes / ((arch.hbm_read_gbps if arch else hw.hbm_peak_gbps) * 1_000.0)
     write = total.hbm_write_bytes / ((arch.hbm_write_gbps if arch else hw.hbm_peak_gbps) * 1_000.0)
     alpha = arch.hbm_rw_alpha if arch else 1.0
-    hbm, launch = max(read + alpha * write, write + alpha * read), floor_ms * 1_000.0
+    hbm, launch = hbm_service_time(read, write, alpha), floor_ms * 1_000.0
     bound = TheoreticalLowerBound(compute, hbm, link_us, launch, l_star_us=max(compute, hbm, link_us, launch))
     return CaptureAndCalibrationLineage(
         op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
@@ -775,14 +788,31 @@ class Mc2PhysicsKernel:
         stages: Sequence[LeafStageSpec], edges: tuple[SyncEdge, ...], link_us: float,
     ) -> LeafExecutionProgram:
         total = _sum_work(stages)
+        useful: defaultdict[ComputePrecision, float] = defaultdict(float)
+        for stage in stages:
+            for counter in stage.deliveries:
+                if counter.counter_id == "mc2_useful_mac_flops":
+                    ((dtype, _),) = stage.work.aic_flops
+                    useful[dtype] += counter.amount
         floor_ms = hw.dispatch_envelope.value.min_kernel_floor_ms if hw.dispatch_envelope.present else 0.0
+        floor_provenance: Literal["p15_dispatch_envelope", "hardware_invocation"] = "p15_dispatch_envelope"
+        if floor_ms <= 0.0 and hw.microarch.present and stages:
+            floor_role = "mix" if total.aic_flops else "vector"
+            floor_ms = next(
+                (ms for role, ms in reversed(hw.microarch.value.invocation_floors_ms) if role == floor_role),
+                0.0,
+            )
+            if floor_ms > 0.0:
+                floor_provenance = "hardware_invocation"
         overlap = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "comm_hccl_ep_mc2"))
         return LeafExecutionProgram(
             op.occurrence_key, op.family, impl, "dag", total, _lineage(op, hw, total, link_us, floor_ms),
             overlap, op.output_ports, stages=tuple(stages), sync_edges=edges,
-            floor=LowerBoundFloor(minimum_ms=floor_ms, provenance="p15_dispatch_envelope"),
+            useful_flops=Metric.present(tuple(useful.items())) if useful else Metric.unobserved(),
+            floor=LowerBoundFloor(minimum_ms=floor_ms, provenance=floor_provenance),
             memory_delta=MemoryFootprintDelta(
                 workspace_peak_bytes=op.workspace_bytes, l2_miss_bytes=round(total.total_hbm_bytes),
+                l2_hit_bytes=round(total.l2_bytes),
                 hbm_read_bytes=round(total.hbm_read_bytes), hbm_write_bytes=round(total.hbm_write_bytes),
                 persistent_delta_bytes=spec.symmetric_recv_buffer_bytes,
                 persistent_pool="megamoe_symbuf" if spec.symmetric_recv_buffer_bytes else "none",
@@ -793,13 +823,13 @@ class Mc2PhysicsKernel:
 MC2_LEAF_DESCRIPTOR = LeafKernelDescriptor(
     "mc2", frozenset({"moe_dispatch"}), _IMPLEMENTATIONS, Mc2PhysicsKernel(),
     frozenset({"cann_megamoe_fusion", "dynamic_mc2_dispatch", "enable_prefill_mc2", "tp_mc2_overlap"}),
-    upstream_sources=("cann/ops-transformer/mc2", _CALLER_OPS_FUSED_MOE.relative_path),
+    upstream_sources=("cann/ops-transformer/mc2", _CALLER_MOE_COMM_METHOD.relative_path),
 )
 
 __all__ = [
     "FRAME_PAYLOAD_BYTES", "FRAME_WIRE_BYTES", "MC2_LEAF_DESCRIPTOR", "MEGAMOE_BUFFERS",
     "MIN_PROTOCOL_AIV_OWNERS", "MX_SOURCE", "SOURCE", "Mc2PhysicsKernel", "Mc2ProtocolDeclaration",
-    "ProtocolPhase", "ProtocolPlan", "RowLayout", "_expert_stages", "_routing_traffic",
+    "ProtocolPhase", "ProtocolPlan", "RowLayout", "_routing_traffic",
     "assignment_prefix_work", "canonical_megamoe_activation", "check_megamoe_physical_feasibility",
     "column_shard_elements", "combine_layout", "combine_plan", "contract",
     "directed_cell_payload", "directed_transport_cells", "dispatch_layout", "dispatch_plan",

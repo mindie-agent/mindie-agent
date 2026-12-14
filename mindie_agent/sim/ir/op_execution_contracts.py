@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from . import op_enums
 from .bindings import (
@@ -29,7 +29,7 @@ from .domain_types import (
     ParameterSelectorId,
     SymbolName,
 )
-from .feature_plan import DeploymentRole, FeatureTrack, ForceEplbMode
+from .feature_plan import CapturedExecutionMode, DeploymentRole, FeatureTrack, ForceEplbMode
 from .leaf_linkage import RoutingRealizationContract
 from .leaf_program import ResourceWorkTerms
 from .leaf_specs import AttentionKernelSpec, RotaryParams
@@ -73,23 +73,42 @@ from .op_extended_contracts import (
 )
 from .total_values import EMPTY_SLOT, JsonObject, Slot
 
+SpSourceKind: TypeAlias = Literal["explicit", "structural", "default", "production", "profile", "raw_eager"]
 
 @dataclass(frozen=True, slots=True)
 class OpExecutionPolicy:
     """Options governing native implementation selection."""
     raw_eager: Slot[bool] = EMPTY_SLOT
+    production: Slot[bool] = EMPTY_SLOT
+    va_recommended: Slot[bool] = EMPTY_SLOT
     automatic_optional_fusions: Slot[bool] = EMPTY_SLOT
     target_only: Slot[bool] = EMPTY_SLOT
     allow_unmerged_pr: Slot[bool] = EMPTY_SLOT
     prefer_native: Slot[bool] = EMPTY_SLOT
     selection_mode: Slot[op_enums.SelectionMode] = EMPTY_SLOT
+    graph_capture_mode: Slot[Literal["none", "piecewise", "full"]] = EMPTY_SLOT
+    captured_execution_mode: Slot[CapturedExecutionMode] = EMPTY_SLOT
+    enable_torch_compile: Slot[bool] = EMPTY_SLOT
+    enable_npugraph_ex: Slot[bool] = EMPTY_SLOT
+    mlapo: Slot[bool] = EMPTY_SLOT
+    sp: Slot[bool] = EMPTY_SLOT
+    sp_source: Slot[SpSourceKind] = EMPTY_SLOT
+    enable_flashcomm1: Slot[bool] = EMPTY_SLOT
+    host_dma_h2d_source: str = ""
+    host_dma_memory_source: str = ""
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
-            "raw_eager": encode(self.raw_eager),
+            "raw_eager": encode(self.raw_eager), "production": encode(self.production),
+            "va_recommended": encode(self.va_recommended),
             "automatic_optional_fusions": encode(self.automatic_optional_fusions),
             "target_only": encode(self.target_only), "allow_unmerged_pr": encode(self.allow_unmerged_pr),
             "prefer_native": encode(self.prefer_native), "selection_mode": encode(self.selection_mode),
+            "graph_capture_mode": encode(self.graph_capture_mode), "captured_execution_mode": encode(self.captured_execution_mode),
+            "enable_torch_compile": encode(self.enable_torch_compile), "enable_npugraph_ex": encode(self.enable_npugraph_ex),
+            "mlapo": encode(self.mlapo), "sp": encode(self.sp), "sp_source": encode(self.sp_source),
+            "enable_flashcomm1": encode(self.enable_flashcomm1),
+            "host_dma_h2d_source": encode(self.host_dma_h2d_source), "host_dma_memory_source": encode(self.host_dma_memory_source),
         }
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +262,8 @@ class OpAttentionContract(OpAttentionFields):
             "noncausal": encode(self.noncausal), "region_csa": encode(self.region_csa),
             "sharded_fused_sort": encode(self.sharded_fused_sort),
             "unabsorbed_mla_prefill": encode(self.unabsorbed_mla_prefill),
+            "current_chunk_non_mla": encode(self.current_chunk_non_mla),
+            "sequences_include_query": encode(self.sequences_include_query),
             "cache_index_dtype": encode(self.cache_index_dtype), "attention": encode(self.attention),
             "basis": encode(self.basis), "cache_epilog": encode(self.cache_epilog),
             "cache_kind": encode(self.cache_kind), "cache_producer": encode(self.cache_producer),
@@ -285,8 +306,8 @@ class OpAttentionContract(OpAttentionFields):
             wire(self.logical_pairs), wire(self.softmax_scale), wire(self.cache_visible),
             wire(self.direct_cache_write), wire(self.do_rope), wire(self.index_candidate_filter), wire(self.inverse),
             wire(self.k_eq_v_runtime_cloned_v), wire(self.noncausal), wire(self.region_csa),
-            wire(self.sharded_fused_sort), wire(self.unabsorbed_mla_prefill), wire(self.cache_index_dtype),
-            wire(self.attention), wire(self.basis), wire(self.cache_epilog), wire(self.cache_kind),
+            wire(self.sharded_fused_sort), wire(self.unabsorbed_mla_prefill), wire(self.current_chunk_non_mla),
+            wire(self.sequences_include_query), wire(self.cache_index_dtype), wire(self.attention), wire(self.basis), wire(self.cache_epilog), wire(self.cache_kind),
             wire(self.cache_producer), wire(self.index_head_reduction), wire(self.kv), wire(self.kv_layout),
             wire(self.pool_key_indexer), wire(self.sparse_mode), wire(self.attention_contract),
             wire(self.attention_execution), wire(self.attention_tensor_view), wire(self.attention_traffic_plan),
@@ -343,6 +364,7 @@ class OpMoeContract:
     peer_counts: Slot[tuple[tuple[int, ...], ...]] = EMPTY_SLOT
     peer_rank: Slot[int] = EMPTY_SLOT
     peer_basis: Slot[op_enums.MoeRoutingBasis] = EMPTY_SLOT
+    router_topk_mode: Slot[op_enums.RouterTopkMode] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -373,7 +395,8 @@ class OpMoeContract:
             "source_assignment_partitions": encode(self.source_assignment_partitions),
             "source_assignments": encode(self.source_assignments),
             "expected_active_experts": encode(self.expected_active_experts), "zero_experts": encode(self.zero_experts),
-            "peer_counts": encode(self.peer_counts), "peer_rank": encode(self.peer_rank), "peer_basis": encode(self.peer_basis),
+            "peer_counts": encode(self.peer_counts), "peer_rank": encode(self.peer_rank),
+            "peer_basis": encode(self.peer_basis), "router_topk_mode": encode(self.router_topk_mode),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -390,7 +413,7 @@ class OpMoeContract:
             wire(self.moe_route), wire(self.megamoe_geometry), wire(self.routing_realization),
             wire(self.assignment_ledger), wire(self.source_assignment_partitions), wire(self.source_assignments),
             wire(self.expected_active_experts), wire(self.zero_experts), wire(self.peer_counts),
-            wire(self.peer_rank), wire(self.peer_basis),
+            wire(self.peer_rank), wire(self.peer_basis), wire(self.router_topk_mode),
         )
 
 EMPTY_OP_MOE_CONTRACT = OpMoeContract()
@@ -725,6 +748,8 @@ class OpPointwiseContract:
     norm_gamma_runtime_bytes: Slot[float] = EMPTY_SLOT
     norm_weight_offset: Slot[float] = EMPTY_SLOT
     hc_mult: Slot[int] = EMPTY_SLOT
+    hc_role: Slot[op_enums.HyperConnOpRole] = EMPTY_SLOT
+    vocab_mask: Slot[bool] = EMPTY_SLOT
     hidden_size: Slot[int] = EMPTY_SLOT
     reduction_width: Slot[int] = EMPTY_SLOT
 
@@ -738,6 +763,7 @@ class OpPointwiseContract:
             "norm_eps": encode(self.norm_eps),
             "norm_gamma_runtime_bytes": encode(self.norm_gamma_runtime_bytes),
             "norm_weight_offset": encode(self.norm_weight_offset), "hc_mult": encode(self.hc_mult),
+            "hc_role": encode(self.hc_role), "vocab_mask": encode(self.vocab_mask),
             "hidden_size": encode(self.hidden_size), "reduction_width": encode(self.reduction_width),
         }
 
@@ -764,13 +790,10 @@ class OpRuntimeContract:
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
-            "checkpoint_repo_id": encode(self.checkpoint_repo_id),
-            "deployment_mode": encode(self.deployment_mode), "idx": encode(self.idx),
-            "sku": encode(self.sku), "unmodeled_component": encode(self.unmodeled_component),
-            "enable_prefix_caching": encode(self.enable_prefix_caching),
-            "enable_torch_compile": encode(self.enable_torch_compile),
-            "va_recommended": encode(self.va_recommended), "layers": encode(self.layers),
-            "max_model_len": encode(self.max_model_len),
+            "checkpoint_repo_id": encode(self.checkpoint_repo_id), "deployment_mode": encode(self.deployment_mode),
+            "idx": encode(self.idx), "sku": encode(self.sku), "unmodeled_component": encode(self.unmodeled_component),
+            "enable_prefix_caching": encode(self.enable_prefix_caching), "enable_torch_compile": encode(self.enable_torch_compile),
+            "va_recommended": encode(self.va_recommended), "layers": encode(self.layers), "max_model_len": encode(self.max_model_len),
             "va_recommended_mtp_proposal_tokens": encode(self.va_recommended_mtp_proposal_tokens),
             "execution_policy": encode(self.execution_policy), "single_spine": encode(self.single_spine),
             "unmodeled_features": encode(self.unmodeled_features),
@@ -800,6 +823,7 @@ class OpTokenWorkContract:
     selected_token_rows: Slot[float] = EMPTY_SLOT
     source_rows: Slot[float] = EMPTY_SLOT
     parameter_id: Slot[ParameterSelectorId] = EMPTY_SLOT
+    embedding_role: Slot[op_enums.EmbeddingRole] = EMPTY_SLOT
     patch_embed_kind: Slot[op_enums.PatchEmbedKind] = EMPTY_SLOT
     table_id: Slot[int] = EMPTY_SLOT
     selected_request_ids: tuple[str, ...] = ()
@@ -818,8 +842,8 @@ class OpTokenWorkContract:
             "logical_flops": encode(self.logical_flops),
             "selected_token_rows": encode(self.selected_token_rows),
             "source_rows": encode(self.source_rows), "parameter_id": encode(self.parameter_id),
-            "patch_embed_kind": encode(self.patch_embed_kind), "table_id": encode(self.table_id),
-            "selected_request_ids": encode(self.selected_request_ids),
+            "embedding_role": encode(self.embedding_role), "patch_embed_kind": encode(self.patch_embed_kind),
+            "table_id": encode(self.table_id), "selected_request_ids": encode(self.selected_request_ids),
             "media_tokens_by_request": encode(self.media_tokens_by_request),
             "selected_tokens_by_request": encode(self.selected_tokens_by_request),
         }
@@ -849,19 +873,13 @@ class OpExecutionContract:
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         encode_part = execution_part_encoder(encode)
         return {
-            "matrix": encode(self.matrix),
-            "transport": encode(self.transport),
-            "kernels": encode(self.kernels),
-            "operands": encode(self.operands),
-            "rewrite": encode(self.rewrite),
+            "matrix": encode(self.matrix), "transport": encode(self.transport), "kernels": encode(self.kernels),
+            "operands": encode(self.operands), "rewrite": encode(self.rewrite),
             "attention": encode_part(self.attention), "moe": encode_part(self.moe),
-            "recurrent": encode_part(self.recurrent),
-            "speculation": encode_part(self.speculation),
+            "recurrent": encode_part(self.recurrent), "speculation": encode_part(self.speculation),
             "fusion": encode_part(self.fusion), "memory": encode_part(self.memory),
-            "lowering": encode_part(self.lowering),
-            "pointwise": encode_part(self.pointwise),
-            "runtime": encode_part(self.runtime),
-            "token_work": encode_part(self.token_work),
+            "lowering": encode_part(self.lowering), "pointwise": encode_part(self.pointwise),
+            "runtime": encode_part(self.runtime), "token_work": encode_part(self.token_work),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:

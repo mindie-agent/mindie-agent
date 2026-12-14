@@ -53,13 +53,19 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 )
 from mindie_agent.sim.catalog.draft_spec import normalize_speculative_method
 from mindie_agent.sim.catalog.loading import has_builtin_model
+from mindie_agent.sim.hub.hardware_env import decode_hccl_expansion_mode
 from mindie_agent.sim.ir import AllocatorConfSemantics, HcclOpExpansionMode, RuntimeEnvSemantics
-from mindie_agent.sim.ir.bindings import HcclAlgoOverride, ResourceKey, canonical_sha256
+from mindie_agent.sim.ir.bindings import (
+    DEFAULT_HCCL_BUFFSIZE_MIB,
+    HcclAlgoOverride,
+    ResourceKey,
+    canonical_sha256,
+)
 from mindie_agent.sim.ir.domain_types import AxisName, ShapeDimExtent, ShapeSignatureBucket
 from mindie_agent.sim.ir.feature_plan import CaptureBoundaryPolicy, CaptureBucketSet
 from mindie_agent.sim.ir.stack_protocol import EMPTY_LAUNCH_RUNTIME, LaunchPlan, LaunchRuntimeByRole
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
-from mindie_agent.sim.schema.case import CompilationDeclaration, normalize_kv_cache_dtype
+from mindie_agent.sim.schema.case import CompilationDeclaration, Software, normalize_kv_cache_dtype
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
 from mindie_agent.sim.schema.common import ModelingError, _text
 from mindie_agent.sim.schema.json_wire import (
@@ -119,7 +125,6 @@ MAX_JSON_DEPTH = 16
 MAX_STATIC_SCRIPT_BYTES = MAX_SCRIPT_BYTES
 LONG_CONTEXT_KV_QUANT_THRESHOLD = 32768
 HIGH_TP_AUDIT_THRESHOLD = 4
-DEFAULT_HCCL_BUFFSIZE_MIB = 512
 DEFAULT_HCCL_EP_BUFFSIZE_MIB = 2048
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 DEFAULT_AUDIT_MAX_MODEL_LEN = 32768
@@ -160,7 +165,7 @@ _KNOWN_ENV_KEYS = frozenset({
     "VLLM_USE_V1",
     "TASK_QUEUE_ENABLE",
 })
-_A5_VALID_HCCL_MODES = frozenset({"CCU_SCHED"})
+_A5_VALID_HCCL_MODES = frozenset({"CCU_SCHED", "AIV"})
 _A5_DEFAULT_HCCL_MODE = "CCU_SCHED"
 _A23_VALID_HCCL_MODES = frozenset({"AIV"})
 _A23_DEFAULT_HCCL_MODE = "AIV"
@@ -1305,8 +1310,30 @@ def _is_mxfp_or_fp8(weight_fmt: str) -> bool:
     return any(tok in str(weight_fmt or "").upper() for tok in _A5_MXFP_TOKENS)
 
 
+def _extract_declared_hccl_mode(facts: Mapping[str, JsonValue]) -> str | int | None:
+    top_keys = ("hccl_op_expansion_mode", "hcclOpExpansionMode")
+    env_keys = ("HCCL_OP_EXPANSION_MODE", "hccl_op_expansion_mode", "hcclOpExpansionMode")
+    for env_key in ("", "va_env", "env_vars", "runtime_env", "hccl_comm_config"):
+        target = facts if not env_key else facts.get(env_key)
+        match target:
+            case Mapping() as mapping:
+                for key in top_keys if not env_key else env_keys:
+                    match mapping.get(key):
+                        case bool():
+                            continue
+                        case str() | int() as raw if str(raw).strip():
+                            return raw
+    return None
+
+
 def _target_hccl_mode(hw_fam: str, tuned_facts: Mapping[str, JsonValue]) -> str:
-    declared = str(tuned_facts.get("hccl_op_expansion_mode") or "").strip().upper()
+    raw = _extract_declared_hccl_mode(tuned_facts)
+    declared = ""
+    if raw is not None and str(raw).strip().upper() not in {"", "UNSPECIFIED", "0"}:
+        if hw_fam in {"a2", "a3", "a5"}:
+            declared, _forced = decode_hccl_expansion_mode(raw, hw_fam)
+        else:
+            declared = str(raw).strip().upper()
     if hw_fam == "a5":
         return declared if declared in _A5_VALID_HCCL_MODES else _A5_DEFAULT_HCCL_MODE
     if hw_fam in {"a3", "a2"}:
@@ -1461,11 +1488,16 @@ def parse_runtime_env_semantics(
 ) -> RuntimeEnvSemantics:
     """Decode the physics-affecting subset of launch environment assignments."""
     a5 = normalize_hw_family(soc_arch) == "a5"
-    raw_mode = env.get("HCCL_OP_EXPANSION_MODE")
-    mode = raw_mode.strip().upper() if raw_mode else ("CCU_SCHED" if a5 else "AIV")
-    if mode == "CCU":
-        mode = "CCU_SCHED"
+    raw_mode = env.get("HCCL_OP_EXPANSION_MODE") or env.get("hcclOpExpansionMode")
+    explicit = bool(raw_mode and raw_mode.strip().upper() not in {"UNSPECIFIED", "0"})
     allowed_modes: frozenset[HcclOpExpansionMode] = frozenset({"AIV", "AI_CPU", "HOST", "SDMA", "CCU_MS", "CCU_SCHED"})
+    if explicit and raw_mode is not None:
+        try:
+            mode, _forced = decode_hccl_expansion_mode(raw_mode, soc_arch)
+        except ModelingError as exc:
+            raise ModelingError(f"hccl_expansion_mode_unsupported:{soc_arch}:{raw_mode}") from exc
+    else:
+        mode = "CCU_SCHED" if a5 else "AIV"
     if mode not in allowed_modes or (mode.startswith("CCU") and not a5):
         raise ModelingError(f"hccl_expansion_mode_unsupported:{soc_arch}:{mode}")
 
@@ -1501,12 +1533,11 @@ def parse_runtime_env_semantics(
         if (pair := item.partition(":"))[1]
         for collective, _, algorithm in (pair,)
     ))
-    buffer_default = 200 if stack_id == "raw-eager" else DEFAULT_HCCL_BUFFSIZE_MIB
     return RuntimeEnvSemantics(
         cann_version=parse_cann_version(env.get("CANN_VERSION", cann_version)),
         hccl_op_expansion_mode=stack_label(mode, allowed_modes, "HCCL_OP_EXPANSION_MODE"),
-        hccl_op_expansion_origin="env_explicit" if raw_mode else "arch_default",
-        hccl_buffsize_mib=positive_int("HCCL_BUFFSIZE").value_or(buffer_default),
+        hccl_op_expansion_origin="env_explicit" if explicit else "arch_default",
+        hccl_buffsize_mib=positive_int("HCCL_BUFFSIZE").value_or(DEFAULT_HCCL_BUFFSIZE_MIB),
         hccl_buffsize_ep_mib=positive_int("HCCL_BUFFSIZE_EP"),
         hccl_intra_roce_enable=roce,
         hccl_intra_pcie_enable=pcie,
@@ -1586,8 +1617,12 @@ def _bundle_roles(plan: LaunchPlan, binding: ResolvedDeploymentBinding | tuple[R
         kv = _binding_kv_flag(item)
         if hw not in {"a2", "a3", "a5"} or validate_vllm_ascend_quant_isa(item.weight_format, hw, kv_cache_dtype=kv):
             raise ModelingError("launch_bundle_quant_isa_incompatible")
-        mode = "CCU_SCHED" if hw == "a5" else "AIV"
-        if item.hccl_expansion_by_comm != (("process", mode),):
+        allowed_bundle_modes = _A5_VALID_HCCL_MODES if hw == "a5" else _A23_VALID_HCCL_MODES
+        if (
+            len(item.hccl_expansion_by_comm) != 1
+            or item.hccl_expansion_by_comm[0][0] != "process"
+            or item.hccl_expansion_by_comm[0][1] not in allowed_bundle_modes
+        ):
             raise ModelingError("launch_bundle_hccl_mode_unrepresentable")
         launches.append(_RoleLaunch(item, item.checkpoint_ref or "/weights/<CHECKPOINT>",
                                     item.host or (f"<{phase.upper()}_HOST>" if pd else "0.0.0.0"),
@@ -2378,9 +2413,9 @@ class VllmAscendLaunchCodec:
             if hccl_mode not in _A5_VALID_HCCL_MODES:
                 issues.append(_make_issue(
                     "hccl_expansion_mode_suboptimal", "HIGH",
-                    "A5 collective expansion mode is not hardware CCU",
+                    "A5 collective expansion mode is neither hardware CCU nor AIV",
                     hccl_mode or "unset", f'HCCL_OP_EXPANSION_MODE="{target_hccl}"',
-                    "Enable CCU scheduling on A5 UB-Direct collectives",
+                    "Enable CCU_SCHED or AIV scheduling on A5 UB-Direct collectives",
                 ))
             legacy = [k for k in ("HCCL_INTRA_PCIE_ENABLE", "HCCL_INTRA_ROCE_ENABLE") if k in env_vars]
             if legacy:
@@ -2557,6 +2592,13 @@ class VllmAscendLaunchCodec:
             comp_cfg = {"cudagraph_mode": "NONE"}
         comp_cfg = _serving_compilation(comp_cfg)
         hccl_mode = _target_hccl_mode(hw_fam, tuned_facts)
+        buffer_fields = (
+            "va_env", "env_vars", "runtime_env", "HCCL_BUFFSIZE", "HCCL_BUFFSIZE_EP",
+            "hccl_buffsize_mib", "hccl_buffsize_ep_mib",
+        )
+        environment = Software.from_mapping({
+            "metadata": {key: tuned_facts[key] for key in buffer_fields if key in tuned_facts},
+        }).environment_declaration
 
         lines = [
             "#!/usr/bin/env bash",
@@ -2595,8 +2637,8 @@ class VllmAscendLaunchCodec:
         if tuned_facts.get("sequence_parallel"):
             lines.append("export VLLM_ASCEND_ENABLE_FLASHCOMM1=1")
         lines.extend([
-            f"export HCCL_BUFFSIZE={DEFAULT_HCCL_BUFFSIZE_MIB}",
-            f"export HCCL_BUFFSIZE_EP={DEFAULT_HCCL_EP_BUFFSIZE_MIB}",
+            f"export HCCL_BUFFSIZE={environment.hccl_buffsize_mib}",
+            f"export HCCL_BUFFSIZE_EP={environment.hccl_buffsize_ep_mib.value_or(DEFAULT_HCCL_EP_BUFFSIZE_MIB)}",
             'export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"',
             "",
             f"vllm serve {_runtime_shell_string(model_target)} \\",

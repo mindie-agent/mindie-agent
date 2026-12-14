@@ -16,11 +16,11 @@ from mindie_agent.sim.catalog.cache_components import layer_cache_components
 from mindie_agent.sim.catalog.cache_ownership import derive_cache_ownership_spec
 from mindie_agent.sim.catalog.cache_pages import KVPageAllocation
 from mindie_agent.sim.catalog.engram import (
+    _lower_engram_logical,
     engram_lookup_traffic,
     engram_table_parameter_id,
-    lower_engram,
 )
-from mindie_agent.sim.catalog.media import lower_media
+from mindie_agent.sim.catalog.media import _lower_media_logical
 from mindie_agent.sim.catalog.projection_placement import build_parameter_placement_table
 from mindie_agent.sim.catalog.projection_roles import LinearRole, projection_role
 from mindie_agent.sim.catalog.weight_terms import WeightTerm, placed_weight_shape
@@ -80,7 +80,7 @@ def test_dit_roles_include_patch_embedding_and_cross_attention():
 
 def test_dense_and_routed_ops_have_ids_before_fusion():
     dense = load_model("qwen3-32b")
-    ops, _ = feedforward.dense(
+    ops, _ = feedforward.dense_logical(
         prefix="l0.ffn", plan=dense.layer_plans[0], deps="input", stage=0,
         requests=("request",), tokens=2, model=dense, parallel=ParallelSpec(), mode="prefill",
     )
@@ -91,14 +91,14 @@ def test_dense_and_routed_ops_have_ids_before_fusion():
     assert {"dense_mlp.gate_up", "dense_mlp.down"} <= dense_roles
     model = load_model("kimi-k3.1")
     plan = next(plan for plan in model.layer_plans if plan.ffn == "moe")
-    ops, _ = feedforward.alltoall(
+    ops, _ = feedforward.alltoall_logical(
         prefix=f"l{plan.index}.ffn", plan=plan, deps="input", stage=0,
         requests=("request",), tokens=2, model=model, parallel=ParallelSpec(), mode="prefill",
         runtime=None, routing=None,
     )
     tags = {
         op.execution.lowering.linear_role.value.value: op.execution.token_work.parameter_id.value.value
-        for op in ops if op.family in {"grouped_gemm", "router"}
+        for op in ops if op.semantic_kind in {"grouped_gemm", "router"}
     }
     assert {"moe.router", "moe.expert.up", "moe.expert.down"} <= tags.keys()
     assert all(tags.values())
@@ -178,24 +178,24 @@ def test_dynamic_vision_grids_keep_per_image_attention(model_name, patch_kind):
     model = replace(model, vision=Slot.of(replace(model.vision.value, layers=1, patch_size=16,
                                           deepstack_visual_indexes=(), deepstack=False)))
     kwargs = dict(model=model, runtime=Software(), parallel=ParallelSpec(), quant=model.quant.value, mode="prefill", views=())
-    large = lower_media(**kwargs, image_grid_thw=Slot.of(((1, 32, 32),) * 2))
-    small = lower_media(**kwargs, image_grid_thw=Slot.of(((1, 16, 16),) * 8))
-    assert large.patch_tokens == small.patch_tokens == 2_048
-    assert large.text_positions == small.text_positions
-    large_qk, = [op for op in large.ops if op.family == "attention_qk"]
-    small_qk, = [op for op in small.ops if op.family == "attention_qk"]
+    large_pos, large_patch, _, large_ops, _, _ = _lower_media_logical(**kwargs, image_grid_thw=Slot.of(((1, 32, 32),) * 2))
+    small_pos, small_patch, _, small_ops, _, _ = _lower_media_logical(**kwargs, image_grid_thw=Slot.of(((1, 16, 16),) * 8))
+    assert large_patch == small_patch == 2_048
+    assert large_pos == small_pos
+    large_qk, = [op for op in large_ops if op.semantic_kind == "attention_qk"]
+    small_qk, = [op for op in small_ops if op.semantic_kind == "attention_qk"]
     assert large_qk.execution.attention.attention_score_pairs.value == 4 * small_qk.execution.attention.attention_score_pairs.value
-    patch, = [op for op in large.ops if op.family == "vision_patch_embed"]
+    patch, = [op for op in large_ops if op.semantic_kind == "vision_patch_embed"]
     assert patch.execution.token_work.patch_embed_kind.value == patch_kind
     assert patch.execution.lowering.linear_role.value.value == LinearRole.VISION_PATCH
     vision_roles = {
-        op.execution.lowering.linear_role.value.value for op in large.ops
+        op.execution.lowering.linear_role.value.value for op in large_ops
         if op.execution.matrix.value_or(MatrixExecutionDeclaration()).quant_category.present
     }
     assert {LinearRole.VISION_ENCODER, LinearRole.MULTIMODAL_PROJECTOR} <= vision_roles
     assert all(
         op.execution.token_work.parameter_id.value.value
-        for op in large.ops if op.execution.lowering.linear_role.present
+        for op in large_ops if op.execution.lowering.linear_role.present
     )
 
 
@@ -203,12 +203,13 @@ def test_engram_duplicates_and_host_numa_ownership():
     model = customize_model_spec(load_model("qwen3-32b"), layers=1)
     engram = EngramSpec((EngramTableSpec(0, 0, 64, 32),), 4, 1, 32)
     model = replace(model, engram=Slot.of(engram))
-    runtime = Software(metadata=(("engram_lookup_ids", {"0": [1, 1, 2]}), ("engram_cache_line_bytes", 128)))
-    ops, _ = lower_engram(
+    runtime = Software()
+    ops, _ = _lower_engram_logical(
         prefix="l0", plan=model.layer_plans[0], stage=0, deps="input", model=model,
         parallel=ParallelSpec(), quant=model.quant.value, mode="prefill", padded_tokens=1, views=(), runtime=runtime,
+        lookup_ids_by_table={0: (1, 1, 2)}, cache_line_bytes=128,
     )
-    gather, = [op for op in ops if op.family == "engram_gather"]
+    gather, = [op for op in ops if op.semantic_kind == "engram_gather"]
     assert gather.execution.token_work.charged_lookups.value == 3
     assert gather.execution.memory.random_row_cache_line_bytes.value == 384
     assert engram_lookup_traffic(64, (1, 1, 2), no_dedup=False, cache_line_bytes=128) == (2, 256)

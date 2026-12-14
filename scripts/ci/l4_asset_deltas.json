@@ -1,7 +1,7 @@
 {
   "deltas": [
     {
-      "approval": "L4 §1.3 and Appendix A",
+      "approval": "L4 \u00a71.3 and Appendix A",
       "byte_length": 687442,
       "destination_path": "mindie_agent/profiler/data/ascend_op_abi_registry.json",
       "expected_production_test": "tests/profiler/test_op_abi_registry_v3.py",
@@ -12,70 +12,70 @@
       "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d"
     },
     {
-      "approval": "feat/dsv41-flagship-closure B2",
-      "byte_length": 1178,
+      "approval": "Campaign III local ABI integration",
+      "byte_length": 238556,
       "destination_path": "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
-      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
-      "new_sha256": "6c7094075137e424dd64802135e5efc752668f7896fda0ac55d796d42895d11f",
+      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
+      "new_sha256": "95a96b4e2372188fd6d52e88d528dd749861135d5311d081d1040417a6f443b2",
       "old_sha256": "4faaa5d0e5a8688bb4c0ecf1fdd46401041d3af7214acf873408132eb7184aa9",
-      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5. (sync abi_schema_manifest A5)",
-      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
-      "source_sha256": "6c7094075137e424dd64802135e5efc752668f7896fda0ac55d796d42895d11f"
+      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
+      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
+      "source_sha256": "95a96b4e2372188fd6d52e88d528dd749861135d5311d081d1040417a6f443b2"
     },
     {
-      "approval": "R7-B BUG-141 P6-C8 P6-SPEC BUG-150",
-      "byte_length": 649920,
+      "approval": "Campaign III local ABI integration",
+      "byte_length": 684464,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a2.json",
-      "expected_production_test": "tests/property/test_pbt_abi_spec_and_catalog.py",
-      "new_sha256": "3339f234a6abebbd4c4cc2910554005323d584310ed13a939eb397d1755e6168",
+      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
+      "new_sha256": "271decdd2ecc1bd12b531cbf9278bdecd4b643df874e7edce5e1d2307d127cc5",
       "old_sha256": "1a502d401bd45eb28aee8a57f5c63f228c8ff88e2b1bbe34cc2a2c7e2854aefe",
-      "reason": "Merge Gate 2: seal GLM-5.3-Flash MTP/KDA, Kimi-K3.1 Gated DSA/DSpark/DCP, and Nightly P253 isolated ABIs",
-      "source_commit": "021fd743ddb082597ff82a116d5b01612f3d6d3a",
-      "source_sha256": "3339f234a6abebbd4c4cc2910554005323d584310ed13a939eb397d1755e6168"
+      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
+      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
+      "source_sha256": "271decdd2ecc1bd12b531cbf9278bdecd4b643df874e7edce5e1d2307d127cc5"
     },
     {
-      "approval": "feat/dsv41-flagship-closure B2",
-      "byte_length": 881244,
+      "approval": "Campaign III local ABI integration",
+      "byte_length": 962741,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a3.json",
-      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
-      "new_sha256": "fa0966bf3990e709dea674c0f8245bc41e0a2e1a96cfc43a2ff9f38c40630d0b",
+      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
+      "new_sha256": "dc5dda91b07a9d2b1579b92f3e9e4af1e0a42ddd1a159f2553e6a088791f55d2",
       "old_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
-      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
-      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
-      "source_sha256": "fa0966bf3990e709dea674c0f8245bc41e0a2e1a96cfc43a2ff9f38c40630d0b"
+      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
+      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
+      "source_sha256": "dc5dda91b07a9d2b1579b92f3e9e4af1e0a42ddd1a159f2553e6a088791f55d2"
     },
     {
-      "approval": "feat/dsv41-flagship-closure B2",
-      "byte_length": 1022116,
+      "approval": "Campaign III local ABI integration",
+      "byte_length": 1092743,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a5.json",
-      "expected_production_test": "tests/sim/hub/test_dsv41_abi_lowering_parity.py",
-      "new_sha256": "633bcd458cf93a859814ecc85d733d5f7cfb20730eb641631c61c406fb7eedef",
+      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
+      "new_sha256": "c495bde5e1da29fba64ff9fe905ff7115fc0ffc6d801df5826e5aec42b22b979",
       "old_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
-      "reason": "DSV4.1 Track A B2: promote mqsmla_dsl_544_320 to merged with MqsmlaKernel on A5, update A5 npu_dynamic_quant to DynamicQuantV2, add 1/2-operand sqrtsoftplus MoeGatingTopKHash and fp16/fp32 ScatterNdUpdateSk tuples on A3/A5, and add aclnnNeg (Neg) on A3/A5.",
-      "source_commit": "2ad011c3083c98e5d2ae3d7ff95599bd1c9cf373",
-      "source_sha256": "633bcd458cf93a859814ecc85d733d5f7cfb20730eb641631c61c406fb7eedef"
+      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
+      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
+      "source_sha256": "c495bde5e1da29fba64ff9fe905ff7115fc0ffc6d801df5826e5aec42b22b979"
     },
     {
       "approval": "MP-22 WC-PUB",
       "byte_length": 6001,
       "destination_path": "mindie_agent/sim/_data/certification/five_tuple_ledger.json",
       "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
-      "new_sha256": "72e685ca94a44e0edfc9fae049acfa994cf597abc904cadb2b383495b5ffac6d",
+      "new_sha256": "684fddef4eeb3c4af71844f554fc37e095a95154d49e846f6114d17f7eedc393",
       "old_sha256": "fd24c01057e68ca7cfdae199529ca0da69bb3c7ad7e5c3c0297f5d4d4f0330a9",
-      "reason": "Record T0 five-tuples as locked pending scoped calibration. Qwen4 uses the dedicated preview track because stock RC1 and nightly reject qwen4_moe (9382-QWEN4MOE-RC1 and 9382-QWEN4MOE-NIGHTLY).",
-      "source_commit": "9bd90f7844fa2e4ac6d8870d82a11238a7f8c82e",
-      "source_sha256": "72e685ca94a44e0edfc9fae049acfa994cf597abc904cadb2b383495b5ffac6d"
+      "reason": "Wave II-A1 P2: re-seal five_tuple_ledger.json checkpoints after Campaign I LayerPlan updates",
+      "source_commit": "8bec7abdf070b00b399c570209388be3cdc988fa",
+      "source_sha256": "684fddef4eeb3c4af71844f554fc37e095a95154d49e846f6114d17f7eedc393"
     },
     {
       "approval": "MP-22 WC-PUB",
-      "byte_length": 284400,
+      "byte_length": 329964,
       "destination_path": "mindie_agent/sim/_data/checkpoints/curated_checkpoints.json",
       "expected_production_test": "tests/sim/runtime/test_wave_5e_t0_hotmodels_real_artifacts.py",
-      "new_sha256": "97fb0e6f023660e59e9a07012e48dcd2bef460433b395f95de8c3c38fd9e556a",
+      "new_sha256": "c3689c937cb7f2e9ebb5328e89d9cc9b4bda87f6c85de7428b9dbc356b5a6028",
       "old_sha256": "b52011992540d3713470ccbfa9cb777783cc7d33e24ce28893093771aa1f4c22",
-      "reason": "Register the five publisher checkpoint revisions and the Ascend ModelSlim descriptors used by the T0 catalog.",
-      "source_commit": "9bd90f7844fa2e4ac6d8870d82a11238a7f8c82e",
-      "source_sha256": "97fb0e6f023660e59e9a07012e48dcd2bef460433b395f95de8c3c38fd9e556a"
+      "reason": "Campaign I Wave I-3: declarative tuple_core_types, MsaIndexScore/DequantSituQuant ABI, and core_F1 curated checkpoints",
+      "source_commit": "76bbd3aad2691f2a40940fd991f614c771a3cfd9",
+      "source_sha256": "c3689c937cb7f2e9ebb5328e89d9cc9b4bda87f6c85de7428b9dbc356b5a6028"
     },
     {
       "approval": "Flywheel A8 dual-acceptance (accept-physics-v2 + accept-guard-v2, 15/15 mutations killed)",
@@ -146,68 +146,79 @@
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch22_a2_910b4.json",
       "old_sha256": "144d440cb3130f3fed8954212098264500da06e1eefab204ee304d435f70ff1d",
-      "new_sha256": "4b3151290a14240f6ee4bf7ef8bffbf2921efccceab4f7d181a3edf13d3fbbf4",
-      "byte_length": 69164,
-      "source_commit": "0c85c75b8c68a044dd7320be8740636ea43e71f8",
-      "source_sha256": "4b3151290a14240f6ee4bf7ef8bffbf2921efccceab4f7d181a3edf13d3fbbf4",
-      "reason": "Wave B0c hardware profile and primitive provenance",
-      "approval": "WB-B0-CATALOG-HW",
-      "expected_production_test": "tests/sim/test_catalog_43_models_a3_a5.py"
+      "new_sha256": "2f1c4c48391285e2123cbb383514193481352798e3b0320ef1364429d7b31499",
+      "byte_length": 69824,
+      "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
+      "source_sha256": "2f1c4c48391285e2123cbb383514193481352798e3b0320ef1364429d7b31499",
+      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch22_a3_9362.json",
       "old_sha256": "8e49f977602888b9039080adcb1c02ac50aa19ccf8ff7b545aefcfbd8e8a4d65",
-      "new_sha256": "831c9c47cd4000af122bb14a9cbdcfb1d34bb79fd140f84f97f1e1a7ca56a94c",
-      "byte_length": 81858,
-      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
-      "source_sha256": "831c9c47cd4000af122bb14a9cbdcfb1d34bb79fd140f84f97f1e1a7ca56a94c",
-      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
-      "approval": "MP-10 user-approved systematic calibration contract",
-      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
+      "new_sha256": "814d4e7ec506ac10a8f62a405376b34dd58a1f17b1751079b8789df4e2f8e31d",
+      "byte_length": 107401,
+      "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
+      "source_sha256": "814d4e7ec506ac10a8f62a405376b34dd58a1f17b1751079b8789df4e2f8e31d",
+      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch22_a3_9382.json",
       "old_sha256": "b6aac0012c2b5dbc342585ab92d4c60506e844dee6c5b48a38fd70a6fe517ef1",
-      "new_sha256": "61cb85b53e2663d5f5d4315f9a6776ac0052219358fa9708e928f50381c2e722",
-      "byte_length": 75319,
-      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
-      "source_sha256": "61cb85b53e2663d5f5d4315f9a6776ac0052219358fa9708e928f50381c2e722",
-      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
-      "approval": "MP-10 user-approved systematic calibration contract",
-      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
+      "new_sha256": "62e11b16354830b1a4b818daf959badc6f893618dad3626204f4891437cd2941",
+      "byte_length": 100853,
+      "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
+      "source_sha256": "62e11b16354830b1a4b818daf959badc6f893618dad3626204f4891437cd2941",
+      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch35_a5_950dt.json",
       "old_sha256": "21022a60dd13e27051ca6e7f35acbf1fe8b165cba30166729f9d8782221e1067",
-      "new_sha256": "2ad9b2b600662e86492da7179db507b5776131e33633258ada0786411ceb72a5",
-      "byte_length": 78325,
-      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
-      "source_sha256": "2ad9b2b600662e86492da7179db507b5776131e33633258ada0786411ceb72a5",
-      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
-      "approval": "MP-10 user-approved systematic calibration contract",
-      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
+      "new_sha256": "4f2f01a0127f0d816f029ab2a6df265f1c65526e0a08cecf8d21e403c1d3000d",
+      "byte_length": 394742,
+      "source_commit": "91c2baa5ca1e82bf61006cb9b719ba5b912fbda3",
+      "source_sha256": "4f2f01a0127f0d816f029ab2a6df265f1c65526e0a08cecf8d21e403c1d3000d",
+      "reason": "Campaign III R2: seal clean untrimmed-CV<=5% P18 (graph/env/queued) and P19 push-RTT/MTE3 candidates",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/operators/test_c3_r2_hccl.py"
+    },
+    {
+      "destination_path": "mindie_agent/sim/_data/primitives/arch35_a5_950pr.json",
+      "old_sha256": "29b91efdb7e7219fa109fb0e465851839f7c4f61f40cf8c0cc27f44b67f71ca7",
+      "new_sha256": "a64d5048a5067f38a69b254a112734ba68bd5851a6b8191429127c8cd87b2d8f",
+      "byte_length": 37265,
+      "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
+      "source_sha256": "a64d5048a5067f38a69b254a112734ba68bd5851a6b8191429127c8cd87b2d8f",
+      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/manifest.json",
       "old_sha256": "0e8d06d7fecb3b0a6dce6eb300e48912eac587b8f0a8fcaca3195f169fdf7bb9",
-      "new_sha256": "79990d9d0f8d9a50cf76fdcc55b398a3718b968b1a525b16603770b880857262",
-      "byte_length": 6623,
-      "source_commit": "328f14bffd2a29dc7d679f7a0c8651d83ea7b5d1",
-      "source_sha256": "79990d9d0f8d9a50cf76fdcc55b398a3718b968b1a525b16603770b880857262",
-      "reason": "MP-10 C1 L0 point observations and queue-scoped execution bands",
-      "approval": "MP-10 user-approved systematic calibration contract",
-      "expected_production_test": "tests/sim/test_c1_primitive_reseal.py"
+      "new_sha256": "e29ad97f28812b2fb70b743b5821e7e3e291522c412f7d2d5403086916c9f22e",
+      "byte_length": 5926,
+      "source_commit": "91c2baa5ca1e82bf61006cb9b719ba5b912fbda3",
+      "source_sha256": "e29ad97f28812b2fb70b743b5821e7e3e291522c412f7d2d5403086916c9f22e",
+      "reason": "Campaign III R2: seal clean untrimmed-CV<=5% P18 (graph/env/queued) and P19 push-RTT/MTE3 candidates",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/operators/test_c3_r2_hccl.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/profiles/ascend.json",
       "old_sha256": "1038514132299c03041e4b5cef6dee406d95754e38a7b99381f894f889bea352",
-      "new_sha256": "f6c8266ec6abceb6c2dd8f025b21ac0d94f8f9086da4af999b9503b23433db96",
-      "byte_length": 548134,
-      "source_commit": "c2cc13df1b9715690d0d624af747fdf591fa40e4",
-      "source_sha256": "f6c8266ec6abceb6c2dd8f025b21ac0d94f8f9086da4af999b9503b23433db96",
-      "reason": "Document the UB fabric hop and independently calibrated CCU AllReduce waits",
-      "approval": "WB-B0-CATALOG-HW; P6-BUG142-HCCL-ALPHA task authorization",
-      "expected_production_test": "tests/sim/operators/test_collectives_hccl_alpha_ordering.py"
+      "new_sha256": "204a5dbc600eb7e902564067888f56cfb2b33868807925268fbbf4c38133eae8",
+      "byte_length": 553933,
+      "source_commit": "bb43fe12d36acf34fe3d71fb08eee86313c1ed3c",
+      "source_sha256": "204a5dbc600eb7e902564067888f56cfb2b33868807925268fbbf4c38133eae8",
+      "reason": "Document CCU selector RTT versus fabric hop and preserve the scope of measured P18 collectives",
+      "approval": "Campaign III - primitives",
+      "expected_production_test": "tests/sim/prediction/operators/test_c3_m5b_hccl_fabric.py"
     },
     {
       "approval": "P1.5-IR-W3a feature and ABI shard",

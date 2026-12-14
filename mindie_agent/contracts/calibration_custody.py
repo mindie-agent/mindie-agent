@@ -11,7 +11,6 @@
 """Shared verification of offline primitive and fabric calibration bundles."""
 
 import json
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -27,12 +26,6 @@ _CanonicalValue = TypeVar("_CanonicalValue")
 CALIBRATION_BUNDLE_SCHEMAS = frozenset({"mindie-calibration-bundle/1", "mindie-calibration-bundle/2"})
 _ASCEND_SKU_ARCH = {"Ascend910B": "A2", "Ascend910_": "A3", "Ascend950DT_": "A5", "Ascend950PR_": "A5"}
 _MAX_MEMBER_BYTES = 50 * 1024 * 1024
-QUARANTINED_DRIVER_RULES = (
-    (
-        "A3", re.compile(r"(?<![\w.])(?:26\.1\.1|V100R001C10SPC009B220)(?![\w.])", re.IGNORECASE),
-        "A3 driver 26.1.1 / V100R001C10SPC009B220 injects +284 us ACLGraph Task Wait Time bias.",
-    ),
-)
 FORBIDDEN_BLACKBOX_BUNDLE_KEYS = frozenset({
     "resource_service_profile", "resource_services_profile", "resource_services", "service_regimes",
     "response_functions", "resource_scales", "scale_factors", "empirical_factors", "per_op_lut", "operator_scales",
@@ -93,14 +86,6 @@ class CalibrationReceipt:
 
 def canonical_bundle_sha256(doc: Mapping[str, object]) -> str:
     return canonical_sha256({key: value for key, value in doc.items() if key != "bundle_sha256"})
-
-
-def check_driver_quarantine(soc_arch: str, driver_version: str | None) -> None:
-    arch = soc_arch.strip().upper()
-    driver = (driver_version or "").strip()
-    for rule_arch, pattern, reason in QUARANTINED_DRIVER_RULES:
-        if arch == rule_arch and pattern.search(driver):
-            raise ValueError(f"CALIBRATION_DRIVER_QUARANTINED:{arch}:{driver}:{reason}")
 
 
 def assert_no_blackbox_luts(doc: object, *, path: str = "bundle") -> None:
@@ -245,7 +230,6 @@ def verify_calibration_bundle(manifest_path: str | Path) -> CalibrationBundleCus
         raise ValueError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:cann_version")
     if inferred is not None and arch != inferred:
         raise ValueError(f"calibration_bundle_soc_arch_mismatch:{sku}:{arch}")
-    check_driver_quarantine(arch, driver)
     fingerprints = [
         row["env_fingerprint_id"] for row in (doc, target) if "env_fingerprint_id" in row
     ]

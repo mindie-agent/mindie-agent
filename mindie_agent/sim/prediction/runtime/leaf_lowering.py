@@ -19,8 +19,9 @@ from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
 from math import inf, isfinite, isinf
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeGuard, Unpack, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypedDict, TypeGuard, Unpack, runtime_checkable
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract
 from mindie_agent.sim.ir.leaf_program import (
@@ -28,6 +29,7 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafExecutionProgram,
     LeafStageSpec,
     LowerBoundFloor,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -57,7 +59,7 @@ from .accel_terms import (
 from .accel_waves import run_native_periodic_waves
 from .engine import Allocation, Engine, Event
 from .engine_types import EventCallback, ExecutionError, Resource
-from .memory_physics import HbmBusSpec
+from .memory_physics import HbmBusSpec, StageLimit
 from .primitive_program import invocation_dispatch_ms, primitive_work
 from .wave_pack import _build_packed_wave_plan_struct, _pack_wave_stage_tuple
 
@@ -68,6 +70,9 @@ _READ_PIPES = frozenset({"mte2", "mte2_aic", "mte2_aiv"})
 _MS_PER_S = 1000.0
 _NATIVE_WAVES_PER_PLAN = 256
 _SERVICE_MODE_CACHE_SIZE = 64
+_PAD_INITIALIZE_STAGE_ID = "pad_initialize"
+_DUAL_FLOOR_FACTOR = 2.0
+_FLOOR_COMPARE_TOL = 1e-12
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +158,7 @@ class LeafAccessSubmit(Protocol):
     def __call__(
         self, engine: Engine, name: str, ready: Event, owner: str, *,
         row: str, units: tuple[int, ...], cap: float, hbm_caps: tuple[float, float], scale: float, priority: int,
+        stage_limits: tuple[StageLimit, ...],
     ) -> Event: ...
 
 
@@ -166,6 +172,7 @@ class _StageTransfer:
     units: tuple[int, ...]
     cap: float
     hbm_caps: tuple[float, float]
+    hbm_rows: tuple[str, str]
     scale: float
 
 
@@ -176,23 +183,42 @@ class _AccessStage:
 
     def bind_rank(self, binding: LeafResourceBinding) -> _AccessStage:
         return replace(self, transfers=tuple(
-            replace(transfer, row=binding.row(transfer.row)) for transfer in self.transfers
+            replace(transfer, row=binding.row(transfer.row),
+                    hbm_rows=(binding.row(transfer.hbm_rows[0]), binding.row(transfer.hbm_rows[1])))
+            for transfer in self.transfers
         ), residual=binding.stage(self.residual))
 
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         if TYPE_CHECKING:
             assert isinstance(engine, Engine)
+        residual = self.residual
+        # Splitting a stage to resolve per-port residency must preserve the
+        # aggregate limit on each physical row. Count the static share too.
+        shared = tuple(
+            row for row in residual.caps
+            if (int(row in residual.work and residual.work[row] > 0)
+                + sum(row == t.row or row in t.hbm_rows for t in self.transfers)) > 1
+        )
+        limits = engine.reserve_stage_limits(shared) if shared else ()
         events = [
             transfer.submit(engine, f"{name}:access{index}", ready, owner,
                             row=transfer.row, units=transfer.units, cap=transfer.cap, hbm_caps=transfer.hbm_caps,
-                            scale=transfer.scale, priority=self.residual.priority)
+                            scale=transfer.scale, priority=residual.priority,
+                            stage_limits=tuple(limit for limit in limits
+                                               if limit.source in (transfer.row, *transfer.hbm_rows)))
             for index, transfer in enumerate(self.transfers)
         ]
-        residual = self.residual
         if residual.work or residual.latency or residual.deliveries:
+            charges = {key: residual.work[row] / residual.caps[row] for row, key in limits
+                       if row in residual.work and residual.work[row] > 0}
+            if charges:
+                residual = replace(residual, work={**residual.work, **charges}, coupled=True)
             events.append(residual.submit(engine, f"{name}:static", (ready,),
                                           lambda items: scope_allocations(name, items), owner))
-        return events[0] if len(events) == 1 else engine.submit(f"{name}:transfers", after=tuple(events), owner=owner)
+        done = events[0] if len(events) == 1 else engine.submit(f"{name}:transfers", after=tuple(events), owner=owner)
+        if limits:
+            engine.release_stage_limits(limits, done)
+        return done
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,17 +267,23 @@ class _StageLowering:
 
     def hbm(
         self, work: defaultdict[str, float], deliveries: list[tuple[str, float]],
-        die: int, direction: Literal["read", "write"], byte_count: float,
+        die: int, read: float, write: float,
     ) -> None:
-        if not byte_count:
+        if read:
+            deliveries.append((f"hbm_read@d{die}", read))
+        if write:
+            deliveries.append((f"hbm_write@d{die}", write))
+        if not (read or write):
             return
-        deliveries.append((f"hbm_{direction}@d{die}", byte_count))
         if self.hbm_policy == "legacy_scalar":
-            work["hbm"] += byte_count
+            work["hbm"] += read + write
             return
-        for term in self.bus(die).terms_for(direction, byte_count):
-            if term.ms_per_progress:
-                work[term.row_id] += term.ms_per_progress
+        bus = self.bus(die)
+        row_r, row_w = bus.service_rows(read, write)
+        if row_r:
+            work[bus.row_r] += row_r
+        if row_w:
+            work[bus.row_w] += row_w
 
     def stage(self, stage: LeafStageSpec, edges: list[SyncEdge]) -> Stage:
         terms = stage.work
@@ -287,19 +319,28 @@ class _StageLowering:
         transfers: list[tuple[DirectionalHbmAccess, LeafAccessSubmit]] = []
         explicit_copy_pipes = frozenset(work)
         if stage.hbm_accesses:
+            # Reverse direction only within a simultaneous per-die transfer.
+            # Live accesses are bound separately after L2 settlement.
+            by_die: defaultdict[int, tuple[float, float]] = defaultdict(lambda: (0.0, 0.0))
             for access in stage.hbm_accesses:
                 if (submit := self.live_accesses.get((id(stage), id(access)))) is not None:
                     transfers.append((access, submit))
                     continue
-                self.hbm(work, deliveries, access.die, access.direction, access.dram_service_bytes)
+                read, write = by_die[access.die]
+                if access.direction == "read":
+                    read += access.dram_service_bytes
+                else:
+                    write += access.dram_service_bytes
+                by_die[access.die] = read, write
                 copy_row = self.row(access.copy_pipe)
                 if access.aligned_bytes and copy_row not in explicit_copy_pipes:
                     work[copy_row] += access.aligned_bytes * self.mode_scale(access.copy_pipe, copy_row)
                 if access.hit_bytes and not (access.l2_bypass or access.l2_hits_on_copy_pipe):
                     work["l2"] += access.hit_bytes
+            for die, (read, write) in by_die.items():
+                self.hbm(work, deliveries, die, read, write)
         else:
-            self.hbm(work, deliveries, self.local_die, "read", stage.work.hbm_read_bytes)
-            self.hbm(work, deliveries, self.local_die, "write", stage.work.hbm_write_bytes)
+            self.hbm(work, deliveries, self.local_die, stage.work.hbm_read_bytes, stage.work.hbm_write_bytes)
         placement = {
             row: partition for row in work
             if (partition := self.partition(row))
@@ -327,7 +368,8 @@ class _StageLowering:
             bus = self.bus(access.die)
             bound.append(_StageTransfer(
                 submit, row, placement.get(row, self.partition(row)), caps.get(row, inf),
-                (caps.get(bus.row_r, inf), caps.get(bus.row_w, inf)), self.mode_scale(access.copy_pipe, row),
+                (caps.get(bus.row_r, inf), caps.get(bus.row_w, inf)), (bus.row_r, bus.row_w),
+                self.mode_scale(access.copy_pipe, row),
             ))
         # Replace the copy's static service as well as its DRAM rows. Other
         # work and buffer lifetimes remain attached to the original stage.
@@ -352,6 +394,7 @@ class _StageLowering:
             cohort_widened=tuple(self.row(pipe) for pipe in cohort.widened_pipes) if cohort else (),
             cohort_members={self.row(pipe): masks for pipe, masks in cohort.member_units} if cohort else {},
             deliveries=tuple(deliveries), latency_from_first_service=stage.latency_from_first_service,
+            execution_origin=stage,
         )
         if not bound:
             return lowered
@@ -676,13 +719,75 @@ class _FloorProgram:
         if TYPE_CHECKING:
             assert isinstance(engine, Engine)
         minimum = max(self.floor.minimum_ms, self.floor.dispatch_floor_ms, self.floor.barrier_floor_ms)
-        observation = engine.submit(f"{name}:floor", after=(ready,), latency=minimum, owner=owner) if minimum else None
+        origin = (StageRole.LAUNCH if minimum == self.floor.dispatch_floor_ms else
+                  StageRole.SYNC if minimum == self.floor.barrier_floor_ms else StageRole.WORK)
+        observation = engine.submit(
+            f"{name}:floor", after=(ready,), latency=minimum, owner=owner, execution_origin=origin,
+        ) if minimum else None
         if self.floor.setup_ms:
             ready = engine.submit(f"{name}:setup", after=(ready,), latency=self.floor.setup_ms, owner=owner)
         done = self.program.start(engine, name, ready, owner=owner)
         if observation is None:
             return done
         return engine.submit(f"{name}:complete", after=(done, observation), owner=owner)
+
+
+@dataclass(frozen=True, slots=True)
+class _CausalDualLaunchProgram:
+    """Two causally chained device launches (``MemSet -> PadV3``), each with its own floor and issue."""
+
+    first: Program
+    second: Program
+    single_floor_ms: float
+    second_issue_ms: float
+    die: int
+    captured: bool
+    second_floor_ms: Slot[float] = EMPTY_SLOT
+
+    def bind_rank(self, binding: LeafResourceBinding) -> _CausalDualLaunchProgram:
+        bound_die = self.die
+        for physical in binding.resource_names.values():
+            if physical.startswith("die:"):
+                parts = physical.split(":", 2)
+                if len(parts) >= 2 and parts[1].isdigit():
+                    bound_die = int(parts[1])
+                    break
+        return replace(
+            self,
+            first=_bind_rank_program(self.first, binding),
+            second=_bind_rank_program(self.second, binding),
+            die=bound_die,
+        )
+
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
+        first_floor = LowerBoundFloor(
+            minimum_ms=self.single_floor_ms,
+            provenance="hardware_invocation" if self.single_floor_ms else "none",
+        )
+        first_done = _FloorProgram(self.first, first_floor).start(engine, f"{name}:memset", ready, owner=owner)
+        second_ready = first_done
+        if self.second_issue_ms:
+            if self.captured:
+                row = f"die:{self.die}:stars_issue"
+                if row not in engine.resources:
+                    engine.extend((Resource(row, 1.0, "ms", "fifo"),))
+                second_ready = engine.submit(
+                    f"{name}:padv3:graph_task_issue", {row: self.second_issue_ms},
+                    after=(first_done,), owner=owner, execution_origin=StageRole.LAUNCH,
+                )
+            else:
+                second_ready = engine.submit(
+                    f"{name}:padv3:launch_issue", after=(first_done,),
+                    latency=self.second_issue_ms, owner=owner, execution_origin=StageRole.LAUNCH,
+                )
+        pad_floor_ms = self.second_floor_ms.value_or(self.single_floor_ms)
+        second_floor = LowerBoundFloor(
+            minimum_ms=pad_floor_ms,
+            provenance="hardware_invocation" if pad_floor_ms else "none",
+        )
+        return _FloorProgram(self.second, second_floor).start(engine, f"{name}:padv3", second_ready, owner=owner)
 
 
 def _branch(
@@ -857,7 +962,7 @@ class LoweredLeafProgram:
         floor = leaf.source.floor
         setup_ms = leaf.dispatch_ms + floor.setup_ms
         if setup_ms and start_iteration == _INITIAL_ITERATION:
-            ready = engine.submit(f"{name}:setup", after=(ready,), latency=setup_ms, owner=owner)
+            ready = engine.submit(f"{name}:setup", after=(ready,), latency=setup_ms, owner=owner, execution_origin=StageRole.LAUNCH)
         kernel = replace(leaf.program, minimum_ms=max(
             leaf.program.minimum_ms, floor.minimum_ms, floor.dispatch_floor_ms, floor.barrier_floor_ms,
         ))
@@ -887,7 +992,7 @@ class LoweredLeafProgram:
             if bus.row_r not in engine.resources or bus.row_w not in engine.resources:
                 engine.add_hbm_bus(bus)
         if self.dispatch_ms:
-            ready = engine.submit(f"{name}:dispatch", after=(ready,), latency=self.dispatch_ms, owner=owner)
+            ready = engine.submit(f"{name}:dispatch", after=(ready,), latency=self.dispatch_ms, owner=owner, execution_origin=StageRole.LAUNCH)
         overlap = self.source.stream_overlap
         stream_events = options.get("stream_events")
         if (overlap.signal_events or overlap.wait_events) and stream_events is None:
@@ -900,13 +1005,20 @@ class LoweredLeafProgram:
             return _start_linked_dag(self, self.program, engine, name, ready, owner, stream_events)
         deps = (ready, *(_stream_event(engine, stream_events, wait.event_id) for wait in overlap.wait_events))
         if overlap.wait_events:
-            ready = engine.submit(f"{name}:stream_wait", after=deps, latency=self.stream_event_ms, owner=owner)
+            ready = engine.submit(f"{name}:stream_wait", after=deps, latency=self.stream_event_ms, owner=owner, execution_origin=StageRole.SYNC)
         if not _is_engine_program(self.program):
             raise ValueError("leaf_native_peer_requires_cohort_launch")
         program = self.program
         if self.source.use_c11_wave_accel and (status := options.get("native_status")) is not None:
             program = _bind_native_status(program, status)
-        done = _FloorProgram(program, self.source.floor).start(engine, name, ready, owner=owner)
+        if isinstance(program, _CausalDualLaunchProgram):
+            outer_floor = self.source.floor
+            if outer_floor.minimum_ms > _DUAL_FLOOR_FACTOR * program.single_floor_ms + _FLOOR_COMPARE_TOL:
+                program = replace(program, second_floor_ms=Slot.of(max(program.single_floor_ms, outer_floor.minimum_ms)))
+            residual_floor = replace(outer_floor, minimum_ms=0.0)
+            done = _FloorProgram(program, residual_floor).start(engine, name, ready, owner=owner)
+        else:
+            done = _FloorProgram(program, self.source.floor).start(engine, name, ready, owner=owner)
         for signal in overlap.signal_events:
             promise = _stream_event(engine, stream_events, signal.event_id)
             engine.on_complete(done, _resolve_on_completion(engine, promise), native_hook=True)
@@ -946,7 +1058,7 @@ class _LinkedDag:
             deps = tuple(by_id[key] for key in stage.after) or (ready,)
             if extra := waits[stage.name]:
                 deps = (engine.submit(f"{name}:{stage.name}:stream_wait", after=(*deps, *extra),
-                                      latency=self.stream_event_ms, owner=owner),)
+                                      latency=self.stream_event_ms, owner=owner, execution_origin=StageRole.SYNC),)
             after = stage.submit(engine, f"{name}:{stage.name}", deps,
                                  lambda items: scope_allocations(name, items), owner)
             by_id[stage.name] = after
@@ -966,7 +1078,7 @@ def _start_linked_dag(
         raise ValueError(f"leaf_stream_stage_missing:{sorted(missing)}")
     waits = tuple(_stream_event(engine, events, wait.event_id) for wait in overlap.wait_events if not wait.wait_stage)
     if waits:
-        ready = engine.submit(f"{name}:stream_wait", after=(ready, *waits), latency=leaf.stream_event_ms, owner=owner)
+        ready = engine.submit(f"{name}:stream_wait", after=(ready, *waits), latency=leaf.stream_event_ms, owner=owner, execution_origin=StageRole.SYNC)
     dag = _LinkedDag(program.stages, overlap, leaf.stream_event_ms, events)
     done = _FloorProgram(dag, leaf.source.floor).start(engine, name, ready, owner=owner)
     for signal in overlap.signal_events:
@@ -1028,12 +1140,54 @@ def _validate_capacity(
         check(pool, peak, EMPTY_SLOT)
 
 
+def _dual_pad_stage_split(leaf: LeafExecutionProgram) -> tuple[
+    tuple[LeafStageSpec, ...], tuple[SyncEdge, ...], tuple[LeafStageSpec, ...], tuple[SyncEdge, ...],
+] | None:
+    if (
+        leaf.execution_kind != "dag" or leaf.tile_waves or leaf.branches
+        or leaf.lineage.aclnn_symbol != cann_symbols.ConstantPadNd
+        or any(w.wait_stage for w in leaf.stream_overlap.wait_events)
+        or any(s.signal_stage for s in leaf.stream_overlap.signal_events)
+    ):
+        return None
+    init_idx = next((i for i, st in enumerate(leaf.stages) if st.stage_id == _PAD_INITIALIZE_STAGE_ID), -1)
+    if init_idx < 0 or init_idx + 1 >= len(leaf.stages):
+        return None
+    first_stages, second_stages = leaf.stages[:init_idx + 1], leaf.stages[init_idx + 1:]
+    first_ids = frozenset(st.stage_id for st in first_stages)
+    second_ids = frozenset(st.stage_id for st in second_stages)
+    if any(edge.src_stage in second_ids and edge.dst_stage in first_ids for edge in leaf.sync_edges):
+        return None
+    first_edges = tuple(edge for edge in leaf.sync_edges if edge.src_stage in first_ids and edge.dst_stage in first_ids)
+    second_edges = tuple(edge for edge in leaf.sync_edges if edge.src_stage in second_ids and edge.dst_stage in second_ids)
+    return first_stages, first_edges, second_stages, second_edges
+
+
 def _lower_stage_program(leaf: LeafExecutionProgram, lowering: _StageLowering) -> Program:
     if leaf.execution_kind == "parallel_branches":
         return ParallelProgram(tuple(
             _branch(branch.stages, branch.sync_edges, branch.tile_waves, lowering)
             for branch in leaf.branches
         ))
+    if (split := _dual_pad_stage_split(leaf)) is not None:
+        first_stages, first_edges, second_stages, second_edges = split
+        hw = lowering.hw
+        arch_floor = (
+            next((ms for role, ms in reversed(hw.microarch.value.invocation_floors_ms) if role == "vector"), 0.0)
+            if hw.microarch.present else 0.0
+        )
+        single_floor_ms = arch_floor if arch_floor > 0.0 else (leaf.floor.minimum_ms / _DUAL_FLOOR_FACTOR)
+        env = hw.dispatch_envelope.value if hw.dispatch_envelope.present else None
+        captured = leaf.lineage.capture.effective_capture_mode != "eager"
+        second_issue_ms = (
+            env.graph_task_issue_ms if captured and env is not None
+            else (env.issue_interval_ms if env is not None else 0.0)
+        )
+        return _CausalDualLaunchProgram(
+            _branch(first_stages, first_edges, (), lowering),
+            _branch(second_stages, second_edges, (), lowering),
+            single_floor_ms, second_issue_ms, lowering.local_die, captured,
+        )
     return _branch(leaf.stages, leaf.sync_edges, leaf.tile_waves, lowering)
 
 

@@ -66,7 +66,9 @@ def test_physical_ports_closed(qwen):
     plan.validate_executable_abis()
     op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "embedding_allreduce")
     port, *rest = op.input_ports
-    assert port.producer_op_id == "embedding"
+    assert port.producer_op_id == "embedding.mask"
+    masked = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == port.producer_op_id)
+    assert masked.input_ports[0].producer_op_id == "embedding"
     for broken, error in (
         (replace(port, producer_port_name="nonexistent_output"), "dangling_input_port_producer_port"),
         (replace(port, dtype=ir.DTypeCode.FP32), "input_port_dtype_mismatch"),
@@ -294,8 +296,9 @@ def test_closed_operator_families_are_canonical_records():
         ir.SpeculationSamplingSemantics("draft_propose", False, "none", 1),
         ir.EmbeddingSemantics(0, 128, 0), ir.AuxiliaryModelSemantics("vit_patch_conv"),
         ir.CollectiveSemantics("allreduce", "tp", (0, 1)), ir.TransferOffloadSemantics(),
+        ir.op_semantics.VectorSemantics((), (), ()),
     )
-    assert len(branches) == len(ir.OP_SEMANTICS_FAMILY_TAGS) == len({ir.canonical_sha256(op) for op in branches}) == 12
+    assert len(branches) == len(ir.OP_SEMANTICS_FAMILY_TAGS) == len({ir.canonical_sha256(op) for op in branches}) == 13
     assert {op.family_tag for op in branches} == ir.OP_SEMANTICS_FAMILY_TAGS
     for spec in (*branches, ir.TopkScoreSelector(), ir.HashTableIdSelector(), ir.UniformConstantWeightLaw(0.5)):
         assert [name for name, _ in ir.canonical_json_value(spec)["fields"]] == [field.name for field in fields(spec)]
@@ -342,7 +345,7 @@ def test_logical_admission_rejects_phantom_nodes_and_swapped_ports(qwen):
     )
     cache = replace(
         producer, op_id="cache", semantic_kind="cache_store", logical_outputs=(),
-        logical_attrs=LogicalOpAttributes(source_recipe=ir.Slot.of("kv_store"), cache_kind=ir.Slot.of("gqa")),
+        logical_attrs=LogicalOpAttributes(cache_store_kind=ir.Slot.of("gqa_kv"), cache_kind=ir.Slot.of("gqa")),
     )
     nodes = (producer, consumer, cache)
     graph = replace(base, nodes_by_rank=((0, nodes),), state_effects=(), published_outputs=())

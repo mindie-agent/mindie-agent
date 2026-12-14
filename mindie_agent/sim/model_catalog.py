@@ -81,7 +81,10 @@ from mindie_agent.sim.schema.model import LayerPlan as LayerPlan
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import (
     DraftSpec,
+    LayerExpertQuantOverrideEntry,
     LayerSequence,
+    ModelLayerQuantOverrideEntry,
+    ModelLoweringHints,
     QuantSpec,
     layer_overrides_from_mapping,
 )
@@ -101,7 +104,6 @@ if TYPE_CHECKING:
         JsonNull | bool | int | float | str | QuantSpec
         | Mapping[str, "_LayerQuantValue"] | Sequence["_LayerQuantValue"]
     )
-    _ModelMetadata: TypeAlias = tuple[tuple[str, _LayerQuantValue], ...]
 
 _RECURRENT_KINDS = {"gdn", "kda", "mamba"}
 _TOKEN_KV_KINDS = {"gqa", "mla", "gqa_sparse_indexer"}
@@ -266,12 +268,49 @@ def _prune_layer_quant_value(value: _LayerQuantValue, num_experts: int) -> _Laye
     return value
 
 
-def _prune_metadata_layer_quant(metadata: _ModelMetadata, num_experts: int) -> _ModelMetadata:
-    if not metadata:
-        return metadata
-    return tuple(
-        (k, _prune_layer_quant_value(v, num_experts)) if k == "layer_quant_overrides" else (k, v)
-        for k, v in metadata
+def _prune_typed_expert_overrides(
+    entries: tuple[LayerExpertQuantOverrideEntry, ...], num_experts: int,
+) -> tuple[LayerExpertQuantOverrideEntry, ...]:
+    kept: list[LayerExpertQuantOverrideEntry] = []
+    for entry in entries:
+        ids = tuple(idx for idx in entry.expert_indices if 0 <= idx < num_experts)
+        if ids:
+            kept.append(replace(entry, expert_indices=ids))
+    return tuple(kept)
+
+
+def _prune_typed_layer_quant_entries(
+    entries: tuple[ModelLayerQuantOverrideEntry, ...], num_experts: int,
+) -> tuple[ModelLayerQuantOverrideEntry, ...]:
+    if not entries:
+        return entries
+    updated: list[ModelLayerQuantOverrideEntry] = []
+    for entry in entries:
+        pruned_exp = _prune_typed_expert_overrides(entry.expert_quant_overrides, num_experts)
+        pruned_cats = tuple(
+            replace(
+                cat,
+                expert_quant_overrides=(cat_exp := _prune_typed_expert_overrides(cat.expert_quant_overrides, num_experts)),
+                expert_quant_count=int(num_experts) if cat_exp else 0,
+            )
+            for cat in entry.category_overrides
+        )
+        updated.append(replace(
+            entry,
+            expert_quant_overrides=pruned_exp,
+            expert_quant_count=int(num_experts) if pruned_exp else 0,
+            category_overrides=pruned_cats,
+        ))
+    return tuple(updated)
+
+
+def _prune_lowering_hints_layer_quant(hints: ModelLoweringHints, num_experts: int) -> ModelLoweringHints:
+    if not hints.layer_quant_overrides and not hints.native_layer_quant_overrides:
+        return hints
+    return replace(
+        hints,
+        layer_quant_overrides=_prune_typed_layer_quant_entries(hints.layer_quant_overrides, num_experts),
+        native_layer_quant_overrides=_prune_typed_layer_quant_entries(hints.native_layer_quant_overrides, num_experts),
     )
 
 
@@ -470,7 +509,7 @@ class _ModelChanges(TypedDict, total=False):
     top_k: int
     moe_intermediate_size: int
     quant: Slot[QuantSpec]
-    metadata: _ModelMetadata
+    lowering_hints: ModelLoweringHints
     expert_routing: tuple[float, ...]
     expert_routing_source: str
     auxiliary: Slot[AuxiliarySpec]
@@ -482,8 +521,7 @@ class _ReplaceModel(Protocol):
     def __call__(self, model: ModelSpec, /, **changes: Unpack[_ModelChanges]) -> ModelSpec: ...
 
 
-# The constructor stores legacy metadata values as supplied. Preserve Python
-# tuples and quant specs during pruning so callers see the same representations.
+# Preserve typed tuples, lowering hints, and quant specs during structural pruning.
 _replace_model: _ReplaceModel = replace
 
 
@@ -516,11 +554,12 @@ def derive_expert_pruned(
             dspark=_prune_draft_spec(aux.dspark, e=e, k=k, moe_intermediate_size=override_inter),
         ))
     keep = len(base.expert_routing) == e
+    pruned_hints = _prune_lowering_hints_layer_quant(base.lowering_hints, e)
     spec = _replace_model(
         base, name=str(model_id) if model_id is not None else base.name,
         layer_plans=LayerSequence.from_layers(plans), num_experts=e, top_k=k, moe_intermediate_size=m_inter,
         quant=Slot.of(_prune_quant_experts(base.quant.value, e)) if base.quant.present else EMPTY_SLOT,
-        metadata=_prune_metadata_layer_quant(base.metadata, e),
+        lowering_hints=pruned_hints,
         expert_routing=base.expert_routing if keep else (),
         expert_routing_source=base.expert_routing_source if keep else "uniform", auxiliary=auxiliary,
     )
@@ -662,7 +701,7 @@ def customize_model_spec(
     quant = base.quant
     if moe_updated and e > 0 and quant.present:
         quant = Slot.of(_prune_quant_experts(quant.value, e))
-    meta = _prune_metadata_layer_quant(base.metadata, e) if (moe_updated and e > 0) else base.metadata
+    hints = _prune_lowering_hints_layer_quant(base.lowering_hints, e) if (moe_updated and e > 0) else base.lowering_hints
     spec = _replace_model(
         base, layers=n_l, body_layers=n_l, layer_plans=LayerSequence.from_layers(plans),
         ffn=ffn,
@@ -672,7 +711,7 @@ def customize_model_spec(
         ),
         num_experts=e if has_moe else 0, top_k=k if has_moe else 0,
         quant=quant,
-        metadata=meta,
+        lowering_hints=hints,
         expert_routing=base.expert_routing if keep_routing else (),
         expert_routing_source=base.expert_routing_source if keep_routing else "uniform",
         state_bytes_per_request=float(sum(p.state_bytes_total for p in plans)),

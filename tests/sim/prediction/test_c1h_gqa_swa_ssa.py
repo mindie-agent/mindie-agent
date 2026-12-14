@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,25 +20,31 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.catalog.draft_geometry import native_draft_layer_plans
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.graph_rewrite import (
+    AffineLogicalRankRewrite,
+    prepare_affine_ports_logical,
+)
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.affine_legalize import AliasZeroCopyWitness, MaterializeGlueOpWitness
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import SequenceParallelDeclaration
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.gqa_projections import (
-    _gqa_projections,
-    _lower_gqa_dcp_query,
+    _gqa_projections_logical,
+    _lower_gqa_dcp_query_logical,
 )
 from mindie_agent.sim.prediction.frontend.gqa_sparse_attention import (
     GBSA_METADATA_TOTAL_WORDS,
 )
 from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import uses_mrope_qkv_kernel
+from mindie_agent.sim.prediction.values.typed import LoweringValue, produced_values_logical
+from mindie_agent.sim.prediction.values.uses import producer_input_values_logical
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from scripts.ci.sim._arch_governance_ratchet import _scan_ag023, _scan_ag025
 
@@ -63,17 +70,31 @@ _GEMMA_FULL_LAYER = 5
 _BITS_PER_BYTE = 8
 _MIGRATED_ZERO_AG025_FILES = frozenset({
     "mindie_agent/sim/prediction/frontend/gqa_projections.py",
-})
-_OWNED_FILES = _MIGRATED_ZERO_AG025_FILES | frozenset({
     "mindie_agent/sim/prediction/frontend/gqa_attention_batches.py",
     "mindie_agent/sim/prediction/frontend/gqa_request_geometry.py",
     "mindie_agent/sim/prediction/frontend/gqa_sparse_attention.py",
 })
-_HONESTLY_RETAINED_AG025: dict[str, tuple[int, int]] = {
-    "mindie_agent/sim/prediction/frontend/gqa_attention_batches.py": (4, 0),
-    "mindie_agent/sim/prediction/frontend/gqa_request_geometry.py": (4, 1),
-    "mindie_agent/sim/prediction/frontend/gqa_sparse_attention.py": (4, 1),
-}
+_OWNED_FILES = _MIGRATED_ZERO_AG025_FILES
+_HONESTLY_RETAINED_AG025: dict[str, tuple[int, int]] = {}
+
+
+def _prepare_affine_logical(nodes: tuple[LogicalOpNode, ...]) -> AffineLogicalRankRewrite:
+    by_id = {node.op_id: node for node in nodes}
+    values = {node.op_id: produced_values_logical(node) for node in nodes}
+    edges = {
+        node.op_id: (tuple(d for d in node.data_deps if d not in node.control_deps), node.control_deps)
+        for node in nodes
+    }
+
+    def _bind(
+        node: LogicalOpNode,
+        deps: tuple[str, ...],
+        vals: Mapping[str, tuple[LoweringValue, ...]],
+        _by_id: Mapping[str, LogicalOpNode],
+    ) -> tuple[LoweringValue, ...]:
+        return producer_input_values_logical(replace(node, data_deps=deps), vals)
+
+    return prepare_affine_ports_logical(nodes, 0, by_id, values, edges, _bind, frozenset(), {})
 
 
 def _compile(case: api.Case, step: StepRequest):
@@ -110,32 +131,38 @@ def test_unfused_ordinary_qk_norm_legalizes_via_affine_ports(tokens: int, expect
     )
     model = replace(base_case.model, catalog_facts=())
     assert not uses_mrope_qkv_kernel(model, model.layer_plans[0])
-    metadata = replace_declarations(base_case.runtime.metadata, {
-        "model_checkpoint_fingerprint": compute_model_checkpoint_fingerprint(model),
-    })
+    admission = replace(
+        base_case.runtime.admission,
+        model_checkpoint_fingerprint=compute_model_checkpoint_fingerprint(model),
+    )
     case = replace(
         base_case,
         model=model,
-        runtime=replace(base_case.runtime, metadata=metadata),
+        runtime=replace(base_case.runtime, admission=admission),
     )
     step = StepRequest("decode", 1, _DECODE_CONTEXT, tokens, scope="model", admission_mode=_PROBE)
     invocation, _, kernels = _compile(case, step)
-    logical_ops = invocation.graphs[0]
-    by_id = {op.op_id: op for op in logical_ops}
+    logical_nodes = invocation.logical_graph.nodes_by_rank[0][1]
+    by_id = {node.op_id: node for node in logical_nodes}
 
     assert "s0.l0.q_slice" not in by_id
     assert "s0.l0.k_slice" not in by_id
     for port, suffix in (("query", "q"), ("key", "k")):
-        norm_op = by_id[f"s0.l0.{suffix}_norm"]
-        assert norm_op.deps == ("s0.l0.qkv",)
-        assert len(norm_op.ports.affine_realizations) == 1
-        real = norm_op.ports.affine_realizations[0]
+        norm_node = by_id[f"s0.l0.{suffix}_norm"]
+        assert isinstance(norm_node, LogicalOpNode)
+        assert norm_node.semantic_kind == "rmsnorm"
+        assert norm_node.logical_outputs[0].dtype == DTypeCode.BF16
+        assert norm_node.logical_outputs[0].shape[0] == tokens
+        assert norm_node.control_deps == ()
+        assert norm_node.data_deps == ("s0.l0.qkv",)
+        assert len(norm_node.ports.affine_realizations) == 1
+        real = norm_node.ports.affine_realizations[0]
         assert real.port_name == port
         assert real.shared_temporary == f"s0.l0.{suffix}_slice"
 
-    prepared = _rank_inputs(RankOps(0, logical_ops))
+    affine = _prepare_affine_logical(logical_nodes)
     qkv_transfers = [
-        transfer for transfer in prepared.affine.transfers.values()
+        transfer for transfer in affine.transfers.values()
         if transfer.consumer_op_id in {"s0.l0.q_norm", "s0.l0.k_norm"}
     ]
     assert len(qkv_transfers) == expect_slices
@@ -163,7 +190,7 @@ def test_unfused_ordinary_qk_norm_legalizes_via_affine_ports(tokens: int, expect
         assert kernel_ids.index("s0.l0.k_norm.affine.before.key.0") < kernel_ids.index("s0.l0.k_norm")
     else:
         for port, suffix in (("query", "q"), ("key", "k")):
-            verdict = prepared.affine.verdicts[f"s0.l0.{suffix}_norm", port]
+            verdict = affine.verdicts[f"s0.l0.{suffix}_norm", port]
             assert isinstance(verdict, AliasZeroCopyWitness)
 
 
@@ -179,17 +206,17 @@ def test_gemma4_v_norm_forces_explicit_affine_slice_for_q_k_v(sequences: int) ->
     )
     step = StepRequest("decode", 1, _DECODE_CONTEXT, sequences, scope="model", admission_mode=_PROBE)
     invocation, _, kernels = _compile(case, step)
-    logical_ops = invocation.graphs[0]
-    prepared = _rank_inputs(RankOps(0, logical_ops))
+    logical_nodes = invocation.logical_graph.nodes_by_rank[0][1]
+    affine = _prepare_affine_logical(logical_nodes)
 
     for layer in (0, _GEMMA_FULL_LAYER):
         prefix = f"s0.l{layer}"
-        layer_logical = {op.op_id for op in logical_ops if op.layer == layer}
+        layer_logical = {node.op_id for node in logical_nodes if node.layer_idx == layer}
         for legacy in ("q_slice", "k_slice", "v_slice"):
             assert f"{prefix}.{legacy}" not in layer_logical
 
         for port, suffix in (("query", "q"), ("key", "k"), ("value", "v")):
-            verdict = prepared.affine.verdicts[f"{prefix}.{suffix}_norm", port]
+            verdict = affine.verdicts[f"{prefix}.{suffix}_norm", port]
             assert isinstance(verdict, MaterializeGlueOpWitness)
             assert verdict.kind == "Slice"
             assert verdict.before_stages[0].aclnn_symbol == cann_symbols.Slice
@@ -243,18 +270,18 @@ def test_k31_dspark_swa2048_fused_and_unfused_draft_qk_norm() -> None:
     )
     local_heads = unfused_plan.num_heads // _TP4
     local_kv_heads = unfused_plan.num_kv_heads // _TP4
-    ops, qkv, rope, _, _, _, normalized = _gqa_projections(
+    nodes, qkv, rope, _, _, _, normalized = _gqa_projections_logical(
         "draft0.s0.l0", unfused_plan, 0, "draft0.s0.l0.norm1", unfused_model,
         case.model.quant.value, "draft", 3, ("req0",), local_heads, local_kv_heads, 2,
         unfused_plan.head_dim, False, False, runtime=unfused_runtime,
     )
     assert normalized is None
-    op_map = {op.op_id: op for op in (*ops, rope)}
-    assert "draft0.s0.l0.q_slice" not in op_map
-    assert "draft0.s0.l0.k_slice" not in op_map
-    prepared = _rank_inputs(RankOps(0, (*ops, rope)))
+    node_map = {node.op_id: node for node in (*nodes, rope)}
+    assert "draft0.s0.l0.q_slice" not in node_map
+    assert "draft0.s0.l0.k_slice" not in node_map
+    affine = _prepare_affine_logical((*nodes, rope))
     transfers = [
-        t for t in prepared.affine.transfers.values()
+        t for t in affine.transfers.values()
         if t.consumer_op_id in {"draft0.s0.l0.q_norm", "draft0.s0.l0.k_norm"}
     ]
     assert [t.kind for t in transfers] == ["Slice", "Slice"]
@@ -271,32 +298,34 @@ def test_pcp_query_allgather_uses_ssa_collective() -> None:
     width = plan.head_dim
     parallel = ParallelSpec(tp=2, pcp=2, dcp=Slot.of(2), cp_plan="pcp_dcp")
     view = RequestView.create("req0", _PREFILL_TOKENS // 2, _DECODE_CONTEXT, True, "prefill", global_q_len=_PREFILL_TOKENS)
-    ops: list[api.OpSpec] = []
-    _lower_gqa_dcp_query(
-        ops, query_producer="s0.l0.rope", views=(view,), parallel=parallel,
+    nodes: list[LogicalOpNode] = []
+    _lower_gqa_dcp_query_logical(
+        nodes, query_producer="s0.l0.rope", views=(view,), parallel=parallel,
         prefix="s0.l0", stage=0, plan=plan, requests=("req0",), mode="prefill",
         model=case.model, heads=heads, width=width, padded_tokens=_PREFILL_TOKENS // 2,
         layer_dcp=2, cacheless=False, pcp_factor=2, tp_gather=1, dp_width=1,
         cohort_dec_views=(), peer_dec_rows=None, local_dp_pos=0, idle_dcp_owner=False,
     )
-    ag = next(op for op in ops if op.op_id == "s0.l0.pcp_query_allgather")
+    ag = next(node for node in nodes if node.op_id == "s0.l0.pcp_query_allgather")
     query_width = heads * width
     expected_in = (_PREFILL_TOKENS // 2, query_width)
     expected_out = (_PREFILL_TOKENS, query_width)
-    assert ag.family == "allgather"
-    assert ag.local_shape == expected_out
-    assert ag.ports.input_shape == Slot.of(expected_in)
-    assert ag.ports.output_shape == Slot.of(expected_out)
+    assert ag.semantic_kind == "allgather"
+    assert ag.logical_inputs[0].shape == expected_in
+    assert ag.logical_outputs[0].shape == expected_out
+    assert ag.ports.tensor_inputs[0].shape == Slot.of(expected_in)
+    assert ag.ports.tensor_outputs[0].shape == Slot.of(expected_out)
     assert ag.ports.input_bindings.present
     assert ag.ports.input_bindings.value[0].producer.value == "s0.l0.rope"
     assert ag.ports.input_bindings.value[0].port.value == "query"
     assert ag.sharding.group_axis.value.value == "pcp"
     assert ag.sharding.sequence_parallel == Slot.of(SequenceParallelDeclaration(True))
-    assert ag.link_bytes == float((_PREFILL_TOKENS // 2) * query_width * dtype_bytes(case.model.activation_dtype))
+    assert ag.logical_inputs[0].logical_bytes == (_PREFILL_TOKENS // 2) * query_width * dtype_bytes(case.model.activation_dtype)
 
 
 def test_gbsa_metadata_and_gqa_batches_compile_cleanly() -> None:
-    # Honestly retained AI_CPU GBSA metadata op on Qwen3.8-Flash-Next (real AI_CPU metadata call).
+    # Uniform decode graph replay omits per-layer QSA GBSA metadata (prepared before replay);
+    # non-uniform mixed-q_len decode retains the real AI_CPU metadata fallback call.
     q38_case = api.compose_case(
         "qwen3.8-flash-next", _A5,
         options={
@@ -305,14 +334,26 @@ def test_gbsa_metadata_and_gqa_batches_compile_cleanly() -> None:
             "graph_capture_mode": "decode_only_graph_capture",
         },
     )
-    q38_step = StepRequest("decode", 1, _DECODE_CONTEXT, _BATCH_FOUR, scope="model", admission_mode=_PROBE)
-    q38_inv, _, q38_kernels = _compile(q38_case, q38_step)
-    meta_ops = [op for op in q38_inv.graphs[0] if op.family == "attention_metadata"]
-    assert meta_ops
-    meta = meta_ops[0]
-    assert meta.source_boundary == "kernel"
-    assert meta.local_shape == (GBSA_METADATA_TOTAL_WORDS,)
-    assert meta.padded_shape == (GBSA_METADATA_TOTAL_WORDS,)
+    q38_decode = StepRequest("decode", 1, _DECODE_CONTEXT, _BATCH_FOUR, scope="model", admission_mode=_PROBE)
+    q38_dec_inv, _, _ = _compile(q38_case, q38_decode)
+    assert not [
+        node for node in q38_dec_inv.logical_graph.nodes_by_rank[0][1]
+        if node.semantic_kind == "attention_metadata"
+    ]
+
+    mixed_reqs = (
+        RequestView(request_id="r0", phase="decode", q_len=1, context=_DECODE_CONTEXT, samples=1),
+        RequestView(request_id="r1", phase="decode", q_len=2, context=_DECODE_CONTEXT, samples=1),
+    )
+    q38_mixed = StepRequest("decode", 3, _DECODE_CONTEXT, 2, requests=mixed_reqs, scope="model", admission_mode=_PROBE)
+    q38_inv, _, q38_kernels = _compile(q38_case, q38_mixed)
+    meta_nodes = [
+        node for node in q38_inv.logical_graph.nodes_by_rank[0][1]
+        if node.semantic_kind == "attention_metadata"
+    ]
+    assert meta_nodes
+    meta = meta_nodes[0]
+    assert meta.logical_outputs[0].shape == (GBSA_METADATA_TOTAL_WORDS,)
     assert meta.execution.lowering.execution_core == Slot.of("aicpu")
     assert tuple(p.port.value for p in meta.ports.tensor_outputs) == ("metadata",)
     assert any(
@@ -328,17 +369,21 @@ def test_gbsa_metadata_and_gqa_batches_compile_cleanly() -> None:
     prefill_inv, _, prefill_kernels = _compile(
         qwen_case, StepRequest("prefill", _PREFILL_TOKENS, 0, 1, scope="model", admission_mode=_PROBE),
     )
-    prefill_attn = next(op for op in prefill_inv.graphs[0] if op.op_id == "s0.l0.attention")
+    prefill_attn = next(
+        node for node in prefill_inv.logical_graph.nodes_by_rank[0][1]
+        if node.op_id == "s0.l0.attention"
+    )
     assert prefill_attn.execution.attention.attention_contract.present
-    assert prefill_attn.local_shape[0] == _PREFILL_TOKENS
-    assert prefill_attn.padded_shape == prefill_attn.launch_shape
-    assert prefill_attn.flops > 0.0
+    assert prefill_attn.logical_outputs[0].shape[0] == _PREFILL_TOKENS
     assert any(k.occurrence_key[-1] == "s0.l0.attention" for k in prefill_kernels)
 
     decode_inv, _, decode_kernels = _compile(
         qwen_case, StepRequest("decode", 1, _DECODE_CONTEXT, _BATCH_FOUR, scope="model", admission_mode=_PROBE),
     )
-    decode_attn = next(op for op in decode_inv.graphs[0] if op.op_id == "s0.l0.attention")
-    assert decode_attn.local_shape[0] == _BATCH_FOUR
+    decode_attn = next(
+        node for node in decode_inv.logical_graph.nodes_by_rank[0][1]
+        if node.op_id == "s0.l0.attention"
+    )
+    assert decode_attn.logical_outputs[0].shape[0] == _BATCH_FOUR
     assert len(decode_attn.ports.request_shapes) == _BATCH_FOUR
     assert any(k.occurrence_key[-1] == "s0.l0.attention" for k in decode_kernels)

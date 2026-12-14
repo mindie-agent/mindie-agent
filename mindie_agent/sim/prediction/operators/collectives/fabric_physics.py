@@ -19,385 +19,175 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from math import ceil, isfinite, log2
-from typing import Final, Literal
+from typing import Literal
 
 from mindie_agent.sim.ir.bindings import (
-    BandStat,
     FabricPortKey,
-    FabricTierSpec,
     HcclOpExpansionMode,
     ModelingError,
-    PrimitiveId,
     ResolvedHardwareEnv,
 )
 from mindie_agent.sim.ir.leaf_program import (
-    ComputePrecision,
     DeliveryTerm,
     LeafStageSpec,
+    PipeCapTerm,
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
-    fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
-from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import dtype_bytes
 
-# Architectural protocol constants (cann/hccl & MC2)
-CCU_MEMORY_SLICE_BYTES: Final[int] = 4096
-CCU_M2M_LOOP_SLICE_COUNT: Final[int] = 16
-CCU_MULTISTREAM_LOOP_SLICE_COUNT: Final[int] = 128
-CCU_GROUP_REDUCE_MAX_PIECES: Final[int] = 8
-CCU_PEERS_PER_CKE_MASK: Final[int] = 16
-CCU_SCHED_MAX_RANKS: Final[int] = 64
-CCU_PRESYNC_VARS_REDUCE: Final[int] = 3
-CCU_PRESYNC_VARS_GATHER: Final[int] = 2
-CCU_POSTSYNC_SYNC_TASKS_PER_PEER: Final[int] = 2
-CCU_POSTSYNC_TRANS_TASKS_PER_PEER: Final[int] = 5
-UB_MAX_DATA_SIZE_BYTES: Final[int] = 256 * 1024 * 1024
-DEFAULT_HCCL_BUFFSIZE_BYTES: Final[int] = 512 * 1024 * 1024
-CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES: Final[int] = 8 * 1024 * 1024
-CCU_MULTISTREAM_UBX_MIN_BYTES: Final[int] = 32 * 1024 * 1024
-CCU_NON_AR_MAX_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
-CCU_SCHED_ALLREDUCE_MAX_BYTES: Final[int] = 16 * 1024 * 1024
-CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES: Final[int] = 32 * 1024 * 1024
-AIV_ONESHOT_MESH_MAX_BYTES: Final[int] = 128 * 1024
-AIV_ONESHOT_PCIE_MAX_BYTES: Final[int] = 1024
-AIV_ONESHOT_BOARD_MAX_RANKS: Final[int] = 8
-AIV_MESH_CLOS_MAX_BYTES: Final[int] = 64 * 1024 * 1024
-AIV_NON_AR_MAX_PER_RANK_BYTES: Final[int] = 512 * 1024
-AIV_MAX_CCL_LOOP_NUM: Final[int] = 8
-HCCL_UB_LIMIT_BYTES: Final[int] = 190 * 1024
-ARCH22_A3_ONESHOT_BYTES: Final[int] = 190 * 1024
-DEVICE_NO_HCCS_LINK_COUNT: Final[int] = 2
-HCCL_AIV_TOPO_LEVEL_LIMIT: Final[int] = 3
-A5_AICPU_LAUNCH_COMPANION_KERNEL: Final[str] = "HcclLaunchAicpuKernel"
-_US_PER_MS: Final[float] = 1_000.0
-_MX_BLOCK_ELEMENTS: Final[int] = 32
-_MXFP4_BLOCK_STORAGE_BYTES: Final[int] = 17
-_MXFP8_BLOCK_STORAGE_BYTES: Final[int] = 33
-_SUB_BYTE_HALF_WIDTH: Final[float] = 0.5
-_MIN_SLICE_BLOCK_BYTES: Final[int] = 1
-_TREE_TWO_PHASE_MULTIPLIER: Final[int] = 2
-_HALF_DIVISOR: Final[int] = 2
-MC2_FRAME_PAYLOAD_BYTES: Final[int] = 480
-MC2_FRAME_WIRE_BYTES: Final[int] = 512
-MC2_FRAME_ALIGNMENT_BYTES: Final[int] = 32
-MC2_MEGAMOE_RING_DEPTH: Final[int] = 3
-MC2_TP_RING_DEPTH: Final[int] = 2
-_DIRECT_PEER_ROUND_TRIP_HOPS: Final[float] = 2.0
-_MC2_PEER_RENDEZVOUS_ROUNDS: Final[float] = 2.0
-AIV_PLACEMENT_PIPES: Final[tuple[Literal["aiv", "mte2_aiv", "mte3"], ...]] = ("aiv", "mte2_aiv", "mte3")
-_BAND_STATS: Final[tuple[BandStat, ...]] = ("p50", "certified_upper_capacity")
-
-# Closed literal unions (zero concrete dataclass inheritance)
-WireExecutor = Literal["ccu_ms", "ccu_sched", "aiv", "sdma", "rdma_urma", "aicpu_sdma", "aicpu_rdma"]
-ExchangeDirection = Literal["tx", "rx"]
-CollectiveAlgo = Literal["fullmesh", "direct", "ring", "hd", "recursive_doubling", "nbtree", "pairwise"]
-FabricTransportKind = Literal["SIO", "HCCS", "UB", "ROCE", "PCIE"]
-WireCollectiveKind = Literal[
-    "allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv",
-    "broadcast", "send", "recv", "direct_peer",
-]
-CollectiveKind = Literal[
-    "allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv",
-    "broadcast", "send", "recv", "direct_peer", "mc2_dispatch", "mc2_combine", "state_transfer",
-]
-Mc2PipelinePattern = Literal["megamoe_wave", "tp_matmul_then_comm", "tp_comm_then_matmul"]
-ReduceOpKind = Literal["auto", "none", "sum", "prod", "min", "max", "avg"]
-_PortResourceKind = Literal["sio_link", "nic_port", "pcie_rc", "switch_rail", "hccs_port"]
-_SyncKind = Literal["data", "control", "barrier_aic", "barrier_aiv", "paired_ffts"]
-
-_PROTO_TRANSPORTS: Final[tuple[tuple[str, FabricTransportKind], ...]] = (
-    ("SIO", "SIO"), ("UB", "UB"), ("ROCE", "ROCE"), ("URMA", "ROCE"), ("PCIE", "PCIE"), ("HCCS", "HCCS"),
+from .fabric_routes import (
+    _A3_GRAPH_PER_RANK_BYTES,
+    _A3_HD_BYTES_PER_RANK,
+    _A3_HD_SCRATCH_FACTOR,
+    _A5_AICPU_PRIMARY_KERNELS,
+    _A5_AIV_TWOSHOT_BUFFERS,
+    _A5_CONTROL_BUFFER_BYTES,
+    _AIV_BOUNDED_COLLECTIVES,
+    _AIV_REJECTED_DTYPES,
+    _ARCH22_AICPU_COMPANION_KERNELS,
+    _CCU_ELIGIBLE_COLLECTIVES,
+    _CCU_MS_REJECTED_DTYPES,
+    _CCU_NON_AR_BOUNDED_COLLECTIVES,
+    _CCU_SCHED_REJECTED_DTYPES,
+    _COLLECTIVE_PHYSICAL_FAMILIES,
+    _HALF_DIVISOR,
+    _MC2_COLLECTIVES,
+    _MC2_PEER_RENDEZVOUS_ROUNDS,
+    _MIB,
+    _MIN_SLICE_BLOCK_BYTES,
+    _MX_BLOCK_ELEMENTS,
+    _MXFP4_BLOCK_STORAGE_BYTES,
+    _MXFP8_BLOCK_STORAGE_BYTES,
+    _P2P_COLLECTIVES,
+    _REDUCING_COLLECTIVES,
+    _ROLLBACK_AIV_COLLECTIVES,
+    _SUB_BYTE_HALF_WIDTH,
+    _TREE_TWO_PHASE_MULTIPLIER,
+    _US_PER_MS,
+    A5_AICPU_LAUNCH_COMPANION_KERNEL,
+    A5_AIV_MAX_PER_RANK_BYTES,
+    AIV_MAX_CCL_LOOP_NUM,
+    AIV_MESH_CLOS_MAX_BYTES,
+    AIV_NON_AR_MAX_PER_RANK_BYTES,
+    AIV_ONESHOT_BOARD_MAX_RANKS,
+    AIV_ONESHOT_LARGE_MESH_BYTES,
+    AIV_ONESHOT_MESH_MAX_BYTES,
+    AIV_ONESHOT_PCIE_MAX_BYTES,
+    AIV_PLACEMENT_PIPES,
+    ARCH22_A3_BIG_EAGER_BYTES,
+    ARCH22_A3_ONESHOT_BYTES,
+    CCU_GROUP_REDUCE_MAX_PIECES,
+    CCU_M2M_LOOP_SLICE_COUNT,
+    CCU_MEMORY_SLICE_BYTES,
+    CCU_MESH_SELECTOR,
+    CCU_MULTISTREAM_LOOP_SLICE_COUNT,
+    CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES,
+    CCU_MULTISTREAM_UBX_MIN_BYTES,
+    CCU_NON_AR_MAX_TOTAL_BYTES,
+    CCU_PEERS_PER_CKE_MASK,
+    CCU_POSTSYNC_SYNC_TASKS_PER_PEER,
+    CCU_POSTSYNC_TRANS_TASKS_PER_PEER,
+    CCU_PRESYNC_VARS_GATHER,
+    CCU_PRESYNC_VARS_REDUCE,
+    CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES,
+    CCU_SCHED_MAX_RANKS,
+    DEFAULT_HCCL_BUFFSIZE_BYTES,
+    HCCL_AIV_TOPO_LEVEL_LIMIT,
+    HCCL_UB_LIMIT_BYTES,
+    MC2_FRAME_ALIGNMENT_BYTES,
+    MC2_FRAME_PAYLOAD_BYTES,
+    MC2_FRAME_WIRE_BYTES,
+    MC2_MEGAMOE_RING_DEPTH,
+    MC2_TP_RING_DEPTH,
+    UB_MAX_DATA_SIZE_BYTES,
+    AicpuKernelExpansionPlan,
+    AivGridCurveBinding,
+    CollectiveKind,
+    CollectiveSliceSchedule,
+    CollectiveThreeStageBudget,
+    DirectedPeerFlow,
+    ExchangeDirection,
+    FabricRouteBinding,
+    Mc2PipelineConfig,
+    Mc2WaveSpec,
+    PipelinedMc2Dag,
+    ReduceOpKind,
+    SelectorCostDecision,
+    SelectorCostSegment,
+    WireCollectiveKind,
+    WireExchangeEmission,
+    WireExchangeOptions,
+    WireExecutor,
+    WireRoundTraffic,
+    _make_fabric_pipe_term,
+    _round_cut_us,
+    _SyncKind,
+    aiv_grid_round_cut_us,
+    bind_collective_service,
+    compute_aicpu_launch_ms,
+    compute_slice_schedule,
+    evaluate_selector_cost,
+    lookup_aiv_grid_curve,
+    plan_aiv_three_stage_budget,
+    query_ub_util,
+    resolve_aicpu_launch_floor_ms,
+    resolve_aiv_grid_msg_bytes,
+    resolve_fabric_route,
+    resolve_port_key,
+    resolve_stream_event_us,
+    select_a5_ub_collective_algorithm,
+    tier_port_key,
+    ub_small_message_util,
 )
-_P2P_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"send", "recv", "direct_peer"})
-_MC2_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"mc2_dispatch", "mc2_combine"})
-_ROLLBACK_AIV_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"alltoall", "alltoallv", "send", "recv", "direct_peer"})
-_CCU_ELIGIBLE_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv"})
-_REDUCING_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"allreduce", "reduce_scatter"})
-_CCU_MS_REJECTED_DTYPES: Final[frozenset[str]] = frozenset({"int8", "int64", "uint64", "fp64", "float64"})
-_CCU_SCHED_REJECTED_DTYPES: Final[frozenset[str]] = frozenset({"int64", "uint64", "fp64", "float64"})
-_AIV_REJECTED_DTYPES: Final[frozenset[str]] = frozenset({"uint64", "fp64", "float64"})
-_CCU_NON_AR_BOUNDED_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"allgather", "reduce_scatter"})
-_AIV_NON_AR_BOUNDED_COLLECTIVES: Final[frozenset[CollectiveKind]] = frozenset({"allgather", "reduce_scatter", "alltoallv"})
-_COLLECTIVE_PHYSICAL_FAMILIES: Final[frozenset[str]] = frozenset({
-    "collectives", "allreduce", "allgather", "reduce_scatter", "alltoall",
-    "alltoallv", "broadcast", "send", "recv", "pp_p2p", "engram_broadcast", "tp_allreduce",
-})
-_A5_AICPU_PRIMARY_KERNELS: Final[dict[WireCollectiveKind, str]] = {
-    "allreduce": "hcom_allReduce_AicpuKernel", "allgather": "hcom_allGather_AicpuKernel",
-    "reduce_scatter": "hcom_reduceScatter_AicpuKernel", "alltoall": "hcom_alltoall_AicpuKernel",
-    "alltoallv": "hcom_alltoallv_AicpuKernel", "send": "hcom_send_AicpuKernel",
-    "recv": "hcom_receive_AicpuKernel", "broadcast": "hcom_broadcast_AicpuKernel",
-}
-_ARCH22_AICPU_COMPANION_KERNELS: Final[dict[WireCollectiveKind, str]] = {
-    "allreduce": "allreduceAicpuKernel", "allgather": "allgatherAicpuKernel",
-    "reduce_scatter": "reduce_scatterAicpuKernel", "alltoall": "alltoallAicpuKernel",
-    "alltoallv": "alltoallvAicpuKernel", "send": "sendAicpuKernel",
-    "recv": "receiveAicpuKernel", "broadcast": "broadcastAicpuKernel",
-}
 
-
-@dataclass(frozen=True, slots=True)
-class FabricRouteBinding:
-    tier: FabricTierSpec
-    ranks: tuple[int, ...]
-    local_rank_index: int
-    local_die: int
-    ranks_per_node: int
-    transport: FabricTransportKind
-    service_bw_gbps: float
-    endpoint_peak_gbps: float
-    endpoint_service_gbps: float
-    physical_hop_us: float
-    startup_eager_us: float
-    startup_blocked_us: float
-    status_sync_us: float
-    event_us: float
-    aiv_barrier_us: float
-    aic_barrier_us: float
-    paired_sync_us: float
-    aicpu_launch_floor_ms: float = field(default_factory=float)
-    total_aiv_units: int = 0
-
-    def __post_init__(self) -> None:
-        if not self.ranks or not (0 <= self.local_rank_index < len(self.ranks)) or self.ranks[self.local_rank_index] != self.local_die:
-            raise ModelingError("fabric_route_invalid_rank_binding")
-        if self.ranks_per_node < 1 or self.total_aiv_units < 0:
-            raise ModelingError("fabric_route_topology_count_invalid")
-        if any(not isfinite(r) or r <= 0.0 for r in (self.service_bw_gbps, self.endpoint_peak_gbps, self.endpoint_service_gbps)):
-            raise ModelingError("fabric_route_rate_nonpositive")
-        if any(not isfinite(v) or v < 0.0 for v in (self.physical_hop_us, self.startup_eager_us, self.startup_blocked_us, self.status_sync_us, self.event_us, self.aiv_barrier_us, self.aic_barrier_us, self.paired_sync_us, self.aicpu_launch_floor_ms)):
-            raise ModelingError("fabric_route_latency_invalid")
-
-
-@dataclass(frozen=True, slots=True)
-class DirectedPeerFlow:
-    peer_rank_index: int
-    byte_count: int
-    explicit_port: Slot[FabricPortKey] = EMPTY_SLOT
-
-    def __post_init__(self) -> None:
-        if self.peer_rank_index < 0 or self.byte_count < 0:
-            raise ModelingError("directed_peer_flow_negative")
-
-
-@dataclass(frozen=True, slots=True)
-class WireRoundTraffic:
-    stage_prefix: str
-    outgoing: tuple[DirectedPeerFlow, ...]
-    incoming: tuple[DirectedPeerFlow, ...]
-    reduced_bytes: int = 0
-    busiest_pair_bytes: int = 0
-    busiest_endpoint_bytes: int = 0
-    wire_bytes: int = 0
-    status_bytes_per_peer: int = 0
-    active_fanout: int = 0
-
-    def __post_init__(self) -> None:
-        if any(c < 0 for c in (self.reduced_bytes, self.busiest_pair_bytes, self.busiest_endpoint_bytes, self.wire_bytes, self.status_bytes_per_peer, self.active_fanout)):
-            raise ModelingError("wire_round_traffic_count_negative")
-
-
-@dataclass(frozen=True, slots=True)
-class WireExchangeOptions:
-    collective: CollectiveKind
-    captured: bool = False
-    slice_window_bytes: int = 0
-    charge_startup: bool = True
-    charge_memory_copy: bool = True
-    reduce_precision: ComputePrecision = "bf16"
-    reduce_elements_per_block: int = 1
-    reduce_block_bytes: int = 2
-    ccu_single_loop: bool = False
-    active_aiv_units: int = 0
-    aicpu_launch_floor_ms: float = field(default_factory=float)
-    charge_aicpu_launch: bool = True
-
-    def __post_init__(self) -> None:
-        if self.slice_window_bytes < 0 or self.active_aiv_units < 0 or self.reduce_elements_per_block < 1 or self.reduce_block_bytes < 1:
-            raise ModelingError("wire_exchange_options_invalid")
-        if not isfinite(self.aicpu_launch_floor_ms) or self.aicpu_launch_floor_ms < 0.0:
-            raise ModelingError("wire_exchange_aicpu_launch_floor_invalid")
-
-
-@dataclass(frozen=True, slots=True)
-class AicpuKernelExpansionPlan:
-    executor: WireExecutor | Literal[""]
-    mode: HcclOpExpansionMode | Literal[""]
-    substitute_primary_kernel: str
-    companion_kernel: str
-    collective: WireCollectiveKind | Literal[""] = ""
-    eager_unfold_event_count: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class WireExchangeEmission:
-    stages: tuple[LeafStageSpec, ...]
-    sync_edges: tuple[SyncEdge, ...]
-    link_floor_us: float
-    startup_floor_us: float
-    total_tx_bytes: int
-    total_rx_bytes: int
-    outer_slice_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class Mc2WaveSpec:
-    wave_index: int
-    dispatch_stage: Slot[LeafStageSpec]
-    compute_stages: tuple[LeafStageSpec, ...]
-    combine_stage: Slot[LeafStageSpec]
-    aic_barrier_after_gmm1: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Mc2PipelineConfig:
-    pattern: Mc2PipelinePattern
-    ring_depth: int
-    gmm2_lag: int = 0
-    prologue_stages: tuple[LeafStageSpec, ...] = ()
-    epilogue_stages: tuple[LeafStageSpec, ...] = ()
-    shared_expert_stages: tuple[LeafStageSpec, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.ring_depth < 1 or self.gmm2_lag not in (0, 1):
-            raise ModelingError(f"mc2_pipeline_config_invalid:ring={self.ring_depth}:lag={self.gmm2_lag}")
-
-
-@dataclass(frozen=True, slots=True)
-class PipelinedMc2Dag:
-    stages: tuple[LeafStageSpec, ...]
-    sync_edges: tuple[SyncEdge, ...]
-    link_floor_us: float
-
-
-def _make_fabric_pipe_term(pipe: Literal["hccl_tx", "hccl_rx"], amount: float, port: FabricPortKey, port_rate: float = 0.0) -> PipeWorkTerm:
-    """Single-seam directional fabric port demand constructor."""
-    return fabric_pipe_work(pipe, amount, port, port_rate)
-
-
-def _resolve_band_us(hw: ResolvedHardwareEnv, family: PrimitiveId, metric: str, *, tier_mode: str = "", floor_us: float = 0.0) -> float:
-    """Resolve a ns primitive band in us: mode=tier -> mode='' -> certified_upper_capacity -> floor_us."""
-    modes: tuple[str, ...] = (tier_mode, "") if tier_mode else ("",)
-    for stat in _BAND_STATS:
-        for mode in modes:
-            hit = hw.primitive_band(family, metric, mode=mode, stat=stat)
-            if hit.found:
-                return hit.value / 1_000.0
-    return floor_us
-
-
-def resolve_aicpu_launch_floor_ms(hw: ResolvedHardwareEnv) -> float:
-    """Resolve P17 AICPU launch floor in ms via tiered lookup into dispatch_envelope."""
-    env_ms = hw.dispatch_envelope.value.aicpu_launch_floor_ms if hw.dispatch_envelope.present else 0.0
-    return _resolve_band_us(hw, "P17_aicpu_metadata_launch", "aicpu_base_ns", floor_us=env_ms * _US_PER_MS) / _US_PER_MS
-
-
-def resolve_stream_event_us(hw: ResolvedHardwareEnv) -> float:
-    """Resolve P16 stream event latency in us with dispatch_envelope fallback."""
-    env = hw.dispatch_envelope.value if hw.dispatch_envelope.present else None
-    return _resolve_band_us(hw, "P16_multistream_core_control", "stream_event_ns", floor_us=env.stream_event_ms * _US_PER_MS if env is not None else 0.0)
-
-
-def compute_aicpu_launch_ms(base_ms: float, captured: bool, rank_count: int, total_links: int, outer_slices: int, event_us: float) -> float:
-    """Compute AICPU launch/orchestration time in ms shared by primary & companion leaves."""
-    return base_ms if captured else base_ms + float(max(0, rank_count + total_links + outer_slices)) * (event_us / _US_PER_MS)
-
-
-def _classify_transport(tier: FabricTierSpec, group: HcclCommGroup) -> FabricTransportKind:
-    proto = tier.protocol.upper()
-    for prefix, kind in _PROTO_TRANSPORTS:
-        if proto.startswith(prefix):
-            return kind
-    return "ROCE" if group.transport in ("RoCE", "URMA") else ("PCIE" if group.transport in ("PCIe_H2D", "PCIe_D2H") else "HCCS")
-
-
-def resolve_fabric_route(hw: ResolvedHardwareEnv, group: HcclCommGroup, *, local_die: int) -> FabricRouteBinding:
-    """Resolve physical fabric tier, single-derated rates, and tiered primitive latencies."""
-    if not group.ranks or local_die not in group.ranks:
-        raise ModelingError(f"fabric_route_invalid_group_or_die:{local_die}:{group.group_id}")
-    if not hw.fabric.present:
-        raise ModelingError("fabric_route_topology_required")
-
-    fabric, ranks, rank_count = hw.fabric.value, group.ranks, len(group.ranks)
-    ranks_per_node, dies_per_pkg = max(1, fabric.ranks_per_node), max(1, fabric.dies_per_package)
-    if group.fabric_tier != "infer":
-        tier_hit = fabric.tier(group.fabric_tier)
-        if not tier_hit.found:
-            raise ModelingError(f"fabric_route_tier_undeclared:{group.fabric_tier}")
-        tier = tier_hit.value
-    else:
-        spans_pods = len({d // fabric.superpod_size.value for d in ranks}) > 1 if fabric.superpod_size.present and fabric.superpod_size.value > 0 else False
-        tier = fabric.resolve_tier_for_group(
-            rank_count, spans_packages=len({d // dies_per_pkg for d in ranks}) > 1,
-            spans_nodes=len({d // ranks_per_node for d in ranks}) > 1, spans_pods=spans_pods,
-        )
-
-    service_bw = tier.service_bw_gbps
-    if not tier.usable_for_override:
-        p18_link = hw.primitive_band("P18_hccl_collective_band", "link_bytes_per_s", mode=tier.tier)
-        if not p18_link.found and tier.protocol == "HCCS_SW":
-            p18_link = hw.primitive_band("P18_hccl_collective_band", "link_bytes_per_s")
-        if p18_link.found:
-            service_bw = min(service_bw, p18_link.value / 1_000_000_000.0)
-    if tier.node_rc_ceiling_gbps.present:
-        service_bw = min(service_bw, tier.node_rc_ceiling_gbps.value / float(rank_count))
-
-    peak_gbps = group.effective_rank_peak_gbps if group.effective_rank_peak_gbps > 0.0 else tier.aggregate_physical_peak_gbps(rank_count)
-    hop_us = tier.latency_us + float(tier.switch_hops) * tier.switch_hop_latency_us
-    env = hw.dispatch_envelope.value if hw.dispatch_envelope.present else None
-    dispatch_us = max(env.host_submit_ms, env.issue_interval_ms) * 1_000.0 if env is not None else 0.0
-    status_sync = _resolve_band_us(hw, "P19_direct_peer_window", "status_sync_ns", tier_mode=tier.tier, floor_us=_DIRECT_PEER_ROUND_TRIP_HOPS * hop_us)
-    event_us = resolve_stream_event_us(hw)
-    aiv_bar = _resolve_band_us(hw, "P13_crosscore_sync", "mode0_aiv_barrier_ns", floor_us=env.aiv_barrier_ms * _US_PER_MS if env is not None and env.aiv_barrier_ms > 0.0 else event_us)
-    aic_bar = _resolve_band_us(hw, "P13_crosscore_sync", "mode0_aic_barrier_ns", floor_us=env.aic_barrier_ms * _US_PER_MS if env is not None and env.aic_barrier_ms > 0.0 else aiv_bar)
-    paired_us = _resolve_band_us(hw, "P13_crosscore_sync", "mode2_paired_ns", floor_us=env.paired_sync_ms * _US_PER_MS if env is not None and env.paired_sync_ms > 0.0 else aiv_bar)
-    device_startup_floor = max(dispatch_us, _DIRECT_PEER_ROUND_TRIP_HOPS * hop_us + aiv_bar + event_us)
-    startup_blocked = _resolve_band_us(hw, "P18_hccl_collective_band", "startup_blocked_ns", tier_mode=tier.tier, floor_us=device_startup_floor)
-    startup_eager = max(startup_blocked, _resolve_band_us(hw, "P18_hccl_collective_band", "startup_ns", tier_mode=tier.tier, floor_us=device_startup_floor))
-    total_aiv = env.aiv_count if env is not None else (hw.microarch.value.aiv_count if hw.microarch.present else 0)
-    return FabricRouteBinding(
-        tier, ranks, ranks.index(local_die), local_die, ranks_per_node, _classify_transport(tier, group),
-        service_bw, peak_gbps, peak_gbps * (service_bw / tier.physical_peak_gbps), hop_us,
-        startup_eager, startup_blocked, status_sync, event_us, aiv_bar, aic_bar, paired_us,
-        resolve_aicpu_launch_floor_ms(hw), total_aiv,
-    )
-
-
-def resolve_port_key(route: FabricRouteBinding, peer_die: int, direction: ExchangeDirection) -> FabricPortKey:
-    """Resolve the directional physical fabric contention port key (never 'bidir')."""
-    if direction not in ("tx", "rx"):
-        raise ModelingError(f"fabric_port_direction_invalid:{direction}")
-    tier, die = route.tier, route.local_die
-    node, endpoint = die // route.ranks_per_node, str(die)
-    kind: _PortResourceKind
-    if route.transport == "SIO":
-        kind, endpoint = "sio_link", f"{die}->{peer_die}"
-    elif route.transport == "ROCE":
-        kind, endpoint = "nic_port", str(node)
-    elif route.transport == "PCIE":
-        kind = "pcie_rc"
-    elif tier.semantics == "shared":
-        domain_width = max(1, tier.domain_max_ranks)
-        domain = die // domain_width
-        node, kind, endpoint = domain * domain_width // route.ranks_per_node, "switch_rail", str(domain)
-    else:
-        kind = "hccs_port" if route.transport == "HCCS" else "switch_rail"
-        endpoint = f"{die}->{peer_die}" if tier.semantics == "per_pair" else endpoint
-    return FabricPortKey(kind, node, f"{tier.tier}:{endpoint}", direction)
-
+__all__ = (
+    "A5_AICPU_LAUNCH_COMPANION_KERNEL", "A5_AIV_MAX_PER_RANK_BYTES", "AIV_MAX_CCL_LOOP_NUM",
+    "AIV_MESH_CLOS_MAX_BYTES", "AIV_NON_AR_MAX_PER_RANK_BYTES", "AIV_ONESHOT_BOARD_MAX_RANKS",
+    "AIV_ONESHOT_LARGE_MESH_BYTES", "AIV_ONESHOT_MESH_MAX_BYTES", "AIV_ONESHOT_PCIE_MAX_BYTES",
+    "AIV_PLACEMENT_PIPES", "ARCH22_A3_BIG_EAGER_BYTES", "ARCH22_A3_ONESHOT_BYTES",
+    "AicpuKernelExpansionPlan", "AivGridCurveBinding", "CCU_GROUP_REDUCE_MAX_PIECES", "CCU_M2M_LOOP_SLICE_COUNT",
+    "CCU_MEMORY_SLICE_BYTES", "CCU_MULTISTREAM_LOOP_SLICE_COUNT",
+    "CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES", "CCU_MULTISTREAM_UBX_MIN_BYTES",
+    "CCU_NON_AR_MAX_TOTAL_BYTES", "CCU_PEERS_PER_CKE_MASK", "CCU_POSTSYNC_SYNC_TASKS_PER_PEER",
+    "CCU_POSTSYNC_TRANS_TASKS_PER_PEER", "CCU_PRESYNC_VARS_GATHER", "CCU_PRESYNC_VARS_REDUCE",
+    "CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES", "CCU_SCHED_MAX_RANKS", "CollectiveKind",
+    "CollectiveSliceSchedule", "CollectiveThreeStageBudget",
+    "DEFAULT_HCCL_BUFFSIZE_BYTES", "DirectedPeerFlow", "ExchangeDirection", "FabricRouteBinding",
+    "HCCL_AIV_TOPO_LEVEL_LIMIT", "HCCL_UB_LIMIT_BYTES", "MC2_FRAME_ALIGNMENT_BYTES",
+    "MC2_FRAME_PAYLOAD_BYTES", "MC2_FRAME_WIRE_BYTES", "MC2_MEGAMOE_RING_DEPTH", "MC2_TP_RING_DEPTH",
+    "Mc2PipelineConfig", "Mc2WaveSpec", "PipelinedMc2Dag", "ReduceOpKind",
+    "SelectorCostDecision", "SelectorCostSegment", "UB_MAX_DATA_SIZE_BYTES",
+    "WireCollectiveKind", "WireExchangeEmission", "WireExchangeOptions", "WireExecutor",
+    "WireRoundTraffic", "allreduce_loop_bytes", "bind_collective_service", "build_pipelined_mc2_dag",
+    "collective_buffer_bytes", "compute_aicpu_launch_ms", "compute_ccu_max_slice_bytes", "compute_slice_schedule",
+    "emit_wire_exchange_stages", "evaluate_selector_cost", "is_aiv_oneshot_allreduce", "lookup_aiv_grid_curve",
+    "plan_aiv_three_stage_budget", "query_ub_util", "resolve_aicpu_kernel_expansion",
+    "resolve_aicpu_launch_floor_ms", "resolve_allgather_shard_bytes", "resolve_collective_algorithm",
+    "resolve_collective_kind", "resolve_effective_hccl_expansion_mode", "resolve_fabric_route",
+    "resolve_hccl_executor", "resolve_port_key", "resolve_stream_event_us", "select_a5_ub_collective_algorithm",
+    "tier_port_key",
+)
 
 def is_aiv_oneshot_allreduce(route: FabricRouteBinding, payload_bytes: int, *, pcie_mix: bool = False) -> bool:
-    """Check HCCL AIV one-shot vs two-shot AllReduce threshold (128 KiB mesh / 1 KiB PCIe)."""
-    if payload_bytes <= 0 or len(route.ranks) > AIV_ONESHOT_BOARD_MAX_RANKS or route.tier.scope != "node" or route.transport == "ROCE":
+    """Mirror AllReduceAutoSelector's UB CostTable, HCCS mesh and PCIe-mix branches."""
+    if payload_bytes <= 0 or route.transport == "ROCE":
         return False
-    return payload_bytes < (AIV_ONESHOT_PCIE_MAX_BYTES if (pcie_mix or route.transport == "PCIE") else AIV_ONESHOT_MESH_MAX_BYTES)
+    if pcie_mix or route.transport == "PCIE":
+        return payload_bytes <= AIV_ONESHOT_PCIE_MAX_BYTES
+    if route.tier.semantics != "per_pair":
+        return False
+    if route.transport == "UB":
+        return select_a5_ub_collective_algorithm(route, "allreduce", payload_bytes).algorithm_name == "AivAllReduceSoleMeshOneShot"
+    limit = AIV_ONESHOT_MESH_MAX_BYTES if len(route.ranks) <= AIV_ONESHOT_BOARD_MAX_RANKS else AIV_ONESHOT_LARGE_MESH_BYTES
+    return payload_bytes < limit
 
 
 def compute_ccu_max_slice_bytes(ccl_mem_bytes: int, rank_count: int, *, mesh_mem2mem: bool = True) -> int:
@@ -449,19 +239,64 @@ def _storage_block_bytes(dtype: str) -> int:
     return _MIN_SLICE_BLOCK_BYTES if width == _SUB_BYTE_HALF_WIDTH else max(_MIN_SLICE_BLOCK_BYTES, int(width))
 
 
+def collective_buffer_bytes(hw: ResolvedHardwareEnv, axis: str) -> int:
+    """A5 reserves 1 MiB of the selected communicator's buffer for control state."""
+    size = (hw.runtime_env.value.effective_buffsize_bytes(axis)
+            if hw.runtime_env.present else DEFAULT_HCCL_BUFFSIZE_BYTES)
+    if hw.soc_arch == "A5":
+        size -= _A5_CONTROL_BUFFER_BYTES
+    if size <= 0:
+        raise ModelingError(f"hccl_data_buffer_exhausted:{axis}:{size}")
+    return size
+
+
+def resolve_collective_algorithm(
+    spec: CollectiveKernelSpec, route: FabricRouteBinding, hw: ResolvedHardwareEnv, executor: WireExecutor,
+) -> str:
+    if spec.algorithm != "auto":
+        return spec.algorithm
+    count = len(route.ranks)
+    if (spec.collective == "allreduce" and spec.payload_bytes and not spec.payload_matrix_bytes
+            and hw.soc_arch == "A3" and route.tier.scope == "node" and route.tier.protocol == "HCCS_SW"):
+        if executor == "aiv":
+            return "fullmesh"
+        if executor == "aicpu_sdma" and count > 2:
+            # hcomm AllReduceOperator::SelectAlgfor91093 requires room for
+            # all four HD scratch regions and a supported inline reduction.
+            if (not count & (count - 1) and spec.payload_bytes <= _A3_HD_BYTES_PER_RANK * count
+                    and spec.payload_bytes <= collective_buffer_bytes(hw, spec.comm_axis) // _A3_HD_SCRATCH_FACTOR
+                    and spec.reduction_op_kind != "prod"
+                    and spec.dtype in {"bf16", "fp16", "fp32", "int8", "int16", "int32"}):
+                return "recursive_doubling"
+            return "double_ring"
+    return "fullmesh" if route.tier.semantics == "per_pair" else "ring"
+
+
+def allreduce_loop_bytes(
+    spec: CollectiveKernelSpec, route: FabricRouteBinding, hw: ResolvedHardwareEnv, executor: WireExecutor,
+) -> int:
+    """AllReduce windows are whole-input sizes, not single-peer shard sizes."""
+    window = collective_buffer_bytes(hw, spec.comm_axis)
+    if hw.soc_arch == "A5":
+        if executor == "aiv":
+            factor = len(route.ranks) if is_aiv_oneshot_allreduce(route, spec.payload_bytes) else _A5_AIV_TWOSHOT_BUFFERS
+            window //= factor
+        elif executor in {"aicpu_sdma", "aicpu_rdma"}:
+            window //= 2
+    if spec.chunk_bytes:
+        window = min(window, spec.chunk_bytes)
+    block = _storage_block_bytes(spec.dtype)
+    if window < block:
+        raise ModelingError(f"hccl_window_smaller_than_element:{window}:{block}")
+    return window // block * block
+
+
 def _estimate_aicpu_unfold_events(
     spec: CollectiveKernelSpec, collective: WireCollectiveKind, payload_bytes: int,
-    route: FabricRouteBinding, hw: ResolvedHardwareEnv,
+    route: FabricRouteBinding, hw: ResolvedHardwareEnv, executor: WireExecutor,
 ) -> int:
     count, block = len(route.ranks), _storage_block_bytes(spec.dtype)
-    algo: str = spec.algorithm
-    if algo == "auto":
-        is_rd = (
-            collective == "allreduce" and 0 < payload_bytes <= ARCH22_A3_ONESHOT_BYTES
-            and not spec.payload_matrix_bytes and (count & (count - 1)) == 0
-            and route.tier.scope == "node" and route.tier.protocol == "HCCS_SW"
-        )
-        algo = "recursive_doubling" if is_rd else ("fullmesh" if route.tier.semantics == "per_pair" else "ring")
+    algo = resolve_collective_algorithm(spec, route, hw, executor)
 
     if matrix := spec.payload_matrix_bytes:
         max_pair = round(max((matrix[i][j] for i in range(count) for j in range(count) if i != j), default=0.0))
@@ -488,10 +323,14 @@ def _estimate_aicpu_unfold_events(
         else:
             max_pair, total_links = (max(shards) if shards else 0), (phases * (count - 1) if payload_bytes > 0 else 0)
 
-    env = hw.runtime_env.value if hw.runtime_env.present else None
-    window = env.effective_buffsize_bytes(spec.comm_axis) if env is not None else spec.chunk_bytes
+    window = collective_buffer_bytes(hw, spec.comm_axis)
     if spec.chunk_bytes:
-        window = min(window, spec.chunk_bytes) if window else spec.chunk_bytes
+        window = min(window, spec.chunk_bytes)
+    if collective == "allreduce" and not spec.payload_matrix_bytes:
+        if algo == "double_ring":
+            total_links *= 2
+        max_pair = payload_bytes
+        window = allreduce_loop_bytes(spec, route, hw, executor)
     if collective in _P2P_COLLECTIVES:
         packet = min(HCCL_UB_LIMIT_BYTES, window or HCCL_UB_LIMIT_BYTES)
         window = max(block, (packet // block) * block)
@@ -524,7 +363,7 @@ def resolve_aicpu_kernel_expansion(op: PhysicalKernelOp, hw: ResolvedHardwareEnv
             or (hw.soc_arch == "A2" and mode == "AI_CPU" and collective == "allreduce")
             or not (has_wire_traffic or spec.remote_signal_enabled)):
         return AicpuKernelExpansionPlan(executor, mode, "", "")
-    unfold_events = _estimate_aicpu_unfold_events(spec, collective, payload_bytes, route, hw)
+    unfold_events = _estimate_aicpu_unfold_events(spec, collective, payload_bytes, route, hw, executor)
     if hw.soc_arch == "A5":
         return AicpuKernelExpansionPlan(executor, mode, _A5_AICPU_PRIMARY_KERNELS[collective], A5_AICPU_LAUNCH_COMPANION_KERNEL, collective, unfold_events) if collective in _A5_AICPU_PRIMARY_KERNELS else AicpuKernelExpansionPlan(executor, mode, "", "")
     return AicpuKernelExpansionPlan(executor, mode, "", _ARCH22_AICPU_COMPANION_KERNELS[collective], collective, unfold_events) if collective in _ARCH22_AICPU_COMPANION_KERNELS else AicpuKernelExpansionPlan(executor, mode, "", "")
@@ -554,11 +393,13 @@ def resolve_hccl_executor(
 
     ccu_base = hw.soc_arch == "A5" and not ccu_exhausted and route.transport in ("UB", "HCCS") and collective in _CCU_ELIGIBLE_COLLECTIVES and norm_reduce != "prod"
 
+    mesh_1d = topo_level_count == 1 and route.tier.semantics == "per_pair"
+
     def _eligible(cand: WireExecutor) -> bool:
         if cand == "ccu_ms":
-            if not ccu_base or norm_dtype in _CCU_MS_REJECTED_DTYPES:
+            if not ccu_base or norm_dtype in _CCU_MS_REJECTED_DTYPES or collective in {"alltoall", "alltoallv"}:
                 return False
-            if collective in _CCU_NON_AR_BOUNDED_COLLECTIVES and total_bytes > CCU_NON_AR_MAX_TOTAL_BYTES:
+            if not mesh_1d and collective in _CCU_NON_AR_BOUNDED_COLLECTIVES and total_bytes > CCU_NON_AR_MAX_TOTAL_BYTES:
                 return False
             if collective == "allreduce" and rank_count > CCU_SCHED_MAX_RANKS and payload_bytes > CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES:
                 return False
@@ -568,9 +409,14 @@ def resolve_hccl_executor(
         if cand == "ccu_sched":
             if not ccu_base or norm_dtype in _CCU_SCHED_REJECTED_DTYPES:
                 return False
-            if collective in _CCU_NON_AR_BOUNDED_COLLECTIVES and total_bytes > CCU_NON_AR_MAX_TOTAL_BYTES:
+            if not mesh_1d and collective in _CCU_NON_AR_BOUNDED_COLLECTIVES and total_bytes > CCU_NON_AR_MAX_TOTAL_BYTES:
                 return False
-            ar_cap = CCU_SCHED_ALLREDUCE_LARGE_MAX_BYTES if (ubx_clos_mesh_aligned or rank_count > CCU_SCHED_MAX_RANKS) else CCU_SCHED_ALLREDUCE_MAX_BYTES
+            # SelectCcuScheduleLevel0AlgoMesh1D rejects INT8 for the
+            # reducer regardless of op. Gather has no such restriction.
+            if (collective in _REDUCING_COLLECTIVES and norm_dtype == "int8"
+                    and (norm_reduce in {"sum", "auto"} or (mesh_1d and collective == "allreduce"))):
+                return False
+            ar_cap = rank_count * rank_count * _MIB
             if collective == "allreduce" and payload_bytes > ar_cap:
                 return False
             if (collective == "allreduce" and (deterministic or is_2die_full_mesh)) or (collective in ("allreduce", "alltoallv") and rank_count > CCU_SCHED_MAX_RANKS):
@@ -581,14 +427,27 @@ def resolve_hccl_executor(
                 return False
             if collective in ("send", "recv") and not pcie_mix_big_clos:
                 return False
-            if collective in _AIV_NON_AR_BOUNDED_COLLECTIVES and not pcie_mix_big_clos and total_bytes > AIV_NON_AR_MAX_PER_RANK_BYTES * rank_count:
+            if (hw.soc_arch == "A5" and collective in _AIV_BOUNDED_COLLECTIVES
+                    and not pcie_mix_big_clos and not strict_only):
+                if collective == "allreduce" and ubx_clos_mesh_aligned and rank_count <= AIV_ONESHOT_BOARD_MAX_RANKS:
+                    if total_bytes > AIV_MESH_CLOS_MAX_BYTES:
+                        return False
+                elif total_bytes >= A5_AIV_MAX_PER_RANK_BYTES * rank_count:
+                    return False
+            if (hw.soc_arch != "A5" and collective in {"allgather", "reduce_scatter", "alltoallv"}
+                    and not pcie_mix_big_clos and total_bytes > AIV_NON_AR_MAX_PER_RANK_BYTES * rank_count):
                 return False
             if collective not in ("allreduce", "alltoall"):
                 return True
-            if collective == "allreduce" and ubx_clos_mesh_aligned and rank_count <= AIV_ONESHOT_BOARD_MAX_RANKS:
-                return payload_bytes <= AIV_MESH_CLOS_MAX_BYTES
             comm_axis = op.spec.comm_axis if isinstance(op.spec, CollectiveKernelSpec) else "tp"
-            ccl_buf = hw.runtime_env.value.effective_buffsize_bytes(comm_axis) if hw.runtime_env.present else DEFAULT_HCCL_BUFFSIZE_BYTES
+            ccl_buf = collective_buffer_bytes(hw, comm_axis)
+            if (hw.soc_arch == "A3" and collective == "allreduce" and route.tier.scope == "node"
+                    and not strict_only and route.tier.protocol == "HCCS_SW"):
+                # hccl_aiv.h sizes the A3 entry limit per rank. This gate
+                # precedes selection of the small/large AIV implementation.
+                per_rank = _MIB if op.capture_mode == "eager" else _A3_GRAPH_PER_RANK_BYTES
+                if payload_bytes // rank_count > per_rank:
+                    return False
             return payload_bytes <= ccl_buf * AIV_MAX_CCL_LOOP_NUM
         return True
 
@@ -609,6 +468,10 @@ def resolve_hccl_executor(
     )
     for cand in candidates:
         if _eligible(cand):
+            if (cand == "aiv" and not strict_only and not pcie_mix_big_clos and hw.soc_arch == "A5"
+                    and route.transport == "UB" and mesh_1d and payload_bytes > 0
+                    and collective in {"allgather", "reduce_scatter"}):
+                return select_a5_ub_collective_algorithm(route, collective, payload_bytes, strict_only=False).executor
             return cand
     raise ModelingError(f"hccl_executor_strict_only_rejected:{mode}:{collective}")
 
@@ -616,12 +479,6 @@ def resolve_hccl_executor(
 def _partition_int(total: int, slices: int, index: int) -> int:
     base, rem = divmod(total, slices)
     return base + (1 if index < rem else 0)
-
-
-def _round_cut_us(tier: FabricTierSpec, pair: int, endpoint: int, wire: int, rate_gbps: float) -> float:
-    demand = pair if tier.semantics == "per_pair" else (wire if tier.semantics == "shared" else endpoint)
-    cut_us = float(demand) / (rate_gbps * float(tier.rails) * 1_000.0)
-    return max(cut_us, float(wire) / (tier.switch_capacity_gbps.value * 1_000.0)) if tier.switch_capacity_gbps.present else cut_us
 
 
 def _ccu_slice_sync_us(
@@ -633,6 +490,38 @@ def _ccu_slice_sync_us(
     d_reduce = 1 if rank_count <= CCU_GROUP_REDUCE_MAX_PIECES else ceil(log2(rank_count))
     b_pre = CCU_PRESYNC_VARS_REDUCE if options.collective in _REDUCING_COLLECTIVES else CCU_PRESYNC_VARS_GATHER
     ctrl_us, hop_us = route.event_us, route.physical_hop_us
+    if executor == "ccu_sched" and options.collective in _REDUCING_COLLECTIVES:
+        # HCCL cost_table.cc computes (A / util + B) * bytes + C. Only
+        # the Mem2Mem template has the three-RTT constant. Other algorithms
+        # pay their propagation when each directional exchange is emitted.
+        m2m = options.ccu_m2m_shard_bytes.present
+        mesh = (route.tier.semantics == "per_pair" if options.collective == "allreduce"
+                else rank_count <= CCU_GROUP_REDUCE_MAX_PIECES)
+        rate = CCU_MESH_SELECTOR.mesh_bytes_per_us if mesh else CCU_MESH_SELECTOR.circle_bytes_per_us
+        # A mesh group reduction consumes all its inputs together. The
+        # circle reducer makes P-1 pair reductions per shard (not per hop).
+        work = slice_shard_bytes * (peers if m2m and not mesh else 1)
+        if not m2m:
+            return hop_us + (b_pre * peers + n_cke) * ctrl_us, work / rate, hop_us + peers * ctrl_us
+        # The selector's 2 us RTT is internal to C, not twice the generic
+        # tier alpha. Keep the independent one-way bound for each data
+        # transfer. A P18 graph observation includes all these phases.
+        flight = CCU_MESH_SELECTOR.round_trip_count * CCU_MESH_SELECTOR.round_trip_us
+        if options.collective == "allreduce":
+            # ccu_temp_all_reduce_mesh_1D_mem2mem.cc:30-42. Split the
+            # readiness/read and write/completion halves around service.
+            side = max(flight / 2, hop_us)
+            pre = CCU_MESH_SELECTOR.rank_setup_us * rank_count + side
+            post = (rank_count.bit_length() - 1) * CCU_MESH_SELECTOR.level_us + side
+        else:
+            # CcuTempReduceScatterMesh1DMem2Mem::CalcCostCoeff rounds
+            # rank overhead and the task count down. One Read leg.
+            rank_us = int(CCU_MESH_SELECTOR.rank_setup_us * rank_count)
+            task_us = CCU_MESH_SELECTOR.level_us
+            tasks = int((rank_us + flight + log2(rank_count) * task_us) / task_us)
+            post = (rank_count.bit_length() - 1) * task_us
+            pre = tasks * task_us - post + max(hop_us - flight, 0.0)
+        return pre, work / rate, post
     if fast_single_loop:
         exposed = min(max(1, ceil(max(1, slice_shard_bytes) / CCU_MEMORY_SLICE_BYTES)), CCU_M2M_LOOP_SLICE_COUNT)
         return float(max(0, peers - 1)) * ctrl_us + hop_us, float(d_reduce + exposed - 1) * ctrl_us, hop_us
@@ -681,7 +570,6 @@ def emit_wire_exchange_stages(
     """Emit directional wire-exchange stages, CCU/AICPU control sync, and 3-pipe AIV masks."""
     if not rounds:
         return WireExchangeEmission((), (), 0.0, 0.0, 0, 0, 1)
-    tier = route.tier
     is_ccu, is_aicpu, is_aiv = executor in ("ccu_ms", "ccu_sched"), executor in ("aicpu_sdma", "aicpu_rdma"), executor == "aiv"
     aiv_placement: tuple[PipePlacement, ...] = ()
     if is_aiv and options.active_aiv_units > 0:
@@ -691,14 +579,27 @@ def emit_wire_exchange_stages(
     active_rounds: list[tuple[int, WireRoundTraffic, int, int, int]] = []
     max_pair = total_tx = total_rx = total_links = 0
     any_status, link_floor_us = False, 0.0
+    reduce_placement = aiv_placement
+    if is_aiv and options.reduce_aiv_units:
+        active = min(options.reduce_aiv_units, route.total_aiv_units or options.reduce_aiv_units)
+        first = min(options.active_aiv_units, max(0, route.total_aiv_units - active)) if options.staged_reduction else 0
+        reduce_placement = tuple(PipePlacement(pipe, tuple(range(first, first + active))) for pipe in AIV_PLACEMENT_PIPES)
+    sdma = executor in {"sdma", "aicpu_sdma"}
+    atomic = (options.atomic_reduction and (is_aiv or (sdma and route.transport in {"SIO", "HCCS"}))
+              and options.reduce_precision in {"fp32", "fp16", "bf16", "int8", "int32"}
+              and route.atomic_bytes_per_ms > 0.0)
+
     for idx, rd in enumerate(rounds):
         rd_tx, rd_rx = sum(f.byte_count for f in rd.outgoing), sum(f.byte_count for f in rd.incoming)
         rd_pair = rd.busiest_pair_bytes or max((f.byte_count for f in (*rd.outgoing, *rd.incoming)), default=0)
         rd_end, rd_wire = rd.busiest_endpoint_bytes or max(rd_tx, rd_rx), rd.wire_bytes or (rd_tx + rd_rx)
         if not (rd_tx or rd_rx or rd_wire or rd.reduced_bytes or rd.status_bytes_per_peer):
             continue
-        phys = _round_cut_us(tier, rd_pair, rd_end, rd_wire, tier.physical_peak_gbps)
-        link_floor_us += max(phys, float(rd_end) / (route.endpoint_peak_gbps * 1_000.0)) if tier.semantics == "per_pair" else phys
+        leg = rd.route.value_or(route)
+        if leg.ranks != route.ranks or leg.local_die != route.local_die:
+            raise ModelingError("wire_round_route_rank_mismatch")
+        phys = _round_cut_us(leg.tier, rd_pair, rd_end, rd_wire, leg.tier.physical_peak_gbps)
+        link_floor_us += max(phys, float(rd_end) / (leg.endpoint_peak_gbps * 1_000.0))
         max_pair, total_tx, total_rx = max(max_pair, rd_pair), total_tx + rd_tx, total_rx + rd_rx
         total_links += rd.active_fanout or sum(1 for f in rd.outgoing if f.byte_count > 0)
         any_status = any_status or rd.status_bytes_per_peer > 0
@@ -706,8 +607,15 @@ def emit_wire_exchange_stages(
     if not active_rounds:
         return WireExchangeEmission((), (), 0.0, 0.0, 0, 0, 1)
 
+    m2m = options.ccu_m2m_shard_bytes.present
+    if m2m and (executor != "ccu_sched" or
+                sum(r.reduced_bytes for _, r, _, _, _ in active_rounds) != options.ccu_m2m_shard_bytes.value * (len(route.ranks) - 1)):
+        raise ModelingError("ccu_m2m_shard_work_mismatch")
     eff_win = min(UB_MAX_DATA_SIZE_BYTES, options.slice_window_bytes) if is_ccu else options.slice_window_bytes
-    outer_slices = max(1, ceil(max_pair / eff_win)) if (options.slice_window_bytes > 0 and max_pair > 0) else 1
+    # For AllReduce the scratch contract is expressed in bytes of the
+    # whole input, not a single peer's P-way shard.
+    window_demand = options.payload_bytes or max_pair
+    outer_slices = max(1, ceil(window_demand / eff_win)) if eff_win else 1
     fast_single = is_ccu and options.ccu_single_loop and options.captured and outer_slices == 1
     mc2_peer_sync_us = max(
         route.startup_blocked_us,
@@ -730,50 +638,120 @@ def emit_wire_exchange_stages(
             edges.append(SyncEdge(previous, stage.stage_id, kind))
         previous = stage.stage_id
 
+    grid_msg_bytes = resolve_aiv_grid_msg_bytes(route, options, total_tx) if is_aiv else 0
+    aiv_budget: CollectiveThreeStageBudget | None = None
+    if is_aiv and route.aiv_grid_curve.present and grid_msg_bytes > 0:
+        total_phys_us = sum(
+            max(_round_cut_us((lg := rd.route.value_or(route)).tier, rp, re_, rw, lg.service_bw_gbps),
+                re_ / (lg.endpoint_service_gbps * _US_PER_MS))
+            for _, rd, rp, re_, rw in active_rounds if re_
+        )
+        aiv_budget = plan_aiv_three_stage_budget(route, options.collective, grid_msg_bytes, total_phys_us)
+        compute_slice_schedule((0.0,) * len(route.ranks), (aiv_budget.transport_reduce_us / outer_slices,) * outer_slices,
+                               prepare_us=aiv_budget.prepare_us, publish_confirm_us=aiv_budget.publish_confirm_us)
+        startup_us = aiv_budget.prepare_us
     if is_aicpu and options.charge_aicpu_launch:
         base_ms = options.aicpu_launch_floor_ms if options.aicpu_launch_floor_ms > 0.0 else route.aicpu_launch_floor_ms
-        launch_ms = compute_aicpu_launch_ms(
-            base_ms, options.captured, len(route.ranks), total_links, outer_slices, route.event_us,
-        )
-        _emit(LeafStageSpec("aicpu_p2p_launch" if options.collective in _P2P_COLLECTIVES else "aicpu_launch", ResourceWorkTerms(aicpu_ms=launch_ms), keep_empty=True))
+        launch_ms = compute_aicpu_launch_ms(base_ms, options.captured, len(route.ranks), total_links, outer_slices, route.event_us)
+        _emit(LeafStageSpec("aicpu_p2p_launch" if options.collective in _P2P_COLLECTIVES else "aicpu_launch", ResourceWorkTerms(aicpu_ms=launch_ms), keep_empty=True, stage_role=StageRole.WIRE_LAUNCH))
     if not is_ccu and options.charge_startup:
-        if is_aiv and startup_us + route.aiv_barrier_us > 0.0:
-            _emit(LeafStageSpec("aiv_rendezvous", latency_ms=(startup_us + route.aiv_barrier_us) / 1_000.0, keep_empty=True))
+        aiv_pre_us = aiv_budget.prepare_us if aiv_budget is not None else (startup_us + route.aiv_barrier_us)
+        if is_aiv and aiv_pre_us > 0.0:
+            _emit(LeafStageSpec("aiv_rank_barrier" if options.collective_stage_labels else "aiv_rendezvous", latency_ms=aiv_pre_us / 1_000.0, keep_empty=True, stage_role=StageRole.RANK_BARRIER))
         elif not is_aiv and startup_us > 0.0:
-            _emit(LeafStageSpec("wire_startup", latency_ms=startup_us / 1_000.0, keep_empty=True))
+            _emit(LeafStageSpec("wire_startup", latency_ms=startup_us / 1_000.0, keep_empty=True, stage_role=StageRole.WIRE_STARTUP))
 
     dup_prefix = len({rd.stage_prefix for _, rd, _, _, _ in active_rounds}) != len(active_rounds)
-    round_ports = [(_aggregate_port_bytes(route, rd.outgoing, "tx"), _aggregate_port_bytes(route, rd.incoming, "rx")) for _, rd, _, _, _ in active_rounds]
+    last_red_r = max((ri for ri, r, _, _, _ in active_rounds if r.reduced_bytes > 0), default=-1)
+    grid_exchanges = len(active_rounds) * outer_slices
+    round_ports = [
+        (_aggregate_port_bytes(rd.route.value_or(route), rd.outgoing, "tx"),
+         _aggregate_port_bytes(rd.route.value_or(route), rd.incoming, "rx"))
+        for _, rd, _, _, _ in active_rounds
+    ]
 
     for s_idx in range(outer_slices):
         s_tag = f".s{s_idx}" if outer_slices > 1 else ""
         ccu_red_us = ccu_post_us = 0.0
+        ccu_shard = _partition_int(options.ccu_m2m_shard_bytes.value_or(max_pair), outer_slices, s_idx)
+        sync = is_ccu and (options.charge_startup or outer_slices > 1)
         if is_ccu:
             ccu_exec: Literal["ccu_ms", "ccu_sched"] = "ccu_ms" if executor == "ccu_ms" else "ccu_sched"
-            pre_us, ccu_red_us, ccu_post_us = _ccu_slice_sync_us(route, ccu_exec, options, slice_shard_bytes=_partition_int(max_pair, outer_slices, s_idx), fast_single_loop=fast_single)
-            if options.charge_startup or outer_slices > 1:
-                _emit(LeafStageSpec(f"ccu_presync{s_tag}", latency_ms=pre_us / 1_000.0, keep_empty=True))
+            pre_us, ccu_red_us, ccu_post_us = _ccu_slice_sync_us(route, ccu_exec, options, slice_shard_bytes=ccu_shard, fast_single_loop=fast_single)
+            if s_idx == 0 and options.captured and route.npugraph_startup_us > pre_us + ccu_post_us:
+                pre_us += route.npugraph_startup_us - (pre_us + ccu_post_us)
+            if sync:
+                _emit(LeafStageSpec("publish_peer_buffers" if (options.collective_stage_labels and s_idx == 0) else f"ccu_presync{s_tag}", latency_ms=pre_us / 1_000.0, keep_empty=True, stage_role=StageRole.CCU_PRESYNC))
+        copy_n = _partition_int(options.local_copy_bytes, outer_slices, s_idx)
+        scratch = ResourceWorkTerms(hbm_read_bytes=copy_n, hbm_write_bytes=copy_n, extended=(PipeWorkTerm("sdma", float(copy_n), "bytes"),) if copy_n else ())
+        if copy_n and options.local_copy_mode == "ring":
+            _emit(LeafStageSpec(f"double_ring_in{s_tag}", scratch, coupled=True), kind="data")
         for (r_idx, rd, rd_pair, rd_end, rd_wire), (tx_ports, rx_ports) in zip(active_rounds, round_ports, strict=True):
             tag = f"{rd.stage_prefix}.r{r_idx}{s_tag}" if dup_prefix else f"{rd.stage_prefix}{s_tag}"
+            if copy_n and options.local_copy_mode == "hd":
+                _emit(LeafStageSpec(f"hd_scratch.{r_idx}{s_tag}", scratch, coupled=True), kind="data")
             tx_terms, s_tx = _slice_port_terms(tx_ports, "hccl_tx", outer_slices, s_idx)
             rx_terms, s_rx = _slice_port_terms(rx_ports, "hccl_rx", outer_slices, s_idx)
             s_pair, s_end = _partition_int(rd_pair, outer_slices, s_idx), _partition_int(rd_end, outer_slices, s_idx)
             s_wire, s_red = _partition_int(rd_wire, outer_slices, s_idx), _partition_int(rd.reduced_bytes, outer_slices, s_idx)
-            svc_us = max(_round_cut_us(tier, s_pair, s_end, s_wire, route.service_bw_gbps), float(s_end) / (route.endpoint_service_gbps * 1_000.0))
-            transit_us = svc_us + route.physical_hop_us + (route.status_sync_us if rd.status_bytes_per_peer > 0 else 0.0)
-            hbm_r, hbm_w = (float(s_tx), float(max(0, s_rx - s_red))) if options.charge_memory_copy else (0.0, 0.0)
-            work = ResourceWorkTerms(mte2_aiv_bytes=hbm_r if is_aiv else 0.0, mte3_bytes=hbm_w if is_aiv else 0.0, hbm_read_bytes=hbm_r, hbm_write_bytes=hbm_w, extended=(*tx_terms, *rx_terms))
+            leg = rd.route.value_or(route)
+            aiv_grid = is_aiv and leg.aiv_grid_curve.present and aiv_budget is not None
+            # Mem2Mem control stages and matched full-protocol AIV curves already include propagation hops.
+            transit_us = 0.0 if (sync and m2m) or aiv_grid else leg.physical_hop_us
+            if rd.status_bytes_per_peer and not (aiv_grid and (s_tx or s_rx)):
+                transit_us += leg.status_sync_us
+            staged_rx = s_rx if options.staged_reduction or m2m else max(0, s_rx - s_red)
+            hbm_r, hbm_w = (float(s_tx), float(staged_rx)) if options.charge_memory_copy else (0.0, 0.0)
+            if m2m and rd.reduced_bytes:
+                s_red = ccu_shard * (len(route.ranks) - 1)
+                if options.charge_memory_copy and len(route.ranks) > CCU_GROUP_REDUCE_MAX_PIECES:
+                    hbm_r += ccu_shard
+                    hbm_w += ccu_shard
+            own = _partition_int(options.payload_bytes, outer_slices, s_idx) if (is_aiv and options.staged_reduction and options.charge_memory_copy) else 0
+            hbm_r += own
+            hbm_w += own
+            extended = [*tx_terms, *rx_terms]
+            caps: list[PipeCapTerm] = []
+            if s_end and (s_tx or s_rx):
+                if aiv_grid and aiv_budget is not None:
+                    cut_us = aiv_grid_round_cut_us(leg, options.collective, grid_msg_bytes, grid_exchanges, s_pair, s_end, s_wire, deduct_prefix_us=aiv_budget.non_overlappable_prefix_us)
+                else:
+                    cut_us = max(_round_cut_us(leg.tier, s_pair, s_end, s_wire, leg.service_bw_gbps), s_end / (leg.endpoint_service_gbps * _US_PER_MS))
+                    if leg.transport == "UB" and s_pair > 0:
+                        cut_us /= ub_small_message_util(leg.tier, executor, options.collective, s_pair)
+                if cut_us and (busiest := max((t.amount for t in extended), default=0.0)):
+                    caps.append(PipeCapTerm("hccl", busiest * _US_PER_MS / cut_us))
+                if sdma:
+                    extended.append(PipeWorkTerm("sdma", float(max(s_tx, s_rx)), "bytes"))
+                    caps.append(PipeCapTerm("sdma", leg.endpoint_service_gbps * 1e6))
+            work = ResourceWorkTerms(mte2_aiv_bytes=hbm_r if is_aiv else 0.0, mte3_bytes=hbm_w if is_aiv else 0.0, hbm_read_bytes=hbm_r, hbm_write_bytes=hbm_w, extended=tuple(extended))
             deliveries = tuple(DeliveryTerm(k, float(v)) for k, v in (("hccl_tx_bytes", s_tx), ("hccl_rx_bytes", s_rx)) if v > 0)
-            _emit(LeafStageSpec(f"{tag}.exchange", work, latency_ms=transit_us / 1_000.0, latency_from_first_service=True, keep_empty=True, placement=aiv_placement, deliveries=deliveries), kind="data")
+            _emit(LeafStageSpec(tag if options.collective_stage_labels else f"{tag}.exchange", work, latency_ms=transit_us / 1_000.0, coupled=True, caps=tuple(caps), keep_empty=True, placement=aiv_placement, deliveries=deliveries, stage_role=StageRole.WIRE_EXCHANGE), kind="data")
+            if own:
+                _emit(LeafStageSpec(f"{tag}.local_copy", ResourceWorkTerms(mte2_aiv_bytes=own, mte3_bytes=own, hbm_read_bytes=own, hbm_write_bytes=own), coupled=True, placement=reduce_placement), kind="data")
             if s_red > 0:
                 red_ops = (s_red // options.reduce_block_bytes) * options.reduce_elements_per_block
                 rb = float(s_red) if options.charge_memory_copy else 0.0
-                red_work = ResourceWorkTerms(aiv_ops_by_dtype=((options.reduce_precision, float(red_ops)),) if is_aiv and red_ops > 0 else (), mte2_aiv_bytes=rb if is_aiv else 0.0, mte3_bytes=rb if is_aiv else 0.0, hbm_read_bytes=rb, hbm_write_bytes=rb)
-                red_ms = ccu_red_us / 1_000.0 if is_ccu else (route.aiv_barrier_us / 1_000.0 if is_aiv else 0.0)
-                _emit(LeafStageSpec(f"{tag}.reduce", red_work, latency_ms=red_ms, keep_empty=True, placement=aiv_placement), kind="data")
-        if is_ccu and (options.charge_startup or outer_slices > 1):
-            _emit(LeafStageSpec(f"ccu_postsync{s_tag}", latency_ms=ccu_post_us / 1_000.0, keep_empty=True))
-
+                read_source, write_result = (rb if not atomic or options.staged_reduction else 0.0), rb
+                if m2m and options.charge_memory_copy:
+                    read_source, write_result = (rb + ccu_shard, float(ccu_shard)) if len(route.ranks) <= CCU_GROUP_REDUCE_MAX_PIECES else (2 * rb + ccu_shard, rb + ccu_shard)
+                red_work = ResourceWorkTerms(
+                    aiv_ops_by_dtype=((options.reduce_precision, float(red_ops)),) if is_aiv and not atomic and red_ops else (),
+                    mte2_aiv_bytes=read_source if is_aiv else 0.0, mte3_bytes=rb if is_aiv else 0.0, hbm_read_bytes=read_source, hbm_write_bytes=write_result,
+                )
+                red_caps = (PipeCapTerm("hbm_w", route.atomic_bytes_per_ms),) if atomic and rb else ()
+                if aiv_grid and aiv_budget is not None:
+                    red_ms = (aiv_budget.publish_confirm_us / 1_000.0) if (s_idx == outer_slices - 1 and r_idx == last_red_r) else 0.0
+                else:
+                    red_ms = ccu_red_us / 1_000.0 if is_ccu else (route.aiv_barrier_us / 1_000.0 if is_aiv else 0.0)
+                red_id = f"{rd.reduce_prefix}{f'.r{r_idx}' if dup_prefix else ''}{s_tag}" if (options.collective_stage_labels and rd.reduce_prefix) else f"{tag}.reduce"
+                _emit(LeafStageSpec(red_id, red_work, latency_ms=red_ms, coupled=True, caps=red_caps, keep_empty=True, placement=reduce_placement, stage_role=StageRole.WIRE_REDUCE, deliveries=(DeliveryTerm("hccl_reduce_elements", float(red_ops)),)), kind="data")
+        if copy_n and options.local_copy_mode == "ring":
+            _emit(LeafStageSpec(f"double_ring_out{s_tag}", scratch, coupled=True), kind="data")
+        if sync:
+            _emit(LeafStageSpec(f"ccu_postsync{s_tag}", latency_ms=ccu_post_us / 1_000.0, keep_empty=True, stage_role=StageRole.CCU_POSTSYNC))
+    if aiv_budget is not None and last_red_r < 0 and aiv_budget.publish_confirm_us > 0.0:
+        _emit(LeafStageSpec("aiv_publish_confirm", latency_ms=aiv_budget.publish_confirm_us / 1_000.0, keep_empty=True, stage_role=StageRole.RANK_BARRIER))
     return WireExchangeEmission(tuple(stages), tuple(edges), link_floor_us, startup_us, total_tx, total_rx, outer_slices)
 
 
@@ -850,6 +828,11 @@ def build_pipelined_mc2_dag(
             if (d_cur := m_waves[w][0]) is not None:
                 _edge(m_waves[w - config.ring_depth][1], d_cur, "control")
             _edge(m_waves[w - config.ring_depth][3], m_waves[w][2], "control")
+        if config.shared_brackets_routed and shared_ids:
+            # Arch35 mega_moe_arch35.h:1432-1452. Shared GMM1 and
+            # GMM2 bracket routed Cube work. AIV may overlap dispatch.
+            _edge(shared_ids[0], m_waves[0][1], "barrier_aic")
+            _edge(m_waves[-1][3], shared_ids[-1], "barrier_aic")
         entry_id = m_waves[0][0] if m_waves[0][0] is not None else m_waves[0][1]
         terminals = tuple(c if c is not None else g2 for _, _, _, g2, c in m_waves)
     else:

@@ -262,7 +262,7 @@ _ENTRY_STEP_RE = re.compile(r"\[Step\s+(\d+)\]")
 
 def _layer_record(entry: TraceScheduleEntry, bundle: ExportBundle) -> Mapping[str, JsonValue]:
     match = _ENTRY_STEP_RE.search(entry.label)
-    suffix = f"_step{match[1]}" if match else ""
+    suffix = f"_step{entry.label[match.start(1):match.end(1)]}" if match is not None else ""
     if entry.archetype_id in {"target_embed", "target_tail", "draft_pre", "draft_tail"}:
         key, layer = entry.archetype_id, -1
     elif not entry.full_layer_index.present:
@@ -271,7 +271,9 @@ def _layer_record(entry: TraceScheduleEntry, bundle: ExportBundle) -> Mapping[st
         key = "draft_context_kv" if entry.archetype_id == "draft_context_kv" else entry.scope
         layer = entry.full_layer_index.value
     records = bundle.per_layer_timings
-    return (records.get((key + suffix, layer)) if suffix else None) or records.get((key, layer), {})
+    if suffix and (record := records.get((key + suffix, layer))) is not None:
+        return record
+    return records.get((key, layer), {})
 
 
 _LayerValue = JsonValue | OccurrenceBound | Sequence[JsonValue | None]
@@ -385,8 +387,6 @@ def _scheduled_sites(bundle: ExportBundle) -> Iterator[_OperatorSite]:
         exposure = _layer_map(record, "ops_exposed")
         for source in ops:
             site = strip_op_prefix(source.op_id)
-            if timings and site not in timings and source.op_id.startswith("rewrite:"):
-                site = "rewrite_fused:" + "+".join(map(strip_op_prefix, source.absorbed_source_ops))
             if timings and site not in timings:
                 continue
             timing = timings.get(site)

@@ -29,6 +29,7 @@ from typing import Literal, overload
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.contracts.vocabulary import build_unmodeled_onboarding_hint
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import PortName, ResolvedAbiCapability
@@ -51,6 +52,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipeName,
     PipePlacement,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
@@ -62,6 +64,9 @@ from mindie_agent.sim.ir.leaf_specs import (
     PagedAttentionParams,
     RecurrentKernelSpec,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.modeling_contracts import MegaKernelFeasibilityProof
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.schema.common import (
@@ -72,13 +77,11 @@ from mindie_agent.sim.schema.common import (
 )
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, KernelBufferUse
 from mindie_agent.sim.schema.json_wire import normalize_json_object
-from mindie_agent.sim.schema.operators import OpSpec, operator_choice
 from mindie_agent.sim.schema.physical_mechanisms import DAV_3510_PRESET
 from mindie_agent.sim.schema.scenario import PhysicalFeasibilityVerdict
 from mindie_agent.sim.schema.workload import RequestView
-from mindie_agent.sim.templates.contracts import MegaKernelFeasibilityProof
 
-from .paged_mla_host_v2 import SourceDispatch, source_dispatch
+from .paged_mla_host_v2 import FD_SOFTMAX_STATE_SCALARS, SourceDispatch, source_dispatch
 
 FAMILY = "paged_mla"
 CONTRACT_KEY = "paged_mla_contract"
@@ -130,77 +133,71 @@ def default_dense_abi(arch_id: str | None) -> str:
 
 
 def _normalize_paged_mla_abi(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    token = raw.strip()
-    if not token:
-        return None
-    return _ABI_ALIAS_MAP.get(token, token)
+    token = "" if raw is None else raw.strip()
+    return _ABI_ALIAS_MAP.get(token, token) if token else None
 
 
 def _abis_compatible(abi_a: str, native_a: bool, abi_b: str, native_b: bool) -> bool:
-    if abi_a == abi_b:
-        return True
-    if native_b and _DSL_NATIVE_BACKING.get(abi_a) == abi_b:
-        return True
-    return native_a and _DSL_NATIVE_BACKING.get(abi_b) == abi_a
+    return (
+        abi_a == abi_b
+        or (native_b and _DSL_NATIVE_BACKING.get(abi_a) == abi_b)
+        or (native_a and _DSL_NATIVE_BACKING.get(abi_b) == abi_a)
+    )
 
 
-def resolve_paged_mla_native_abi(
-    op: OpSpec,
-    *,
-    arch_id: str | None = None,
-    requested_abi: str | None = None,
-    force_flash: bool = False,
+def _resolve_paged_mla_abi_declarations(
+    raw_declarations: tuple[tuple[str, str | None, bool], ...], *, arch_id: str | None, flash_from_geometry: bool, force_flash: bool,
 ) -> str:
-    """Resolve the native ABI across request, selected call, and attention geometry."""
-    lowering = op.execution.lowering
-    contract = op.execution.attention.attention_contract
-    attention = contract.value if contract.present else None
-    native = lowering.native_call.value if lowering.native_call.present else None
-    declarations: list[tuple[str, str, bool]] = []
-    for source, raw_val, is_native_backing in (
-        ("requested_abi", requested_abi, False),
-        ("lowering.abi_id", lowering.abi_id.value_or(""), False),
-        ("native_call.implementation", native.implementation.value_or("") if native is not None else None, False),
-        ("native_attention.abi", attention.abi.value if attention is not None else None, True),
-        ("lowering.aclnn_symbol", lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else None, True),
-    ):
-        abi = _normalize_paged_mla_abi(raw_val)
-        if abi is not None:
-            declarations.append((source, abi, is_native_backing))
-
+    declarations = [(s, abi, nb) for s, raw, nb in raw_declarations if (abi := _normalize_paged_mla_abi(raw)) is not None]
     arch_text = "" if arch_id is None else arch_id
     for idx, (src_a, abi_a, native_a) in enumerate(declarations):
         for src_b, abi_b, native_b in declarations[idx + 1:]:
             if not _abis_compatible(abi_a, native_a, abi_b, native_b):
-                raise capability_gap(
-                    "paged_mla_abi_conflict", f"{src_a}={abi_a} vs {src_b}={abi_b}", arch_text,
-                )
-
-    winning_source = ""
-    resolved: str | None = None
+                raise capability_gap("paged_mla_abi_conflict", f"{src_a}={abi_a} vs {src_b}={abi_b}", arch_text)
+    winning_source, resolved = "", None
     if declarations:
-        dsl_match = next(
-            ((src, abi) for src, abi, _ in declarations if abi in _DSL_NATIVE_BACKING), None,
-        )
+        dsl_match = next(((src, abi) for src, abi, _ in declarations if abi in _DSL_NATIVE_BACKING), None)
         winning_source, resolved = dsl_match if dsl_match is not None else (declarations[0][0], declarations[0][1])
-
-    flash = attention is not None and attention.geometry.variant == "flash_mla"
-    flash_required = force_flash or flash
-    if flash_required:
-        flash_source = "force_flash" if force_flash else "attention.geometry.variant"
+    if force_flash or flash_from_geometry:
         if resolved is None:
             return FLASH_ABI
         if resolved not in _FLASH_FAMILY_ABIS:
-            raise capability_gap(
-                "paged_mla_abi_conflict", f"{flash_source}={FLASH_ABI} vs {winning_source}={resolved}", arch_text,
-            )
+            flash_source = "force_flash" if force_flash else "attention.geometry.variant"
+            raise capability_gap("paged_mla_abi_conflict", f"{flash_source}={FLASH_ABI} vs {winning_source}={resolved}", arch_text)
         return resolved
+    return resolved if resolved is not None else default_dense_abi(arch_id)
 
-    if resolved is not None:
-        return resolved
-    return default_dense_abi(arch_id)
+
+def _resolve_paged_mla_native_abi_execution(
+    execution: OpExecutionContract, *, arch_id: str | None, requested_abi: str | None, force_flash: bool,
+) -> str:
+    lowering = execution.lowering
+    attention = execution.attention.attention_contract.value if execution.attention.attention_contract.present else None
+    native = lowering.native_call.value if lowering.native_call.present else None
+    return _resolve_paged_mla_abi_declarations(
+        (
+            ("requested_abi", requested_abi, False), ("lowering.abi_id", lowering.abi_id.value_or(""), False),
+            ("native_call.implementation", native.implementation.value_or("") if native is not None else None, False),
+            ("native_attention.abi", attention.abi.value if attention is not None else None, True),
+            ("lowering.aclnn_symbol", lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else None, True),
+        ),
+        arch_id=arch_id, flash_from_geometry=attention is not None and attention.geometry.variant == "flash_mla", force_flash=force_flash,
+    )
+
+
+def resolve_paged_mla_native_abi(
+    op: LogicalOpNode | PhysicalKernelOp, *, arch_id: str | None = None,
+    requested_abi: str | None = None, force_flash: bool = False,
+) -> str:
+    """Resolve the native ABI across request, selected call, and attention geometry."""
+    if isinstance(op, PhysicalKernelOp):
+        abi, spec = op.abi_binding, op.spec
+        return _resolve_paged_mla_abi_declarations(
+            (("requested_abi", requested_abi, False), ("abi_binding.abi_id", abi.abi_id, False),
+             ("abi_binding.implementation_id", abi.implementation_id, False), ("abi_binding.aclnn_symbol", abi.aclnn_symbol, True)),
+            arch_id=arch_id, flash_from_geometry=isinstance(spec, AttentionKernelSpec) and spec.variant == "flash_mla", force_flash=force_flash,
+        )
+    return _resolve_paged_mla_native_abi_execution(op.execution, arch_id=arch_id, requested_abi=requested_abi, force_flash=force_flash)
 
 
 def capability_gap(code: str, abi: str, arch_id: str = "") -> UnmodeledCapabilityError:
@@ -216,8 +213,14 @@ def capability_gap(code: str, abi: str, arch_id: str = "") -> UnmodeledCapabilit
 
 FIA_DECODE_KEY_TILE = 128
 _FP32_BYTES = 4
+_FP16_BYTES = 2
 _PAGE_INDEX_BYTES = 4
 _SOFTMAX_UPDATE_OPS = 3
+_SOFTMAX_SCORE_OPS = 8
+_SOFTMAX_SPLIT_HEADER_OPS = 26
+_SOFTMAX_TILE_HEADER_OPS = 32
+_SOFTMAX_SINK_OPS = 4
+_DEFAULT_HBM_BURST_GRANULE_BYTES = 128
 _SPLIT_MERGE_LSE_OPS = 8
 _SPLIT_MERGE_VALUE_OPS = 3
 _FLASH_KV_LOOKAHEAD = 2
@@ -225,7 +228,36 @@ _FLASH_MXFP4_MIN_UB_BYTES = 259_264
 _CANN_FLASH_L1_KV_SLOTS = 3
 _CANN_SPARSE_KV_WORKSPACE_SLOTS = 3
 _ARCH22_SFA_S2_TILE = 512
+_ARCH35_QSFA_S2_TILE = 128
+_ARCH35_QSFA_M_TILE = 64
+_ARCH35_FLASH_MLA_M_TILE = 96
+_ARCH35_FLASH_MLA_S2_TILE = 112
+_ARCH35_FLASH_MLA_L0A_Q_CACHE_COLS = 96
+_ARCH35_FLASH_MLA_L2_OFF_M_LIMIT = 128
+_ARCH35_FLASH_MLA_FD_SYNCALL_COUNT = 2
 _SPARSE_FLASH_L1_KV_SLOTS = 4
+_MLA_LATENT_HEAD_DIM = 512
+_QSFA_C8_SCALE_GROUP_ELEMS = 128
+_QSFA_C8_SCALE_BYTES = 4
+_QSFA_TQ4_SLOT_BYTES = 386
+_MQSMLA_MODE1_SLOT_BYTES = 608
+_MQSMLA_DSL_ORI_SLOT_BYTES = 544
+_MQSMLA_DSL_CMP_SLOT_BYTES = 320
+_TQ4_CMP_SLOT_BYTES = 258
+_TQ4_DEQUANT_BATCH_ROWS = 16
+_TQ4_DEQUANT_OPS_PER_ELEM = 5
+_TQ4_PIPE_V_BARRIERS_PER_BATCH = 9
+_SPLIT_G_HEAD_THRESHOLD = 64
+_SPLIT_G_PAIR_SIZE = 2
+_ARCH22_WS_PRELOAD_SLOTS = 2
+_ARCH22_QSFA_KV_MERGE_SLOTS = 4
+_ARCH22_MQSMLA_KV_MERGE_SLOTS = 3
+_ARCH22_WS_DIM_ALIGN = 32
+_ARCH22_SWA_FUSION_M_WAVE = 128
+_ARCH22_SWA_FUSION_HEADS = frozenset({16, 32, 64})
+_CUBE_M_ALIGN = 16
+_NS_PER_MS = 1_000_000.0
+_CFA_UNINDEXED_MIN_RATIO = 128
 
 
 @dataclass(frozen=True)
@@ -288,9 +320,20 @@ _SPARSE_DECODE = "flash_mla::sparse_decode_fwd"
 _SPARSE_PREFILL = "flash_mla::sparse_prefill_fwd"
 _FLOAT_SPARSE_ATTENTION_SYMBOLS = frozenset({"SparseFlashAttentionVllm", cann_symbols.SparseFlashAttentionVllm})
 FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS = frozenset(_FLOAT_SPARSE_ATTENTION_SYMBOLS)
+_QSFA_ABIS = frozenset({
+    cann_symbols.KvQuantSparseFlashAttention,
+    cann_symbols.KvQuantSparseFlashAttentionV2,
+    cann_symbols.KvQuantSparseFlashAttentionVllm,
+})
+_SPARSE_MLA_NATIVE_SYMBOLS = frozenset({
+    cann_symbols.SparseFlashMla,
+    f"{cann_symbols.CANN_ENTRY_PREFIX}SparseFlashMlaVllm",
+    "SparseFlashMlaVllm",
+})
 _SPARSE_FLASH = frozenset({_SPARSE_PREFILL, _SPARSE_DECODE})
 _DENSE_FLASH = frozenset({"flash_mla_tnd_pa_bbnd_ntd", "tilelang_dsl.flash_mla_with_kvcache"})
 _MIXED_SPARSE = frozenset({"cann_mixed_quant_sparse_flash_mla", "tilelang_dsl.mixed_quant_sparse_flash_mla"})
+_SPARSE_MLA_512_ABIS = _SPARSE_FLASH | _MIXED_SPARSE | frozenset({"sparse_flash_mla"})
 _ABI_SYMBOLS = MappingProxyType({
     "paged_mla_attention": frozenset({
         cann_symbols.FusedInferAttentionScore, cann_symbols.FusedInferAttentionScoreV2, cann_symbols.FusedInferAttentionScoreV3,
@@ -305,11 +348,9 @@ _ABI_SYMBOLS = MappingProxyType({
     _SPARSE_DECODE: frozenset({_SPARSE_DECODE}),
     "cann_mixed_quant_sparse_flash_mla": frozenset({cann_symbols.MixedQuantSparseFlashMla}),
     "tilelang_dsl.mixed_quant_sparse_flash_mla": frozenset({"tilelang_dsl.mixed_quant_sparse_flash_mla"}),
-    "sparse_flash_mla": frozenset({cann_symbols.SparseFlashMla}),
+    "sparse_flash_mla": _SPARSE_MLA_NATIVE_SYMBOLS,
     **dict.fromkeys(FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS, FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS),
-    cann_symbols.KvQuantSparseFlashAttention: frozenset({
-        cann_symbols.KvQuantSparseFlashAttention, cann_symbols.KvQuantSparseFlashAttentionVllm,
-    }),
+    **dict.fromkeys(_QSFA_ABIS, _QSFA_ABIS),
 })
 _FP8 = frozenset({"fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2", "mxfp8"})
 _FP4 = frozenset({"mxfp4", "fp4_e2m1"})
@@ -360,6 +401,8 @@ class _CacheRows:
     dequant_width: int = 0
     packed_page_alignment: int = 1
     resident: bool = False
+    primary_dequant_width: int = 0
+    secondary_dequant_width: int = 0
 
 
 def _cache_rows(spec: AttentionKernelSpec, mla: MlaParams, op: PhysicalKernelOp) -> _CacheRows:
@@ -371,42 +414,82 @@ def _cache_rows(spec: AttentionKernelSpec, mla: MlaParams, op: PhysicalKernelOp)
     cache_ports = tuple(port for port in op.input_ports if port.port_name in _CACHE_PORTS)
     resident = bool(cache_ports) and all(port.onchip_ub_resident for port in cache_ports)
     if mode == "turboquant_v4" or spec.kv_layout == "TURBOQUANT_V4":
-        return _CacheRows(258, 258, scale_bytes, mla.kv_lora_rank, 256, resident)
+        # Mode 3 keeps SWA ori_kv in uncompressed BF16/FP16 (1024 B/tok for D=512)
+        # and packs compressed cmp_kv into 258-byte TQ4 slots.
+        ori_row = ceil(mla.kv_lora_rank * dtype_bytes(_dtype(spec.query_dtype)))
+        return _CacheRows(
+            ori_row, _TQ4_CMP_SLOT_BYTES, scale_bytes, mla.kv_lora_rank,
+            resident=resident, primary_dequant_width=0, secondary_dequant_width=mla.kv_lora_rank,
+        )
     if mode == "turboquant_sfa" or spec.kv_layout == "TURBOQUANT_SFA":
-        return _CacheRows(386, 386, scale_bytes, mla.kv_lora_rank, resident=resident)
+        return _CacheRows(
+            _QSFA_TQ4_SLOT_BYTES, _QSFA_TQ4_SLOT_BYTES, scale_bytes, mla.kv_lora_rank,
+            resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
+        )
     if abi == _SPARSE_DECODE and dtype in _FP8 | _FP4:
         # FP8 uses BF16 scales per 64 latent values. The FP4 record has
         # half-byte values and BF16 scales per 32 latent values.
         latent = mla.kv_lora_rank
         fp8_row = latent + 2 * _div_up(latent, 64)
         fp4_row = _div_up(latent, 2) + 2 * _div_up(latent, 32)
-        return _CacheRows(fp8_row, fp4_row if dtype in _FP4 else fp8_row, scale_bytes, latent, resident=resident)
-    if abi in _SPARSE_FLASH:
+        return _CacheRows(
+            fp8_row, fp4_row if dtype in _FP4 else fp8_row, scale_bytes, latent,
+            resident=resident, primary_dequant_width=latent, secondary_dequant_width=latent,
+        )
+    if abi in _SPARSE_FLASH or abi == "sparse_flash_mla":
         row = ceil(mla.kv_lora_rank * dtype_bytes(dtype))
         return _CacheRows(row, row, scale_bytes, resident=resident)
-    if abi in _MIXED_SPARSE and dtype in _FP8 | _FP4:
+    if abi in _MIXED_SPARSE:
         if "mqsmla_dsl_544_320" in op.abi_binding.active_feature_flags:
-            return _CacheRows(544, 320, scale_bytes, mla.kv_lora_rank, resident=resident)
-        # RoPE, NoPE, one BF16 scale per 64 NoPE elements, then pad to 32 B.
-        packed = align_up(2 * mla.qk_rope_head_dim + mla.kv_lora_rank + 2 * _div_up(mla.kv_lora_rank, 64), 32)
-        return _CacheRows(packed, packed, scale_bytes, mla.kv_lora_rank, resident=resident)
+            return _CacheRows(
+                _MQSMLA_DSL_ORI_SLOT_BYTES, _MQSMLA_DSL_CMP_SLOT_BYTES, scale_bytes, mla.kv_lora_rank,
+                resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
+            )
+        if dtype in _FP8 | _FP4 or mode == "int8_c8" or dtype in {"int8", "int8_c8", "w8a8"}:
+            return _CacheRows(
+                _MQSMLA_MODE1_SLOT_BYTES, _MQSMLA_MODE1_SLOT_BYTES, scale_bytes, mla.kv_lora_rank,
+                resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
+            )
+        row = ceil(mla.kv_lora_rank * dtype_bytes(dtype))
+        return _CacheRows(row, row, scale_bytes, resident=resident)
+    if abi in _QSFA_ABIS and (mode == "int8_c8" or dtype in {"int8", "int8_c8", "w8a8"}):
+        # C8 QSFA packs INT8 NoPE + BF16/FP16 RoPE + per-128-elem FP32 scales (656 B for 512+64).
+        c8_scales = _QSFA_C8_SCALE_BYTES * _div_up(mla.kv_lora_rank, _QSFA_C8_SCALE_GROUP_ELEMS)
+        row = mla.kv_lora_rank + _FP16_BYTES * mla.qk_rope_head_dim + c8_scales
+        return _CacheRows(
+            row, row, scale_bytes, mla.kv_lora_rank,
+            resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
+        )
     if mode == "mxfp8_qfa" or spec.kv_layout == "C8_MXFP":
         # K and V both carry MX scales. Static V scale and reciprocal are separate ports.
         width = qk + mla.v_head_dim
         row = width + 2 * (_div_up(qk, 64) + _div_up(mla.v_head_dim, 64))
-        return _CacheRows(row, row, scale_bytes, width, resident=resident)
+        return _CacheRows(
+            row, row, scale_bytes, width,
+            resident=resident, primary_dequant_width=width, secondary_dequant_width=width,
+        )
     if mode == "int8_c8" or dtype in {"int8", "int8_c8", "w8a8"}:
         row = mla.kv_lora_rank + 2 * mla.qk_rope_head_dim
         # Static scale and reciprocal are one FP32 value per latent/RoPE lane.
         auxiliary = scale_bytes if any(port.port_name in _STATIC_SCALE_PORTS for port in op.input_ports) else 8 * qk
-        return _CacheRows(row, row, auxiliary, mla.kv_lora_rank, resident=resident)
+        return _CacheRows(
+            row, row, auxiliary, mla.kv_lora_rank,
+            resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
+        )
     if dtype in _FP8 and spec.kv_layout == "PACKED_LATENT":
-        return _CacheRows(608, 608, scale_bytes, mla.kv_lora_rank, resident=resident)
+        return _CacheRows(
+            _MQSMLA_MODE1_SLOT_BYTES, _MQSMLA_MODE1_SLOT_BYTES, scale_bytes, mla.kv_lora_rank,
+            resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
+        )
     row = ceil(qk * dtype_bytes(dtype))
-    return _CacheRows(row, row, scale_bytes, mla.kv_lora_rank if dtype in _FP8 | _FP4 else 0, resident=resident)
+    dq_width = mla.kv_lora_rank if dtype in _FP8 | _FP4 else 0
+    return _CacheRows(
+        row, row, scale_bytes, dq_width,
+        resident=resident, primary_dequant_width=dq_width, secondary_dequant_width=dq_width,
+    )
 
 
-def _query_rows(spec: AttentionKernelSpec, paged: PagedAttentionParams) -> Iterator[tuple[int, int, int, int]]:
+def _query_rows(spec: AttentionKernelSpec, paged: PagedAttentionParams) -> Iterator[tuple[int, int, int, int, int]]:
     if not spec.sequences and spec.query_tokens and not paged.selected_tokens.present and not paged.selection_lists:
         raise ValueError("paged_mla_requires_sequence_or_selection_geometry")
     sequences = spec.sequences or ((spec.query_tokens, paged.selected_tokens.value_or(0)),)
@@ -421,7 +504,7 @@ def _query_rows(spec: AttentionKernelSpec, paged: PagedAttentionParams) -> Itera
             limit = paged.selected_tokens.value if paged.selected_tokens.present else end
             window = spec.window_size if not paged.cmp_bank_tokens else 0
             keys = min(end, limit, window or end)
-            yield query, request, end - keys, keys
+            yield query, request, end - keys, keys, end
             query += 1
 
 
@@ -475,17 +558,20 @@ def _index_bytes(port: TensorPortContract, hw: ResolvedHardwareEnv) -> int:
 
 
 def _cache_precision(spec: AttentionKernelSpec, abi: str, hw: ResolvedHardwareEnv) -> ComputePrecision:
+    # QSFA/V2/Vllm dequantizes KV to query_dtype before Cube MMAD (BF16/FP16).
     dtype = _dtype(spec.query_dtype)
-    if abi == cann_symbols.KvQuantSparseFlashAttention:
-        dtype = _dtype(spec.kv_dtype)
-    elif abi == "paged_mla_qfa" or spec.fa_quant_mode == "mxfp8_qfa":
+    if abi == "paged_mla_qfa" or spec.fa_quant_mode == "mxfp8_qfa":
         dtype = "mxfp8"
     if abi in _SPARSE_FLASH and dtype not in {"bf16", "fp16"}:
         raise ValueError("flash_mla_sparse_requires_16bit_query")
     hw.native_cube_peak_tflops(dtype)
     if not uses_arch35_mla_datapath(hw) and (spec.kv_dtype in _FP8 | _FP4 or spec.fa_quant_mode in {"fp8", "mxfp8_qfa"}):
         raise ValueError(f"paged_mla_cache_precision_unsupported:{hw.soc_arch}:{spec.kv_dtype}")
-    return operator_choice(dtype.strip().lower().replace("-", "_"), _PRECISIONS)
+    token = dtype.strip().lower().replace("-", "_")
+    for choice in _PRECISIONS:
+        if token == choice:
+            return choice
+    raise ModelingError(f"operator_choice_invalid:{token}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,6 +579,7 @@ class _BankTraffic:
     logical: int = 0
     aligned: int = 0
     hits: int = 0
+    dram_service: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,39 +605,199 @@ class _Work:
     max_split_tiles: int
     merge_rows: int
     merge_ops: int
+    total_real_keys: int
+    tq4_dequant_rows: int
+    p_ub_l1_bytes: int
+    active_query_rows: int
+    vec2_state_bytes: int
+    key_tile: int
+    is_split_g: bool
+    qk_width: int
+    value_width: int
+
+
+def _resolve_tile_geometry(
+    spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaParams, abi: str, *, arch35: bool,
+) -> tuple[int, int, int, int, bool]:
+    sparse_flash = abi in _SPARSE_FLASH
+    stock_flash = abi in _DENSE_FLASH
+    is_qsfa = abi in _QSFA_ABIS
+    mixed_or_smla = abi in _MIXED_SPARSE or abi == "sparse_flash_mla"
+    if sparse_flash:
+        head_tile, key_tile = _ARCH35_QSFA_M_TILE, _ARCH35_QSFA_M_TILE
+    elif stock_flash:
+        head_tile, key_tile = _ARCH35_FLASH_MLA_M_TILE, _ARCH35_FLASH_MLA_S2_TILE
+    elif is_qsfa or mixed_or_smla:
+        if arch35:
+            head_tile, key_tile = _ARCH35_QSFA_M_TILE, _ARCH35_QSFA_S2_TILE
+        else:
+            head_tile, key_tile = spec.num_q_heads, _ARCH22_SFA_S2_TILE
+    elif abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS and not arch35:
+        head_tile, key_tile = _ARCH35_QSFA_M_TILE, _ARCH22_SFA_S2_TILE
+    else:
+        head_tile, key_tile = _ARCH35_QSFA_M_TILE, _ARCH35_QSFA_S2_TILE
+    if paged.s2_base_size and not (sparse_flash or stock_flash):
+        key_tile = min(paged.s2_base_size, key_tile)
+    if abi in _SPARSE_MLA_512_ABIS:
+        qk_width = mla.kv_lora_rank
+        value_width = mla.kv_lora_rank
+    else:
+        qk_width = mla.kv_lora_rank + mla.qk_rope_head_dim
+        value_width = mla.kv_lora_rank
+    is_split_g = arch35 and (is_qsfa or mixed_or_smla) and spec.num_q_heads > _SPLIT_G_HEAD_THRESHOLD
+    return head_tile, key_tile, qk_width, value_width, is_split_g
+
+
+def _measure_stock_flash(
+    spec: AttentionKernelSpec, paged: PagedAttentionParams, cache: _CacheRows,
+    sector: int, precision: ComputePrecision, dispatched_splits: Counter[int],
+    head_tile: int, key_tile: int, qk_width: int, value_width: int,
+) -> _Work:
+    """Measure A5 FlashMla with s1*H folded into M=96 shared-KV tiles and 480-elem L0A Q reuse."""
+    if not spec.sequences and spec.query_tokens and not paged.selected_tokens.present and not paged.selection_lists:
+        raise ValueError("paged_mla_requires_sequence_or_selection_geometry")
+    sequences = spec.sequences or ((spec.query_tokens, paged.selected_tokens.value_or(0)),)
+    heads = spec.num_q_heads
+    qk_columns, value_columns = align_up(qk_width, _CUBE_M_ALIGN), align_up(value_width, _CUBE_M_ALIGN)
+    q_cache_cols = min(_ARCH35_FLASH_MLA_L0A_Q_CACHE_COLS, qk_columns)
+    operand_bytes = dtype_bytes(precision)
+    useful_qk = useful_pv = qk = pv = softmax = update = score = value = 0
+    qk_l0a = qk_l0b = pv_l0a = pv_l0b = 0
+    split_groups = max_split_tiles = merge_rows = merge_ops = 0
+    partial = qb_tiles = dequant = total_real_keys = p_ub_l1 = active_rows = 0
+    bank0 = _BankTraffic()
+    for request, (q_count, kv_count) in enumerate(sequences):
+        if q_count < 0 or kv_count < 0:
+            raise ValueError("paged_mla_negative_sequence_length")
+        if q_count == 0:
+            continue
+        req_pairs = 0
+        for position in range(q_count):
+            end = max(0, kv_count - q_count + position + 1) if spec.causal and spec.sequences else kv_count
+            limit = paged.selected_tokens.value if paged.selected_tokens.present else end
+            window = spec.window_size if not paged.cmp_bank_tokens else 0
+            req_pairs += min(end, limit, window or end)
+        useful_qk += 2 * heads * req_pairs * qk_width
+        useful_pv += 2 * heads * req_pairs * value_width
+        total_m = q_count * heads
+        m_blocks = _div_up(total_m, head_tile)
+        for m_idx in range(m_blocks):
+            m_rows = min(head_tile, total_m - m_idx * head_tile)
+            issued_m = align_up(m_rows, _CUBE_M_ALIGN)
+            last_pos = min(q_count - 1, (m_idx * head_tile + m_rows - 1) // heads)
+            end = max(0, kv_count - q_count + last_pos + 1) if spec.causal and spec.sequences else kv_count
+            limit = paged.selected_tokens.value if paged.selected_tokens.present else end
+            window = spec.window_size if not paged.cmp_bank_tokens else 0
+            keys = min(end, limit, window or end)
+            tiles = _div_up(keys, key_tile)
+            if not tiles:
+                continue
+            start = end - keys
+            active_rows += 1
+            qb_tiles += tiles
+            splits = (
+                dispatched_splits[request]
+                if request in dispatched_splits
+                else max(1, min(tiles, paged.kv_splits))
+            )
+            split_groups += splits
+            max_split_tiles = max(max_split_tiles, _div_up(tiles, splits))
+            padded_keys = align_up(keys, _CUBE_M_ALIGN)
+            qk += 2 * issued_m * padded_keys * qk_columns
+            pv += 2 * issued_m * padded_keys * value_columns
+            qk_l0a += issued_m * (splits * qk_columns + max(0, tiles - splits) * (qk_columns - q_cache_cols))
+            qk_l0b += padded_keys * qk_columns
+            pv_l0a += issued_m * padded_keys
+            pv_l0b += value_columns * padded_keys
+            score += align_up(m_rows, 2) * align_up(padded_keys, _CUBE_M_ALIGN) * _FP32_BYTES
+            value += align_up(m_rows, 2) * align_up(value_width, _CUBE_M_ALIGN) * _FP32_BYTES * tiles
+            p_ub_l1 += ceil(issued_m * padded_keys * operand_bytes)
+            softmax += m_rows * (
+                _SOFTMAX_SCORE_OPS * keys
+                + _SOFTMAX_SPLIT_HEADER_OPS * splits
+                + _SOFTMAX_TILE_HEADER_OPS * (tiles - splits)
+            )
+            update += m_rows * value_width * _SOFTMAX_UPDATE_OPS * tiles
+            if paged.has_sinks:
+                softmax += m_rows * _SOFTMAX_SINK_OPS
+            if splits > 1:
+                partial += _FP32_BYTES * m_rows * (value_width + FD_SOFTMAX_STATE_SCALARS) * (splits - paged.atomic_split_decode)
+                merge_rows += m_rows
+                merge_ops += m_rows * (splits - 1) * (_SPLIT_MERGE_LSE_OPS + _SPLIT_MERGE_VALUE_OPS * value_width)
+            stride = align_up(paged.page_size * cache.primary, lcm(cache.packed_page_alignment, cache.primary))
+            table = paged.block_table[request] if paged.block_table else ()
+            row_logical, row_aligned = _page_traffic(start, keys, cache.primary, paged.page_size, stride, sector, table)
+            bank0 = _BankTraffic(bank0.logical + row_logical, bank0.aligned + row_aligned, 0, bank0.dram_service + row_aligned)
+            if cache.primary and cache.primary_dequant_width:
+                dequant += row_logical // cache.primary * cache.primary_dequant_width
+            total_real_keys += keys
+    return _Work(
+        useful_qk, useful_pv, qk, pv, softmax, update,
+        ceil(qk_l0a * operand_bytes), ceil(qk_l0b * operand_bytes),
+        ceil(pv_l0a * operand_bytes), ceil(pv_l0b * operand_bytes),
+        score, value, (bank0, _BankTraffic()), dequant, 0, partial, qb_tiles,
+        split_groups, max_split_tiles, merge_rows, merge_ops,
+        total_real_keys, 0, p_ub_l1, active_rows, 0, key_tile, False, qk_width, value_width,
+    )
 
 
 def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaParams, cache: _CacheRows,
              abi: str, sector: int, precision: ComputePrecision, dispatch: Dispatch | None = None,
-             *, arch35: bool = False) -> _Work:
+             *, arch35: bool = False, burst: int = _DEFAULT_HBM_BURST_GRANULE_BYTES) -> _Work:
     sparse_flash = abi in _SPARSE_FLASH
     stock_flash = abi in _DENSE_FLASH
     mixed = abi in _MIXED_SPARSE
-    head_tile, key_tile = (64, 64) if sparse_flash else ((96, 112) if stock_flash else (64, 128))
-    if abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS and not arch35:
-        key_tile = _ARCH22_SFA_S2_TILE
-    if paged.s2_base_size and not (sparse_flash or stock_flash):
-        key_tile = min(paged.s2_base_size, key_tile)
-    qk_width = 512 if sparse_flash else mla.kv_lora_rank + mla.qk_rope_head_dim
-    value_width = 512 if sparse_flash else mla.kv_lora_rank
+    is_qsfa = abi in _QSFA_ABIS
+    is_smla = abi == "sparse_flash_mla"
+    is_tq4 = spec.fa_quant_mode in {"turboquant_v4", "turboquant_sfa"} or spec.kv_layout in {"TURBOQUANT_V4", "TURBOQUANT_SFA"}
+    is_tq4_v4 = spec.fa_quant_mode == "turboquant_v4" or spec.kv_layout == "TURBOQUANT_V4"
+    head_tile, key_tile, qk_width, value_width, is_split_g = _resolve_tile_geometry(
+        spec, paged, mla, abi, arch35=arch35,
+    )
+    dispatched_splits = Counter(request for owner in dispatch.owners for request, _, _ in owner) if dispatch else Counter()
+    if stock_flash:
+        return _measure_stock_flash(
+            spec, paged, cache, sector, precision, dispatched_splits, head_tile, key_tile, qk_width, value_width,
+        )
     heads = spec.num_q_heads
-    groups = _div_up(heads, head_tile)
-    issued_heads = groups * align_up(_div_up(heads, groups), 32) if sparse_flash else align_up(heads, 16)
-    qk_columns, value_columns = align_up(qk_width, 16), align_up(value_width, 16)
+    groups = _SPLIT_G_PAIR_SIZE if is_split_g else _div_up(heads, head_tile)
+    issued_heads = groups * align_up(_div_up(heads, groups), 32) if sparse_flash else align_up(heads, _CUBE_M_ALIGN)
+    qk_columns, value_columns = align_up(qk_width, _CUBE_M_ALIGN), align_up(value_width, _CUBE_M_ALIGN)
     operand_bytes = dtype_bytes(precision)
     useful_qk = useful_pv = qk = pv = softmax = update = score = value = 0
     qk_l0a = qk_l0b = pv_l0a = pv_l0b = 0
     split_groups = max_split_tiles = merge_rows = merge_ops = 0
     banks = [_BankTraffic(), _BankTraffic()]
     dequant = entries = partial = qb_tiles = 0
-    dispatched_splits = Counter(request for owner in dispatch.owners for request, _, _ in owner) if dispatch else Counter()
-    for query, request, start, keys in _query_rows(spec, paged):
+    total_real_keys = tq4_dequant_rows = p_ub_l1 = active_query_rows = vec2_state_bytes = 0
+    bank_groups = 1 if is_split_g else groups
+    two_banks = sparse_flash or mixed or is_smla
+    a3_int8_swa_eligible = (
+        abi == "cann_mixed_quant_sparse_flash_mla" and not arch35
+        and _dtype(spec.kv_dtype) == "int8" and not paged.cmp_bank_tokens
+        and heads in _ARCH22_SWA_FUSION_HEADS
+    )
+    seq_q_counts = tuple(q for q, _ in spec.sequences) if spec.sequences else (spec.query_tokens,)
+    for query, request, start, keys, raw_end in _query_rows(spec, paged):
         # Separate banks do not share their tail tile. Both update the same online state.
-        two_banks = sparse_flash or mixed
-        original = min(keys, paged.ori_bank_tokens) if two_banks and paged.ori_bank_tokens else keys
-        compressed = min(keys - original, paged.cmp_bank_tokens) if two_banks else 0
-        if two_banks and paged.cmp_bank_tokens and not paged.ori_bank_tokens:
+        if two_banks and is_tq4_v4 and not paged.ori_bank_tokens and not paged.cmp_bank_tokens and paged.cmp_ratio > 1:
+            if paged.selected_tokens.present and raw_end > paged.selected_tokens.value:
+                original = raw_end - paged.selected_tokens.value
+                compressed = paged.selected_tokens.value
+            else:
+                original = min(keys, paged.page_size)
+                compressed = max(0, keys - original)
+        elif two_banks and paged.ori_bank_tokens and paged.cmp_bank_tokens:
+            original = min(raw_end, paged.ori_bank_tokens)
+            cmp_cap = min(paged.cmp_bank_tokens, paged.selected_tokens.value) if paged.selected_tokens.present else paged.cmp_bank_tokens
+            compressed = min(max(0, raw_end - original), cmp_cap)
+        elif two_banks and paged.cmp_bank_tokens and not paged.ori_bank_tokens:
             original, compressed = 0, min(keys, paged.cmp_bank_tokens)
+        elif two_banks and paged.ori_bank_tokens:
+            original = min(keys, paged.ori_bank_tokens)
+            compressed = raw_end // paged.cmp_ratio if paged.cmp_ratio > 1 else 0
+        else:
+            original, compressed = keys, 0
         original_slots, compressed_slots = original, compressed
         valid = original + compressed
         selections = paged.selection_lists[query] if paged.selection_lists else ()
@@ -563,13 +810,16 @@ def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaPar
             tiles = (max(2, _div_up(original, key_tile)) if original else 0) + _div_up(compressed, key_tile)
         if not tiles:
             continue
+        active_query_rows += 1
         qb_tiles += tiles * groups
         real_tiles = _div_up(original, key_tile) + _div_up(compressed, key_tile)
-        splits = dispatched_splits.get(request, max(1, min(real_tiles, paged.kv_splits)))
+        # ERR-2: QSFA/V2/Vllm never splits S2 on A3 or A5.
+        splits = 1 if is_qsfa else dispatched_splits.get(request, max(1, min(real_tiles, paged.kv_splits)))
         split_groups += splits * groups
         max_split_tiles = max(max_split_tiles, _div_up(tiles, splits))
-        padded_keys = tiles * key_tile if sparse_flash or mixed else align_up(original, 16) + align_up(compressed, 16)
+        padded_keys = tiles * key_tile if sparse_flash or mixed else align_up(original, _CUBE_M_ALIGN) + align_up(compressed, _CUBE_M_ALIGN)
         real_keys = original + compressed
+        total_real_keys += real_keys
         useful_qk += 2 * heads * real_keys * qk_width
         useful_pv += 2 * heads * real_keys * value_width
         qk += 2 * issued_heads * padded_keys * qk_columns
@@ -586,8 +836,12 @@ def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaPar
             # Earlier copies depend on observed changes in the softmax maximum.
             value += issued_heads * value_columns * _FP32_BYTES * splits
         else:
-            score += align_up(heads, 2) * align_up(padded_keys, 16) * 4
-            value += align_up(heads, 2) * align_up(value_width, 16) * 4 * tiles
+            score += align_up(heads, 2) * align_up(padded_keys, _CUBE_M_ALIGN) * _FP32_BYTES
+            value += align_up(heads, 2) * align_up(value_width, _CUBE_M_ALIGN) * _FP32_BYTES * tiles
+        if arch35 and (is_qsfa or mixed or is_smla):
+            p_ub_l1 += ceil(issued_heads * padded_keys * operand_bytes)
+        if not arch35 and (is_qsfa or mixed or is_smla) and tiles > 1:
+            vec2_state_bytes += heads * value_width * _FP32_BYTES * (tiles - 1)
         if sparse_flash:
             softmax += heads * (5 * padded_keys + 4 * tiles)
         else:
@@ -600,20 +854,36 @@ def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaPar
             merge_rows += heads
             # Per join: max, two differences and exps, weighted sum and weighted output.
             merge_ops += heads * (splits - 1) * (_SPLIT_MERGE_LSE_OPS + _SPLIT_MERGE_VALUE_OPS * value_width)
-        entries += real_keys if selections or spec.variant == "dsa_sparse_mla" or abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS else 0
-        for bank, (count, width, offset, slots) in enumerate((
-            (original, cache.primary, 0, original_slots),
-            (compressed, cache.secondary, original_slots, compressed_slots),
+        if selections or spec.variant == "dsa_sparse_mla" or abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS or is_qsfa:
+            entries += real_keys
+        elif (mixed or is_smla) and compressed and (paged.selected_tokens.present or paged.cmp_ratio < _CFA_UNINDEXED_MIN_RATIO):
+            entries += compressed
+        req_q_count = seq_q_counts[request] if request < len(seq_q_counts) else 1
+        swa_fusion_div = (
+            min(req_q_count, _ARCH22_SWA_FUSION_M_WAVE // heads)
+            if a3_int8_swa_eligible and not compressed and req_q_count > 1 else 1
+        )
+        for bank, (count, width, dq_width, offset, slots) in enumerate((
+            (original, cache.primary, cache.primary_dequant_width, 0, original_slots),
+            (compressed, cache.secondary, cache.secondary_dequant_width, original_slots, compressed_slots),
         )):
             if not count:
                 continue
+            random_gather = (
+                bool(selections) or is_qsfa or abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS
+                or (bank == 1 and (mixed or is_smla) and (
+                    paged.selected_tokens.present or paged.cmp_ratio < _CFA_UNINDEXED_MIN_RATIO or is_tq4_v4
+                ))
+            )
             if selections:
                 row_logical, row_aligned, row_hits = _selection_traffic(
                     selections[offset:offset + slots], width, sector, sparse_flash)
-            elif abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS:
+                row_dram = max(row_aligned - row_hits, (row_logical // width) * align_up(width, burst)) if width else 0
+            elif random_gather:
                 row_logical = count * width
                 row_aligned = count * align_up(width, sector)
                 row_hits = 0
+                row_dram = count * align_up(width, max(sector, burst))
             else:
                 row_hits = 0
                 stride = align_up(paged.page_size * width, lcm(cache.packed_page_alignment, width))
@@ -621,21 +891,41 @@ def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaPar
                          paged.block_table[request] if paged.block_table else ())
                 begin = start if not two_banks else (start // paged.cmp_ratio if bank else start)
                 row_logical, row_aligned = _page_traffic(begin, count, width, paged.page_size, stride, sector, table)
+                if swa_fusion_div > 1:
+                    row_logical = _div_up(row_logical, swa_fusion_div)
+                    row_aligned = align_up(_div_up(row_aligned, swa_fusion_div), sector)
+                row_dram = row_aligned
             previous = banks[bank]
-            banks[bank] = _BankTraffic(previous.logical + row_logical * groups,
-                                       previous.aligned + row_aligned * groups, previous.hits + row_hits * groups)
-            dequant += row_logical // width * cache.dequant_width * groups
+            banks[bank] = _BankTraffic(
+                previous.logical + row_logical * bank_groups,
+                previous.aligned + row_aligned * bank_groups,
+                previous.hits + row_hits * bank_groups,
+                previous.dram_service + row_dram * bank_groups,
+            )
+            if width and dq_width:
+                rows_dq = (row_logical // width) * bank_groups
+                if is_tq4:
+                    # ERR-3: zero inverse Hadamard rotation in attention; 256-entry LUT Gather + FP16 scale mul.
+                    dequant += rows_dq * dq_width * _TQ4_DEQUANT_OPS_PER_ELEM
+                    tq4_dequant_rows += rows_dq
+                else:
+                    dequant += rows_dq * dq_width
     return _Work(useful_qk, useful_pv, qk, pv, softmax, update,
                  ceil(qk_l0a * operand_bytes), ceil(qk_l0b * operand_bytes),
                  ceil(pv_l0a * operand_bytes), ceil(pv_l0b * operand_bytes),
                  score, value, tuple(banks), dequant, entries, partial, qb_tiles,
-                 split_groups, max_split_tiles, merge_rows, merge_ops)
+                 split_groups, max_split_tiles, merge_rows, merge_ops,
+                 total_real_keys, tq4_dequant_rows, p_ub_l1, active_query_rows,
+                 vec2_state_bytes, key_tile, is_split_g, qk_width, value_width)
 
 
 def _traffic(die: int, direction: Literal["read", "write"], logical: int, aligned: int, sector: int,
-             pipe: PipeName, *, hits: int = 0, operand_port: Slot[PortName] = EMPTY_SLOT) -> DirectionalHbmAccess:
-    return DirectionalHbmAccess(die, direction, logical, aligned, hits, aligned - hits, sector, aligned - hits, pipe,
-                                operand_port=operand_port)
+             pipe: PipeName, *, hits: int = 0, operand_port: Slot[PortName] = EMPTY_SLOT,
+             dram_service_bytes: int | None = None, l2_bypass: bool = False) -> DirectionalHbmAccess:
+    miss = aligned - hits
+    dram = float(miss if dram_service_bytes is None else max(miss, dram_service_bytes))
+    return DirectionalHbmAccess(die, direction, logical, aligned, hits, miss, sector, dram, pipe,
+                                l2_bypass=l2_bypass, operand_port=operand_port)
 
 
 def mla_operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[PortName]:
@@ -707,10 +997,10 @@ def _stage_work(stages: tuple[LeafStageSpec, ...]) -> ResourceWorkTerms:
         mte1_bytes=sum(stage.work.mte1_bytes for stage in stages),
         mte2_aic_bytes=sum(a.aligned_bytes for a in access if a.copy_pipe == "mte2_aic"),
         mte2_aiv_bytes=sum(a.aligned_bytes for a in access if a.copy_pipe == "mte2_aiv"),
-        mte3_bytes=sum(a.aligned_bytes for a in access if a.copy_pipe == "mte3"),
+        mte3_bytes=sum(stage.work.mte3_bytes for stage in stages) + sum(a.aligned_bytes for a in access if a.copy_pipe == "mte3"),
         fixpipe_bytes=sum(stage.work.fixpipe_bytes for stage in stages),
-        hbm_read_bytes=sum(a.miss_bytes for a in access if a.direction == "read"),
-        hbm_write_bytes=sum(a.miss_bytes for a in access if a.direction == "write"),
+        hbm_read_bytes=sum(a.dram_service_bytes for a in access if a.direction == "read"),
+        hbm_write_bytes=sum(a.dram_service_bytes for a in access if a.direction == "write"),
         l2_bytes=sum(a.hit_bytes for a in access),
     )
 
@@ -749,8 +1039,9 @@ def tile_stage_share(stage: LeafStageSpec, tiles: int, *, tail: bool) -> LeafSta
         aligned = hits + misses
         if aligned:
             padding = access.aligned_bytes - access.logical_bytes if tail else 0
+            dram = access.dram_service_bytes * misses / access.miss_bytes if access.miss_bytes else 0.0
             accesses.append(replace(access, logical_bytes=aligned - padding, aligned_bytes=aligned,
-                                    hit_bytes=hits, miss_bytes=misses, dram_service_bytes=misses))
+                                    hit_bytes=hits, miss_bytes=misses, dram_service_bytes=dram))
     work = stage.work
     return replace(stage, hbm_accesses=tuple(accesses), latency_ms=stage.latency_ms / tiles,
                    work=ResourceWorkTerms(
@@ -758,25 +1049,34 @@ def tile_stage_share(stage: LeafStageSpec, tiles: int, *, tail: bool) -> LeafSta
                        aiv_ops_by_dtype=tuple((dtype, share(amount)) for dtype, amount in work.aiv_ops_by_dtype),
                        mte1_bytes=share(work.mte1_bytes), mte3_bytes=share(work.mte3_bytes),
                        fixpipe_bytes=share(work.fixpipe_bytes),
-                       hbm_read_bytes=sum(a.miss_bytes for a in accesses if a.direction == "read"),
-                       hbm_write_bytes=sum(a.miss_bytes for a in accesses if a.direction == "write")))
+                       hbm_read_bytes=sum(a.dram_service_bytes for a in accesses if a.direction == "read"),
+                       hbm_write_bytes=sum(a.dram_service_bytes for a in accesses if a.direction == "write")))
 
 
-def _flash_pipeline(stages: tuple[LeafStageSpec, ...], depth: int, input_accesses: int, *, sparse: bool) -> tuple[TileWaveSpec, ...]:
-    fetch, *publish_kv, qk, softmax, pv, update, commit = stages
+def _flash_pipeline(
+    body_stages: tuple[LeafStageSpec, ...],
+    epilogue_stages: tuple[LeafStageSpec, ...],
+    depth: int,
+    input_accesses: int,
+    *,
+    sparse: bool,
+) -> tuple[TileWaveSpec, ...]:
+    fetch = body_stages[0]
     inputs = replace(fetch, stage_id="inputs", work=ResourceWorkTerms(), hbm_accesses=fetch.hbm_accesses[:input_accesses])
-    fetch = replace(fetch, hbm_accesses=fetch.hbm_accesses[input_accesses:])
+    fetch_kv = replace(fetch, hbm_accesses=fetch.hbm_accesses[input_accesses:])
+    body: tuple[LeafStageSpec, ...]
     drain: tuple[LeafStageSpec, ...]
     if sparse:
         # The sparse kernel keeps the accumulator in L0C and publishes its
         # unconditional PV result at the end of the selection.
+        pv, update = body_stages[-2], body_stages[-1]
         publish = replace(pv, stage_id="pv_publish", work=ResourceWorkTerms(fixpipe_bytes=pv.work.fixpipe_bytes))
-        pv = replace(pv, work=replace(pv.work, fixpipe_bytes=0))
-        body = (fetch, *publish_kv, qk, softmax, pv)
-        drain = (publish, update, commit)
+        pv_body = replace(pv, work=replace(pv.work, fixpipe_bytes=0))
+        body = (fetch_kv, *body_stages[1:-2], pv_body)
+        drain = (publish, update, *epilogue_stages)
     else:
-        body = (fetch, qk, softmax, pv, update)
-        drain = (commit,)
+        body = (fetch_kv, *body_stages[1:])
+        drain = epilogue_stages
     edges = tuple(SyncEdge(src.stage_id, dst.stage_id) for src, dst in pairwise(body))
     # The AIC issues QK ahead of the previous PV. Each AIV advances the online
     # state in order, while the next KV tile can refill a separate L1 slot.
@@ -818,9 +1118,13 @@ class PagedMlaPhysics:
         ):
             raise ValueError("paged_mla_sparse_attention_requires_float_selection_geometry")
         arch35 = uses_arch35_mla_datapath(hw)
-        if abi in _SPARSE_FLASH | _DENSE_FLASH | _MIXED_SPARSE and not arch35:
+        a3_mqsmla_supported = (
+            abi == "cann_mixed_quant_sparse_flash_mla"
+            and (spec.fa_quant_mode == "turboquant_v4" or _dtype(spec.kv_dtype) == "int8")
+        )
+        if abi in _SPARSE_FLASH | _DENSE_FLASH | _MIXED_SPARSE and not a3_mqsmla_supported and not arch35:
             raise ValueError(f"paged_mla_a5_implementation_required:{abi}")
-        if abi in _SPARSE_FLASH and (mla.kv_lora_rank != 512 or spec.num_kv_heads != 1):
+        if abi in _SPARSE_FLASH and (mla.kv_lora_rank != _MLA_LATENT_HEAD_DIM or spec.num_kv_heads != 1):
             raise ValueError("flash_mla_sparse_geometry_unsupported")
         if abi == _SPARSE_PREFILL and _dtype(spec.kv_dtype) not in {"bf16", "fp16"}:
             raise ValueError("flash_mla_sparse_prefill_requires_16bit_kv")
@@ -831,6 +1135,7 @@ class PagedMlaPhysics:
         peak = hw.native_cube_peak_tflops(precision)
         cache = _cache_rows(spec, mla, op)
         sector = arch.l2_sector_bytes
+        burst = arch.hbm_burst_granule_bytes
         stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
         aics = stream.aic_core_partition or tuple(range(arch.aic_count))
         aivs = stream.aiv_core_partition or tuple(range(arch.aiv_count))
@@ -839,10 +1144,15 @@ class PagedMlaPhysics:
         if abi == "paged_mla_attention" and paged.source_split_core and spec.phase == "decode" and spec.sequences:
             contexts = tuple(kv - q for q, kv in spec.sequences)
             dispatch = Dispatch.parse(source_dispatch(contexts, spec.num_q_heads, pairs), contexts, spec.num_q_heads)
-        work = _measure(spec, paged, mla, cache, abi, sector, precision, dispatch, arch35=arch35)
+        work = _measure(spec, paged, mla, cache, abi, sector, precision, dispatch, arch35=arch35, burst=burst)
         die = op.occurrence_key[2]
+        is_qsfa = abi in _QSFA_ABIS
+        mixed = abi in _MIXED_SPARSE
+        is_smla = abi == "sparse_flash_mla"
+        stock_flash = abi in _DENSE_FLASH
+        is_tq4_v4 = spec.fa_quant_mode == "turboquant_v4" or spec.kv_layout == "TURBOQUANT_V4"
         heads = spec.query_tokens * spec.num_q_heads if work.qb_tiles else 0
-        q_width = 512 if abi in _SPARSE_FLASH else mla.kv_lora_rank + mla.qk_rope_head_dim
+        q_width = work.qk_width
         q_bytes = ceil(heads * q_width * dtype_bytes(precision))
         query_port = next((port for port in op.input_ports if port.port_name in {"q", "query", "query_nope", "q_nope"}), None)
         query_rope = next((port for port in op.input_ports if port.port_name in {"query_rope", "q_rope", "q_pe"}), None)
@@ -851,7 +1161,7 @@ class PagedMlaPhysics:
             query_parts = (() if query_port.onchip_ub_resident else
                            ((query_port.physical_bytes + query_port.scale_bytes, Slot.of(PortName(query_port.port_name))),))
         # Stock FlashMLA folds RoPE into Q and sparse FlashMLA prices latent Q.
-        if query_rope is not None and abi not in _DENSE_FLASH | _SPARSE_FLASH:
+        if query_rope is not None and abi not in _DENSE_FLASH | _SPARSE_MLA_512_ABIS:
             if query_port is None:
                 rope_bytes = ceil(heads * mla.qk_rope_head_dim * dtype_bytes(precision))
                 query_parts = ((q_bytes - rope_bytes, EMPTY_SLOT),)
@@ -861,7 +1171,7 @@ class PagedMlaPhysics:
         index_ports = tuple(port for port in op.input_ports if port.port_name in _INDEX_PORTS)
         index_parts: tuple[tuple[int, Slot[PortName]], ...] = (
             tuple((_index_bytes(port, hw), Slot.of(PortName(port.port_name))) for port in index_ports
-                  if not port.onchip_ub_resident) if index_ports else ((4 * work.gather_entries, EMPTY_SLOT),)
+                  if not port.onchip_ub_resident) if index_ports else ((_PAGE_INDEX_BYTES * work.gather_entries, EMPTY_SLOT),)
         )
         table_parts: OperandParts = ()
         if heads:
@@ -888,10 +1198,19 @@ class PagedMlaPhysics:
             if op.output_ports else ((output, EMPTY_SLOT),)
         )
         partial = work.partial_bytes
-        used_aics = len(dispatch.owners) if dispatch else max(1, min(work.split_groups, pairs))
+        if dispatch:
+            used_aics = len(dispatch.owners)
+        elif is_qsfa:
+            # ERR-2: QSFA/V2/Vllm never splits S2; A3 uses min(T_q, aic) and
+            # A5 doubles active AICs to min(2*T_q, 32) only when G > 64 (IS_SPLIT_G).
+            g_mult = _SPLIT_G_PAIR_SIZE if work.is_split_g else 1
+            used_aics = max(1, min(work.active_query_rows * g_mult, pairs))
+        else:
+            used_aics = max(1, min(work.split_groups, pairs))
         active_aics = aics[:used_aics]
         active_aivs = aivs[:2 * len(active_aics)]
-        cube_placement = tuple(PipePlacement(pipe, active_aics) for pipe in ("aic", "mte1", "fixpipe"))
+        cube_pipes: tuple[PipeName, ...] = ("aic", "mte1", "fixpipe")
+        cube_placement = tuple(PipePlacement(pipe, active_aics) for pipe in cube_pipes)
         vector_placement = (PipePlacement("aiv", active_aivs),)
         gather_pipe: PipeName = "mte2_aiv" if work.gather_entries or cache.dequant_width or abi in _SPARSE_FLASH else "mte2_aic"
         hbm_rate = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s")
@@ -902,20 +1221,35 @@ class PagedMlaPhysics:
         copy_kind = "aiv" if gather_pipe == "mte2_aiv" else "aic"
         copy_rate = hw.primitive_band("P01_datacopy", f"mte2_{copy_kind}_hit_bytes_per_s_per_core")
         copy_bps = copy_rate.value_or(0.0) * len(owners)
-        if abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS and work.gather_entries:
-            random_gather = hw.gather_cold_bw(cache.primary)
+        if work.gather_entries and (abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS or is_qsfa or mixed or is_smla):
+            gather_row = cache.secondary if is_tq4_v4 and work.banks[1].logical else cache.primary
+            random_gather = hw.gather_cold_bw(gather_row)
             if random_gather.found:
                 gather_bps = random_gather.value * len(owners) / arch.aiv_count
                 copy_bps = min(copy_bps, gather_bps) if copy_bps else gather_bps
         if copy_bps:
             caps += (PipeCapTerm(gather_pipe, copy_bps / 1_000, rate_scope="chip_total"),)
         local_flash = abi in _SPARSE_FLASH | _DENSE_FLASH
-        handoff_metric = "mode4_intra_block_ns" if local_flash else "mode2_paired_ns"
-        paired_ns = hw.primitive_band("P13_crosscore_sync", handoff_metric).value_or(0.0)
+        use_mode4 = arch35 and (local_flash or is_qsfa or mixed or is_smla)
+        mode4_band = hw.primitive_band("P13_crosscore_sync", "mode4_intra_block_ns") if use_mode4 else None
+        if mode4_band is not None and mode4_band.found:
+            paired_ns = mode4_band.value
+        else:
+            paired_ns = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0)
+        mode0_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
         handoff_waves = max(_div_up(work.qb_tiles, len(active_aics)), work.max_split_tiles)
         if dispatch:
             handoff_waves = max(sum(tiles for _, _, tiles in owner) for owner in dispatch.owners)
-        handoff = paired_ns * handoff_waves / 1e6
+        handoff = paired_ns * handoff_waves / _NS_PER_MS
+        tq4_barrier_ms = 0.0
+        if work.tq4_dequant_rows:
+            pipe_v_ns = hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns").value_or(0.0)
+            tq4_batches = _div_up(work.tq4_dequant_rows, _TQ4_DEQUANT_BATCH_ROWS)
+            tq4_per_aiv = _div_up(tq4_batches, len(active_aivs))
+            tq4_barrier_ms = tq4_per_aiv * _TQ4_PIPE_V_BARRIERS_PER_BATCH * pipe_v_ns / _NS_PER_MS
+        sequences = spec.sequences or ((spec.query_tokens, paged.selected_tokens.value_or(0)),)
+        max_s1 = max((q for q, _ in sequences), default=spec.query_tokens)
+        l2_cache_off = stock_flash and (spec.num_q_heads * max_s1 <= _ARCH35_FLASH_MLA_L2_OFF_M_LIMIT)
         inputs = contiguous_mla_traffic(
             die, "read", (*query_parts, *index_parts, *table_parts, *scale_parts, (auxiliary, EMPTY_SLOT)),
             sector, "mte2_aic",
@@ -927,73 +1261,214 @@ class PagedMlaPhysics:
                 mla_operand_port(op.input_ports, "cmp_kv"),
             )
             reads += tuple(
-                _traffic(die, "read", bank.logical, bank.aligned, sector, gather_pipe, hits=bank.hits, operand_port=port)
+                _traffic(
+                    die, "read", bank.logical, bank.aligned, sector, gather_pipe,
+                    hits=bank.hits, operand_port=port,
+                    dram_service_bytes=bank.dram_service or None, l2_bypass=l2_cache_off,
+                )
                 for bank, port in zip(work.banks, bank_ports, strict=True) if bank.logical
             )
-        stages: tuple[LeafStageSpec, ...] = (
-            LeafStageSpec("fetch", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.dequant_ops),)),
-                          caps=caps, placement=(*vector_placement, PipePlacement(gather_pipe, owners)),
-                          hbm_accesses=reads),
-            LeafStageSpec("qk", ResourceWorkTerms(aic_flops=((precision, work.qk),),
-                                                   mte1_bytes=work.qk_l0a + work.qk_l0b,
-                                                   fixpipe_bytes=work.score_fixpipe),
-                          caps=_matrix_caps(hw, work.qk_l0a, work.qk_l0b, len(active_aics)),
-                          placement=cube_placement),
-            LeafStageSpec("softmax", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.softmax),)),
-                          latency_ms=handoff, placement=vector_placement),
-            LeafStageSpec("pv", ResourceWorkTerms(aic_flops=((precision, work.pv),),
-                                                   mte1_bytes=work.pv_l0a + work.pv_l0b,
-                                                   fixpipe_bytes=work.value_fixpipe),
-                          caps=_matrix_caps(hw, work.pv_l0a, work.pv_l0b, len(active_aics)),
-                          placement=cube_placement),
-            LeafStageSpec("update", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.update),)),
-                          latency_ms=paired_ns / 1e6 if abi in _SPARSE_FLASH else handoff,
-                          placement=vector_placement),
+        fetch_stage = LeafStageSpec(
+            "fetch", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.dequant_ops),)),
+            caps=caps, placement=(*vector_placement, PipePlacement(gather_pipe, owners)),
+            hbm_accesses=reads, latency_ms=tq4_barrier_ms,
         )
-        if abi in _SPARSE_FLASH or (
-            arch35 and work.gather_entries and (abi == "sparse_flash_mla" or abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS)
-        ):
-            # The vector gather publishes a BF16/NZ tile to L1 (FlashMLA)
-            # or a GM mailbox that Cube copies to L1 (CANN sparse MLA).
+        qk_stage = LeafStageSpec(
+            "qk", ResourceWorkTerms(aic_flops=((precision, work.qk),),
+                                    mte1_bytes=work.qk_l0a + work.qk_l0b,
+                                    fixpipe_bytes=work.score_fixpipe),
+            caps=_matrix_caps(hw, work.qk_l0a, work.qk_l0b, len(active_aics)),
+            placement=cube_placement,
+        )
+        softmax_stage = LeafStageSpec(
+            "softmax", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.softmax),)),
+            latency_ms=handoff, placement=vector_placement, stage_role=StageRole.PAIRED_VECTOR,
+        )
+        pv_stage = LeafStageSpec(
+            "pv", ResourceWorkTerms(aic_flops=((precision, work.pv),),
+                                    mte1_bytes=work.pv_l0a + work.pv_l0b,
+                                    fixpipe_bytes=work.value_fixpipe),
+            caps=_matrix_caps(hw, work.pv_l0a, work.pv_l0b, len(active_aics)),
+            placement=cube_placement,
+        )
+        update_stage = LeafStageSpec(
+            "update", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.update),)),
+            latency_ms=paired_ns / _NS_PER_MS if abi in _SPARSE_FLASH else handoff,
+            placement=vector_placement, stage_role=StageRole.PAIRED_VECTOR,
+        )
+        publish_kv_stages: tuple[LeafStageSpec, ...] = ()
+        publish_p_stages: tuple[LeafStageSpec, ...] = ()
+        workspace_extra_bytes = 0
+        effective_l2 = arch.l2_bytes * arch.l2_effective_fraction
+        inputs_live = sum(bank.aligned for bank in work.banks) + q_bytes
+        elem_int = ceil(dtype_bytes(precision))
+        kv_pub_bytes = ceil(work.total_real_keys * work.qk_width * dtype_bytes(precision))
+        if abi in _SPARSE_FLASH:
             payload = ceil(work.qk_l0b * dtype_bytes("bf16") / dtype_bytes(precision))
-            if abi in _SPARSE_FLASH:
-                publication = LeafStageSpec(
-                    "publish_kv", ResourceWorkTerms(mte3_bytes=payload),
-                    placement=(PipePlacement("mte3", active_aivs),), latency_ms=handoff,
+            publish_kv_stages = (LeafStageSpec(
+                "publish_kv", ResourceWorkTerms(mte3_bytes=payload),
+                placement=(PipePlacement("mte3", active_aivs),), latency_ms=handoff,
+            ),)
+        elif arch35 and is_qsfa:
+            if work.is_split_g and kv_pub_bytes:
+                # A5 QSFA IS_SPLIT_G (G>64): V0 writes 1x to v0ResGmBuffers (1,152 B/tok)
+                # and both split-G AICs read it (2,304 B/tok = 3,456 B/tok total) with mode0 sync.
+                v0_write = kv_pub_bytes
+                v0_read = _SPLIT_G_PAIR_SIZE * kv_pub_bytes
+                w_aligned, r_aligned = align_up(v0_write, sector), align_up(v0_read, sector)
+                v0_per_pair = _CANN_SPARSE_KV_WORKSPACE_SLOTS * work.key_tile * work.qk_width * elem_int
+                workspace_extra_bytes = v0_per_pair * max(1, len(aics) // _SPLIT_G_PAIR_SIZE)
+                v0_active = v0_per_pair * max(1, len(active_aics) // _SPLIT_G_PAIR_SIZE)
+                v0_resident = bool(hw.l2_service_bytes_per_s) and (v0_active + inputs_live <= effective_l2)
+                mode0_ms = handoff_waves * mode0_ns / _NS_PER_MS
+                fetch_stage = replace(
+                    fetch_stage,
+                    placement=(*fetch_stage.placement, PipePlacement("mte3", active_aivs)),
+                    hbm_accesses=(*fetch_stage.hbm_accesses, _traffic(
+                        die, "write", v0_write, w_aligned, sector, "mte3",
+                        hits=w_aligned if v0_resident else 0,
+                    )),
+                    latency_ms=fetch_stage.latency_ms + mode0_ms,
                 )
-                stages = (stages[0], publication, *stages[1:])
-            else:
-                aligned = align_up(payload, sector)
-                # The producer/consumer mailbox is reused across S2 tasks.
-                # Size its live footprint by the rotating KV buffers.
-                live = align_up(_div_up(payload, handoff_waves), sector) * _CANN_SPARSE_KV_WORKSPACE_SLOTS
-                hits = aligned if hw.l2_service_bytes_per_s and live <= arch.l2_bytes * arch.l2_effective_fraction else 0
-                fetch, qk, *rest = stages
-                # Vec0 ping-pongs GM->UB and UB->GM across 16-row chunks.
-                fetch = replace(fetch, placement=(*fetch.placement, PipePlacement("mte3", active_aivs)),
-                                hbm_accesses=(*fetch.hbm_accesses, _traffic(
-                                    die, "write", payload, aligned, sector, "mte3", hits=hits)),
-                                latency_ms=handoff)
-                qk = replace(qk, hbm_accesses=(_traffic(
-                    die, "read", payload, aligned, sector, "mte2_aic", hits=hits),),
-                    placement=(*qk.placement, PipePlacement("mte2_aic", active_aics)))
-                stages = (fetch, qk, *rest)
+                qk_stage = replace(
+                    qk_stage,
+                    hbm_accesses=(_traffic(
+                        die, "read", v0_read, r_aligned, sector, "mte2_aic",
+                        hits=r_aligned if v0_resident else 0,
+                    ),),
+                    placement=(*qk_stage.placement, PipePlacement("mte2_aic", active_aics)),
+                )
+            elif kv_pub_bytes:
+                # A5 QSFA G<=64 publishes dequantized KV directly via UB->L1 MTE3.
+                publish_kv_stages = (LeafStageSpec(
+                    "publish_kv", ResourceWorkTerms(mte3_bytes=kv_pub_bytes),
+                    placement=(PipePlacement("mte3", active_aivs),),
+                ),)
+        elif arch35 and (mixed or is_smla or (abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS and work.gather_entries)):
+            if kv_pub_bytes:
+                # A5 MQSMLA / SparseFlashMla / SFA routes V0 through v0ResGmBuffers:
+                # 1x write + 1x read (2,048 B/tok for D=512) or 2x read under IS_SPLIT_G (3,072 B/tok).
+                v0_write = kv_pub_bytes
+                v0_read = (_SPLIT_G_PAIR_SIZE if work.is_split_g else 1) * kv_pub_bytes
+                w_aligned, r_aligned = align_up(v0_write, sector), align_up(v0_read, sector)
+                v0_per_slot = _CANN_SPARSE_KV_WORKSPACE_SLOTS * work.key_tile * work.qk_width * elem_int
+                v0_slots = max(1, len(aics) // _SPLIT_G_PAIR_SIZE) if work.is_split_g else len(aics)
+                v0_active_slots = max(1, len(active_aics) // _SPLIT_G_PAIR_SIZE) if work.is_split_g else len(active_aics)
+                workspace_extra_bytes = v0_per_slot * v0_slots
+                v0_active = v0_per_slot * v0_active_slots
+                v0_resident = bool(hw.l2_service_bytes_per_s) and (v0_active + inputs_live <= effective_l2)
+                v0_sync_ms = handoff_waves * mode0_ns / _NS_PER_MS if work.is_split_g else handoff
+                fetch_stage = replace(
+                    fetch_stage,
+                    placement=(*fetch_stage.placement, PipePlacement("mte3", active_aivs)),
+                    hbm_accesses=(*fetch_stage.hbm_accesses, _traffic(
+                        die, "write", v0_write, w_aligned, sector, "mte3",
+                        hits=w_aligned if v0_resident else 0,
+                    )),
+                    latency_ms=fetch_stage.latency_ms + v0_sync_ms,
+                )
+                qk_stage = replace(
+                    qk_stage,
+                    hbm_accesses=(_traffic(
+                        die, "read", v0_read, r_aligned, sector, "mte2_aic",
+                        hits=r_aligned if v0_resident else 0,
+                    ),),
+                    placement=(*qk_stage.placement, PipePlacement("mte2_aic", active_aics)),
+                )
+        elif not arch35 and (is_qsfa or mixed or is_smla):
+            # Arch22 (A3) has no direct L0C->UB or UB->L1 path: all 5 C<->V buffers
+            # (mm1ResGm, vec1ResGm, mm2ResGm, vec2ResGm, kvMergeGm) stage via GM workspace
+            # (4.0 MiB/AIC = 96 MiB on 24-AIC A3 at G=128) and spill to HBM when exceeding L2.
+            m_align = align_up(spec.num_q_heads, _CUBE_M_ALIGN)
+            dv_align = align_up(work.value_width, _ARCH22_WS_DIM_ALIGN)
+            kv_merge_slots = _ARCH22_MQSMLA_KV_MERGE_SLOTS if mixed else _ARCH22_QSFA_KV_MERGE_SLOTS
+            ws_per_aic = (
+                _ARCH22_WS_PRELOAD_SLOTS * m_align * work.key_tile * (_FP32_BYTES + elem_int)
+                + _ARCH22_WS_PRELOAD_SLOTS * m_align * dv_align * (_FP32_BYTES + _FP32_BYTES)
+                + kv_merge_slots * work.key_tile * work.qk_width * elem_int
+            )
+            workspace_extra_bytes = ws_per_aic * len(aics)
+            ws_active = ws_per_aic * len(active_aics)
+            ws_resident = bool(hw.l2_service_bytes_per_s) and (ws_active + inputs_live <= effective_l2)
+
+            def _ws_access(direction: Literal["read", "write"], size: int, pipe: PipeName) -> DirectionalHbmAccess:
+                aligned = align_up(size, sector)
+                return _traffic(die, direction, size, aligned, sector, pipe, hits=aligned if ws_resident else 0)
+
+            if kv_pub_bytes:
+                fetch_stage = replace(
+                    fetch_stage,
+                    placement=(*fetch_stage.placement, PipePlacement("mte3", active_aivs)),
+                    hbm_accesses=(*fetch_stage.hbm_accesses, _ws_access("write", kv_pub_bytes, "mte3")),
+                )
+                qk_stage = replace(
+                    qk_stage,
+                    hbm_accesses=(*qk_stage.hbm_accesses, _ws_access("read", kv_pub_bytes, "mte2_aic")),
+                    placement=(*qk_stage.placement, PipePlacement("mte2_aic", active_aics)),
+                )
+            if work.score_fixpipe:
+                p_gm_bytes = ceil(work.score_fixpipe * dtype_bytes(precision) / _FP32_BYTES)
+                qk_stage = replace(
+                    qk_stage,
+                    hbm_accesses=(*qk_stage.hbm_accesses, _ws_access("write", work.score_fixpipe, "fixpipe")),
+                )
+                softmax_stage = replace(
+                    softmax_stage,
+                    placement=(
+                        *softmax_stage.placement,
+                        PipePlacement("mte2_aiv", active_aivs),
+                        PipePlacement("mte3", active_aivs),
+                    ),
+                    hbm_accesses=(
+                        _ws_access("read", work.score_fixpipe, "mte2_aiv"),
+                        _ws_access("write", p_gm_bytes, "mte3"),
+                    ),
+                )
+                pv_stage = replace(
+                    pv_stage,
+                    placement=(*pv_stage.placement, PipePlacement("mte2_aic", active_aics)),
+                    hbm_accesses=(*pv_stage.hbm_accesses, _ws_access("read", p_gm_bytes, "mte2_aic")),
+                )
+            if work.value_fixpipe:
+                pv_stage = replace(
+                    pv_stage,
+                    hbm_accesses=(*pv_stage.hbm_accesses, _ws_access("write", work.value_fixpipe, "fixpipe")),
+                )
+                upd_accesses: tuple[DirectionalHbmAccess, ...] = (_ws_access("read", work.value_fixpipe, "mte2_aiv"),)
+                upd_placement: tuple[PipePlacement, ...] = (*update_stage.placement, PipePlacement("mte2_aiv", active_aivs))
+                if work.vec2_state_bytes:
+                    upd_accesses += (
+                        _ws_access("write", work.vec2_state_bytes, "mte3"),
+                        _ws_access("read", work.vec2_state_bytes, "mte2_aiv"),
+                    )
+                    upd_placement += (PipePlacement("mte3", active_aivs),)
+                update_stage = replace(update_stage, placement=upd_placement, hbm_accesses=upd_accesses)
+        if work.p_ub_l1_bytes:
+            publish_p_stages = (LeafStageSpec(
+                "publish_p", ResourceWorkTerms(mte3_bytes=work.p_ub_l1_bytes),
+                placement=(PipePlacement("mte3", active_aivs),),
+            ),)
+        body_stages: tuple[LeafStageSpec, ...] = (
+            fetch_stage, *publish_kv_stages, qk_stage, softmax_stage, *publish_p_stages, pv_stage, update_stage,
+        )
+        epilogue_stages: tuple[LeafStageSpec, ...] = ()
         if partial:
-            barrier_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
+            barrier_count = _ARCH35_FLASH_MLA_FD_SYNCALL_COUNT if stock_flash else 1
             # Atomic reduction revisits the destination; ordinary split-KV uses
             # an intermediate record and launches one vector reduction wave per row cohort.
-            stages += (
+            epilogue_stages += (
                 LeafStageSpec("split_store", hbm_accesses=(
                     _traffic(die, "write", partial, align_up(partial, sector), sector, "mte3"),)),
                 LeafStageSpec("split_merge", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work.merge_ops),)),
-                              latency_ms=(barrier_ns + paired_ns * _div_up(work.merge_rows, len(aivs))) / 1e6,
+                              latency_ms=(barrier_count * mode0_ns + paired_ns * _div_up(work.merge_rows, len(aivs))) / _NS_PER_MS,
                               placement=(PipePlacement("aiv", aivs[:work.merge_rows]),),
                               hbm_accesses=(
                                   _traffic(die, "read", partial, align_up(partial, sector), sector, "mte2_aiv"),)),
             )
-        stages += (LeafStageSpec("commit", hbm_accesses=contiguous_mla_traffic(
+        epilogue_stages += (LeafStageSpec("commit", hbm_accesses=contiguous_mla_traffic(
             die, "write", output_parts, sector, "mte3",
         )),)
+        stages = (*body_stages, *epilogue_stages)
         total = _stage_work(stages)
         mte1_us = total.mte1_bytes * 1e6 / arch.chip_pipe_rate("mte1") if total.mte1_bytes else 0.0
         fixpipe_us = total.fixpipe_bytes * 1e6 / arch.chip_pipe_rate("fixpipe") if total.fixpipe_bytes else 0.0
@@ -1001,7 +1476,7 @@ class PagedMlaPhysics:
                       mte1_us, fixpipe_us)
         read = total.hbm_read_bytes / (1e3 * arch.hbm_read_gbps)
         write = total.hbm_write_bytes / (1e3 * arch.hbm_write_gbps)
-        hbm = max(read + arch.hbm_rw_alpha * write, write + arch.hbm_rw_alpha * read)
+        hbm = hbm_service_time(read, write, arch.hbm_rw_alpha)
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, binding.implementation_id, binding.aclnn_symbol, "MIX",
             op.capture_eligibility.value_or(CaptureEligibility(
@@ -1009,16 +1484,16 @@ class PagedMlaPhysics:
             TheoreticalLowerBound(compute, hbm, 0.0, l_star_us=max(compute, hbm)),
             hw.primitive_binding.manifest_sha256, binding.upstream_source_ref,
         )
-        edges = tuple(SyncEdge(src.stage_id, dst.stage_id, "paired_ffts" if dst.stage_id in {"softmax", "update"}
+        edges = tuple(SyncEdge(src.stage_id, dst.stage_id, "paired_ffts" if dst.stage_role is StageRole.PAIRED_VECTOR
                                else "data") for src, dst in pairwise(stages))
-        waves = (_flash_pipeline(stages, handoff_waves, len(inputs), sparse=abi in _SPARSE_FLASH)
-                 if local_flash and not partial and handoff_waves > 1 else
+        waves = (_flash_pipeline(body_stages, epilogue_stages, handoff_waves, len(inputs), sparse=abi in _SPARSE_FLASH)
+                 if local_flash and handoff_waves > 1 else
                  (TileWaveSpec(0, (0,), (WavePhaseSpec("paged_attention", stages, edges),), slots_depth=2),))
         return LeafExecutionProgram(
             op.occurrence_key, op.family, binding.implementation_id, "periodic_waves", total, lineage, stream,
             emitted_ports=op.output_ports, tile_waves=waves, use_c11_wave_accel=True,
             memory_delta=MemoryFootprintDelta(
-                workspace_peak_bytes=0 if paged.atomic_split_decode else partial,
+                workspace_peak_bytes=(0 if paged.atomic_split_decode else partial) + workspace_extra_bytes,
                 ub_peak_bytes=spec.flash_mla_ub.value.bytes_per_aiv if spec.flash_mla_ub.present else 0,
                 l2_hit_bytes=round(total.l2_bytes), l2_miss_bytes=round(total.total_hbm_bytes),
                 hbm_read_bytes=round(total.hbm_read_bytes), hbm_write_bytes=round(total.hbm_write_bytes),
@@ -1064,66 +1539,33 @@ def check_flash_mla_physical_feasibility(
     if isinstance(available_ub_bytes, bool) or not isinstance(available_ub_bytes, int) or available_ub_bytes < 0:
         raise ModelingError(f"flash_mla_available_ub_invalid:{available_ub_bytes!r}")
 
-    req_ub = required_ub_bytes
-    avail_ub = available_ub_bytes
+    req_ub, avail_ub = required_ub_bytes, available_ub_bytes
     normalized = tuple(str(stage).strip() for stage in release_stages if str(stage).strip())
     valid_slots = not isinstance(score_slots, bool) and isinstance(score_slots, int)
 
+    def _verdict(feasible: bool, reason_code: str, detail: str) -> PhysicalFeasibilityVerdict:
+        return PhysicalFeasibilityVerdict(
+            feasible=feasible, reason_code=reason_code, detail=detail,
+            required_sram_bytes=req_ub, available_sram_bytes=avail_ub,
+        )
+
     if is_flash:
         if not valid_slots or score_slots != FLASH_MLA_REQUIRED_SCORE_SLOTS:
-            return PhysicalFeasibilityVerdict(
-                feasible=False,
-                reason_code="flash_mla_single_score_slot_required",
-                detail=f"score_slots={score_slots}:required={FLASH_MLA_REQUIRED_SCORE_SLOTS}",
-                required_sram_bytes=req_ub,
-                available_sram_bytes=avail_ub,
-            )
+            return _verdict(False, "flash_mla_single_score_slot_required", f"score_slots={score_slots}:required={FLASH_MLA_REQUIRED_SCORE_SLOTS}")
         if not normalized or set(normalized) != {FLASH_MLA_REQUIRED_RELEASE_STAGE}:
-            return PhysicalFeasibilityVerdict(
-                feasible=False,
-                reason_code="flash_mla_single_score_slot_required",
-                detail=f"release_stages={normalized}:required=({FLASH_MLA_REQUIRED_RELEASE_STAGE!r},)",
-                required_sram_bytes=req_ub,
-                available_sram_bytes=avail_ub,
-            )
+            return _verdict(False, "flash_mla_single_score_slot_required", f"release_stages={normalized}:required=({FLASH_MLA_REQUIRED_RELEASE_STAGE!r},)")
     elif (
-        not valid_slots
-        or score_slots != FIA_MLA_REQUIRED_SCORE_SLOTS
-        or len(normalized) != FIA_MLA_REQUIRED_SCORE_SLOTS
-        or set(normalized) != set(FIA_MLA_REQUIRED_RELEASE_STAGES)
+        not valid_slots or score_slots != FIA_MLA_REQUIRED_SCORE_SLOTS
+        or len(normalized) != FIA_MLA_REQUIRED_SCORE_SLOTS or set(normalized) != set(FIA_MLA_REQUIRED_RELEASE_STAGES)
     ):
-        return PhysicalFeasibilityVerdict(
-            feasible=False,
-            reason_code="paged_mla_score_slot_sync_invalid",
-            detail=(
-                f"score_slots={score_slots}:required={FIA_MLA_REQUIRED_SCORE_SLOTS}"
-                f":release_stages={normalized}:required={FIA_MLA_REQUIRED_RELEASE_STAGES}"
-            ),
-            required_sram_bytes=req_ub,
-            available_sram_bytes=avail_ub,
+        return _verdict(
+            False, "paged_mla_score_slot_sync_invalid",
+            f"score_slots={score_slots}:required={FIA_MLA_REQUIRED_SCORE_SLOTS}:release_stages={normalized}:required={FIA_MLA_REQUIRED_RELEASE_STAGES}",
         )
-
     if req_ub > avail_ub:
-        return PhysicalFeasibilityVerdict(
-            feasible=False,
-            reason_code="ub_capacity_overflow",
-            detail=f"required_ub_bytes={req_ub}>available_ub_bytes={avail_ub}",
-            required_sram_bytes=req_ub,
-            available_sram_bytes=avail_ub,
-        )
-
-    reason = (
-        "flash_mla_single_slot_score_release0_verified"
-        if is_flash
-        else "paged_mla_score_slot_sync_verified"
-    )
-    return PhysicalFeasibilityVerdict(
-        feasible=True,
-        reason_code=reason,
-        detail=f"score_slots={score_slots}:ub={req_ub}/{avail_ub}",
-        required_sram_bytes=req_ub,
-        available_sram_bytes=avail_ub,
-    )
+        return _verdict(False, "ub_capacity_overflow", f"required_ub_bytes={req_ub}>available_ub_bytes={avail_ub}")
+    reason = "flash_mla_single_slot_score_release0_verified" if is_flash else "paged_mla_score_slot_sync_verified"
+    return _verdict(True, reason, f"score_slots={score_slots}:ub={req_ub}/{avail_ub}")
 
 
 # Source allocations per owner for the no-mask, no-LSE decode schedules.
@@ -1177,8 +1619,15 @@ def _validate_dense_sync_geometry(
         dispatch.value.validate(contexts, heads)
 
 
+def _paged_mla_geometry(op: LogicalOpNode | PhysicalKernelOp) -> AttentionKernelSpec | None:
+    if isinstance(op, PhysicalKernelOp):
+        return op.spec if isinstance(op.spec, AttentionKernelSpec) else None
+    contract = op.execution.attention.attention_contract
+    return contract.value.geometry if contract.present else None
+
+
 def resolve_paged_mla_sync_contract(
-    op: OpSpec, cores: int | None = None, *,
+    op: LogicalOpNode | PhysicalKernelOp, cores: int | None = None, *,
     arch_id: str | None = None, requested_abi: str | None = None,
     force_flash: bool = False, dispatch: Slot[Dispatch] = EMPTY_SLOT,
     native_query_capacity: Slot[int] = EMPTY_SLOT,
@@ -1189,18 +1638,16 @@ def resolve_paged_mla_sync_contract(
     )
     if native_abi not in SUPPORTED_ABIS:
         raise capability_gap("paged_mla_unsupported_abi", native_abi, "" if arch_id is None else arch_id)
-    contract = op.execution.attention.attention_contract
-    native = contract.value if contract.present else None
+    geometry = _paged_mla_geometry(op)
     dense_flash = native_abi in _FLASH_NATIVE_ABIS
-    if cores is not None and native_abi in _DENSE_SUPPORTED_ABIS and native is not None and native.geometry.paged.present:
+    if cores is not None and native_abi in _DENSE_SUPPORTED_ABIS and geometry is not None and geometry.paged.present:
         _validate_dense_sync_geometry(
-            native.geometry, native.geometry.paged.value, cores, is_flash=dense_flash,
+            geometry, geometry.paged.value, cores, is_flash=dense_flash,
             dispatch=dispatch, native_query_capacity=native_query_capacity,
         )
     is_flash = dense_flash or native_abi in MQS_ABIS
     return PagedMlaSyncContract(
-        native_abi=native_abi,
-        is_flash=is_flash,
+        native_abi=native_abi, is_flash=is_flash,
         score_slots=FLASH_MLA_REQUIRED_SCORE_SLOTS if is_flash else FIA_MLA_REQUIRED_SCORE_SLOTS,
         release_stages=FLASH_MLA_RELEASE_STAGES if is_flash else FIA_MLA_REQUIRED_RELEASE_STAGES,
         ub_bytes=(_FLASH_SYNC_BUFFERS if is_flash else _FIA_SYNC_BUFFERS)["ub"],
@@ -1252,11 +1699,11 @@ def prove_paged_mla_mega_kernel(
         (not whole_region_verified, "paged_mla_whole_region_schedule_unverified"),
     ) if failed)
     return MegaKernelFeasibilityProof(
-        fits and slot_verdict.feasible, *budgets["l1"], *budgets["ub"],
-        not sync.is_flash and slot_verdict.feasible, parallel_safe,
-        f"TP{tp}/DCP{dcp}/PCP{pcp}", expected_cuts if parallel_safe else (), varlen,
+        fits and slot_verdict.feasible, *budgets["l1"], *budgets["ub"], not sync.is_flash and slot_verdict.feasible,
+        parallel_safe, f"TP{tp}/DCP{dcp}/PCP{pcp}", expected_cuts if parallel_safe else (), varlen,
         ("TND", "paged_kv", "chunked_prefill") if varlen else (), 0, reasons, pools,
     )
+
 
 def attention_row_layouts(
     specs: tuple[LeafKernelSpec, ...], views: tuple[RequestView, ...], *,
@@ -1267,43 +1714,38 @@ def attention_row_layouts(
     if not active:
         return ()
     expected = tuple((view.logical_q_len, view.kv_len) for view in active)
-    layouts = set()
+    layouts: set[str] = set()
     for spec in specs:
         if isinstance(spec, RecurrentKernelSpec) and (spec.gdn.present or spec.kda.present):
-            if not spec.lengths or any(length < 0 for length in spec.lengths):
-                return ()
-            if any(view.draft_proposal_tokens or view.previous_state_publication for view in active):
+            if not spec.lengths or any(length < 0 for length in spec.lengths) or any(
+                view.draft_proposal_tokens or view.previous_state_publication for view in active
+            ):
                 return ()
             layouts.add("ordered_recurrent_state")
         if not isinstance(spec, AttentionKernelSpec) or spec.prolog.present:
             continue
         rows = spec.sequences
         if not rows and spec.mla.present and not spec.cp.present and any(
-            tuple((query, prior + query) for query, prior in sequences) == expected
-            for sequences in declared_sequences
+            tuple((query, prior + query) for query, prior in sequences) == expected for sequences in declared_sequences
         ):
             rows = expected
-        if rows != expected and (not spec.cp.present or not rows or not all(0 <= q <= ctx for q, ctx in rows)):
+        if (rows != expected and (not spec.cp.present or not rows or not all(0 <= q <= ctx for q, ctx in rows))) or any(
+            q < 0 or ctx < q for q, ctx in rows
+        ):
             return ()
-        if any(q < 0 or ctx < q for q, ctx in rows):
-            return ()
-        layouts.add(spec.kv_layout)
-        layouts.add("TND")
+        layouts.update((spec.kv_layout, "TND"))
         if spec.paged.present:
             paged = spec.paged.value
             if paged.page_size <= 0 or any(view.prefix_cache_key for view in active):
                 return ()
             if paged.page_counts and (
-                len(paged.page_counts) != len(rows) or any(
-                    count * paged.page_size < ctx for count, (_, ctx) in zip(paged.page_counts, rows, strict=True)
-                )
+                len(paged.page_counts) != len(rows)
+                or any(c * paged.page_size < ctx for c, (_, ctx) in zip(paged.page_counts, rows, strict=True))
             ):
                 return ()
             if paged.block_table and (
-                len(paged.block_table) != len(rows) or any(
-                    sum(page >= 0 for page in pages) * paged.page_size < ctx
-                    for pages, (_, ctx) in zip(paged.block_table, rows, strict=True)
-                )
+                len(paged.block_table) != len(rows)
+                or any(sum(p >= 0 for p in pages) * paged.page_size < ctx for pages, (_, ctx) in zip(paged.block_table, rows, strict=True))
             ):
                 return ()
             layouts.add("paged_kv")

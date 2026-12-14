@@ -27,11 +27,15 @@ from math import ceil
 from types import MappingProxyType
 from typing import Final
 
-from mindie_agent.sim.ir import ResolvedHardwareEnv
+from mindie_agent.sim.ir import PortName, ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
+    DeliveryTerm,
+    DirectionalHbmAccess,
     LeafStageSpec,
     PipeCapTerm,
+    PipePlacement,
+    PipeWorkTerm,
     ResourceWorkTerms,
     SyncEdge,
 )
@@ -42,11 +46,11 @@ from mindie_agent.sim.ir.leaf_specs import (
     MoeRoutingKernelSpec,
     SpecializedVectorAbi,
 )
+from mindie_agent.sim.ir.modeling_contracts import MegaKernelFeasibilityProof
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
-    MC2_MEGAMOE_RING_DEPTH,
     CollectiveKind,
     DirectedPeerFlow,
     Mc2PipelineConfig,
@@ -58,32 +62,46 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     resolve_fabric_route,
     resolve_hccl_executor,
 )
+from mindie_agent.sim.prediction.operators.matrix.dense_leaf import (
+    matrix_aic_pipe_cap,
+    matrix_handoff_ms,
+    matrix_load_cap,
+)
 from mindie_agent.sim.prediction.operators.vector.leaf import (
     CLAMPED_SWIGLU_KIND,
     STEP5_SWIGLU_KIND,
 )
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.datapath import ArchId, DatapathCapabilitySpec, SourceRef
 from mindie_agent.sim.schema.scenario import PhysicalFeasibilityVerdict
 from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
-from mindie_agent.sim.templates.contracts import MegaKernelFeasibilityProof
 
 from .ep_dispatch_combine import (
     COMM_QUANT_MODE_INT8,
     COMM_QUANT_MODE_MX,
-    COMM_QUANT_OPS_PER_ELEMENT,
     FLOAT_ROWS,
     INT8_QUANT_OPS,
     INT32_BYTES,
+    MX32_TILE_ELEMS,
+    MX_GROUP_SIZE,
     aiv_triple_placement,
-    merge_wire_emission,
+    mx32_work,
     port_accesses,
     ports_bytes,
     precision,
     resolve_peer_flows,
     row_bytes,
     row_format,
-    wire_row_geometry,
+    split_wire_emission,
+)
+from .megamoe_waves import (
+    MEGAMOE_L1_TILE_M,
+    MEGAMOE_L1_TILE_N,
+    PACKED_FP4,
+    ExpertWave,
+    split_counts,
+    split_peer_flows,
+    wave_groups,
 )
 
 TARGET_BACKEND: Final[str] = "ascend"
@@ -99,6 +117,21 @@ MEGAMOE_WAVE_A8W4_SOURCE: Final[SourceRef] = SourceRef(
     _OPS_TRANSFORMER_REPO, _OPS_TRANSFORMER_REV,
     "mc2/mega_moe/op_kernel/arch35/mega_moe_wave_a8w4.h",
     "a2c50ede92e849483437b19d3a4b4e9103ef64ab00cad0fce49950ac98003521",
+)
+MEGAMOE_WAVE_A4W4_SOURCE: Final[SourceRef] = SourceRef(
+    _OPS_TRANSFORMER_REPO, _OPS_TRANSFORMER_REV,
+    "mc2/mega_moe/op_kernel/arch35/mega_moe_wave_a4w4.h",
+    "2432a0256f6bbe005d0ef7e910b379e49c53dc9fab34104eb5aabf5e9d179e9c",
+)
+MEGAMOE_GMM_SOURCE: Final[SourceRef] = SourceRef(
+    _OPS_TRANSFORMER_REPO, _OPS_TRANSFORMER_REV,
+    "mc2/mega_moe/op_kernel/arch35_92/common/mega_moe_gmm_common.h",
+    "da90dabcad986d77d7cd4ab64f8ac586c7d610959825f38865b2e845ea460c31",
+)
+MEGAMOE_WAVE_PLAN_SOURCE: Final[SourceRef] = SourceRef(
+    _OPS_TRANSFORMER_REPO, _OPS_TRANSFORMER_REV,
+    "mc2/mega_moe/op_kernel/arch35_92/common/mega_moe_utils.h",
+    "eceebf5b1c7cb1d9618ac5501de679532e851f9c3774e5fd640c1e6abb9ada0e",
 )
 MEGAMOE_GM_LAYOUT_SOURCE: Final[SourceRef] = SourceRef(
     _OPS_TRANSFORMER_REPO, _OPS_TRANSFORMER_REV,
@@ -116,16 +149,16 @@ MEGAMOE_KERNEL_A3_SOURCE: Final[SourceRef] = SourceRef(
     "8f1854240edcbdca721b90c06803c5f62e039eb3922c5bb274e1d9c4943d589a",
 )
 SOURCE_REFS: Final[tuple[SourceRef, ...]] = (
-    MEGAMOE_WAVE_A8W8_SOURCE, MEGAMOE_WAVE_A8W4_SOURCE,
+    MEGAMOE_WAVE_A8W8_SOURCE, MEGAMOE_WAVE_A8W4_SOURCE, MEGAMOE_WAVE_A4W4_SOURCE,
+    MEGAMOE_GMM_SOURCE, MEGAMOE_WAVE_PLAN_SOURCE,
     MEGAMOE_GM_LAYOUT_SOURCE, MEGAMOE_TILING_CALC_SOURCE, MEGAMOE_KERNEL_A3_SOURCE,
 )
 
-MEGAMOE_L1_TILE_M: Final[int] = 256
-MEGAMOE_L1_TILE_N: Final[int] = 256
-MEGAMOE_GMM1_WAVE_GROUP_FACTOR: Final[int] = 4
-MEGAMOE_GMM2_LAG_MIN_TOKENS_A8W8: Final[int] = 4096
-MEGAMOE_GMM2_LAG_MIN_TOKENS_A8W4: Final[int] = 2048
-MEGAMOE_A3_PERMUTE_CHUNK_ROWS: Final[int] = 1024
+MEGAMOE_L0_TILE_K: Final[int] = 128
+# SetWaveWeightL2CacheHint tests the K stride and the paired E8M0 row separately.
+_WAVE_B_K_ALIGNMENT: Final[int] = 256
+_WAVE_SCALE_ROW_ALIGNMENT: Final[int] = 128
+_A3_SINGLE_M_STRIPE: Final[int] = 128
 _FUSED_MC2_QUANTIZED_MODE: Final[int] = 3
 _FUSED_MC2_A3_MAX_EP: Final[int] = 32
 _FUSED_MC2_MAX_EP: Final[int] = 64
@@ -138,11 +171,10 @@ _FUSED_MC2_MAX_INTER: Final[int] = 4096
 _FUSED_MC2_INTER_ALIGN: Final[int] = 128
 _SWIGLU_CORE_OPS_PER_ELEMENT: Final[int] = 5
 _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT: Final[int] = 3
+_OAI_SWIGLU_ALPHA_BETA_EXTRA_OPS: Final[int] = 2
 _BF16_SWIGLU_OPS_PER_ELEMENT: Final[int] = 8
 _BF16_TAIL_BANK_EXPERTS: Final[int] = 2
 _FIXPIPE_FP32_BYTES: Final[int] = 4
-_GATE_UP_FLOP_FACTOR: Final[int] = 4
-_BYTES_PER_GB: Final[int] = 1_000_000_000
 _EXPERT_PROJECTION_COUNT: Final[int] = 2
 _MEGAMOE_MIN_EP_WORLD_SIZE: Final[int] = 2
 _MEGAMOE_SUPPORTED_ARCH_FAMILIES: Final[frozenset[str]] = frozenset({"A3", "A5"})
@@ -175,24 +207,7 @@ class _FusedExpertGeometry:
     routed_prec: ComputePrecision
     shared_rows: int
     shared_prec: ComputePrecision
-    routed_gate_weights: int
-    routed_down_weights: int
-    shared_gate_weights: int
-    shared_down_weights: int
     clamp_extra: int
-    read_caps: tuple[PipeCapTerm, ...]
-    sync_ms: float
-
-
-def _dram_read_caps(hw: ResolvedHardwareEnv) -> tuple[PipeCapTerm, ...]:
-    if not hw.microarch.present:
-        return ()
-    arch = hw.microarch.value
-    dram_rate = next((r for name, r in arch.service_mode_rates_per_s if name == "mte2_aic_dram"), 0.0)
-    if not dram_rate:
-        nominal = arch.hbm_read_gbps * _BYTES_PER_GB
-        dram_rate = min(nominal, hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(nominal))
-    return (PipeCapTerm("hbm_r", dram_rate / MS_PER_SECOND, rate_scope="chip_total"),) if dram_rate > 0.0 else ()
 
 
 def _validate_fused_expert_geometry(
@@ -231,95 +246,166 @@ def _validate_fused_expert_geometry(
     routed_prec = precision(routed_wt[0].dtype if routed_wt else spec.dispatch_dtype)
     shared_rows = round(spec.tokens) if mode == _FUSED_MC2_QUANTIZED_MODE and shared_wt else 0
     shared_prec = precision(shared_wt[0].dtype) if shared_rows else routed_prec
-    routed_g1 = sum(p.physical_bytes + p.scale_bytes for p in routed_wt if p.port_name == "weight1")
-    routed_g2 = sum(p.physical_bytes + p.scale_bytes for p in routed_wt if p.port_name == "weight2")
-    shared_g1 = sum(p.physical_bytes + p.scale_bytes for p in shared_wt if p.port_name == "shared_weight1") if shared_rows else 0
-    shared_g2 = sum(p.physical_bytes + p.scale_bytes for p in shared_wt if p.port_name == "shared_weight2") if shared_rows else 0
-    clamp = (
-        _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT
-        if (op.semantics.present and isinstance(op.semantics.value, NormPointwiseSemantics)
-            and op.semantics.value.activation.clamp_limit.value_or(0.0) > 0.0)
-        or op.logical_attrs.activation_kind.text_or("") == "swiglu_clamped"
-        else 0
-    )
-    sync_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / NS_PER_MS
-    return _FusedExpertGeometry(
-        rows, width, inter, routed_prec, shared_rows, shared_prec,
-        routed_g1, routed_g2, shared_g1, shared_g2, clamp, _dram_read_caps(hw), sync_ms,
-    )
+    act_kind = op.logical_attrs.activation_kind.text_or("")
+    if op.semantics.present and isinstance(op.semantics.value, NormPointwiseSemantics):
+        act = op.semantics.value.activation
+        clamp = (
+            (_CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT if act.clamp_limit.value_or(0.0) > 0.0 else 0)
+            + int(act.alpha != 1.0)
+            + int(act.beta != 0.0)
+        )
+    elif act_kind == "swigluoai":
+        clamp = _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT + _OAI_SWIGLU_ALPHA_BETA_EXTRA_OPS
+    elif act_kind == "swiglu_clamped":
+        clamp = _CLAMPED_SWIGLU_EXTRA_OPS_PER_ELEMENT
+    else:
+        clamp = 0
+    return _FusedExpertGeometry(rows, width, inter, routed_prec, shared_rows, shared_prec, clamp)
 
 
-def _expert_stages(
-    op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, hw: ResolvedHardwareEnv,
-) -> tuple[LeafStageSpec, LeafStageSpec, LeafStageSpec]:
-    """Build aggregate (gate_up, swiglu, down) expert stages for work-conservation checks."""
-    geo = _validate_fused_expert_geometry(op, spec, hw)
-    g1_wt, g2_wt = geo.routed_gate_weights + geo.shared_gate_weights, geo.routed_down_weights + geo.shared_down_weights
-    disp = geo.rows * row_bytes(geo.width, spec.dispatch_dtype) + geo.shared_rows * row_bytes(geo.width, geo.shared_prec)
-    inter_b = (geo.rows + geo.shared_rows) * row_bytes(geo.inter, spec.dispatch_dtype)
-    swiglu = (geo.rows + geo.shared_rows) * geo.inter * (_SWIGLU_CORE_OPS_PER_ELEMENT + geo.clamp_extra)
-    gate = ResourceWorkTerms(
-        aic_flops=tuple((dt, cnt * _GATE_UP_FLOP_FACTOR * geo.width * geo.inter) for dt, cnt in ((geo.routed_prec, geo.rows), (geo.shared_prec, geo.shared_rows)) if cnt),
-        mte2_aic_bytes=g1_wt, mte1_bytes=g1_wt + disp, hbm_read_bytes=g1_wt,
-        fixpipe_bytes=(geo.rows + geo.shared_rows) * geo.inter * 2 * _FIXPIPE_FP32_BYTES,
-    )
-    act = ResourceWorkTerms(aiv_ops=swiglu, aiv_ops_by_dtype=(("fp32", swiglu),), mte3_bytes=inter_b)
-    down = ResourceWorkTerms(
-        aic_flops=tuple((dt, cnt * 2 * geo.width * geo.inter) for dt, cnt in ((geo.routed_prec, geo.rows), (geo.shared_prec, geo.shared_rows)) if cnt),
-        mte2_aic_bytes=g2_wt, mte1_bytes=g2_wt + inter_b, hbm_read_bytes=g2_wt,
-        fixpipe_bytes=(geo.rows + geo.shared_rows) * geo.width * _FIXPIPE_FP32_BYTES,
-    )
-    return (
-        LeafStageSpec("gate_up", gate, caps=geo.read_caps if g1_wt else ()),
-        LeafStageSpec("swiglu", act, latency_ms=geo.sync_ms),
-        LeafStageSpec("down", down, caps=geo.read_caps if g2_wt else (), latency_ms=geo.sync_ms),
-    )
+_CUBE_M = 16
+_MOE_ROW_METADATA = 8 * INT32_BYTES
 
 
-def _partition_value(total: int, waves: int, idx: int) -> int:
-    base, rem = divmod(total, waves)
-    return base + (1 if idx < rem else 0)
+def _projection_precision(
+    op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, geo: _FusedExpertGeometry, *, gate: bool, shared: bool,
+) -> tuple[ComputePrecision, bool]:
+    stored = geo.shared_prec if shared else geo.routed_prec
+    if stored in PACKED_FP4:
+        # A4W4 stores its activation as A8 after SwiGLU. A8W4 converts
+        # packed B on the paired AIV before the FP8 MMAD.
+        return ("mxfp4" if gate and row_format(spec.dispatch_dtype) in PACKED_FP4 else "mxfp8"), False
+    if not shared and op.fused_expert_geometry.present:
+        desc = op.fused_expert_geometry.value
+        if (desc.gmm1_msd_w4a8 if gate else desc.gmm2_msd_w4a8):
+            return "int4", True
+    return stored, False
 
 
-def _split_flows_by_weight(flows: tuple[DirectedPeerFlow, ...], weights: Sequence[int], idx: int) -> tuple[DirectedPeerFlow, ...]:
-    total_w, waves = sum(weights), len(weights)
-    if total_w <= 0:
-        return tuple(DirectedPeerFlow(f.peer_rank_index, part, f.explicit_port) for f in flows if (part := _partition_value(f.byte_count, waves, idx)) > 0)
-    prefix, prefix_next = sum(weights[:idx]), sum(weights[:idx + 1])
-    out: list[DirectedPeerFlow] = []
-    for flow in flows:
-        if (part := flow.byte_count * prefix_next // total_w - flow.byte_count * prefix // total_w) > 0:
-            out.append(DirectedPeerFlow(flow.peer_rank_index, part, flow.explicit_port))
-    return tuple(out)
-
-
-def _megamoe_wave_schedule(spec: MoeDispatchKernelSpec, hw: ResolvedHardwareEnv, geo: _FusedExpertGeometry) -> tuple[int, int, int]:
-    """Return ``(wave_count, ring_depth, gmm2_lag)`` from MegaMoe wave geometry."""
-    routing = spec.routing.value
+def _projection_stage(
+    op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, hw: ResolvedHardwareEnv, geo: _FusedExpertGeometry,
+    wave: ExpertWave, name: str, *, gate: bool, shared: bool, activation_row: int, output_row: int,
+    materialize_output: bool, cast_owners: tuple[int, ...],
+) -> LeafStageSpec:
+    """Issue per-expert Cube tiles while preserving exact GM result shapes."""
+    if not wave.count:
+        return LeafStageSpec(name, keep_empty=True)
+    arch = hw.microarch.value
+    dtype, msd = _projection_precision(op, spec, geo, gate=gate, shared=shared)
+    n, k = (2 * geo.inter, geo.width) if gate else (geo.width, geo.inter)
+    n_tiles = ceil(n / MEGAMOE_L1_TILE_N)
+    owners = tuple(range(min(arch.aic_count, len(wave.rows) * n_tiles)))
+    # MMAD has a 16-row physical minimum on each expert, not on the
+    # concatenated batch. The two MSD limbs share each packed INT4 B.
+    padded = tuple(align_up(m * (1 + msd), _CUBE_M) for m in wave.rows)
+    issued = 2 * sum(padded) * n * k
+    per_core = [0] * len(owners)
+    for i, m in enumerate(padded):
+        for tile in range(n_tiles):
+            per_core[(i * n_tiles + tile) % len(owners)] += m * min(MEGAMOE_L1_TILE_N, n - tile * MEGAMOE_L1_TILE_N)
+    occupancy = sum(per_core) / (arch.aic_count * max(per_core))
+    caps = [PipeCapTerm("aic", occupancy)]
+    cold = hw.cold_aic_hbm_bw(len(owners))
+    if cold.found:
+        caps.append(PipeCapTerm("hbm_r", cold.value / MS_PER_SECOND))
+    weight_name = ("shared_" if shared else "") + ("weight1" if gate else "weight2")
+    port = next(p for p in op.input_ports if p.port_name == weight_name)
+    count = 1 if shared else spec.routing.value.active_experts_per_rank
+    if count <= 0:
+        raise ModelingError("mc2_active_expert_weight_count_required")
+    bank, rem = divmod(port.physical_bytes, count)
+    scale, scale_rem = divmod(port.scale_bytes, count)
+    if rem or scale_rem:
+        raise ModelingError("mc2_nonuniform_weight_banks")
+    sector, die = arch.l2_sector_bytes, op.occurrence_key[2]
+    tile_rows = max(wave.rows)
+    capacity = arch.l2_bytes * arch.l2_effective_fraction
+    warm = wave.cold_banks * (bank + scale) + tile_rows * activation_row <= capacity
+    repeated = len(wave.rows) - wave.cold_banks if warm else 0
+    # SetWaveWeightL2CacheHint sets independent bypass bits on B and
+    # scaleB. A multi-M or split expert must retain its normal cache hint.
     if hw.soc_arch == "A5":
-        n_aic = hw.microarch.value.aic_count if hw.microarch.present else 1
-        gmm1_g = ceil(MEGAMOE_GMM1_WAVE_GROUP_FACTOR * n_aic / max(1, ceil((2 * geo.inter) / MEGAMOE_L1_TILE_N)))
-        gmm2_g = ceil(n_aic / max(1, ceil(geo.width / MEGAMOE_L1_TILE_N)))
-        m_groups_per_wave = max(1, max(gmm1_g, gmm2_g))
-        if routing.per_expert_token_counts:
-            g_total = sum(ceil(cnt / MEGAMOE_L1_TILE_M) for cnt in routing.per_expert_token_counts if cnt > 0)
-        else:
-            local_exp = max(1, routing.num_physical_experts // max(1, routing.ep_world_size))
-            per_exp = ceil(geo.rows / local_exp) if geo.rows > 0 else 0
-            g_total = local_exp * ceil(per_exp / MEGAMOE_L1_TILE_M) if per_exp > 0 else 1
-        waves = max(1, ceil(max(1, g_total) / m_groups_per_wave), spec.internal_chunks if spec.internal_chunks > 1 else 1)
-        lag_min = MEGAMOE_GMM2_LAG_MIN_TOKENS_A8W4 if geo.routed_prec in {"mxfp4", "fp4_e2m1", "int4"} else MEGAMOE_GMM2_LAG_MIN_TOKENS_A8W8
-        return waves, MC2_MEGAMOE_RING_DEPTH, 1 if geo.rows >= lag_min else 0
-    return max(1, ceil(max(1, spec.tokens) / MEGAMOE_A3_PERMUTE_CHUNK_ROWS), spec.internal_chunks), 1, 0
+        aligned = port.storage_format in {"NZ", "FRACTAL_NZ", "FRACTAL_NZ_C0_32"} or k % _WAVE_B_K_ALIGNMENT == 0
+        bypass = wave.whole_banks if aligned else 0
+        scale_bypass = wave.whole_banks if n * 2 % _WAVE_SCALE_ROW_ALIGNMENT == 0 else 0
+    else:
+        bypass = wave.whole_banks if tile_rows <= _A3_SINGLE_M_STRIPE else 0
+        scale_bypass = 0
+    cast = (geo.shared_prec if shared else geo.routed_prec) in PACKED_FP4 and dtype == "mxfp8"
+    weight_total, scale_total = bank * len(wave.rows), scale * len(wave.rows)
+    activation = wave.count * activation_row
+    a_read = activation * n_tiles
+    a_hits = a_read - activation if tile_rows * activation_row <= capacity else 0
+    accesses: list[DirectionalHbmAccess] = []
+
+    def read(tag: str, amount: int, hit: int, bypass_l2: bool, *, vector: bool = False) -> None:
+        if amount:
+            accesses.append(DirectionalHbmAccess(
+                die, "read", amount, amount, hit, amount - hit, sector, amount - hit,
+                "mte2_aiv" if vector else "mte2_aic", l2_bypass=bypass_l2, operand_port=Slot.of(PortName(tag)),
+            ))
+
+    read(weight_name, bank * bypass, 0, True, vector=cast)
+    read(weight_name, weight_total - bank * bypass, bank * repeated, False, vector=cast)
+    read(weight_name, scale * scale_bypass, 0, True)
+    read(weight_name, scale_total - scale * scale_bypass, scale * repeated, False)
+    operand = ("shared_activation" if shared else "dispatch_received") if gate else (
+        "shared_down_activation" if shared else "down_activation")
+    read(operand, a_read, a_hits, False)
+    fix = wave.count * output_row
+    output = fix if materialize_output else 0
+    if output:
+        accesses.append(DirectionalHbmAccess(die, "write", output, output, 0, output, sector, output, "fixpipe"))
+    cast_ops = 2 * weight_total if cast else 0
+    # MMAD sees the full M16 fractal. MX uses a separate L1 scale bank,
+    # and an A8W4 projection consumes unpacked FP8 in its L0B tiles.
+    packed = dtype in PACKED_FP4 or dtype == "int4"
+    l0a_elems = sum(padded) * k * n_tiles
+    l0b_elems = len(wave.rows) * n * k
+    l0a = (l0a_elems // 2 if packed else l0a_elems * (2 if dtype in FLOAT_ROWS else 1))
+    l0b = (l0b_elems // 2 if packed else l0b_elems * (2 if dtype in FLOAT_ROWS else 1))
+    mx = dtype in PACKED_FP4 or dtype in {"fp8_e4m3", "mxfp8"}
+    scale_l0 = (l0a_elems + l0b_elems) // MX_GROUP_SIZE if mx else 0
+    caps.extend((
+        matrix_load_cap(hw, arch, len(owners), a_bytes=l0a, b_bytes=l0b, scale_bytes=scale_l0,
+                        transpose_b=port.storage_format not in {"NZ", "FRACTAL_NZ", "FRACTAL_NZ_C0_32"}),
+        matrix_aic_pipe_cap(hw, arch, "fixpipe", len(owners)),
+    ))
+    tile_count = ceil(len(wave.rows) * n_tiles / len(owners))
+    setup_ms = 0.0
+    if hw.soc_arch == "A5":
+        setup = hw.primitive_band("P02_load_data", "setup_ns").value_or(0.0)
+        # Arch35 issues one LoadData for each operand per L0 K step.
+        setup_ms = 2 * tile_count * ceil(k / MEGAMOE_L0_TILE_K) * setup / NS_PER_MS
+    placement: tuple[PipePlacement, ...] = (PipePlacement("aic", owners), PipePlacement("mte1", owners),
+                 PipePlacement("mte2_aic", owners), PipePlacement("fixpipe", owners))
+    if cast:
+        cast_owners = cast_owners[:len(owners)]
+        placement += (PipePlacement("aiv", cast_owners), PipePlacement("mte2_aiv", cast_owners),
+                      PipePlacement("mte3_ub_l1", cast_owners))
+    read_b = a_read - a_hits + (bank + scale) * (len(wave.rows) - repeated)
+    work = ResourceWorkTerms(
+        aic_flops=((dtype, issued),), hbm_read_bytes=read_b, hbm_write_bytes=output,
+        mte2_aic_bytes=a_read + scale_total + (0 if cast else weight_total),
+        mte2_aiv_bytes=weight_total if cast else 0,
+        mte1_bytes=l0a + l0b,
+        extended=(PipeWorkTerm("mte3_ub_l1", cast_ops, "bytes"),) if cast_ops else (),
+        aiv_ops_by_dtype=(("fp32", cast_ops),) if cast_ops else (),
+        fixpipe_bytes=fix,
+    )
+    return LeafStageSpec(name, work, coupled=True, caps=tuple(caps), placement=placement,
+                         latency_ms=setup_ms, latency_from_first_service=bool(setup_ms),
+                         hbm_accesses=tuple(accesses), deliveries=(
+                             DeliveryTerm("mc2_useful_mac_flops", float(2 * wave.count * n * k)),))
 
 
 def _wave_wire_stage(
     op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MoeDispatchKernelSpec, stage_id: str,
     outgoing: tuple[DirectedPeerFlow, ...], incoming: tuple[DirectedPeerFlow, ...], *,
     combine: bool, charge_startup: bool, aiv_owners: tuple[int, ...],
-) -> tuple[Slot[LeafStageSpec], LeafStageSpec | None, float]:
+) -> tuple[Slot[LeafStageSpec], LeafStageSpec | None, LeafStageSpec | None, float]:
     if not outgoing and not incoming:
-        return EMPTY_SLOT, None, 0.0
+        return EMPTY_SLOT, None, None, 0.0
     if not op.hccl_group.present or op.hccl_group.value.fabric_tier == "infer":
         raise ValueError("mc2_communication_requires_fabric_tier")
     route = resolve_fabric_route(hw, op.hccl_group.value, local_die=op.occurrence_key[2])
@@ -336,32 +422,112 @@ def _wave_wire_stage(
             charge_startup=charge_startup, charge_memory_copy=False, active_aiv_units=len(aiv_owners),
         ),
     )
-    merged, aicpu_stage = merge_wire_emission(stage_id, emission)
+    sync_stage, merged, aicpu_stage = split_wire_emission(stage_id, emission)
     if merged is None:
-        return EMPTY_SLOT, aicpu_stage, 0.0
+        return EMPTY_SLOT, sync_stage, aicpu_stage, 0.0
     placed = replace(merged, placement=aiv_triple_placement(aiv_owners) if aiv_owners else merged.placement)
-    return Slot.of(placed), aicpu_stage, emission.link_floor_us
+    return Slot.of(placed), sync_stage, aicpu_stage, emission.link_floor_us
 
 
-def _shared_expert_stages(spec: MoeDispatchKernelSpec, geo: _FusedExpertGeometry, aiv0_owners: tuple[int, ...]) -> tuple[LeafStageSpec, ...]:
+def _splice_sync_gates(
+    stages: tuple[LeafStageSpec, ...],
+    edges: tuple[SyncEdge, ...],
+    gates: Sequence[tuple[LeafStageSpec, str]],
+) -> tuple[tuple[LeafStageSpec, ...], tuple[SyncEdge, ...]]:
+    """Insert serial rendezvous gates immediately before their target exchange stages."""
+    if not gates:
+        return stages, edges
+    by_target = {target_id: gate for gate, target_id in gates}
+    new_edges = [
+        SyncEdge(edge.src_stage, by_target[edge.dst_stage].stage_id, edge.kind)
+        if edge.dst_stage in by_target else edge
+        for edge in edges
+    ]
+    new_edges.extend(SyncEdge(gate.stage_id, target_id, "control") for gate, target_id in gates)
+    new_stages: list[LeafStageSpec] = []
+    for stage in stages:
+        if stage.stage_id in by_target:
+            new_stages.append(by_target[stage.stage_id])
+        new_stages.append(stage)
+    return tuple(new_stages), tuple(new_edges)
+
+
+
+def _row_buffer_stage(
+    stage: Slot[LeafStageSpec], name: str, *, read: int, write: int, units: tuple[int, ...],
+) -> Slot[LeafStageSpec]:
+    """The same AIV issues peer window copies and fills the local GM ring."""
+    if not stage.present and not (read or write):
+        return EMPTY_SLOT
+    base = stage.value if stage.present else LeafStageSpec(name, coupled=True, placement=aiv_triple_placement(units))
+    work = replace(base.work, hbm_read_bytes=read, hbm_write_bytes=write,
+                   mte2_aiv_bytes=read, mte3_bytes=write)
+    return Slot.of(replace(base, work=work))
+
+
+def _expert_stages_for_wave(
+    op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, hw: ResolvedHardwareEnv, geo: _FusedExpertGeometry,
+    wave: ExpertWave, *, suffix: str, shared: bool, aiv0: tuple[int, ...], aiv1: tuple[int, ...],
+) -> tuple[LeafStageSpec, ...]:
+    prefix = "shared_" if shared else ""
+    stored = geo.shared_prec if shared else geo.routed_prec
+    a5 = hw.soc_arch == "A5"
+    mx = a5 and row_format(spec.dispatch_dtype) in {"mxfp8", "mxfp4", "fp8_e4m3", "fp4_e2m1"}
+    a8w4 = mx and stored in PACKED_FP4 and row_format(spec.dispatch_dtype) not in PACKED_FP4
+    # MegaMoeTiling marks reserveGmm1Output for A8W4-NZ or topk
+    # prefetch. The pinned wrapper uses topk_weights_type=0. Other
+    # A5 paths pass the BF16 accumulator from FIXPIPE directly to UB.
+    first_gm = not a5 or a8w4
+    second_gm = shared or not a5
+    inter_row = row_bytes(geo.inter, "mxfp8" if mx else spec.dispatch_dtype)
+    input_row = row_bytes(geo.width, spec.dispatch_dtype)
+    if not mx and row_format(spec.dispatch_dtype) == "int8":
+        input_row += INT32_BYTES
+        inter_row += INT32_BYTES
+    result_bytes = 2 if a5 or stored in FLOAT_ROWS else _FIXPIPE_FP32_BYTES
+    first_row, second_row = 2 * geo.inter * result_bytes, geo.width * result_bytes
+    first = _projection_stage(
+        op, spec, hw, geo, wave, f"{prefix}gmm1{suffix}", gate=True, shared=shared,
+        activation_row=input_row, output_row=first_row, materialize_output=first_gm, cast_owners=aiv0,
+    )
+    second = _projection_stage(
+        op, spec, hw, geo, wave, f"{prefix}gmm2{suffix}", gate=False, shared=shared,
+        activation_row=inter_row, output_row=second_row, materialize_output=second_gm, cast_owners=aiv0,
+    )
+    activation = wave.count * geo.inter * (_SWIGLU_CORE_OPS_PER_ELEMENT + geo.clamp_extra)
+    if mx:
+        activation += wave.count * sum(mx32_work(align_up(geo.inter, MX32_TILE_ELEMS)).values())
+    elif row_format(spec.dispatch_dtype) == "int8":
+        activation += wave.count * (INT8_QUANT_OPS * geo.inter - 1)
+    read = wave.count * first_row if first_gm else 0
+    write = wave.count * inter_row
+    # Gmm1UbActivationSync/Gmm1ActivationSync publish a Mode 4 event
+    # to the paired AIV after each owned output tile.
+    activation_owners = aiv1 if a8w4 else aiv0
+    handoff = 0.0
+    if a5 and wave.rows:
+        tiles = len(wave.rows) * ceil(2 * geo.inter / MEGAMOE_L1_TILE_N)
+        slots = min(len(activation_owners), tiles)
+        activation_owners = activation_owners[:slots]
+        handoff = ceil(tiles / slots) * matrix_handoff_ms(hw, local=True)
+    act = LeafStageSpec(f"{prefix}act{suffix}", ResourceWorkTerms(
+        aiv_ops=float(activation), aiv_ops_by_dtype=(("fp32", float(activation)),) if activation else (),
+        mte2_aiv_bytes=read, mte3_bytes=write, hbm_read_bytes=read, hbm_write_bytes=write,
+    ), placement=aiv_triple_placement(activation_owners), latency_ms=handoff, keep_empty=True)
+    return first, act, second
+
+
+def _shared_expert_stages(
+    op: PhysicalKernelOp, spec: MoeDispatchKernelSpec, hw: ResolvedHardwareEnv, geo: _FusedExpertGeometry,
+    aiv0: tuple[int, ...], aiv1: tuple[int, ...],
+) -> tuple[LeafStageSpec, ...]:
     if geo.shared_rows <= 0:
         return ()
-    disp_b = geo.shared_rows * row_bytes(geo.width, geo.shared_prec)
-    inter_b = geo.shared_rows * row_bytes(geo.inter, spec.dispatch_dtype)
-    ops = float(geo.shared_rows * geo.inter * (_SWIGLU_CORE_OPS_PER_ELEMENT + geo.clamp_extra))
-    return (
-        LeafStageSpec("shared_gmm1", ResourceWorkTerms(
-            aic_flops=((geo.shared_prec, geo.shared_rows * _GATE_UP_FLOP_FACTOR * geo.width * geo.inter),),
-            mte2_aic_bytes=geo.shared_gate_weights, mte1_bytes=geo.shared_gate_weights + disp_b,
-            hbm_read_bytes=geo.shared_gate_weights, fixpipe_bytes=geo.shared_rows * geo.inter * 2 * _FIXPIPE_FP32_BYTES,
-        ), caps=geo.read_caps if geo.shared_gate_weights else ()),
-        LeafStageSpec("shared_act", ResourceWorkTerms(aiv_ops=ops, aiv_ops_by_dtype=(("fp32", ops),), mte3_bytes=inter_b),
-                      placement=aiv_triple_placement(aiv0_owners)),
-        LeafStageSpec("shared_gmm2", ResourceWorkTerms(
-            aic_flops=((geo.shared_prec, geo.shared_rows * 2 * geo.width * geo.inter),),
-            mte2_aic_bytes=geo.shared_down_weights, mte1_bytes=geo.shared_down_weights + inter_b,
-            hbm_read_bytes=geo.shared_down_weights, fixpipe_bytes=geo.shared_rows * geo.width * _FIXPIPE_FP32_BYTES,
-        ), caps=geo.read_caps if geo.shared_down_weights else ()),
+    if op.fused_expert_geometry.present and op.fused_expert_geometry.value.shared_intermediate:
+        geo = replace(geo, inter=op.fused_expert_geometry.value.shared_intermediate)
+    rows = tuple(min(MEGAMOE_L1_TILE_M, geo.shared_rows - i) for i in range(0, geo.shared_rows, MEGAMOE_L1_TILE_M))
+    return _expert_stages_for_wave(
+        op, spec, hw, geo, ExpertWave(rows, 1, int(len(rows) == 1)), suffix="", shared=True, aiv0=aiv0, aiv1=aiv1,
     )
 
 
@@ -380,86 +546,134 @@ def build_megamoe_program(
         mode = COMM_QUANT_MODE_MX
     elif mode == 0 and disp_fmt == "int8" and row_format(spec.dtype) in FLOAT_ROWS:
         mode = COMM_QUANT_MODE_INT8
-    disp_wire, _ = wire_row_geometry(spec, hw, mode, combine=False, framed=True)
-    disp_out, disp_in, disp_traffic = resolve_peer_flows(op, spec, disp_wire, combine=False, gather=False)
-    comb_out, comb_in, _ = resolve_peer_flows(op, spec, row_bytes(spec.hidden_size, spec.combine_dtype), combine=True, gather=False)
+    # MegaMoe pulls source records directly from the peer memory window.
+    # The standalone dispatch V3 flag framing is absent on this path.
+    disp_row_b = row_bytes(geo.width, spec.dispatch_dtype) + (INT32_BYTES if disp_fmt == "int8" else 0)
+    comb_row_b = row_bytes(geo.width, spec.combine_dtype)
+    disp_out, disp_in, _ = resolve_peer_flows(op, spec, disp_row_b, combine=False, gather=False)
+    comb_out, comb_in, _ = resolve_peer_flows(op, spec, comb_row_b, combine=True, gather=False)
 
-    wave_count, ring_depth, gmm2_lag = _megamoe_wave_schedule(spec, hw, geo)
+    groups, ring_depth, gmm2_lag = wave_groups(spec, hw)
+    a5 = hw.soc_arch == "A5"
     n_aiv = route.total_aiv_units
     aiv0 = tuple(range(0, n_aiv, 2)) if hw.soc_arch == "A5" and n_aiv >= 2 else ()
     aiv1 = tuple(range(1, n_aiv, 2)) if hw.soc_arch == "A5" and n_aiv >= 2 else ()
-    wave_rows = tuple(_partition_value(geo.rows, wave_count, w) for w in range(wave_count))
+    wave_rows = tuple(wave.count for wave in groups)
     waves: list[Mc2WaveSpec] = []
+    sync_gates: list[tuple[LeafStageSpec, str]] = []
     aicpu_gates: list[tuple[LeafStageSpec, str]] = []
     link_floor_us = 0.0
-    disp_row_b, inter_row_b = row_bytes(geo.width, spec.dispatch_dtype), row_bytes(geo.inter, spec.dispatch_dtype)
-    any_dispatch = disp_traffic.directional_bytes > 0.0
-    for w in range(wave_count):
+    assignments = round(spec.tokens * spec.routing.value.top_k)
+    returns = split_counts(assignments, wave_rows)
+    dispatch_tx = split_peer_flows(disp_out, wave_rows, disp_row_b)
+    dispatch_rx = split_peer_flows(disp_in, wave_rows, disp_row_b)
+    combine_tx = split_peer_flows(comb_out, wave_rows, comb_row_b)
+    combine_rx = split_peer_flows(comb_in, wave_rows, comb_row_b)
+    dispatch_issued = False
+    combine_issued = False
+    for w, wave in enumerate(groups):
         w_rows = wave_rows[w]
-        w_g1_wt = _partition_value(geo.routed_gate_weights, wave_count, w)
-        w_g2_wt = _partition_value(geo.routed_down_weights, wave_count, w)
-        d_slot, d_aicpu, d_us = _wave_wire_stage(
-            op, hw, spec, f"dispatch_{w}", _split_flows_by_weight(disp_out, wave_rows, w),
-            _split_flows_by_weight(disp_in, wave_rows, w), combine=False, charge_startup=(w == 0), aiv_owners=aiv1,
+        d_slot, d_sync, d_aicpu, d_us = _wave_wire_stage(
+            op, hw, spec, f"dispatch_{w}", dispatch_tx[w], dispatch_rx[w],
+            combine=False, charge_startup=not dispatch_issued, aiv_owners=aiv1,
         )
-        if w == 0 and d_aicpu is not None and d_slot.present:
-            aicpu_gates.append((replace(d_aicpu, stage_id="dispatch_aicpu_launch"), d_slot.value.stage_id))
-        c_slot, c_aicpu, c_us = _wave_wire_stage(
-            op, hw, spec, f"combine_{w}", _split_flows_by_weight(comb_out, wave_rows, w),
-            _split_flows_by_weight(comb_in, wave_rows, w), combine=True, charge_startup=(w == 0 and not any_dispatch), aiv_owners=aiv1,
+        if d_sync is not None and d_slot.present:
+            sync_gates.append((d_sync, d_slot.value.stage_id))
+        if not aicpu_gates and d_aicpu is not None and d_slot.present:
+            aicpu_gates.append((replace(d_aicpu, stage_id="dispatch_aicpu_launch"), d_sync.stage_id if d_sync is not None else d_slot.value.stage_id))
+        dispatch_issued = dispatch_issued or d_slot.present
+        c_slot, c_sync, c_aicpu, c_us = _wave_wire_stage(
+            op, hw, spec, f"combine_{w}", combine_tx[w], combine_rx[w],
+            combine=True, charge_startup=not combine_issued, aiv_owners=aiv1,
         )
-        if w == 0 and not aicpu_gates and c_aicpu is not None and c_slot.present:
-            aicpu_gates.append((replace(c_aicpu, stage_id="combine_aicpu_launch"), c_slot.value.stage_id))
+        if c_sync is not None and c_slot.present:
+            sync_gates.append((c_sync, c_slot.value.stage_id))
+        if not aicpu_gates and c_aicpu is not None and c_slot.present:
+            aicpu_gates.append((replace(c_aicpu, stage_id="combine_aicpu_launch"), c_sync.stage_id if c_sync is not None else c_slot.value.stage_id))
+        combine_issued = combine_issued or c_slot.present
         link_floor_us += d_us + c_us
-        w_swiglu = float(w_rows * geo.inter * (_SWIGLU_CORE_OPS_PER_ELEMENT + geo.clamp_extra))
-        gmm1_w = LeafStageSpec(f"gmm1_{w}", ResourceWorkTerms(
-            aic_flops=((geo.routed_prec, w_rows * _GATE_UP_FLOP_FACTOR * geo.width * geo.inter),) if w_rows else (),
-            mte2_aic_bytes=w_g1_wt, mte1_bytes=w_g1_wt + w_rows * disp_row_b, hbm_read_bytes=w_g1_wt,
-            fixpipe_bytes=w_rows * geo.inter * 2 * _FIXPIPE_FP32_BYTES,
-        ), caps=geo.read_caps if w_g1_wt else (), keep_empty=True)
-        act_w = LeafStageSpec(f"act_{w}", ResourceWorkTerms(
-            aiv_ops=w_swiglu, aiv_ops_by_dtype=(("fp32", w_swiglu),) if w_swiglu else (), mte3_bytes=w_rows * inter_row_b,
-        ), placement=aiv_triple_placement(aiv0), keep_empty=True)
-        gmm2_w = LeafStageSpec(f"gmm2_{w}", ResourceWorkTerms(
-            aic_flops=((geo.routed_prec, w_rows * 2 * geo.width * geo.inter),) if w_rows else (),
-            mte2_aic_bytes=w_g2_wt, mte1_bytes=w_g2_wt + w_rows * inter_row_b, hbm_read_bytes=w_g2_wt,
-            fixpipe_bytes=w_rows * geo.width * _FIXPIPE_FP32_BYTES,
-        ), caps=geo.read_caps if w_g2_wt else (), keep_empty=True)
-        waves.append(Mc2WaveSpec(w, d_slot, (gmm1_w, act_w, gmm2_w), c_slot))
+        # QuantizeLocalTokens writes one source record per input token.
+        # DispatchTokenRange pulls a record per routed assignment, stores
+        # separate data/scale planes and eight INT32 metadata words. The
+        # following GMM reads that local GM ring, including local routes.
+        metadata = w_rows * _MOE_ROW_METADATA if a5 else 0
+        dispatch = w_rows * disp_row_b
+        d_slot = _row_buffer_stage(
+            d_slot, f"dispatch_{w}", read=dispatch, write=dispatch + metadata, units=aiv1,
+        )
+        # Unquantized A5 GMM2 sends its UB result directly to the target
+        # rank's receive window. A3 first materializes an extra GM result.
+        returned = returns[w] * comb_row_b
+        result_bytes = 2 if geo.routed_prec in FLOAT_ROWS else _FIXPIPE_FP32_BYTES
+        c_slot = _row_buffer_stage(
+            c_slot, f"combine_{w}", read=metadata + (0 if a5 else w_rows * geo.width * result_bytes),
+            write=returned, units=aiv1,
+        )
+        if a5 and w_rows and c_slot.present:
+            # Gmm2CombineSyncForSubBlock<1> (arch35) has its own
+            # counted Mode 4 notification, independent of dispatch.
+            tiles = len(wave.rows) * ceil(geo.width / MEGAMOE_L1_TILE_N)
+            delay = ceil(tiles / len(aiv1)) * matrix_handoff_ms(hw, local=True)
+            c_slot = Slot.of(replace(c_slot.value, latency_ms=c_slot.value.latency_ms + delay))
+        compute = _expert_stages_for_wave(
+            op, spec, hw, geo, wave, suffix=f"_{w}", shared=False, aiv0=aiv0, aiv1=aiv1,
+        )
+        waves.append(Mc2WaveSpec(w, d_slot, compute, c_slot))
 
-    ingress = ports_bytes(op.input_ports[:1], op.inputs[:1]) if (op.input_ports[:1] or op.inputs[:1]) else ceil(spec.tokens * row_bytes(spec.hidden_size, spec.dtype))
+    ingress_ports = tuple(p for p in op.input_ports if not p.onchip_ub_resident
+                          and p.port_name not in {"weight1", "weight2", "shared_weight1", "shared_weight2", "weights"})
+    score_ports = tuple(p for p in op.input_ports if p.port_name == "weights")
+    ingress = ports_bytes(ingress_ports, op.inputs[:1]) if ingress_ports or op.inputs else ceil(spec.tokens * row_bytes(spec.hidden_size, spec.dtype))
     egress = ports_bytes(op.output_ports, op.outputs) if (op.output_ports or op.outputs) else ceil(spec.tokens * row_bytes(spec.hidden_size, spec.combine_dtype))
-    materialized = bool(op.input_ports and op.input_ports[0].quant_already_materialized)
+    materialized = bool(ingress_ports and ingress_ports[0].quant_already_materialized)
     if materialized:
         quantize = 0.0
     elif mode == COMM_QUANT_MODE_INT8:
         quantize = float(spec.tokens * (INT8_QUANT_OPS * spec.hidden_size - 1))
     elif mode == COMM_QUANT_MODE_MX:
-        quantize = float(COMM_QUANT_OPS_PER_ELEMENT * spec.tokens * spec.hidden_size)
+        quantize = float(spec.tokens * sum(mx32_work(spec.hidden_size).values()))
     else:
         quantize = 0.0
-    reduction = float(spec.hidden_size * spec.tokens * (2 * spec.routing.value.top_k - 1))
+    reduction = float(spec.hidden_size * spec.tokens * (2 * spec.routing.value.top_k - 1 + int(bool(geo.shared_rows))))
     sector = hw.microarch.value.l2_sector_bytes if hw.microarch.present else 1
+    die = op.occurrence_key[2]
+    source_write = round(spec.tokens * disp_row_b)
+    score_bytes = ports_bytes(score_ports, ())
+    shared_result = geo.shared_rows * geo.width * (2 if a5 or geo.shared_prec in FLOAT_ROWS else _FIXPIPE_FP32_BYTES)
+    read_window = assignments * comb_row_b + shared_result
+    issue_writes = (DirectionalHbmAccess(
+        die, "write", source_write, source_write, 0, source_write, sector, source_write, "mte3",
+    ),) if source_write else ()
+    drain_reads = (DirectionalHbmAccess(
+        die, "read", read_window, read_window, 0, read_window, sector, read_window, "mte2_aiv",
+    ),) if read_window else ()
     prologue = (LeafStageSpec(
-        "issue_done",
-        ResourceWorkTerms(hbm_read_bytes=ingress, mte2_aiv_bytes=ingress, aiv_ops=quantize, aiv_ops_by_dtype=(("fp32", quantize),) if quantize else ()),
-        hbm_accesses=port_accesses(op, op.input_ports[:1], ingress, sector, "read"),
+        "issue_done", ResourceWorkTerms(
+            hbm_read_bytes=ingress, mte2_aiv_bytes=ingress, hbm_write_bytes=source_write, mte3_bytes=source_write,
+            aiv_ops=quantize, aiv_ops_by_dtype=(("fp32", quantize),) if quantize else (),
+        ),
+        hbm_accesses=(*port_accesses(op, ingress_ports, ingress, sector, "read"), *issue_writes),
     ),)
     epilogue = (LeafStageSpec(
-        "drain_done",
-        ResourceWorkTerms(aiv_ops=reduction, aiv_ops_by_dtype=(("fp32", reduction),) if reduction else (), hbm_write_bytes=egress, mte3_bytes=egress),
-        hbm_accesses=port_accesses(op, op.output_ports, egress, sector, "write"),
+        "drain_done", ResourceWorkTerms(
+            aiv_ops=reduction, aiv_ops_by_dtype=(("fp32", reduction),) if reduction else (),
+            hbm_read_bytes=read_window + score_bytes, mte2_aiv_bytes=read_window + score_bytes,
+            hbm_write_bytes=egress, mte3_bytes=egress,
+        ),
+        hbm_accesses=(*drain_reads, *port_accesses(op, score_ports, score_bytes, sector, "read"),
+                      *port_accesses(op, op.output_ports, egress, sector, "write")),
     ),)
     config = Mc2PipelineConfig(
-        pattern="megamoe_wave", ring_depth=ring_depth, gmm2_lag=gmm2_lag,
-        prologue_stages=prologue, epilogue_stages=epilogue, shared_expert_stages=_shared_expert_stages(spec, geo, aiv0),
+        pattern="megamoe_wave", ring_depth=ring_depth, gmm2_lag=gmm2_lag, shared_brackets_routed=a5,
+        prologue_stages=prologue, epilogue_stages=epilogue, shared_expert_stages=_shared_expert_stages(op, spec, hw, geo, aiv0, aiv1),
     )
     dag = build_pipelined_mc2_dag(route, waves, config, link_floor_us=link_floor_us)
+    dag_stages, dag_edges = _splice_sync_gates(dag.stages, dag.sync_edges, sync_gates)
     if not aicpu_gates:
-        return dag.stages, dag.sync_edges, dag.link_floor_us
+        return dag_stages, dag_edges, dag.link_floor_us
     extra_stages = tuple(st for st, _ in aicpu_gates)
     extra_edges = tuple(SyncEdge(st.stage_id, target_id, "control") for st, target_id in aicpu_gates)
-    return (*extra_stages, *dag.stages), (*extra_edges, *dag.sync_edges), dag.link_floor_us
+    return (*extra_stages, *dag_stages), (*extra_edges, *dag_edges), dag.link_floor_us
 
 
 def build_dispatch_ffn_bf16_program(
@@ -495,39 +709,40 @@ def build_dispatch_ffn_bf16_program(
     banks = tuple(b for b in (counts[:-_BF16_TAIL_BANK_EXPERTS], counts[-_BF16_TAIL_BANK_EXPERTS:]) if any(b)) or ((routing.local_received_tokens,),)
     bank_rows = tuple(sum(b) for b in banks)
     waves: list[Mc2WaveSpec] = []
+    bf16_sync: list[tuple[LeafStageSpec, str]] = []
     bf16_aicpu: list[tuple[LeafStageSpec, str]] = []
     link_floor_us = 0.0
+    dispatch_tx, dispatch_rx = split_peer_flows(disp_out, bank_rows, row), split_peer_flows(disp_in, bank_rows, row)
+    combine_tx, combine_rx = split_peer_flows(comb_out, bank_rows, row), split_peer_flows(comb_in, bank_rows, row)
+    dispatch_issued = combine_issued = False
     for idx, bank in enumerate(banks):
         local_rows, active_exp = bank_rows[idx], sum(c > 0 for c in bank)
         g1_wt, g2_wt = active_exp * 2 * inter * row, active_exp * inter * row
         activated = local_rows * row_bytes(inter, "bf16")
-        g1_res = 2 * activated
-        swiglu = float(local_rows * inter * _BF16_SWIGLU_OPS_PER_ELEMENT)
-        d_slot, d_aicpu, d_us = _wave_wire_stage(
-            op, hw, spec, f"dispatch_hccs_{idx}", _split_flows_by_weight(disp_out, bank_rows, idx),
-            _split_flows_by_weight(disp_in, bank_rows, idx), combine=False, charge_startup=False, aiv_owners=(),
+        g1_res, swiglu = 2 * activated, float(local_rows * inter * _BF16_SWIGLU_OPS_PER_ELEMENT)
+        d_slot, d_sync, d_aicpu, d_us = _wave_wire_stage(
+            op, hw, spec, f"dispatch_hccs_{idx}", dispatch_tx[idx], dispatch_rx[idx],
+            combine=False, charge_startup=not dispatch_issued, aiv_owners=(),
         )
-        if idx == 0 and d_aicpu is not None and d_slot.present:
-            bf16_aicpu.append((replace(d_aicpu, stage_id="dispatch_aicpu_launch"), d_slot.value.stage_id))
-        c_slot, c_aicpu, c_us = _wave_wire_stage(
-            op, hw, spec, f"combine_hccs_{idx}", _split_flows_by_weight(comb_out, bank_rows, idx),
-            _split_flows_by_weight(comb_in, bank_rows, idx), combine=True, charge_startup=False, aiv_owners=(),
+        if d_sync is not None and d_slot.present:
+            bf16_sync.append((d_sync, d_slot.value.stage_id))
+        if not bf16_aicpu and d_aicpu is not None and d_slot.present:
+            bf16_aicpu.append((replace(d_aicpu, stage_id="dispatch_aicpu_launch"), d_sync.stage_id if d_sync is not None else d_slot.value.stage_id))
+        dispatch_issued = dispatch_issued or d_slot.present
+        c_slot, c_sync, c_aicpu, c_us = _wave_wire_stage(
+            op, hw, spec, f"combine_hccs_{idx}", combine_tx[idx], combine_rx[idx],
+            combine=True, charge_startup=not combine_issued, aiv_owners=(),
         )
-        if idx == 0 and not bf16_aicpu and c_aicpu is not None and c_slot.present:
-            bf16_aicpu.append((replace(c_aicpu, stage_id="combine_aicpu_launch"), c_slot.value.stage_id))
+        if c_sync is not None and c_slot.present:
+            bf16_sync.append((c_sync, c_slot.value.stage_id))
+        if not bf16_aicpu and c_aicpu is not None and c_slot.present:
+            bf16_aicpu.append((replace(c_aicpu, stage_id="combine_aicpu_launch"), c_sync.stage_id if c_sync is not None else c_slot.value.stage_id))
+        combine_issued = combine_issued or c_slot.present
         link_floor_us += d_us + c_us
         waves.append(Mc2WaveSpec(idx, d_slot, (
-            LeafStageSpec(f"gate_up_{idx}", ResourceWorkTerms(
-                aic_flops=(("bf16", 2 * local_rows * width * (2 * inter)),),
-                hbm_read_bytes=g1_wt, mte2_aic_bytes=g1_wt + local_rows * row, mte1_bytes=g1_wt + local_rows * row, fixpipe_bytes=g1_res,
-            )),
-            LeafStageSpec(f"swiglu_{idx}", ResourceWorkTerms(
-                aiv_ops=swiglu, aiv_ops_by_dtype=(("fp32", swiglu),), mte2_aiv_bytes=g1_res, mte3_bytes=activated,
-            ), latency_ms=sync_ms),
-            LeafStageSpec(f"down_{idx}", ResourceWorkTerms(
-                aic_flops=(("bf16", 2 * local_rows * inter * width),),
-                hbm_read_bytes=g2_wt, mte2_aic_bytes=g2_wt + activated, mte1_bytes=g2_wt + activated, fixpipe_bytes=local_rows * row,
-            )),
+            LeafStageSpec(f"gate_up_{idx}", ResourceWorkTerms(aic_flops=(("bf16", 2 * local_rows * width * (2 * inter)),), hbm_read_bytes=g1_wt, mte2_aic_bytes=g1_wt + local_rows * row, mte1_bytes=g1_wt + local_rows * row, fixpipe_bytes=g1_res)),
+            LeafStageSpec(f"swiglu_{idx}", ResourceWorkTerms(aiv_ops=swiglu, aiv_ops_by_dtype=(("fp32", swiglu),), mte2_aiv_bytes=g1_res, mte3_bytes=activated), latency_ms=sync_ms),
+            LeafStageSpec(f"down_{idx}", ResourceWorkTerms(aic_flops=(("bf16", 2 * local_rows * inter * width),), hbm_read_bytes=g2_wt, mte2_aic_bytes=g2_wt + activated, mte1_bytes=g2_wt + activated, fixpipe_bytes=local_rows * row)),
         ), c_slot))
     returned = routing.local_received_tokens * row
     scatter_read, expert_count = spec.tokens * row + route_count * INT32_BYTES, len(routing.per_expert_token_counts)
@@ -539,22 +754,13 @@ def build_dispatch_ffn_bf16_program(
     )
     epilogue = (
         LeafStageSpec("combine_peer_window", ResourceWorkTerms(mte2_aiv_bytes=returned, mte3_bytes=returned)),
-        LeafStageSpec("unpermute", ResourceWorkTerms(
-            aiv_ops=reduction, aiv_ops_by_dtype=(("fp32", reduction),) if reduction else (),
-            hbm_read_bytes=unpermute_read, hbm_write_bytes=output_write, mte2_aiv_bytes=unpermute_read + route_count * row, mte3_bytes=output_write,
-        ), latency_ms=sync_ms),
+        LeafStageSpec("unpermute", ResourceWorkTerms(aiv_ops=reduction, aiv_ops_by_dtype=(("fp32", reduction),) if reduction else (), hbm_read_bytes=unpermute_read, hbm_write_bytes=output_write, mte2_aiv_bytes=unpermute_read + route_count * row, mte3_bytes=output_write), latency_ms=sync_ms),
     )
-    dag = build_pipelined_mc2_dag(
-        route, waves, Mc2PipelineConfig("megamoe_wave", ring_depth=1, gmm2_lag=0, prologue_stages=prologue, epilogue_stages=epilogue),
-        link_floor_us=link_floor_us,
-    )
+    dag = build_pipelined_mc2_dag(route, waves, Mc2PipelineConfig("megamoe_wave", ring_depth=1, gmm2_lag=0, prologue_stages=prologue, epilogue_stages=epilogue), link_floor_us=link_floor_us)
+    dag_stages, dag_edges = _splice_sync_gates(dag.stages, dag.sync_edges, bf16_sync)
     if not bf16_aicpu:
-        return dag.stages, dag.sync_edges, dag.link_floor_us
-    return (
-        *(st for st, _ in bf16_aicpu), *dag.stages,
-    ), (
-        *(SyncEdge(st.stage_id, tid, "control") for st, tid in bf16_aicpu), *dag.sync_edges,
-    ), dag.link_floor_us
+        return dag_stages, dag_edges, dag.link_floor_us
+    return (*(st for st, _ in bf16_aicpu), *dag_stages), (*(SyncEdge(st.stage_id, tid, "control") for st, tid in bf16_aicpu), *dag_edges), dag.link_floor_us
 
 
 def canonical_megamoe_activation(activation: str) -> str | None:

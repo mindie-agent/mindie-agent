@@ -48,9 +48,9 @@ CANN_ENTRY_SYMBOL = re.compile(r"aclnn[A-Z][A-Za-z0-9_]*\Z")
 CANN_COMPAT_EXPORT = "simulate_aclnn_call"
 CANN_COMPAT_EXPORT_FILES = {SIM / name for name in ("__init__.py", "public/__init__.py", "public/api.py")}
 ABI_DECLARATION_FILES = {SIM / path for path in (
-    "backends/abi_registry.py", "hub/abi_resolver.py", "export/matrix_projection.py",
-    "prediction/call_builders.py", "public/formula_sdk.py",
-    "optimization/abi_attribution.py", "prediction/results.py",
+    "backends/abi_registry.py", "hub/abi_resolver.py", "hub/abi/descriptors.py",
+    "export/matrix_projection.py", "prediction/call_builders.py", "public/formula_sdk.py",
+    "prediction/results.py",
 )}
 EVIDENCE_CATALOG = SIM / "catalog/implementation_evidence.py"
 CUTOVER_SYMBOLS = frozenset({
@@ -97,8 +97,8 @@ B0_INGRESS = {
     },
 }
 PHYSICS_PACKAGES = (
-    "mindie_agent.sim.hub", "mindie_agent.sim.prediction", "mindie_agent.sim.templates",
-    "mindie_agent.sim.workload", "mindie_agent.sim.optimization", "mindie_agent.sim.sweep",
+    "mindie_agent.sim.hub", "mindie_agent.sim.prediction",
+    "mindie_agent.sim.workload", "mindie_agent.sim.modeling", "mindie_agent.sim.sweep",
 )
 HARDWARE_ESTIMATION = re.compile(
     r"(?:^|_)(?:time_ns|time_ms|latency|bandwidth|bw|bytes_per_s|flops_per_s|"
@@ -218,13 +218,6 @@ def _metadata_literals(
                 literals.update(
                     value for value in (*node.args, *(kw.value for kw in node.keywords))
                     if isinstance(value, ast.Constant)
-                )
-            if "mindie_agent.sim.templates.contracts.TemplateSourceRef" in qualified_callees:
-                paths = (*node.args[2:3], *(kw.value for kw in node.keywords if kw.arg == "relative_path"))
-                literals.update(
-                    value for value in paths
-                    if isinstance(value, ast.Constant) and isinstance(value.value, str)
-                    and all(match[0].lower().startswith("aclnn") for match in VENDOR_SYMBOL.finditer(value.value))
                 )
             if registry and "AbiSignatureTemplate" in callees:
                 for kw in node.keywords:

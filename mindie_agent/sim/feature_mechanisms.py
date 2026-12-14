@@ -330,7 +330,57 @@ def _update_meta(rt: _WireRecord, **entries: _WireValue) -> _WireRecord:
 
 def _has_unit_offset_norm(model: ModelSpec) -> bool:
     normalization = _normalization_facts(dict(model.catalog_facts))
-    return bool(normalization.get("norm_weight_offset", 0.0))
+    return bool(normalization.get("norm_weight_offset", 0.0)) or any(
+        bool(plan.norm_unit_offset) for plan in model.layer_plans
+    )
+
+
+def is_moe_only_sp_model(model: ModelSpec) -> bool:
+    """Return True for pure standard-GQA MoE models whose SP is scoped to MoE only."""
+    attns = {plan.attention for plan in model.layer_plans}
+    return (
+        any(plan.ffn == "moe" for plan in model.layer_plans)
+        and attns == {"gqa"}
+        and not _has_unit_offset_norm(model)
+        and not any(plan.q_output_gate or plan.indexer for plan in model.layer_plans)
+    )
+
+
+def _tp_mc2_structurally_excluded(ctx: MechanismContext) -> bool:
+    plans = ctx.model.layer_plans
+    if any(plan.attention == "kda" for plan in plans):
+        return True
+    if any(int(plan.hc_lowrank or 0) > 0 for plan in plans) and any(
+        plan.attention == "gdn" for plan in plans
+    ):
+        return True
+    return (
+        ctx.arch == "a5"
+        and any(plan.ffn == "moe" for plan in plans)
+        and not _has_quant_activations(ctx.model)
+    )
+
+
+def _is_nightly_unfused_full_rope_gqa(ctx: MechanismContext) -> bool:
+    """NIGHTLY vllm-ascend keeps QK-norm + RoPE unfused on pure full-RoPE GQA."""
+    rev = str(
+        ctx.options.get("stack_revision") or ctx.options.get("stack_version") or ""
+    ).strip().lower()
+    if "nightly" not in rev:
+        return False
+    normalization = _normalization_facts(dict(ctx.model.catalog_facts))
+    if normalization.get("v_norm"):
+        return False
+    plans = ctx.model.layer_plans
+    return bool(plans) and all(
+        plan.attention == "gqa"
+        and plan.qk_norm
+        and not plan.v_norm
+        and not plan.q_output_gate
+        and int(plan.qk_nope_head_dim or 0) == 0
+        and int(plan.qk_rope_head_dim or 0) > 0
+        for plan in plans
+    )
 
 
 def _apply_torch_compile_support(rt: _WireRecord, ctx: MechanismContext) -> None:
@@ -412,14 +462,6 @@ def _apply_cann_megamoe(rt: _WireRecord, ctx: MechanismContext) -> None:
         arch_family=ctx.arch.upper(),
         fused_dispatch_level=level,
     )
-
-
-
-
-
-
-
-
 
 
 def _apply_csa2_indexer_epilogue(rt: _WireRecord, _ctx: MechanismContext) -> None:
@@ -582,7 +624,7 @@ def _source_attention_and_moe_mechanisms() -> tuple[OptimizationMechanism, ...]:
                 (int(ctx.parallel.get("tp", 1) or 1) > 1 or _has_any_local_tp(ctx))
                 and not _fused_mc2_disabled(ctx)
                 and not (
-                    any(p.attention == "kda" for p in ctx.model.layer_plans)
+                    _tp_mc2_structurally_excluded(ctx)
                     and "tp_mc2_overlap" not in ctx.caller_explicit
                 )
             ),
@@ -758,10 +800,10 @@ def _apply_sp(rt: _WireRecord, ctx: MechanismContext) -> None:
     if pcp >= 1 and pp >= 1 and tp > 1 and ep_compatible:
         validate_right_padded_sequence_parallel(ctx.model)
         kernels = _copy_wire_record(rt.get("kernels") or ())
-        kernels.setdefault(
-            "sequence_parallel",
-            right_padded_sequence_parallel(enable_expert_parallel=has_moe_layers),
-        )
+        sp_decl: _WireRecord = dict(right_padded_sequence_parallel(enable_expert_parallel=has_moe_layers))
+        if is_moe_only_sp_model(ctx.model):
+            sp_decl["sp_scope"] = "moe_flashcomm1_only"
+        kernels.setdefault("sequence_parallel", sp_decl)
         rt["kernels"] = kernels
         runtime_fields = _runtime_metadata(rt)
         runtime_fields["sp"] = True
@@ -779,24 +821,25 @@ def _apply_basic_norm_quant(rt: _WireRecord, ctx: MechanismContext) -> None:
     if not compile_on:
         return
     # ``add_rmsnorm`` is the residual boundary and is independent of qk_norm.
-    if ctx.model.activation_dtype == "bf16" and not has_unit_offset:
+    if ctx.model.activation_dtype == "bf16" and (not has_unit_offset or not _has_quant_activations(ctx.model)):
         _append_passes(rt, "residual_norm")
-        _declare_recipe_intent(rt, "add_rmsnorm", "native_residual_norm")
-        if ctx.model.quant.present and _has_quant_activations(ctx.model):
-            q = ctx.model.quant.value
-            is_mx = (q.activation_format == "fp8_e4m3"
-                     and q.activation_group_size == MX_SCALE_GROUP_SIZE
-                     and q.activation_scale_format == "fp8_e8m0"
-                     and q.activation_scale_pack == MX_SCALE_PACK_FACTOR)
-            if q.activation_format == "int8" or is_mx:
-                _declare_recipe_intent(rt, "add_rmsnorm_quant", "native_residual_norm")
-            if is_mx:
-                _declare_recipe_intent(rt, "rmsnorm_quant", "native_residual_norm")
+        if not has_unit_offset:
+            _declare_recipe_intent(rt, "add_rmsnorm", "native_residual_norm")
+            if ctx.model.quant.present and _has_quant_activations(ctx.model):
+                q = ctx.model.quant.value
+                is_mx = (q.activation_format == "fp8_e4m3"
+                         and q.activation_group_size == MX_SCALE_GROUP_SIZE
+                         and q.activation_scale_format == "fp8_e8m0"
+                         and q.activation_scale_pack == MX_SCALE_PACK_FACTOR)
+                if q.activation_format == "int8" or is_mx:
+                    _declare_recipe_intent(rt, "add_rmsnorm_quant", "native_residual_norm")
+                if is_mx:
+                    _declare_recipe_intent(rt, "rmsnorm_quant", "native_residual_norm")
 
 
 def _apply_unit_offset_norm(rt: _WireRecord, ctx: MechanismContext) -> None:
     if _has_quant_activations(ctx.model):
-        _append_passes(rt, "activation_quantization", "norm_quant")
+        _append_passes(rt, "activation_quantization")
     _append_passes(rt, "residual_norm")
 
 
@@ -1123,7 +1166,10 @@ for _item in (
     OptimizationMechanism(
         id="qkv_norm_rope_fusion", category="attention_fusion", phases=("prefill", "decode"),
         summary="Fused QKV split + QK RMSNorm + MRoPE single-launch preparation kernel",
-        eligible=lambda ctx: any(p.qk_norm for p in ctx.model.layer_plans),
+        eligible=lambda ctx: (
+            any(p.qk_norm for p in ctx.model.layer_plans)
+            and not _is_nightly_unfused_full_rope_gqa(ctx)
+        ),
         apply=lambda rt, _ctx: _append_passes(rt, "qkv_norm_rope"),
     ),
     OptimizationMechanism(
@@ -1435,9 +1481,8 @@ def _is_workload_domain(value: str) -> TypeGuard[WorkloadDomain]:
 
 def infer_model_workload_domain(model: ModelSpec) -> WorkloadDomain:
     """Classify ``ModelSpec`` structurally into ``llm`` / ``vlm`` / ``diffusion``."""
-    runtime_fields = {key: value for key, value in model.metadata}
     facts = dict(model.catalog_facts)
-    explicit_domain = str(runtime_fields.get("domain") or facts.get("workload_domain") or "").strip().lower()
+    explicit_domain = str(model.domain or facts.get("workload_domain") or "").strip().lower()
     if _is_workload_domain(explicit_domain):
         return explicit_domain
     for plan in model.layer_plans:

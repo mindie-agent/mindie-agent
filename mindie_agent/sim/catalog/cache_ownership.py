@@ -40,27 +40,33 @@ from dataclasses import dataclass
 from typing import Literal
 
 from mindie_agent.contracts.ir.types import MeshAxisName
-from mindie_agent.sim.catalog.cache_pages import CachePageGroup
-from mindie_agent.sim.catalog.cache_pools import HybridPoolReceipt, PoolAllocatorContract
-from mindie_agent.sim.schema.json_wire import JsonObject, JsonValue, JsonNull, wire_integer, wire_mapping
-from mindie_agent.sim.catalog.config import _float, _int, _required_int, config_sequence, entry_value
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case, Software
-from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.catalog.cache_components import (
     layer_cache_components,
     layer_stage_map,
     producer_kv_head_range,
     recurrent_checkpoint_bytes,
 )
+from mindie_agent.sim.catalog.cache_pages import CachePageGroup
+from mindie_agent.sim.catalog.cache_pools import HybridPoolReceipt, PoolAllocatorContract
 from mindie_agent.sim.catalog.cache_sizes import _ceil_div
+from mindie_agent.sim.catalog.config import _float, _int, _required_int, config_sequence
 from mindie_agent.sim.catalog.context_parallel import (
     cp_interleave,
     layer_dcp_degree,
     layer_dcp_factors,
 )
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec, RecurrentStateSnapshot
+from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    wire_integer,
+    wire_mapping,
+)
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -1052,7 +1058,7 @@ def batch_cache_footprint(
     runtime = case.runtime
     layer_stages = _layer_stages(model, parallel, Slot.of(runtime))
     shared_mode = runtime.prefix_cache_mode == "shared"
-    if entry_value(model.metadata, "cache_allocator").value_or("") == "paired_sfa":
+    if model.cache_policy.cache_allocator == "paired_sfa":
         return _paired_sfa_batch_footprint(
             case, requests=requests, phase=phase, padded=padded,
             layer_stages=layer_stages, stages=stages, shared_mode=shared_mode,

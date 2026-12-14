@@ -58,9 +58,13 @@ def test_decode_operator_work_formula(workload, suffix, work_metric, expected, p
         matches = [row for row in origin.bundle.operators if row.occurrence.op_id == op_id]
         perf.check("operator_count", 1, len(matches), culprit=f"topology: {op_id}")
         row = matches[0]
+        local_shape = (
+            row.logical_op.value.logical_outputs[0].shape
+            if row.logical_op.present and row.logical_op.value.logical_outputs else ()
+        )
         perf.check(work_metric, expected, getattr(row, work_metric),
                    culprit=f"compute: {op_id} ({row.recipe})", relation="close",
-                   details={"local_shape": row.op_spec.local_shape})
+                   details={"local_shape": local_shape})
 
 
 @pytest.mark.parametrize("workload", [QWEN_DENSE, QWEN_MOE, GDN], ids=["A2", "A3", "A5"])
@@ -94,17 +98,24 @@ def test_directional_memory_and_cube_vector_capacity(workload, perf):
                 perf.check("cube_mfu", row.flops / (row.cube_peak_flops_per_s * seconds),
                            metric.cube_mfu.value, relation="close", culprit=f"compute: {node}")
                 cube_ops += 1
-            if row.vector_ops and row.op_spec and not vector_ops:
+            if row.vector_ops and row.logical_op.present and not row.link_bytes and not vector_ops:
                 # The descriptive analysis exposes nominal vector utilization even when
                 # the occurrence receipt cannot qualify issued-vector supply.
+                logical = row.logical_op.value
                 peaks = extract_hardware_peaks(case, stage=o.stage, replica=o.replica)
-                op = row.op_spec.to_dict()
+                op = {
+                    "op_id": logical.op_id, "family": row.family, "recipe": row.recipe,
+                    "stage": logical.stage, "dtype": row.dtype,
+                    "flops": row.flops, "vector_ops": row.vector_ops,
+                    "hbm_bytes": row.hbm_total_bytes, "mte2_bytes": row.mte2_bytes,
+                    "mte3_bytes": row.mte3_bytes, "link_bytes": row.link_bytes,
+                    "metadata": (),
+                }
                 analyzed = analyze_operator_row({"operator": op, "duration_ms": row.dur_us / 1000}, case)
-                if op["vector_ops"] > 0 and not dict(op["metadata"]).get("resource_work", {}).get("vector"):
-                    expected = op["vector_ops"] / (peaks["vector_peak_ops_per_s"] * row.dur_us / 1e6)
-                    perf.check("vector_util", expected, analyzed["vec_mfu"], relation="close",
-                               culprit=f"compute: {node} AIV nominal supply")
-                    vector_ops += 1
+                expected = row.vector_ops / (peaks["vector_peak_ops_per_s"] * row.dur_us / 1e6)
+                perf.check("vector_util", expected, analyzed["vec_mfu"], relation="close",
+                           culprit=f"compute: {node} AIV nominal supply")
+                vector_ops += 1
         for metric, count in (("read_rows", reads), ("write_rows", writes),
                               ("cube_rows", cube_ops), ("vector_rows", vector_ops)):
             perf.check(metric, 0, count, relation="gt", culprit="decode/physical utilization coverage")

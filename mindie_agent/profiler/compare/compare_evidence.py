@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import pairwise
 from typing import Any
 
 from mindie_agent.profiler.analyze.classify import EVENT_BLOCKS
@@ -42,6 +43,7 @@ from .compare_metric import metric as _metric
 from .compare_metric import num as _num
 
 _ACCOUNTING_TOLERANCE_MS = 1e-6
+_NS_PER_MS = 1_000_000
 _ACCOUNTING_PAIRS = (
     ("device_busy_union_ms", "observed_event_span_ms"),
     ("busy_union_ms", "wall_ms"),
@@ -394,7 +396,7 @@ def _hierarchy(baseline: Mapping[str, Any], candidate: Mapping[str, Any],
 
 def window_basis(report: Mapping[str, Any]) -> str | None:
     declared = report.get("comparison_window_basis")
-    if declared in ("whole_capture", "explicit_steps"):
+    if declared in ("whole_capture", "explicit_steps", "request_overlap"):
         return declared
     provenance = report.get("window_provenance")
     if isinstance(provenance, Mapping) and (basis := auto_window_basis(provenance)):
@@ -408,7 +410,7 @@ def window_basis(report: Mapping[str, Any]) -> str | None:
 def auto_window_basis(provenance: Mapping[str, Any]) -> str | None:
     basis = provenance.get("selection_basis")
     source = provenance.get("source_table")
-    if basis in ("inferred_cadence", "measured_forward", "mixed_rank_local_windows"):
+    if basis in ("inferred_cadence", "measured_forward", "mixed_rank_local_windows", "request_overlap"):
         return "mixed_rank_local_windows" if provenance.get("missing_forward_ranks") else basis
     if basis in ("full_range", "whole_capture"):
         return "whole_capture"
@@ -421,6 +423,33 @@ def auto_window_basis(provenance: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _primary_intervals(report: Mapping[str, Any]) -> dict[str, list[float]]:
+    """Sections manage reader budgets. Only consecutive primary starts are interval samples."""
+    provenance, rows = report.get("window_provenance"), report.get("window_accounting")
+    if not isinstance(provenance, Mapping) or not isinstance(rows, list) or not rows:
+        return {}
+    starts = provenance.get("primary_starts_ns")
+    if (not isinstance(starts, list) or len(starts) < 2 or any(type(t) is not int for t in starts)
+            or any(a >= b for a, b in pairwise(starts)) or not isinstance(rows[0], Mapping)):
+        return {}
+    rank = rows[0].get("rank_id")
+    if not isinstance(rank, str):
+        return {}
+    bounds = set(starts)
+    cursor = starts[0]
+    for row in rows:
+        if (not isinstance(row, Mapping) or row.get("rank_id") != rank or row.get("step") is not None
+                or row.get("window_start_ns") != cursor):
+            return {}
+        end = row.get("window_end_ns")
+        if type(end) is not int or end <= cursor or end not in bounds:
+            return {}
+        cursor = end
+    if cursor != starts[-1]:
+        return {}
+    return {rank: [(b - a) / _NS_PER_MS for a, b in pairwise(starts)]}
+
+
 def observed_quantities(report: Mapping[str, Any]) -> dict[str, Any]:
     """Return independently measured device-window and request distributions."""
     from .compare_metric import observed_distribution
@@ -430,11 +459,14 @@ def observed_quantities(report: Mapping[str, Any]) -> dict[str, Any]:
     requests = archive.get("requests", [])
     rows = report.get("window_accounting")
     basis = window_basis(report)
-    spans = defaultdict(list)
-    for row in rows if isinstance(rows, list) else ():
-        if isinstance(row, Mapping):
-            span = row.get("observed_event_span_ms", row.get("wall_ms"))
-            spans[str(row.get("rank_id"))].append(span)
+    if basis == "request_overlap":
+        spans = _primary_intervals(report)
+    else:
+        spans = defaultdict(list)
+        for row in rows if isinstance(rows, list) else ():
+            if isinstance(row, Mapping):
+                span = row.get("observed_event_span_ms", row.get("wall_ms"))
+                spans[str(row.get("rank_id"))].append(span)
     return {
         "device_window_basis": basis,
         "device_window_span_ms": observed_distribution(

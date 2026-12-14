@@ -281,3 +281,194 @@ def test_native_swap_blocks_batch_round_trip() -> None:
     torch.ops._C_ascend.swap_blocks_batch(blocks(saved), blocks(restored), sizes, 0)
     torch_npu.npu.synchronize()
     assert torch.equal(restored.cpu(), expected)
+
+
+def test_b4_host_submission_zero_kernel_view_logical_nodes() -> None:
+    """Host submission evaluates zero-kernel views natively on LogicalOpNode without false-rejecting contiguous views."""
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_contracts import OpPortContract
+    from mindie_agent.sim.ir.op_domain_contracts import (
+        LogicalOpAttributes,
+        TensorLayoutDeclaration,
+    )
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpLoweringContract,
+    )
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.runtime.host_submission import (
+        StarsDescriptorQueue,
+        StarsSpec,
+        is_zero_kernel_view,
+    )
+
+    # Contiguous view/barrier with logical_attrs.view=True and NO source_layout (local_tp/sequence_parallel/ssa_builder).
+    contiguous_view = LogicalOpNode(
+        "view_0", "view", 0, "decode", (), (), (), (), "view",
+        logical_attrs=LogicalOpAttributes(view=Slot.of(True)),
+    )
+    zero_launch_barrier = LogicalOpNode(
+        "bar_0", "barrier", 0, "decode", (), (), (), (), "barrier",
+        logical_attrs=LogicalOpAttributes(view=Slot.of(True)),
+        execution=OpExecutionContract(lowering=OpLoweringContract(launch_count=Slot.of(0))),
+    )
+    strided_unproven_slice = LogicalOpNode(
+        "slice_0", "slice_view", 0, "decode", (), (), (), (), "view",
+        logical_attrs=LogicalOpAttributes(view=Slot.of(True)),
+    )
+    non_dense_slice = LogicalOpNode(
+        "slice_1", "slice_view", 0, "decode", (), (), (), (), "view",
+        logical_attrs=LogicalOpAttributes(view=Slot.of(True)),
+        ports=OpPortContract(
+            source_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of((4, 8)), strides=(16, 1))),
+        ),
+    )
+    active_tensor_view = LogicalOpNode(
+        "view_work", "tensor_view", 0, "decode", (), (), (), (), "view",
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(resource_work=Slot.of(ResourceWorkTerms(aiv_ops=128.0))),
+        ),
+    )
+    assert is_zero_kernel_view(contiguous_view)
+    assert is_zero_kernel_view(zero_launch_barrier)
+    assert not is_zero_kernel_view(strided_unproven_slice)
+    assert not is_zero_kernel_view(non_dense_slice)
+    assert not is_zero_kernel_view(active_tensor_view)
+
+    engine = Engine((Resource("aic", 1.0, "ops"),))
+    ready = engine.submit("ready")
+    queue = StarsDescriptorQueue(StarsSpec("die", 64, 1, 0.5, 1.0, "descriptor_ready", "test"))
+    done, rec = queue.submit_kernel(
+        engine, replay=0, stream="compute", kernel_occurrence=0,
+        descriptor_ready=ready, work={}, op=Slot.of(contiguous_view),
+    )
+    engine.advance()
+    assert done.done and not rec.present
+
+
+def test_b4_tile_solver_and_dp_cohort_dedup_pure_ssa() -> None:
+    """Tile solver and DP cohort dedup consume LogicalOpNode / PhysicalKernelOp without shadow IR."""
+    from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
+    from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams, MatrixKernelSpec
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_contracts import OpShardingContract
+    from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry, LogicalOpAttributes
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.runtime.dp_cohort_dedup import (
+        _dag_reachability_masks,
+        _has_megamoe_cross_dp_group,
+        _ops_symmetric,
+    )
+    from mindie_agent.sim.prediction.runtime.tile_solver import (
+        TileCandidate,
+        TileShape,
+        _resolve_problem_geometry,
+    )
+
+    cand_logical = TileCandidate("resident_1pass", TileShape(64, 64, 64), 2, (1, 0), 1, 1, (), logical_flops=2 * 32 * 128 * 256)
+    logical_mat = LogicalOpNode(
+        "mat_0", "matmul", 0, "decode", (), (), (), (), "matmul",
+        logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(32, 128, 256))),
+    )
+    geo_logical = _resolve_problem_geometry(cand_logical, Slot.of(logical_mat))
+    assert geo_logical.present and geo_logical.value[:3] == (32, 128, 256)
+
+    abi = ResolvedAbiCapability("gmm", "gmm", True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT)
+    cand_phys = TileCandidate("resident_1pass", TileShape(64, 64, 64), 2, (1, 0), 1, 1, (), logical_flops=2 * 64 * 128 * 256)
+    phys_grouped = PhysicalKernelOp(
+        (0, 0, 0, "gmm_0"), ("gmm_0",), "matrix", abi, (), (),
+        MatrixKernelSpec(
+            variant="grouped_gemm", m=64, n=128, k=256,
+            grouped=Slot.of(GroupedMatrixParams(group_rows=(16, 16, 16, 16))),
+        ),
+        0, EMPTY_SLOT, 0, "eager", (), (),
+    )
+    geo_phys = _resolve_problem_geometry(cand_phys, Slot.of(phys_grouped))
+    assert geo_phys.present and geo_phys.value[3] == (16, 16, 16, 16)
+
+    n0 = LogicalOpNode(
+        "op0", "matmul", 0, "decode", (), (), (), (), "matmul",
+        sharding=OpShardingContract(group_ranks=(0, 1)), requests=("req-a",),
+    )
+    n1 = LogicalOpNode(
+        "op0", "matmul", 0, "decode", (), (), (), (), "matmul",
+        sharding=OpShardingContract(group_ranks=(2, 3)), requests=("req-b",),
+    )
+    n_diff = LogicalOpNode(
+        "op0", "matmul", 0, "decode", (), (), (), (), "matmul", requests=("req-b",),
+        logical_attrs=LogicalOpAttributes(top_k=Slot.of(4)),
+    )
+    assert _ops_symmetric(n0, n1, "r0", {"req-a": "q0"}, "r1", {"req-b": "q0"})
+    assert not _ops_symmetric(n0, n_diff, "r0", {"req-a": "q0"}, "r1", {"req-b": "q0"})
+
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+
+    megamoe = LogicalOpNode(
+        "mm_0", "moe_dispatch", 0, "decode", (), (), (), (), "moe_transport",
+        sharding=OpShardingContract(wire_bytes=Slot.of(8192.0)),
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("megamoe"))),
+    )
+    assert _has_megamoe_cross_dp_group((megamoe,))
+
+    c0 = LogicalOpNode("c0", "matmul", 0, "decode", (), (), (), (), "matmul")
+    c1 = LogicalOpNode("c1", "barrier", 0, "decode", (), (), (), ("c0",), "barrier")
+    anc, desc = _dag_reachability_masks((c0, c1))
+    assert (anc[1] & 1) == 1 and (desc[0] & 2) == 2
+
+
+def test_b4_runtime_and_serving_ast_locks() -> None:
+    """Enforce L3 purity, zero hot-loop semantic_projection, and retired dead paths across B4 runtime/serving files."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    l4_forbidden = ("fusion_regions", "graph_rewrite", "frontend.iteration")
+    for rel in (
+        "mindie_agent/sim/prediction/runtime/dp_cohort_dedup.py",
+        "mindie_agent/sim/prediction/runtime/host_submission.py",
+        "mindie_agent/sim/prediction/runtime/tile_solver.py",
+    ):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "query_ports" not in text
+        l4_hits = [
+            node.module
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, ast.ImportFrom) and node.module and any(bad in node.module for bad in l4_forbidden)
+        ]
+        assert not l4_hits, f"{rel} illegally imports L4 {l4_hits}"
+
+    dedup_text = (root / "mindie_agent/sim/prediction/runtime/dp_cohort_dedup.py").read_text(encoding="utf-8")
+    assert "expand_dedup_graph_artifacts" not in dedup_text
+    dedup_tree = ast.parse(dedup_text)
+    dedup_symbols = {
+        n.attr if isinstance(n, ast.Attribute) else n.id
+        for n in ast.walk(dedup_tree)
+        if isinstance(n, (ast.Attribute, ast.Name))
+    }
+    assert "semantic_projection" not in dedup_symbols
+    dedup_defs = {n.name for n in ast.walk(dedup_tree) if isinstance(n, ast.FunctionDef)}
+    assert {"_mirror_replica_resources", "_ops_symmetric"} <= dedup_defs
+
+    serving_text = (root / "mindie_agent/sim/prediction/disaggregated/serving.py").read_text(encoding="utf-8")
+    assert "bindings.recipes" not in serving_text
+    serving_runtime_modules = {
+        stmt.module
+        for stmt in ast.parse(serving_text).body
+        if isinstance(stmt, ast.ImportFrom) and stmt.module
+    }
+    assert "mindie_agent.sim.schema.operators" not in serving_runtime_modules, (
+        "schema.operators must be TYPE_CHECKING-only in serving.py"
+    )
+
+    core_checks = {
+        "mindie_agent/sim/prediction/runtime/host_submission.py": ("is_zero_kernel_view", {"local_shape", "layout"}),
+        "mindie_agent/sim/prediction/runtime/tile_solver.py": ("_resolve_logical_problem_geometry", {"local_shape", "flops"}),
+        "mindie_agent/sim/prediction/runtime/dp_cohort_dedup.py": ("_has_megamoe_cross_dp_group", {"link_bytes"}),
+    }
+    for rel, (fn_name, banned) in core_checks.items():
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name)
+        attrs = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
+        assert not (attrs & banned), f"{rel}:{fn_name} read banned attrs {attrs & banned}"

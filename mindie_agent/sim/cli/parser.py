@@ -71,7 +71,7 @@ CLI_HELP_DESCRIPTION = (
     "       solve         Deployment solver (colocated or P/D disaggregated) with HBM budget & latency breakdown\n"
     "       export        Fixed-parallelism scenario export (.html, .xlsx, or msprof trace_view.json)\n"
     "       matrix        Multi-model operator matrix, msprof trace bundle & deduplicated benchmark plan\n"
-    "       quickstart    Compact golden commands, quantization defaults & 2-pass agent optimization loop\n"
+    "       quickstart    Runnable examples for composition, prediction, optimization and reports\n"
     "       catalog       List built-in models, hardware SKUs (--hardware), presets (--presets) & quant (--quant)\n"
     "  2. Calibration & Hardware Onboarding:\n"
     "       onboard-sku / onboard-operator / observations / accuracy / validate / obs / calibrate\n"
@@ -226,18 +226,16 @@ def _add_sdk_step_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
     pred_tiers.add_argument("--primitives")
     pred_tiers.add_argument("--output", "-o")
 
-    opt = sub.add_parser("optimize", help="solve the certified 5-level primal-dual optimization ladder")
+    opt = sub.add_parser("optimize", help="report resource limits and replay optimization candidates on the same engine")
     opt.add_argument("case")
     opt.add_argument("--phase", choices=STEP_PHASES, default="decode")
     opt.add_argument("--tokens", type=int, default=1)
     opt.add_argument("--context", type=int, default=0)
     opt.add_argument("--sequences", type=int, default=1)
     opt.add_argument("--scope", choices=("body", "model"), default="model")
-    opt.add_argument("--stack", default=None, help="runtime stack name or manifest path (domain-aware default when omitted)")
+    opt.add_argument("--stack", default=None, help="assert the expected stack ID of this case")
     opt.add_argument("--max-trials", type=int, default=DEFAULT_OPTIMIZE_MAX_TRIALS)
-    opt.add_argument("--isolated", action="store_true")
-    opt.add_argument("--event-limit", type=int, default=0)
-    opt.add_argument("--primitives")
+    opt.add_argument("--primitives", help="sealed primitive table path")
     opt.add_argument("--output", "-o")
     add_admission_mode(opt)
 
@@ -316,8 +314,6 @@ def _add_catalog_and_solve_parsers(sub: argparse._SubParsersAction[_ParserT]) ->
                        choices=("eager", "shipping", "proposed", "target"))
     solve.add_argument("--mode", choices=("modeling", "simulation"), default="modeling",
                        help="modeling (Before sim vs After SLA target ceiling) or simulation (Layer-2 bound ops only)")
-    solve.add_argument("--rewrite-plan", default=None,
-                       help="optional Pass-2 Agent semantic rewrite plan JSON")
     solve.add_argument("--jobs", default=None,
                        help="worker budget for parallel candidate evaluation (positive integer or 'auto')")
     solve.add_argument("--output", "-o")

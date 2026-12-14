@@ -20,12 +20,14 @@ import hashlib
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, runtime_checkable
 
 from mindie_agent.core.memo_scope import _bounded_lru_cache
-from mindie_agent.sim.ir.total_values import JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
 from mindie_agent.sim.prediction.engine import Engine, Event
-from mindie_agent.sim.prediction.program.stages import KernelProgram, Program, Stage
+from mindie_agent.sim.prediction.program.stages import Program
 from mindie_agent.sim.prediction.runtime.contracts import (
     JsonField,
     project_json_fields,
@@ -39,13 +41,24 @@ from mindie_agent.sim.schema.invocation import (
     invocation_wire_json,
 )
 from mindie_agent.sim.schema.json_wire import decode_json_object
-from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Case
-    from mindie_agent.sim.schema.hardware import Device
+    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.hardware import Device, Hardware
 
     from .binding import Recipe, RecipeContext, _IdentityValue
+
+    class _ModelDtype(Protocol):
+        @property
+        def compute_dtype(self) -> str: ...
+
+    class _InvocationCase(Protocol):
+        @property
+        def machine(self) -> Hardware: ...
+        @property
+        def runtime(self) -> Software: ...
+        @property
+        def model(self) -> _ModelDtype | None: ...
 
 
 InvocationRecord = Mapping[str, JsonValue | Mapping[str, tuple[str, ...]]]
@@ -60,17 +73,55 @@ class _AlgorithmRecipe(Protocol):
     def algorithm(self) -> str: ...
 
 
-@runtime_checkable
-class _RecipeDeclaration(Protocol):
-    @property
-    def metadata(self) -> Mapping[str, JsonValue]: ...
+_ProgramOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
 
-def _context_operator(context: RecipeContext) -> OpSpec:
-    op = context.op
-    if TYPE_CHECKING:
-        assert isinstance(op, OpSpec)
-    return op
+def _op_family(op: _ProgramOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        return op.family
+    sem = op.execution.lowering.semantic_family
+    return sem.value.value if sem.present else op.semantic_kind
+
+
+def _op_binding_label(op: _ProgramOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        abi = op.abi_binding
+        return abi.implementation_id or abi.abi_id or abi.aclnn_symbol or op.family
+    lowering = op.execution.lowering
+    return (
+        lowering.kernel.value.value if lowering.kernel.present else
+        lowering.implementation.value if lowering.implementation.present else
+        lowering.native_kind.value.value if lowering.native_kind.present else
+        lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else _op_family(op)
+    )
+
+
+def _op_dtype(op: _ProgramOp, fallback: str) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        return (op.outputs[0].dtype.value if op.outputs else "") or fallback
+    return (
+        op.logical_outputs[0].dtype.value if op.logical_outputs
+        else (op.quant.output_format.text_or("") or op.quant.compute_format.text_or(""))
+    ) or fallback
+
+
+def _op_layout(op: _ProgramOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        return op.outputs[0].storage_format if op.outputs else ""
+    if op.logical_attrs.view.value_or(False):
+        return "strided"
+    outs = op.ports.tensor_outputs
+    return outs[0].layout.value.format if (outs and outs[0].layout.present) else ""
+
+
+def _op_phase(op: _ProgramOp) -> str:
+    return op.role if isinstance(op, LogicalOpNode) else ""
+
+
+def _context_operator(context: RecipeContext) -> _ProgramOp:
+    if not isinstance(context.op, (LogicalOpNode, PhysicalKernelOp)):
+        raise ModelingError("invocation_context_requires_operator")
+    return context.op
 
 
 @dataclass(frozen=True)
@@ -98,65 +149,46 @@ class InvocationProgram(_InvocationFields):
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         if TYPE_CHECKING:
             assert isinstance(engine, Engine)
-        startup_ms = max((self.timing.startup_ms, *(item.startup_ms
-                          for item in self.constraints)), default=self.timing.startup_ms)
-        minimum_ms = max((self.timing.minimum_ms, *(item.minimum_ms
-                          for item in self.constraints)), default=self.timing.minimum_ms)
+        startup_ms = max((self.timing.startup_ms, *(c.startup_ms for c in self.constraints)), default=self.timing.startup_ms)
+        minimum_ms = max((self.timing.minimum_ms, *(c.minimum_ms for c in self.constraints)), default=self.timing.minimum_ms)
         if startup_ms == 0 and ready.done:
             body_prog = self.body_resolver() if self.body_resolver is not None else self.body
             body = body_prog.start(engine, name + ":body", ready, owner=owner)
             if minimum_ms == 0:
                 return body
-            immediate_floor = engine.submit(
-                name + ":minimum", after=(ready,), latency=minimum_ms, owner=owner,
-            )
-            return engine.submit(name + ":complete", after=(body, immediate_floor), owner=owner)
-
+            floor_ev = engine.submit(name + ":minimum", after=(ready,), latency=minimum_ms, owner=owner)
+            return engine.submit(name + ":complete", after=(body, floor_ev), owner=owner)
         completion = engine.future(name + ":complete")
-        floor: Event | None = (
-            engine.submit(name + ":minimum", after=(ready,), latency=minimum_ms, owner=owner)
-            if minimum_ms else None
-        )
+        floor = engine.submit(name + ":minimum", after=(ready,), latency=minimum_ms, owner=owner) if minimum_ms else None
+
+        def finish(_: Event) -> None:
+            engine.resolve(completion)
 
         def launch(startup: Event) -> None:
-            # Expand the body only after startup has completed. This keeps idle
-            # invocation state bounded and preserves the body's input readiness.
             body_prog = self.body_resolver() if self.body_resolver is not None else self.body
             body = body_prog.start(engine, name + ":body", startup, owner=owner)
-            dependencies = (body,) if floor is None else (body, floor)
+            deps = (body,) if floor is None else (body, floor)
+            engine.submit(name + ":body_complete", after=deps, owner=owner, on_complete=finish)
 
-            def resolve_body(_: Event) -> None:
-                engine.resolve(completion)
-
-            engine.submit(
-                name + ":body_complete", after=dependencies, owner=owner,
-                on_complete=resolve_body,
-            )
-
-        engine.submit(
-            name + ":startup", after=(ready,), latency=startup_ms,
-            on_complete=launch, owner=owner,
-        )
+        engine.submit(name + ":startup", after=(ready,), latency=startup_ms, on_complete=launch, owner=owner)
         return completion
 
 
-def invocation_identity(
-    case: Case, op: OpSpec, scope: str | None, device: Device,
-) -> dict[str, _IdentityValue]:
-    lowering = op.execution.lowering
+def invocation_identity(case: _InvocationCase, op: _ProgramOp, scope: str | None, device: Device) -> dict[str, _IdentityValue]:
+    implementation = (
+        op.abi_binding.implementation_id if isinstance(op, PhysicalKernelOp)
+        else op.execution.lowering.implementation.value_or("")
+    )
+    default_dtype = case.model.compute_dtype if case.model is not None else ""
     return {
-        "hardware": {"key": case.machine.hardware_key or case.machine.sku,
-                     "architecture": case.machine.arch_family,
-                     "compute_units": device.compute_units,
-                     "resource_units": dict(device.resource_units)},
-        "runtime": case.runtime.stack_impl,
-        "revision": case.runtime.stack_version,
-        "format": case.runtime.kernel_format,
-        "kernel": lowering.kernel.value.value if lowering.kernel.present else op.recipe,
-        "implementation": lowering.implementation.value_or(""),
-        "dtype": op.dtype or case.model.compute_dtype,
-        "layout": op.layout,
-        "replay_scope": scope or "none",
+        "hardware": {
+            "key": case.machine.hardware_key or case.machine.sku, "architecture": case.machine.arch_family,
+            "compute_units": device.compute_units, "resource_units": dict(device.resource_units),
+        },
+        "runtime": case.runtime.stack_impl, "revision": case.runtime.stack_version,
+        "format": case.runtime.kernel_format, "kernel": _op_binding_label(op),
+        "implementation": implementation, "dtype": _op_dtype(op, default_dtype),
+        "layout": _op_layout(op), "replay_scope": scope or "none",
     }
 
 
@@ -181,25 +213,31 @@ class InvocationPolicy:
         self, context: RecipeContext, recipe: Recipe | None, *, devices: Sequence[Device] = (),
     ) -> _InvocationSelection | None:
         op = _context_operator(context)
-        lowering = op.execution.lowering
-        explicit_class = lowering.invocation_class.text_or("")
-        if not explicit_class and lowering.program_execution.present:
-            explicit_class = lowering.program_execution.value.execution_class.text_or("")
+        if isinstance(op, PhysicalKernelOp):
+            explicit_class, source_boundary, has_fusion_group = "", "kernel", False
+        else:
+            lowering = op.execution.lowering
+            explicit_class = lowering.invocation_class.text_or("")
+            if not explicit_class and lowering.program_execution.present:
+                explicit_class = lowering.program_execution.value.execution_class.text_or("")
+            source_boundary = op.source_boundary
+            has_fusion_group = op.execution.fusion.fusion_group_key.present
+        family = _op_family(op)
         # A receive-only rank still enters an explicitly declared native
         # group. It may match a kernel rule even without locally charged work;
         # absent that rule, hardware class selection still requires evidence.
         if (context.service_boundary != "device_kernel"
                 or (not context.work and not _recipe_algorithm(recipe)
-                    and not (op.source_boundary == "kernel" and explicit_class)
-                    and not op.execution.fusion.fusion_group_key.present)
-                or op.family in {"barrier", "token_commit"}):
+                    and not (source_boundary == "kernel" and explicit_class)
+                    and not has_fusion_group)
+                or family in {"barrier", "token_commit"}):
             return None
         service_identity = context.service_identity
         hardware = service_identity["hardware"]
         if TYPE_CHECKING:
             assert isinstance(hardware, Mapping)
         identity = {**service_identity, "hardware": hardware["key"],
-                    "recipe": op.recipe, "family": op.family, "phase": op.phase}
+                    "recipe": _op_binding_label(op), "family": family, "phase": _op_phase(op)}
         matches = [(len(match), timing, key, match) for match, timing, key in self.rules
                    if all(identity.get(axis) == value for axis, value in match.items())]
         if not matches:
@@ -225,7 +263,7 @@ def hardware_invocation(
     classes: tuple[str, ...]
     if explicit_class:
         classes = (explicit_class,)
-    elif work.get("link", 0) or _context_operator(context).family == "collective":
+    elif work.get("link", 0) or _op_family(_context_operator(context)) == "collective":
         # Communication libraries and pure DMA do not imply an AIV kernel.
         return None
     else:
@@ -279,20 +317,11 @@ def _cached_hardware_invocation(
 
 @dataclass(frozen=True, slots=True)
 class _FloorJoinProgram:
-    """Zero-startup invocation whose completion floor needs no second task.
-
-    The declared floor completes at ``ready + minimum`` and the invocation
-    completes at ``max(body, floor)``.  When the input is already ready that
-    instant is known at submission, so one zero-work boundary with an explicit
-    release expresses it exactly.  A not-yet-ready input keeps the general
-    ``InvocationProgram`` (startup, floor and join) unchanged.
-    """
+    """Zero-startup invocation whose completion floor needs no second task."""
 
     body: Program
     minimum_ms: float
-    #: The selection provenance is carried as data; SOL admission reads it.
     provenance_fields: tuple[JsonField, ...] = ()
-    #: Independently provenanced merged floors; empty keeps legacy behavior.
     constraints: tuple[FloorConstraint, ...] = ()
 
     @property
@@ -300,138 +329,52 @@ class _FloorJoinProgram:
         return project_json_fields(self.provenance_fields)
 
     def effective_minimum(self) -> float:
-        return max((self.minimum_ms, *(item.minimum_ms
-                                       for item in self.constraints)),
-                   default=self.minimum_ms)
+        return max((self.minimum_ms, *(item.minimum_ms for item in self.constraints)), default=self.minimum_ms)
 
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         minimum = self.effective_minimum()
         if ready.time is None:
             return InvocationProgram(
-                self.body,
-                InvocationTiming.create(minimum_ms=minimum, provenance=self.provenance),
-                self.constraints,
+                self.body, InvocationTiming.create(minimum_ms=minimum, provenance=self.provenance), self.constraints,
             ).start(engine, name, ready, owner=owner)
         body = self.body.start(engine, name + ":body", ready, owner=owner)
-        return engine.submit(
-            name + ":complete", after=(body,),
-            release=ready.time + minimum, owner=owner,
-        )
+        return engine.submit(name + ":complete", after=(body,), release=ready.time + minimum, owner=owner)
 
 
 def _constraints(context: RecipeContext, timing: InvocationTiming) -> tuple[FloorConstraint, ...]:
     """Keep each merged source's floor and provenance separate."""
-    constraints = [FloorConstraint.create(timing.startup_ms, timing.minimum_ms,
-                                   timing.provenance, "invocation")]
+    constraints = [FloorConstraint.create(timing.startup_ms, timing.minimum_ms, timing.provenance, "invocation")]
     minimum = float(context.minimum_ms or 0.0)
     if minimum > 0:
-        constraints.append(FloorConstraint.create(
-            0.0, minimum,
-            _minimum_provenance(context),
-            "observation_diagnostic"))
+        constraints.append(FloorConstraint.create(0.0, minimum, dict(context.minimum_provenance or {}), "observation_diagnostic"))
     return tuple(constraints)
 
 
-def _minimum_provenance(context: RecipeContext) -> JsonObject:
-    provenance: Mapping[str, JsonValue] = context.minimum_provenance
-    return dict(provenance or {})
+def _is_algorithm_recipe(recipe: Recipe | None) -> TypeGuard[_AlgorithmRecipe]:
+    return isinstance(recipe, _AlgorithmRecipe)
 
 
 def _recipe_algorithm(recipe: Recipe | None) -> str | None:
-    return recipe.algorithm if isinstance(recipe, _AlgorithmRecipe) else None
-
-
-_RecipeCandidate = TypeVar("_RecipeCandidate")
-
-
-def _has_recipe_declaration(recipe: _RecipeCandidate) -> TypeGuard[_RecipeDeclaration]:
-    return isinstance(recipe, _RecipeDeclaration) and isinstance(recipe.metadata, Mapping)
-
-
-def _recipe_launch_fields(recipe: Recipe | None) -> Mapping[str, JsonValue] | None:
-    if _has_recipe_declaration(recipe):
-        fields = recipe.metadata
-        if "launch_count" in fields or "launch_boundaries" in fields:
-            return fields
-    return None
+    return recipe.algorithm if _is_algorithm_recipe(recipe) else None
 
 
 def _declared_launch_count(recipe: Recipe | None, context: RecipeContext) -> int:
     """Return declared sequential device kernel launch count (default 1)."""
-    fields = _recipe_launch_fields(recipe)
-    raw = fields.get("launch_count") if fields is not None else None
-    if fields is None and isinstance(context.op, OpSpec):
+    del recipe
+    raw: int | None = None
+    if isinstance(context.op, PhysicalKernelOp):
+        raw = len(context.op.abi_binding.device_kernel_expansion) or 1
+    elif isinstance(context.op, LogicalOpNode):
         lowering = context.op.execution.lowering
         program = lowering.program_execution
-        submitted = program.value.submitted_kernels.value_or(1) if program.present else 1
-        raw = lowering.launch_count.value_or(submitted)
-    if type(raw) is int and raw >= 0:
-        return raw
-    return 1
+        raw = lowering.launch_count.value_or(program.value.submitted_kernels.value_or(1) if program.present else 1)
+    return raw if type(raw) is int and raw >= 0 else 1
 
 
-def _nonempty_boundary_names(raw: JsonValue | None) -> TypeGuard[Sequence[str]]:
-    return isinstance(raw, (list, tuple)) and bool(raw) and all(type(item) is str and item for item in raw)
-
-
-def _declared_launch_boundaries(recipe: Recipe) -> tuple[str, ...]:
-    """Return declared sequential launch-boundary stage names when present."""
-    fields = _recipe_launch_fields(recipe)
-    raw = fields.get("launch_boundaries") if fields is not None else None
-    if _nonempty_boundary_names(raw):
-        return tuple(raw)
-    return ()
-
-
-def _wrap_launch_program(
-    body: Program, timing: InvocationTiming, constraints: tuple[FloorConstraint, ...],
-) -> Program:
+def _wrap_launch_program(body: Program, timing: InvocationTiming, constraints: tuple[FloorConstraint, ...]) -> Program:
     if timing.startup_ms == 0 and timing.minimum_ms > 0:
         return _FloorJoinProgram(body, timing.minimum_ms, snapshot_json_fields(timing.provenance), constraints)
     return InvocationProgram(body, timing, constraints)
-
-
-def _wrap_boundary_stages(
-    program: Program,
-    boundaries: tuple[str, ...],
-    timing: InvocationTiming,
-    single_constraints: tuple[FloorConstraint, ...],
-) -> Program | None:
-    """Wrap each declared launch-boundary Stage in its own per-launch invocation."""
-    if not isinstance(program, KernelProgram):
-        return None
-    stage_names = [s.name for s in program.stages]
-    if len(stage_names) == len(boundaries) and set(stage_names) == set(boundaries):
-        if any(s.acquire or s.free or s.previous for s in program.stages):
-            return None
-        wrapped = tuple(
-            Stage(
-                s.name,
-                after=s.after,
-                program=Slot.of(_wrap_launch_program(
-                    KernelProgram((replace(s, after=()),)),
-                    timing,
-                    single_constraints,
-                )),
-            )
-            for s in program.stages
-        )
-        return KernelProgram(wrapped, minimum_ms=program.minimum_ms)
-    if (
-        len(program.stages) == 2
-        and program.stages[0].name == "setup"
-        and program.stages[1].name == "body"
-        and program.stages[1].program.present
-    ):
-        inner = _wrap_boundary_stages(
-            program.stages[1].program.value, boundaries, timing, single_constraints,
-        )
-        if inner is not None:
-            return KernelProgram(
-                (program.stages[0], replace(program.stages[1], program=Slot.of(inner))),
-                minimum_ms=program.minimum_ms,
-            )
-    return None
 
 
 def lower_invocation(recipe: Recipe, context: RecipeContext) -> Program:
@@ -445,31 +388,8 @@ def lower_invocation(recipe: Recipe, context: RecipeContext) -> Program:
         return recipe.lower(replace(context, invocation_timing=None))
     body = recipe.lower(replace(context, minimum_ms=0, invocation_timing=None))
     if launch_count > 1 and (timing.startup_ms > 0.0 or timing.minimum_ms > 0.0):
-        boundaries = _declared_launch_boundaries(recipe)
-        if len(boundaries) == launch_count:
-            single_constraints = (
-                FloorConstraint.create(timing.startup_ms, timing.minimum_ms,
-                                timing.provenance, "invocation"),
-            )
-            wrapped_body = _wrap_boundary_stages(body, boundaries, timing, single_constraints)
-            if wrapped_body is not None:
-                regime_min = float(context.minimum_ms or 0.0)
-                if regime_min > 0.0:
-                    regime_prov = _minimum_provenance(context)
-                    regime_constraint = (
-                        FloorConstraint.create(0.0, regime_min, regime_prov, "observation_diagnostic"),
-                    )
-                    return _FloorJoinProgram(
-                        wrapped_body, regime_min, snapshot_json_fields(regime_prov), regime_constraint,
-                    )
-                return wrapped_body
-        provenance = {**dict(timing.provenance), "launch_count": launch_count}
         timing = InvocationTiming.create(
-            startup_ms=timing.startup_ms * launch_count,
-            minimum_ms=timing.minimum_ms * launch_count,
-            provenance=provenance,
+            startup_ms=timing.startup_ms * launch_count, minimum_ms=timing.minimum_ms * launch_count,
+            provenance={**dict(timing.provenance), "launch_count": launch_count},
         )
-    constraints = _constraints(context, timing)
-    # Keep ``timing`` as the invocation's own declaration; the merged floor
-    # stays in ``constraints`` so its provenance is never overwritten.
-    return _wrap_launch_program(body, timing, constraints)
+    return _wrap_launch_program(body, timing, _constraints(context, timing))

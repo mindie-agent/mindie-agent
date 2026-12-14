@@ -59,6 +59,7 @@ class StructureEvent:
     weight: tuple[int, ...] = ()
     vocab_width: int = 0
     block: str = "Unclassified"
+    output_rows: int | None = None
 
 
 _MIXERS = {"attention", "gdn", "kda"}
@@ -220,7 +221,7 @@ def _superkernel_structure(
 @lru_cache(maxsize=2048)
 def _geometry(
     role: str, op_type: str, name: str, descriptors: tuple[str, str, str, str, str, str],
-) -> tuple[int, int, tuple[int, ...], int]:
+) -> tuple[int, int, tuple[int, ...], int, int | None]:
     first, _, rest = descriptors[0].partition(";")
     input_shape = _shape(first)
     output_shape = _shape(descriptors[3].partition(";")[0])
@@ -237,7 +238,8 @@ def _geometry(
         if (len(input_shape) == 2 and left == right and _shape(rest.partition(";")[0])
                 and len(dtype) > 1 and dtype[1].casefold().removeprefix("dt_") in {"int32", "int64"}):
             vocab = input_shape[0]
-    return left, right, weight, vocab
+    output_rows = prod(output_shape[:-1]) if role == "matrix" and len(output_shape) > 1 else None
+    return left, right, weight, vocab, output_rows
 
 
 def structure_event(
@@ -249,9 +251,10 @@ def structure_event(
     native_type = name if op_type.casefold() in {"", "n/a"} else op_type
     role = _launch_role(op_type, name)
     left = right = vocab = 0
+    output_rows = None
     weight: tuple[int, ...] = ()
     if role in {"embedding", "vision", "matrix", "receive"}:
-        left, right, weight, vocab = _geometry(role, op_type, name, descriptors)
+        left, right, weight, vocab, output_rows = _geometry(role, op_type, name, descriptors)
     elif role == "sampling" and CATEGORICAL_PREPARE_MASS in (name.casefold(), native_type.casefold()):
         logits = _shape(descriptors[0].partition(";")[0])
         if len(logits) == 2:
@@ -259,7 +262,7 @@ def structure_event(
     elif role == "opaque":
         role, right, vocab = _superkernel_structure(name, descriptors[0], descriptors[1], descriptors[3])
     return StructureEvent(row_index, start_ns, end_ns, native_type, role, stream_id, device_id,
-                          model_id, left, right, weight, vocab, block)
+                          model_id, left, right, weight, vocab, block, output_rows)
 
 
 def _ordered(first: StructureEvent, second: StructureEvent) -> bool:
@@ -550,6 +553,7 @@ class StructureDetector:
                 tuple(sorted(row.row_index for row in rows)),
                 depth, "vision" if vision else "backbone", endpoint,
                 tuple(sorted({row.model_id for row in rows if row.model_id is not None})), complete,
+                lm_head_rows=rows[-1].output_rows if endpoint == "lm_head" else None,
             )
             self._forwards.append((forward, key))
             return forward

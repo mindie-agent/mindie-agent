@@ -55,10 +55,13 @@ _MANGLED_GENERIC_META = "_Z15metadata_kernel4Args_interface"
 _MANGLED_FA_INFER = "_Z7FAInferIu6__bf16fL6Format0ELS0_0EEvPh"
 
 
-def _first_kernel(plan: PhysicalKernelPlan, device_symbol: str) -> PhysicalKernelOp:
+def _first_kernel(
+    plan: PhysicalKernelPlan, device_symbol: str, *, role_suffix: str | None = None,
+) -> PhysicalKernelOp:
     matches = [
         kernel for _, rank_kernels in plan.kernels_by_rank for kernel in rank_kernels
         if kernel.abi_binding.device_kernel_expansion == (device_symbol,)
+        and (role_suffix is None or str(kernel.occurrence_key[-1]).endswith(role_suffix))
     ]
     assert matches, f"missing {device_symbol} kernel in physical plan"
     return matches[0]
@@ -257,12 +260,12 @@ def test_dsv41_live_npu_spine_parity_w8a8_w4a8_and_dspark() -> None:
         assert any(k.occurrence_key[-1] == "draft0.embedding" for _, ks in plan.kernels_by_rank for k in ks)
         core = _run_dsv41_core_ops(torch, torch_npu, dev)
         torch_npu.npu.synchronize()
-        paired = (
-            ("RmsNorm", (core["norm"],)),
-            ("DynamicQuant", (core["qx"], core["act_scale"])),
-            ("DequantSwigluQuant", (core["dq_out"], core["dq_scale"])),
-            ("GroupedMatmul", (core["g_out"],)),
-            ("MoeTokenUnpermute", (core["unperm"],)),
+        paired: tuple[tuple[str, str | None, tuple[Any, ...]], ...] = (
+            ("RmsNorm", "s0.l0.norm1", (core["norm"],)),
+            ("DynamicQuant", None, (core["qx"], core["act_scale"])),
+            ("DequantSwigluQuant", None, (core["dq_out"], core["dq_scale"])),
+            ("GroupedMatmul", None, (core["g_out"],)),
+            ("MoeTokenUnpermute", "s0.l0.unpack", (core["unperm"],)),
         )
     else:
         plan = _compile_and_evaluate(
@@ -287,10 +290,13 @@ def test_dsv41_live_npu_spine_parity_w8a8_w4a8_and_dspark() -> None:
             probs=torch.full((1, _TOP_K), 1.0 / _TOP_K, dtype=torch.bfloat16, device=dev),
         )
         torch_npu.npu.synchronize()
-        paired = (("RmsNorm", (norm_out,)), ("MoeTokenUnpermute", (unperm_out,)))
+        paired = (
+            ("RmsNorm", "s0.l0.kv_norm", (norm_out,)),
+            ("MoeTokenUnpermute", "s0.l0.unpack", (unperm_out,)),
+        )
 
-    for symbol, live_outputs in paired:
-        kernel = _first_kernel(plan, symbol)
+    for symbol, role_suffix, live_outputs in paired:
+        kernel = _first_kernel(plan, symbol, role_suffix=role_suffix)
         expected_ports = tuple((p.physical_shape, p.dtype.value) for p in kernel.output_ports)
         actual_ports = tuple((tuple(t.shape), dtype_codes[t.dtype]) for t in live_outputs)
         assert actual_ports == expected_ports, f"{symbol} mismatch: {actual_ports} != {expected_ports}"

@@ -1,0 +1,461 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Zero-mock Wave I-1 tests for W4A4 LAOS, W8A16, and exact ABI closure."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.backends.abi_registry import (
+    AbiQueryKey,
+    OperandPortSig,
+    default_abi_registry,
+)
+from mindie_agent.sim.catalog.ops import _gemm_logical, precision_abi_for_gemm
+from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.compose.case import decode_case
+from mindie_agent.sim.compose.inputs import (
+    lookup_quant_recipe,
+    validate_plane1_executable_model,
+)
+from mindie_agent.sim.hub.abi_resolver import (
+    DefaultAbiCapabilityResolver,
+    SourceLogicalAbi,
+)
+from mindie_agent.sim.hub.spine import (
+    CanonicalOriginSpine,
+    SimulationAdmissionMode,
+    StepRequest,
+    evaluate_physical_plan,
+)
+from mindie_agent.sim.ir.bindings import AxisName, DTypeCode, ModelingError
+from mindie_agent.sim.ir.logical_graph import (
+    LogicalOpAttributes,
+    LogicalOpNode,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.common import UnmodeledCapabilityError
+from mindie_agent.sim.stacks.vllm_ascend.quant_policy import resolve_raw_tag_to_abi
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+_A3_SKU = "Ascend910_9362"
+_A3_9382 = "Ascend910_9382"
+_A5_SKU = "Ascend950DT_9582"
+
+
+def _out_port(role: str, dtype: str, shape: tuple[int, ...], layout: str = "ND") -> OperandPortSig:
+    return OperandPortSig.create(role, dtype, layout, False, shape, "none", (), "none", ())
+
+
+def _logical_op(op_id: str, semantic_kind: str, logical_attrs: LogicalOpAttributes) -> LogicalOpNode:
+    return LogicalOpNode(
+        op_id=op_id,
+        semantic_kind=semantic_kind,
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(),
+        logical_outputs=(),
+        data_deps=(),
+        control_deps=(),
+        quant_role="",
+        logical_attrs=logical_attrs,
+    )
+
+
+def _query(
+    *,
+    soc_arch: str,
+    abi_id: str,
+    operands: tuple[OperandPortSig, ...],
+    outputs: tuple[OperandPortSig, ...],
+    graph_motif: str = "none",
+    mla_variant: str = "none",
+) -> AbiQueryKey:
+    sku_id = "ascend950dt_9582" if soc_arch == "A5" else "ascend910_9362"
+    return AbiQueryKey.create(
+        soc_arch, sku_id, abi_id, graph_motif, "target", "none", "shipping",
+        operands, outputs, "local", 1, "none", 1, "none", "none", "none", (),
+        False, False, 0, 0, 0, 0, 0, mla_variant, False, 1, "bf16", False, 1,
+        False, frozenset(), "cann-9.3.0+vllm-ascend@0c99d3fc",
+    )
+
+
+def _resolve_abi(inv, op: LogicalOpNode, abi_query: Slot[AbiQueryKey] = EMPTY_SLOT):
+    resolver = DefaultAbiCapabilityResolver()
+    return resolver.resolve_abi(
+        logical_op=op,
+        hw=inv.environment.hardware,
+        cann_abi_snapshot=inv.environment.abi_snapshot,
+        stack_policy=inv.environment.stack_policy,
+        quant_binding=inv.environment.checkpoint_quant.layer_bindings[0],
+        requested_layout="ND",
+        abi_query=abi_query,
+    )
+
+
+def _compile_and_eval(
+    model: str, hw: str, *, tokens: int, context: int, options: dict[str, object],
+):
+    raw = compose_case(model, hw, **options)
+    case = decode_case(raw)
+    step = StepRequest(
+        phase="decode",
+        tokens=tokens,
+        context=context,
+        sequences=tokens,
+        scope="model",
+        admission_mode=_PROBE,
+    )
+    spine = CanonicalOriginSpine(case)
+    inv = spine.resolve_invocation(step)
+    plan = spine.compile_physical_plan(inv.program, inv)
+    evaluate_physical_plan(plan)
+    return plan
+
+
+def test_w4a4_laos_end_to_end_and_int4_conservation() -> None:
+    """W4A4 LAOS materializes int4 activations, binds QuantMatmulV5, and conserves compute/scales."""
+    plan = _compile_and_eval(
+        "qwen3-32b",
+        _A3_9382,
+        tokens=1,
+        context=4108,
+        options={
+            "tp": 4, "dp": 1, "pp": 1, "ep": 1,
+            "quant": "w4a4_dynamic", "kv_cache_dtype": "bf16",
+            "layers": 4, "enable_flashcomm1": True, "sp": False,
+            "stack_version": "v0.34.0rc1@f76408ca",
+            "graph_capture_mode": "decode_only_graph_capture",
+            "prompt_tokens": 4096, "output_tokens": 24, "concurrency": 1,
+            "max_model_len": 8192, "max_num_seqs": 16, "max_num_batched_tokens": 4096,
+        },
+    )
+    _, kernels = plan.kernels_by_rank[0]
+    by_id = {op.occurrence_key[3]: op for op in kernels}
+    assert by_id["s0.l0.qkv.quantize"].abi_binding.aclnn_symbol == "torch_npu.npu_dynamic_quant"
+    assert by_id["s0.l0.qkv"].abi_binding.aclnn_symbol == cann_symbols.QuantMatmulV5
+    assert by_id["s0.l0.qkv"].input_ports[0].dtype == DTypeCode.INT8
+    assert by_id["s0.l0.qkv"].output_ports[0].dtype == DTypeCode.BF16
+    assert by_id["s0.l0.gate_up.quantize"].abi_binding.aclnn_symbol == "torch_npu.npu_dynamic_quant"
+    assert by_id["s0.l0.gate_up"].abi_binding.aclnn_symbol == cann_symbols.QuantMatmulV5
+    payload_port = by_id["s0.l0.gate_up"].input_ports[0]
+    assert payload_port.dtype == DTypeCode.INT4
+    assert payload_port.scale_plane == "per_token_fp32"
+    assert by_id["s0.l0.gate_up"].output_ports[0].dtype == DTypeCode.FP16
+    assert by_id["s0.l0.gate_up.output_cast"].output_ports[0].dtype == DTypeCode.BF16
+    assert by_id["s0.l0.down"].input_ports[0].dtype == DTypeCode.INT8
+    assert by_id["s0.l0.down"].output_ports[0].dtype == DTypeCode.BF16
+
+
+def test_w4a4_laos_rejects_unmaterialized_bf16_activation() -> None:
+    """Fail-closed: w4a4_laos still refuses bf16 activation input without int4 materialization."""
+    case = decode_case(compose_case("qwen3-32b", _A3_9382, tp=4, quant="w4a4_dynamic", layers=2))
+    spine = CanonicalOriginSpine(case)
+    inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
+    op = _logical_op(
+        "s0.l0.qkv",
+        "matrix",
+        LogicalOpAttributes(
+            weight_dtype=Slot.of(DTypeCode.INT4),
+            abi=Slot.of(SourceLogicalAbi(linear_method=Slot.of("w4a4_laos"))),
+        ),
+    )
+    query = _query(
+        soc_arch="A3",
+        abi_id="matrix",
+        operands=(
+            OperandPortSig.create("x1", "bf16", "ND", False, (1, 5120), "dense", (), "none", ()),
+            OperandPortSig.create("x2", "int4", "ND", False, (5120, 2560), "per_channel_int4", (), "fp32", (2560,)),
+        ),
+        outputs=(_out_port("y", "bf16", (1, 2560)),),
+    )
+    with pytest.raises(UnmodeledCapabilityError, match="w4a4_activation_materialization_required"):
+        _resolve_abi(inv, op, Slot.of(query))
+
+
+def test_dflash_draft_rope_routes_to_split_qkv_rmsnorm_mrope_kernel() -> None:
+    """Fused split_qkv_rmsnorm_mrope_fused is not hijacked by stale _triton_rope native_kind."""
+    plan = _compile_and_eval(
+        "qwen3.8-27b",
+        _A3_SKU,
+        tokens=4,
+        context=528,
+        options={
+            "tp": 2, "dp": 1, "pp": 1, "ep": 1,
+            "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 4,
+            "stack_version": "nightly-main@a28bbccfd",
+            "graph_capture_mode": "decode_only_graph_capture",
+            "spec_method": "dflash", "mtp_proposal_tokens": 3,
+            "mtp_acceptance_length": 2.5, "recover_ssm": False,
+            "prompt_tokens": 512, "output_tokens": 32, "concurrency": 4,
+            "max_model_len": 4096, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+        },
+    )
+    _, kernels = plan.kernels_by_rank[0]
+    draft_rope = next(op for op in kernels if op.occurrence_key[3] == "draft0.s0.l0.rope")
+    assert draft_rope.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"
+
+
+def test_gemma4_a3_router_softmax_and_int64_gather() -> None:
+    """A3 binds Gemma-4 router softmax and GatherElementsV2 int64 indices cleanly."""
+    plan = _compile_and_eval(
+        "gemma-4-26b-a4b",
+        _A3_SKU,
+        tokens=4,
+        context=512,
+        options={
+            "tp": 2, "dp": 1, "pp": 1, "ep": 2,
+            "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 4,
+            "stack_version": "nightly-main@a28bbccfd",
+            "graph_capture_mode": "decode_only_graph_capture",
+            "prompt_tokens": 512, "output_tokens": 16, "concurrency": 4,
+            "max_model_len": 4096, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+        },
+    )
+    _, kernels = plan.kernels_by_rank[0]
+    by_id = {op.occurrence_key[3]: op for op in kernels}
+    assert by_id["s0.l0.router_softmax"].abi_binding.aclnn_symbol == cann_symbols.Softmax
+    assert by_id["s0.l0.router_gather_weights"].abi_binding.aclnn_symbol == cann_symbols.Gather
+
+
+def test_pp2_cache_transfer_binds_hccl_send_and_rejects_non_pp() -> None:
+    """PP2 cache_transfer/topk_transfer binds HcclSend while non-PP axis stays rejected."""
+    plan = _compile_and_eval(
+        "deepseek-v4.1-flash",
+        _A3_SKU,
+        tokens=4,
+        context=512,
+        options={
+            "tp": 1, "dp": 1, "pp": 2, "ep": 1,
+            "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 8,
+        },
+    )
+    transfer_ops = [
+        op for _, rks in plan.kernels_by_rank for op in rks
+        if op.occurrence_key[3].endswith(".topk_transfer")
+    ]
+    assert transfer_ops
+    assert all(
+        op.abi_binding.implementation_id == "OffloadKVExchangeKernel"
+        and op.abi_binding.aclnn_symbol == "HcclSend"
+        for op in transfer_ops
+    )
+
+    case = decode_case(compose_case("deepseek-v4.1-flash", _A3_SKU, tp=2, pp=1, layers=4))
+    spine = CanonicalOriginSpine(case)
+    inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
+    bad_op = _logical_op(
+        "s0.l0.bad_transfer",
+        "cache_transfer",
+        LogicalOpAttributes(group_axis=Slot.of(AxisName("tp"))),
+    )
+    with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+        _resolve_abi(inv, bad_op)
+
+
+def test_w8a16_policy_per_channel_abi_and_w4a16_remains_rejected() -> None:
+    """W8A16 resolves per-channel int8 WeightQuantBatchMatmulV2 on A3/A5; W4A16 & bad scales fail closed."""
+    for hw in ("A3", "A5"):
+        abi = resolve_raw_tag_to_abi("W8A16", hw_family=hw, native_float_dtype="bf16")
+        assert abi.linear_method == "w8a16"
+        assert abi.weight_dtype == "int8"
+        assert abi.weight_block == ()
+
+    w8a16_spec = replace(
+        lookup_quant_recipe("w8a16").matches[0].spec,
+        source=(("quant_method", "ascend"), ("recipe_source", "explicit_preset")),
+    )
+    pabi = precision_abi_for_gemm(w8a16_spec, "attn.qkv")
+    assert pabi.linear_method == "w8a16"
+    assert pabi.weight_block == ()
+
+    # W4A16 groupwise dequantization work stays intact in catalog/ops.py.
+    w4a16_spec = lookup_quant_recipe("w4a16").matches[0].spec
+    w4a16_node = _gemm_logical(
+        op_id="s0.l0.w4a16_qkv", deps=(), stage=0, layer=0, requests=("r0",),
+        m=4, n=256, k=512, quant=w4a16_spec, category="attn.qkv", phase="decode",
+    )
+    assert w4a16_node.quant.dequant == Slot.of("groupwise_fused")
+    assert (
+        w4a16_node.quant.dequant_ops_per_weight.value * w4a16_node.quant.dequant_weight_elements.value
+        > 0
+    )
+
+    # Plane-1 still rejects w4a16.
+    base_case = decode_case(compose_case("qwen3-0.6b", _A3_SKU, tp=1, quant="bf16"))
+    w4a16_model = replace(base_case.model, quantization="w4a16", quant=Slot.of(w4a16_spec))
+    with pytest.raises(
+        ModelingError,
+        match="model_quant_method_unsupported:w4a16|model_effective_quant_unsupported:w4a16",
+    ):
+        validate_plane1_executable_model(w4a16_model)
+
+    # WeightQuantBatchMatmulV2 registry validates exact per-channel int8 scale shape and preserves int4 guards.
+    registry = default_abi_registry()
+    for arch in ("A3", "A5"):
+        good_int8 = _query(
+            soc_arch=arch,
+            abi_id=cann_symbols.WeightQuantBatchMatmulV2,
+            graph_motif="weight_quant_batch_matmul_v2",
+            operands=(
+                OperandPortSig.create("x", "bf16", "ND", False, (4, 1024), "dense", (), "none", ()),
+                OperandPortSig.create(
+                    "weight", "int8", "ND", True, (4096, 1024),
+                    "antiquant_per_channel", (), "bf16", (4096,),
+                ),
+                OperandPortSig.create("antiquant_scale", "bf16", "ND", False, (4096,), "dense", (), "none", ()),
+            ),
+            outputs=(_out_port("y", "bf16", (4, 4096)),),
+        )
+        assert registry.verify(good_int8).status == "admitted_shipping"
+        scale = good_int8.operands[2]
+        for offset, accepted in ((replace(scale, role="antiquant_offset"), True),
+                                 (replace(scale, role="antiquant_offset", shape=(1024,)), False)):
+            with_offset = replace(good_int8, operands=(*good_int8.operands, offset))
+            assert (registry.verify(with_offset).status == "admitted_shipping") == accepted
+
+        bad_scale_int8 = replace(
+            good_int8,
+            operands=(
+                good_int8.operands[0],
+                good_int8.operands[1],
+                OperandPortSig.create("antiquant_scale", "bf16", "ND", False, (4095,), "dense", (), "none", ()),
+            ),
+        )
+        assert registry.verify(bad_scale_int8).status != "admitted_shipping"
+
+        bad_int4_unaligned = _query(
+            soc_arch=arch,
+            abi_id=cann_symbols.WeightQuantBatchMatmulV2,
+            graph_motif="weight_quant_batch_matmul_v2",
+            operands=(
+                OperandPortSig.create("x", "bf16", "ND", False, (4, 130), "dense", (), "none", ()),
+                OperandPortSig.create(
+                    "weight", "int4", "ND", True, (256, 130),
+                    "antiquant_per_group", (1, 128), "bf16", (2, 256),
+                ),
+                OperandPortSig.create("antiquant_scale", "bf16", "ND", False, (2, 256), "dense", (), "none", ()),
+            ),
+            outputs=(_out_port("y", "bf16", (4, 256)),),
+        )
+        assert registry.verify(bad_int4_unaligned).status != "admitted_shipping"
+
+
+def test_kda_a3_nd_and_gate_up_flat_residual_end_to_end() -> None:
+    """A3 KDA ND output and l0/l1 AddRmsNormDynamicQuant flat 1D residual compile and evaluate."""
+    _compile_and_eval(
+        "kimi-k3",
+        _A3_SKU,
+        tokens=4,
+        context=512,
+        options={
+            "tp": 2, "dp": 1, "pp": 1, "dcp": 2, "ep": 2,
+            "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 4,
+            "stack_version": "nightly-main@a28bbccfd",
+            "graph_capture_mode": "decode_only_graph_capture",
+            "enable_flashcomm1": False, "sp": False, "enable_force_eplb": False,
+        },
+    )
+    _compile_and_eval(
+        "qwen3.8-27b",
+        _A3_SKU,
+        tokens=16,
+        context=512,
+        options={
+            "tp": 2, "dp": 1, "pp": 1, "ep": 1,
+            "quant": "w8a8", "kv_cache_dtype": "bf16", "layers": 4,
+            "stack_version": "nightly-main@a28bbccfd",
+            "graph_capture_mode": "decode_only_graph_capture",
+            "enable_flashcomm1": False, "sp": False, "enable_force_eplb": False,
+        },
+    )
+
+
+def test_a5_mxfp8_index_scale_store_and_qli_v2_end_to_end() -> None:
+    """A5 MXFP8 index_quant_lightning, QLIv2 INT8, and e8m0->uint8 index_scale_store evaluate cleanly."""
+    plan = _compile_and_eval(
+        "deepseek-v4-flash",
+        _A5_SKU,
+        tokens=1,
+        context=4108,
+        options={
+            "tp": 4, "dp": 1, "pp": 1, "ep": 4,
+            "quant": "w4a8_mxfp", "kv_cache_dtype": "bf16", "layers": 16,
+            "n_routed_experts": 256, "num_experts_per_tok": 6,
+            "stack_version": "v0.34.0rc1@f76408ca",
+            "graph_capture_mode": "decode_only_graph_capture",
+            "enable_flashcomm1": False, "sp": False, "enable_force_eplb": True,
+            "prompt_tokens": 4096, "output_tokens": 24, "concurrency": 1,
+            "max_model_len": 131608, "max_num_seqs": 16, "max_num_batched_tokens": 8192,
+        },
+    )
+    _, kernels = plan.kernels_by_rank[0]
+    qli_ops = [op for op in kernels if "index_quant_lightning" in op.occurrence_key[3] or "quant_lightning_indexer" in op.occurrence_key[3]]
+    assert qli_ops
+    assert any(
+        op.abi_binding.aclnn_symbol in {
+            cann_symbols.QuantLightningIndexerV2,
+            cann_symbols.InnerQuantLightningIndexer,
+            "aclnnVllmAscendQuantLightningIndexerV2",
+            "VllmAscendQuantLightningIndexerV2",
+        }
+        for op in qli_ops
+    )
+
+
+def test_norm_and_fia_queries_reject_mismatched_shapes_and_dtypes() -> None:
+    """Negative fail-closed: unaligned flat norm x1 and mixed-dtype FIA KV ports stay rejected."""
+    case = decode_case(compose_case("qwen3.8-27b", _A3_SKU, tp=2, quant="w8a8", layers=2))
+    spine = CanonicalOriginSpine(case)
+    inv = spine.resolve_invocation(StepRequest("decode", 4, 256, 4, scope="model", admission_mode=_PROBE))
+
+    bad_norm_op = _logical_op(
+        "s0.l0.gate_up.quantize",
+        "add_rmsnorm_quant",
+        LogicalOpAttributes(hidden_size=Slot.of(5120)),
+    )
+    bad_norm_query = _query(
+        soc_arch="A3",
+        abi_id="add_rmsnorm_quant",
+        operands=(
+            OperandPortSig.create("x1", "bf16", "ND", False, (5121,), "dense", (), "none", ()),
+            OperandPortSig.create("x2", "bf16", "ND", False, (4, 5120), "dense", (), "none", ()),
+            OperandPortSig.create("gamma", "bf16", "ND", False, (5120,), "dense", (), "none", ()),
+        ),
+        outputs=(
+            _out_port("y", "int8", (4, 5120)),
+            _out_port("x_out", "bf16", (4, 5120)),
+            _out_port("scale", "fp32", (4,)),
+        ),
+    )
+    with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+        _resolve_abi(inv, bad_norm_op, Slot.of(bad_norm_query))
+
+    bad_fia_op = _logical_op(
+        "s0.l0.latent_attention0",
+        "mla",
+        LogicalOpAttributes(program_kind=Slot.of("indexed_attention")),
+    )
+    bad_fia_query = _query(
+        soc_arch="A3",
+        abi_id="mla",
+        operands=(
+            OperandPortSig.create("query", "bf16", "ND", False, (4, 16, 512), "dense", (), "none", ()),
+            OperandPortSig.create("kv_a", "bf16", "ND", False, (64, 512), "dense", (), "none", ()),
+            OperandPortSig.create("kv_b", "fp16", "ND", False, (64, 512), "dense", (), "none", ()),
+        ),
+        outputs=(_out_port("out", "bf16", (4, 16, 512)),),
+        mla_variant="latent_mla",
+    )
+    with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+        _resolve_abi(inv, bad_fia_op, Slot.of(bad_fia_query))

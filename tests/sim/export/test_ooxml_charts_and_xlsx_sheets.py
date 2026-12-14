@@ -27,7 +27,6 @@ from mindie_agent.sim import api
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.export import matrix_writer, xlsx_exporter
 from mindie_agent.sim.export.ooxml import NS_CHART, NS_MAIN
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.origin_receipt import (
     AccuracyGateVerdict,
     NonKernelRecord,
@@ -125,9 +124,6 @@ def bundle() -> OriginExportBundle:
     ) for b, ms in enumerate((6.0, 7.0, 8.0, 12.0, 12.0, 9.0, 9.0, 13.0), 1))
     ramp = SlaRampSeries("decode", "tpot_ms", 10.0, tuple(reversed(points)), 3, 7, 8, 7, False, ((9, 12),),
                          dimension_results=(SlaDimensionResult("b_sla_max", 7, False, "B ≤ 12", ((9, 12),)),))
-    ladder = FiveLevelLadderMetrics(4_000_000, 3_500_000, 4_500_000, 5_000_000, 6_000_000, 5_500_000,
-                                    1_000_000, 500_000, 1_000_000, 500_000, 10.0, 3_000_000, "global",
-                                    4_000_000, 3_900_000, 5_000_000, 4_500_000, 0)
     workload = WorkloadDistributionSpec(workload_mode="ideal_fixed", joint_dependence_model="degenerate",
                                         badge="IDEAL_FIXED_UPPER_BOUND", buckets=(WorkloadQuantileBucket(
                                             "fixed", 1.0, (SessionTurnTemplate(0, 64, 16),),
@@ -146,7 +142,7 @@ def bundle() -> OriginExportBundle:
         throughput_tokens_per_s=step_rate, throughput_per_die_tokens_per_s=step_rate, delivery=None,
         evaluated_origins=(evaluated,), origin_receipt_sha256=evaluated.receipt_sha256,
         winner_origin_sha256=evaluated.receipt_sha256,
-        kpi_receipt=EMPTY_SLOT if kpi is None else Slot.of(kpi), five_level_ladder=EMPTY_SLOT if ladder is None else Slot.of(ladder), sla_ramp=EMPTY_SLOT if ramp is None else Slot.of(ramp), workload_distribution=EMPTY_SLOT if workload is None else Slot.of(workload),
+        kpi_receipt=EMPTY_SLOT if kpi is None else Slot.of(kpi), sla_ramp=EMPTY_SLOT if ramp is None else Slot.of(ramp), workload_distribution=EMPTY_SLOT if workload is None else Slot.of(workload),
         variable_length_tax=EMPTY_SLOT if (raw_variable_length_tax := VariableLengthTaxReceipt("computed", reference_isl=64, reference_osl=16)) is None else Slot.of(raw_variable_length_tax),
         kernel_design_cards=(card,), framework_capability_gaps=(CapabilityGap(
             "gap-1", "NOT_SHIPPING", "framework_shipping", "stack", "revision", "Piecewise", "Missing support",
@@ -225,17 +221,17 @@ def test_bilingual_localized_projections_preserve_numeric_caches_and_openpyxl(bu
                     if formula is not None:
                         assert cell.find("s:v", NS) is not None
                         assert "INDEX(" not in formula.text and "MATCH(" not in formula.text
-        for i, chart_tag in enumerate(("barChart", "barChart", "lineChart", "lineChart", "areaChart"), 1):
+        for i, chart_tag in enumerate(("barChart", "lineChart", "lineChart", "areaChart"), 1):
             member = f"xl/charts/chart{i}.xml"
             first, second = (ET.fromstring(archive.read(member)) for archive in (left, right))
             assert first.find(f".//c:{chart_tag}", NS) is not None
             assert [ET.tostring(node) for node in first.findall(".//c:numCache", NS)] == [
                 ET.tostring(node) for node in second.findall(".//c:numCache", NS)
             ]
-        combo = ET.fromstring(left.read("xl/charts/chart3.xml"))
+        combo = ET.fromstring(left.read("xl/charts/chart2.xml"))
         assert len(combo.findall(".//c:lineChart", NS)) == 2
         assert [axis.find("c:axPos", NS).attrib["val"] for axis in combo.findall(".//c:valAx", NS)] == ["l", "r"]
-        assert b'<a:prstDash val="dash"/>' in left.read("xl/charts/chart3.xml")
+        assert b'<a:prstDash val="dash"/>' in left.read("xl/charts/chart2.xml")
 
     for path, tabs in ((en, TABS), (zh, ZH_TABS)):
         for data_only in (False, True):
@@ -244,7 +240,7 @@ def test_bilingual_localized_projections_preserve_numeric_caches_and_openpyxl(bu
                 book = load_workbook(path, data_only=data_only)
                 try:
                     assert tuple(book.sheetnames) == tabs
-                    assert [len(book[tab]._charts) for tab in tabs[:3]] == [2, 2, 1]
+                    assert [len(book[tab]._charts) for tab in tabs[:3]] == [1, 2, 1]
                     assert book[tabs[3]].freeze_panes == "D3"
                     assert book[tabs[3]].max_column == 14
                     error_label = "step_conservation_err_ns" if tabs == TABS else "单步守恒误差 (ns)"

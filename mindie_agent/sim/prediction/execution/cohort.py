@@ -46,6 +46,7 @@ from typing import (
     runtime_checkable,
 )
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import PeerTraffic
 from mindie_agent.sim.ir.op_extended_contracts import CollectiveExecutionDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -55,17 +56,16 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
 
 from ..engine import Event
-from ..execution.cohort_traffic import bind_cohort_traffic
+from ..execution.cohort_traffic import bind_cohort_traffic_logical
 from ..program.binding import Recipe, RecipeContext
 from .cohort_launch import _bind_native_resource_view, _RankEngine, launch_native_cohort
 from .cohort_native import _CohortNativeMixin
-from .streams import _collective_native_basis
+from .streams import collective_native_basis_logical as _collective_native_basis_logical
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.invocation import InvocationTiming
-    from mindie_agent.sim.schema.operators import IterationWork, OpSpec
     from mindie_agent.sim.schema.workload import RequestView
 
     from ..collectives.band_plan import BandCollectivePlan
@@ -74,12 +74,10 @@ if TYPE_CHECKING:
     from ..collectives.topology import Topology
     from ..communication import CommunicationWork, RoutedHop, RoutedMessage
     from ..engine import Engine, Resource
+    from ..frontend.iteration import LogicalIterationWork
     from ..graph import ParticipantProfile
     from ..program.stages import KernelProgram, NativeProgram
-    from ..runtime.dp_cohort_dedup import (
-        CohortDedupEligibility,
-        _DedupEligibilityView,
-    )
+    from ..runtime.dp_cohort_dedup import CohortDedupEligibility, _DedupEligibilityView
     from ..runtime.host_submission import ScheduledIteration
     from ..runtime.stage import Program, Stage
     from .cohort_native import _NativeTransport
@@ -97,7 +95,7 @@ _TracePeaks = tuple[tuple[str, int, float], ...]
 _TraceScript = tuple[_TraceSteps, _TracePeaks]
 _TraceWaiters = list[tuple[str, Event]]
 _ReplicaInputs = _AbcMapping[int, _AbcMapping[str, Event]]
-_ReplicaWorks = _AbcMapping[int, "IterationWork"]
+_LogicalReplicaWorks = _AbcMapping[int, "LogicalIterationWork"]
 _ReplicaSteps = dict[int, "ScheduledIteration"]
 _Program: TypeAlias = "Program | NativeProgram"
 _Participants = Sequence["CollectiveParticipant"]
@@ -134,7 +132,7 @@ if TYPE_CHECKING:
 
     class _BandPlanFactory(Protocol):
         def __call__(
-            self, op: OpSpec, participants: _AbcMapping[int, float], *, algorithm: str,
+            self, op: LogicalOpNode, participants: _AbcMapping[int, float], *, algorithm: str,
         ) -> BandCollectivePlan | None: ...
 
 
@@ -369,14 +367,36 @@ def _native_handles(program: _Program) -> TypeGuard[NativeProgram]:
     return isinstance(native.program, _HandleStarter)
 
 
-def _source_stage(op: OpSpec) -> int:
-    return op.sharding.source_stage.value_or(op.stage)
+def _source_stage_logical(node: LogicalOpNode) -> int:
+    return node.sharding.source_stage.value_or(node.stage)
 
 
-def _mc2_kind(op: OpSpec) -> str:
-    transport = op.execution.transport
+def _mc2_kind_logical(node: LogicalOpNode) -> str:
+    transport = node.execution.transport
     phase = transport.value.mc2_phase if transport.present else EMPTY_SLOT
     return phase.value.kind.value if phase.present and phase.value.kind.present else ""
+
+
+def _node_wire_bytes(node: LogicalOpNode) -> float:
+    if node.sharding.wire_bytes.present:
+        return float(node.sharding.wire_bytes.value)
+    work = node.execution.lowering.resource_work
+    return float(work.value.hccl_bytes) if work.present else 0.0
+
+
+def _binding_algorithm(item: CollectiveParticipant) -> str | None:
+    binding = item.program_binding
+    return binding.algorithm if isinstance(binding, _AlgorithmRecipe) else None
+
+
+def _binding_is_native(item: CollectiveParticipant) -> bool:
+    binding = item.program_binding
+    return isinstance(binding, _NativeRecipe) and bool(binding.native)
+
+
+def _binding_path_model(item: CollectiveParticipant) -> str | None:
+    binding = item.program_binding
+    return binding.path_model if isinstance(binding, _PathModelRecipe) else None
 
 
 def _replica_mapping(
@@ -398,7 +418,7 @@ if TYPE_CHECKING:
 
     class _CohortDedupEvaluator(Protocol):
         def __call__(
-            self, execution: _CohortMixin, works: _ReplicaWorks, *,
+            self, execution: _CohortMixin, works: _LogicalReplicaWorks, *,
             external_inputs: _ReplicaInputs | None,
             emitted_tokens: _AbcMapping[int, _AbcMapping[str, int]] | None,
             memory_bindings: _MemoryBindingInput | _AbcMapping[int, _MemoryBindingInput] | None,
@@ -407,7 +427,7 @@ if TYPE_CHECKING:
 
     class _DeclaredDedupEvaluator(Protocol):
         def __call__(
-            self, execution: _DedupEligibilityView, works: _ReplicaWorks, *,
+            self, execution: _DedupEligibilityView, works: _LogicalReplicaWorks, *,
             external_inputs: _ReplicaInputs | None = None,
             emitted_tokens: _AbcMapping[str, int] | _AbcMapping[int, _AbcMapping[str, int]] | None = None,
             memory_bindings: Sized | None = None,
@@ -433,11 +453,12 @@ def _completed_time(event: Event) -> float:
     return timestamp
 
 
-def _context_op(context: RecipeContext) -> OpSpec:
+def _context_logical_node(context: RecipeContext) -> LogicalOpNode:
+    """Resolve the SSA ``LogicalOpNode`` carried by ``context``."""
     op = context.op
-    if TYPE_CHECKING:
-        assert isinstance(op, OpSpec)
-    return op
+    if isinstance(op, LogicalOpNode):
+        return op
+    raise TypeError("cohort_context_requires_operator_declaration")
 
 
 def _invocation_timing(context: RecipeContext) -> InvocationTiming | None:
@@ -541,9 +562,14 @@ class CollectiveParticipant:
     replica: int
     ready: Event
     context: RecipeContext
-    recipe: Recipe
+    program_binding: Recipe
     name: str
     completion: Event
+
+    @property
+    def recipe(self) -> Recipe:
+        """Alias for ``program_binding``."""
+        return self.program_binding
 
 
 class _CohortMixin(_CohortNativeMixin):
@@ -573,17 +599,17 @@ class _CohortMixin(_CohortNativeMixin):
         _trace_shadows: _TraceWaiters
         _isolated_scripts: ClassVar[dict[Hashable, _TraceScript]]
 
-        def add(
-            self, work: IterationWork, replica: int, release_ms: float, *,
+        def add_logical(
+            self, work: LogicalIterationWork, replica: int, release_ms: float, *,
             external_inputs: _AbcMapping[str, Event] | None = None,
             emitted_tokens: _AbcMapping[str, int] | None = None,
             memory_bindings: _MemoryBindingInput | None = None,
             state_accesses: _StateAccessRows | None = None,
         ) -> ScheduledIteration: ...
 
-        def _context(self, op: OpSpec, replica: int, scope: str) -> RecipeContext: ...
+        def _context_logical(self, node: LogicalOpNode, replica: int, scope: str, *, recipe: Recipe | None = None) -> RecipeContext: ...
         def lower_program(self, context: RecipeContext, recipe: Recipe) -> _Program: ...
-        def _post_local_tp_transform(self, ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]: ...
+        def _post_local_tp_transform_logical(self, nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]: ...
         def _start_program(
             self, context: RecipeContext, recipe: Recipe, name: str, ready: Event, *,
             owner: str, replica: int,
@@ -591,28 +617,37 @@ class _CohortMixin(_CohortNativeMixin):
         def destination_window_resource(self, destination_rank: int, stage: int) -> str | None: ...
         def participant_rank_index(self, replica: int, source_stage: int) -> int | None: ...
 
-    def add_group(
-        self, works: _ReplicaWorks, release_ms: float, *,
+    def _prepare_cohort_graphs_logical(
+        self, graphs: _AbcMapping[int, tuple[LogicalOpNode, ...]],
+    ) -> dict[int, tuple[LogicalOpNode, ...]]:
+        """Bind cohort traffic, local-TP sharding, and TP-MC2 overlap on pure SSA graphs."""
+        from ..sharding.local_tp import (
+            local_projection_policy,
+            lower_local_projection_tp_cohort_logical,
+        )
+
+        bound = bind_cohort_traffic_logical(self.case, graphs)
+        policy = local_projection_policy(self.case.runtime)
+        bound = lower_local_projection_tp_cohort_logical(
+            bound, model=self.case.model, runtime=self.case.runtime, machine=self.case.machine, policy=policy)
+        if policy is not None or self.case.runtime.parallel.linear_sharding.placements:
+            bound = {r: self._post_local_tp_transform_logical(nodes) for r, nodes in bound.items()}
+        return bound
+
+    def add_group_logical(
+        self, works: _LogicalReplicaWorks, release_ms: float, *,
         external_inputs: _ReplicaInputs | None = None,
         emitted_tokens: _AbcMapping[int, _AbcMapping[str, int]] | None = None,
         memory_bindings: _MemoryBindingInput | _AbcMapping[int, _MemoryBindingInput] | None = None,
         state_accesses: _StateAccessRows | _AbcMapping[int, _StateAccessRows] | None = None,
     ) -> _ReplicaSteps:
-        """Compile an EP/local-TP cohort before releasing any collective events."""
-        graphs = bind_cohort_traffic(self.case, {r: work.ops for r, work in works.items()})
-        from ..sharding.local_tp import local_projection_policy, lower_local_projection_tp_cohort
-        policy = local_projection_policy(self.case.runtime)
-        graphs = lower_local_projection_tp_cohort(
-            graphs, model=self.case.model, runtime=self.case.runtime,
-            machine=self.case.machine, policy=policy)
-        if policy is not None or self.case.runtime.parallel.linear_sharding.placements:
-            graphs = {r: self._post_local_tp_transform(ops) for r, ops in graphs.items()}
-        works = {r: replace(work, ops=graphs[r]) for r, work in works.items()}
+        """Compile an EP/local-TP cohort in pure SSA before releasing any collective events."""
+        graphs = self._prepare_cohort_graphs_logical({r: work.nodes for r, work in works.items()})
+        bound_works = {r: replace(work, nodes=graphs[r]) for r, work in works.items()}
         self._collectives = {}
         self._cohort_views = {
             int(rank): work.plan.requests
-            for r, work in works.items()
-            if work.plan.requests or work.mode != "graph"
+            for r, work in bound_works.items() if work.plan.requests or work.mode != "graph"
             for stage in range(max(1, int(self.case.runtime.parallel.pp)))
             for rank in self.topology.ranks(r, stage)
         }
@@ -628,74 +663,71 @@ class _CohortMixin(_CohortNativeMixin):
         if TYPE_CHECKING:
             assert _cohort_dedup_contract(evaluate_dp_cohort_dedup)
         dedup_elig = evaluate_dp_cohort_dedup(
-            self, works, external_inputs=external_inputs,
-            emitted_tokens=emitted_tokens, memory_bindings=memory_bindings,
-            state_accesses=state_accesses,
-        )
+            self, bound_works, external_inputs=external_inputs, emitted_tokens=emitted_tokens,
+            memory_bindings=memory_bindings, state_accesses=state_accesses)
         if dedup_elig.symmetric:
             return self._add_symmetric_group(
-                works, release_ms, external_inputs=external_inputs,
-                requires_peer_collectives=dedup_elig.requires_peer_collectives,
-            )
-
-        steps = {replica: self.add(
+                bound_works, release_ms, external_inputs=external_inputs,
+                requires_peer_collectives=dedup_elig.requires_peer_collectives)
+        steps = {replica: self.add_logical(
             work, replica, release_ms,
             external_inputs=(external_inputs or {}).get(replica),
             emitted_tokens=(emitted_tokens or {}).get(replica),
             memory_bindings=per_replica(memory_bindings, replica),
             state_accesses=per_replica(state_accesses, replica),
-        ) for replica, work in works.items()}
+        ) for replica, work in bound_works.items()}
+        self._dispatch_cohort_collectives_for_works(tuple(bound_works))
+        self._collectives = None
+        self._cohort_views = None
+        return steps
+
+    def _dispatch_cohort_collectives_for_works(self, replica_ids: tuple[int, ...]) -> None:
         if TYPE_CHECKING:
             assert self._collectives is not None
         for key, participants in self._collectives.items():
-            expected_count = len(works)
-            op = _context_op(participants[0].context)
-            sharding = op.sharding
+            expected_count = len(replica_ids)
+            node = _context_logical_node(participants[0].context)
+            sharding = node.sharding
             axis = sharding.group_axis.value.value if sharding.group_axis.present else ""
             ranks = sharding.group_ranks
             if axis == "local_tp" and ranks:
-                src_stage = _source_stage(op)
+                src_stage = _source_stage_logical(node)
                 group_set = set(ranks)
                 expected_count = sum(
-                    1 for r in works
+                    1 for r in replica_ids
                     if set(self.topology.ranks(r, src_stage)) & group_set)
             if len(participants) != expected_count:
                 raise ValueError(f"collective_participants_mismatch:{key}")
-            if any(isinstance(item.recipe, _AlgorithmRecipe) and item.recipe.algorithm
-                   for item in participants):
+            if any(_binding_algorithm(item) for item in participants):
                 self._start_joint_collective(key, participants)
                 continue
-            native = any(isinstance(item.recipe, _NativeRecipe) and item.recipe.native
-                         for item in participants)
-            if native:
+            if any(_binding_is_native(item) for item in participants):
                 self._schedule_native_cohort(key, participants)
                 continue
-            if all(_context_op(item.context).family == "mc2_transport"
+            if all(_context_logical_node(item.context).semantic_kind == "mc2_transport"
                    for item in participants):
                 programs = {item.replica: self.lower_program(
-                    item.context, item.recipe) for item in participants}
+                    item.context, item.program_binding) for item in participants}
                 if (all(_native_handles(program) for program in programs.values())
                         and self._start_native_cohort(key, participants, programs)):
                     continue
             if self._try_start_cohort_band_collective(key, participants):
                 continue
-            op = _context_op(participants[0].context)
-            source_stage = _source_stage(op)
+            source_stage = _source_stage_logical(node)
             local_ready_by_rank: dict[int, Event] = {}
             for item in participants:
                 local_ready_by_rank.update({
                     rank: item.ready for rank in
                     self.topology.ranks(item.replica, source_stage)})
             observation = self._begin_joint_observation(
-                _context_op(participants[0].context), key, participants,
-                local_ready_by_rank, source_stage)
+                node, key, participants, local_ready_by_rank, source_stage)
             dependencies = tuple(item.ready for item in participants)
             ready = self.engine.submit(f"group:{key}:ready", after=dependencies, owner="expert_group")
             completions: list[Event] = []
             promises: list[Event] = []
             for item in participants:
                 completions.append(self._start_program(
-                    item.context, item.recipe, item.name, ready,
+                    item.context, item.program_binding, item.name, ready,
                     owner="expert_group", replica=item.replica))
                 promises.append(item.completion)
 
@@ -708,18 +740,14 @@ class _CohortMixin(_CohortNativeMixin):
                 source_stage: int = source_stage,
             ) -> None:
                 if observation is not None:
-                    observation["barrier_ms"] = ready.time
-                    observation["participants"] = []
+                    observation["barrier_ms"], observation["participants"] = ready.time, []
                     for item, completion in zip(participants, completions, strict=True):
-                        ranks = self.topology.ranks(item.replica, source_stage)
-                        local = {rank: _completed_time(local_ready_by_rank[rank])
-                                 for rank in ranks}
-                        done = {rank: completion.time for rank in ranks}
+                        ranks_r = self.topology.ranks(item.replica, source_stage)
+                        local = {rank: _completed_time(local_ready_by_rank[rank]) for rank in ranks_r}
+                        done = {rank: completion.time for rank in ranks_r}
                         observation["participants"].append({
-                            "replica": item.replica, "ranks": list(ranks),
-                            "ready_ms": local, "completion_ms": done,
-                            "wait_ms": {rank: _completed_time(ready) - local[rank]
-                                        for rank in ranks},
+                            "replica": item.replica, "ranks": list(ranks_r), "ready_ms": local, "completion_ms": done,
+                            "wait_ms": {rank: _completed_time(ready) - local[rank] for rank in ranks_r},
                             "parent_complete_ms": event.time,
                         })
                         observation["ready_ms_by_rank"].update(local)
@@ -729,38 +757,22 @@ class _CohortMixin(_CohortNativeMixin):
                 for promise in events:
                     self.engine.resolve(promise)
 
-            self.engine.submit(f"group:{key}", after=completions,
-                               on_complete=release, owner="expert_group",
-                               native_hook=True)
-        self._collectives = None
-        self._cohort_views = None
-        return steps
+            self.engine.submit(f"group:{key}", after=completions, on_complete=release, owner="expert_group", native_hook=True)
 
     def _collective_peer_replicas(
         self, item0: CollectiveParticipant, replicas: tuple[int, ...],
     ) -> tuple[int, ...]:
         """Exact participating DP replicas for one canonical collective op."""
-        op = _context_op(item0.context)
-        sharding = op.sharding
+        node = _context_logical_node(item0.context)
+        sharding, src_stage = node.sharding, _source_stage_logical(node)
         axis = sharding.group_axis.value.value if sharding.group_axis.present else ""
-        src_stage = _source_stage(op)
-        ranks = sharding.group_ranks
-        if axis == "local_tp" and ranks:
-            group_set = set(ranks)
-            return tuple(
-                r for r in replicas
-                if set(self.topology.ranks(r, src_stage)) & group_set
-            )
+        if axis == "local_tp" and sharding.group_ranks:
+            group_set = set(sharding.group_ranks)
+            return tuple(r for r in replicas if set(self.topology.ranks(r, src_stage)) & group_set)
         if axis in {"cp", "dcp_dp", "dcp_a2a"}:
-            if TYPE_CHECKING:
-                assert isinstance(axis, str)
-            groups = self.topology.groups(axis, item0.replica, src_stage, sharding=sharding)
-            rank_set = {int(rk) for grp in groups for rk in grp}
+            rank_set = {int(rk) for grp in self.topology.groups(axis, item0.replica, src_stage, sharding=sharding) for rk in grp}
             if rank_set:
-                matched = tuple(
-                    r for r in replicas
-                    if any(int(rk) in rank_set for rk in self.topology.ranks(r, src_stage))
-                )
+                matched = tuple(r for r in replicas if any(int(rk) in rank_set for rk in self.topology.ranks(r, src_stage)))
                 if matched:
                     return matched
         if axis == "ep":
@@ -771,30 +783,28 @@ class _CohortMixin(_CohortNativeMixin):
         return replicas
 
     def _synthesize_cohort_participants(
-        self, item0: CollectiveParticipant, works: _ReplicaWorks,
+        self, item0: CollectiveParticipant, works: _LogicalReplicaWorks,
         peer_replicas: tuple[int, ...],
     ) -> list[CollectiveParticipant]:
         """Build full-cohort CollectiveParticipants sharing canonical ready."""
-        op_id = _context_op(item0.context).op_id
+        op_id = _context_logical_node(item0.context).op_id
         out: list[CollectiveParticipant] = []
         for rep in peer_replicas:
             if rep == item0.replica:
                 out.append(item0)
                 continue
             wr = works[rep]
-            op_r = next((op for op in wr.ops if op.op_id == op_id), None)
+            op_r = next((item for item in wr.nodes if item.op_id == op_id), None)
             if op_r is None:
                 raise ModelingError(f"cohort_peer_context_missing:{rep}:{op_id}")
-            ctx_r = self._context(op_r, rep, wr.replay_scope)
             name_r = f"{self.namespace}r{rep}:i{wr.plan.iteration}:{op_r.op_id}"
-            comp_r = self.engine.future(name_r + ":collective")
             out.append(CollectiveParticipant(
-                rep, item0.ready, ctx_r, item0.recipe, name_r, comp_r,
-            ))
+                rep, item0.ready, self._context_logical(op_r, rep, wr.replay_scope),
+                item0.program_binding, name_r, self.engine.future(name_r + ":collective")))
         return out
 
     def _add_symmetric_group(
-        self, works: _ReplicaWorks, release_ms: float, *,
+        self, works: _LogicalReplicaWorks, release_ms: float, *,
         external_inputs: _ReplicaInputs | None = None,
         requires_peer_collectives: bool = False,
     ) -> _ReplicaSteps:
@@ -812,7 +822,7 @@ class _CohortMixin(_CohortNativeMixin):
         base_recipes = dict(self.recipes_used)
         base_cost_counts = dict(self.cost.counts)
 
-        step0 = self.add(
+        step0 = self.add_logical(
             works[r0], r0, release_ms,
             external_inputs=(external_inputs or {}).get(r0),
         )
@@ -827,11 +837,11 @@ class _CohortMixin(_CohortNativeMixin):
         for key, participants in self._collectives.items():
             item0 = participants[0]
             peer_replicas = self._collective_peer_replicas(item0, replicas)
-            if isinstance(item0.recipe, _AlgorithmRecipe) and item0.recipe.algorithm:
+            if _binding_algorithm(item0):
                 synth = self._synthesize_cohort_participants(item0, works, peer_replicas)
                 self._start_joint_collective(key, synth)
                 continue
-            if isinstance(item0.recipe, _NativeRecipe) and item0.recipe.native:
+            if _binding_is_native(item0):
                 if can_r0_only and self._schedule_canonical_native_cohort(
                     key, item0, peer_replicas, is_symmetric_native_program,
                 ):
@@ -840,8 +850,8 @@ class _CohortMixin(_CohortNativeMixin):
                 synth = self._synthesize_cohort_participants(item0, works, peer_replicas)
                 self._schedule_native_cohort(key, synth)
                 continue
-            if _context_op(item0.context).family == "mc2_transport":
-                prog0 = self.lower_program(item0.context, item0.recipe)
+            if _context_logical_node(item0.context).semantic_kind == "mc2_transport":
+                prog0 = self.lower_program(item0.context, item0.program_binding)
                 if _native_handles(prog0):
                     if can_r0_only and self._start_canonical_native_cohort(
                         key, item0, prog0, peer_replicas,
@@ -852,7 +862,7 @@ class _CohortMixin(_CohortNativeMixin):
                     synth = self._synthesize_cohort_participants(item0, works, peer_replicas)
                     progs = {
                         p.replica: (prog0 if p.replica == r0
-                                    else self.lower_program(p.context, p.recipe))
+                                    else self.lower_program(p.context, p.program_binding))
                         for p in synth
                     }
                     if self._start_native_cohort(key, synth, progs):
@@ -867,7 +877,7 @@ class _CohortMixin(_CohortNativeMixin):
                     self.engine.resolve(p.completion)
             if can_r0_only:
                 comp0 = self._start_program(
-                    item0.context, item0.recipe, item0.name, item0.ready,
+                    item0.context, item0.program_binding, item0.name, item0.ready,
                     owner="expert_group", replica=item0.replica,
                 )
 
@@ -883,7 +893,7 @@ class _CohortMixin(_CohortNativeMixin):
                 )
                 completions = [
                     self._start_program(
-                        p.context, p.recipe, p.name, ready,
+                        p.context, p.program_binding, p.name, ready,
                         owner="expert_group", replica=p.replica,
                     )
                     for p in synth
@@ -919,7 +929,7 @@ class _CohortMixin(_CohortNativeMixin):
         is_symmetric_fn: _NativeSymmetry,
     ) -> bool:
         """Defer-launch one canonical native MC2 rank when 5-part reciprocity holds."""
-        prog0 = self.lower_program(item0.context, item0.recipe)
+        prog0 = self.lower_program(item0.context, item0.program_binding)
         if not _native_handles(prog0):
             return False
         return self._start_canonical_native_cohort(
@@ -998,17 +1008,9 @@ class _CohortMixin(_CohortNativeMixin):
 
         def _hop_sig(routed: RoutedMessage) -> _HopSignature:
             return tuple(
-                (
-                    float(hop.wire_bytes),
-                    float(hop.latency_ms),
-                    tuple(sorted(
-                        float(engine_res[r].rate)
-                        for r in _hop_demand(hop)
-                        if r in engine_res
-                    )),
-                )
-                for hop in routed.hops
-            )
+                (float(h.wire_bytes), float(h.latency_ms),
+                 tuple(sorted(float(engine_res[r].rate) for r in _hop_demand(h) if r in engine_res)))
+                for h in routed.hops)
 
         phases_set = {p.name for p in (inner.phases if isinstance(inner, _NativePhases) else ())}
         count_modes = (False, True) if "count_status_exchange" in phases_set else (False,)
@@ -1084,23 +1086,13 @@ class _CohortMixin(_CohortNativeMixin):
         p_local = int((local_for(rank0) if (has_route_matrix and callable(local_for))
                        else source_view.payload_local_frames) or 0)
         view = replace(
-            source_view,
-            rank=rank0, peer_labels=labels,
-            peer_classes=tuple(
-                source_view.peer_classes if source_view.rank == rank0 else ()
-            ),
-            peer_weights=tuple(
-                source_view.peer_weights if source_view.rank == rank0 else ()
-            ),
-            node_ranks=node,
-            intra_latency_ms=source_view.intra_latency_ms,
-            inter_latency_ms=source_view.inter_latency_ms,
+            source_view, rank=rank0, peer_labels=labels,
+            peer_classes=tuple(source_view.peer_classes if source_view.rank == rank0 else ()),
+            peer_weights=tuple(source_view.peer_weights if source_view.rank == rank0 else ()),
+            node_ranks=node, intra_latency_ms=source_view.intra_latency_ms, inter_latency_ms=source_view.inter_latency_ms,
             resource_names=tuple(sorted((str(k), str(v)) for k, v in dict(res_names).items())),
-            payload_frames=p_frames,
-            payload_packet_bytes=int(source_view.payload_packet_bytes or 0),
-            payload_basis=p_basis,
-            payload_local_frames=p_local,
-        )
+            payload_frames=p_frames, payload_packet_bytes=int(source_view.payload_packet_bytes or 0),
+            payload_basis=p_basis, payload_local_frames=p_local)
         return view, p_frames, p_basis
 
     def _record_canonical_group_launch(
@@ -1109,65 +1101,37 @@ class _CohortMixin(_CohortNativeMixin):
         source_stage: int, transport: _NativeTransport, phase_names: tuple[str, ...],
     ) -> None:
         """Record full-cohort ``native_group_launches`` receipt by exact replica symmetry."""
-        rep_ranks = tuple(sorted(
-            int(rk) for r in peer_replicas
-            if (rk := self.participant_rank_index(r, source_stage)) is not None
-        ))
-        n_reps = len(peer_replicas)
-        phases_set = set(phase_names)
+        rep_ranks = tuple(sorted(int(rk) for r in peer_replicas if (rk := self.participant_rank_index(r, source_stage)) is not None))
+        n_reps, phases_set = len(peer_replicas), set(phase_names)
         native: _NativeProgramView = bound
         inner_prog = native.program
-        payload_edges_r0 = count_edges_r0 = 0
-        payload_frames_r0 = count_frames_r0 = 0
+        payload_edges_r0 = count_edges_r0 = payload_frames_r0 = count_frames_r0 = 0
         payload_bytes_r0 = count_bytes_r0 = 0.0
         if isinstance(inner_prog, _TransportCells):
-            for _si, _di, _src, _dst, useful, c_frames in inner_prog.transport_cells(
-                transport, count=False,
-            ):
+            for _si, _di, _src, _dst, useful, c_frames in inner_prog.transport_cells(transport, count=False):
                 if useful > 0:
-                    payload_edges_r0 += 1
-                    payload_frames_r0 += int(c_frames)
-                    payload_bytes_r0 += float(useful)
+                    payload_edges_r0, payload_frames_r0, payload_bytes_r0 = (
+                        payload_edges_r0 + 1, payload_frames_r0 + int(c_frames), payload_bytes_r0 + float(useful))
             if "count_status_exchange" in phases_set:
-                for _si, _di, _src, _dst, useful, c_frames in inner_prog.transport_cells(
-                    transport, count=True,
-                ):
+                for _si, _di, _src, _dst, useful, c_frames in inner_prog.transport_cells(transport, count=True):
                     if useful > 0:
-                        count_edges_r0 += 1
-                        count_frames_r0 += int(c_frames)
-                        count_bytes_r0 += float(useful)
-        p_edges = payload_edges_r0 * n_reps
-        c_edges = count_edges_r0 * n_reps
-        p_frames_tot = payload_frames_r0 * n_reps
-        c_frames_tot = count_frames_r0 * n_reps
+                        count_edges_r0, count_frames_r0, count_bytes_r0 = (
+                            count_edges_r0 + 1, count_frames_r0 + int(c_frames), count_bytes_r0 + float(useful))
+        p_edges, c_edges = payload_edges_r0 * n_reps, count_edges_r0 * n_reps
+        p_frames_tot, c_frames_tot = payload_frames_r0 * n_reps, count_frames_r0 * n_reps
         tx_b = (payload_bytes_r0 + count_bytes_r0) * n_reps
-        kind = _mc2_kind(_context_op(item0.context))
+        kind = _mc2_kind_logical(_context_logical_node(item0.context))
         self.native_group_launches[key] = {
-            "op_id": key,
-            "kind": kind,
-            "launch_mode": "cohort",
-            "ranks": rep_ranks,
+            "op_id": key, "kind": kind, "launch_mode": "cohort", "ranks": rep_ranks,
             "payload_basis": {f"group:{key}:r{r}": p_basis for r in peer_replicas},
-            "payload_packet_bytes": {
-                f"group:{key}:r{r}": view.payload_packet_bytes for r in peer_replicas
-            },
+            "payload_packet_bytes": {f"group:{key}:r{r}": view.payload_packet_bytes for r in peer_replicas},
             "payload_frames": {f"group:{key}:r{r}": dict(p_frames) for r in peer_replicas},
-            "link_by_phase_by_rank": {},
-            "work_by_rank": {},
-            "transport_by_rank": {},
-            "transport_work_by_rank": {},
-            "transport_tx_bytes": tx_b,
-            "transport_rx_bytes": tx_b,
-            "transport_frames": p_frames_tot + c_frames_tot,
-            "transport_edges": p_edges,
-            "total_edges": p_edges + c_edges,
-            "payload_edges": p_edges,
-            "count_edges": c_edges,
-            "directed_edges": p_edges,
-            "directed_frames": p_frames_tot,
-            "protocol_edges": 0,
-            "unresolved_edges": 0,
-            "partial": (),
+            "link_by_phase_by_rank": {}, "work_by_rank": {}, "transport_by_rank": {}, "transport_work_by_rank": {},
+            "transport_tx_bytes": tx_b, "transport_rx_bytes": tx_b,
+            "transport_frames": p_frames_tot + c_frames_tot, "transport_edges": p_edges,
+            "total_edges": p_edges + c_edges, "payload_edges": p_edges, "count_edges": c_edges,
+            "directed_edges": p_edges, "directed_frames": p_frames_tot,
+            "protocol_edges": 0, "unresolved_edges": 0, "partial": (),
         }
 
     def _start_canonical_native_cohort(
@@ -1176,12 +1140,12 @@ class _CohortMixin(_CohortNativeMixin):
         is_symmetric_fn: _NativeSymmetry | None = None,
     ) -> bool:
         """Launch canonical MC2 replica gated by 5-part reciprocity, zero reverse aliasing."""
-        op = _context_op(item0.context)
-        source_stage = _source_stage(op)
+        node = _context_logical_node(item0.context)
+        source_stage = _source_stage_logical(node)
         rank0 = self.participant_rank_index(item0.replica, source_stage)
         if rank0 is None:
             return False
-        transport = self.native_transport(_context_op(item0.context), item0.replica).copy()
+        transport = self.native_transport_logical(node, item0.replica).copy()
         ok, ep_width, local_sources = self._verify_canonical_cohort_reciprocity(
             prog0, transport, peer_replicas, source_stage, is_symmetric_fn,
         )
@@ -1299,32 +1263,33 @@ class _CohortMixin(_CohortNativeMixin):
         return True
 
     def _begin_joint_observation(
-        self, op: OpSpec, key: str, participants: _Participants,
+        self, node: LogicalOpNode, key: str, participants: _Participants,
         ready_by_rank: _AbcMapping[int, Event], source_stage: int,
     ) -> _JointObservation | None:
         """Allocate one bounded record for an actual cohort rendezvous."""
         if self._joint_collective_trace is None:
             return None
-        collective, _expected_bytes, expected_dtype = _collective_native_basis(
-            op, len(ready_by_rank))
-        axis = (op.sharding.group_axis.value.value if op.sharding.group_axis.present
+        collective, _expected_bytes, expected_dtype = _collective_native_basis_logical(
+            node, len(ready_by_rank))
+        axis = (node.sharding.group_axis.value.value if node.sharding.group_axis.present
                 else "tp")
-        occurrence = self._joint_collective_ordinals.get((op.family, axis), 0)
-        self._joint_collective_ordinals[(op.family, axis)] = occurrence + 1
+        occ_key = (node.semantic_kind, axis)
+        occurrence = 0
+        if occ_key in self._joint_collective_ordinals:
+            occurrence = self._joint_collective_ordinals[occ_key]
+        self._joint_collective_ordinals[occ_key] = occurrence + 1
         link_by_rank: dict[int, float] = {}
         native_by_rank: dict[int, int | None] = {}
         for item in participants:
             ranks = self.topology.ranks(item.replica, source_stage)
-            _, native, _ = _collective_native_basis(
-                _context_op(item.context), len(ready_by_rank))
-            value = (int(native) if native is not None
-                     and native.denominator == 1 else None)
-            link_value = item.context.native_work.get(
-                "link", _context_op(item.context).link_bytes)
+            item_node = _context_logical_node(item.context)
+            _, native, _ = _collective_native_basis_logical(item_node, len(ready_by_rank))
+            value = int(native) if native is not None and native.denominator == 1 else None
+            nw = item.context.native_work
+            link_value = nw["link"] if "link" in nw else _node_wire_bytes(item_node)
             for rank in ranks:
-                link_by_rank[rank] = link_value
-                native_by_rank[rank] = value
-        if native_by_rank and all(value is not None for value in native_by_rank.values()):
+                link_by_rank[rank], native_by_rank[rank] = link_value, value
+        if native_by_rank and all(v is not None for v in native_by_rank.values()):
             native_values = native_by_rank.values()
             if TYPE_CHECKING:
                 assert _populated(native_values)
@@ -1332,33 +1297,28 @@ class _CohortMixin(_CohortNativeMixin):
         else:
             native_total = None
         return {
-            "op_id": op.op_id, "group": key,
-            "family": op.family, "group_axis": axis,
-            "collective": collective, "dtype": expected_dtype,
-            "native_input_bytes": native_total,
-            "native_input_bytes_by_rank": native_by_rank,
-            "link_bytes": sum(link_by_rank.values()),
-            "link_bytes_by_rank": link_by_rank,
-            "source_stage": source_stage,
-            "rank_count": len(ready_by_rank), "occurrence": occurrence,
-            "participants": [], "ready_ms_by_rank": {},
+            "op_id": node.op_id, "group": key, "family": node.semantic_kind, "group_axis": axis,
+            "collective": collective, "dtype": expected_dtype, "native_input_bytes": native_total,
+            "native_input_bytes_by_rank": native_by_rank, "link_bytes": sum(link_by_rank.values()),
+            "link_bytes_by_rank": link_by_rank, "source_stage": source_stage, "rank_count": len(ready_by_rank),
+            "occurrence": occurrence, "participants": [], "ready_ms_by_rank": {},
             "completion_ms_by_rank": {}, "parent_complete_ms": {},
         }
 
     def _start_joint_collective(self, key: str, participants: _Participants) -> dict[int, Event]:
         """Bind one physical cohort while retaining each replica's readiness."""
         first = participants[0]
-        algorithm = first.recipe.algorithm if isinstance(first.recipe, _AlgorithmRecipe) else None
-        options_for: Callable[[Recipe, OpSpec], _PlanOptions] = collective_options
-        plan_options = options_for(first.recipe, _context_op(first.context))
-        path_model = first.recipe.path_model if isinstance(first.recipe, _PathModelRecipe) else None
-        op = _context_op(first.context)
+        algorithm = _binding_algorithm(first)
+        options_for: Callable[[Recipe, LogicalOpNode], _PlanOptions] = collective_options
+        node = _context_logical_node(first.context)
+        plan_options = options_for(first.program_binding, node)
+        path_model = _binding_path_model(first)
 
-        def declaration(item: OpSpec) -> tuple[str, str, int, Slot[int], Slot[PeerTraffic], str]:
+        def declaration(item: LogicalOpNode) -> tuple[str, str, int, Slot[int], Slot[PeerTraffic], str]:
             sharding = item.sharding
             transport = item.execution.transport
             return (
-                sharding.collective.value if sharding.collective.present else item.family,
+                sharding.collective.value if sharding.collective.present else item.semantic_kind,
                 sharding.group_axis.value.value if sharding.group_axis.present else "tp",
                 sharding.source_stage.value_or(item.stage),
                 sharding.steps, sharding.peer_traffic,
@@ -1366,10 +1326,11 @@ class _CohortMixin(_CohortNativeMixin):
             )
 
         for item in participants:
-            if ((item.recipe.algorithm if isinstance(item.recipe, _AlgorithmRecipe) else None) != algorithm
-                    or options_for(item.recipe, _context_op(item.context)) != plan_options
-                    or (item.recipe.path_model if isinstance(item.recipe, _PathModelRecipe) else None) != path_model
-                    or declaration(_context_op(item.context)) != declaration(op)):
+            item_node = _context_logical_node(item.context)
+            if (_binding_algorithm(item) != algorithm
+                    or options_for(item.program_binding, item_node) != plan_options
+                    or _binding_path_model(item) != path_model
+                    or declaration(item_node) != declaration(node)):
                 raise ModelingError(f"joint_collective_declarations_differ:{key}")
             if any(value for role, value in item.context.native_work.items() if role != "link"):
                 raise ModelingError(f"{algorithm}_collective_requires_transport_only_work")
@@ -1379,20 +1340,18 @@ class _CohortMixin(_CohortNativeMixin):
         }
         band_plan_for: _BandPlanFactory = self.topology.band_collective_plan
         plan: _CohortPlan | None = (
-            band_plan_for(
-                op, participants_vol, algorithm=algorithm,
-            )
+            band_plan_for(node, participants_vol, algorithm=algorithm)
             if (algorithm in {"ring", "pairwise"} and not plan_options)
             else None
         )
         if plan is None:
             if TYPE_CHECKING:
                 assert algorithm is not None
-            plan = self.topology.joint_plan(op, participants_vol, algorithm=algorithm, **plan_options)
+            plan = self.topology.joint_plan(node, participants_vol, algorithm=algorithm, **plan_options)
         if TYPE_CHECKING:
             assert path_model is not None
         plan.validate_path_model(path_model)
-        source_stage = _source_stage(op)
+        source_stage = _source_stage_logical(node)
         ready_by_rank = {}
         for item in participants:
             timing = _invocation_timing(item.context)
@@ -1406,11 +1365,10 @@ class _CohortMixin(_CohortNativeMixin):
         if self.readiness_report:
             from ..collectives.readiness import bind_pipeline_ready
             try:
-                collective, expected_bytes, expected_dtype = _collective_native_basis(
-                    op, len(ready_by_rank))
-                transport = op.execution.transport
-                collective_decl = transport.value.collective if transport.present else EMPTY_SLOT
-                declared = collective_decl.value_or(CollectiveExecutionDeclaration())
+                collective, expected_bytes, expected_dtype = _collective_native_basis_logical(node, len(ready_by_rank))
+                transport = node.execution.transport
+                declared = (transport.value.collective if transport.present else EMPTY_SLOT).value_or(
+                    CollectiveExecutionDeclaration())
                 connection_id = next(iter(declared.collective_connection_id.entries), None)
                 ordinal = next(iter(declared.collective_call_ordinal.entries), None)
                 call_id = next(iter(declared.collective_call_id.entries), None)
@@ -1420,30 +1378,17 @@ class _CohortMixin(_CohortNativeMixin):
                     assert ordinal is None or isinstance(ordinal, int)
                     assert call_id is None or isinstance(call_id, str)
                 context = bind_pipeline_ready(
-                    self.readiness_report, ready_by_rank,
-                    expected_collective=collective,
-                    expected_bytes=(int(expected_bytes)
-                                    if expected_bytes is not None
-                                    and expected_bytes.denominator == 1
-                                    else None),
-                    expected_dtype=expected_dtype,
-                    expected_group_size=len(ready_by_rank),
-                    connection_id=connection_id,
-                    ordinal=ordinal,
-                    call_id=call_id)
+                    self.readiness_report, ready_by_rank, expected_collective=collective,
+                    expected_bytes=(int(expected_bytes) if expected_bytes is not None and expected_bytes.denominator == 1 else None),
+                    expected_dtype=expected_dtype, expected_group_size=len(ready_by_rank),
+                    connection_id=connection_id, ordinal=ordinal, call_id=call_id)
             except ModelingError as exc:
-                self.readiness_unresolved.append({
-                    "op_id": op.op_id, "group": key, "reason": str(exc)})
+                self.readiness_unresolved.append({"op_id": node.op_id, "group": key, "reason": str(exc)})
             else:
                 self.readiness_observations.append({
-                    "op_id": op.op_id, "group": key,
-                    "ready_by_rank": tuple(sorted(ready_by_rank)),
-                    "context": context,
-                })
-        completions = plan.start_participants(
-            self.engine, first.name + ":cohort", ready_by_rank, owner="expert_group")
-        observation = self._begin_joint_observation(
-            op, key, participants, ready_by_rank, source_stage)
+                    "op_id": node.op_id, "group": key, "ready_by_rank": tuple(sorted(ready_by_rank)), "context": context})
+        completions = plan.start_participants(self.engine, first.name + ":cohort", ready_by_rank, owner="expert_group")
+        observation = self._begin_joint_observation(node, key, participants, ready_by_rank, source_stage)
         pending = [len(participants)] if observation is not None else None
         for item in participants:
             ranks = self.topology.ranks(item.replica, source_stage)
@@ -1452,8 +1397,7 @@ class _CohortMixin(_CohortNativeMixin):
             minimum = max(item.context.minimum_ms, timing.minimum_ms if timing else 0)
             if minimum:
                 dependencies.append(self.engine.submit(
-                    item.name + ":observation", after=(item.ready,),
-                    latency=minimum, owner=f"replica:{item.replica}"))
+                    item.name + ":observation", after=(item.ready,), latency=minimum, owner=f"replica:{item.replica}"))
 
             def cohort_complete(
                 event: Event, item: CollectiveParticipant = item, ranks: tuple[int, ...] = ranks,
@@ -1463,10 +1407,8 @@ class _CohortMixin(_CohortNativeMixin):
                     ready = {rank: ready_by_rank[rank].time for rank in ranks}
                     completion = {rank: completions[rank].time for rank in ranks}
                     observation["participants"].append({
-                        "replica": item.replica, "ranks": list(ranks),
-                        "ready_ms": ready, "completion_ms": completion,
-                        "parent_complete_ms": event.time,
-                    })
+                        "replica": item.replica, "ranks": list(ranks), "ready_ms": ready,
+                        "completion_ms": completion, "parent_complete_ms": event.time})
                     observation["ready_ms_by_rank"].update(ready)
                     observation["completion_ms_by_rank"].update(completion)
                     observation["parent_complete_ms"][item.replica] = event.time
@@ -1479,8 +1421,7 @@ class _CohortMixin(_CohortNativeMixin):
 
             self.engine.submit(
                 item.name + ":cohort_complete", after=dependencies,
-                owner=f"replica:{item.replica}", on_complete=cohort_complete,
-                native_hook=True)
+                owner=f"replica:{item.replica}", on_complete=cohort_complete, native_hook=True)
         return completions
 
     def _split_cohort_band_programs(
@@ -1489,7 +1430,7 @@ class _CohortMixin(_CohortNativeMixin):
         pre_by_replica: dict[int, Program | None] = {}
         post_by_replica: dict[int, Program | None] = {}
         for item in active_items:
-            base_prog = self.lower_program(item.context, item.recipe)
+            base_prog = self.lower_program(item.context, item.program_binding)
             if not isinstance(base_prog, _StagedProgram):
                 return None, None
             local_res = frozenset(item.context.resource_names.values())
@@ -1508,20 +1449,18 @@ class _CohortMixin(_CohortNativeMixin):
     ) -> bool:
         """Bind ONE cohort-wide BandCollectivePlan over all participating ranks."""
         first = participants[0]
-        op = _context_op(first.context)
-        if op.execution.moe.megamoe_geometry.present:
+        node = _context_logical_node(first.context)
+        if node.execution.moe.megamoe_geometry.present:
             return False
         participants_vol = {
             item.replica: item.context.native_work.get("link", 0)
             for item in participants
         }
-        if not any(participants_vol.values()) and not op.sharding.peer_traffic.present:
+        if not any(participants_vol.values()) and not node.sharding.peer_traffic.present:
             return False
         try:
             band_plan_for: _BandPlanFactory = self.topology.band_collective_plan
-            band_plan = band_plan_for(
-                op, participants_vol, algorithm="auto",
-            )
+            band_plan = band_plan_for(node, participants_vol, algorithm="auto")
         except ModelingError as exc:
             if str(exc).startswith("joint_collective_group_membership"):
                 return False
@@ -1540,7 +1479,7 @@ class _CohortMixin(_CohortNativeMixin):
         if TYPE_CHECKING:
             assert post_by_replica is not None
 
-        source_stage = _source_stage(op)
+        source_stage = _source_stage_logical(node)
         net_ready_by_replica: dict[int, Event] = {}
         for item in active_items:
             timing = _invocation_timing(item.context)
@@ -1572,50 +1511,35 @@ class _CohortMixin(_CohortNativeMixin):
             self.engine, first.name + ":cohort_band", ready_by_rank, owner="expert_group",
         )
         observation = self._begin_joint_observation(
-            op, key, participants, ready_by_rank, source_stage,
+            node, key, participants, ready_by_rank, source_stage,
         )
         if observation is not None and band_plan.groups:
             lowered0 = band_plan.groups[0].lowered
             observation["band_plan"] = {
-                "collective": lowered0.collective,
-                "algorithm": lowered0.band.algorithm,
-                "expansion_mode": lowered0.band.expansion_mode,
-                "protocol": lowered0.band.protocol,
-                "phase_count": len(lowered0.phases),
-                "round_count": sum(p.rounds for p in lowered0.phases),
-                "startup_scope": lowered0.band.startup_scope,
-                "startup_us": lowered0.band.startup_us,
+                "collective": lowered0.collective, "algorithm": lowered0.band.algorithm,
+                "expansion_mode": lowered0.band.expansion_mode, "protocol": lowered0.band.protocol,
+                "phase_count": len(lowered0.phases), "round_count": sum(p.rounds for p in lowered0.phases),
+                "startup_scope": lowered0.band.startup_scope, "startup_us": lowered0.band.startup_us,
                 "collective_startup_us": lowered0.collective_startup_us,
                 "total_wire_bytes": sum(g.lowered.total_wire_bytes for g in band_plan.groups),
             }
         pending = [len(active_items)] if observation is not None else None
         peer_promises = tuple(p.completion for p in participants if p is not first)
-
         for item in active_items:
             ranks = self.topology.ranks(item.replica, source_stage)
             rank_done = [completions[rank] for rank in ranks if rank in completions]
             post_prog = post_by_replica[item.replica]
             if post_prog is not None:
-                band_done = (
-                    rank_done[0] if len(rank_done) == 1
-                    else self.engine.submit(
-                        item.name + ":band_done", after=rank_done,
-                        owner=f"replica:{item.replica}",
-                    )
-                )
-                deps = [post_prog.start(
-                    self.engine, item.name + ":unpack", band_done,
-                    owner=f"replica:{item.replica}",
-                )]
+                band_done = (rank_done[0] if len(rank_done) == 1 else self.engine.submit(
+                    item.name + ":band_done", after=rank_done, owner=f"replica:{item.replica}"))
+                deps = [post_prog.start(self.engine, item.name + ":unpack", band_done, owner=f"replica:{item.replica}")]
             else:
                 deps = list(rank_done) or [net_ready_by_replica[item.replica]]
             timing = _invocation_timing(item.context)
             minimum = max(item.context.minimum_ms, timing.minimum_ms if timing else 0)
             if minimum:
                 deps.append(self.engine.submit(
-                    item.name + ":observation", after=(item.ready,),
-                    latency=minimum, owner=f"replica:{item.replica}",
-                ))
+                    item.name + ":observation", after=(item.ready,), latency=minimum, owner=f"replica:{item.replica}"))
 
             def _complete(
                 event: Event, item: CollectiveParticipant = item, ranks: tuple[int, ...] = ranks,
@@ -1626,10 +1550,8 @@ class _CohortMixin(_CohortNativeMixin):
                     r_map = {rk: ready_by_rank[rk].time for rk in ranks if rk in ready_by_rank}
                     c_map = {rk: completions[rk].time for rk in ranks if rk in completions}
                     observation["participants"].append({
-                        "replica": item.replica, "ranks": list(ranks),
-                        "ready_ms": r_map, "completion_ms": c_map,
-                        "parent_complete_ms": event.time,
-                    })
+                        "replica": item.replica, "ranks": list(ranks), "ready_ms": r_map,
+                        "completion_ms": c_map, "parent_complete_ms": event.time})
                     observation["ready_ms_by_rank"].update(r_map)
                     observation["completion_ms_by_rank"].update(c_map)
                     observation["parent_complete_ms"][item.replica] = event.time
@@ -1645,14 +1567,15 @@ class _CohortMixin(_CohortNativeMixin):
 
             self.engine.submit(
                 item.name + ":cohort_band_complete", after=deps,
-                owner=f"replica:{item.replica}", on_complete=_complete,
-                native_hook=True,
-            )
+                owner=f"replica:{item.replica}", on_complete=_complete, native_hook=True)
         return True
 
     def _finish_joint_collective(self, observation: _JointObservation) -> None:
         """Reduce one completed cohort to bounded numeric observations."""
-        observation["participants"].sort(key=lambda item: item["replica"])
+        def _participant_replica(item: _ParticipantObservation) -> int:
+            return item["replica"]
+
+        observation["participants"].sort(key=_participant_replica)
         ready = [value for value in observation["ready_ms_by_rank"].values()
                  if value is not None]
         completion = [value for value in observation["completion_ms_by_rank"].values()
@@ -1781,7 +1704,7 @@ class _CohortMixin(_CohortNativeMixin):
                 return
             started[0] = True
             programs = {item.replica: self.lower_program(
-                item.context, item.recipe) for item in participants}
+                item.context, item.program_binding) for item in participants}
             if not all(_native_handles(program) for program in programs.values()):
                 raise ModelingError(
                     f"native_peer_plan_requires_executable_cohort:{key}")
@@ -1802,8 +1725,8 @@ class _CohortMixin(_CohortNativeMixin):
         defer: bool = False,
     ) -> bool:
         """Two-phase native launch for one ordinary EP cohort."""
-        op = _context_op(participants[0].context)
-        source_stage = _source_stage(op)
+        node = _context_logical_node(participants[0].context)
+        source_stage = _source_stage_logical(node)
         launches: list[_LaunchInput] = []
         for item in participants:
             program = programs[item.replica]
@@ -1815,78 +1738,57 @@ class _CohortMixin(_CohortNativeMixin):
             native: _NativeProgramView = program
             inner = native.program
             launches.append({
-                "program": program,
-                "name": f"group:{key}:r{item.replica}",
-                "ready": item.ready,
-                "rank_index": rank,
-                "peer_count": (int(inner.peer_count) if isinstance(inner, _NativePeerCount) else 0),
+                "program": program, "name": f"group:{key}:r{item.replica}", "ready": item.ready, "rank_index": rank,
+                "peer_count": int(inner.peer_count) if isinstance(inner, _NativePeerCount) else 0,
                 "node_ranks": int(self.case.machine.ranks_per_node),
-                "resource_names": self.native_resource_names(
-                    item.context, program, rank=rank, replica=item.replica),
-                "transport": self.native_transport(_context_op(item.context), item.replica),
+                "resource_names": self.native_resource_names(item.context, program, rank=rank, replica=item.replica),
+                "transport": self.native_transport_logical(_context_logical_node(item.context), item.replica),
             })
-        result = launch_native_cohort(
-            self.engine, launches, name_prefix=f"group:{key}",
-            owner="expert_group", defer=defer)
+        result = launch_native_cohort(self.engine, launches, name_prefix=f"group:{key}", owner="expert_group", defer=defer)
         if TYPE_CHECKING:
             assert _has_native_receipt(result)
         for item in participants:
             name = f"group:{key}:r{item.replica}"
-            parent = result["parents"][name]
 
             def _resolve_participant(_event: Event, promise: Event = item.completion) -> None:
                 self.engine.resolve(promise)
 
             self.engine.submit(
-                name + ":release", after=(parent,),
-                owner=f"replica:{item.replica}", native_hook=True,
-                on_complete=_resolve_participant)
+                name + ":release", after=(result["parents"][name],), owner=f"replica:{item.replica}",
+                native_hook=True, on_complete=_resolve_participant)
         self.native_group_joins[key] = result["join"]
-        kind = _mc2_kind(_context_op(participants[0].context))
-        payload_edges = sum(
-            int(phases.get("payload_exchange", {}).get("edges", 0))
-            for phases in result["transport_by_rank"].values())
-        count_edges = sum(
-            int(phases.get("count_status_exchange", {}).get("edges", 0))
-            for phases in result["transport_by_rank"].values())
-        payload_frames = sum(
-            int(phases.get("payload_exchange", {}).get("frames", 0))
-            for phases in result["transport_by_rank"].values())
+        kind = _mc2_kind_logical(node)
+        def _phase_stat(phase: str, field: str) -> int:
+            return sum(
+                int(p[phase][field]) if phase in p and field in p[phase] else 0
+                for p in result["transport_by_rank"].values())
+
+        payload_edges = _phase_stat("payload_exchange", "edges")
+        count_edges = _phase_stat("count_status_exchange", "edges")
+        payload_frames = _phase_stat("payload_exchange", "frames")
         merged_work: dict[str, _PipeWork] = {}
         for name, work in result["work_by_rank"].items():
-            merged = {pipe: amount for pipe, amount in work
-                      if "link" not in str(pipe).lower()}
-            for pipe, amount in result["transport_work_by_rank"].get(
-                    name, {}).items():
+            merged = {pipe: amount for pipe, amount in work if "link" not in str(pipe).lower()}
+            for pipe, amount in result["transport_work_by_rank"].get(name, {}).items():
                 merged[pipe] = merged.get(pipe, 0.0) + float(amount)
             merged_work[name] = tuple(sorted(merged.items()))
         self.native_group_launches[key] = {
-            "op_id": key,
-            "kind": kind,
-            "launch_mode": "cohort",
+            "op_id": key, "kind": kind, "launch_mode": "cohort",
             "ranks": tuple(sorted(result["rank_indices"].values())),
             "payload_basis": dict(result["payload_basis"]),
             "payload_packet_bytes": dict(result["payload_packet_bytes"]),
             "payload_frames": dict(result["payload_frames"]),
             "link_by_phase_by_rank": dict(result["link_by_phase_by_rank"]),
             "work_by_rank": merged_work,
-            "transport_by_rank": {
-                name: dict(phases)
-                for name, phases in result["transport_by_rank"].items()},
-            "transport_work_by_rank": {
-                name: dict(work)
-                for name, work in result["transport_work_by_rank"].items()},
+            "transport_by_rank": {n: dict(p) for n, p in result["transport_by_rank"].items()},
+            "transport_work_by_rank": {n: dict(w) for n, w in result["transport_work_by_rank"].items()},
             "transport_tx_bytes": float(result["transport_tx_bytes"]),
             "transport_rx_bytes": float(result["transport_rx_bytes"]),
-            "transport_frames": int(result["transport_frames"]),
-            "transport_edges": payload_edges,
-            "total_edges": int(result["transport_edges"]),
-            "payload_edges": payload_edges,
-            "count_edges": count_edges,
-            "directed_edges": (payload_edges or int(result["directed_edges"])),
-            "directed_frames": (payload_frames or int(result["directed_frames"])),
-            "protocol_edges": int(result["protocol_edges"]),
-            "unresolved_edges": int(result["unresolved_edges"]),
+            "transport_frames": int(result["transport_frames"]), "transport_edges": payload_edges,
+            "total_edges": int(result["transport_edges"]), "payload_edges": payload_edges,
+            "count_edges": count_edges, "directed_edges": payload_edges or int(result["directed_edges"]),
+            "directed_frames": payload_frames or int(result["directed_frames"]),
+            "protocol_edges": int(result["protocol_edges"]), "unresolved_edges": int(result["unresolved_edges"]),
             "partial": tuple(result["partial"]),
         }
         return True

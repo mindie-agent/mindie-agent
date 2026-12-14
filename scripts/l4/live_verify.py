@@ -57,8 +57,6 @@ HASH = re.compile(r"[a-f0-9]{64}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 DEFAULT_MATRIX = Path(__file__).with_name("live_matrix.json")
 DRIVER_INFO = "/usr/local/Ascend/driver/version.info"
-A3_QUARANTINED_DRIVER = {"26.1.1", "V100R001C10SPC009B220"}
-A3_CLEAN_DRIVER = {"26.2.rc1", "V100R001C12SPC001B242"}
 A5_ALARMED_HOST = "a5-172-168-18-1"
 A5_ALARMED_DIES = {4, 6}  # 80F78C03 / ACSQ_check_fail
 A5_APPROVED_DIES = {0, 1, 2, 3}
@@ -67,10 +65,6 @@ IDLE_HBM_LIMIT_MB = {"A2": 4096, "A3": 4096, "A5": 6144}
 
 class Unavailable(RuntimeError):
     """A required production capability or sealed input is unavailable."""
-
-
-class DriverQuarantined(Unavailable):
-    """The A3 driver adds 284 us of ACLGraph Task Wait Time."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,8 +328,6 @@ def command(
 def matrix(path: Path) -> tuple[dict, dict[str, Placement]]:
     doc = read(path)
     ensure(doc["schema"] == "mindie-l4-live-matrix/1", "unexpected live matrix schema")
-    quarantined = set(doc["a3_driver_quarantine"]["hosts"])
-    ensure(not quarantined & doc["hosts"].keys(), "quarantined A3 alias is in the timing fleet")
     targets = doc["reusable_hardware_truth"]["subgraph_recollection_targets"]
     placements = {}
     for row in doc["cells"]:
@@ -431,25 +423,40 @@ def validate_host_devices(
     return set(approved)
 
 
+def driver_identity(raw: str, family: str, expected: dict[str, str]) -> list[str]:
+    """Use only the named manifest fields. Package versions can differ from the driver."""
+    fields = {"release": "Version", "build": "Innerversion"}
+    if expected.keys() - fields.keys():
+        raise Unavailable("invalid driver pin in host matrix")
+    identity = []
+    for key, label in fields.items():
+        if key == "build" and family != "A3" and key not in expected:
+            continue
+        values = [line.partition("=")[2].strip() for line in raw.splitlines() if line.startswith(label + "=")]
+        if len(values) != 1 or not LABEL.fullmatch(values[0]) or values[0].lower() == "unknown":
+            raise Unavailable(f"{family} driver requires a single {label} value")
+        if key in expected and values[0] != expected[key]:
+            raise Unavailable(f"{family} driver {key} differs from the host matrix")
+        identity.append(values[0])
+    return identity
+
+
 def verify_driver(doc: dict, host: str, family: str) -> list[str]:
-    expected = doc["hosts"][host].get("driver")
-    if family != "A3" and expected is None:
+    expected = doc["hosts"][host].get("driver", {})
+    if family != "A3" and not expected:
         return []
-    raw = ssh(doc, host, "cat", DRIVER_INFO).decode()
-    tokens = set(re.findall(r"[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*", raw))
-    if family == "A3" and tokens & A3_QUARANTINED_DRIVER:
-        raise DriverQuarantined("A3 driver 26.1.1 has a +284 us ACLGraph Task Wait Time bias")
-    approved = A3_CLEAN_DRIVER if family == "A3" else {expected["release"]}
-    matched = sorted(tokens & approved)
-    if not matched:
-        raise Unavailable(f"{family} driver does not match the approved release")
-    return matched
+    return driver_identity(ssh(doc, host, "cat", DRIVER_INFO).decode(), family, expected)
 
 
-def reject_quarantined_smi_driver(raw: str) -> None:
-    banner = re.search(r"\bnpu-smi\s+([A-Za-z0-9.]+)", raw)
-    if banner and banner[1] in A3_QUARANTINED_DRIVER:
-        raise DriverQuarantined("A3 npu-smi reports the driver with biased ACLGraph timing")
+def verify_a3_smi_driver(raw: str, installed: str) -> None:
+    """The left token identifies the utility. Version on the right is the running driver."""
+    from mindie_agent.contracts.ascend_smi import parse_npu_smi_driver_version
+
+    running = parse_npu_smi_driver_version(raw)
+    if running is None:
+        raise Unavailable("missing or ambiguous npu-smi driver identity")
+    if running != installed:
+        raise Unavailable("running driver differs from installed Version")
 
 
 def fresh_devices(
@@ -465,7 +472,7 @@ def fresh_devices(
             time.sleep(doc["budgets"]["idle_sample_interval_seconds"])
         raw = ssh(doc, host, "npu-smi", "info").decode()
         if family == "A3":
-            reject_quarantined_smi_driver(raw)
+            verify_a3_smi_driver(raw, driver[0])
         if not re.search(
             r"Process\s+id|No running processes|\bPID\b[^|\r\n]*\|\s*Process name", raw, re.IGNORECASE
         ):

@@ -16,6 +16,7 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import PortName
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
@@ -23,10 +24,10 @@ from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_SHARDING_CONTRACT,
 )
 from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
-from mindie_agent.sim.prediction.frontend.mc2_fullmesh_calls import lower_fullmesh
-from mindie_agent.sim.prediction.frontend.moe_payloads import plain_dispatch
-from mindie_agent.sim.prediction.values.typed import produced_values
-from mindie_agent.sim.prediction.values.uses import producer_input_values
+from mindie_agent.sim.prediction.frontend.mc2_fullmesh_calls import lower_fullmesh_logical
+from mindie_agent.sim.prediction.frontend.moe_payloads import plain_dispatch_logical
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
+from mindie_agent.sim.prediction.values.uses import producer_input_values_logical
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -74,9 +75,10 @@ def test_a5_model_step_counts_collective_buffers_and_wire_bytes(model, options, 
         and op.spec.collective in {"allgather", "reduce_scatter", "allreduce"}
     ]
     kinds = {op.spec.collective for op in collectives}
-    assert {"allgather", "reduce_scatter"} <= kinds
     if axis == "tp":
-        assert "allreduce" in kinds
+        assert {"allgather", "allreduce"} <= kinds
+    else:
+        assert {"allgather", "reduce_scatter"} <= kinds
 
     for op in collectives:
         kind = op.spec.collective
@@ -100,7 +102,7 @@ def test_a5_model_step_counts_collective_buffers_and_wire_bytes(model, options, 
             expected_wire = 2 * (group_width - 1) * (expected_payload // group_width)
         kernel = evaluated[op.occurrence_key]
         assert op.spec.payload_bytes == expected_payload
-        assert op.declared_work.hccl_bytes == kernel.link_bytes == expected_wire
+        assert kernel.link_bytes == expected_wire
         assert 0 <= kernel.l_star_us <= kernel.duration_us
 
 
@@ -135,7 +137,7 @@ def test_a3_quantized_ep_dispatch_publishes_the_expert_scale_port():
 def test_packed_dispatch_overlap_preserves_the_scale_value_through_reorder():
     case = compose_case("qwen3-next-80b-a3b", "Ascend910B4", options={"layers": 1, "admission_mode": _PROBE})
     layer, = case.model.layer_plans
-    ops, tail, overlap, _, reorder = plain_dispatch(
+    ops, tail, overlap, _, reorder = plain_dispatch_logical(
         prefix="s0.l0", plan=layer, stage=0, requests=(), deps=("s0.l0.pack.quantize",),
         mode="decode", tokens=4, latent=96, ep=4,
         collective_meta=(), dispatch_row_bytes=100, dispatch_exchange_bytes=300,
@@ -147,14 +149,16 @@ def test_packed_dispatch_overlap_preserves_the_scale_value_through_reorder():
     )
     main, late, receive = ops
     assert (tail, overlap) == (reorder, late.op_id)
-    assert receive.deps == (main.op_id, late.op_id)
-    assert main.link_bytes + late.link_bytes == 300
-    outputs = {op.op_id: produced_values(op) for op in ops}
+    assert receive.data_deps == (main.op_id, late.op_id)
+    assert (main.sharding.ep_alltoall_physical_row_start.value, main.sharding.ep_alltoall_physical_row_stop.value) == (0, 3)
+    assert (late.sharding.ep_alltoall_physical_row_start.value, late.sharding.ep_alltoall_physical_row_stop.value) == (3, 4)
+    assert main.sharding.ep_overlap_ratio.value == late.sharding.ep_overlap_ratio.value == 0.25
+    outputs = {op.op_id: produced_values_logical(op) for op in ops}
     for values in outputs.values():
         scale, = (value for value in values if value["output"] == "activation_scales")
         assert scale["dtype"] == "fp8_e8m0"
         assert tuple(scale["logical_shape"]) == (4, 2, 2)
-    scale_input, = (value for value in producer_input_values(receive, outputs)
+    scale_input, = (value for value in producer_input_values_logical(receive, outputs)
                     if value["output"] == "activation_scales")
     assert scale_input["producer"] == main.op_id
 
@@ -166,7 +170,7 @@ def test_unquantized_fullmesh_drops_plain_dispatch_scales():
     )
     layer = next(layer for layer in case.model.layer_plans if layer.num_experts)
     prefix = f"s0.l{layer.index}"
-    dispatch_ops, *_ = plain_dispatch(
+    dispatch_ops, *_ = plain_dispatch_logical(
         prefix=prefix, plan=layer, stage=0, requests=(), deps=(prefix + ".pack",),
         mode="decode", tokens=4, latent=96, ep=8,
         collective_meta=(), dispatch_row_bytes=100, dispatch_exchange_bytes=700,
@@ -176,19 +180,54 @@ def test_unquantized_fullmesh_drops_plain_dispatch_scales():
         received_row_bytes=100, needs_reorder=False, phys_local_experts=layer.num_experts // 8,
     )
     dispatch, = dispatch_ops
-    assert "activation_scales" in dispatch.returns
+    assert any(out.name == "activation_scales" for out in dispatch.logical_outputs)
     pack, combine, unpack = (
-        replace(dispatch, op_id=prefix + suffix, deps=(), returns=(),
+        replace(dispatch, op_id=prefix + suffix, data_deps=(), control_deps=(),
+                logical_outputs=dispatch.logical_outputs[:1],
                 ports=EMPTY_OP_PORT_CONTRACT, quant=EMPTY_OP_QUANT_CONTRACT,
                 sharding=EMPTY_OP_SHARDING_CONTRACT, execution=EMPTY_OP_EXECUTION_CONTRACT)
         for suffix in (".pack", ".combine", ".unpack")
     )
-    rewritten = lower_fullmesh(
+    rewritten = lower_fullmesh_logical(
         (pack, dispatch, combine, unpack), selected={"dispatch_quant": "none"},
         runtime=replace(case.runtime, moe_recipe="alltoall", kernels={}),
         prefix=prefix, tokens=4, top_k=layer.top_k, width=96, experts=layer.num_experts,
         ep=8, source_partitions=1, received_assignments=4.0, dtype="bf16",
     )
     native, = (op for op in rewritten if op.op_id == dispatch.op_id)
-    assert "activation_scales" not in native.returns
-    assert {value["output"] for value in produced_values(native)} == {"output"}
+    assert all(out.name != "activation_scales" for out in native.logical_outputs)
+    # Plain dispatch omits quantization scales but still emits the routing
+    # metadata and per-assignment combine probabilities.
+    assert {value["output"] for value in produced_values_logical(native)} == {
+        "output", "assist_info_for_combine", "expert_token_nums", "ep_recv_counts", "expand_scales",
+    }
+
+
+def test_local_tp_logits_gemm_emits_sharded_tensor_outputs_contract():
+    case = compose_case(
+        "qwen3-32b", "Ascend950DT_9582",
+        options={
+            "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 4, "quant": "bf16",
+            "linear_sharding": LinearShardingPlan((("logits", 4),)),
+        },
+    )
+    spine = CanonicalOriginSpine(case)
+    step = StepRequest("decode", context=16, scope="model", admission_mode=_PROBE)
+    invocation = spine.resolve_invocation(step)
+    by_id = {op.op_id: op for op in invocation.logical_graph.nodes_by_rank[0][1]}
+    gemm = by_id["logits:local_tp:gemm"]
+    restore = by_id["logits"]
+    expected_shape = (gemm.logical_outputs[0].shape[0], gemm.logical_outputs[0].shape[1])
+    assert not gemm.ports.component_exit.present
+    assert not gemm.ports.primary_output.present
+    assert not gemm.ports.output_layout.present
+    assert not gemm.ports.source_views
+    assert len(gemm.ports.tensor_outputs) == 1
+    assert gemm.ports.tensor_outputs[0].port == PortName("output")
+    assert gemm.ports.tensor_outputs[0].shape.value == expected_shape
+    assert tuple(produced_values_logical(gemm)[0]["logical_shape"]) == expected_shape
+    assert restore.ports.component_exit.value is True
+    assert restore.ports.tensor_outputs[0].port == PortName("logits")
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean

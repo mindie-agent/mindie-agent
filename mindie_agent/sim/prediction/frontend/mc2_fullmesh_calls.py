@@ -18,11 +18,14 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
-from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     MoeTransportGeometry,
+    TensorGeometry,
     TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_extended_contracts import (
@@ -31,7 +34,14 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     TransportExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.frontend.group_list_builders import bind_local_group_list
 from mindie_agent.sim.prediction.frontend.moe_transport_builders import _MaskedSourceTraffic
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_matrix_shape,
+    node_output_spec,
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.operators.mc2.leaf import (
     SOURCE,
     RowLayout,
@@ -40,9 +50,9 @@ from mindie_agent.sim.prediction.operators.mc2.leaf import (
     mx32_work,
 )
 from mindie_agent.sim.prediction.sharding.routing import ExplicitTokenRouting, SourceForceEplb
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec, operator_choice
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.operators import operator_choice
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
@@ -56,6 +66,7 @@ if TYPE_CHECKING:
 
 _SourceRouting = ExplicitTokenRouting | SourceForceEplb | _MaskedSourceTraffic
 _DispatchQuant = Literal["none", "mx", "per_token_int8"]
+_RANK_2D = 2
 
 
 class _FullmeshSelection(TypedDict, total=False):
@@ -67,10 +78,14 @@ class _FullmeshSelection(TypedDict, total=False):
     hop_startup_us: float | None
     receive_capacity_bytes_per_peer: int | None
 
-RECIPE = "arch35_fullmesh_resource_phase"
 NO_ASSIGNMENTS = 0
 MX_DISPATCH_GROUP = 32
+_MX_E4M3_COMBINE_MODE = 4
+# Ascend 950 fullmesh DispatchV3 reserves up to 128 INT32 slots for
+# each assignment in assistInfoForCombine (ACLNN DispatchV3 example).
+_COMBINE_ASSIST_WORDS = 128
 SCALE_BYTES_MATCH_TOL = 1e-9
+
 
 def _absorbed_quant_mode(routing: MoeTransportGeometry, payload: str, scale_format: str) -> _DispatchQuant:
     """Dispatch payload mode declared by one absorbed init-routing pack."""
@@ -82,90 +97,128 @@ def _absorbed_quant_mode(routing: MoeTransportGeometry, payload: str, scale_form
     raise ModelingError("mc2_init_routing_absorption_requires_mx_or_per_token_int8_payload")
 
 
-def _received_quantizer(
-    pack_quant: OpSpec, gate: OpSpec, dispatch_id: str, rows: float, width: int,
-) -> tuple[OpSpec, OpSpec]:
-    """Keep receiver conversion when native dispatch publishes float rows."""
-    from mindie_agent.sim.catalog.ops import vector_op
-
+def _received_quantizer_logical(
+    pack_quant: LogicalOpNode, gate: LogicalOpNode, dispatch_id: str, rows: float, width: int,
+) -> tuple[LogicalOpNode, LogicalOpNode]:
+    """Keep receiver conversion as a pure SSA ``LogicalOpNode`` when dispatch publishes float rows."""
     source_rows = pack_quant.execution.token_work.source_rows.value_or(0)
     if source_rows <= NO_ASSIGNMENTS:
         raise ModelingError("mc2_pack_quantizer_requires_source_rows")
     scale = float(rows) / source_rows
     quant = pack_quant.quant
     _, *scale_tail = quant.activation_scale_shape.value
+    rows_int = math.ceil(rows)
+    scale_shape = (rows_int, *scale_tail)
+    scale_bytes = quant.activation_scale_bytes.value_or(0.0) * scale
     quant = replace(
-        quant, activation_scale_shape=Slot.of((math.ceil(rows), *scale_tail)),
-        activation_scale_bytes=Slot.of(quant.activation_scale_bytes.value_or(0.0) * scale),
+        quant, activation_scale_shape=Slot.of(scale_shape),
+        activation_scale_bytes=Slot.of(scale_bytes),
         quantization_scope=Slot.of("moe_received_expert_input"),
     )
-    quantizer = vector_op(
-        op_id=dispatch_id + ".received_quantize", deps=(dispatch_id,),
-        stage=pack_quant.stage, layer=pack_quant.layer,
-        requests=pack_quant.requests, phase=pack_quant.phase,
-        family=pack_quant.family, recipe=pack_quant.recipe,
-        dtype=pack_quant.dtype,
-        elements=math.ceil(rows) * width, ops_per_element=NO_ASSIGNMENTS,
-        vector_ops_override=Slot.of(pack_quant.vector_ops * scale),
-        read_bytes_override=Slot.of(pack_quant.mte2_bytes * scale),
-        write_bytes_override=Slot.of(pack_quant.mte3_bytes * scale),
-        shape=Slot.of((math.ceil(rows), width)), returns=pack_quant.returns,
-        quant_contract=quant,
+    in_dt = parse_dtype_code(quant.input_format.text_or(node_primary_dtype(pack_quant).value))
+    out_dt = parse_dtype_code(quant.output_format.text_or(node_primary_dtype(pack_quant).value))
+    builder = LogicalGraphBuilder(
+        layer_idx=pack_quant.layer_idx, role=pack_quant.role,
+        stage=pack_quant.stage, requests=pack_quant.requests,
+    )
+    src = builder.input("x", (rows_int, width), in_dt, producer=NodeId(dispatch_id))
+    builder.native_vector(
+        ((PortName("x"), src),), family=OpFamilyId(pack_quant.semantic_kind),
+        output_dtype=Slot.of(out_dt), name=dispatch_id + ".received_quantize",
+    )
+    (emitted,) = builder.emit_logical_nodes(stage=pack_quant.stage, requests=pack_quant.requests)
+    primary_name = pack_quant.logical_outputs[0].name.rsplit(".", 1)[-1] if pack_quant.logical_outputs else "payload"
+    prim_spec = TensorSpec(
+        primary_name, (rows_int, width), out_dt, round(rows_int * width * dtype_bytes(out_dt.value)),
+    )
+    out_specs: tuple[TensorSpec, ...] = (prim_spec,)
+    if node_output_spec(pack_quant, "activation_scales") is not None:
+        scale_dt = parse_dtype_code(quant.activation_scale_format.text_or("fp32"))
+        out_specs = (
+            *out_specs,
+            TensorSpec("activation_scales", scale_shape, scale_dt, round(scale_bytes)),
+        )
+    quantizer = replace(
+        emitted, logical_outputs=out_specs, ports=EMPTY_OP_PORT_CONTRACT, quant=quant,
         execution=replace(pack_quant.execution, token_work=replace(
             pack_quant.execution.token_work, source_rows=Slot.of(rows),
         )),
     )
     if (gate.quant.activation_format.value.value if gate.quant.activation_format.present else "") != quant.output_format.text_or(""):
         raise ModelingError("mc2_received_quantizer_format_mismatch")
-    gate = _bind_activation_producer(gate, quantizer.op_id)
-    return quantizer, replace(
-        gate, deps=tuple(quantizer.op_id if dep == dispatch_id else dep for dep in gate.deps),
-    )
+    gate = _bind_activation_producer_logical(gate, quantizer.op_id)
+    new_deps = tuple(quantizer.op_id if dep == dispatch_id else dep for dep in gate.data_deps)
+    new_prods = tuple((idx, quantizer.op_id if prod == dispatch_id else prod, port) for idx, prod, port in gate.input_producers)
+    return quantizer, replace(gate, data_deps=new_deps, input_producers=new_prods)
 
 
-def _bind_activation_producer(op: OpSpec, producer: str) -> OpSpec:
+def _bind_activation_producer_logical(node: LogicalOpNode, producer: str) -> LogicalOpNode:
     producer_id = Slot.of(NodeId(producer))
-    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
+    operands = node.execution.operands.value_or(OperandExecutionDeclaration())
     return replace(
-        op, ports=replace(op.ports, activation_producer=producer_id, payload_producer=producer_id),
-        execution=replace(op.execution, operands=Slot.of(replace(
+        node, ports=replace(node.ports, activation_producer=producer_id, payload_producer=producer_id),
+        execution=replace(node.execution, operands=Slot.of(replace(
             operands, activation_scale_producer=producer_id,
         ))),
     )
 
 
-def lower_fullmesh(
-    ops: Sequence[OpSpec], *, selected: _FullmeshSelection, runtime: Software,
+def _node_dims_for_capacity(node: LogicalOpNode, suffix: str) -> tuple[int, ...]:
+    if suffix in {".expert_up", ".expert_down"}:
+        mat = node_matrix_shape(node)
+        if mat:
+            return mat
+    return node_primary_shape(node)
+
+
+def _combine_mode(runtime: Software, gate: LogicalOpNode | None) -> int:
+    # TokenDispatcherWithMC2.get_combine_mc_kwargs uses a nonzero config
+    # override first, then the communication method's explicit quant mode.
+    if runtime.spine_contract.present:
+        extra = runtime.spine_contract.value.requested_options.stack_extra_config
+        if extra.present and (mode := extra.value.combine_quant_mode.value_or(0)):
+            return mode
+    if gate is None:
+        return 0
+    method = gate.quant.comm_quant_mode.text_or("")
+    if method.isdecimal():
+        return int(method)
+    abi = gate.logical_attrs.abi
+    ceil_scale = abi.present and abi.value.mx_scale_alg.text_or("") == "ceil"
+    # MXFP4 weights and FP8 block scales also use FP8 activations. Only
+    # W8A8 MXFP with the default exponent rule enables MXFP8 on return.
+    return _MX_E4M3_COMBINE_MODE if gate.quant.linear_method.text_or("") == "mx_fp8" and not ceil_scale else 0
+
+
+def lower_fullmesh_logical(
+    nodes: Sequence[LogicalOpNode], *, selected: _FullmeshSelection, runtime: Software,
     prefix: str, tokens: int, top_k: int, width: int, experts: int, ep: int,
     source_partitions: int, received_assignments: float, dtype: str,
     source_routing: _SourceRouting | None = None, valid_tokens: float | None = None,
     source_rows_by_replica: Sequence[int] | None = None,
     destination_rows_by_rank: Sequence[int] | None = None,
-) -> list[OpSpec]:
-    if (source_partitions < 1 or ep < 2 or dtype not in {"bf16", "fp16"}
+) -> tuple[LogicalOpNode, ...]:
+    """Lower EP alltoall MoE phases onto native Arch35 fullmesh SSA ``LogicalOpNode``s."""
+    if (source_partitions < 1 or ep < _RANK_2D or dtype not in {"bf16", "fp16"}
             or runtime.moe_recipe != "alltoall"):
         raise ModelingError("mc2_fullmesh_requires_unpartitioned_float_rows_and_ep_alltoall")
     if runtime.kernels.get("moe_transport"):
         raise ModelingError("mc2_fullmesh_cannot_duplicate_separate_quantized_transport")
-    by_id = {op.op_id: op for op in ops}
+    by_id = {node.op_id: node for node in nodes}
     pack, dispatch, combine, unpack = (by_id[prefix + suffix]
                                       for suffix in (".pack", ".dispatch", ".combine", ".unpack"))
     pack_quant = by_id.get(prefix + ".pack.quantize")
     if pack_quant is not None and (
-            pack_quant.plan_required
-            or pack_quant.deps != (pack.op_id,)
-            or pack_quant.quant.quantization_scope.text_or("")
-            != "moe_dispatch_expert_input"
-            or any(pack_quant.op_id in item.deps and item.op_id != dispatch.op_id
-                   for item in ops)):
+            pack_quant.source_boundary
+            or pack_quant.data_deps != (pack.op_id,)
+            or pack_quant.quant.quantization_scope.text_or("") != "moe_dispatch_expert_input"
+            or any(pack_quant.op_id in item.data_deps and item.op_id != dispatch.op_id for item in nodes)):
         raise ModelingError("mc2_cannot_absorb_external_pack_quantizer")
-    # TPxDP without an explicit slice still publishes one source rank's rows.
     valid_source_tokens: float
     if source_routing is not None:
         routing_tokens: float = source_routing.valid_local_tokens
         valid_source_tokens = routing_tokens
     elif valid_tokens is not None:
-        # The caller's actual logical rows, not a physical padding count.
         valid_source_tokens = valid_tokens
     else:
         valid_source_tokens = tokens
@@ -175,25 +228,26 @@ def lower_fullmesh(
             valid_source_tokens = (valid_tokens / source_partitions
                                    if valid_tokens is not None else tokens)
     send = valid_source_tokens * top_k
-    quant, absorbed = _dispatch_quant_mode(selected, pack, pack_quant, by_id, prefix, dispatch, width)
-    received_quant = None
+    quant, absorbed = _dispatch_quant_mode_logical(selected, pack, pack_quant, by_id, prefix, dispatch, width)
+    received_quant: LogicalOpNode | None = None
     if pack_quant is not None and quant == "none" and received_assignments:
         gate = by_id.get(prefix + ".expert_up")
-        if gate is None or gate.deps != (dispatch.op_id,):
+        if gate is None or gate.data_deps != (dispatch.op_id,):
             raise ModelingError("mc2_received_quantizer_requires_direct_expert")
-        received_quant, by_id[gate.op_id] = _received_quantizer(
+        received_quant, by_id[gate.op_id] = _received_quantizer_logical(
             pack_quant, gate, dispatch.op_id, received_assignments, width)
-    payload_dtype = {"mx": "fp8_e4m3", "per_token_int8": "int8"}.get(quant, dtype)
+    payload_dtype = {"mx": "fp8_e4m3", "per_token_int8": "int8", "none": dtype}[quant]
     quant_mode = "per_token" if quant == "per_token_int8" else quant
+    combine_mode = _combine_mode(runtime, by_id.get(prefix + ".expert_up"))
     layouts = (dispatch_layout(width, input_dtype=dtype, payload_dtype=payload_dtype,
                                quant_mode=quant_mode),
-               combine_layout(width, dtype=dtype))
+               combine_layout(width, dtype=dtype, comm_quant_mode=combine_mode))
     if quant in {"mx", "per_token_int8"}:
-        _bind_quantized_expert_input(
+        _bind_quantized_expert_input_logical(
             by_id, prefix, dispatch, received_assignments, width, dtype,
             quant, payload_dtype, layouts,
         )
-    ep_rank = _resolve_lowered_ep_rank(
+    ep_rank = _resolve_lowered_ep_rank_logical(
         pack, dispatch, unpack, by_id.get(prefix + ".expert_up"), source_routing,
     )
     declared_global_bs = selected.get("global_bs") if "global_bs" in selected else None
@@ -212,25 +266,40 @@ def lower_fullmesh(
         source_routing, source_rows_by_replica, destination_rows_by_rank,
         ep, width, dtype, tokens, valid_source_tokens, top_k, experts,
         quant, payload_dtype, layouts, send, received_assignments,
-        global_bs=declared_global_bs, enable_group_send=declared_group_send,
+        global_bs=declared_global_bs, enable_group_send=declared_group_send, combine_mode=combine_mode,
     )
-    dispatch_op, combine_op = _native_dispatch_combine(
+    dispatch_node, combine_node = _native_dispatch_combine_logical(
         pack, dispatch, combine, unpack, dtype, width, ep, selected,
         quant, payload_dtype, layouts, received_assignments, absorbed, forward, backward,
-        source_partitions,
-        pack_quant=pack_quant, ep_rank=ep_rank,
+        source_partitions, pack_quant=pack_quant, ep_rank=ep_rank,
     )
-    return _replace_protocol_ops(
-        ops, by_id, pack, dispatch, combine, unpack, pack_quant,
-        dispatch_op, combine_op, received_quant,
+    capacity = _fullmesh_receive_capacity(forward, ep, experts, top_k, received_assignments)
+    if capacity > 0:
+        if received_quant is not None and len(node_primary_shape(received_quant)) >= _RANK_2D:
+            rq_shape = node_primary_shape(received_quant)
+            received_quant = _with_capacity_layout_logical(received_quant, capacity, rq_shape[0], rq_shape[-1])
+        for suffix in (".expert_up", ".expert_act", ".expert_down.quantize", ".expert_down"):
+            member = by_id.get(prefix + suffix)
+            if member is not None:
+                dims = _node_dims_for_capacity(member, suffix)
+                if len(dims) >= _RANK_2D:
+                    cols = width if suffix == ".expert_down" else (dims[1] if suffix == ".expert_up" else dims[-1])
+                    by_id[member.op_id] = _with_capacity_layout_logical(member, capacity, dims[0], cols)
+    for suffix in (".expert_up", ".expert_down"):
+        if (member := by_id.get(prefix + suffix)) is not None:
+            by_id[member.op_id] = bind_local_group_list(member, dispatch.op_id, experts // ep, capacity, "cumsum")
+    return _replace_protocol_nodes_logical(
+        nodes, by_id, pack, dispatch, combine, unpack, pack_quant,
+        dispatch_node, combine_node, received_quant,
     )
 
 
-def _dispatch_quant_mode(
-    selected: _FullmeshSelection, pack: OpSpec, pack_quant: OpSpec | None,
-    by_id: Mapping[str, OpSpec], prefix: str, dispatch: OpSpec, width: int,
+def _dispatch_quant_mode_logical(
+    selected: _FullmeshSelection, pack: LogicalOpNode, pack_quant: LogicalOpNode | None,
+    by_id: Mapping[str, LogicalOpNode], prefix: str, dispatch: LogicalOpNode, width: int,
 ) -> tuple[_DispatchQuant, MoeTransportGeometry | None]:
-    requested = selected.get("dispatch_quant", "none")
+    raw_requested = selected.get("dispatch_quant")
+    requested = "none" if raw_requested is None else raw_requested
     if requested not in ("none", "mx", "per_token_int8"):
         raise ModelingError(f"mc2_dispatch_quantization_unsupported:{requested}")
     quant: _DispatchQuant = operator_choice(requested, ("none", "mx", "per_token_int8"))
@@ -249,8 +318,9 @@ def _dispatch_quant_mode(
             and absorbed is None):
         pmeta = pack_quant.quant
         gate_cand = by_id.get(prefix + ".expert_up")
-        if (gate_cand is not None and gate_cand.deps == (dispatch.op_id,)
-                and gate_cand.local_shape[-1] == width):
+        gate_dims = _node_dims_for_capacity(gate_cand, ".expert_up") if gate_cand is not None else ()
+        if (gate_cand is not None and gate_cand.data_deps == (dispatch.op_id,)
+                and gate_dims and gate_dims[-1] == width):
             gmeta = gate_cand.quant
             if (pmeta.output_format.text_or("") in {"fp8_e4m3", "fp8_e5m2"}
                     and pmeta.activation_group_size.value_or(0) == MX_DISPATCH_GROUP
@@ -267,8 +337,8 @@ def _dispatch_quant_mode(
     return quant, absorbed
 
 
-def _bind_quantized_expert_input(
-    by_id: dict[str, OpSpec], prefix: str, dispatch: OpSpec, received_assignments: float,
+def _bind_quantized_expert_input_logical(
+    by_id: dict[str, LogicalOpNode], prefix: str, dispatch: LogicalOpNode, received_assignments: float,
     width: int, dtype: str, quant: str, payload_dtype: str,
     layouts: tuple[RowLayout, RowLayout],
 ) -> None:
@@ -280,14 +350,13 @@ def _bind_quantized_expert_input(
             raise ModelingError("mc2_quantized_requires_direct_expert_input_consumer")
     else:
         fields = gate.quant
-        # This dispatch owns exactly this consumer's input representation.
-        # A transport selection cannot suppress an unrelated conversion.
-        direct = (gate.deps == (dispatch.op_id,) and gate.local_shape[-1] == width
+        gate_dims = _node_dims_for_capacity(gate, ".expert_up")
+        direct = (gate.data_deps == (dispatch.op_id,) and bool(gate_dims) and gate_dims[-1] == width
                   and (fields.activation_format.value.value if fields.activation_format.present else "") == payload_dtype)
         if quant == "mx":
             matched = (fields.activation_group_size.value_or(0) == MX_DISPATCH_GROUP
                        and fields.activation_scale_format.text_or("") == "fp8_e8m0"
-                       and fields.activation_scale_shape.value_or(())[1:] == (width // (2 * MX_DISPATCH_GROUP), 2))
+                       and fields.activation_scale_shape.value_or(())[1:] == (width // (_RANK_2D * MX_DISPATCH_GROUP), _RANK_2D))
             requirement = "matching_e4m3_e8m0_group32"
         else:
             matched = (fields.activation_group_size.value_or(0) == width
@@ -301,21 +370,19 @@ def _bind_quantized_expert_input(
             and isinstance(scale_bytes, (int, float))
             and math.isfinite(float(scale_bytes))
             and math.isclose(
-                float(scale_bytes),
-                expected_scale_bytes,
-                rel_tol=SCALE_BYTES_MATCH_TOL,
-                abs_tol=SCALE_BYTES_MATCH_TOL,
+                float(scale_bytes), expected_scale_bytes,
+                rel_tol=SCALE_BYTES_MATCH_TOL, abs_tol=SCALE_BYTES_MATCH_TOL,
             )
         )
         if not direct or not matched or not scale_bytes_ok:
             raise ModelingError(f"mc2_{quant}_expert_input_requires_{requirement}_producer")
-        # The fused dispatch owns the absorbed init-routing quantization,
-        # so it publishes both the quantized payload and its scales.
-        gate = _bind_activation_producer(gate, dispatch.op_id)
-        by_id[gate.op_id] = gate.with_execution(replace(
+        gate = _bind_activation_producer_logical(gate, dispatch.op_id)
+        by_id[gate.op_id] = replace(gate, execution=replace(
             gate.execution, moe=replace(
                 gate.execution.moe,
-                moe_transport_kind=Slot.of(op_enums.parse_moe_transport_kind("arch35_fullmesh_mx32" if quant == "mx" else "arch35_fullmesh_per_token_int8")),
+                moe_transport_kind=Slot.of(op_enums.parse_moe_transport_kind(
+                    "arch35_fullmesh_mx32" if quant == "mx" else "arch35_fullmesh_per_token_int8",
+                )),
             ),
         ))
     down = by_id.get(prefix + ".expert_down")
@@ -329,8 +396,8 @@ def _exact_source_routing(source_routing: _SourceRouting | None) -> _ExactSource
     return None
 
 
-def _resolve_lowered_ep_rank(
-    pack: OpSpec, dispatch: OpSpec, unpack: OpSpec, expert_up: OpSpec | None,
+def _resolve_lowered_ep_rank_logical(
+    pack: LogicalOpNode, dispatch: LogicalOpNode, unpack: LogicalOpNode, expert_up: LogicalOpNode | None,
     source_routing: _SourceRouting | None,
 ) -> int | None:
     """Resolve local EP rank from typed rank placement, even on empty banks."""
@@ -352,9 +419,8 @@ def _resolve_lowered_ep_rank(
 def _declared_group_send(selected: _FullmeshSelection, runtime: Software) -> bool | None:
     if "enable_group_send" in selected and selected["enable_group_send"] is not None:
         return bool(selected["enable_group_send"])
-    flag = declared_field(runtime.metadata, "enable_group_send")
-    if flag.present:
-        return bool(flag.value)
+    if runtime.sharding_overrides.enable_group_send.present:
+        return runtime.sharding_overrides.enable_group_send.value
     return None
 
 
@@ -364,10 +430,8 @@ def _routing_contracts(
     tokens: int, valid_source_tokens: float, top_k: int, experts: int,
     quant: _DispatchQuant, payload_dtype: str, layouts: tuple[RowLayout, RowLayout],
     send: float, received_assignments: float, *, global_bs: int | None = None,
-    enable_group_send: bool | None = None,
+    enable_group_send: bool | None = None, combine_mode: int = 0,
 ) -> tuple[Mc2RoutingDeclaration, Mc2RoutingDeclaration]:
-    # An exact source force-EPLB ledger is a whole routed-row matrix.  It is
-    # never synthesized from a statistical destination expectation.
     exact_routing = _exact_source_routing(source_routing)
     masked_routing = source_routing if isinstance(source_routing, _MaskedSourceTraffic) else None
     if exact_routing is not None:
@@ -377,16 +441,11 @@ def _routing_contracts(
         peer_matrix = None
         route_rank = 0
     payload_basis = source_routing.basis if source_routing is not None else "uniform_peer_payload"
-    # A complete TP1 DP cohort exposes one declared logical source row count
-    # per EP rank.  Use that declared policy to build the SAME expected
-    # assignment matrix for dispatch and its transpose for combine.  For a
-    # wider TP group the vector is DP-scoped, not EP-scoped, and is ignored.
     global_source_rows = None
     if (peer_matrix is None and source_routing is None
             and source_rows_by_replica is not None
             and len(source_rows_by_replica) == ep):
-        global_source_rows = tuple(
-            max(0, int(value)) for value in source_rows_by_replica)
+        global_source_rows = tuple(max(0, int(value)) for value in source_rows_by_replica)
 
     def raw_contract(
         kind: Literal["dispatch", "combine"], incoming: float, outgoing: float,
@@ -399,6 +458,7 @@ def _routing_contracts(
             experts=Slot.of(experts), ep=Slot.of(ep),
             payload_basis=Slot.of(op_enums.parse_moe_routing_basis("actual_zero" if incoming <= 0 and source_routing is None else payload_basis)),
             dispatch_quant=Slot.of(quant) if kind == "dispatch" else EMPTY_SLOT,
+            comm_quant_mode=Slot.of(combine_mode) if kind == "combine" else EMPTY_SLOT,
             payload_dtype=Slot.of(op_enums.parse_numeric_format(payload_dtype)) if kind == "dispatch" else EMPTY_SLOT,
             global_bs=Slot.of(global_bs) if global_bs is not None else EMPTY_SLOT,
             enable_group_send=Slot.of(enable_group_send) if enable_group_send is not None else EMPTY_SLOT,
@@ -406,56 +466,35 @@ def _routing_contracts(
         )
         layout = layouts[0] if kind == "dispatch" else layouts[1]
         if peer_matrix is not None:
-            # One representation: the shared source->destination forward
-            # matrix. route_reverse=True below is the combine transpose.
             routing = replace(routing, route_matrix=peer_matrix, route_rank=Slot.of(route_rank))
         elif masked_routing is not None:
-            # Declared statistical destination policy: expected directed bytes,
-            # never integer frame counts presented as observed peer traffic.
             expected_matrix: tuple[tuple[float, ...], ...] = masked_routing.payload_matrix(
                 layout.packet_bytes, reverse=kind == "combine")
             routing = replace(routing, route_matrix_bytes=expected_matrix,
                               source_token_mask=Slot.of(tuple(masked_routing.partition.valid_per_rank)))
         elif global_source_rows is not None:
-            # A source-blind two-way expectation conditional on the SAME
-            # source and destination marginals used by F3:
-            #   E[N_ij | s,d] = s_i * d_j / sum(s).
-            # The matrix includes the local diagonal; native transport still
-            # omits the local wire.  K3's all-one destination marginal keeps
-            # the signed 31 off-diagonal assignments; DS's 12 occupied and 4
-            # empty F3 ranks give .5 per occupied edge instead of .75*16.
-            source_values = tuple(float(rows * top_k)
-                                  for rows in global_source_rows)
+            source_values = tuple(float(rows * top_k) for rows in global_source_rows)
             total_source = sum(source_values)
             if (destination_rows_by_rank is not None
                     and len(destination_rows_by_rank) == ep):
-                destination_values = tuple(
-                    float(max(0, int(value)))
-                    for value in destination_rows_by_rank)
+                destination_values = tuple(float(max(0, int(value))) for value in destination_rows_by_rank)
             else:
-                destination_values = (
-                    (total_source / float(ep),) * ep
-                    if total_source > 0 else (0.0,) * ep)
+                destination_values = ((total_source / float(ep),) * ep if total_source > 0 else (0.0,) * ep)
             matrix = []
             for source in range(ep):
                 row = []
                 for destination in range(ep):
-                    # Dispatch is [original source, expert destination].
-                    # Combine is its transpose: [expert source, original
-                    # destination], re-framed at the combine packet width.
-                    s_value = (source_values[destination]
-                               if kind == "combine" else source_values[source])
-                    d_value = (destination_values[source]
-                               if kind == "combine"
-                               else destination_values[destination])
-                    expected = (s_value * d_value / total_source
-                                if total_source > 0 else 0.0)
+                    s_value = source_values[destination] if kind == "combine" else source_values[source]
+                    d_value = destination_values[source] if kind == "combine" else destination_values[destination]
+                    expected = s_value * d_value / total_source if total_source > 0 else 0.0
                     row.append(expected * float(layout.packet_bytes))
                 matrix.append(tuple(row))
             routing = replace(
                 routing, route_matrix_bytes=tuple(matrix),
-                moe_expected_pairing=Slot.of(op_enums.parse_moe_expected_pairing("conditional_source_destination_marginals"
-                                             if destination_rows_by_rank is not None else "conditional_uniform_destination")),
+                moe_expected_pairing=Slot.of(op_enums.parse_moe_expected_pairing(
+                    "conditional_source_destination_marginals"
+                    if destination_rows_by_rank is not None else "conditional_uniform_destination",
+                )),
             )
         else:
             routing = replace(routing, uniform_payload_bytes=Slot.of(float(incoming * layout.packet_bytes)))
@@ -464,51 +503,106 @@ def _routing_contracts(
     return raw_contract("dispatch", send, received_assignments), raw_contract("combine", received_assignments, send)
 
 
-def _native_dispatch_combine(
-    pack: OpSpec, dispatch: OpSpec, combine: OpSpec, unpack: OpSpec, dtype: str,
+def _with_capacity_layout_logical(node: LogicalOpNode, capacity: int, rows: int, cols: int) -> LogicalOpNode:
+    layout = TensorLayoutDeclaration(shape=Slot.of((rows, cols)), storage_shape=Slot.of((capacity, cols)))
+    return replace(node, ports=replace(node.ports, output_layout=Slot.of(layout)))
+
+
+def _fullmesh_receive_capacity(
+    forward: Mc2RoutingDeclaration, ep: int, experts: int, top_k: int, received_assignments: float,
+) -> int:
+    rows = math.ceil(received_assignments)
+    if ep < 1 or experts < 1 or top_k < 1:
+        return rows
+    gbs = forward.global_bs.value if forward.global_bs.present and forward.global_bs.value > 0 else math.ceil(forward.source_tokens.value) * ep
+    return max(rows, gbs * min(max(1, experts // ep), top_k))
+
+
+def _native_dispatch_combine_logical(
+    pack: LogicalOpNode, dispatch: LogicalOpNode, combine: LogicalOpNode, unpack: LogicalOpNode, dtype: str,
     width: int, ep: int, selected: _FullmeshSelection, quant: _DispatchQuant,
     payload_dtype: str, layouts: tuple[RowLayout, RowLayout], received_assignments: float,
     absorbed: MoeTransportGeometry | None, forward: Mc2RoutingDeclaration, backward: Mc2RoutingDeclaration,
-    source_partitions: int, *, pack_quant: OpSpec | None = None, ep_rank: int | None = None,
-) -> tuple[OpSpec, OpSpec]:
-    dispatch_returns = tuple(name for name in dispatch.returns if name != "activation_scales")
+    source_partitions: int, *, pack_quant: LogicalOpNode | None = None, ep_rank: int | None = None,
+) -> tuple[LogicalOpNode, LogicalOpNode]:
     rows = math.ceil(received_assignments)
     dispatch_dims = (rows, width)
+    capacity = _fullmesh_receive_capacity(forward, ep, forward.experts.value_or(0), forward.top_k.value_or(0), received_assignments)
     view = dispatch.ports.native_tensor_view
     dispatch_ports = replace(
         dispatch.ports,
-        output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(dispatch_dims))),
+        tensor_inputs=(),
+        tensor_outputs=(),
+        output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(dispatch_dims), storage_shape=Slot.of((capacity, width)))),
         native_tensor_view=Slot.of(replace(view.value, dtype=Slot.of(DTypeCode(payload_dtype))))
         if view.present else EMPTY_SLOT,
     )
+    dispatch_qmode: op_enums.CommQuantMode = (
+        "mxfp8" if quant == "mx" else ("per_token_int8" if quant == "per_token_int8" else "none")
+    )
     dispatch_quant = replace(
-        dispatch.quant, output_format=Slot.of(op_enums.parse_numeric_format(payload_dtype)),
+        dispatch.quant,
+        source_dtype=Slot.of(parse_dtype_code(dtype)),
+        input_format=Slot.of(op_enums.parse_numeric_format(dtype)),
+        input_dtype=Slot.of(parse_dtype_code(dtype)),
+        output_format=Slot.of(op_enums.parse_numeric_format(payload_dtype)),
         output_dtype=Slot.of(DTypeCode(payload_dtype)), payload_dtype=Slot.of(DTypeCode(payload_dtype)),
         dispatch_dtype=Slot.of(DTypeCode(payload_dtype)),
+        dispatch_quant_mode=Slot.of(dispatch_qmode),
+        activation_format=EMPTY_SLOT,
         activation_group_size=EMPTY_SLOT, activation_scale_format=EMPTY_SLOT,
         activation_scale_shape=EMPTY_SLOT, activation_scale_bytes=EMPTY_SLOT,
+        scale_dtype=EMPTY_SLOT, scale_format=EMPTY_SLOT, scale_group=EMPTY_SLOT,
     )
+    base_extra = tuple(spec for spec in dispatch.logical_outputs[1:] if spec.name != "activation_scales")
+    primary_name = dispatch.logical_outputs[0].name if dispatch.logical_outputs else "output"
+    primary_out = TensorSpec(
+        primary_name, dispatch_dims, DTypeCode(payload_dtype), round(rows * width * dtype_bytes(payload_dtype)),
+    )
+    dispatch_outputs: tuple[TensorSpec, ...] = (primary_out, *base_extra)
+    if quant == "mx":
+        scale_format = DTypeCode.FP8_E8M0
+        scale_shape: tuple[int, ...] = (rows, width // (_RANK_2D * MX_DISPATCH_GROUP), _RANK_2D)
+        scale_group = MX_DISPATCH_GROUP
+    elif quant == "per_token_int8":
+        scale_format = DTypeCode.FP32
+        scale_shape = (rows,)
+        scale_group = width
     if quant != "none":
-        scale_format: op_enums.ScaleFormat
-        match quant:
-            case "mx":
-                scale_format = "fp8_e8m0"
-            case "per_token_int8":
-                scale_format = "fp32"
+        scale_bytes = received_assignments * layouts[0].scale_bytes
         dispatch_quant = replace(
             dispatch_quant,
-            activation_group_size=Slot.of(MX_DISPATCH_GROUP if quant == "mx" else width),
+            activation_group_size=Slot.of(scale_group),
             activation_scale_format=Slot.of(scale_format),
-            activation_scale_shape=Slot.of((rows, width // (2 * MX_DISPATCH_GROUP), 2) if quant == "mx" else (rows,)),
-            activation_scale_bytes=Slot.of(received_assignments * layouts[0].scale_bytes),
+            activation_scale_shape=Slot.of(scale_shape),
+            activation_scale_bytes=Slot.of(scale_bytes),
         )
-        dispatch_returns = tuple(dict.fromkeys((*dispatch_returns, "activation_scales"), False))
+        dispatch_outputs = (
+            *dispatch_outputs,
+            TensorSpec("activation_scales", scale_shape, scale_format, round(scale_bytes)),
+        )
+    local_experts = forward.experts.value // ep
+    dispatch_rows = math.ceil(forward.source_tokens.value)
+    assist_words = max(dispatch_rows * forward.top_k.value, capacity * _COMBINE_ASSIST_WORDS)
+    dispatch_outputs += (
+        TensorSpec("assist_info_for_combine", (assist_words,), DTypeCode.INT32, assist_words * 4),
+        TensorSpec("expert_token_nums", (local_experts,), DTypeCode.INT64, local_experts * 8),
+        TensorSpec("ep_recv_counts", (ep * local_experts,), DTypeCode.INT32, ep * local_experts * 4),
+        TensorSpec("expand_scales", (capacity,), DTypeCode.FP32, capacity * 4),
+    )
+
+    def geometry(spec: TensorSpec) -> TensorGeometry:
+        storage_shape = (capacity, *spec.shape[1:]) if spec.name in {primary_name, "activation_scales"} else spec.shape
+        layout = TensorLayoutDeclaration(shape=Slot.of(spec.shape), storage_shape=Slot.of(storage_shape))
+        return TensorGeometry(PortName(spec.name), Slot.of(spec.dtype), Slot.of(spec.shape), layout=Slot.of(layout))
+
+    dispatch_ports = replace(dispatch_ports, tensor_outputs=tuple(geometry(spec) for spec in dispatch_outputs))
     logical_rows = math.ceil(backward.source_tokens.value)
     physical_rows = max(logical_rows, math.ceil(forward.source_tokens.value))
     combine_logical_shape = (logical_rows, width)
     combine_physical_shape = (physical_rows, width)
 
-    def bind(op: OpSpec, phase: Mc2RoutingDeclaration, kernel: str, *, forward_phase: bool) -> OpSpec:
+    def bind(node: LogicalOpNode, phase: Mc2RoutingDeclaration, kernel: str, *, forward_phase: bool) -> LogicalOpNode:
         implementation = "arch35_fullmesh_unquantized_rows"
         if forward_phase and quant != "none":
             implementation = "arch35_fullmesh_mx32_bf16_e4m3" if quant == "mx" else "arch35_fullmesh_per_token_int8"
@@ -516,9 +610,9 @@ def _native_dispatch_combine(
             "moe_fused_combine", "moe_reverse_transport", "moe_weighted_unpermute",
         )
         return replace(
-            op, dtype=dtype, family="mc2_protocol", recipe=RECIPE, source_boundary="kernel",
+            node, semantic_kind="mc2_protocol", source_boundary="kernel",
             sharding=replace(
-                op.sharding, group_axis=Slot.of(AxisName("ep")), comm_axis=Slot.of(AxisName("ep")),
+                node.sharding, group_axis=Slot.of(AxisName("ep")), comm_axis=Slot.of(AxisName("ep")),
                 comm_group_size=Slot.of(ep), steps=Slot.of(max(0, ep - 1)),
                 ep_rank=Slot.of(ep_rank) if ep_rank is not None else EMPTY_SLOT,
                 traffic_model=phase.payload_basis, transpose_of_source_assignments=Slot.of(not forward_phase),
@@ -526,11 +620,11 @@ def _native_dispatch_combine(
                 reverse_of_collective=EMPTY_SLOT, reverse_of_collective_parts=(),
             ),
             execution=replace(
-                op.execution,
-                transport=Slot.of(replace(op.execution.transport.value_or(TransportExecutionDeclaration()),
+                node.execution,
+                transport=Slot.of(replace(node.execution.transport.value_or(TransportExecutionDeclaration()),
                                           mc2_phase=Slot.of(phase))),
                 lowering=replace(
-                    op.execution.lowering, native_kind=Slot.of(SymbolName(kernel)),
+                    node.execution.lowering, native_kind=Slot.of(SymbolName(kernel)),
                     implementation=Slot.of(implementation), invocation_class=Slot.of("vector"),
                     source=Slot.of(DeclarationSource(
                         kernel, repository=SOURCE["repository"], revision=SOURCE["revision"],
@@ -538,71 +632,117 @@ def _native_dispatch_combine(
                     )),
                 ),
                 moe=replace(
-                    op.execution.moe,
+                    node.execution.moe,
                     moe_init_routing=Slot.of(absorbed) if forward_phase and absorbed is not None else EMPTY_SLOT,
                     moe_transport_kind=Slot.of(op_enums.parse_moe_transport_kind(f"arch35_fullmesh_{quant}" if forward_phase else "arch35_fullmesh")),
                 ),
-                fusion=replace(op.execution.fusion, semantic_effects=effects),
+                fusion=replace(node.execution.fusion, semantic_effects=effects),
             ),
         )
 
     absorbed_ids = {pack.op_id}
     if pack_quant is not None:
         absorbed_ids.add(pack_quant.op_id)
-    dispatch_extra_deps = tuple(dep for dep in dispatch.deps if dep not in absorbed_ids)
-    dispatch_op = replace(
+    dispatch_extra_deps = tuple(dep for dep in dispatch.data_deps if dep not in absorbed_ids)
+    dispatch_in_dt = parse_dtype_code(dtype)
+    topk = forward.top_k.value
+    ids_binding = tuple(
+        PortBindingRecord(NodeId(producer), PortName(port))
+        for idx, producer, port in pack.input_producers if idx == 1
+    )
+    dispatch_ports = replace(dispatch_ports, input_bindings=Slot.of(ids_binding) if ids_binding else EMPTY_SLOT)
+    dispatch_inputs = (
+        TensorSpec("x", (dispatch_rows, width), dispatch_in_dt, round(dispatch_rows * width * dtype_bytes(dtype))),
+        TensorSpec("expert_ids", (dispatch_rows, topk), DTypeCode.INT32, dispatch_rows * topk * 4),
+    )
+    dispatch_node = replace(
         bind(dispatch, forward, "MoeDistributeDispatchV3", forward_phase=True),
-        deps=tuple(dict.fromkeys(pack.deps + dispatch_extra_deps, False)),
-        returns=dispatch_returns, ports=dispatch_ports, quant=dispatch_quant,
+        data_deps=tuple(dict.fromkeys(pack.data_deps + dispatch_extra_deps, False)),
+        input_producers=(),
+        logical_inputs=dispatch_inputs,
+        logical_outputs=dispatch_outputs, ports=dispatch_ports, quant=dispatch_quant,
     )
-    final_deps = (dispatch.op_id,) + tuple(d for d in unpack.deps if d not in {pack.op_id, combine.op_id})
+    dispatch_node = replace(
+        dispatch_node, execution=replace(dispatch_node.execution, moe=replace(
+            dispatch_node.execution.moe,
+            moe_route=Slot.of(replace(dispatch.execution.moe.moe_route.value_or(MoeTransportGeometry()),
+                                      logical_rows=Slot.of(dispatch_rows), physical_rows=Slot.of(capacity),
+                                      top_k=forward.top_k, width=forward.width)),
+        )),
+    )
+    weight_deps = tuple(d for d in unpack.data_deps if d not in {pack.op_id, combine.op_id})
+    final_deps = (dispatch.op_id, *(record.producer.value for record in ids_binding), *weight_deps)
     bound_combine = bind(combine, backward, "MoeDistributeCombineV3", forward_phase=False)
+    combine_deps = tuple(dict.fromkeys(combine.data_deps + final_deps, False))
+    dtype_code = parse_dtype_code(dtype)
+    builder = LogicalGraphBuilder(
+        layer_idx=bound_combine.layer_idx, role=bound_combine.role,
+        stage=bound_combine.stage, requests=bound_combine.requests,
+    )
+    combine_src = builder.input(
+        "x", (rows, width), dtype_code,
+        producer=NodeId(combine_deps[0]) if combine_deps else None,
+    )
+    builder.moe_transport(
+        combine_src, kind="mc2_protocol", axis="ep", world_size=ep, stage="combine",
+        output_rows=Slot.of(logical_rows), capacity_rows=Slot.of(physical_rows),
+        output_dtype=Slot.of(dtype_code), name=unpack.op_id,
+        stream=bound_combine.stream, capture=bound_combine.capture,
+    )
+    (emitted_combine,) = builder.emit_logical_nodes(stage=bound_combine.stage, requests=bound_combine.requests)
+    metadata = tuple(PortBindingRecord(NodeId(dispatch.op_id), PortName(name)) for name in (
+        "assist_info_for_combine", "ep_recv_counts", "expand_scales",
+    ))
+    weights = tuple(PortBindingRecord(NodeId(producer), PortName("weights")) for producer in weight_deps)
     combine_ports = replace(
-        combine.ports,
-        output_layout=Slot.of(
-            TensorLayoutDeclaration(
-                shape=Slot.of(combine_logical_shape),
-                storage_shape=Slot.of(combine_physical_shape),
-            ),
+        combine.ports, input_bindings=Slot.of((*ids_binding, *weights, *metadata)),
+        output_layout=Slot.of(TensorLayoutDeclaration(
+            shape=Slot.of(combine_logical_shape), storage_shape=Slot.of(combine_physical_shape),
+        )),
+        tensor_inputs=combine.ports.tensor_inputs or emitted_combine.ports.tensor_inputs,
+    )
+    combine_node = replace(
+        emitted_combine,
+        data_deps=combine_deps, source_boundary="kernel",
+        logical_outputs=(emitted_combine.logical_outputs[0], *bound_combine.logical_outputs[1:]),
+        sharding=bound_combine.sharding, execution=bound_combine.execution,
+        quant=replace(
+            combine.quant,
+            source_dtype=Slot.of(dtype_code),
+            input_format=Slot.of(op_enums.parse_numeric_format(dtype)),
+            input_dtype=Slot.of(dtype_code),
+            output_format=Slot.of(op_enums.parse_numeric_format(dtype)),
+            output_dtype=Slot.of(dtype_code),
         ),
+        ports=combine_ports, provenance=bound_combine.provenance,
     )
-    combine_op = replace(
-        bound_combine,
-        op_id=unpack.op_id, deps=tuple(dict.fromkeys(combine.deps + final_deps, False)),
-        local_shape=combine_logical_shape, semantic_shape=combine_logical_shape,
-        padded_shape=combine_physical_shape, launch_shape=combine_physical_shape,
-        quant=replace(combine.quant, output_format=Slot.of(op_enums.parse_numeric_format(dtype))),
-        ports=combine_ports,
-    )
-    return dispatch_op, combine_op
+    return dispatch_node, combine_node
 
 
-def _replace_protocol_ops(
-    ops: Sequence[OpSpec], by_id: Mapping[str, OpSpec], pack: OpSpec, dispatch: OpSpec,
-    combine: OpSpec, unpack: OpSpec, pack_quant: OpSpec | None,
-    dispatch_op: OpSpec, combine_op: OpSpec, received_quant: OpSpec | None,
-) -> list[OpSpec]:
-    # One native call replaces its semantic phase operators; the original
-    # pack/dispatch/combine/unpack aliases remain connected through the entry
-    # and exit ids, never through duplicated scheduling.
+def _replace_protocol_nodes_logical(
+    nodes: Sequence[LogicalOpNode], by_id: Mapping[str, LogicalOpNode],
+    pack: LogicalOpNode, dispatch: LogicalOpNode, combine: LogicalOpNode, unpack: LogicalOpNode,
+    pack_quant: LogicalOpNode | None, dispatch_node: LogicalOpNode, combine_node: LogicalOpNode,
+    received_quant: LogicalOpNode | None,
+) -> tuple[LogicalOpNode, ...]:
     redirect = {pack.op_id: dispatch.op_id, combine.op_id: unpack.op_id}
-    result = []
-    for op in ops:
-        if op.op_id == dispatch.op_id:
-            result.append(dispatch_op)
+    result: list[LogicalOpNode] = []
+    for node in nodes:
+        if node.op_id == dispatch.op_id:
+            result.append(dispatch_node)
             if received_quant is not None:
                 result.append(received_quant)
             continue
-        if op.op_id == unpack.op_id:
-            result.append(combine_op)
+        if node.op_id == unpack.op_id:
+            result.append(combine_node)
             continue
-        if (op.op_id in {pack.op_id, combine.op_id}
-                or (pack_quant is not None and op.op_id == pack_quant.op_id)):
+        if (node.op_id in {pack.op_id, combine.op_id}
+                or (pack_quant is not None and node.op_id == pack_quant.op_id)):
             continue
-        current = by_id[op.op_id]
-        deps = tuple(redirect.get(dependency, dependency)
-                     for dependency in current.deps)
-        if deps != current.deps:
-            current = replace(current, deps=deps)
+        current = by_id[node.op_id]
+        deps = tuple(redirect.get(d) or d for d in current.data_deps)
+        if deps != current.data_deps:
+            prods = tuple((idx, redirect.get(p) or p, port) for idx, p, port in current.input_producers)
+            current = replace(current, data_deps=deps, input_producers=prods)
         result.append(current)
-    return result
+    return tuple(result)

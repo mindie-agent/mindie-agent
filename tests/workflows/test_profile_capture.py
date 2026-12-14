@@ -25,9 +25,11 @@ import pytest
 import yaml
 from mindie_agent.coord.api import LeaseReceipt, LeaseRequest, MachineRecord
 from mindie_agent.coord.machines import upsert_machine
+from mindie_agent.core.cli_kit import InputPayloadError
 from mindie_agent.core.io import atomic_write_bytes, atomic_write_text
 from mindie_agent.core.outcome import ExitCode, TimeoutBudgetError
 from mindie_agent.core.sqlite import SqlitePolicy, open_database, transaction
+from mindie_agent.core.task_target import TASK_TARGET_ENV
 from mindie_agent.remote.api import JobLifecycleState
 from mindie_agent.remote.ssh_pool import get_rpc_pool
 from mindie_agent.remote.target import machines_json_path
@@ -47,6 +49,7 @@ from mindie_agent.workflows.profile_capture import (
     STAGE_CAPTURE,
     STAGE_COLLECT,
     WORKFLOW_TYPE,
+    _host_queue_target,
     build_profile_capture_campaign_spec,
     make_profile_capture_executor,
     parse_profile_capture_spec,
@@ -71,6 +74,7 @@ class _LoopbackHttpStub:
         self.start_status = start_status
         self.stop_status = stop_status
         self.calls: list[str] = []
+        self.bodies: list[bytes] = []
         self._lock = threading.Lock()
         self._release = threading.Event()
         parent = self
@@ -78,10 +82,10 @@ class _LoopbackHttpStub:
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
-                if length > 0:
-                    _ = self.rfile.read(length)
+                request_body = self.rfile.read(length) if length > 0 else b""
                 with parent._lock:
                     parent.calls.append(self.path)
+                    parent.bodies.append(request_body)
                 if self.path.endswith("/stop_profile") and parent.stop_hang_s > 0:
                     parent._release.wait(timeout=parent.stop_hang_s)
                 status = parent.start_status if self.path.endswith("/start_profile") else parent.stop_status
@@ -198,6 +202,43 @@ def test_profile_capture_exports_iso03_isolation_and_spec_parsing(tmp_path: Path
                 "timeouts": {"warmup_s": 100, "capture_s": 100, "export_s": 100, "cleanup_grace_s": 10, "outer_timeout_s": 50},
             }
         )
+
+
+@pytest.mark.tier0
+def test_profile_capture_inherits_task_target_and_preserves_explicit_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = {"command": ["python3", "bench.py"], "target": {"cards": 2}}
+    assert parse_profile_capture_spec(raw)["host"] == "local"
+    monkeypatch.setenv(TASK_TARGET_ENV, "node/worker")
+    campaign = build_profile_capture_campaign_spec(raw)
+    assert {unit.target_host for unit in campaign.units} == {"node/worker"}
+    parsed = campaign.metadata["profile_capture_spec"]
+    assert parsed["lease_required"] and parsed["analysis"]["in_place_remote"]
+    assert parsed["cards"] == 2
+    for implicit in ("auto", "default"):
+        assert parse_profile_capture_spec(raw, target=implicit)["host"] == "node/worker"
+    for explicit in ("other", "tester@host.example:2201/worker"):
+        assert parse_profile_capture_spec(raw, host=explicit)["host"] == explicit
+    monkeypatch.setenv(TASK_TARGET_ENV, "other")
+    assert parse_profile_capture_spec(parsed) == parsed
+    with pytest.raises(InputPayloadError) as exc:
+        parse_profile_capture_spec(raw, host="local")
+    assert exc.value.error_code == "TASK_TARGET_LOCAL_FORBIDDEN"
+
+
+@pytest.mark.tier1
+def test_profile_capture_host_queue_uses_registered_container_binding() -> None:
+    from mindie_agent.coord.host_queue_client import HostQueueClient
+
+    machines = machines_json_path()
+    upsert_machine(MachineRecord(alias="node", ssh_host="capture.example", ssh_user="tester"), path=machines)
+    doc = json.loads(machines.read_text(encoding="utf-8"))
+    doc["machines"]["node"]["containers"] = {"worker": {"mode": "docker_exec", "name": "capture-box"}}
+    atomic_write_text(machines, json.dumps(doc))
+    alias, container = _host_queue_target("node/worker")
+    assert (alias, container) == ("node", "capture-box")
+    assert HostQueueClient().resolve_machine(alias).ssh_host == "capture.example"
+    assert _host_queue_target("node/other") == ("node", "other")
+    assert _host_queue_target("tester@host.example:2201/worker") == ("tester@host.example:2201/worker", None)
 
 
 @pytest.mark.tier0
@@ -437,6 +478,15 @@ def test_multi_shape_oom_dominance_pruning_preserves_other_topos_and_analyzes_su
     assert rollup["succeeded_cells"] == 3
 
 
+@pytest.mark.tier0
+@pytest.mark.parametrize(("key", "value"), [("max_iterations", 0), ("delay_iterations", -1),
+                                             ("max_iterations", True), ("delay_iterations", 2.5)])
+def test_invalid_iteration_limits_rejected_before_online_capture(key: str, value: object) -> None:
+    with pytest.raises(ValueError, match=key):
+        parse_profile_capture_spec({"mode": "online_http", "host": "local", "endpoint": "http://localhost",
+                                    "shapes": [{"batch": 8, "seq": 1024}], "online_http": {key: value}})
+
+
 @pytest.mark.tier1
 def test_online_http_post_dispatch_timeout_unknown_external_and_reconcile(tmp_path: Path) -> None:
     """Real loopback HTTP timeout on /stop_profile -> UNKNOWN_EXTERNAL (exit 11), zero blind retries, resumes after reconcile."""
@@ -464,6 +514,7 @@ def test_online_http_post_dispatch_timeout_unknown_external_and_reconcile(tmp_pa
             "mode": "online_http",
             "host": "local",
             "endpoint": srv.base_url,
+            "online_http": {"delay_iterations": 2, "max_iterations": 12},
             "output_dir": str(out_dir),
             "lease_required": False,
             "shapes": [{"batch": 8, "seq": 1024}],
@@ -487,6 +538,8 @@ def test_online_http_post_dispatch_timeout_unknown_external_and_reconcile(tmp_pa
         assert summary.exit_code is ExitCode.UNCERTAIN
         assert summary.unknown_unit_ids == ("capture_000",)
         assert srv.calls.count("/stop_profile") == 1
+        assert json.loads(srv.bodies[0]) == {"delay_iterations": 2, "max_iterations": 12}
+        assert srv.bodies[1] == b""
 
         # Blind resume MUST NOT re-send /stop_profile!
         blocked = resume_profile_capture(
@@ -576,7 +629,9 @@ def test_cann9_strict_steady_state_thermal_guard_and_corrupt_db_quarantine(tmp_p
 
 
 @pytest.mark.tier1
-def test_resume_profile_capture_zero_duplicate_execution_after_interrupt(tmp_path: Path) -> None:
+def test_resume_profile_capture_zero_duplicate_execution_after_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Interrupt after cell #1 -> resume_profile_capture executes cell #1 zero extra times and completes sweep."""
     state_dir = tmp_path / "campaigns"
     exec_counts: dict[str, int] = {}
@@ -638,6 +693,13 @@ def test_resume_profile_capture_zero_duplicate_execution_after_interrupt(tmp_pat
     )
     assert first.exit_code is ExitCode.CANCELLED
     assert exec_counts == {"capture_000": 1}
+
+    # A saved local campaign cannot bypass a new task's remote-only placement.
+    with monkeypatch.context() as bound:
+        bound.setenv(TASK_TARGET_ENV, "node/worker")
+        with pytest.raises(InputPayloadError) as exc:
+            resume_profile_capture("camp_resume_01", kernel=kernel)
+        assert exc.value.error_code == "TASK_TARGET_LOCAL_FORBIDDEN"
 
     # Resume using ONLY campaign_id (no spec passed!): capture_000 MUST NOT re-execute!
     second = resume_profile_capture(

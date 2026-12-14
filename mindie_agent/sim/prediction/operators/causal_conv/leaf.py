@@ -70,7 +70,10 @@ _GM_LOAD_CYCLES = 200
 _MTE3_STARTUP_CYCLES = 40
 _VECTOR_STARTUP_CYCLES = 35
 COPY_TILE_ELEMENTS = 256
+_ARCH35_CHANNEL_UTILIZATION = (4, 5)
+_ARCH35_ROW_UTILIZATION = (7, 10)
 CONV_TILE_CHANNELS = (4096, 2048, 1024, 512, 384, 192)
+_PLE_TRITON_BLOCK_C = 512
 
 
 def update_geometry(batch: int, dim: int, units: int) -> tuple[int, int, int]:
@@ -123,6 +126,10 @@ _ABI_SYMBOLS = {
 }
 
 
+def _uses_arch35(hw: ResolvedHardwareEnv) -> bool:
+    return hw.arch_preset == DAV_3510_PRESET or (not hw.arch_preset and hw.soc_arch == "A5")
+
+
 def _validate_binding(abi: ResolvedAbiCapability, hw: ResolvedHardwareEnv) -> None:
     symbol = _ABI_SYMBOLS.get(abi.implementation_id)
     if symbol != abi.aclnn_symbol or (abi.abi_id and abi.abi_id != symbol):
@@ -134,7 +141,7 @@ def _validate_binding(abi: ResolvedAbiCapability, hw: ResolvedHardwareEnv) -> No
         valid_launch = abi.launch_path == CANN_CALL_NAMESPACE and signature is not None and signature.ecosystem == CANN_API_BACKEND
     if not valid_launch:
         raise ValueError(f"causal_conv_abi_launch_path_mismatch:{abi.implementation_id}:{abi.launch_path}")
-    arch35 = hw.arch_preset == DAV_3510_PRESET or (not hw.arch_preset and hw.soc_arch == "A5")
+    arch35 = _uses_arch35(hw)
     if abi.implementation_id == "causal_conv1d_arch35_fn" and not arch35:
         raise ValueError("causal_conv1d_arch35_fn_requires_arch35")
 
@@ -231,20 +238,95 @@ def _row_bytes(channels: int, dtype: str) -> int:
     return ceil(channels * width)
 
 
-def _channel_tiles(params: CausalConvParams, batch: int, service: _Service) -> tuple[int, ...]:
+@dataclass(frozen=True, slots=True)
+class _ConvGrid:
+    tiles: tuple[int, ...]
+    token_blocks: int
+    tokens_per_block: int
+    ub_bytes: int = 0
+
+    @property
+    def block_dim(self) -> int:
+        return len(self.tiles) * self.token_blocks
+
+
+def _arch35_grid(
+    params: CausalConvParams, tokens: int, batch: int, *, cores: int, item: int,
+    ub_bytes: int, line_bytes: int, indexed: bool,
+) -> _ConvGrid:
+    """Resolve CANN Arch35 CUTBSD from ring, output and FP32 accumulator capacities."""
+    # ops-transformer mamba/causal_conv1d/op_host/causal_conv1d_tiling.cpp
+    # ComputeUbLimitedBaseDim + ChooseBaseDim. All widths share the same
+    # update/Fn template. Only a row that cannot fit in UB is channel split.
+    dim, taps = params.channels, params.kernel_width
+    if min(dim, taps, tokens, batch, cores, item, line_bytes) <= 0:
+        raise ValueError("causal_conv_invalid_grid")
+    channel_bytes = (taps + 1 + OUT_SLOTS) * item + (taps + params.has_bias) * 4
+    alignment = line_bytes // item
+    lines = ub_bytes // (alignment * channel_bytes)
+    if not lines:
+        raise ValueError("causal_conv_insufficient_ub")
+    limit = alignment << (lines.bit_length() - 1)
+    tile, co_batch = dim, 1
+    if dim > limit:
+        best = 0
+        tile = limit
+        candidate = limit
+        while candidate >= alignment:
+            columns = ceil(dim / candidate)
+            available = cores // columns
+            if not available:
+                break
+            busy = columns * ceil(tokens / ceil(tokens / available))
+            if busy > best:
+                tile, best = candidate, busy
+            numerator, denominator = _ARCH35_CHANNEL_UTILIZATION
+            if busy >= cores * numerator // denominator:
+                break
+            candidate //= 2
+        if not best:
+            raise ValueError("causal_conv_channels_exceed_grid")
+    elif not indexed:
+        co_batch = min(limit // dim, batch)
+        while batch % co_batch:
+            co_batch -= 1
+    row_limit = cores // ceil(dim / tile)
+    span = ceil(tokens / row_limit)
+    aligned = _align_up(span, co_batch)
+    numerator, denominator = _ARCH35_ROW_UTILIZATION
+    if denominator * ceil(tokens / aligned) >= numerator * ceil(tokens / span):
+        span = aligned
+    else:
+        co_batch = 1
+    tiles = tuple(min(tile, dim - start) for start in range(0, dim, tile))
+    return _ConvGrid(tiles, ceil(tokens / span), span, tile * co_batch * channel_bytes)
+
+
+def _channel_tiles(
+    spec: RecurrentKernelSpec, params: CausalConvParams, tokens: int, batch: int, service: _Service,
+) -> _ConvGrid:
     channels = params.channels
+    if _uses_arch35(service.hw):
+        hw = service.hw.microarch.value
+        return _arch35_grid(
+            params, tokens, batch, cores=len(service.owners), item=ceil(dtype_bytes(spec.dtype)),
+            ub_bytes=hw.ub_bytes, line_bytes=hw.l2_sector_bytes,
+            indexed=bool(params.mode == "varlen" or spec.cache_indices or spec.has_initial_state or spec.speculative.present),
+        )
     if params.mode == "incremental":
         tile, _, _ = update_geometry(batch, channels, len(service.owners))
     elif channels <= MAX_DIM_TILE_SIZE:
         tile = channels
     else:
-        # The varlen planner keeps channels together up to the UB-limited CUTBSD tile.
+        # Arch22's varlen planner has an independent SET_FLAG buffer layout.
         bytes_per_channel = (RING_SLOTS + OUT_SLOTS) * 2 + CALC_SLOTS * 4
         ub_limit = (service.hw.microarch.value.ub_bytes - FN_UB_RESERVED_BYTES) // bytes_per_channel
         tile = min(MAX_DIM_TILE_SIZE, ub_limit // DIM_ALIGN_ELEMS * DIM_ALIGN_ELEMS)
         if tile <= 0:
             raise ValueError("causal_conv_insufficient_ub")
-    return tuple(min(tile, channels - start) for start in range(0, channels, tile))
+    tiles = tuple(min(tile, channels - start) for start in range(0, channels, tile))
+    blocks = min(tokens, max(1, len(service.owners) // len(tiles)))
+    return _ConvGrid(tiles, blocks, ceil(tokens / blocks))
 
 
 def _wave_occupancy(batch: int, tiles: tuple[int, ...], owners: tuple[int, ...]) -> tuple[tuple[int, ...], float]:
@@ -269,7 +351,7 @@ def _rolling_phase(
     if params.has_residual_add:
         reads += (_Transfer(row, tokens, operand_port=residual_port),)
     convolution = service.compute("convolution", alu, owners, sfu=sfu, lane_ratio=lane_ratio)
-    if params.mode == "incremental":
+    if params.mode == "incremental" and not _uses_arch35(service.hw):
         arch = service.hw.microarch.value
         cast_rate = service.hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
         # Cast the ring tap to FP32 before the dependent accumulator update.
@@ -302,10 +384,28 @@ def _operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[Po
     return next((Slot.of(PortName(name)) for name in names if any(port.port_name == name for port in ports)), EMPTY_SLOT)
 
 
+def _fn_history(
+    lengths: tuple[int, ...], slots: tuple[int | None, ...], initial: tuple[bool, ...], skipped: set[int],
+    grid: _ConvGrid, history: int,
+) -> tuple[int, int]:
+    """Count the ring seed for each new token block, including intra-sequence restarts."""
+    warm_rows = input_rows = offset = 0
+    for length, slot, warm in zip(lengths, slots, initial, strict=True):
+        if length and slot not in skipped:
+            warm_rows += history * warm
+            boundary = _align_up(offset + 1, grid.tokens_per_block)
+            for token in range(boundary, offset + length, grid.tokens_per_block):
+                previous = min(history, token - offset)
+                input_rows += previous
+                warm_rows += (history - previous) * warm
+        offset += length
+    return warm_rows, input_rows
+
+
 def _conv_program(
     op: PhysicalKernelOp, spec: RecurrentKernelSpec, params: CausalConvParams, service: _Service,
-    *, in_place_state_port: bool = False,
-) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...]]:
+    *, in_place_state_port: bool = False, kernel_floor_ms: float = 0.0,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...], int, int, int]:
     lengths = params.seq_lengths or spec.lengths
     slots = tuple(index.value if index.present else None for index in spec.cache_indices) or (None,) * len(lengths)
     initial = spec.has_initial_state or (params.mode == "incremental",) * len(lengths)
@@ -314,7 +414,7 @@ def _conv_program(
     skipped = {params.pad_slot_id, *params.null_block_id.entries}
     active = Counter(params.active_lengths(spec.lengths, spec.cache_indices))
     if not active:
-        return (), ()
+        return (), (), 0, 0, 1
 
     input_port = _operand_port(op.input_ports, "x", "input", "activation", "mixed_qkv", "output")
     output_port = _operand_port(op.output_ports, "y", "output", "out")
@@ -332,6 +432,7 @@ def _conv_program(
     batch = active.total()
     verify = (spec.speculative.present and spec.speculative.value.step_role == "target_verify"
               and params.mode == "incremental")
+    ple_spec_writeback = verify and params.write_state and params.has_residual_add
     if params.write_state and params.state_history_slots < history:
         raise ValueError("causal_conv_history_shorter_than_kernel")
     state_windows = tuple(
@@ -342,51 +443,102 @@ def _conv_program(
 
     # Depthwise weights are shared across sequences. Each channel's weights
     # and rolling state are retained by its AIV owner for the token loop.
-    tiles = _channel_tiles(params, batch, service)
-    if params.mode == "varlen":
-        total_tokens = sum(length * count for length, count in active.items())
-        token_core_budget = max(1, len(service.owners) // len(tiles))
-        token_blocks = min(total_tokens, token_core_budget)
-        owners, lane_ratio = _wave_occupancy(token_blocks, tiles, service.owners)
-        repeats, tail = divmod(total_tokens, token_blocks)
-        phases: tuple[WavePhaseSpec, ...] = (
-            _rolling_phase(params, service, row, token_blocks, owners, lane_ratio, OUT_SLOTS, repeats,
-                           input_port, output_port, residual_port),
-        )
-        if tail:
-            tail_owners, tail_ratio = _wave_occupancy(tail, tiles, owners)
-            phases += (_rolling_phase(params, service, row, tail, tail_owners, tail_ratio, OUT_SLOTS, 1,
-                                      input_port, output_port, residual_port),)
-        waves = [TileWaveSpec(0, (owners[0],), phases, slots_depth=OUT_SLOTS)]
+    total_tokens = sum(length * count for length, count in active.items())
+    if ple_spec_writeback:
+        # Triton _ple_conv_spec_kernel[(T, cdiv(C, BLOCK_C))] evaluates every
+        # speculative token in parallel against immutable conv_state, followed
+        # by _ple_conv_spec_writeback_kernel[(num_reqs, cdiv(C, BLOCK_C))].
+        tiles = tuple(min(_PLE_TRITON_BLOCK_C, channels - start) for start in range(0, channels, _PLE_TRITON_BLOCK_C))
+        token_blocks = total_tokens
+        grid = _ConvGrid(tiles, token_blocks, 1, _PLE_TRITON_BLOCK_C * (width + 2) * ceil(dtype_bytes(spec.dtype)))
+        owners, lane_ratio = _wave_occupancy(total_tokens, tiles, service.owners)
+        waves = [
+            TileWaveSpec(
+                0, (owners[0],),
+                (_rolling_phase(params, service, row, total_tokens, owners, lane_ratio, 1, 1,
+                                input_port, output_port, residual_port, len(tiles)),),
+                slots_depth=1,
+            ),
+        ]
     else:
-        owners, _ = _wave_occupancy(batch, tiles, service.owners)
-        waves = []
-        start = 0
-        live = batch
-        for length, completed in sorted(active.items()):
-            active_owners, lane_ratio = _wave_occupancy(live, tiles, owners)
-            phase = _rolling_phase(params, service, row, live, active_owners, lane_ratio, 1, length - start,
-                                   input_port, output_port, residual_port, len(tiles))
-            # The template carries aggregate work and the stages carry the participating AIV mask.
-            waves.append(TileWaveSpec(len(waves), (active_owners[0],), (phase,), slots_depth=1))
-            start, live = length, live - completed
+        grid = _channel_tiles(spec, params, total_tokens, batch, service)
+        tiles, token_blocks = grid.tiles, grid.token_blocks
+        available = service.owners[:grid.block_dim] if _uses_arch35(service.hw) else service.owners
+        if params.mode == "varlen":
+            owners, lane_ratio = _wave_occupancy(token_blocks, tiles, available)
+            repeats, tail = divmod(total_tokens, token_blocks)
+            phases: tuple[WavePhaseSpec, ...] = (
+                _rolling_phase(params, service, row, token_blocks, owners, lane_ratio, OUT_SLOTS, repeats,
+                               input_port, output_port, residual_port),
+            )
+            if tail:
+                tail_owners, tail_ratio = _wave_occupancy(tail, tiles, owners)
+                phases += (_rolling_phase(params, service, row, tail, tail_owners, tail_ratio, OUT_SLOTS, 1,
+                                          input_port, output_port, residual_port),)
+            waves = [TileWaveSpec(0, (owners[0],), phases, slots_depth=OUT_SLOTS)]
+        else:
+            owners, _ = _wave_occupancy(batch, tiles, available)
+            waves = []
+            start = 0
+            live = batch
+            for length, completed in sorted(active.items()):
+                active_owners, lane_ratio = _wave_occupancy(live, tiles, owners)
+                phase = _rolling_phase(params, service, row, live, active_owners, lane_ratio, 1, length - start,
+                                       input_port, output_port, residual_port, len(tiles))
+                # The template carries aggregate work and the stages carry the participating AIV mask.
+                waves.append(TileWaveSpec(len(waves), (active_owners[0],), (phase,), slots_depth=1))
+                start, live = length, live - completed
+    workspace = restart_rows = 0
+    arch35 = _uses_arch35(service.hw)
+    prefix: tuple[LeafStageSpec, ...] = ()
+    weight_port = _operand_port(op.input_ports, "weight", "weights")
+    bias_port = _operand_port(op.input_ports, "bias")
+    if arch35 and params.mode == "varlen":
+        # Fn snapshots all warm histories on token block zero. Every
+        # participating block then waits before reading its own ring seed.
+        history_reads, restart_rows = _fn_history(lengths, slots, initial, skipped, grid, history)
+        if spec.has_initial_state:
+            warm = sum(seed for seed, slot in zip(initial, slots, strict=True) if slot not in skipped)
+            lines = params.state_rows or max(len(lengths), max((i + 1 for i in slots if i is not None), default=0))
+            area = params.state_history_slots * state_row
+            workspace = lines * area
+            first = owners[:len(tiles)]
+            if warm:
+                snapshot = _Transfer(area, warm, state=True, operand_port=state_input)
+                prefix = (
+                    service.copy("snapshot_read", "read", (snapshot,), first, flag_ns=service.load_flag_ns),
+                    service.copy("snapshot_write", "write", (replace(snapshot, operand_port=EMPTY_SLOT),), first,
+                                 flag_ns=service.store_flag_ns),
+                )
+            sync = service.hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
+            prefix += (LeafStageSpec("snapshot_sync", latency_ms=sync / NS_PER_MS, keep_empty=True),)
+            state_input = EMPTY_SLOT
+    elif arch35:
+        # Update's InitRing always loads K - 1 rows from the selected state.
+        history_reads = batch * history
     setup = service.copy("weights_and_history", "read", (
-        _Transfer(width * row, operand_port=_operand_port(op.input_ports, "weight", "weights")),
-        _Transfer(row, int(params.has_bias), operand_port=_operand_port(op.input_ports, "bias")),
-        _Transfer(state_row * history, history_reads // history if history else 0, state=True, operand_port=state_input),
+        _Transfer(width * row, operand_port=weight_port),
+        _Transfer(row, int(params.has_bias), operand_port=bias_port),
+        _Transfer(state_row, history_reads, state=True, operand_port=state_input),
+        _Transfer(row, restart_rows, operand_port=input_port),
     ), owners, flag_ns=service.load_flag_ns)
-    loads: tuple[LeafStageSpec, ...] = (setup,)
+    loads = (*prefix, setup)
+    if arch35 and token_blocks > 1:
+        # Each token block loads the same weight stripe once. Repeated
+        # copies consume MTE2 and L2 capacity, without another cold read.
+        loads += (service.copy("weight_reuse", "read", (
+            _Transfer(width * row, token_blocks - 1, operand_port=weight_port),
+            _Transfer(row, (token_blocks - 1) * params.has_bias, operand_port=bias_port),
+        ), owners, l2=True),)
     if params.mode == "incremental":
         # Packed sequences have two boundary offsets. Cache index, initial
         # state flag and speculative accepted-token offset are optional GM reads.
         packed = any(port.logical_shape and len(port.logical_shape) == 2 and Slot.of(PortName(port.port_name)) == input_port
                      for port in op.input_ports)
         fields = 2 * bool(packed or params.seq_lengths or verify) + bool(spec.cache_indices) + bool(spec.has_initial_state) + verify
-        owner_waves = ceil(batch * len(tiles) / len(owners))
+        owner_waves = ceil((total_tokens if ple_spec_writeback else batch) * len(tiles) / len(owners))
         scalar_ms = owner_waves * fields * _GM_LOAD_CYCLES * MS_PER_SECOND / service.hw.microarch.value.clock_hz
-        issue = service.hw.dispatch_envelope.value.aiv_first_issue_ms if service.hw.dispatch_envelope.present else 0.0
-        loads = (LeafStageSpec("update_issue", latency_ms=issue),
-                 LeafStageSpec("read_sequence_metadata", latency_ms=scalar_ms), setup)
+        loads = (LeafStageSpec("read_sequence_metadata", latency_ms=scalar_ms), *loads)
     if setup_work := params.setup_work(batch):
         setup_stage = service.compute("rolling_setup", setup_work, owners)
         if params.mode == "incremental":
@@ -395,8 +547,27 @@ def _conv_program(
             cast_ms = setup_work * dtype_bytes("fp32") * MS_PER_SECOND / (setup_ratio * cast.value) if cast.found else 0.0
             setup_stage = replace(setup_stage, latency_ms=cast_ms, latency_from_first_service=True)
         loads += (setup_stage,)
-    if verify and params.write_state:
-        # UPDATE reloads the retained window before advancing its rolling ring.
+    if ple_spec_writeback and any(transfer.row_bytes for transfer in state_windows):
+        wb_owners, _ = _wave_occupancy(batch, tiles, service.owners)
+        wb_reads: tuple[_Transfer, ...] = (
+            _Transfer(state_row, batch * max(0, history - 1), state=True, operand_port=state_input),
+            _Transfer(row, total_tokens, operand_port=input_port),
+        )
+        wb_launch = LeafStageSpec("spec_writeback_launch", latency_ms=kernel_floor_ms, keep_empty=True)
+        wb_read = service.copy("spec_writeback_read", "read", wb_reads, wb_owners, flag_ns=service.load_flag_ns)
+        wb_write = service.copy("state_writeback", "write", state_windows, wb_owners, flag_ns=service.store_flag_ns)
+        wb_edges = (
+            SyncEdge("spec_writeback_launch", "spec_writeback_read"),
+            SyncEdge("spec_writeback_read", "state_writeback"),
+        )
+        waves.append(TileWaveSpec(
+            len(waves), (wb_owners[0],),
+            (WavePhaseSpec("spec_writeback", (wb_launch, wb_read, wb_write), wb_edges),),
+            slots_depth=1,
+        ))
+        return loads, tuple(waves), grid.ub_bytes, workspace, 2
+    if verify and params.write_state and not _uses_arch35(service.hw):
+        # Arch35 writes the dead ring slots directly. Arch22 reloads the retained window.
         reloads = tuple(replace(transfer, operand_port=state_input) for transfer in state_windows)
         loads += (service.copy("state_reload", "read", reloads, owners, flag_ns=service.load_flag_ns),)
     if any(transfer.row_bytes for transfer in state_windows):
@@ -408,7 +579,7 @@ def _conv_program(
             # state writes before the next sequence can reuse the rolling ring.
             stage = replace(stage, latency_ms=owner_waves * (max_slots * startup_ms + 2 * service.store_flag_ns / NS_PER_MS))
         waves.append(TileWaveSpec(len(waves), (owners[0],), (WavePhaseSpec("writeback", (stage,)),), slots_depth=1))
-    return loads, tuple(waves)
+    return loads, tuple(waves), grid.ub_bytes, workspace, 1
 
 
 def _commit_stages(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, service: _Service) -> tuple[LeafStageSpec, ...]:
@@ -570,12 +741,19 @@ class _CausalConvLeaf:
             store_flag_ns=hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0),
             hw=hw,
         )
+        minimum = hw.dispatch_envelope.value.min_kernel_floor_ms if hw.dispatch_envelope.present else 0.0
+        if not minimum:
+            minimum = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0)
+        ub_bytes = workspace = 0
+        kernel_launches = 1
         conv_variant = ""
         match op.spec:
             case RecurrentKernelSpec(variant="causal_conv_prefill" | "causal_conv_update",
                                      causal_conv=Slot(entries=(CausalConvParams() as params,))) as spec if abi.implementation_id != _STATE_COPY:
                 conv_variant = spec.variant
-                stages, waves = _conv_program(op, spec, params, service)
+                stages, waves, ub_bytes, workspace, kernel_launches = _conv_program(
+                    op, spec, params, service, kernel_floor_ms=minimum,
+                )
             case CacheCommitKernelSpec(variant="conv_state_commit", state_plane="conv_state") as spec if (
                 abi.implementation_id == _STATE_COPY
             ):
@@ -585,7 +763,9 @@ class _CausalConvLeaf:
             case VectorNormKernelSpec() as vec_spec if abi.aclnn_symbol in _CANN_CONV_SYMBOLS:
                 conv_spec, params = _derive_causal_conv_from_vector(op, vec_spec, abi)
                 conv_variant = conv_spec.variant
-                stages, waves = _conv_program(op, conv_spec, params, service, in_place_state_port=True)
+                stages, waves, ub_bytes, workspace, kernel_launches = _conv_program(
+                    op, conv_spec, params, service, in_place_state_port=True, kernel_floor_ms=minimum,
+                )
             case _:
                 raise ValueError("causal_conv_leaf_spec_mismatch")
         edges = tuple(SyncEdge(src.stage_id, dst.stage_id) for src, dst in pairwise(stages))
@@ -610,14 +790,12 @@ class _CausalConvLeaf:
                                  hbm_read_bytes=read, hbm_write_bytes=write, l2_bytes=hits,
                                  mte2_aiv_bytes=mte2, mte3_bytes=mte3)
         memory = MemoryFootprintDelta(hbm_read_bytes=int(read), hbm_write_bytes=int(write), l2_hit_bytes=hits,
-                                      l2_miss_bytes=misses)
+                                      l2_miss_bytes=misses, ub_peak_bytes=ub_bytes, workspace_peak_bytes=max(workspace, op.workspace_bytes))
         compute_us = work.vector_time_us(dict(hw.vector_peaks_tflops))
         read_us, write_us = read / (arch.hbm_read_gbps * 1_000), write / (arch.hbm_write_gbps * 1_000)
         hbm_us = max(read_us, write_us) + arch.hbm_rw_alpha * min(read_us, write_us)
-        minimum = hw.dispatch_envelope.value.min_kernel_floor_ms if hw.dispatch_envelope.present else 0.0
-        if not minimum:
-            minimum = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0)
-        launch_us = minimum * 1_000
+        total_floor_ms = kernel_launches * minimum
+        launch_us = total_floor_ms * 1_000
         bound = TheoreticalLowerBound(compute_us, hbm_us, 0.0, launch_us,
                                       l_star_us=max(compute_us, hbm_us, launch_us))
         capture = op.capture_eligibility.value_or(CaptureEligibility(
@@ -633,7 +811,7 @@ class _CausalConvLeaf:
         return LeafExecutionProgram(
             op.occurrence_key, op.family, abi.implementation_id, "periodic_waves" if waves else "dag",
             work, lineage, overlap, emitted_ports=op.output_ports, stages=stages, sync_edges=edges,
-            tile_waves=waves, floor=LowerBoundFloor(minimum_ms=minimum, provenance="hardware_invocation"),
+            tile_waves=waves, floor=LowerBoundFloor(minimum_ms=total_floor_ms, provenance="hardware_invocation"),
             memory_delta=memory, use_c11_wave_accel=bool(waves) and conv_variant == "causal_conv_prefill",
         )
 

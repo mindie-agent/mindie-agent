@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import TypeAlias
 
+from mindie_agent.contracts.ir.hardware import MAX_HBM_RW_ALPHA
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
@@ -472,10 +473,10 @@ def parse_memory_access(raw: JsonValue | MemoryAccessSpec) -> Slot[MemoryAccessS
 
 
 def validate_hbm_rw_alpha(value: JsonValue) -> float:
-    """Validate finite HBM read/write turnaround alpha in ``[0, 1]``."""
+    """Validate the measured HBM turnaround multiplier."""
     alpha = _req_nonneg_float(value, "hbm_rw_alpha")
-    if alpha > 1.0:
-        raise ModelingError(f"hbm_rw_alpha_exceeds_unity:{alpha}")
+    if alpha > MAX_HBM_RW_ALPHA:
+        raise ModelingError(f"hbm_rw_alpha_out_of_range:{alpha}")
     return alpha
 
 

@@ -11,21 +11,13 @@
 """Catalog predicates shared by cache planners."""
 from __future__ import annotations
 
-
-from mindie_agent.sim.ir.total_values import JsonNull
-from mindie_agent.sim.schema.json_wire import is_wire_null
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec
 
 
 def declared_dcp_indexer_sharded(model: ModelSpec) -> bool:
-    for key, value in reversed(model.metadata):
-        if key == "attention_execution":
-            if not isinstance(value, dict):
-                return False
-            sharded = value.get("dcp_indexer_sharded", JsonNull.NULL)
-            return not is_wire_null(sharded) and bool(sharded)
-    return False
+    hint = model.cache_policy.attention_execution
+    return hint.present and hint.value.dcp_indexer_sharded
 
 
 def independent_draft(draft: DraftSpec) -> bool:

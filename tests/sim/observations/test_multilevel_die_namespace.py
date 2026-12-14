@@ -177,7 +177,7 @@ def test_cohort_prediction_reports_normalized_resources_from_both_replay_paths(k
     case = CanonicalOriginSpine.consume_target_declaration(case, graphs)
     placement = case.machine.validate_placement(case.runtime.parallel)
     ops = CanonicalOriginSpine.replay_recipes(Slot.of(case.runtime.kernels)).expand(graphs[replica])
-    op = next(op for op in ops if op.family == "qkv_projection")
+    op = next(op for op in ops if op.semantic_kind == "qkv_projection")
     identifier = f"rank:{replica}/{op.op_id}"
     target = {
         "node_id": identifier, "subgraph_id": f"rank:{replica}/subgraph", "node_ids": [identifier],
@@ -187,3 +187,95 @@ def test_cohort_prediction_reports_normalized_resources_from_both_replay_paths(k
     assert prediction["per_call_ms"] > 0
     assert prediction["serviced"][f"die:{replica}:cube"] > 0
     assert f"matrix@r{replica}:s0" not in prediction["serviced"]
+
+
+@pytest.mark.parametrize("kind", ["node", "subgraph"])
+def test_cohort_prediction_accepts_pure_logical_op_node_and_backfills_work(kind: str) -> None:
+    from dataclasses import replace
+
+    from mindie_agent.sim.cohort_accuracy import _cohort_op_deps
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.op_contracts import OpShardingContract
+    from mindie_agent.sim.prediction.frontend.driver import Frontend
+    from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+
+    declaration = declared_case(dp=2)
+    declaration["machine"] = {"backend": "ascend", "sku": "Ascend950DT_9581", "num_devices": 2}
+    declaration["runtime"]["submission"] = {"device_only": True}
+    case = parse_case(declaration)
+    placement = case.machine.validate_placement(case.runtime.parallel)
+    plan = IterationPlan((RequestView("r0", 4, 0, False, "prefill"),))
+    work = Frontend().lower_iteration_logical(plan, case.model, case.runtime, case.machine)
+    base_node = next(
+        item for item in work.nodes
+        if item.semantic_kind == "qkv_projection"
+    )
+    base_flops = (
+        base_node.execution.lowering.resource_work.value.total_aic_flops
+        if base_node.execution.lowering.resource_work.present else 0.0
+    )
+    base_impl = base_node.execution.lowering.implementation.value_or("steady_matmul") or "steady_matmul"
+    rw = ResourceWorkTerms(
+        aic_flops=(("bf16", max(float(base_flops), 1024.0)),),
+        aiv_ops=64.0,
+        mte1_bytes=128.0,
+        mte2_aic_bytes=256.0,
+        mte3_bytes=512.0,
+        fixpipe_bytes=192.0,
+        hbm_read_bytes=256.0,
+        hbm_write_bytes=512.0,
+        hccl_bytes=320.0,
+    )
+    exec_with_rw = replace(
+        base_node.execution,
+        lowering=replace(
+            base_node.execution.lowering,
+            resource_work=Slot.of(rw),
+            implementation=Slot.of(base_impl),
+        ),
+    )
+    node_with_wire = replace(
+        base_node,
+        control_deps=("ctrl_dep_0",),
+        sharding=OpShardingContract(wire_bytes=Slot.of(384.0)),
+        execution=exec_with_rw,
+    )
+    deps_with_wire = _cohort_op_deps(node_with_wire)
+    assert "ctrl_dep_0" in deps_with_wire
+    node_rw = node_with_wire.execution.lowering.resource_work.value
+    assert node_rw.total_aic_flops == rw.total_aic_flops
+    assert node_rw.total_aiv_ops == 64.0
+    assert node_rw.total_hbm_bytes == 768.0
+    assert node_rw.mte2_aic_bytes == 256.0
+    assert node_rw.mte3_bytes == 512.0
+    assert node_with_wire.sharding.wire_bytes.value == 384.0
+    assert node_rw.mte1_bytes == 128.0
+    assert node_rw.fixpipe_bytes == 192.0
+    assert "ctrl_dep_0" in node_with_wire.control_deps
+    assert node_with_wire.execution.lowering.implementation.value == base_impl
+
+    local_rw = replace(rw, hccl_bytes=0.0)
+    node = replace(
+        base_node,
+        control_deps=("ctrl_dep_0",),
+        execution=replace(
+            base_node.execution,
+            lowering=replace(
+                base_node.execution.lowering,
+                resource_work=Slot.of(local_rw),
+                implementation=Slot.of(base_impl),
+            ),
+        ),
+    )
+    identifier = f"rank:0/{node.op_id}"
+    target: dict[str, str | int | list[str] | dict[str, int]] = {
+        "node_id": identifier, "subgraph_id": "rank:0/subgraph", "node_ids": [identifier],
+        "replica": 0, "physical_work": {"launches": 1},
+    }
+    prediction = _predict(case, target, kind, {identifier: node}, stage_ranks=placement.stage_ranks)
+    per_call_ms = prediction["per_call_ms"]
+    serviced = prediction["serviced"]
+    assert isinstance(per_call_ms, (int, float)) and per_call_ms > 0
+    assert isinstance(serviced, dict) and isinstance(serviced["die:0:cube"], (int, float))
+    assert serviced["die:0:cube"] > 0
+    assert "matrix@r0:s0" not in serviced

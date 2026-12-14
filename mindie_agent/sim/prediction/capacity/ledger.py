@@ -45,7 +45,6 @@ from mindie_agent.sim.catalog.cache_pools import (
     exact_element_bytes,
     resolve_pool_allocator_contract,
 )
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.ir import (
     DieResidentMemoryLedger,
     LeafExecutionProgram,
@@ -681,7 +680,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         )
         ring_rows = layout.kpool_ratio + self.query_tokens - 1
         small_page = max(
-            storage_rows * max(map(sum, row_widths)),
+            storage_rows * max(sum(row) for row in row_widths),
             ring_rows * max(tail_rows, default=0),
         )
         scale_strides = tuple(storage_rows * scale for _, scale, _ in row_widths if scale)
@@ -730,8 +729,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 or (abi.component_role == "recurrent_state" and not pooled)
             )
 
-        memory_budget = entry_value(runtime.metadata, "kv_cache_memory_bytes")
-        block_override = entry_value(runtime.metadata, "num_gpu_blocks_override")
+        memory_budget = runtime.execution_overrides.kv_cache_memory_bytes
+        block_override = runtime.execution_overrides.num_gpu_blocks_override
         def rank_blocks(replica: int, stage: int, rank: int, die: Device, page_bytes: int) -> int:
             workspace_bytes = round(self.rank_workspace[replica][stage][rank] + self.temporary_dequant[stage])
             reserved = round(
@@ -768,8 +767,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 workspace_bytes=workspace_bytes,
                 recurrent_state_bytes=stage_recurrent[stage] + self._recurrent_snapshot_bytes(replica, stage, rank),
                 other_reserved_bytes=reserved,
-                kv_cache_memory_bytes=Slot.of(_wire_int(memory_budget.value)) if memory_budget.present else EMPTY_SLOT,
-                num_gpu_blocks_override=Slot.of(_wire_int(block_override.value)) if block_override.present else EMPTY_SLOT,
+                kv_cache_memory_bytes=memory_budget,
+                num_gpu_blocks_override=block_override,
             )
         return min(
             rank_blocks(replica, stage, rank, die, page_bytes)
@@ -2380,7 +2379,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         unbounded: list[tuple[str, _HoldSnapshot]] = []
         event_labels: list[str] = []
         for cons, snap in sorted(holds.items()):
-            ev_desc = self._describe_release_event(entry_value(snap.binding, "event").value_or(""))
+            binding_event = next((val for name, val in reversed(snap.binding) if name == "event"), "")
+            ev_desc = self._describe_release_event(binding_event)
             if ev_desc:
                 event_labels.append(f"async_consumer:{req}:{cons}:{ev_desc}")
             else:
@@ -3874,9 +3874,11 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
 
     def _ngram_history_bytes(self, method: str | None = None) -> int:
         runtime = self.case.runtime
-        fields = runtime.metadata
-        raw_method = entry_value(fields, "spec_method").value_or("") or entry_value(fields, "draft_mode").value_or("") or method
-        if raw_method == "ngram_gpu" or (raw_method == "ngram" and entry_value(fields, "model_runner_v2").value_or(True) is not False):
+        spec_in = runtime.speculative_input
+        raw_method = spec_in.spec_method or spec_in.draft_mode or method
+        if raw_method == "ngram_gpu" or (
+            raw_method == "ngram" and runtime.stack_context.model_runner_v2.value_or(True) is not False
+        ):
             return 4 * runtime.max_num_seqs * runtime.max_model_len
         return 0
 

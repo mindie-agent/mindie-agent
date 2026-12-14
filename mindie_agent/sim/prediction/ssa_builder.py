@@ -10,10 +10,10 @@
 
 """Minimal SSA LogicalGraphBuilder and pure shape/scale transfer rules.
 
-[Role] Construct LogicalOpNode SSA graphs directly from typed TensorValue
-  handles across the six core planning-compiler primitives, automatically
-  attaching AffinePortRealization on view-to-dense consumer boundaries and
-  providing a lossless OpSpec bridge for incremental frontend migration.
+[Role] Construct strongly-typed LogicalOpNode SSA graphs directly from typed
+  TensorValue handles across the domain-typed planning-compiler primitives,
+  attaching AffinePortRealization on view-to-dense boundaries and emitting native
+  LogicalOpNode graphs via ``emit_logical_nodes``.
 [Invariants] Every primitive derives output geometry exclusively via pure
   ``infer_outputs``. Zero-copy views (narrow/permute/reshape) emit zero
   kernels and hand off non-dense consumer edges to ``legalize_affine_edge``.
@@ -25,355 +25,84 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Literal, NamedTuple, TypeAlias
+from dataclasses import replace
+from typing import Literal, overload
 
 from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.ir import (
+    leaf_linkage,
+    leaf_specs,
     op_contracts,
     op_domain_contracts,
     op_enums,
     op_execution_contracts,
-    op_extended_contracts,
     op_semantics,
 )
-from mindie_agent.sim.ir.affine_legalize import BITS_PER_BYTE, AffinePortRealization
-from mindie_agent.sim.ir.bindings import (
-    BitAffineIndexMap,
-    DTypeCode,
-    ModelingError,
-    NodeId,
-    PortName,
-)
-from mindie_agent.sim.ir.cache_abi import dtype_bytes
+from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
+from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
-from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
-from mindie_agent.sim.ir.op_semantics import (
-    OpAlgebraicSemantics,
-    VectorSemantics,
-    VectorTermBinding,
-)
+from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics, VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.prediction.ssa.assemble import (
+    _build_logical_node,
+    _ssa_role,
+    _tensor_geometry,
+)
+from mindie_agent.sim.prediction.ssa.infer import (
+    _build_vector_semantics,
+    _infer_vector,
+    _is_affine_view,
+    _validate_storage_layout,
+    bit_affine_index_map,
+    build_affine_realization,
+    infer_outputs,
+    scale_tensor_shape,
+)
+from mindie_agent.sim.prediction.ssa.params import (
+    _DEFAULT_MATRIX_SPLIT_ALIGNMENT,
+    _DEFAULT_MX_GROUP_SIZE,
+    _DEFAULT_MX_SCALE_PACK,
+    _DEFAULT_OUTPUT_PORT,
+    _ELEMENTWISE_FAMILY,
+    _FP32_VARIANCE_TREE,
+    _RESIDUAL_PORT,
+    _VIEW_PORT,
+    AttentionMetadataParams,
+    AttentionParams,
+    CacheStoreParams,
+    CollectiveParams,
+    DynamicQuantParams,
+    GroupedMatmulParams,
+    InferredTensor,
+    MatmulParams,
+    MoeRoutingParams,
+    MoeTransportParams,
+    NarrowParams,
+    NativeVectorParams,
+    NormParams,
+    NormResult,
+    PermuteParams,
+    QuantPair,
+    RecurrentParams,
+    ReshapeParams,
+    SparseIndexerParams,
+    SsaAttentionKind,
+    SsaBridgePhase,
+    SsaCacheStoreKind,
+    SsaCollectiveKind,
+    SsaIndexerKind,
+    SsaMoeRoutingKind,
+    SsaMoeTransportKind,
+    SsaNormKind,
+    SsaPrimitiveParams,
+    SsaRecurrentKind,
+    SsaShardingFactor,
+    VectorSsaParams,
+    _EmittedRecord,
+    _logical_bytes,
+)
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
-
-_DEFAULT_MX_GROUP_SIZE = 32
-_DEFAULT_MX_SCALE_PACK = 2
-_DYNAMIC_QUANT_OPS_PER_ELEMENT = 4
-_NORM_OPS_PER_ELEMENT = 5
-_RESIDUAL_NORM_OPS_PER_ELEMENT = 6
-_VALID_ELEMENT_BIT_WIDTHS = frozenset({1, 2, 4, 8, 16, 32, 64})
-_DEFAULT_OUTPUT_PORT, _PAYLOAD_PORT, _SCALES_PORT = PortName("output"), PortName("payload"), PortName("activation_scales")
-_RESIDUAL_PORT, _VIEW_PORT, _ELEMENTWISE_FAMILY = PortName("residual"), PortName("src"), OpFamilyId("elementwise")
-_FP32_VARIANCE_TREE = op_semantics.ReductionTreeSpec(
-    (-1,), op_semantics.ReductionOrderKind.PAIRWISE_TREE, 1, DTypeCode.FP32,
-    op_semantics.RoundingMode.RNE, op_semantics.SaturationMode.IEEE_OVERFLOW,
-)
-
-SsaCollectiveKind: TypeAlias = Literal["allgather", "reduce_scatter", "allreduce"]
-SsaNormKind: TypeAlias = Literal["rmsnorm", "add_rmsnorm", "add_rmsnorm_bias", "layernorm", "gated_rmsnorm"]
-
-
-class QuantPair(NamedTuple):
-    payload: TensorValue
-    scale: TensorValue
-
-
-class NormResult(NamedTuple):
-    normed: TensorValue
-    residual: Slot[TensorValue] = EMPTY_SLOT
-
-
-@dataclass(frozen=True, slots=True)
-class MatmulParams:
-    weight_shape: tuple[int, int]
-    transpose_b: bool = True
-    output_dtype: Slot[DTypeCode] = EMPTY_SLOT
-    weight_dtype: Slot[DTypeCode] = EMPTY_SLOT
-    compute_dtype: Slot[DTypeCode] = EMPTY_SLOT
-    accum_dtype: DTypeCode = DTypeCode.FP32
-    has_bias: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class CollectiveParams:
-    kind: SsaCollectiveKind
-    axis: MeshAxisName
-    group_size: int
-    dim: int = 0
-    ordered_group_ranks: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class DynamicQuantParams:
-    payload_dtype: DTypeCode
-    scale_dtype: DTypeCode
-    group: int = 0
-    pack: int = 1
-    mx_block: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class NormParams:
-    kind: SsaNormKind
-    has_residual: bool = False
-    eps: Slot[float] = EMPTY_SLOT
-    gamma_offset: float = 0.0
-    has_weight: bool = True
-    has_norm_bias: bool = False
-    output_dtype: Slot[DTypeCode] = EMPTY_SLOT
-
-
-@dataclass(frozen=True, slots=True)
-class NarrowParams:
-    axis: int
-    start: int
-    length: int
-
-
-@dataclass(frozen=True, slots=True)
-class PermuteParams:
-    axes: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ReshapeParams:
-    shape: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class VectorSsaParams:
-    terms: tuple[VectorTermBinding, ...]
-    input_ports: tuple[PortName, ...]
-    output_bindings: tuple[tuple[PortName, PortName], ...] = ()
-    independent_rows: int = 0
-    situ: Slot[op_semantics.ActivationScalarSpec] = EMPTY_SLOT
-    native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT
-    compute_dtype: Slot[DTypeCode] = EMPTY_SLOT
-
-
-SsaPrimitiveParams: TypeAlias = (
-    MatmulParams | CollectiveParams | DynamicQuantParams | NormParams
-    | NarrowParams | PermuteParams | ReshapeParams | VectorSsaParams
-)
-
-
-@dataclass(frozen=True, slots=True)
-class InferredTensor:
-    port: PortName
-    dtype: DTypeCode
-    layout: TensorLayout
-    is_view: bool = False
-    requires_materialization: bool = False
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return self.layout.shape
-
-    @property
-    def logical_bytes(self) -> int:
-        return _logical_bytes(self.layout.shape, self.dtype)
-
-
-def _logical_bytes(shape: tuple[int, ...], dtype: DTypeCode) -> int:
-    return math.ceil(math.prod(shape) * dtype_bytes(dtype))
-
-
-def _elem_bits(dtype: DTypeCode) -> int:
-    raw = BITS_PER_BYTE * dtype_bytes(dtype)
-    rounded = int(round(raw))
-    if not math.isclose(raw, float(rounded)) or rounded not in _VALID_ELEMENT_BIT_WIDTHS:
-        raise ModelingError(f"unsupported_affine_element_dtype:{dtype.value}")
-    return rounded
-
-
-def scale_tensor_shape(leading_shape: tuple[int, ...], width: int, *, group: int, pack: int = 1) -> tuple[tuple[int, ...], int]:
-    """Unified 1D/2D/3D scale tensor geometry and per-row scale count."""
-    if width < 0 or group < 0 or pack < 1:
-        raise ModelingError(f"invalid_scale_tensor_geometry:width={width}:group={group}:pack={pack}")
-    groups = max(1, math.ceil(width / max(1, width if group == 0 else group)))
-    if pack > 1:
-        packed_pairs = math.ceil(groups / pack)
-        return (*leading_shape, packed_pairs, pack), packed_pairs * pack
-    return ((*leading_shape, groups), groups) if groups > 1 else (leading_shape, 1)
-
-
-def bit_affine_index_map(layout: TensorLayout, dtype: DTypeCode) -> BitAffineIndexMap:
-    """Project a non-empty strided TensorLayout into bit-addressed affine coordinates."""
-    bits = _elem_bits(dtype)
-    return BitAffineIndexMap(layout.shape, layout.offset * bits, tuple(s * bits for s in layout.strides), bits)
-
-
-def _is_affine_view(value: TensorValue) -> bool:
-    layout = value.layout
-    return bool(value.alias_of) or layout.offset != 0 or not layout.is_contiguous or (bool(layout.storage_shape) and layout.shape != layout.storage_shape)
-
-
-def build_affine_realization(
-    value: TensorValue, port_name: PortName, *, required_dtype: Slot[DTypeCode] = EMPTY_SLOT,
-    accepts_strided: bool = False, required_align_bits: int = BITS_PER_BYTE,
-    shared_temporary: str = "", operand_port: str | None = None,
-) -> AffinePortRealization:
-    """Attach an ``AffinePortRealization`` handing a view operand off to ``legalize_affine_edge``."""
-    src_dtype = value.dtype
-    source_map = Slot.of(bit_affine_index_map(value.layout, src_dtype)) if value.layout.elements > 0 else EMPTY_SLOT
-    raw_operand = str(value.output) if operand_port is None else operand_port
-    return AffinePortRealization(
-        port_name=port_name.value, source=source_map, required_dtype=required_dtype.value_or(src_dtype),
-        required_align_bits=required_align_bits, accepts_strided=accepts_strided, intent="auto",
-        shared_temporary=shared_temporary, operand_port="" if raw_operand == port_name.value else raw_operand,
-    )
-
-
-def _port_contract(name: PortName, dtype: DTypeCode, shape: tuple[int, ...], producer: str = "") -> TensorPortContract:
-    nbytes = _logical_bytes(shape, dtype)
-    return TensorPortContract(name.value, "ND", dtype, shape, shape, nbytes, nbytes, producer_op_id=producer)
-
-
-def _build_vector_semantics(inputs: tuple[TensorValue, ...], params: VectorSsaParams) -> VectorSemantics:
-    if len(inputs) != len(params.input_ports):
-        raise ModelingError("ssa_vector_input_port_arity_mismatch")
-    if not params.terms:
-        raise ModelingError("ssa_vector_requires_terms")
-    in_contracts = tuple((p, _port_contract(p, v.dtype, v.layout.shape, v.producer)) for p, v in zip(params.input_ports, inputs, strict=True))
-    defined = {p.value: (v.layout.shape, v.dtype) for p, v in zip(params.input_ports, inputs, strict=True)}
-    for term in params.terms:
-        defined[term.result] = (term.output_shape, term.output_dtype)
-    bindings = params.output_bindings if params.output_bindings else ((PortName(params.terms[-1].result), _DEFAULT_OUTPUT_PORT),)
-    out_contracts: list[tuple[PortName, TensorPortContract]] = []
-    for ssa_name, out_port in bindings:
-        if ssa_name.value not in defined:
-            raise ModelingError(f"ssa_vector_undefined_output:{ssa_name.value}")
-        out_shape, out_dtype = defined[ssa_name.value]
-        out_contracts.append((ssa_name, _port_contract(out_port, out_dtype, out_shape)))
-    return VectorSemantics(in_contracts, params.terms, tuple(out_contracts), situ=params.situ, independent_rows=params.independent_rows)
-
-
-def _infer_matmul(in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: MatmulParams) -> tuple[InferredTensor, ...]:
-    w0, w1 = spec.weight_shape
-    if len(in_shape) < 1 or w0 < 0 or w1 < 0:
-        raise ModelingError("ssa_matmul_invalid_geometry")
-    n_dim, k_dim = (w0, w1) if spec.transpose_b else (w1, w0)
-    if in_shape[-1] != k_dim:
-        raise ModelingError(f"ssa_matmul_k_dimension_mismatch:{in_shape[-1]}!={k_dim}")
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, spec.output_dtype.value_or(in_dtype), TensorLayout.contiguous((*in_shape[:-1], n_dim))),)
-
-
-def _infer_collective(in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: CollectiveParams) -> tuple[InferredTensor, ...]:
-    if spec.group_size < 1:
-        raise ModelingError(f"ssa_collective_invalid_group_size:{spec.group_size}")
-    if spec.kind == "allreduce":
-        return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, TensorLayout.contiguous(in_shape)),)
-    rank = len(in_shape)
-    if rank < 1 or not -rank <= spec.dim < rank:
-        raise ModelingError(f"ssa_collective_invalid_dim:{spec.dim}:rank={rank}")
-    axis_idx = spec.dim % rank
-    extent = in_shape[axis_idx]
-    if spec.kind == "reduce_scatter" and extent % spec.group_size != 0:
-        raise ModelingError(f"ssa_reduce_scatter_indivisible:extent={extent}:group={spec.group_size}")
-    new_extent = extent * spec.group_size if spec.kind == "allgather" else extent // spec.group_size
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, TensorLayout.contiguous((*in_shape[:axis_idx], new_extent, *in_shape[axis_idx + 1:]))),)
-
-
-def _infer_quant(in_shape: tuple[int, ...], spec: DynamicQuantParams) -> tuple[InferredTensor, ...]:
-    if len(in_shape) < 1:
-        raise ModelingError("ssa_dynamic_quant_requires_at_least_1d_input")
-    scale_shape, _ = scale_tensor_shape(in_shape[:-1], in_shape[-1], group=spec.group, pack=spec.pack)
-    return (
-        InferredTensor(_PAYLOAD_PORT, spec.payload_dtype, TensorLayout.contiguous(in_shape)),
-        InferredTensor(_SCALES_PORT, spec.scale_dtype, TensorLayout.contiguous(scale_shape)),
-    )
-
-
-def _infer_norm(inputs: tuple[TensorValue, ...], in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: NormParams) -> tuple[InferredTensor, ...]:
-    if spec.kind in {"add_rmsnorm", "add_rmsnorm_bias"} and not spec.has_residual:
-        raise ModelingError(f"ssa_norm_residual_required:{spec.kind}")
-    normed = InferredTensor(_DEFAULT_OUTPUT_PORT, spec.output_dtype.value_or(in_dtype), TensorLayout.contiguous(in_shape))
-    if not spec.has_residual:
-        return (normed,)
-    if len(inputs) < 2 or inputs[1].layout.shape != in_shape:
-        raise ModelingError(f"ssa_norm_residual_shape_mismatch:{inputs[1].layout.shape if len(inputs) >= 2 else None}!={in_shape}")
-    return (normed, InferredTensor(_RESIDUAL_PORT, inputs[1].dtype, TensorLayout.contiguous(in_shape)))
-
-
-def _infer_narrow(primary: TensorValue, in_dtype: DTypeCode, spec: NarrowParams) -> tuple[InferredTensor, ...]:
-    shape, rank = primary.layout.shape, len(primary.layout.shape)
-    if rank < 1 or not -rank <= spec.axis < rank:
-        raise ModelingError(f"ssa_narrow_invalid_axis:{spec.axis}:rank={rank}")
-    axis_idx = spec.axis % rank
-    if spec.start < 0 or spec.length < 0 or spec.start + spec.length > shape[axis_idx]:
-        raise ModelingError(f"ssa_narrow_out_of_bounds:axis={axis_idx}:start={spec.start}:length={spec.length}:extent={shape[axis_idx]}")
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, primary.layout.narrow(axis_idx, spec.start, spec.length), is_view=True),)
-
-
-def _infer_permute(primary: TensorValue, in_dtype: DTypeCode, spec: PermuteParams) -> tuple[InferredTensor, ...]:
-    rank = len(primary.layout.shape)
-    if len(spec.axes) != rank or any(not -rank <= ax < rank for ax in spec.axes):
-        raise ModelingError(f"ssa_permute_invalid_axes:{spec.axes}:rank={rank}")
-    normalized = tuple(ax % rank for ax in spec.axes)
-    if len(set(normalized)) != rank:
-        raise ModelingError(f"ssa_permute_duplicate_axis:{spec.axes}")
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, primary.layout.permute(normalized), is_view=True),)
-
-
-def _infer_reshape(primary: TensorValue, in_dtype: DTypeCode, spec: ReshapeParams) -> tuple[InferredTensor, ...]:
-    if any(type(dim) is not int or dim < 0 for dim in spec.shape) or math.prod(spec.shape) != primary.layout.elements:
-        raise ModelingError(f"ssa_reshape_invalid_shape:{primary.layout.shape}->{spec.shape}")
-    view = primary.layout.reshape_view(spec.shape)
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, view.value, is_view=True),) if view.found else (
-        InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, TensorLayout.contiguous(spec.shape), requires_materialization=True),
-    )
-
-
-def _infer_vector(inputs: tuple[TensorValue, ...], spec: VectorSsaParams) -> tuple[InferredTensor, ...]:
-    return tuple(InferredTensor(PortName(c.port_name), DTypeCode(c.dtype), TensorLayout.contiguous(c.logical_shape)) for _, c in _build_vector_semantics(inputs, spec).outputs)
-
-
-def infer_outputs(inputs: tuple[TensorValue, ...], params: SsaPrimitiveParams) -> tuple[InferredTensor, ...]:
-    """Pure shape, dtype, scale, and layout transfer rules for the 6 core SSA primitives."""
-    if not inputs:
-        raise ModelingError("ssa_infer_outputs_requires_input")
-    primary = inputs[0]
-    in_shape, in_dtype = primary.layout.shape, primary.dtype
-    match params:
-        case MatmulParams() as spec:
-            return _infer_matmul(in_shape, in_dtype, spec)
-        case CollectiveParams() as spec:
-            return _infer_collective(in_shape, in_dtype, spec)
-        case DynamicQuantParams() as spec:
-            return _infer_quant(in_shape, spec)
-        case NormParams() as spec:
-            return _infer_norm(inputs, in_shape, in_dtype, spec)
-        case NarrowParams() as spec:
-            return _infer_narrow(primary, in_dtype, spec)
-        case PermuteParams() as spec:
-            return _infer_permute(primary, in_dtype, spec)
-        case ReshapeParams() as spec:
-            return _infer_reshape(primary, in_dtype, spec)
-        case VectorSsaParams() as spec:
-            return _infer_vector(inputs, spec)
-
-
-@dataclass(frozen=True, slots=True)
-class _EmittedRecord:
-    node: LogicalOpNode
-    params: Slot[SsaPrimitiveParams]
-    inputs: tuple[tuple[PortName, TensorValue], ...]
-    outputs: tuple[TensorValue, ...]
-    realizations: tuple[AffinePortRealization, ...]
-    recipe: str
-    stream: str = ""
-    capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT
-
-
-def _tensor_geometry(port: PortName, value: TensorValue) -> op_domain_contracts.TensorGeometry:
-    lay = value.layout
-    decl = op_domain_contracts.TensorLayoutDeclaration(Slot.of(lay.shape), lay.strides, Slot.of(lay.storage_shape) if lay.storage_shape else EMPTY_SLOT, offset=lay.offset)
-    return op_domain_contracts.TensorGeometry(
-        port, Slot.of(value.dtype), Slot.of(lay.shape), Slot.of(decl),
-        producer=Slot.of(NodeId(value.producer)) if value.producer else EMPTY_SLOT, producer_port=Slot.of(PortName(str(value.output))),
-    )
 
 
 class LogicalGraphBuilder:
@@ -411,12 +140,13 @@ class LogicalGraphBuilder:
         return NodeId(full), (recipe if recipe else stem)
 
     def _emit_node(
-        self, *, op_id: NodeId, recipe: str, semantic_kind: OpFamilyId, quant_role: op_enums.QuantRole,
+        self, *, op_id: NodeId, semantic_kind: OpFamilyId, quant_role: op_enums.QuantRole,
         named_inputs: tuple[tuple[PortName, TensorValue], ...], inferred: tuple[InferredTensor, ...],
-        params: Slot[SsaPrimitiveParams], semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT,
+        params: Slot[SsaPrimitiveParams], recipe: str = "", semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT,
         logical_attrs: op_domain_contracts.LogicalOpAttributes = op_domain_contracts.EMPTY_LOGICAL_OP_ATTRIBUTES,
         accepts_strided: bool = False, explicit_realizations: tuple[AffinePortRealization, ...] = (),
         shared_temporaries: Mapping[PortName, str] | None = None,
+        extra_deps: Sequence[NodeId] = (),
         stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
     ) -> tuple[TensorValue, ...]:
         explicit_ports = {item.port_name for item in explicit_realizations}
@@ -446,6 +176,9 @@ class LogicalGraphBuilder:
                 input_producers.append((index, val.producer, str(val.output)))
             if _is_affine_view(val):
                 source_views.append(_tensor_geometry(port_name, val))
+        for dep in extra_deps:
+            if dep.value and dep.value not in data_deps:
+                data_deps.append(dep.value)
         logical_outputs = tuple(TensorSpec(o.port.value, o.shape, o.dtype, o.logical_bytes) for o in inferred)
         attrs = replace(logical_attrs, source_views=(*logical_attrs.source_views, *source_views)) if source_views else logical_attrs
         node = LogicalOpNode(op_id.value, op_enums.parse_kernel_family(semantic_kind.value), self._layer_idx, self._role, tuple(logical_inputs), logical_outputs, tuple(data_deps), (), quant_role, semantics=semantics, input_producers=tuple(input_producers), logical_attrs=attrs)
@@ -456,40 +189,470 @@ class LogicalGraphBuilder:
 
     def input(
         self, name: str, shape: Sequence[int], dtype: DTypeCode, *, producer: NodeId | None = None,
-        port: PortName = _DEFAULT_OUTPUT_PORT, layout_kind: Literal["strided", "nz", "fractal", "ND", "TND", "PA_NZ"] = "ND",
+        port: PortName = _DEFAULT_OUTPUT_PORT, layout: TensorLayout | None = None,
+        layout_kind: Literal["strided", "nz", "fractal", "ND", "TND", "PA_NZ"] = "ND",
         binding: Literal["static", "symbolic", "event", "external"] = "external",
     ) -> TensorValue:
         dims = tuple(shape)
         if any(type(d) is not int or d < 0 for d in dims):
             raise ModelingError(f"ssa_input_invalid_shape:{name}:{dims}")
+        eff_layout = TensorLayout.contiguous(dims) if layout is None else _validate_storage_layout(layout, dims, tag=f"ssa_input:{name}")
         eff_binding: Literal["static", "symbolic", "event", "external"] = "static" if producer is not None and binding == "external" else binding
-        return TensorValue(producer.value if producer is not None else "", dtype, TensorLayout.contiguous(dims), port.value, layout_kind=layout_kind, binding=eff_binding, binding_name=name if eff_binding != "static" else "")
+        return TensorValue(producer.value if producer is not None else "", dtype, eff_layout, port.value, layout_kind=layout_kind, binding=eff_binding, binding_name=name if eff_binding != "static" else "")
 
     def matmul(
         self, x: TensorValue, *, weight_shape: tuple[int, int], transpose_b: bool = True,
         output_dtype: Slot[DTypeCode] = EMPTY_SLOT, weight_dtype: Slot[DTypeCode] = EMPTY_SLOT,
         compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, accum_dtype: DTypeCode = DTypeCode.FP32,
-        has_bias: bool = False, name: str = "", recipe: str = "", accepts_strided: bool = False, shared_temporary: str = "",
+        has_bias: bool = False, semantic_n: Slot[int] = EMPTY_SLOT, tile_alignment: int = 1,
+        name: str = "", recipe: str = "", accepts_strided: bool = False, shared_temporary: str = "",
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
     ) -> TensorValue:
-        params = MatmulParams(weight_shape, transpose_b, output_dtype, weight_dtype, compute_dtype, accum_dtype, has_bias)
+        params = MatmulParams(weight_shape, transpose_b, output_dtype, weight_dtype, compute_dtype, accum_dtype, has_bias, semantic_n, tile_alignment)
         inferred = infer_outputs((x,), params)
         op_id, resolved_recipe = self._next_op_id(name, "matmul", recipe)
         in_dtype, w_dtype = x.dtype, weight_dtype.value_or(x.dtype)
         m_dim = math.prod(x.layout.shape[:-1]) if len(x.layout.shape) > 1 else 1
         semantics = op_semantics.LinearSemantics(transpose_b=transpose_b, has_bias=has_bias, accum_dtype=accum_dtype, act_quant=op_semantics.QuantPlaneSpec("unquantized", in_dtype), weight_quant=op_semantics.QuantPlaneSpec("unquantized", w_dtype), output_quant=op_semantics.QuantPlaneSpec("unquantized", inferred[0].dtype))
         attrs = op_domain_contracts.LogicalOpAttributes(matrix_geometry=Slot.of(op_domain_contracts.LogicalMatrixGeometry(m_dim, inferred[0].shape[-1], x.layout.shape[-1])), transpose_b=Slot.of(transpose_b), weight_dtype=Slot.of(w_dtype))
-        return self._emit_node(op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId("gemm"), quant_role="linear", named_inputs=((PortName("x"), x),), inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics), logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries={PortName("x"): shared_temporary} if shared_temporary else None)[0]
+        return self._emit_node(op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId("gemm"), quant_role="linear", named_inputs=((PortName("x"), x),), inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics), logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries={PortName("x"): shared_temporary} if shared_temporary else None, stream=stream, capture=capture)[0]
+
+    def grouped_matmul(
+        self, x: TensorValue, *, weight_shape: tuple[int, int, int], group_rows: Sequence[int] = (),
+        transpose_b: bool = False, capacity_rows: Slot[int] = EMPTY_SLOT,
+        weight_storage_shape: Slot[tuple[int, ...]] = EMPTY_SLOT, weight_layout: op_enums.TensorLayout = "NZ",
+        group_list_encoding: Literal["none", "cumsum", "count", "key_value"] = "count",
+        output_dtype: Slot[DTypeCode] = EMPTY_SLOT, weight_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, accum_dtype: DTypeCode = DTypeCode.FP32,
+        has_bias: bool = False, epilogue: Slot[op_domain_contracts.MatrixEpilogueContract] = EMPTY_SLOT,
+        mx_quant: Slot[leaf_specs.MxQuantEpilogueParams] = EMPTY_SLOT, tile_alignment: int = 1,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, shared_temporary: str = "",
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue:
+        groups = tuple(group_rows)
+        params = GroupedMatmulParams(
+            weight_shape, groups, transpose_b, capacity_rows, weight_storage_shape, weight_layout,
+            group_list_encoding, output_dtype, weight_dtype, compute_dtype, accum_dtype,
+            has_bias, epilogue, mx_quant, tile_alignment,
+        )
+        inferred = infer_outputs((x,), params)
+        op_id, resolved_recipe = self._next_op_id(name, "grouped_matmul", recipe)
+        in_dtype, w_dtype = x.dtype, weight_dtype.value_or(x.dtype)
+        m_dim = math.prod(x.layout.shape[:-1]) if len(x.layout.shape) > 1 else 1
+        semantics = op_semantics.LinearSemantics(
+            transpose_b=transpose_b, has_bias=has_bias, accum_dtype=accum_dtype,
+            group_mode="grouped", group_list_encoding=group_list_encoding,
+            act_quant=op_semantics.QuantPlaneSpec("unquantized", in_dtype),
+            weight_quant=op_semantics.QuantPlaneSpec("unquantized", w_dtype),
+            output_quant=op_semantics.QuantPlaneSpec("unquantized", inferred[0].dtype),
+        )
+        attrs = op_domain_contracts.LogicalOpAttributes(
+            matrix_geometry=Slot.of(op_domain_contracts.LogicalMatrixGeometry(m_dim, inferred[0].shape[-1], x.layout.shape[-1], group_rows=groups)),
+            transpose_b=Slot.of(transpose_b), weight_dtype=Slot.of(w_dtype), group_list_type=Slot.of(group_list_encoding),
+        )
+        named_inputs = ((PortName("x"), x), *tuple(extra_inputs))
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId("grouped_gemm"), quant_role="grouped_gemm",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics),
+            logical_attrs=attrs, accepts_strided=accepts_strided,
+            shared_temporaries={PortName("x"): shared_temporary} if shared_temporary else None, stream=stream, capture=capture,
+        )[0]
+
+    def split_matrix(
+        self, x: TensorValue, *, weight_shape: tuple[int, int] | tuple[int, int, int],
+        axis: Literal["row", "col"], cut: int,
+        group_rows_parts: tuple[tuple[int, ...], tuple[int, ...]] = ((), ()),
+        transpose_b: bool = True, tile_alignment: int = _DEFAULT_MATRIX_SPLIT_ALIGNMENT,
+        output_dtype: Slot[DTypeCode] = EMPTY_SLOT, weight_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, accum_dtype: DTypeCode = DTypeCode.FP32,
+        has_bias: bool = False, name: str = "", overlap_suffix: str = "_overlap", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, TensorValue]:
+        if type(cut) is not int or cut <= 0:
+            raise ModelingError(f"ssa_split_matrix_invalid_cut:{cut}")
+        base_name = name if name else f"split_matrix_{self._counter}"
+        second_name = f"{base_name}{overlap_suffix}"
+        def _gmm(inp: TensorValue, ws: tuple[int, int, int], groups: tuple[int, ...], op_name: str) -> TensorValue:
+            return self.grouped_matmul(
+                inp, weight_shape=ws, group_rows=groups, transpose_b=transpose_b, output_dtype=output_dtype,
+                weight_dtype=weight_dtype, compute_dtype=compute_dtype, accum_dtype=accum_dtype,
+                has_bias=has_bias, tile_alignment=tile_alignment, name=op_name, recipe=recipe,
+                accepts_strided=accepts_strided, stream=stream, capture=capture,
+            )
+
+        def _mm(inp: TensorValue, ws: tuple[int, int], op_name: str) -> TensorValue:
+            return self.matmul(
+                inp, weight_shape=ws, transpose_b=transpose_b, output_dtype=output_dtype,
+                weight_dtype=weight_dtype, compute_dtype=compute_dtype, accum_dtype=accum_dtype,
+                has_bias=has_bias, tile_alignment=tile_alignment, name=op_name, recipe=recipe,
+                accepts_strided=accepts_strided, stream=stream, capture=capture,
+            )
+
+        if axis == "row":
+            if len(x.layout.shape) < 2 or cut >= x.layout.shape[0]:
+                raise ModelingError(f"ssa_split_matrix_row_cut_oob:cut={cut}:rows={x.layout.shape[0] if x.layout.shape else 0}")
+            x0, x1 = self.narrow(x, axis=0, start=0, length=cut), self.narrow(x, axis=0, start=cut, length=x.layout.shape[0] - cut)
+            if len(weight_shape) == 3:
+                g0, g1 = group_rows_parts
+                return _gmm(x0, weight_shape, g0, base_name), _gmm(x1, weight_shape, g1, second_name)
+            return _mm(x0, weight_shape, base_name), _mm(x1, weight_shape, second_name)
+        if len(weight_shape) == 3:
+            e_dim, w1, w2 = weight_shape
+            n_dim, k_dim = (w1, w2) if transpose_b else (w2, w1)
+            if cut >= n_dim:
+                raise ModelingError(f"ssa_split_matrix_col_cut_oob:cut={cut}:n={n_dim}")
+            rem = n_dim - cut
+            ws0: tuple[int, int, int] = (e_dim, cut, k_dim) if transpose_b else (e_dim, k_dim, cut)
+            ws1: tuple[int, int, int] = (e_dim, rem, k_dim) if transpose_b else (e_dim, k_dim, rem)
+            g0, g1 = group_rows_parts
+            return _gmm(x, ws0, g0, base_name), _gmm(x, ws1, g1, second_name)
+        w0, w1 = weight_shape
+        n_dim, k_dim = (w0, w1) if transpose_b else (w1, w0)
+        if cut >= n_dim:
+            raise ModelingError(f"ssa_split_matrix_col_cut_oob:cut={cut}:n={n_dim}")
+        rem = n_dim - cut
+        m_ws0: tuple[int, int] = (cut, k_dim) if transpose_b else (k_dim, cut)
+        m_ws1: tuple[int, int] = (rem, k_dim) if transpose_b else (k_dim, rem)
+        return _mm(x, m_ws0, base_name), _mm(x, m_ws1, second_name)
 
     def collective(
         self, x: TensorValue, *, kind: SsaCollectiveKind, axis: MeshAxisName, group_size: int, dim: int = 0,
-        ordered_group_ranks: tuple[int, ...] = (), name: str = "", recipe: str = "", accepts_strided: bool = False, shared_temporary: str = "",
+        ordered_group_ranks: tuple[int, ...] = (), received_extent: Slot[int] = EMPTY_SLOT,
+        padded_extent: Slot[int] = EMPTY_SLOT, output_layout: Slot[TensorLayout] = EMPTY_SLOT,
+        sharding_spec: Slot[SsaShardingFactor] = EMPTY_SLOT, name: str = "", recipe: str = "",
+        accepts_strided: bool = False, shared_temporary: str = "",
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
     ) -> TensorValue:
-        params = CollectiveParams(kind, axis, group_size, dim, ordered_group_ranks)
+        params = CollectiveParams(kind, axis, group_size, dim, ordered_group_ranks, received_extent, padded_extent, output_layout, sharding_spec)
         inferred = infer_outputs((x,), params)
         op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
         semantics = op_semantics.CollectiveSemantics(collective_kind=kind, comm_domain=axis, ordered_group_ranks=ordered_group_ranks)
         attrs = op_domain_contracts.LogicalOpAttributes(group_axis=Slot.of(AxisName(axis)), world_size=Slot.of(group_size), dim=Slot.of(dim), comm_dtype=Slot.of(inferred[0].dtype))
-        return self._emit_node(op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId(kind), quant_role="collective", named_inputs=((PortName("x"), x),), inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics), logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries={PortName("x"): shared_temporary} if shared_temporary else None)[0]
+        return self._emit_node(op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId(kind), quant_role="collective", named_inputs=((PortName("x"), x),), inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics), logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries={PortName("x"): shared_temporary} if shared_temporary else None, stream=stream, capture=capture)[0]
+
+    @overload
+    def attention(
+        self, query: TensorValue, key: TensorValue | None = None, value: TensorValue | None = None, *,
+        kind: SsaAttentionKind = "attention", v_head_dim: int = 0, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        return_lse: Literal[False] = False, kv_layout: op_enums.TensorLayout = "ND",
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, attention_spec: Slot[leaf_specs.AttentionKernelSpec] = EMPTY_SLOT,
+        attention_contract: Slot[op_execution_contracts.NativeAttentionContract] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.AttentionSemantics] = EMPTY_SLOT,
+        global_kv_rows: Slot[int] = EMPTY_SLOT, physical_query_rows: Slot[int] = EMPTY_SLOT,
+        physical_heads: Slot[int] = EMPTY_SLOT, physical_kv_rows: Slot[int] = EMPTY_SLOT,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue: ...
+
+    @overload
+    def attention(
+        self, query: TensorValue, key: TensorValue | None = None, value: TensorValue | None = None, *,
+        kind: SsaAttentionKind = "attention", v_head_dim: int = 0, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        return_lse: Literal[True], kv_layout: op_enums.TensorLayout = "ND",
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, attention_spec: Slot[leaf_specs.AttentionKernelSpec] = EMPTY_SLOT,
+        attention_contract: Slot[op_execution_contracts.NativeAttentionContract] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.AttentionSemantics] = EMPTY_SLOT,
+        global_kv_rows: Slot[int] = EMPTY_SLOT, physical_query_rows: Slot[int] = EMPTY_SLOT,
+        physical_heads: Slot[int] = EMPTY_SLOT, physical_kv_rows: Slot[int] = EMPTY_SLOT,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, TensorValue]: ...
+
+    @overload
+    def attention(
+        self, query: TensorValue, key: TensorValue | None = None, value: TensorValue | None = None, *,
+        kind: SsaAttentionKind = "attention", v_head_dim: int = 0, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        return_lse: bool, kv_layout: op_enums.TensorLayout = "ND",
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, attention_spec: Slot[leaf_specs.AttentionKernelSpec] = EMPTY_SLOT,
+        attention_contract: Slot[op_execution_contracts.NativeAttentionContract] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.AttentionSemantics] = EMPTY_SLOT,
+        global_kv_rows: Slot[int] = EMPTY_SLOT, physical_query_rows: Slot[int] = EMPTY_SLOT,
+        physical_heads: Slot[int] = EMPTY_SLOT, physical_kv_rows: Slot[int] = EMPTY_SLOT,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue | tuple[TensorValue, TensorValue]: ...
+
+    def attention(
+        self, query: TensorValue, key: TensorValue | None = None, value: TensorValue | None = None, *,
+        kind: SsaAttentionKind = "attention", v_head_dim: int = 0, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        return_lse: bool = False, kv_layout: op_enums.TensorLayout = "ND",
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, attention_spec: Slot[leaf_specs.AttentionKernelSpec] = EMPTY_SLOT,
+        attention_contract: Slot[op_execution_contracts.NativeAttentionContract] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.AttentionSemantics] = EMPTY_SLOT,
+        global_kv_rows: Slot[int] = EMPTY_SLOT, physical_query_rows: Slot[int] = EMPTY_SLOT,
+        physical_heads: Slot[int] = EMPTY_SLOT, physical_kv_rows: Slot[int] = EMPTY_SLOT,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue | tuple[TensorValue, TensorValue]:
+        params = AttentionParams(
+            kind, v_head_dim, output_dtype, return_lse, kv_layout, output_layout,
+            attention_spec, attention_contract, semantics, global_kv_rows,
+            physical_query_rows, physical_heads, physical_kv_rows,
+        )
+        pos_inputs: list[TensorValue] = [query]
+        named_inputs: list[tuple[PortName, TensorValue]] = [(PortName("q"), query)]
+        if key is not None:
+            pos_inputs.append(key)
+            named_inputs.append((PortName("k"), key))
+        if value is not None:
+            pos_inputs.append(value)
+            named_inputs.append((PortName("v"), value))
+        named_inputs.extend(extra_inputs)
+        inferred = infer_outputs(tuple(pos_inputs), params)
+        op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
+        attn_geom = (
+            attention_contract.value.geometry
+            if attention_contract.present
+            else attention_spec.value if attention_spec.present else None
+        )
+        q_heads = (
+            attn_geom.num_q_heads if attn_geom is not None and attn_geom.num_q_heads > 0
+            else semantics.value.q_heads_local if semantics.present
+            else query.layout.shape[-2] if len(query.layout.shape) >= 3 else 0
+        )
+        h_dim = (
+            attn_geom.head_dim if attn_geom is not None and attn_geom.head_dim > 0
+            else query.layout.shape[-1] if query.layout.shape else 0
+        )
+        attrs = op_domain_contracts.LogicalOpAttributes(
+            num_tokens=Slot.of(query.layout.shape[0]),
+            local_q_heads=Slot.of(q_heads) if q_heads > 0 else EMPTY_SLOT,
+            head_dim=Slot.of(h_dim) if h_dim > 0 else EMPTY_SLOT,
+            native_kind=Slot.of(attention_contract.value.abi) if attention_contract.present else EMPTY_SLOT,
+        )
+        sem_slot: Slot[OpAlgebraicSemantics] = Slot.of(semantics.value) if semantics.present else EMPTY_SLOT
+        outputs = self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId(kind), quant_role="attention",
+            named_inputs=tuple(named_inputs), inferred=inferred, params=Slot.of(params), semantics=sem_slot,
+            logical_attrs=attrs, accepts_strided=accepts_strided, stream=stream, capture=capture,
+        )
+        return (outputs[0], outputs[1]) if return_lse else outputs[0]
+
+    @overload
+    def sparse_indexer(
+        self, query: TensorValue, key: TensorValue | None = None, *, kind: SsaIndexerKind = "indexer",
+        spec: leaf_specs.SparseIndexerKernelSpec, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, return_values: Literal[False] = False,
+        values_dtype: DTypeCode = DTypeCode.FP32, semantics: Slot[op_semantics.SparseIndexerSemantics] = EMPTY_SLOT,
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT, msa_head_major: bool = False,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue: ...
+
+    @overload
+    def sparse_indexer(
+        self, query: TensorValue, key: TensorValue | None = None, *, kind: SsaIndexerKind = "indexer",
+        spec: leaf_specs.SparseIndexerKernelSpec, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, return_values: Literal[True],
+        values_dtype: DTypeCode = DTypeCode.FP32, semantics: Slot[op_semantics.SparseIndexerSemantics] = EMPTY_SLOT,
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT, msa_head_major: bool = False,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, TensorValue]: ...
+
+    @overload
+    def sparse_indexer(
+        self, query: TensorValue, key: TensorValue | None = None, *, kind: SsaIndexerKind = "indexer",
+        spec: leaf_specs.SparseIndexerKernelSpec, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, return_values: bool,
+        values_dtype: DTypeCode = DTypeCode.FP32, semantics: Slot[op_semantics.SparseIndexerSemantics] = EMPTY_SLOT,
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT, msa_head_major: bool = False,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue | tuple[TensorValue, TensorValue]: ...
+
+    def sparse_indexer(
+        self, query: TensorValue, key: TensorValue | None = None, *, kind: SsaIndexerKind = "indexer",
+        spec: leaf_specs.SparseIndexerKernelSpec, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, return_values: bool = False,
+        values_dtype: DTypeCode = DTypeCode.FP32, semantics: Slot[op_semantics.SparseIndexerSemantics] = EMPTY_SLOT,
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT, msa_head_major: bool = False,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue | tuple[TensorValue, TensorValue]:
+        params = SparseIndexerParams(kind, spec, output_dtype, output_layout, return_values, values_dtype, semantics, native_call, msa_head_major)
+        named_inputs: list[tuple[PortName, TensorValue]] = [(PortName("q"), query)]
+        pos_inputs: list[TensorValue] = [query]
+        if key is not None:
+            named_inputs.append((PortName("k"), key))
+            pos_inputs.append(key)
+        named_inputs.extend(extra_inputs)
+        inferred = infer_outputs(tuple(pos_inputs), params)
+        op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
+        sem = semantics.value if semantics.present else op_semantics.SparseIndexerSemantics(
+            "quant_lightning_int8" if spec.query_dtype == DTypeCode.INT8 else "lightning_fp16",
+            spec.index_heads, spec.index_dim, spec.topk_items,
+            spec.manager_block_size or spec.page_size or max(1, spec.block_size),
+            self._layer_idx, _FP32_VARIANCE_TREE,
+        )
+        nat_kind = Slot.of(SymbolName(native_call.value.native_kinds[0])) if native_call.present and native_call.value.native_kinds else EMPTY_SLOT
+        attrs = op_domain_contracts.LogicalOpAttributes(native_kind=nat_kind, head_dim=Slot.of(spec.index_dim), top_k=Slot.of(spec.topk_items))
+        outputs = self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId(kind), quant_role="indexer",
+            named_inputs=tuple(named_inputs), inferred=inferred, params=Slot.of(params), semantics=Slot.of(sem),
+            logical_attrs=attrs, accepts_strided=accepts_strided, stream=stream, capture=capture,
+        )
+        return (outputs[0], outputs[1]) if return_values else outputs[0]
+
+    def attention_metadata(
+        self, inputs: Mapping[PortName, TensorValue] | Sequence[tuple[PortName, TensorValue]] = (), *,
+        metadata_call: op_domain_contracts.NativeCallDeclaration, heads: int, head_dim: int,
+        sel_topk: int = 0, sequences: Sequence[op_contracts.SequenceLengthPair] = (),
+        schedule: Slot[op_enums.MetadataSchedule] = EMPTY_SLOT, region_csa: bool = False,
+        batch_query_grid: bool = False, extra_deps: Sequence[NodeId] = (),
+        name: str = "", recipe: str = "", stream: str = "",
+        capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, ...]:
+        named_inputs = tuple(inputs.items()) if isinstance(inputs, Mapping) else tuple(inputs)
+        params = AttentionMetadataParams(metadata_call, heads, head_dim, sel_topk, tuple(sequences), schedule, region_csa, batch_query_grid)
+        inferred = infer_outputs(tuple(v for _, v in named_inputs), params)
+        op_id, resolved_recipe = self._next_op_id(name, "attention_metadata", recipe)
+        nat_sym = (
+            Slot.of(SymbolName(metadata_call.abi_id.value)) if metadata_call.abi_id.present and metadata_call.abi_id.value
+            else Slot.of(SymbolName(metadata_call.native_kinds[0])) if metadata_call.native_kinds
+            else EMPTY_SLOT
+        )
+        attrs = op_domain_contracts.LogicalOpAttributes(native_kind=nat_sym, head_dim=Slot.of(head_dim), local_q_heads=Slot.of(heads))
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId("attention_metadata"), quant_role="attention_metadata",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), logical_attrs=attrs,
+            extra_deps=extra_deps, stream=stream, capture=capture,
+        )
+
+    def cache_store(
+        self, x: TensorValue, *, kind: SsaCacheStoreKind = "cache_store",
+        cache_format: Slot[op_contracts.CacheRepresentation] = EMPTY_SLOT,
+        cache_kind: Slot[op_enums.CacheKind] = EMPTY_SLOT, direct_cache_write: bool = False,
+        kv_plane_count: Slot[int] = EMPTY_SLOT, kv_layout: op_enums.TensorLayout = "ND",
+        output_dtype: Slot[DTypeCode] = EMPTY_SLOT, row_bytes: Slot[int] = EMPTY_SLOT,
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> TensorValue:
+        params = CacheStoreParams(kind, cache_format, cache_kind, direct_cache_write, kv_plane_count, kv_layout, output_dtype, row_bytes)
+        inferred = infer_outputs((x,), params)
+        op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
+        attrs = op_domain_contracts.LogicalOpAttributes(cache_kind=cache_kind, kv_plane_count=kv_plane_count)
+        named_inputs = ((PortName("x"), x), *tuple(extra_inputs))
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId(kind), quant_role="cache_store",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), logical_attrs=attrs,
+            accepts_strided=accepts_strided, stream=stream, capture=capture,
+        )[0]
+
+    def moe_transport(
+        self, x: TensorValue, *, kind: SsaMoeTransportKind, axis: MeshAxisName = "ep", world_size: int = 1,
+        stage: Literal["dispatch", "combine", "fused_dispatch_ffn_combine"] = "dispatch",
+        output_rows: Slot[int] = EMPTY_SLOT, capacity_rows: Slot[int] = EMPTY_SLOT,
+        output_dtype: Slot[DTypeCode] = EMPTY_SLOT, output_layout: Slot[TensorLayout] = EMPTY_SLOT,
+        family: Slot[OpFamilyId] = EMPTY_SLOT, dispatch_spec: Slot[leaf_specs.MoeDispatchKernelSpec] = EMPTY_SLOT,
+        megamoe_geometry: Slot[op_contracts.FusedExpertTransportGeometry] = EMPTY_SLOT,
+        routing: Slot[leaf_linkage.RoutingRealizationContract] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.MoeRoutingSemantics | op_semantics.CollectiveSemantics] = EMPTY_SLOT,
+        extra_outputs: Sequence[op_domain_contracts.TensorGeometry] = (),
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), ungated: bool = False,
+        mode_one: bool = False, name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, ...]:
+        params = MoeTransportParams(
+            kind, axis, world_size, stage, output_rows, capacity_rows, output_dtype, output_layout,
+            family, dispatch_spec, megamoe_geometry, routing, semantics, tuple(extra_outputs), ungated, mode_one,
+        )
+        inferred = infer_outputs((x,), params)
+        op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
+        eff_family = family.value if family.present else OpFamilyId("grouped_gemm" if kind == "megamoe" else kind)
+        sem_slot: Slot[OpAlgebraicSemantics] = Slot.of(semantics.value) if semantics.present else EMPTY_SLOT
+        attrs = op_domain_contracts.LogicalOpAttributes(
+            group_axis=Slot.of(AxisName(axis)) if world_size > 1 else EMPTY_SLOT,
+            world_size=Slot.of(world_size) if world_size > 1 else EMPTY_SLOT,
+            comm_dtype=Slot.of(inferred[0].dtype),
+        )
+        named_inputs = ((PortName("x"), x), *tuple(extra_inputs))
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=eff_family, quant_role="moe_transport",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=sem_slot,
+            logical_attrs=attrs, accepts_strided=accepts_strided, stream=stream, capture=capture,
+        )
+
+    def moe_routing(
+        self, x: TensorValue, *, kind: SsaMoeRoutingKind = "routing",
+        output_dtype: Slot[DTypeCode] = EMPTY_SLOT, output_width: Slot[int] = EMPTY_SLOT,
+        single_block_launch: Slot[bool] = EMPTY_SLOT, routing_spec: Slot[leaf_specs.MoeRoutingKernelSpec] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.MoeRoutingSemantics] = EMPTY_SLOT,
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT,
+        extra_outputs: Sequence[op_domain_contracts.TensorGeometry] = (),
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, ...]:
+        params = MoeRoutingParams(kind, output_dtype, output_width, single_block_launch, routing_spec, semantics, native_call, tuple(extra_outputs))
+        inferred = infer_outputs((x,), params)
+        op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
+        sem_slot: Slot[OpAlgebraicSemantics] = Slot.of(semantics.value) if semantics.present else EMPTY_SLOT
+        nat_kind = Slot.of(SymbolName(native_call.value.native_kinds[0])) if native_call.present and native_call.value.native_kinds else EMPTY_SLOT
+        attrs = op_domain_contracts.LogicalOpAttributes(native_kind=nat_kind)
+        named_inputs = ((PortName("x"), x), *tuple(extra_inputs))
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=OpFamilyId(kind), quant_role="routing",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=sem_slot,
+            logical_attrs=attrs, accepts_strided=accepts_strided, stream=stream, capture=capture,
+        )
+
+    def recurrent(
+        self, x: TensorValue, *, kind: SsaRecurrentKind = "recurrent_scan",
+        recurrent_spec: Slot[leaf_specs.RecurrentKernelSpec] = EMPTY_SLOT,
+        semantics: Slot[op_semantics.RecurrentSemantics] = EMPTY_SLOT,
+        output_dtype: Slot[DTypeCode] = EMPTY_SLOT, output_layout: Slot[TensorLayout] = EMPTY_SLOT,
+        output_ports: Sequence[PortName] = (), family: Slot[OpFamilyId] = EMPTY_SLOT,
+        extra_outputs: Sequence[op_domain_contracts.TensorGeometry] = (),
+        extra_inputs: Sequence[tuple[PortName, TensorValue]] = (),
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT,
+        name: str = "", recipe: str = "", accepts_strided: bool = False,
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, ...]:
+        params = RecurrentParams(
+            kind, recurrent_spec, semantics, output_dtype, output_layout,
+            tuple(output_ports), family, tuple(extra_outputs), native_call,
+        )
+        inferred = infer_outputs((x,), params)
+        op_id, resolved_recipe = self._next_op_id(name, kind, recipe)
+        eff_family = family.value if family.present else OpFamilyId(kind)
+        sem_slot: Slot[OpAlgebraicSemantics] = Slot.of(semantics.value) if semantics.present else EMPTY_SLOT
+        nat_kind = Slot.of(SymbolName(native_call.value.native_kinds[0])) if native_call.present and native_call.value.native_kinds else EMPTY_SLOT
+        attrs = op_domain_contracts.LogicalOpAttributes(native_kind=nat_kind)
+        named_inputs = ((PortName("x"), x), *tuple(extra_inputs))
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=eff_family, quant_role="recurrent",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=sem_slot,
+            logical_attrs=attrs, accepts_strided=accepts_strided, stream=stream, capture=capture,
+        )
+
+    def native_vector(
+        self, inputs: Mapping[PortName, TensorValue] | Sequence[tuple[PortName, TensorValue]] = (), *,
+        family: OpFamilyId = _ELEMENTWISE_FAMILY, output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+        output_layout: Slot[TensorLayout] = EMPTY_SLOT, reduce_axes: Sequence[int] = (),
+        sharding_spec: Slot[SsaShardingFactor] = EMPTY_SLOT,
+        native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT,
+        semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT,
+        extra_outputs: Sequence[op_domain_contracts.TensorGeometry] = (),
+        extra_deps: Sequence[NodeId] = (), name: str = "", recipe: str = "",
+        accepts_strided: bool = False, shared_temporaries: Mapping[PortName, str] | None = None,
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+    ) -> tuple[TensorValue, ...]:
+        named_inputs = tuple(inputs.items()) if isinstance(inputs, Mapping) else tuple(inputs)
+        params = NativeVectorParams(
+            family, output_dtype, output_layout, tuple(reduce_axes), sharding_spec,
+            native_call, semantics, tuple(extra_outputs),
+        )
+        inferred = infer_outputs(tuple(v for _, v in named_inputs), params)
+        op_id, resolved_recipe = self._next_op_id(name, family.value, recipe)
+        nat_kind = Slot.of(SymbolName(native_call.value.native_kinds[0])) if native_call.present and native_call.value.native_kinds else EMPTY_SLOT
+        attrs = op_domain_contracts.LogicalOpAttributes(native_kind=nat_kind) if nat_kind.present else op_domain_contracts.EMPTY_LOGICAL_OP_ATTRIBUTES
+        return self._emit_node(
+            op_id=op_id, recipe=resolved_recipe, semantic_kind=family, quant_role="vector",
+            named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=semantics,
+            logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries=shared_temporaries,
+            extra_deps=extra_deps, stream=stream, capture=capture,
+        )
 
     def dynamic_quant(self, x: TensorValue, *, dtype: DTypeCode = DTypeCode.INT8, scale_dtype: DTypeCode = DTypeCode.FP32, group: int = 0, pack: int = 1, name: str = "", recipe: str = "", accepts_strided: bool = False, shared_temporary: str = "") -> QuantPair:
         return self._emit_quant(x, DynamicQuantParams(dtype, scale_dtype, group, pack, mx_block=False), name=name, recipe=recipe, accepts_strided=accepts_strided, shared_temporary=shared_temporary)
@@ -552,27 +715,31 @@ class LogicalGraphBuilder:
         output_bindings: Sequence[tuple[PortName, PortName]] = (), *, independent_rows: int = 0, name: str = "",
         recipe: str = "", accepts_strided: bool = False, family: OpFamilyId = _ELEMENTWISE_FAMILY,
         native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT, situ: Slot[op_semantics.ActivationScalarSpec] = EMPTY_SLOT,
-        compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+        compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, output_layout: Slot[TensorLayout] = EMPTY_SLOT,
+        sharding_spec: Slot[SsaShardingFactor] = EMPTY_SLOT, extra_deps: Sequence[NodeId] = (),
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
         shared_temporaries: Mapping[PortName, str] | None = None,
     ) -> tuple[TensorValue, ...]:
         named_inputs = tuple(inputs.items()) if isinstance(inputs, Mapping) else tuple(inputs)
-        params = VectorSsaParams(tuple(terms), tuple(p for p, _ in named_inputs), tuple(output_bindings), independent_rows, situ, native_call, compute_dtype)
+        params = VectorSsaParams(tuple(terms), tuple(p for p, _ in named_inputs), tuple(output_bindings), independent_rows, situ, native_call, compute_dtype, output_layout, sharding_spec)
         semantics = _build_vector_semantics(tuple(val for _, val in named_inputs), params)
-        inferred = tuple(InferredTensor(PortName(c.port_name), DTypeCode(c.dtype), TensorLayout.contiguous(c.logical_shape)) for _, c in semantics.outputs)
+        inferred = _infer_vector(tuple(val for _, val in named_inputs), params)
         op_id, resolved_recipe = self._next_op_id(name, "vector_ssa", recipe)
         nat_kind = Slot.of(SymbolName(native_call.value.native_kinds[0])) if native_call.present and native_call.value.native_kinds else EMPTY_SLOT
         attrs = op_domain_contracts.LogicalOpAttributes(native_kind=nat_kind) if nat_kind.present else op_domain_contracts.EMPTY_LOGICAL_OP_ATTRIBUTES
-        return self._emit_node(op_id=op_id, recipe=resolved_recipe, semantic_kind=family, quant_role="vector", named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics), logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries=shared_temporaries, stream=stream, capture=capture)
+        return self._emit_node(op_id=op_id, recipe=resolved_recipe, semantic_kind=family, quant_role="vector", named_inputs=named_inputs, inferred=inferred, params=Slot.of(params), semantics=Slot.of(semantics), logical_attrs=attrs, accepts_strided=accepts_strided, shared_temporaries=shared_temporaries, extra_deps=extra_deps, stream=stream, capture=capture)
 
     def vector_ssa(
         self, terms: Sequence[VectorTermBinding], inputs: Mapping[PortName, TensorValue] | Sequence[tuple[PortName, TensorValue]],
         *, output_bindings: Sequence[tuple[PortName, PortName]] = (), independent_rows: int = 0, name: str = "",
         recipe: str = "", accepts_strided: bool = False, family: OpFamilyId = _ELEMENTWISE_FAMILY,
         native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT, situ: Slot[op_semantics.ActivationScalarSpec] = EMPTY_SLOT,
-        compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
+        compute_dtype: Slot[DTypeCode] = EMPTY_SLOT, output_layout: Slot[TensorLayout] = EMPTY_SLOT,
+        sharding_spec: Slot[SsaShardingFactor] = EMPTY_SLOT, extra_deps: Sequence[NodeId] = (),
+        stream: str = "", capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT,
         shared_temporaries: Mapping[PortName, str] | None = None,
     ) -> TensorValue:
-        outputs = self.vector_ssa_multi(terms, inputs, output_bindings, independent_rows=independent_rows, name=name, recipe=recipe, accepts_strided=accepts_strided, family=family, native_call=native_call, situ=situ, compute_dtype=compute_dtype, stream=stream, capture=capture, shared_temporaries=shared_temporaries)
+        outputs = self.vector_ssa_multi(terms, inputs, output_bindings, independent_rows=independent_rows, name=name, recipe=recipe, accepts_strided=accepts_strided, family=family, native_call=native_call, situ=situ, compute_dtype=compute_dtype, output_layout=output_layout, sharding_spec=sharding_spec, extra_deps=extra_deps, stream=stream, capture=capture, shared_temporaries=shared_temporaries)
         if len(outputs) != 1:
             raise ModelingError(f"ssa_vector_expected_single_output:{len(outputs)}")
         return outputs[0]
@@ -596,113 +763,41 @@ class LogicalGraphBuilder:
         if pred_id not in rec.node.control_deps:
             self._records[idx] = replace(rec, node=replace(rec.node, control_deps=(*rec.node.control_deps, pred_id)))
 
-    def emit_op_spec_bridge(self, *, stage: int | None = None, requests: tuple[str, ...] | None = None, phase: LogicalRole | None = None) -> tuple[OpSpec, ...]:
-        return emit_op_spec_bridge(self, stage=self._stage if stage is None else stage, requests=self._requests if requests is None else requests, phase=self._role if phase is None else phase)
+    def emit_logical_nodes(
+        self, *, stage: int | None = None, requests: tuple[str, ...] | None = None,
+        phase: SsaBridgePhase | None = None, layer_idx: int | None = None, stream: str = "",
+    ) -> tuple[LogicalOpNode, ...]:
+        """Emit complete, strongly-typed SSA ``LogicalOpNode`` records."""
+        return emit_logical_nodes(
+            self, stage=stage, requests=requests, phase=phase, layer_idx=layer_idx, stream=stream,
+        )
 
 
-def _bridge_matmul(record: _EmittedRecord, mm: MatmulParams, shape: tuple[int, ...], in_bytes: float) -> tuple[tuple[int, ...], float, float, str, op_contracts.OpQuantContract, op_execution_contracts.OpExecutionContract]:
-    in_val, out_dtype = record.inputs[0][1], record.node.logical_outputs[0].dtype
-    in_dtype, w_dtype = in_val.dtype, mm.weight_dtype.value_or(in_val.dtype)
-    compute_dt = mm.compute_dtype.value_or(in_dtype)
-    m_dim, k_dim = math.prod(in_val.layout.shape[:-1]) if len(in_val.layout.shape) > 1 else 1, in_val.layout.shape[-1]
-    quant = op_contracts.OpQuantContract(
-        input_dtype=Slot.of(in_dtype), weight_dtype=Slot.of(w_dtype), output_dtype=Slot.of(out_dtype),
-        compute_dtype=Slot.of(compute_dt), accum_dtype=Slot.of(mm.accum_dtype),
-        input_format=Slot.of(op_enums.parse_numeric_format(in_dtype.value)),
-        weight_format=Slot.of(op_enums.parse_numeric_format(w_dtype.value)),
-        output_format=Slot.of(op_enums.parse_numeric_format(out_dtype.value)),
+def emit_logical_nodes(
+    builder: LogicalGraphBuilder, *, stage: int | None = None, requests: tuple[str, ...] | None = None,
+    phase: SsaBridgePhase | None = None, layer_idx: int | None = None, stream: str = "",
+) -> tuple[LogicalOpNode, ...]:
+    """Emit complete, strongly-typed SSA ``LogicalOpNode`` records from ``builder``."""
+    eff_stage = builder._stage if stage is None else stage
+    eff_reqs = builder._requests if requests is None else requests
+    eff_role = _ssa_role(builder._role if phase is None else phase)
+    return tuple(
+        _build_logical_node(
+            r, stage=eff_stage, requests=eff_reqs, role=eff_role, layer_idx=layer_idx, stream=stream,
+        )
+        for r in builder._records
     )
-    execution = op_execution_contracts.OpExecutionContract(
-        lowering=op_execution_contracts.OpLoweringContract(program_kind=Slot.of("matmul")),
-        matrix=Slot.of(op_extended_contracts.MatrixExecutionDeclaration(b_transposed=Slot.of(mm.transpose_b))),
-    )
-    return (m_dim, shape[-1], k_dim), float(2 * m_dim * shape[-1] * k_dim), in_bytes + float(_logical_bytes(mm.weight_shape, w_dtype)), compute_dt.value, quant, execution
-
-
-def _bridge_vector(vec: VectorSsaParams, out_dtype: DTypeCode) -> tuple[float, op_contracts.OpQuantContract, op_execution_contracts.OpExecutionContract]:
-    vector_ops = float(sum(term.operations for term in vec.terms))
-    quant = op_contracts.OpQuantContract(output_dtype=Slot.of(out_dtype), compute_dtype=vec.compute_dtype) if vec.compute_dtype.present else op_contracts.OpQuantContract()
-    if not vec.native_call.present:
-        return vector_ops, quant, op_execution_contracts.EMPTY_OP_EXECUTION_CONTRACT
-    call = vec.native_call.value
-    abi_symbol = Slot.of(SymbolName(call.abi_id.value)) if call.abi_id.present and call.abi_id.value else EMPTY_SLOT
-    nat_kind = Slot.of(SymbolName(call.native_kinds[0])) if call.native_kinds else EMPTY_SLOT
-    execution = op_execution_contracts.OpExecutionContract(lowering=op_execution_contracts.OpLoweringContract(
-        aclnn_symbol=abi_symbol, native_kind=nat_kind, native_kinds=tuple(SymbolName(k) for k in call.native_kinds),
-        native_source=call.source, native_implementation=vec.native_call,
-    ))
-    return vector_ops, quant, execution
-
-
-def _bridge_single_record(record: _EmittedRecord, *, stage: int, requests: tuple[str, ...], phase: LogicalRole) -> OpSpec:
-    node = record.node
-    primary_out = node.logical_outputs[0]
-    shape = op_shape = primary_out.shape
-    input_bindings = tuple(dict.fromkeys(op_contracts.PortBindingRecord(NodeId(v.producer), PortName(str(v.output))) for _, v in record.inputs if v.producer))
-    control_edges = tuple(op_contracts.ControlEdgeRecord(NodeId(dep)) for dep in node.control_deps)
-    tensor_outputs = tuple(_tensor_geometry(PortName(str(v.output)), v) for v in record.outputs)
-    primary_port: Slot[PortName] = EMPTY_SLOT
-    in_bytes, out_bytes = float(sum(s.logical_bytes for s in node.logical_inputs)), float(sum(s.logical_bytes for s in node.logical_outputs))
-    flops, vector_ops, link_bytes, mte2_bytes, mte3_bytes = 0.0, 0.0, 0.0, in_bytes, out_bytes
-    quant, sharding = op_contracts.OpQuantContract(), op_contracts.OpShardingContract()
-    execution, dtype_str = op_execution_contracts.EMPTY_OP_EXECUTION_CONTRACT, primary_out.dtype.value
-    if record.params.present:
-        match record.params.value:
-            case MatmulParams() as mm:
-                op_shape, flops, mte2_bytes, dtype_str, quant, execution = _bridge_matmul(record, mm, shape, in_bytes)
-            case CollectiveParams() as comm:
-                mte2_bytes = mte3_bytes = 0.0
-                base_b = node.logical_inputs[0].logical_bytes if comm.kind != "reduce_scatter" else primary_out.logical_bytes
-                link_bytes = float((2 * (comm.group_size - 1) / comm.group_size if comm.kind == "allreduce" else comm.group_size - 1) * base_b)
-                sharding = op_contracts.OpShardingContract(group_axis=Slot.of(AxisName(comm.axis)), comm_axis=Slot.of(AxisName(comm.axis)), collective=Slot.of(comm.kind), comm_group_size=Slot.of(comm.group_size))
-            case DynamicQuantParams() as dq:
-                in_dtype, scale_spec = record.inputs[0][1].dtype, node.logical_outputs[1]
-                dtype_str, vector_ops, tensor_outputs, primary_port = in_dtype.value, float(math.prod(shape) * _DYNAMIC_QUANT_OPS_PER_ELEMENT), (), Slot.of(_PAYLOAD_PORT)
-                quant = op_contracts.OpQuantContract(
-                    input_format=Slot.of(op_enums.parse_numeric_format(in_dtype.value)), output_format=Slot.of(op_enums.parse_numeric_format(dq.payload_dtype.value)),
-                    activation_group_size=Slot.of(shape[-1] if dq.group == 0 else dq.group), activation_scale_shape=Slot.of(scale_spec.shape),
-                    activation_scale_format=Slot.of(op_enums.parse_scale_format(dq.scale_dtype.value)), activation_scale_bytes=Slot.of(float(scale_spec.logical_bytes)),
-                )
-                execution = op_execution_contracts.OpExecutionContract(lowering=op_execution_contracts.OpLoweringContract(native_kind=Slot.of(SymbolName("DynamicMxQuant" if dq.mx_block else "DynamicQuant"))))
-            case NormParams() as nm:
-                vector_ops = float(math.prod(shape) * (_RESIDUAL_NORM_OPS_PER_ELEMENT if nm.has_residual else _NORM_OPS_PER_ELEMENT))
-                norm_label: op_enums.NormKind = "layernorm" if nm.kind == "layernorm" else "gated_rmsnorm" if nm.kind == "gated_rmsnorm" else "rmsnorm"
-                execution = op_execution_contracts.OpExecutionContract(pointwise=op_execution_contracts.OpPointwiseContract(
-                    norm_type=Slot.of(norm_label), norm_eps=nm.eps, norm_weight_offset=Slot.of(nm.gamma_offset),
-                    norm_has_weight=Slot.of(nm.has_weight), norm_has_bias=Slot.of(nm.has_norm_bias), hidden_size=Slot.of(shape[-1]) if shape else EMPTY_SLOT,
-                ))
-            case VectorSsaParams() as vec:
-                vector_ops, quant, execution = _bridge_vector(vec, primary_out.dtype)
-    elif node.semantic_kind == "view":
-        mte2_bytes = mte3_bytes = 0.0
-    ports = op_contracts.OpPortContract(
-        input_bindings=Slot.of(input_bindings) if input_bindings else EMPTY_SLOT, control_edges=Slot.of(control_edges) if control_edges else EMPTY_SLOT,
-        primary_output=primary_port, tensor_inputs=tuple(_tensor_geometry(p, v) for p, v in record.inputs), tensor_outputs=tensor_outputs,
-        input_shape=Slot.of(record.inputs[0][1].layout.shape) if record.inputs else EMPTY_SLOT, output_shape=Slot.of(shape),
-        affine_realizations=record.realizations, component_exit=Slot.of(True) if node.is_component_exit else EMPTY_SLOT,
-        published_call_output=Slot.of(PortName(node.published_call_output_port.value)) if node.published_call_output_port.present else EMPTY_SLOT,
-        materialized=Slot.of(False) if node.semantic_kind == "view" else EMPTY_SLOT,
-    )
-    return OpSpec(
-        node.op_id, node.semantic_kind, phase, stage, node.layer_idx, requests, op_shape, op_shape, op_shape, op_shape,
-        flops=flops, hbm_bytes=mte2_bytes + mte3_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
-        vector_ops=vector_ops, link_bytes=link_bytes, deps=node.data_deps, recipe=record.recipe,
-        dtype=dtype_str, layout="ND", returns=tuple(s.name for s in node.logical_outputs[1:]), stream=record.stream,
-        precision_abi=EMPTY_SLOT, semantics=node.semantics, capture=record.capture,
-        ports=ports, quant=quant, sharding=sharding, execution=execution,
-    )
-
-
-def emit_op_spec_bridge(builder: LogicalGraphBuilder, *, stage: int = 0, requests: tuple[str, ...] = (), phase: LogicalRole | None = None) -> tuple[OpSpec, ...]:
-    """Project every SSA node emitted by ``builder`` losslessly to legacy ``OpSpec`` records."""
-    effective_phase: LogicalRole = builder._role if phase is None else phase
-    return tuple(_bridge_single_record(r, stage=stage, requests=requests, phase=effective_phase) for r in builder._records)
 
 
 __all__ = (
-    "CollectiveParams", "DynamicQuantParams", "InferredTensor", "LogicalGraphBuilder",
-    "MatmulParams", "NarrowParams", "NormParams", "NormResult", "PermuteParams", "QuantPair",
-    "ReshapeParams", "SsaCollectiveKind", "SsaNormKind", "SsaPrimitiveParams", "VectorSsaParams",
-    "bit_affine_index_map", "build_affine_realization", "emit_op_spec_bridge", "infer_outputs",
-    "scale_tensor_shape",
+    "AttentionMetadataParams", "AttentionParams", "CacheStoreParams", "CollectiveParams",
+    "DynamicQuantParams", "GroupedMatmulParams", "InferredTensor", "LogicalGraphBuilder",
+    "MatmulParams", "MoeRoutingParams", "MoeTransportParams", "NarrowParams",
+    "NativeVectorParams", "NormParams", "NormResult", "PermuteParams", "QuantPair",
+    "RecurrentParams", "ReshapeParams", "SparseIndexerParams", "SsaAttentionKind",
+    "SsaBridgePhase", "SsaCacheStoreKind", "SsaCollectiveKind", "SsaIndexerKind",
+    "SsaMoeRoutingKind", "SsaMoeTransportKind", "SsaNormKind", "SsaPrimitiveParams",
+    "SsaRecurrentKind", "SsaShardingFactor", "VectorSsaParams",
+    "bit_affine_index_map", "build_affine_realization", "emit_logical_nodes",
+    "infer_outputs", "scale_tensor_shape",
 )

@@ -474,6 +474,18 @@ def _scan_zh002_abi_matrix(rel: str, text: str, root: Path) -> list[HardGateFind
     return findings
 
 
+_RETIRED_OPSPEC_BRIDGES: frozenset[str] = frozenset({
+    "RankOps",
+    "IterationWork",
+    "emit_op_spec_bridge",
+    "logical_nodes_to_ops_bridge",
+    "bridge_op_to_logical",
+    "bridge_ops_to_logical",
+    "bridge_logical_to_op",
+    "bridge_logical_to_ops",
+})
+
+
 def _scan_zh003_opspec(rel: str, tree: ast.AST, lines: list[str]) -> list[HardGateFinding]:
     if not (rel.startswith("mindie_agent/sim/") and rel.endswith(".py")):
         return []
@@ -482,6 +494,19 @@ def _scan_zh003_opspec(rel: str, tree: ast.AST, lines: list[str]) -> list[HardGa
         if not isinstance(node, ast.Call):
             continue
         callee = _extract_attr_or_name(node.func)
+        if callee in _RETIRED_OPSPEC_BRIDGES:
+            findings.append(
+                HardGateFinding(
+                    rule="ZH003",
+                    severity="P0",
+                    path=rel,
+                    line=node.lineno,
+                    symbol=callee,
+                    snippet=_snippet(lines, node.lineno),
+                    message=f"Retired OpSpec bridge `{callee}(...)` is permanently banned; use pure SSA LogicalOpNode.",
+                )
+            )
+            continue
         if callee != "OpSpec":
             continue
         kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}

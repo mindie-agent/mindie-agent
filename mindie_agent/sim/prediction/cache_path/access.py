@@ -219,7 +219,8 @@ def _reserve_resident(
     existing_lines = range_count(resident_ranges)
     free = capacity - resident_total
     max_new = max(0, capacity - existing_lines)
-    candidates = subtract_spans(request_lines, resident_ranges)
+    allocate = policy.write_allocate if write else policy.read_policy == "allocate"
+    candidates = subtract_spans(request_lines, resident_ranges) if allocate else ()
     need = max(0, min(range_count(candidates), max_new) - max(0, free))
     evicted_lines = victim_writeback = 0
     victims: tuple[_Eviction, ...] = ()
@@ -276,8 +277,7 @@ def _reserve_resident(
             subtract_spans(dirty_bytes, request_bytes), retained_bytes)
     else:
         hbm_read_lines = range_count(miss_lines_ranges)
-        fetched_resident = intersect_spans(miss_lines_ranges,
-                                           resident_ranges)
+        fetched_resident = intersect_spans(miss_lines_ranges, resident_ranges) if allocate else ()
         valid_bytes_new = union_spans(
             resident_valid,
             _byte_spans_of_lines(

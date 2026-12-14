@@ -36,7 +36,7 @@ from mindie_agent.sim.ir.physical_plan import (
 from mindie_agent.sim.ir.total_values import Slot
 
 pytestmark = pytest.mark.tier0
-_VECTOR_SPEC = VectorNormKernelSpec(variant="elementwise_generic")
+_VECTOR_SPEC = VectorNormKernelSpec(variant="pointwise_alu")
 
 
 def _tensor(

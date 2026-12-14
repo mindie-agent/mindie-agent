@@ -27,6 +27,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -42,6 +43,7 @@ from mindie_agent.contracts.stage_e_admission import (
     SimulationAdmissionMode,
 )
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_execution_contracts import OpMemoryContract
 from mindie_agent.sim.ir.op_extended_contracts import RegionTensorObligation
 from mindie_agent.sim.ir.total_values import (
@@ -79,7 +81,6 @@ from mindie_agent.sim.schema.json_wire import WireEncoder, is_wire_null
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import (
     KernelBinding,
-    OpSpec,
     TensorPrecisionABI,
 )
 from mindie_agent.sim.schema.parallel import ReshardAction
@@ -297,19 +298,38 @@ def resolve_barrier_predecessors(
     return kept
 
 
-CANONICAL_STAGE_IDS: tuple[str, ...] = (
-    "before_merged",
-    "stage1_ops_config",
-    "stage2_unmerged_pr",
-    "stage3_target_after",
+class CanonicalStepStage(StrEnum):
+    """Frozen canonical 4-stage engine waterfall identifier."""
+
+    BEFORE_MERGED = "before_merged"
+    STAGE1_OPS_CONFIG = "stage1_ops_config"
+    STAGE2_UNMERGED_PR = "stage2_unmerged_pr"
+    STAGE3_TARGET_AFTER = "stage3_target_after"
+
+
+CANONICAL_STAGE_IDS: tuple[CanonicalStepStage, ...] = tuple(CanonicalStepStage)
+_CANONICAL_STAGE_ORDER: Mapping[CanonicalStepStage, int] = MappingProxyType(
+    {stage: index for index, stage in enumerate(CANONICAL_STAGE_IDS)},
+)
+_CANONICAL_STAGE_BY_VALUE: Mapping[str, CanonicalStepStage] = MappingProxyType(
+    {stage.value: stage for stage in CANONICAL_STAGE_IDS},
 )
 CANONICAL_STAGE_DELTA_COUNT = len(CANONICAL_STAGE_IDS) - 1
-StageId = Literal[
+StageId: TypeAlias = CanonicalStepStage | Literal[
     "before_merged",
     "stage1_ops_config",
     "stage2_unmerged_pr",
     "stage3_target_after",
 ]
+
+
+def _coerce_canonical_stage(value: StageId) -> CanonicalStepStage:
+    if isinstance(value, CanonicalStepStage):
+        return value
+    parsed = _CANONICAL_STAGE_BY_VALUE.get(value)
+    if parsed is not None:
+        return parsed
+    raise ModelingError(f"stage_receipt_stage_id_invalid:{value!r}")
 STAGE_COMMIT_STATUSES: frozenset[str] = frozenset({
     "committed", "infeasible", "rejected_by_policy", "skipped",
 })
@@ -472,25 +492,12 @@ class ProfileStepEvidence:
 
     @classmethod
     def from_software(cls, software: Software) -> ProfileStepEvidence:
-        production_prediction: WireJsonValue = JsonNull.NULL
-        diagnostic_mode: WireJsonValue = JsonNull.NULL
-        gaps: tuple[str, ...] = ()
+        admission = software.admission
+        production = admission.production_prediction is not False and admission.diagnostic_mode is not True
         geometry: Slot[CanonicalJsonObject] = EMPTY_SLOT
-        for key, value in software.metadata:
-            if key == "production_prediction":
-                production_prediction = value
-            elif key == "diagnostic_mode":
-                diagnostic_mode = value
-            elif key == "diagnostic_gaps":
-                if isinstance(value, str):
-                    gaps = (value,)
-                elif isinstance(value, list) and all(isinstance(item, str) for item in value):
-                    gaps = tuple(item for item in value if isinstance(item, str))
-                else:
-                    gaps = ()
-            elif key == "profile_step":
-                geometry = Slot.of(value) if isinstance(value, dict) else EMPTY_SLOT
-        return cls(production_prediction is not False and diagnostic_mode is not True, gaps, geometry)
+        if software.profiler_provenance.present and software.profiler_provenance.value.profile_step_geometry.present:
+            geometry = Slot.of(software.profiler_provenance.value.profile_step_geometry.value.to_wire_dict())
+        return cls(production, admission.diagnostic_gaps, geometry)
 
 
 def _select_profile_step(value: Slot[CanonicalJsonObject], step_id: Slot[str]) -> CanonicalJsonObject:
@@ -577,12 +584,15 @@ def _decode_profile_step(
     )
 
 
+_DEFAULT_PROFILE_STEP_EVIDENCE = ProfileStepEvidence()
+
+
 def resolve_step_request(
     case: Case, *, phase: Slot[Phase] = EMPTY_SLOT, tokens: Slot[int] = EMPTY_SLOT,
     context: Slot[int] = EMPTY_SLOT, sequences: Slot[int] = EMPTY_SLOT, scope: Slot[Scope] = EMPTY_SLOT,
     step_id: Slot[str] = EMPTY_SLOT, media_tokens_per_sequence: Slot[int] = EMPTY_SLOT,
     draft_prepare: bool = False, allow_diagnostic: bool = False,
-    evidence: ProfileStepEvidence = ProfileStepEvidence(),
+    evidence: ProfileStepEvidence = _DEFAULT_PROFILE_STEP_EVIDENCE,
 ) -> ResolvedStepRequest:
     """Resolve explicit geometry or decode a saved profiler step."""
     production = evidence.production
@@ -796,22 +806,12 @@ class OperatorSequenceRow:
     wave: Slot[WaveBreakdown] = EMPTY_SLOT
     kernel_binding: Slot[KernelBinding] = EMPTY_SLOT
     precision_abi: Slot[TensorPrecisionABI] = EMPTY_SLOT
-    recipe: str = ""
-    op_spec: Slot[OpSpec] = field(
-        default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE,
-    )
-    sources: tuple[SourceRef, ...] = field(
-        default=(), repr=False, metadata=_HIDDEN_WIRE,
-    )
-    transport_obligations: Slot[JsonObject] = field(
-        default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE,
-    )
-    reshard_action: Slot[ReshardAction] = field(
-        default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE,
-    )
-    transport_bound_ms: Metric[float] = field(
-        default_factory=Metric.unobserved, repr=False, metadata=_HIDDEN_WIRE,
-    )
+    recipe: str = ""  # TEMP_B4_BRIDGE: legacy display label; prefer implementation
+    sources: tuple[SourceRef, ...] = field(default=(), repr=False, metadata=_HIDDEN_WIRE)
+    transport_obligations: Slot[JsonObject] = field(default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE)
+    reshard_action: Slot[ReshardAction] = field(default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE)
+    transport_bound_ms: Metric[float] = field(default_factory=Metric.unobserved, repr=False, metadata=_HIDDEN_WIRE)
+    logical_op: Slot[LogicalOpNode] = field(default_factory=Slot.empty, repr=False, metadata=_HIDDEN_WIRE)
 
     def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
         return {
@@ -831,7 +831,7 @@ class OperatorSequenceRow:
             "wave": encode(self.wave),
             "kernel_binding": encode(self.kernel_binding),
             "precision_abi": encode(self.precision_abi),
-            "recipe": encode(self.recipe),
+            "recipe": encode(self.recipe),  # TEMP_B4_BRIDGE: legacy wire label
         }
 
 
@@ -921,13 +921,10 @@ class StepEvaluation:
         }
 
 
-_ORIGIN_HIDDEN_WIRE: Mapping[str, bool] = MappingProxyType({"wire": False})
-
-
 @dataclass(frozen=True, slots=True)
 class OriginStepRow(OperatorSequenceRow):
-    evaluated_kernel: EvaluatedKernelReceipt = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
-    physical_kernel: PhysicalKernelOp = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
+    evaluated_kernel: EvaluatedKernelReceipt = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
+    physical_kernel: PhysicalKernelOp = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
 
     @property
     def abi_invocation(self) -> AbiInvocationSpec | None:
@@ -947,10 +944,10 @@ class OriginStepRow(OperatorSequenceRow):
 
 @dataclass(frozen=True, slots=True)
 class OriginStepEvaluation(StepEvaluation):
-    evaluated_origin: EvaluatedOriginReceipt = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
-    physical_plan: PhysicalKernelPlan = field(kw_only=True, repr=False, metadata=_ORIGIN_HIDDEN_WIRE)
-    deployment_role: DeploymentRole = field(kw_only=True, metadata=_ORIGIN_HIDDEN_WIRE)
-    applied_rewrite_digest: str = field(kw_only=True, default="", metadata=_ORIGIN_HIDDEN_WIRE)
+    evaluated_origin: EvaluatedOriginReceipt = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
+    physical_plan: PhysicalKernelPlan = field(kw_only=True, repr=False, metadata=_HIDDEN_WIRE)
+    deployment_role: DeploymentRole = field(kw_only=True, metadata=_HIDDEN_WIRE)
+    applied_rewrite_digest: str = field(kw_only=True, default="", metadata=_HIDDEN_WIRE)
 
     @property
     def plan_sha256(self) -> str:
@@ -1040,7 +1037,7 @@ class ThreeTierEvaluation:
     unmerge: StepEvaluation
     mainline: StepEvaluation
     should_achieve: StepEvaluation
-    certified_lower_bound_ms: float = 0.0
+    ideal_graph_floor_us: float = 0.0
     aligned_table: Slot[AlignedSequenceTable] = EMPTY_SLOT
 
     def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
@@ -1048,7 +1045,7 @@ class ThreeTierEvaluation:
             "unmerge": encode(self.unmerge),
             "mainline": encode(self.mainline),
             "should_achieve": encode(self.should_achieve),
-            "certified_lower_bound_ms": encode(self.certified_lower_bound_ms),
+            "ideal_graph_floor_us": encode(self.ideal_graph_floor_us),
             "aligned_table": encode(self.aligned_table),
         }
 
@@ -1199,20 +1196,11 @@ def coerce_stream(value: Slot[str]) -> StreamId:
 
 
 @dataclass(frozen=True, slots=True)
-class RankOps:
-    """One replica's immutable operator sequence."""
-
-    replica: int
-    ops: tuple[OpSpec, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class LoweringRequest:
-    """Unified lowering input covering fixed step, serving iterations, or explicit ops."""
+    """Unified lowering input covering fixed step, serving iterations, or explicit logical ops."""
 
     step: Slot[StepRequest] = EMPTY_SLOT
     iterations: tuple[tuple[int, IterationPlan], ...] = ()
-    declared_ops: tuple[RankOps, ...] = ()
     tier: Tier = "mainline"
     apply_body_defaults: bool = True
     production_capture: bool = False
@@ -1220,9 +1208,13 @@ class LoweringRequest:
     scenario_contract: Slot[ScenarioContract] = EMPTY_SLOT
     runtime_quant_plan: Slot[RuntimeQuantPlan] = EMPTY_SLOT
     stack_lowering_plan: Slot[StackLoweringPlan] = EMPTY_SLOT
+    declared_logical_ops: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...] = ()
 
     def __post_init__(self) -> None:
-        active = int(self.step.present) + int(bool(self.iterations)) + int(bool(self.declared_ops))
+        active = (
+            int(self.step.present) + int(bool(self.iterations))
+            + int(bool(self.declared_logical_ops))
+        )
         if active != 1:
             raise ModelingError(f"lowering_request_requires_exactly_one_input:{active}")
         if self.tier not in {"unmerge", "mainline", "should_achieve"}:
@@ -1348,8 +1340,9 @@ class StageReceipt(_StageReceiptFields):
              _exact_int(ns, "stage_receipt_occ_ns_invalid", minimum=Slot.of(0)))
             for occ_id, ns in exposed_ns_by_occ
         )
+        canonical_stage = _coerce_canonical_stage(stage_id)
         _StageReceiptFields.__init__(
-            self, stage_id, stack_track, start_tick_ns, end_tick_ns, span_ns, l_star_ns,
+            self, canonical_stage, stack_track, start_tick_ns, end_tick_ns, span_ns, l_star_ns,
             l_star_valid, execution_key_sha256, plan_sha256, idle_or_wait_ns, occ_rows,
             committed_case_digest, status, primitive_table_digest, step_eval, memory_receipt,
             tuple(sub_stage_receipts), rejection_reason, bound_scope,
@@ -1359,7 +1352,7 @@ class StageReceipt(_StageReceiptFields):
     def _validate(self) -> None:
         if self.bound_scope not in BOUND_SCOPES:
             raise ModelingError(f"stage_receipt_bound_scope_invalid:{self.bound_scope!r}")
-        if self.stage_id not in CANONICAL_STAGE_IDS:
+        if not isinstance(self.stage_id, CanonicalStepStage):
             raise ModelingError(f"stage_receipt_stage_id_invalid:{self.stage_id!r}")
         if self.stack_track not in STACK_TRACKS:
             raise ModelingError(f"stage_receipt_stack_track_invalid:{self.stack_track!r}")
@@ -1410,6 +1403,10 @@ class StageReceipt(_StageReceiptFields):
                 raise ModelingError("stage_receipt_primitive_table_digest_mismatch")
             if not isinstance(self.rejection_reason, str) or not self.rejection_reason.strip():
                 raise ModelingError(f"stage_receipt_non_committed_requires_reason:{self.stage_id}:{self.status}")
+
+    @property
+    def canonical_stage(self) -> CanonicalStepStage:
+        return _coerce_canonical_stage(self.stage_id)
 
     @property
     def span_ms(self) -> float:
@@ -1485,11 +1482,11 @@ def _validate_engine_stages(
 ) -> None:
     if not stages or not all(isinstance(stage, StageReceipt) for stage in stages):
         raise ModelingError("engine_receipt_stages_invalid")
-    stage_ids = [stage.stage_id for stage in stages]
+    stage_ids = [stage.canonical_stage for stage in stages]
     if len(set(stage_ids)) != len(stage_ids):
         raise ModelingError("engine_receipt_duplicate_stage_id")
-    order_indices = [CANONICAL_STAGE_IDS.index(stage_id) for stage_id in stage_ids]
-    if order_indices != sorted(order_indices) or stage_ids[0] != CANONICAL_STAGE_IDS[0]:
+    order_indices = [_CANONICAL_STAGE_ORDER[stage_id] for stage_id in stage_ids]
+    if order_indices != sorted(order_indices) or stage_ids[0] is not CanonicalStepStage.BEFORE_MERGED:
         raise ModelingError(f"engine_receipt_stage_order_invalid:{stage_ids!r}")
     for stage in stages:
         committed = stage.status == "committed"
@@ -1499,7 +1496,7 @@ def _validate_engine_stages(
             actual = stage.step_eval.value.primitive_table_digest
             if (committed or actual) and actual != primitive_digest:
                 raise ModelingError(f"engine_receipt_step_eval_primitive_table_violated:{stage.stage_id}")
-        if policy == "simulation_only" and committed and stage.stage_id == "stage3_target_after":
+        if policy == "simulation_only" and committed and stage.canonical_stage is CanonicalStepStage.STAGE3_TARGET_AFTER:
             raise ModelingError("engine_receipt_simulation_forbids_committed_stage3_target")
 
 
@@ -1510,11 +1507,11 @@ def _engine_endpoints(
     base = stages[0]
     if base.status != "committed":
         raise ModelingError("engine_receipt_before_merged_must_be_committed")
-    by_id: dict[str, StageReceipt] = {stage.stage_id: stage for stage in stages}
+    by_id: dict[CanonicalStepStage, StageReceipt] = {stage.canonical_stage: stage for stage in stages}
     spans = [base.span_ns]
     last_committed = base
-    for stage_id in CANONICAL_STAGE_IDS[1:]:
-        stage = by_id.get(stage_id)
+    for stage_key in CANONICAL_STAGE_IDS[1:]:
+        stage = by_id.get(stage_key)
         if stage is not None and stage.status == "committed":
             last_committed = stage
         spans.append(last_committed.span_ns)
@@ -1595,8 +1592,11 @@ class EngineStepReceipt(_EngineStepReceiptFields):
             self.assert_stage_monotonicity()
 
     def stage_for(self, stage_id: StageId) -> LookupResult[StageReceipt]:
+        target = stage_id if isinstance(stage_id, CanonicalStepStage) else _CANONICAL_STAGE_BY_VALUE.get(stage_id)
+        if target is None:
+            return LookupResult.miss()
         for stage in self.stages:
-            if stage.stage_id == stage_id:
+            if stage.canonical_stage is target:
                 return LookupResult.hit(stage)
         return LookupResult.miss()
 
@@ -1660,6 +1660,7 @@ __all__ = (
     "CANONICAL_STAGE_DELTA_COUNT",
     "CANONICAL_STAGE_IDS",
     "COMPARISON_POLICIES",
+    "CanonicalStepStage",
     "CaseInput",
     "ComparisonPolicy",
     "EngineStepReceipt",
@@ -1678,7 +1679,6 @@ __all__ = (
     "Phase",
     "PipelinePhase",
     "ProvenanceTier",
-    "RankOps",
     "ReplayOptions",
     "ResolvedBase",
     "STAGE_COMMIT_STATUSES",

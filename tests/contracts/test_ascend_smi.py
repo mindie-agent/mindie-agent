@@ -17,7 +17,11 @@
 
 import pytest
 from mindie_agent.contracts import parse_npu_smi_info
-from mindie_agent.contracts.ascend_smi import SmiDeviceObservation, SmiProcessObservation
+from mindie_agent.contracts.ascend_smi import (
+    SmiDeviceObservation,
+    SmiProcessObservation,
+    parse_npu_smi_driver_version,
+)
 from mindie_agent.coord.npu_smi_parser import parse_npu_smi
 
 pytestmark = pytest.mark.tier0
@@ -192,3 +196,11 @@ def test_a5_25_6_rc1_live_npu_util_multiword_header_and_coord_parser() -> None:
     )
     assert coord_dev.vram_free_observed is True
     assert coord_dev.busy_exclusive is False
+
+
+def test_runtime_driver_requires_a_single_version_banner() -> None:
+    banner = "| npu-smi 26.2.rc1    Version: 26.1.1 |"
+    assert parse_npu_smi_driver_version(banner) == "26.1.1"
+    assert parse_npu_smi_driver_version("| npu-smi 26.1.1 |") is None
+    assert parse_npu_smi_driver_version(banner + "\n" + banner) is None
+    assert parse_npu_smi_driver_version("| npu-smi tool Version: unknown |") is None

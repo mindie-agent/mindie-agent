@@ -24,7 +24,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict
 
 from mindie_agent.sim.catalog.cache import local_kv_heads
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.draft_weights import require_model_quant
 from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
 from mindie_agent.sim.catalog.projection_placement import parameter_placement_table
@@ -48,6 +47,7 @@ from mindie_agent.sim.ir.window_lag import BounceBufferLease
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -168,7 +168,10 @@ class StoragePoolResidency:
 
 def _storage_pool_specs(case: CaseSpec, policy: MemoryPolicy) -> dict[StoragePoolId, _StoragePoolSpec]:
     """Bind declared replica-wide storage limits from the hardware topology."""
-    declared = entry_value(case.machine.topology_options, "storage_pools")
+    declared = next(
+        (Slot.of(val) for key, val in reversed(case.machine.topology_options) if key == "storage_pools"),
+        EMPTY_SLOT,
+    )
     if not declared.present:
         return {}
     configured = declared.value
@@ -299,13 +302,21 @@ def place_stage_weights(memory: _MemoryState, terms: Iterable[WeightTerm], *, st
     return _PlacedStageWeights(table, tuple(allocations))
 
 
+def _override_field(fields: Sequence[tuple[str, FrozenJsonValue]], key: str) -> Slot[FrozenJsonValue]:
+    for name, val in reversed(fields):
+        if name == key:
+            return Slot.of(val)
+    return EMPTY_SLOT
+
+
 def _quant_has_expert_overrides(quant: QuantSpec | None) -> bool:
     if quant is None:
         return False
     if quant.expert_quant_overrides:
         return True
     for _cat, fields in quant.category_overrides or ():
-        if entry_value(fields, "expert_quant_overrides").value_or(()):
+        ov = _override_field(fields, "expert_quant_overrides")
+        if ov.present and ov.value:
             return True
     return False
 
@@ -317,7 +328,8 @@ def _model_has_expert_quant_overrides(model: ModelSpec) -> bool:
         return True
     has_layer_ov = bool(
         (quant is not None and quant.layer_quant_overrides)
-        or entry_value(model.metadata, "layer_quant_overrides").value_or(False)
+        or model.lowering_hints.layer_quant_overrides
+        or model.lowering_hints.native_layer_quant_overrides
     )
     if not has_layer_ov:
         return False
@@ -341,11 +353,11 @@ def _expert_override_bucket_key(quant: QuantSpec | None, eid: int) -> tuple[int,
             break
     buckets.append(idx)
     for _cat, fields in quant.category_overrides or ():
-        ov = entry_value(fields, "expert_quant_overrides").value_or(())
-        if not isinstance(ov, tuple) or not ov:
+        ov_slot = _override_field(fields, "expert_quant_overrides")
+        if not ov_slot.present or not isinstance(ov_slot.value, tuple) or not ov_slot.value:
             continue
         c_idx = -1
-        for pos, bucket in enumerate(ov):
+        for pos, bucket in enumerate(ov_slot.value):
             if isinstance(bucket, tuple) and bucket and isinstance(bucket[0], tuple) and eid in bucket[0]:
                 c_idx = pos
                 break
@@ -402,23 +414,19 @@ def _offload_ratio(name: str, value: JsonValue) -> float:
 
 
 def _resolve_offload_ratios(case: CaseSpec, policy: MemoryPolicy) -> dict[str, float]:
-    """Prefer explicit policy ratios, then the case's offload metadata."""
-    raw = entry_value(case.runtime.metadata, "offload").value_or(JsonNull.NULL)
-    if raw is not JsonNull.NULL and not isinstance(raw, dict):
-        raise ValueError("memory_offload_metadata_mapping_required")
-    options = raw if isinstance(raw, dict) else {}
+    """Prefer explicit policy ratios, then the case's typed offload declaration."""
+    offload_slot = case.runtime.execution_overrides.offload
+    spec = offload_slot.value if offload_slot.present else None
 
-    def pick(name: str, declared: float | None) -> float:
+    def pick(name: str, declared: float | None, fallback: float) -> float:
         if declared is not None:
             return _offload_ratio(name, declared)
-        if name in options:
-            return _offload_ratio(name, options[name])
-        return 0.0
+        return _offload_ratio(name, fallback)
 
     ratios = {
-        "expert_ddr_ratio": pick("expert_ddr_ratio", policy.expert_ddr_ratio),
-        "kvc_ddr_ratio": pick("kvc_ddr_ratio", policy.kvc_ddr_ratio),
-        "kvc_ssd_ratio": pick("kvc_ssd_ratio", policy.kvc_ssd_ratio),
+        "expert_ddr_ratio": pick("expert_ddr_ratio", policy.expert_ddr_ratio, spec.expert_ddr_ratio if spec is not None else 0.0),
+        "kvc_ddr_ratio": pick("kvc_ddr_ratio", policy.kvc_ddr_ratio, spec.kvc_ddr_ratio if spec is not None else 0.0),
+        "kvc_ssd_ratio": pick("kvc_ssd_ratio", policy.kvc_ssd_ratio, spec.kvc_ssd_ratio if spec is not None else 0.0),
     }
     if ratios["kvc_ddr_ratio"] + ratios["kvc_ssd_ratio"] > 1.0 + 1e-12:
         raise ValueError("memory_offload_kvc_ratios_exceed_unity")
@@ -556,11 +564,10 @@ def _routed_expert_bytes_by_stage(
 
 def _speculative_execution_policy(runtime: Software) -> SpeculativeExecutionPolicy | None:
     essence = runtime.engine_feature_essence
-    policy = (
-        essence.value.speculative if essence.present
-        else entry_value(runtime.metadata, "speculative_policy").value_or(JsonNull.NULL)
-    )
-    return policy if isinstance(policy, SpeculativeExecutionPolicy) else None
+    if essence.present:
+        return essence.value.speculative
+    policy = runtime.speculative_input.speculative_policy
+    return policy.value if policy.present else None
 
 
 def resolve_ledger_workspace_tokens(
@@ -573,8 +580,8 @@ def resolve_ledger_workspace_tokens(
     if policy is not None:
         return max(1, resolved_conc * policy.verify_query_tokens)
     q_tokens = resolve_speculative_query_tokens(rt, phase=str(phase))
-    declared = _wire_int(entry_value(rt.metadata, "draft_proposal_tokens").value_or(0))
-    if entry_value(case.model.metadata, "cache_allocator").value_or("") == "paired_sfa" and declared > 0:
+    declared = rt.speculative_input.draft_proposal_count
+    if case.model.cache_policy.cache_allocator == "paired_sfa" and declared > 0:
         q_tokens = declared + 1
     return max(1, int(resolved_conc) * max(1, int(q_tokens)))
 
@@ -868,28 +875,16 @@ class _MemoryState(Protocol):
 class _MemoryWorkspaceMixin(_MemoryState, Protocol):
     def _max_speculative_proposals(self) -> int:
         from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
-        from mindie_agent.sim.schema.common import ModelingError
-        from mindie_agent.sim.schema.json_wire import decode_json_object
-        from mindie_agent.sim.schema.speculative import SpeculativeSpec
 
         runtime = self.case.runtime
-        spec_method, mode = "", ""
-        raw_spec = None
-        for key, value in runtime.metadata:
-            if key == "spec_method":
-                spec_method = str(value or "").strip().lower()
-            elif key == "draft_mode":
-                mode = str(value or "").strip().lower()
-            elif key == "speculative":
-                raw_spec = value
+        spec_in = runtime.speculative_input
+        spec_method = spec_in.spec_method.strip().lower()
+        mode = spec_in.draft_mode.strip().lower()
         if spec_method == "none" or mode == "none":
             return 0
         proposal = int(resolve_speculative_proposals(runtime))
-        if proposal <= 0 and raw_spec:
-            spec_map = decode_json_object(raw_spec) if isinstance(raw_spec, str) else raw_spec
-            if not isinstance(spec_map, Mapping):
-                raise ModelingError("speculative_config_must_be_mapping")
-            proposal = SpeculativeSpec.from_mapping(spec_map).draft_len
+        if proposal <= 0 and spec_in.speculative_spec.present:
+            proposal = int(spec_in.speculative_spec.value.draft_len)
         if proposal <= 0:
             auxiliary = self.case.model.auxiliary
             mtp = auxiliary.value.mtp if auxiliary.present else EMPTY_SLOT

@@ -47,10 +47,8 @@ from mindie_agent.sim.ir.total_values import (
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError, SimulationDeadlineExceeded
-from mindie_agent.sim.schema.hardware import Device, Link
-from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec
+from mindie_agent.sim.schema.hardware import Link
 from mindie_agent.sim.schema.json_wire import JsonTree, project_json
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import GlobalRank, ParallelSpec, RankTable
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -58,9 +56,7 @@ from ..capacity import Memory
 from ..evaluation import (
     ACTIVE_DEADLINE_MONO,
     ACTIVE_PRIMITIVE_TABLE,
-    ExecutionBindings,
     check_active_deadline,
-    select_execution_programs,
 )
 from ..graph_analysis import analysis_view
 from ..structure import parse_case
@@ -88,10 +84,8 @@ from .peaks import (
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
     from mindie_agent.sim.ir.sla_ramp import SlaMetric
-    from mindie_agent.sim.prediction.evaluation import EvaluationContext, ExecutionProgramSelection
+    from mindie_agent.sim.prediction.evaluation import EvaluationContext
     from mindie_agent.sim.schema.step import StepRequest
-
-    from ..collectives.topology import Topology
 
 
 class SlaSizingOptions(TypedDict, total=False):
@@ -121,11 +115,6 @@ _SlaScales: TypeAlias = tuple[float, ...]
 _SearchCaps: TypeAlias = tuple[int | None, int | None, int | None]
 _CapacityWindows: TypeAlias = Callable[[int], tuple[CapacityTotals, CapacityTotals]]
 _CohortHop: TypeAlias = tuple[Hashable, ...]
-_BandFloorInfo: TypeAlias = "tuple[dict[str, float], ExecutionProgramSelection | None, Topology | None]"
-_HardwareFloorCaps: TypeAlias = tuple[
-    float, float, dict[str, float], float, float, float, float, dict[str, float],
-    tuple[Link, ...], _BandFloorInfo,
-]
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,14 +160,8 @@ DEFAULT_MAX_SEQUENCES = 256
 #: Counterfactual-set selectors for :func:`solve_sla_sizing`.
 SLA_SENSITIVITY_BASELINE = "baseline"
 SLA_SENSITIVITY_FULL = "full"
-_MIN_ROW_LEADING_DIMS = 2
 _US_PER_MS = 1000.0
 _MS_PER_SECOND = 1000.0
-_DUPLEX_HALF_DIVISOR = 2.0
-_MIN_COLL_GROUP_SIZE = 2
-_MIN_COLL_PAIR_GROUP = (0, 1)
-_BAND_FLOOR_COLLECTIVES = ("allgather", "reduce_scatter", "allreduce")
-_BAND_RING_ALGOS = frozenset({"ring", "pairwise"})
 _SLA_METRICS: dict[str, SlaMetric] = {
     "decode": "tpot_ms", "prefill": "ttft_ms", "denoise_step": "step_latency_ms",
 }
@@ -248,7 +231,7 @@ def solve_sla_sizing(
     scenario_list = [dict(scenario) for scenario in scenario_source]
     for scenario in scenario_list:
         if "target_mbu" in scenario:
-            raise ValueError("target_efficiency_scaling_retired:use_optimize_ladder")
+            raise ValueError("target_efficiency_scaling_retired:use_evaluate_modeling")
         for key in _SCALE_KEYS:
             _check_pos_float(f"scenario_scale_{key}", scenario.get(key, 1.0))
 
@@ -409,11 +392,6 @@ def _sla_async_memory(
         "hbm_bound_at_baseline": _integer(base_r["b_vram_max"]) < _integer(base_r["b_sla"]),
         "disabling_async_unlocks_concurrency": b_vram_sync > b_vram_async and b_vram_async < _integer(base_r["b_sla"]),
     }
-
-
-def _cohort_die_ranks(case: CaseSpec, group: tuple[int, ...]) -> tuple[int, ...]:
-    placement = case.machine.validate_placement(case.runtime.parallel)
-    return tuple(int(rk) for rk in placement.physical_ranks_for_cohort(group))
 
 
 def _cohort_hw_signature(case: CaseSpec, group: tuple[int, ...]) -> tuple[Hashable, ...]:
@@ -1108,312 +1086,6 @@ class _SLASizingRun:
                     "service_capacity_rps": b * self.dp / residence_s if residence_s else None,
                 }
         return {"arrival_rps": arrival_rps, "feasible": False, "b": None, "max_batch_per_dp": limit}
-
-    @staticmethod
-    def _collective_band_floor_info(
-        eff_case: CaseSpec, eval_ctx: EvaluationContext | ExecutionBindings | None, links: Sequence[Link],
-    ) -> _BandFloorInfo:
-        """Return collective floors, program selection and topology for all ``b' >= b``."""
-        bindings = eval_ctx if isinstance(eval_ctx, ExecutionBindings) or eval_ctx is None else eval_ctx.bindings
-        topo = bindings.topology if bindings is not None else None
-        if topo is None or not topo._has_primitive_table:
-            return {}, None, None
-        kernels = eff_case.runtime.kernels
-        pos_links = [
-            lk for lk in links
-            if float(lk.capacity_bytes_per_ms) > 0.0
-            and len(lk.members or ()) >= _MIN_COLL_GROUP_SIZE
-        ]
-        if not pos_links:
-            return {}, None, None
-        all_bands: list[CollectiveBandSpec] = []
-        protocol_bands: Callable[[str], Sequence[CollectiveBandSpec]] = topo.link_protocol_bands
-        for lk in pos_links:
-            bands = tuple(protocol_bands(lk.name))
-            if not bands:
-                return {}, None, None
-            all_bands.extend(bands)
-        if not all_bands:
-            return {}, None, None
-        p18_col = topo._p18_measured_collective.strip().lower()
-        p18_cands_us: list[float] = []
-        for val in (topo.p18_startup_us, topo.p18_eager_startup_us):
-            if val > 0.0:
-                p18_cands_us.append(val)
-        p19_cands_us: list[float] = []
-        uncoalesced = bool(topo._p19_uncoalesced_duplex)
-        host_sub_us = float(topo._p15_host_submit_us or 0.0)
-        p19_blk = float(topo._p19_duplex_blocked_us or 0.0)
-        if p19_blk > 0.0:
-            p19_cands_us.append(p19_blk / _DUPLEX_HALF_DIVISOR if uncoalesced else p19_blk)
-        p19_egr = float(topo._p19_duplex_eager_us or 0.0)
-        if p19_egr > 0.0:
-            egr_floor = (
-                p19_egr / _DUPLEX_HALF_DIVISOR
-                if uncoalesced
-                else max(0.0, p19_egr - host_sub_us)
-            )
-            if egr_floor > 0.0:
-                p19_cands_us.append(egr_floor)
-        oneshot_us = float(topo._oneshot_startup_ms()) * _US_PER_MS
-        floors_ms: dict[str, float] = {}
-        for fam in _BAND_FLOOR_COLLECTIVES:
-            min_ds_us = min(
-                float(topo.collective_device_step_us(
-                    fam, _MIN_COLL_PAIR_GROUP,
-                    alpha_us=float(band.startup_us or 0.0),
-                    stack="graph", phase_count=1, total_rounds=1,
-                    startup_scope=str(band.startup_scope or "step"),
-                ))
-                for band in all_bands
-            )
-            if min_ds_us <= 0.0:
-                continue
-            cands = [min_ds_us, *p19_cands_us]
-            if p18_cands_us and (not p18_col or p18_col == fam):
-                cands.extend(p18_cands_us)
-            if fam == "allreduce" and oneshot_us > 0.0:
-                cands.append(oneshot_us)
-            floor_us = min(cands)
-            if floor_us > 0.0:
-                floors_ms[fam] = floor_us / _US_PER_MS
-        if not floors_ms:
-            return {}, None, None
-        return floors_ms, select_execution_programs(kernels), topo
-
-    @staticmethod
-    def _hardware_floor_caps(
-        eff_case: CaseSpec, eval_ctx: EvaluationContext | ExecutionBindings | None = None, *,
-        dies: Sequence[Device] | None = None,
-    ) -> _HardwareFloorCaps:
-        from mindie_agent.sim.primitives.loader import resolve_sim_rate_overlay
-        from mindie_agent.sim.schema.datapath import datapath_for_devices
-
-        dies = tuple(dies) if dies is not None else eff_case.machine.dies
-        bindings = eval_ctx if isinstance(eval_ctx, ExecutionBindings) or eval_ctx is None else eval_ctx.bindings
-        pt = bindings.primitive_table if bindings is not None else None
-        max_hbm_ms = 0.0
-        max_vec_ms = 0.0
-        max_l2_bytes = 0.0
-        cube_peaks_ms: dict[str, float] = {}
-        custom_inv = bool((eff_case.runtime.kernels).get("invocations"))
-        invs_per_die: list[dict[str, float]] = []
-        links = eff_case.machine.links
-        tchannels = eff_case.machine.transfer_channels
-        for die in dies:
-            rates = dict(die.rates)
-            peaks = dict(die.compute_peaks)
-            hbm_s = float(rates.get("hbm", 0.0) or 0.0)
-            vec_s = float(rates.get("vector", 0.0) or 0.0)
-            hbm_r = die.hbm_read_bytes_per_s.value_or(0.0)
-            hbm_w = die.hbm_write_bytes_per_s.value_or(0.0)
-            if pt is not None:
-                _, dp_eff = datapath_for_devices((die,), links=links, transfer_channels=tchannels)
-                ov = resolve_sim_rate_overlay(pt, dp_eff, sku=die.sku)
-                ov_rates = dict(ov.rates)
-                if "hbm" in ov_rates:
-                    hbm_s = min(float(ov_rates["hbm"]), hbm_s) if hbm_s > 0.0 else float(ov_rates["hbm"])
-                if "vector" in ov_rates:
-                    vec_s = min(float(ov_rates["vector"]), vec_s) if vec_s > 0.0 else float(ov_rates["vector"])
-                if ov.hbm_read_bytes_per_s.present:
-                    raw_h = float(rates.get("hbm", 0.0) or 0.0)
-                    hbm_r = min(float(ov.hbm_read_bytes_per_s.value), raw_h) if raw_h > 0.0 else float(ov.hbm_read_bytes_per_s.value)
-                if ov.hbm_write_bytes_per_s.present:
-                    raw_h = float(rates.get("hbm", 0.0) or 0.0)
-                    hbm_w = min(float(ov.hbm_write_bytes_per_s.value), raw_h) if raw_h > 0.0 else float(ov.hbm_write_bytes_per_s.value)
-                peaks.update(dict(ov.compute_peaks))
-            for fmt, val in peaks.items():
-                f_ms = float(val or 0.0) / 1000.0
-                if f_ms > cube_peaks_ms.get(str(fmt).lower(), 0.0):
-                    cube_peaks_ms[str(fmt).lower()] = f_ms
-            max_vec_ms = max(max_vec_ms, vec_s / 1000.0)
-            max_hbm_ms = max(max_hbm_ms, max(hbm_s, hbm_r, hbm_w) / 1000.0)
-            l2_bytes = next((size for kind, size in die.buffers if kind == "l2"), 0)
-            max_l2_bytes = max(max_l2_bytes, float(l2_bytes))
-            if not custom_inv:
-                invs_per_die.append({
-                    str(k): float(v.minimum_ms or 0.0)
-                    for k, v in dict(die.kernel_invocations).items()
-                })
-        min_inv_by_class: dict[str, float] = {}
-        if not custom_inv and invs_per_die and len(invs_per_die) == len(dies):
-            shared_classes = set.intersection(*(set(m) for m in invs_per_die))
-            for cls in shared_classes:
-                min_inv_by_class[cls] = min(m[cls] for m in invs_per_die)
-        per_rank_egress: dict[int, float] = {}
-        min_link_lat_ms = math.inf
-        has_pos_cap = any(float(item.capacity_bytes_per_ms) > 0.0 for item in links)
-        for lk in links:
-            cap = float(lk.capacity_bytes_per_ms)
-            lat_us = float(lk.latency_us)
-            if cap > 0.0 or not has_pos_cap:
-                min_link_lat_ms = min(min_link_lat_ms, max(0.0, lat_us) / 1000.0)
-            members = tuple(lk.members or ())
-            sem = str(lk.semantics or "").lower()
-            mult = max(1, len(members) - 1) if (sem == "per_pair" or not sem) and len(members) > 1 else 1
-            for r in (members or (0,)):
-                per_rank_egress[int(r)] = per_rank_egress.get(int(r), 0.0) + cap * float(mult)
-        max_link_ms = max(per_rank_egress.values(), default=0.0)
-        hop_lat_ms = 0.0 if not math.isfinite(min_link_lat_ms) else min_link_lat_ms
-        coll_floor_info = _SLASizingRun._collective_band_floor_info(eff_case, eval_ctx, links)
-        return (
-            max_hbm_ms, max_vec_ms, cube_peaks_ms, max(cube_peaks_ms.values(), default=0.0),
-            max_link_ms, hop_lat_ms, max_l2_bytes, min_inv_by_class, links, coll_floor_info,
-        )
-
-    @staticmethod
-    def _op_floor_contribution(
-        op: OpSpec,
-        *,
-        b: int,
-        inv_b: float,
-        q_tokens: int,
-        graph_sp_padded_rows: int,
-        phase: str,
-        context: int,
-        runtime_shared_prefix: bool,
-        caps: _HardwareFloorCaps,
-        attn_fams: frozenset[str],
-        non_kernel_fams: frozenset[str],
-        stage_wb: dict[int, float],
-        stage_gg: dict[int, float],
-        stage_kv: dict[int, float],
-        stage_cube: dict[int, float],
-        stage_vec: dict[int, float],
-        stage_link: dict[int, float],
-    ) -> tuple[float, float, bool]:
-        """[Cohesive-Pipeline] Accumulate one op's stage work floors and return ``(a_op, c_op, used_gg)``."""
-        (
-            max_hbm_ms, max_vec_ms, cube_peaks_ms, max_cube_ms,
-            max_link_ms, hop_lat_ms, _max_l2_bytes, min_inv_by_class, _links, coll_floor_info,
-        ) = caps
-        coll_band_floor_ms, floor_recipes, floor_topo = coll_floor_info
-        min_cube_inv = min_inv_by_class.get("cube", 0.0)
-        min_vec_inv = min_inv_by_class.get("vector", 0.0)
-        st = op.stage
-        sem = op.semantic_shape
-        loc = op.local_shape
-        sem_scale = (
-            min(1.0, float(sem[0]) / float(loc[0]))
-            if (sem and loc and float(loc[0]) > 0.0 and float(sem[0]) > 0.0)
-            else 1.0
-        )
-        fam = op.family
-        execution = op.execution
-        active_rows = execution.attention.query_rows.value_or(int(b) * max(1, int(q_tokens)))
-        physical_query_rows = op.capture_replay.graph_physical_query_rows.value_or(0)
-        phys_rows = max(physical_query_rows, int(graph_sp_padded_rows))
-        if active_rows > 0 and phys_rows > active_rows:
-            # Unpadded multi-dim ops (attention, logits) keep leading dim <= active_rows
-            # and tokens_global <= active_rows; captured and SP-padded ops carry padded rows.
-            op_unpadded = (
-                physical_query_rows <= active_rows
-                if fam == "grouped_gemm"
-                else (
-                    len(sem) >= _MIN_ROW_LEADING_DIMS
-                    and float(sem[0]) <= float(active_rows)
-                    and (not loc or float(loc[0]) <= float(active_rows))
-                )
-            )
-            if not op_unpadded:
-                sem_scale = min(sem_scale, float(active_rows) / float(phys_rows))
-        if (active_rows > 0 and fam != "grouped_gemm"
-                and len(sem) >= _MIN_ROW_LEADING_DIMS and float(sem[0]) > float(active_rows)):
-            sem_scale = min(sem_scale, float(active_rows) / float(sem[0]))
-        op_hbm = op.hbm_bytes
-        wb = float(op.quant.packed_weight_bytes.value_or(0))
-        if not wb and execution.operands.present:
-            wb = execution.operands.value.weight_bytes.value_or(0.0)
-        a_op, c_op, used_gg = 0.0, 0.0, False
-        if op_hbm > 0.0 and wb > 0.0:
-            w_eff = min(wb, op_hbm)
-            if fam == "grouped_gemm" or execution.moe.expected_active_experts.present:
-                w_eff *= sem_scale
-            stage_wb[st] = stage_wb.get(st, 0.0) + w_eff
-            if max_hbm_ms > 0.0:
-                a_op = w_eff / max_hbm_ms
-        elif op_hbm > 0.0 and wb <= 0.0 and fam == "grouped_gemm":
-            gg_eff = op_hbm * sem_scale
-            stage_gg[st] = stage_gg.get(st, 0.0) + gg_eff
-            if max_hbm_ms > 0.0:
-                a_op = gg_eff / max_hbm_ms
-                used_gg = True
-        elif (op_hbm > 0.0 and wb <= 0.0 and phase == "decode"
-              and context > 0 and fam in attn_fams):
-            attention = execution.attention
-            kv_b = min(attention.cert_kv_hbm_read_bytes.value_or(op_hbm), op_hbm) * sem_scale
-            op_shared_prefix = runtime_shared_prefix or (
-                attention.attention_contract.present and attention.attention_contract.value.shared_prefix
-            )
-            if op_shared_prefix:
-                stage_wb[st] = stage_wb.get(st, 0.0) + kv_b
-                if max_hbm_ms > 0.0:
-                    a_op = kv_b / max_hbm_ms
-            else:
-                stage_kv[st] = stage_kv.get(st, 0.0) + kv_b
-                if max_hbm_ms > 0.0:
-                    c_op = (kv_b / max_hbm_ms) * inv_b
-        mflops = op.matrix_flops
-        c_ms = 0.0
-        if mflops and max_cube_ms > 0.0:
-            c_ms = sum(
-                float(fl or 0.0) * sem_scale / cube_peaks_ms.get(str(fmt).lower(), max_cube_ms)
-                for fmt, fl in mflops
-                if float(fl or 0.0) > 0.0
-            )
-        else:
-            fl = op.flops
-            if fl > 0.0 and max_cube_ms > 0.0:
-                fmt = (op.quant.compute_format.text_or() or op.dtype).lower()
-                c_ms = fl * sem_scale / cube_peaks_ms.get(fmt, max_cube_ms)
-        if c_ms > 0.0:
-            stage_cube[st] = stage_cube.get(st, 0.0) + c_ms
-            if c_ms > a_op + c_op * float(b):
-                a_op, c_op = 0.0, c_ms * inv_b
-        vops = op.vector_ops
-        if vops > 0.0 and max_vec_ms > 0.0:
-            stage_vec[st] = stage_vec.get(st, 0.0) + (vops * sem_scale / max_vec_ms)
-        lbytes = op.link_bytes
-        if lbytes > 0.0 and max_link_ms > 0.0:
-            # Full-duplex compulsory send volume across all incident peer links of a die.
-            compulsory_link_ms = (0.5 * lbytes * sem_scale) / max_link_ms
-            stage_link[st] = stage_link.get(st, 0.0) + compulsory_link_ms
-            coll_fixed_ms = hop_lat_ms
-            band_ms = coll_band_floor_ms.get(fam, 0.0)
-            if (band_ms > coll_fixed_ms and floor_recipes is not None and floor_topo is not None
-                    and not execution.moe.megamoe_geometry.present):
-                from mindie_agent.sim.prediction.collectives import ring_pairwise
-
-                from ..execution.context import _AlgorithmRecipe, _MeshCapableRecipe
-
-                rec = floor_recipes.select(op)
-                exp_algo = rec.algorithm if isinstance(rec, _AlgorithmRecipe) else None
-                mesh_capable = isinstance(rec, _MeshCapableRecipe) and rec.mesh_capable
-                is_band_rec = (
-                    exp_algo in _BAND_RING_ALGOS
-                    or (exp_algo is None and mesh_capable
-                        and not floor_topo.declares_direct_mesh(op, 0))
-                )
-                if is_band_rec and not ring_pairwise.plan_options(rec, op):
-                    coll_fixed_ms = band_ms
-            if coll_fixed_ms + compulsory_link_ms > a_op + c_op * float(b):
-                a_op, c_op = coll_fixed_ms, compulsory_link_ms * inv_b
-        if (lbytes <= 0.0 and fam not in non_kernel_fams
-                and op.coverage != "pool_release"
-                and execution.lowering.timing_boundary.value_or("device_kernel") == "device_kernel"):
-            pe = execution.lowering.program_execution
-            exp_cls = execution.lowering.invocation_class.text_or() or (
-                pe.value.execution_class.value if pe.present and pe.value.execution_class.present else ""
-            )
-            if exp_cls and (c_ms > 0.0 or vops > 0.0 or op_hbm > 0.0 or op.source_boundary == "kernel"):
-                inv_min = min_inv_by_class.get(str(exp_cls), 0.0)
-            elif not exp_cls:
-                inv_min = max(min_cube_inv if c_ms > 0.0 else 0.0, min_vec_inv if vops > 0.0 else 0.0)
-            else:
-                inv_min = 0.0
-            if inv_min > a_op + c_op * float(b):
-                a_op, c_op = inv_min, 0.0
-        return a_op, c_op, used_gg
 
     def _candidate_record(
         self, b: int, evaluation: _StepSample, *, scen: Mapping[str, SlaReportValue],

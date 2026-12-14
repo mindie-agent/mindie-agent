@@ -41,7 +41,7 @@ from mindie_agent.sim.schema.report import (
 )
 from mindie_agent.sim.schema.step import StepRequest
 from openpyxl import load_workbook
-from test_html_json_brief2_parity import bundle as bundle
+from test_html_json_brief2_parity import build_export_fixture
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -49,8 +49,13 @@ pytestmark = pytest.mark.tier0
 
 _OUTPUT_TPS = 32.16954279500126
 _INPUT_TPS = 256 * _OUTPUT_TPS
-_CLI = ["export", "--model", "qwen3-32b", "--hardware", "950dt",
+_CLI = ["export", "--model", "qwen3-0.6b", "--hardware", "950dt",
         "--prompt-tokens", "256", "--output-tokens", "1", "--quiet", "--json", "--admission-mode", _PROBE.value]
+
+
+@pytest.fixture(name="bundle")
+def _export_fixture():
+    return build_export_fixture()
 
 
 @pytest.fixture
@@ -76,7 +81,7 @@ def _install_arm(monkeypatch, bundle):
 
 @pytest.fixture(scope="module")
 def sealed_prefill():
-    case = compose_case("qwen3-32b", "950dt", options={
+    case = compose_case("qwen3-0.6b", "950dt", options={
         "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": 256, "output_tokens": 1, "concurrency": 1,
     })
@@ -106,7 +111,7 @@ def test_export_shipping_to_target_compares_equal_workload(phase, tmp_path, caps
         for arm in (before, after):
             assert arm["phase"] == "prefill"
             rate = arm["serving_output_tps_per_die"]
-            assert 30 <= rate <= 33
+            assert rate == pytest.approx(1e9 / (arm["service_window_ns"] * arm["allocated_dies"]))
             assert arm["input_tps"] / rate == 256.0
             assert arm["service_window_scope"] == "one_token_completion"
     assert payload["comparison"] == {

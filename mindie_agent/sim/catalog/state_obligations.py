@@ -34,11 +34,15 @@ from mindie_agent.sim.ir.conservation import (
     is_dsa_index_carry,
 )
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalStateEffect, call_exit_id
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
+from mindie_agent.sim.schema.model_types import (
+    AuxiliarySpec,
+    CacheRegionFormatSpec,
+    DraftSpec,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.structure_native import (
@@ -52,7 +56,6 @@ from .cache_draft import _draft_cache_model, _draft_cache_parallel, _effective_d
 from .cache_format import gqa_kv_formats
 from .cache_ownership import cache_component_ranges
 from .checkpoint_reader import bits_per_elem
-from .config import config_mapping, entry_value, replace_declarations
 from .context_parallel import cp_interleave
 from .draft_geometry import draft_layer_plans
 from .draft_spec import effective_draft_context_cap, optional_draft_spec
@@ -96,17 +99,29 @@ _FIXED_STATE_COMPONENTS = frozenset({"recurrent_state", "conv_state", "ple_conv_
 _UPDATED_RING_COMPONENTS = frozenset({"compressor_state", "index_compressor_state", "index_pool_tail"})
 
 
+_FOLDED_MQSMLA_WINDOW_GROUP_SIZE = 32
+_FOLDED_MQSMLA_COMPRESSED_GROUP_SIZE = 16
+
+
 def folded_mqsmla_model(model: ModelSpec) -> ModelSpec:
     """Apply the explicitly selected 544/320 byte ABI to eligible window/long planes."""
-    declared = entry_value(model.metadata, "cache_representations")
-    regions = dict(config_mapping(declared.value)) if declared.present else {}
     # The ABI packs a full 512-element row. Scales are BF16 per 32 FP8 or 16 FP4 elements.
-    packed: JsonObject = {
-        "window": {"dtype": "fp8_e4m3", "group_size": 32, "scale_dtype": "bf16"},
-        "compressed_kv": {"dtype": "fp4_e2m1", "group_size": 16, "scale_dtype": "bf16"},
-    }
-    regions.update(packed)
-    return replace(model, metadata=replace_declarations(model.metadata, {"cache_representations": regions}))
+    new_policy = (
+        model.cache_policy
+        .with_region(CacheRegionFormatSpec(
+            region_key="window",
+            dtype="fp8_e4m3",
+            group_size=_FOLDED_MQSMLA_WINDOW_GROUP_SIZE,
+            scale_dtype="bf16",
+        ))
+        .with_region(CacheRegionFormatSpec(
+            region_key="compressed_kv",
+            dtype="fp4_e2m1",
+            group_size=_FOLDED_MQSMLA_COMPRESSED_GROUP_SIZE,
+            scale_dtype="bf16",
+        ))
+    )
+    return replace(model, cache_policy=new_policy)
 
 
 def _sizes(
@@ -274,10 +289,6 @@ def _request_batches(request: StepRequest) -> tuple[tuple[int, tuple[RequestView
     return tuple(sorted(request.requests_by_replica or ((0, request.requests),)))
 
 
-def _schedule_int(value: JsonValue) -> int:
-    return int(value) if isinstance(value, (str, int, float)) and value else 0
-
-
 def _proposal_width(view: RequestView, configured: int, output_limit: int) -> int:
     generated = 0
     if view.phase == "decode" and view.prompt_tokens:
@@ -314,20 +325,23 @@ def draft_schedule(
     if not runtime_slot.present or request.scope != "model":
         return
     runtime = runtime_slot.value
-    fields = runtime.metadata
-    mode = str(entry_value(fields, "draft_mode").value_or(""))
-    method = str(entry_value(fields, "spec_method").value_or(mode)).strip().lower()
+    spec_in = runtime.speculative_input
+    mode = spec_in.draft_mode
+    method = (spec_in.spec_method or mode).strip().lower()
     if method in {"none", "ngram", "ngram_gpu", "suffix", "suffix_decoding"} or not model.auxiliary.present:
         return
-    raw_k = entry_value(fields, "draft_proposal_tokens").value_or(entry_value(fields, "num_speculative_tokens").value_or(0))
-    configured = _schedule_int(raw_k)
+    configured = spec_in.draft_proposal_count or spec_in.num_speculative_tokens
     if not configured and runtime.dspark.present:
         configured = runtime.dspark.value.step_spec().draft_len
     batches = _request_batches(request)
     scheduled = dict(iterations)
     widths = {
         replica: {
-            view.request_id: _proposal_width(view, configured, entry_value(limits, view.request_id).value_or(0))
+            view.request_id: _proposal_width(
+                view,
+                configured,
+                next((val for key, val in reversed(limits) if key == view.request_id), 0),
+            )
             for view in views if not view.padding
         }
         for replica, views in batches
@@ -339,8 +353,9 @@ def draft_schedule(
         return
     draft = draft_slot.value if draft_slot.present else optional_draft_spec(model, mode or method or "mtp")
     plans = draft_layer_plans(model, mode or method or "mtp")
-    n_predict = _schedule_int(entry_value(fields, "multi_module_mtp_n_predict").value_or(0))
-    cap = effective_draft_context_cap(draft, runtime.metadata)
+    n_predict = spec_in.multi_module_mtp_n_predict
+    cap_val = spec_in.draft_max_model_len
+    cap = effective_draft_context_cap(draft, (("draft_max_model_len", cap_val),) if cap_val > 0 else ())
     global_steps = max(
         (widths[replica][v.request_id] for replica, views in batches for v in views if v.phase == "decode" and not v.padding),
         default=0,

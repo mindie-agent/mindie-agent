@@ -14,10 +14,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -78,10 +77,9 @@ GBSA_METADATA_REUSE_ARCHS = frozenset({"A3", "A5", "DAV_3510", "NPU_ARCH_3510"})
 
 def supports_gbsa_metadata_reuse(runtime: Software | None, machine: Hardware | None) -> bool:
     """Upstream ``hardware_profile.py:370,394,487``: A3 and A5 support reuse; A2 does not."""
-    entries = runtime.metadata if runtime is not None else ()
     for candidate in (
         machine.arch_family if machine is not None else "",
-        declared_field(entries, "arch_family").value_or(""),
+        runtime.stack_context.target_arch if runtime is not None else "",
     ):
         text = str(candidate or "").strip().upper()
         if not text:
@@ -97,10 +95,10 @@ def _machine_fia_arch_id(machine: Hardware | None) -> str:
     if machine is None:
         return ""
 
-    dies = tuple((machine.dies if machine is not None else ()) or ())
+    dies = tuple(machine.dies or ())
     if not dies:
         return ""
-    arch_family = str((machine.arch_family if machine is not None else "") or "").strip().upper()
+    arch_family = str(machine.arch_family or "").strip().upper()
     resolved: set[str] = set()
     for die in dies:
         rates = dict(die.rates or ())
@@ -128,17 +126,21 @@ def _machine_fia_arch_id(machine: Hardware | None) -> str:
     return next(iter(resolved)) if len(resolved) == 1 else ""
 
 
-def _dense_fia_prefill_tiling_key(
-    op: OpSpec, views: Sequence[RequestView], *, mode: str, selected: Selection | None, user_pinned_attn: bool,
-    eff_topk: int, eff_window: int, dense_win: int, eff_cp: int,
+def _dense_fia_prefill_tiling_key_logical(
+    node: LogicalOpNode, views: Sequence[RequestView], *, mode: str, selected: Selection | None,
+    user_pinned_attn: bool, eff_topk: int, eff_window: int, dense_win: int, eff_cp: int,
     width: int, v_width: int, model: ModelSpec | None, quant: QuantSpec | None,
     cacheless: bool, plan: LayerPlan, machine: Hardware | None,
+    prefix_rebound: bool = False, has_explicit_prefill_recipe: bool = False,
 ) -> tuple[str, str] | None:
-    """Return ``(tiling_key, norm_dtype)`` if ``op`` qualifies for dense FIA prefill."""
-
-    if (mode != "prefill" or selected or user_pinned_attn
-            or op.recipe != "flash_attention"
-            or eff_topk > 0 or eff_window > 0 or dense_win > 0 or eff_cp != 1):
+    """Return ``(tiling_key, norm_dtype)`` if ``node`` qualifies for dense FIA prefill (0 .recipe)."""
+    if (
+        mode != "prefill" or selected or user_pinned_attn
+        or prefix_rebound or has_explicit_prefill_recipe
+        or node.execution.lowering.native_kind.present
+        or node.execution.attention.attention_contract.present
+        or eff_topk > 0 or eff_window > 0 or dense_win > 0 or eff_cp != 1
+    ):
         return None
     non_pad = tuple(v for v in views if not v.padding)
     if not non_pad or any(str(v.phase) != "prefill" for v in non_pad):

@@ -2744,6 +2744,12 @@ def _safe_int(val: Any) -> int | None:
 
 
 def _extract_metadata_dict(spec: Any) -> dict[str, Any]:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    if isinstance(spec, LogicalOpNode):
+        from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
+
+        return dict(operator_contract_wire(spec))
     raw_meta = getattr(spec, "metadata", None) if spec is not None else None
     if not raw_meta:
         return {}
@@ -2755,9 +2761,9 @@ def _extract_metadata_dict(spec: Any) -> dict[str, Any]:
         return {}
 
 
-def _extract_program_implementation(row: Any) -> str:
+def _extract_program_implementation(row: object) -> str:
     """Read the implementation identity carried by the evaluated row."""
-    spec = getattr(row, "op_spec", None)
+    spec = _row_op_spec(row)
     meta = _extract_metadata_dict(spec)
     prog = meta.get("program_execution")
     if isinstance(prog, Mapping):
@@ -2955,7 +2961,7 @@ def _detect_dense_fia_prefill_mismatch(
     shape = _case_shape(rec)
     world_size = _case_world_size(rec)
     tv = meta.get("attention_tensor_view") if isinstance(meta.get("attention_tensor_view"), Mapping) else {}
-    live_q_dt = _norm_dtype_token(tv.get("query_dtype") or getattr(spec, "dtype", None))
+    live_q_dt = _norm_dtype_token(tv.get("query_dtype") or _logical_dtype(spec, default=""))
     rec_q_dt = _norm_dtype_token(ck.dtypes.get("query") or ck.dtypes.get("q") or ck.dtypes.get("input"))
     if live_q_dt and rec_q_dt and live_q_dt != rec_q_dt:
         return MISMATCH_KV_DTYPE, f"fia_query_dtype:bench={rec_q_dt} vs live={live_q_dt}"
@@ -3114,11 +3120,8 @@ def detect_v2_profiler_builder_defect(
     uabi_lo = ck.upstream_abi.strip().lower()
     shape = _case_shape(rec)
     extra = case.extra_fields
-    spec = getattr(row, "op_spec", None) if row is not None else None
-    raw_lsh = getattr(spec, "local_shape", ()) or ()
-    local_shape = tuple(
-        int(x) for x in raw_lsh if isinstance(x, (int, float)) and not isinstance(x, bool)
-    )
+    spec = _row_op_spec(row) if row is not None else None
+    local_shape = _logical_shape(spec)
     row_impl = str(getattr(row, "implementation", "") or "").strip().lower() if row is not None else ""
     row_oid = str(getattr(row, "op_id", "") or "").strip().lower() if row is not None else ""
 
@@ -3244,9 +3247,8 @@ def detect_benchmark_contract_mismatch(
     ck = rec.canonical_key
     row_impl = str(getattr(row, "implementation", "") or "").strip()
     row_fam = str(getattr(row, "family", "") or "").strip().lower()
-    spec = getattr(row, "op_spec", None)
-    raw_lsh = getattr(spec, "local_shape", ()) or ()
-    local_shape = tuple(int(x) for x in raw_lsh if isinstance(x, (int, float)) and not isinstance(x, bool))
+    spec = _row_op_spec(row)
+    local_shape = _logical_shape(spec)
     meta = _extract_metadata_dict(spec)
     uabi_lo = ck.upstream_abi.strip().lower()
     builder_lo = ck.bench_builder.strip().lower()
@@ -3271,9 +3273,7 @@ def detect_benchmark_contract_mismatch(
             return abi_hit
 
     row_oid_lo = str(getattr(row, "op_id", "") or "").strip().lower()
-    row_recipe_lo = str(
-        getattr(row, "recipe", "") or getattr(spec, "recipe", "") or ""
-    ).strip().lower()
+    row_recipe_lo = (_row_recipe(row) or _logical_recipe(spec)).strip().lower()
     is_mla_grouped_output = (
         builder_lo == "grouped_matmul"
         and (
@@ -4454,8 +4454,8 @@ def _infer_block_stage(row: Any) -> str:
     row_scope = str(getattr(row, "model_scope", "") or "").strip().lower()
     if row_scope == "draft":
         return "speculative_draft_block"
-    spec = getattr(row, "op_spec", None)
-    meta = dict(getattr(spec, "metadata", None) or ()) if spec is not None else {}
+    spec = _row_op_spec(row)
+    meta = _extract_metadata_dict(spec)
     sblock = str(meta.get("structure_block") or "").lower()
     if sblock in {"speculative_draft", "speculative_draft_block", "draft", "mtp", "dspark"}:
         return "speculative_draft_block"
@@ -4519,10 +4519,10 @@ def _row_matches_ref_coordinates(row: Any, ref: BoundReverseIndexRef) -> bool:
     return True
 
 
-def _is_fused_lightning_indexer_row(cand: Any) -> bool:
+def _is_fused_lightning_indexer_row(cand: object) -> bool:
     if str(getattr(cand, "family", "") or "").strip().lower() != "indexer":
         return False
-    meta = _extract_metadata_dict(getattr(cand, "op_spec", None))
+    meta = _extract_metadata_dict(_row_op_spec(cand))
     fused = meta.get("fused_members")
     has_fused_member = (
         isinstance(fused, Sequence)
@@ -4683,7 +4683,7 @@ def _l2_row_matches_context(
         return False
     cap_lo = capture_mode.strip().lower()
     if cap_lo:
-        meta = _extract_metadata_dict(getattr(row, "op_spec", None))
+        meta = _extract_metadata_dict(_row_op_spec(row))
         row_cap = str(meta.get("graph_capture_mode") or "").strip().lower()
         if row_cap:
             if cap_lo == "eager" and row_cap not in {"none", "eager"}:
@@ -4872,11 +4872,8 @@ def _l2_candidate_match_score(
         abi_score = 2
 
     node_shape = node_doc.get("shape") if isinstance(node_doc.get("shape"), Mapping) else {}
-    spec = getattr(row, "op_spec", None)
-    raw_lsh = getattr(spec, "local_shape", ()) or ()
-    local_shape = tuple(
-        int(x) for x in raw_lsh if isinstance(x, (int, float)) and not isinstance(x, bool)
-    )
+    spec = _row_op_spec(row)
+    local_shape = _logical_shape(spec)
     shape_score = _l2_shape_match_score(
         builder_lo, node_abi, node_shape, row_fam, row_oid, spec, local_shape,
     )
@@ -5046,13 +5043,13 @@ def _resolve_unique_l2_assignment_with_status(
         # unordered multiset of Spine occurrences and swap only structurally identical siblings.
         base_sol = solutions[0]
         base_rows = frozenset(base_sol.values())
-        def _row_sig(idx: int) -> tuple[str, str, tuple[Any, ...]]:
+        def _row_sig(idx: int) -> tuple[str, str, tuple[int, ...]]:
             rw = stage_rows[idx]
-            sp = getattr(rw, "op_spec", None)
+            sp = _row_op_spec(rw)
             return (
                 str(getattr(rw, "family", "") or ""),
                 str(getattr(rw, "implementation", "") or ""),
-                tuple(getattr(sp, "local_shape", ()) or ()),
+                _logical_shape(sp),
             )
         isomorphic = all(
             frozenset(sol.values()) == base_rows
@@ -5226,14 +5223,19 @@ def replay_l2_execution_graph(
     replica: int = 0,
 ) -> tuple[float, dict[str, tuple[float, float]]]:
     """Replay L2 subgraph through one cold Engine initialized at graph entry."""
-    from mindie_agent.sim.prediction.evaluation import EvaluationContext
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+    from mindie_agent.sim.prediction.evaluation import EvaluationContext, select_execution_programs
     from mindie_agent.sim.prediction.execution.operator_replay import (
         OperatorProgramReplay,
-        _prepare_op_for_replay,
-        _replay_scope,
+        _prepare_node_for_replay_logical,
+        _replay_scope_logical,
     )
+    from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
     from mindie_agent.sim.prediction.network.cost import CostLedger
     from mindie_agent.sim.prediction.program import NativeProgram
+    from mindie_agent.sim.public.operator_replay import _is_fused_megamoe_node
+    from mindie_agent.sim.schema.step import StepRequest
 
     if str(clock_operator or SIM_CLOCK_OPERATOR).strip().lower() not in SUPPORTED_CLOCK_OPERATORS:
         raise CampaignIntegrityError(f"unsupported_clock_operator:{clock_operator}")
@@ -5244,13 +5246,18 @@ def replay_l2_execution_graph(
     if not order:
         return 0.0, {}
 
-    ctx = EvaluationContext.create(parsed)
-    recipes = ctx.bindings.recipes
+    book = select_execution_programs(parsed.runtime.kernels)
+    feature_plan = EMPTY_SLOT
+    if any(_is_fused_megamoe_node(node_ops[nid]) for nid in order):
+        req = StepRequest("decode", tokens=1, context=0, sequences=1, scope="body")
+        feature_plan = Slot.of(CanonicalOriginSpine(parsed).resolve_environment(req).feature_plan)
+    recipes = LeafReplayPrograms(book, parsed, feature_plan=feature_plan)
+    ctx = EvaluationContext.create(parsed, recipes=recipes)
     prepared_ops = {
-        nid: _prepare_op_for_replay(node_ops[nid], case=parsed, decode_alltoallv=True)
+        nid: _prepare_node_for_replay_logical(node_ops[nid], case=parsed, decode_alltoallv=True)
         for nid in order
     }
-    r_scope = _replay_scope(tuple(prepared_ops.values()), None)
+    r_scope = _replay_scope_logical(tuple(prepared_ops.values()), None)
     execution = OperatorProgramReplay(
         parsed,
         ctx.cost,
@@ -5266,11 +5273,11 @@ def replay_l2_execution_graph(
     start_events: dict[str, Any] = {}
     stream_tail: dict[str, Any] = {}
     for nid in order:
-        op, recipe = execution.prepare(prepared_ops[nid], replica)
-        op_ctx = execution._context(op, replica, r_scope, recipe=recipe)
+        op, recipe = execution.prepare_logical(prepared_ops[nid], replica)
+        op_ctx = execution._context_logical(op, replica, r_scope, recipe=recipe)
         program = execution.lower_program(op_ctx, recipe)
         program = execution._apply_stream_owners_program(op_ctx, program)
-        stream_key = str(getattr(op, "stream", None) or "main")
+        stream_key = str(op.stream or "main")
         deps = [complete_events[p] for p in preds[nid]]
         if stream_key in stream_tail and stream_tail[stream_key] not in deps:
             deps.append(stream_tail[stream_key])
@@ -5288,7 +5295,7 @@ def replay_l2_execution_graph(
                 resource_names=execution.native_resource_names(
                     op_ctx, program, rank=rank_index, replica=replica,
                 ),
-                transport=execution.native_transport(op, replica),
+                transport=execution.native_transport_logical(op, replica),
             )[0]
         else:
             done_ev = program.start(engine, f"l2:{nid}", start_ev)
@@ -5305,9 +5312,35 @@ def replay_l2_execution_graph(
     return span_us, intervals_us
 
 
-def _infer_row_engine_key(row: Any) -> str:
-    spec = getattr(row, "op_spec", None)
-    stream = str(getattr(spec, "stream", None) or getattr(row, "stream", None) or "main")
+def _row_stream(row: object) -> str:
+    from types import SimpleNamespace
+
+    from mindie_agent.sim.schema.report import OperatorExportRow
+    from mindie_agent.sim.schema.step import OperatorSequenceRow
+
+    if isinstance(row, (OperatorExportRow, OperatorSequenceRow)):
+        return str(row.stream or "main")
+    if isinstance(row, SimpleNamespace):
+        return str(row.__dict__.get("stream") or "main")
+    return "main"
+
+
+def _row_recipe(row: object) -> str:
+    from types import SimpleNamespace
+
+    from mindie_agent.sim.schema.report import OperatorExportRow
+    from mindie_agent.sim.schema.step import OperatorSequenceRow
+
+    if isinstance(row, (OperatorExportRow, OperatorSequenceRow)):
+        return str(row.recipe or "")
+    if isinstance(row, SimpleNamespace):
+        return str(row.__dict__.get("recipe") or "")
+    return ""
+
+
+def _infer_row_engine_key(row: object) -> str:
+    spec = _row_op_spec(row)
+    stream = spec.stream if (spec is not None and spec.stream) else _row_stream(row)
     return f"stream:{stream}"
 
 
@@ -5333,16 +5366,300 @@ def _observed_kernels_indicate_scatter_nd(rec: BoundCampaignCase | None) -> bool
     return False
 
 
+def _logical_shape(node: object) -> tuple[int, ...]:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.prediction.fusion_regions import node_primary_shape
+
+    if not isinstance(node, LogicalOpNode):
+        return ()
+    if node.execution.matrix.present and node.execution.matrix.value.matrix_shape.present:
+        return node.execution.matrix.value.matrix_shape.value
+    if node.logical_attrs.matrix_geometry.present:
+        geo = node.logical_attrs.matrix_geometry.value
+        return (geo.m, geo.n, geo.k)
+    return node_primary_shape(node)
+
+
+def _logical_dtype(node: object, default: str = "bf16") -> str:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.prediction.fusion_regions import node_primary_dtype
+
+    if not isinstance(node, LogicalOpNode):
+        return default
+    if node.quant.execution_compute_format.present:
+        exec_dt = node.quant.execution_compute_format.value.strip()
+        if exec_dt:
+            return exec_dt
+    if node.quant.input_dtype.present:
+        return node.quant.input_dtype.value.value
+    if node.quant.compute_dtype.present:
+        return node.quant.compute_dtype.value.value
+    if (
+        node.logical_outputs
+        or node.quant.output_dtype.present
+        or node.quant.output_format.present
+        or node.logical_inputs
+    ):
+        return node_primary_dtype(node).value or default
+    return default
+
+
+def _logical_family(node: object) -> str:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    if not isinstance(node, LogicalOpNode):
+        return ""
+    if node.semantic_kind != "custom":
+        return str(node.semantic_kind)
+    if node.execution.lowering.semantic_family.present:
+        return node.execution.lowering.semantic_family.value.value
+    return str(node.semantic_kind)
+
+
+def _logical_recipe(node: object) -> str:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    if not isinstance(node, LogicalOpNode):
+        return ""
+    return node.execution.lowering.implementation.value if node.execution.lowering.implementation.present else ""
+
+
+def _logical_link_bytes(node: object) -> float:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    if not isinstance(node, LogicalOpNode):
+        return 0.0
+    if node.sharding.wire_bytes.present:
+        return float(node.sharding.wire_bytes.value)
+    if node.execution.lowering.resource_work.present:
+        return float(node.execution.lowering.resource_work.value.hccl_bytes)
+    return 0.0
+
+
+def _logical_rw(
+    node: object,
+) -> tuple[float, float, float, float, float, tuple[tuple[str, float], ...]]:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    if not isinstance(node, LogicalOpNode) or not node.execution.lowering.resource_work.present:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, ()
+    rw = node.execution.lowering.resource_work.value
+    mte2 = float(rw.mte2_aic_bytes + rw.mte2_aiv_bytes) or float(rw.hbm_read_bytes)
+    mte3 = float(rw.mte3_bytes) or float(rw.hbm_write_bytes)
+    hbm = float(rw.hbm_read_bytes + rw.hbm_write_bytes)
+    vec = float(rw.aiv_ops)
+    mf = tuple((str(dt), float(val)) for dt, val in rw.aic_flops if float(val) > 0.0)
+    flops = float(sum(val for _, val in mf))
+    return mte2, mte3, hbm, vec, flops, mf
+
+
+def _with_logical_rank_placement(node: object, ranks_t: tuple[int, ...]) -> object:
+    from dataclasses import replace as _dc_replace
+
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(node, LogicalOpNode):
+        return node
+    sharding = _dc_replace(
+        node.sharding,
+        group_ranks=ranks_t,
+        comm_group_size=Slot.of(len(ranks_t)),
+    )
+    execution = node.execution
+    if execution.transport.present and execution.transport.value.collective.present:
+        coll = _dc_replace(
+            execution.transport.value.collective.value,
+            explicit_group_ranks=Slot.of(ranks_t),
+        )
+        execution = _dc_replace(
+            execution,
+            transport=Slot.of(_dc_replace(execution.transport.value, collective=Slot.of(coll))),
+        )
+    return _dc_replace(node, sharding=sharding, execution=execution)
+
+
+def _update_logical_node(
+    node: object,
+    *,
+    shape: tuple[int, ...] | None = None,
+    dtype: str | None = None,
+    family: str | None = None,
+    recipe: str | None = None,
+    native_kind: str | None = None,
+    mte2: float | None = None,
+    mte3: float | None = None,
+    hbm: float | None = None,
+    vec: float | None = None,
+    flops: float | None = None,
+    matrix_flops: tuple[tuple[str, float], ...] | None = None,
+    link_bytes: float | None = None,
+    preserve_formats: bool = False,
+    quant: object | None = None,
+    ports: object | None = None,
+    sharding: object | None = None,
+    execution: object | None = None,
+    logical_attrs: object | None = None,
+) -> object:
+    from dataclasses import replace as _dc_replace
+
+    from mindie_agent.sim.ir import op_enums
+    from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.logical_graph import (
+        LogicalOpAttributes,
+        LogicalOpNode,
+        TensorSpec,
+    )
+    from mindie_agent.sim.ir.op_contracts import (
+        OpPortContract,
+        OpQuantContract,
+        OpShardingContract,
+    )
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    if not isinstance(node, LogicalOpNode):
+        return node
+    eff_dt = dtype or _logical_dtype(node)
+    dt_code = _standalone_dtype_code(eff_dt)
+    eff_exec = execution if isinstance(execution, OpExecutionContract) else node.execution
+    lowering = eff_exec.lowering
+    sem_kind = node.semantic_kind
+    quant_role = node.quant_role
+    if family is not None:
+        sem_kind, is_custom = _standalone_kernel_family(family)
+        quant_role = sem_kind
+        lowering = _dc_replace(
+            lowering,
+            semantic_family=Slot.of(OpFamilyId(family)) if is_custom else EMPTY_SLOT,
+        )
+    if recipe is not None:
+        lowering = _dc_replace(
+            lowering,
+            implementation=Slot.of(recipe) if recipe else EMPTY_SLOT,
+        )
+    if native_kind is not None:
+        lowering = _dc_replace(
+            lowering,
+            native_kind=Slot.of(SymbolName(native_kind)) if native_kind else EMPTY_SLOT,
+        )
+    work_changed = any(
+        val is not None for val in (mte2, mte3, hbm, vec, flops, matrix_flops, link_bytes)
+    )
+    if work_changed:
+        base_rw = lowering.resource_work.value if lowering.resource_work.present else ResourceWorkTerms()
+        next_aic = base_rw.aic_flops
+        if matrix_flops is not None:
+            next_aic = tuple(
+                (_standalone_compute_precision(k), float(v))
+                for k, v in matrix_flops
+                if float(v) > 0.0
+            )
+        elif flops is not None:
+            next_aic = (
+                ((_standalone_compute_precision(eff_dt), float(flops)),)
+                if float(flops) > 0.0
+                else ()
+            )
+        next_mte2 = base_rw.mte2_aic_bytes if mte2 is None else float(mte2)
+        next_mte2_aiv = base_rw.mte2_aiv_bytes if mte2 is None else 0.0
+        next_mte3 = base_rw.mte3_bytes if mte3 is None else float(mte3)
+        next_hbm_r = base_rw.hbm_read_bytes
+        next_hbm_w = base_rw.hbm_write_bytes
+        if mte2 is not None:
+            next_hbm_r = float(mte2)
+        if mte3 is not None:
+            next_hbm_w = float(mte3)
+        if hbm is not None and mte2 is None and mte3 is None:
+            next_hbm_r = float(hbm)
+            next_hbm_w = 0.0
+        elif hbm is not None and mte2 == 0.0 and mte3 is not None and float(hbm) > float(mte3):
+            next_hbm_r = max(0.0, float(hbm) - float(mte3))
+        next_rw = _dc_replace(
+            base_rw,
+            aic_flops=next_aic,
+            aiv_ops=base_rw.aiv_ops if vec is None else float(vec),
+            mte2_aic_bytes=next_mte2,
+            mte2_aiv_bytes=next_mte2_aiv,
+            mte3_bytes=next_mte3,
+            hbm_read_bytes=next_hbm_r,
+            hbm_write_bytes=next_hbm_w,
+            hccl_bytes=base_rw.hccl_bytes if link_bytes is None else float(link_bytes),
+        )
+        lowering = _dc_replace(lowering, resource_work=Slot.of(next_rw))
+    eff_exec = _dc_replace(eff_exec, lowering=lowering)
+    eff_outputs = node.logical_outputs
+    eff_inputs = node.logical_inputs
+    eff_ports = ports if isinstance(ports, OpPortContract) else node.ports
+    if shape is not None:
+        out_name = eff_outputs[0].name if eff_outputs else "output"
+        out_bytes = (
+            max(
+                int(round(mte3)) if mte3 is not None else 0,
+                math.prod(max(1, int(d)) for d in shape) * int(round(dtype_bytes(dt_code.value))),
+            )
+            if shape
+            else int(round(mte3 or 0.0))
+        )
+        eff_outputs = (TensorSpec(out_name, shape, dt_code, out_bytes), *eff_outputs[1:])
+        if ports is None:
+            eff_ports = _dc_replace(
+                eff_ports,
+                output_shape=Slot.of(shape),
+                tensor_outputs=(),
+                tensor_inputs=(),
+                output_layout=EMPTY_SLOT,
+            )
+    if mte2 is not None and eff_inputs:
+        in0 = eff_inputs[0]
+        eff_inputs = (_dc_replace(in0, bytes=int(round(max(0.0, float(mte2))))), *eff_inputs[1:])
+    eff_quant = quant if isinstance(quant, OpQuantContract) else node.quant
+    if quant is None and dtype is not None and not preserve_formats:
+        num_fmt = op_enums.parse_numeric_format(dt_code.value)
+        eff_quant = _dc_replace(
+            eff_quant,
+            input_dtype=Slot.of(dt_code),
+            output_dtype=Slot.of(dt_code),
+            input_format=Slot.of(num_fmt),
+            output_format=Slot.of(num_fmt),
+        )
+    eff_sharding = sharding if isinstance(sharding, OpShardingContract) else node.sharding
+    if link_bytes is not None:
+        eff_sharding = _dc_replace(
+            eff_sharding,
+            wire_bytes=Slot.of(float(link_bytes)) if float(link_bytes) > 0.0 else EMPTY_SLOT,
+        )
+    eff_attrs = logical_attrs if isinstance(logical_attrs, LogicalOpAttributes) else node.logical_attrs
+    return _dc_replace(
+        node,
+        semantic_kind=sem_kind,
+        quant_role=quant_role,
+        logical_inputs=eff_inputs,
+        logical_outputs=eff_outputs,
+        logical_attrs=eff_attrs,
+        ports=eff_ports,
+        quant=eff_quant,
+        sharding=eff_sharding,
+        execution=eff_exec,
+    )
+
+
 def _align_l1_routing_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     uabi_raw: str,
-) -> Any:
-    """Bind ``moe_init_routing`` / ``moe_token_permute`` ``OpSpec`` to exact executed shape."""
+) -> object:
+    """Bind ``moe_init_routing`` / ``moe_token_permute`` ``LogicalOpNode`` to exact executed shape."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     width = _safe_int(shape.get("width"))
     if t is None or t <= 0 or width is None or width <= 0:
@@ -5356,54 +5673,70 @@ def _align_l1_routing_op_spec(
     elems = t * top_k
     mte2_b = float(t) * (float(width) * eb_f + float(top_k * _ROUTING_INDEX_BYTES))
     mte3_b = float(t * top_k) * (float(width) * eb_f + float(_ROUTING_INDEX_BYTES))
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    for stale_key in (
-        "hidden_size", "expert_range", "activation_payload_format",
-        "moe_init_config", "moe_init_routing", "expected_rows", "expected_active_experts",
-    ):
-        meta.pop(stale_key, None)
-    meta["tokens"] = t
-    meta["top_k"] = top_k
-    meta["cols"] = width
-    meta["width"] = width
-    meta["elements"] = elems
-    meta["input_format"] = eff_dt
-    meta["output_format"] = eff_dt
-    meta["read_bytes"] = mte2_b
-    meta["write_bytes"] = mte3_b
-    if experts is not None and experts > 0:
-        meta["num_experts"] = experts
-    if uabi_raw:
-        meta["native_kind"] = uabi_raw
     uabi_lo = uabi_raw.lower()
     recipe_name = "moe_init_routing_v2" if "v2" in uabi_lo else "moe_init_routing_v3"
-    return _dc_replace(
+    dt_code = _standalone_dtype_code(eff_dt)
+    moe = _dc_replace(
+        op_spec.execution.moe,
+        num_experts=Slot.of(experts) if (experts is not None and experts > 0) else op_spec.execution.moe.num_experts,
+        top_k=Slot.of(top_k),
+        moe_init_routing=EMPTY_SLOT,
+        expected_active_experts=EMPTY_SLOT,
+    )
+    token_work = _dc_replace(op_spec.execution.token_work, tokens=Slot.of(t), expected_rows=EMPTY_SLOT)
+    kernels_slot = op_spec.execution.kernels
+    if kernels_slot.present and kernels_slot.value.routing.present:
+        routing_spec = kernels_slot.value.routing.value
+        next_routing = _dc_replace(
+            routing_spec,
+            variant="moe_init_routing_v2" if "v2" in uabi_lo else "moe_init_routing_v3",
+            tokens=t,
+            hidden_size=width,
+            top_k=top_k,
+            num_experts=experts if (experts is not None and experts > 0) else routing_spec.num_experts,
+            dtype=dt_code,
+            output_dtype=dt_code,
+        )
+        kernels_slot = Slot.of(_dc_replace(kernels_slot.value, routing=Slot.of(next_routing)))
+    attrs = _dc_replace(
+        op_spec.logical_attrs,
+        hidden_size=Slot.of(width),
+        elements=Slot.of(elems),
+        top_k=Slot.of(top_k),
+        num_experts=Slot.of(experts) if (experts is not None and experts > 0) else op_spec.logical_attrs.num_experts,
+    )
+    exec_c = _dc_replace(op_spec.execution, moe=moe, token_work=token_work, kernels=kernels_slot)
+    return _update_logical_node(
         op_spec,
-        local_shape=(t, top_k),
-        semantic_shape=(t, top_k),
-        padded_shape=(t, top_k),
-        launch_shape=(t, top_k),
+        shape=(t, top_k),
         dtype=eff_dt,
         recipe=recipe_name,
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=mte2_b + mte3_b,
-        vector_ops=float(elems),
-        metadata=tuple(sorted(meta.items())),
+        native_kind=uabi_raw if uabi_raw else None,
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=mte2_b + mte3_b,
+        vec=float(elems),
+        execution=exec_c,
+        logical_attrs=attrs,
     )
 
 
 def _align_l1_topk_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     uabi_raw: str,
     builder_lo: str,
-) -> Any:
-    """Bind ``moe_gating_topk`` / ``indexer_topk`` ``OpSpec`` to exact executed shape."""
+) -> object:
+    """Bind ``moe_gating_topk`` / ``indexer_topk`` ``LogicalOpNode`` to exact executed shape."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     cand_w = (
         _safe_int(shape.get("e"))
@@ -5413,216 +5746,262 @@ def _align_l1_topk_op_spec(
     )
     if t is None or t <= 0 or cand_w is None or cand_w <= 0:
         return op_spec
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    cur_recipe = str(getattr(op_spec, "recipe", "") or "").strip()
+    cur_recipe = _logical_recipe(op_spec).strip()
+    kernels_slot = op_spec.execution.kernels
+    has_merge = kernels_slot.present and kernels_slot.value.candidate_merge.present
     is_candidate_merge = (
         cur_recipe == "candidate_merge"
-        or "candidate_merge_work" in meta
+        or has_merge
         or uabi_raw in _CANDIDATE_MERGE_ABIS
     )
     if builder_lo == "indexer_topk" and is_candidate_merge:
-        merge_work = dict(meta.get("candidate_merge_work") or {})
-        raw_lsh = getattr(op_spec, "local_shape", ()) or ()
+        raw_lsh = _logical_shape(op_spec)
         old_rows = (
-            _safe_int(merge_work.get("tile_rows"))
+            (kernels_slot.value.candidate_merge.value.tile_rows if has_merge else None)
             or (_safe_int(raw_lsh[0]) if raw_lsh else None)
             or t
         )
         old_rows = max(1, old_rows)
         row_scale = float(t) / float(old_rows)
-        old_k = (_safe_int(raw_lsh[1]) if len(raw_lsh) >= SHAPE_RANK_2D else None) or _safe_int(meta.get("top_k")) or 1
+        old_k = (
+            (_safe_int(raw_lsh[1]) if len(raw_lsh) >= SHAPE_RANK_2D else None)
+            or (kernels_slot.value.candidate_merge.value.top_k if has_merge else None)
+            or (op_spec.execution.attention.sel_topk.value if op_spec.execution.attention.sel_topk.present else None)
+            or 1
+        )
         raw_k = _safe_int(shape.get("top_k")) or _safe_int(shape.get("k"))
         eff_k_merge = (
             raw_k
             if (cand_w > 1 and raw_k is not None and raw_k > 1)
             else max(1, old_k)
         )
-        merge_work["tile_rows"] = t
-        meta["candidate_merge_work"] = merge_work
-        if uabi_raw:
-            meta["native_kind"] = uabi_raw
-        new_mte2 = float(getattr(op_spec, "mte2_bytes", 0.0) or 0.0) * row_scale
-        new_mte3 = float(getattr(op_spec, "mte3_bytes", 0.0) or 0.0) * row_scale
-        new_hbm = float(getattr(op_spec, "hbm_bytes", 0.0) or 0.0) * row_scale
+        if has_merge:
+            cm = _dc_replace(kernels_slot.value.candidate_merge.value, tile_rows=t, top_k=eff_k_merge)
+            kernels_slot = Slot.of(_dc_replace(kernels_slot.value, candidate_merge=Slot.of(cm)))
+        old_mte2, old_mte3, old_hbm, old_vec, _, _ = _logical_rw(op_spec)
+        new_mte2 = old_mte2 * row_scale
+        new_mte3 = old_mte3 * row_scale
+        new_hbm = old_hbm * row_scale
         if new_hbm <= 0.0 and (new_mte2 > 0.0 or new_mte3 > 0.0):
             new_hbm = new_mte2 + new_mte3
-        new_vec = float(getattr(op_spec, "vector_ops", 0.0) or 0.0) * row_scale
-        return _dc_replace(
+        new_vec = old_vec * row_scale
+        exec_c = _dc_replace(op_spec.execution, kernels=kernels_slot)
+        return _update_logical_node(
             op_spec,
-            local_shape=(t, eff_k_merge),
-            semantic_shape=(t, eff_k_merge),
-            padded_shape=(t, eff_k_merge),
-            launch_shape=(t, eff_k_merge),
-            mte2_bytes=new_mte2,
-            mte3_bytes=new_mte3,
-            hbm_bytes=new_hbm,
-            vector_ops=new_vec,
-            metadata=tuple(sorted(meta.items())),
+            shape=(t, eff_k_merge),
+            native_kind=uabi_raw if uabi_raw else None,
+            mte2=new_mte2,
+            mte3=new_mte3,
+            hbm=new_hbm,
+            vec=new_vec,
+            execution=exec_c,
         )
     raw_k = _safe_int(shape.get("top_k")) or _safe_int(shape.get("k"))
-    default_k = _safe_int(meta.get("top_k")) or 1
+    default_k = (
+        (op_spec.execution.moe.top_k.value if op_spec.execution.moe.top_k.present else None)
+        or (op_spec.execution.attention.sel_topk.value if op_spec.execution.attention.sel_topk.present else None)
+        or (op_spec.logical_attrs.top_k.value if op_spec.logical_attrs.top_k.present else None)
+        or 1
+    )
     eff_k = max(1, min(raw_k if (raw_k is not None and raw_k > 0) else default_k, cand_w))
     if builder_lo == "indexer_topk":
-        meta["sort_width"] = cand_w
-        meta["candidate_width"] = cand_w
-        meta["top_k"] = eff_k
-        for stale_key in (
-            "num_experts", "indexer_contract", "fused_members", "structure_subgraphs",
-            "kv_lens", "key_view_shape", "block_table_columns", "candidate_merge_work",
-        ):
-            meta.pop(stale_key, None)
-        if uabi_raw:
-            meta["native_kind"] = uabi_raw
+        next_kernels = (
+            Slot.of(_dc_replace(kernels_slot.value, candidate_merge=EMPTY_SLOT))
+            if kernels_slot.present
+            else EMPTY_SLOT
+        )
+        next_attn = _dc_replace(
+            op_spec.execution.attention,
+            sel_topk=Slot.of(eff_k),
+            indexed_attention_geometry=EMPTY_SLOT,
+            kv_lens=(),
+            block_table_columns=EMPTY_SLOT,
+        )
+        next_moe = _dc_replace(op_spec.execution.moe, num_experts=EMPTY_SLOT)
+        next_fusion = _dc_replace(op_spec.execution.fusion, fused_members=())
+        next_lowering = _dc_replace(op_spec.execution.lowering, structure_subgraphs=())
+        exec_c = _dc_replace(
+            op_spec.execution,
+            attention=next_attn,
+            moe=next_moe,
+            fusion=next_fusion,
+            lowering=next_lowering,
+            kernels=next_kernels,
+        )
+        attrs = _dc_replace(op_spec.logical_attrs, top_k=Slot.of(eff_k), num_experts=EMPTY_SLOT)
         mte2_b = float(t * cand_w) * eb_f
         mte3_b = float(t * eff_k) * (eb_f + float(_TOPK_VALUE_INDEX_EXTRA_BYTES))
         vec_ops = float(t * cand_w)
-        return _dc_replace(
+        return _update_logical_node(
             op_spec,
             family="topk",
             recipe="index_topk",
-            local_shape=(t, eff_k),
-            semantic_shape=(t, eff_k),
-            padded_shape=(t, eff_k),
-            launch_shape=(t, eff_k),
+            shape=(t, eff_k),
             dtype=eff_dt,
+            native_kind=uabi_raw if uabi_raw else None,
             flops=0.0,
-            mte2_bytes=mte2_b,
-            mte3_bytes=mte3_b,
-            hbm_bytes=mte2_b + mte3_b,
-            vector_ops=vec_ops,
-            metadata=tuple(sorted(meta.items())),
+            matrix_flops=(),
+            mte2=mte2_b,
+            mte3=mte3_b,
+            hbm=mte2_b + mte3_b,
+            vec=vec_ops,
+            execution=exec_c,
+            logical_attrs=attrs,
         )
-    else:
-        meta["row_tokens"] = t
-        meta["row_experts"] = cand_w
-        meta["tokens"] = t
-        meta["num_experts"] = cand_w
-        meta["top_k"] = eff_k
-        meta["sort_width"] = cand_w
-        meta["input_format"] = eff_dt
-        meta["output_format"] = eff_dt
-        old_groups = _safe_int(meta.get("groups")) or 0
-        if old_groups > 0:
-            eff_groups = old_groups if (old_groups <= cand_w and cand_w % old_groups == 0) else 1
-            meta["groups"] = eff_groups
-            old_gtopk = _safe_int(meta.get("group_topk")) or 0
-            if old_gtopk > 0:
-                meta["group_topk"] = min(old_gtopk, eff_groups)
-        bias_b = float(cand_w * _NOAUX_BIAS_BYTES) if bool(meta.get("noaux_tc")) else 0.0
-        if bias_b > 0.0:
-            meta["correction_bias_bytes"] = int(bias_b)
-            meta["correction_bias_elements"] = cand_w
-        else:
-            meta.pop("correction_bias_bytes", None)
-            meta.pop("correction_bias_elements", None)
-        if uabi_raw.lower().startswith("aclnnmoegating"):
-            meta["native_kind"] = uabi_raw
-        mte2_b = float(t * cand_w) * eb_f + bias_b
-        mte3_b = float(t * eff_k) * (eb_f + float(_TOPK_VALUE_INDEX_EXTRA_BYTES))
-        meta["read_bytes"] = mte2_b
-        meta["write_bytes"] = mte3_b
-        vec_ops = float(t * cand_w) * max(1.0, math.log2(float(max(_LOG2_FLOOR_CANDIDATES, cand_w))))
-    return _dc_replace(
+    moe = op_spec.execution.moe
+    old_groups = moe.groups.value if moe.groups.present else 0
+    eff_groups = (
+        (old_groups if (old_groups <= cand_w and cand_w % old_groups == 0) else 1)
+        if old_groups > 0
+        else 0
+    )
+    old_gtopk = moe.group_topk.value if moe.group_topk.present else 0
+    eff_gtopk = min(old_gtopk, eff_groups) if (eff_groups > 0 and old_gtopk > 0) else old_gtopk
+    noaux = moe.noaux_tc.value if moe.noaux_tc.present else False
+    bias_b = float(cand_w * _NOAUX_BIAS_BYTES) if noaux else 0.0
+    next_moe = _dc_replace(
+        moe,
+        num_experts=Slot.of(cand_w),
+        top_k=Slot.of(eff_k),
+        groups=Slot.of(eff_groups) if eff_groups > 0 else moe.groups,
+        group_topk=Slot.of(eff_gtopk) if (eff_groups > 0 and old_gtopk > 0) else moe.group_topk,
+        correction_bias_bytes=Slot.of(bias_b) if bias_b > 0.0 else EMPTY_SLOT,
+        correction_bias_elements=Slot.of(cand_w) if bias_b > 0.0 else EMPTY_SLOT,
+    )
+    token_work = _dc_replace(op_spec.execution.token_work, tokens=Slot.of(t))
+    dt_code = _standalone_dtype_code(eff_dt)
+    if kernels_slot.present and kernels_slot.value.routing.present:
+        r_spec = kernels_slot.value.routing.value
+        next_r = _dc_replace(
+            r_spec,
+            tokens=t,
+            num_experts=cand_w,
+            top_k=eff_k,
+            group_count=eff_groups if eff_groups > 0 else r_spec.group_count,
+            group_topk=eff_gtopk if (eff_groups > 0 and old_gtopk > 0) else r_spec.group_topk,
+            dtype=dt_code,
+            output_dtype=dt_code,
+        )
+        kernels_slot = Slot.of(_dc_replace(kernels_slot.value, routing=Slot.of(next_r)))
+    exec_c = _dc_replace(op_spec.execution, moe=next_moe, token_work=token_work, kernels=kernels_slot)
+    attrs = _dc_replace(op_spec.logical_attrs, num_experts=Slot.of(cand_w), top_k=Slot.of(eff_k))
+    mte2_b = float(t * cand_w) * eb_f + bias_b
+    mte3_b = float(t * eff_k) * (eb_f + float(_TOPK_VALUE_INDEX_EXTRA_BYTES))
+    vec_ops = float(t * cand_w) * max(1.0, math.log2(float(max(_LOG2_FLOOR_CANDIDATES, cand_w))))
+    return _update_logical_node(
         op_spec,
-        local_shape=(t, eff_k),
-        semantic_shape=(t, eff_k),
-        padded_shape=(t, eff_k),
-        launch_shape=(t, eff_k),
+        shape=(t, eff_k),
         dtype=eff_dt,
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=mte2_b + mte3_b,
-        vector_ops=vec_ops,
-        metadata=tuple(sorted(meta.items())),
+        native_kind=uabi_raw if uabi_raw.lower().startswith("aclnnmoegating") else None,
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=mte2_b + mte3_b,
+        vec=vec_ops,
+        execution=exec_c,
+        logical_attrs=attrs,
     )
 
 
 def _align_l1_kv_scatter_op_spec(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase | None,
-    shape: Mapping[str, Any],
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     builder_lo: str,
-) -> Any:
+) -> object:
     """Bind ``scatter_index_cache`` vs ``scatter_pa_kv_cache`` to exact executed shape & ABI."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.bindings import PortName
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_contracts import KvPortGeometry
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     w = _safe_int(shape.get("width"))
     if t is None or t <= 0 or w is None or w <= 0:
         return op_spec
     is_scatter_nd = builder_lo == "scatter_index_cache" or _observed_kernels_indicate_scatter_nd(rec)
     plane_row_b = float(w) * eb_f
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
+    dt_code = _standalone_dtype_code(eff_dt)
+    row_b_int = int(round(plane_row_b))
+    _, _, _, old_vec, _, _ = _logical_rw(op_spec)
     if is_scatter_nd:
         write_b = float(t) * plane_row_b
         slot_b = float(t * _ROUTING_INDEX_BYTES)
         new_shape = (t, w)
-        kv_ports = (("key", 1, w, eff_dt, plane_row_b),)
+        kv_ports = (KvPortGeometry(PortName("key"), 1, w, dt_code, Slot.of(row_b_int)),)
         plane_count = 1
         native_kind = "aclnnScatterNdUpdate"
-        old_vec = float(getattr(op_spec, "vector_ops", 0.0) or 0.0)
         vec_ops = float(t) if old_vec > 0.0 else 0.0
     else:
         write_b = float(_KV_TWO_PLANES * t) * plane_row_b
         slot_b = float(t * _SLOT_INDEX_BYTES)
         new_shape = (t, _KV_TWO_PLANES * w)
         kv_ports = (
-            ("key", 1, w, eff_dt, plane_row_b),
-            ("value", 1, w, eff_dt, plane_row_b),
+            KvPortGeometry(PortName("key"), 1, w, dt_code, Slot.of(row_b_int)),
+            KvPortGeometry(PortName("value"), 1, w, dt_code, Slot.of(row_b_int)),
         )
         plane_count = _KV_TWO_PLANES
         native_kind = "aclnnScatterPaKvCache"
-        old_vec = float(getattr(op_spec, "vector_ops", 0.0) or 0.0)
-        old_elems = math.prod(int(d) for d in (getattr(op_spec, "local_shape", ()) or ()) if int(d) > 0)
+        old_elems = math.prod(int(d) for d in _logical_shape(op_spec) if int(d) > 0)
         vec_ops = (
             old_vec * float(_KV_TWO_PLANES * t * w) / float(old_elems)
             if (old_vec > 0.0 and old_elems > 0)
             else 0.0
         )
     read_b = write_b + slot_b
-    for stale_key in ("summary_rows", "kv_epilog_work", "cache_epilog", "scatter_slot_bytes"):
-        meta.pop(stale_key, None)
-    meta["native_kind"] = native_kind
-    meta["kv_ports"] = kv_ports
-    meta["kv_plane_count"] = plane_count
-    meta["slot_table_bytes"] = slot_b
-    meta["slot_table_included_in_hbm"] = True
-    cur_recipe = str(getattr(op_spec, "recipe", "") or "")
+    cur_recipe = _logical_recipe(op_spec)
     eff_recipe = cur_recipe if cur_recipe in _ICW_SCATTER_RECIPES else "scatter_pa_kv_cache"
-    return _dc_replace(
+    ports = _dc_replace(
+        op_spec.ports,
+        kv_ports=kv_ports,
+        output_shape=Slot.of(new_shape),
+        tensor_outputs=(),
+        tensor_inputs=(),
+        output_layout=EMPTY_SLOT,
+    )
+    attn = _dc_replace(op_spec.execution.attention, kv_plane_count=Slot.of(plane_count), cache_epilog=EMPTY_SLOT)
+    mem = _dc_replace(op_spec.execution.memory, slot_table_bytes=Slot.of(slot_b))
+    attrs = _dc_replace(op_spec.logical_attrs, kv_plane_count=Slot.of(plane_count))
+    exec_c = _dc_replace(op_spec.execution, attention=attn, memory=mem)
+    return _update_logical_node(
         op_spec,
-        local_shape=new_shape,
-        semantic_shape=new_shape,
-        padded_shape=new_shape,
-        launch_shape=new_shape,
+        shape=new_shape,
         dtype=eff_dt,
         recipe=eff_recipe,
-        mte2_bytes=read_b,
-        mte3_bytes=write_b,
-        hbm_bytes=read_b + write_b,
-        vector_ops=vec_ops,
-        metadata=tuple(sorted(meta.items())),
+        native_kind=native_kind,
+        mte2=read_b,
+        mte3=write_b,
+        hbm=read_b + write_b,
+        vec=vec_ops,
+        ports=ports,
+        execution=exec_c,
+        logical_attrs=attrs,
     )
 
 
 def _align_l1_vector_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     builder_lo: str,
-) -> Any:
+) -> object:
     """Bind C4 vector builders to exact executed ``(tokens, width)`` preserving R/W semantics."""
-    from dataclasses import replace as _dc_replace
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     w = _safe_int(shape.get("width"))
     if t is None or t <= 0 or w is None or w <= 0:
         return op_spec
-    raw_lsh = getattr(op_spec, "local_shape", ()) or ()
-    old_shape = tuple(int(d) for d in raw_lsh if isinstance(d, (int, float)) and not isinstance(d, bool) and int(d) > 0)
+    raw_lsh = _logical_shape(op_spec)
+    old_shape = tuple(int(d) for d in raw_lsh if int(d) > 0)
     if builder_lo in _L1_SHAPE_ALIGN_ACTIVATION_3D_BUILDERS and len(old_shape) <= SHAPE_RANK_2D:
         return op_spec
     heads = _safe_int(shape.get("heads"))
@@ -5648,78 +6027,45 @@ def _align_l1_vector_op_spec(
         target_shape = (t, w)
     old_elems = math.prod(old_shape) if old_shape else 0
     rec_elems = math.prod(target_shape)
-    old_dt = str(getattr(op_spec, "dtype", None) or eff_dt)
+    old_dt = _logical_dtype(op_spec, eff_dt)
     old_eb_f = float(dtype_bytes(old_dt))
-    old_mte2 = float(getattr(op_spec, "mte2_bytes", 0.0) or 0.0)
-    old_mte3 = float(getattr(op_spec, "mte3_bytes", 0.0) or 0.0)
-    old_hbm = float(getattr(op_spec, "hbm_bytes", 0.0) or 0.0)
-    old_vec = float(getattr(op_spec, "vector_ops", 0.0) or 0.0)
+    old_mte2, old_mte3, old_hbm, old_vec, _, _ = _logical_rw(op_spec)
     elem_ratio = (float(rec_elems) / float(old_elems)) if old_elems > 0 else 1.0
-
-    def _sync_vector_meta(
-        new_mte2: float, new_mte3: float, new_dt: str, *, preserve_formats: bool = False,
-    ) -> tuple[tuple[str, Any], ...]:
-        raw_meta = getattr(op_spec, "metadata", ()) or ()
-        if not raw_meta:
-            return ()
-        meta = dict(raw_meta)
-        if not preserve_formats:
-            if "input_format" in meta:
-                meta["input_format"] = new_dt
-            if "output_format" in meta:
-                meta["output_format"] = new_dt
-        if "read_bytes" in meta:
-            meta["read_bytes"] = new_mte2
-        if "write_bytes" in meta:
-            meta["write_bytes"] = new_mte3
-        return tuple(sorted(meta.items()))
 
     if builder_lo == "tensor_fill":
         write_b = float(rec_elems) * eb_f
         vec_ops = (old_vec * elem_ratio) if (old_elems > 0 and old_vec > 0.0) else 0.0
-        return _dc_replace(
+        return _update_logical_node(
             op_spec,
-            local_shape=target_shape,
-            semantic_shape=target_shape,
-            padded_shape=target_shape,
-            launch_shape=target_shape,
+            shape=target_shape,
             dtype=eff_dt,
-            mte2_bytes=0.0,
-            mte3_bytes=write_b,
-            hbm_bytes=write_b,
-            vector_ops=vec_ops,
-            metadata=_sync_vector_meta(0.0, write_b, eff_dt),
+            mte2=0.0,
+            mte3=write_b,
+            hbm=write_b,
+            vec=vec_ops,
         )
     if builder_lo in {"ssm_state_gather", "ssm_state_scatter"}:
         payload = float(rec_elems) * eb_f
         vec_ops = (old_vec * elem_ratio) if (old_elems > 0 and old_vec > 0.0) else 0.0
-        return _dc_replace(
+        return _update_logical_node(
             op_spec,
-            local_shape=target_shape,
-            semantic_shape=target_shape,
-            padded_shape=target_shape,
-            launch_shape=target_shape,
+            shape=target_shape,
             dtype=eff_dt,
-            mte2_bytes=payload,
-            mte3_bytes=payload,
-            hbm_bytes=2.0 * payload,
-            vector_ops=vec_ops,
-            metadata=_sync_vector_meta(payload, payload, eff_dt),
+            mte2=payload,
+            mte3=payload,
+            hbm=2.0 * payload,
+            vec=vec_ops,
         )
     if builder_lo == "tensor_copy" and old_vec == 0.0 and math.isclose(old_mte2, old_mte3, rel_tol=1e-6, abs_tol=1.0):
         payload = float(rec_elems) * eb_f
-        return _dc_replace(
+        return _update_logical_node(
             op_spec,
-            local_shape=target_shape,
-            semantic_shape=target_shape,
-            padded_shape=target_shape,
-            launch_shape=target_shape,
+            shape=target_shape,
             dtype=eff_dt,
-            mte2_bytes=payload,
-            mte3_bytes=payload,
-            hbm_bytes=2.0 * payload,
-            vector_ops=0.0,
-            metadata=_sync_vector_meta(payload, payload, eff_dt),
+            mte2=payload,
+            mte3=payload,
+            hbm=2.0 * payload,
+            vec=0.0,
         )
     if old_elems <= 0:
         return op_spec
@@ -5733,18 +6079,15 @@ def _align_l1_vector_op_spec(
     new_dt = old_dt if is_cast_pair else eff_dt
     new_mte2 = old_mte2 * byte_ratio
     new_mte3 = old_mte3 * byte_ratio
-    return _dc_replace(
+    return _update_logical_node(
         op_spec,
-        local_shape=target_shape,
-        semantic_shape=target_shape,
-        padded_shape=target_shape,
-        launch_shape=target_shape,
+        shape=target_shape,
         dtype=new_dt,
-        mte2_bytes=new_mte2,
-        mte3_bytes=new_mte3,
-        hbm_bytes=old_hbm * byte_ratio,
-        vector_ops=old_vec * elem_ratio,
-        metadata=_sync_vector_meta(new_mte2, new_mte3, new_dt, preserve_formats=is_cast_pair),
+        mte2=new_mte2,
+        mte3=new_mte3,
+        hbm=old_hbm * byte_ratio,
+        vec=old_vec * elem_ratio,
+        preserve_formats=is_cast_pair,
     )
 
 
@@ -5764,15 +6107,20 @@ _RECURRENT_OPS_PER_ELEM = 8.0
 
 
 def _align_l1_causal_conv_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     builder_lo: str,
-) -> Any:
-    """Bind ``causal_conv1d_*`` ``OpSpec`` bytes & vector ops to exact executed shape."""
+) -> object:
+    """Bind ``causal_conv1d_*`` ``LogicalOpNode`` bytes & vector ops to exact executed shape."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("conv_tokens")) or _safe_int(shape.get("tokens"))
     w = _safe_int(shape.get("conv_width")) or _safe_int(shape.get("width"))
     if t is None or t <= 0 or w is None or w <= 0:
@@ -5789,35 +6137,50 @@ def _align_l1_causal_conv_op_spec(
         mte2_b = x_bytes + w_bytes
         mte3_b = x_bytes
     vec_ops = float(elems * _CAUSAL_CONV_OPS_PER_TAP * state_len)
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    meta["input_format"] = eff_dt
-    meta["output_format"] = eff_dt
-    meta["read_bytes"] = mte2_b
-    meta["write_bytes"] = mte3_b
-    return _dc_replace(
+    dt_code = _standalone_dtype_code(eff_dt)
+    recurrent = _dc_replace(op_spec.execution.recurrent, kernel_width=Slot.of(state_len))
+    token_work = _dc_replace(op_spec.execution.token_work, tokens=Slot.of(t))
+    kernels_slot = op_spec.execution.kernels
+    if kernels_slot.present and kernels_slot.value.recurrent.present:
+        rec_spec = kernels_slot.value.recurrent.value
+        cc_slot = rec_spec.causal_conv
+        if cc_slot.present:
+            cc_slot = Slot.of(_dc_replace(cc_slot.value, width=w, kernel_width=state_len))
+        next_rec = _dc_replace(
+            rec_spec,
+            lengths=(t,),
+            dtype=dt_code,
+            state_dtype=dt_code,
+            causal_conv=cc_slot,
+        )
+        kernels_slot = Slot.of(_dc_replace(kernels_slot.value, recurrent=Slot.of(next_rec)))
+    exec_c = _dc_replace(op_spec.execution, recurrent=recurrent, token_work=token_work, kernels=kernels_slot)
+    return _update_logical_node(
         op_spec,
-        local_shape=(elems,),
-        semantic_shape=(t, w),
-        padded_shape=(elems,),
-        launch_shape=(elems,),
+        shape=(elems,),
         dtype=eff_dt,
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=mte2_b + mte3_b,
-        vector_ops=vec_ops,
-        metadata=tuple(sorted(meta.items())),
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=mte2_b + mte3_b,
+        vec=vec_ops,
+        execution=exec_c,
     )
 
 
 def _align_l1_triangular_solve_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
-) -> Any:
-    """Bind ``kda_triangular_solve`` (``SolveTril``) ``OpSpec`` to exact executed chunk geometry."""
+) -> object:
+    """Bind ``kda_triangular_solve`` (``SolveTril``) ``LogicalOpNode`` to exact executed chunk geometry."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     if t is None or t <= 0:
         return op_spec
@@ -5826,16 +6189,12 @@ def _align_l1_triangular_solve_op_spec(
     chunks = max(1, math.ceil(t / bt))
     new_shape = (chunks, heads, bt, bt)
     new_elems = chunks * heads * bt * bt
-    raw_lsh = getattr(op_spec, "local_shape", ()) or ()
-    old_shape = tuple(int(d) for d in raw_lsh if isinstance(d, (int, float)) and not isinstance(d, bool) and int(d) > 0)
+    raw_lsh = _logical_shape(op_spec)
+    old_shape = tuple(int(d) for d in raw_lsh if int(d) > 0)
     old_elems = math.prod(old_shape) if old_shape else 0
-    old_mte2 = float(getattr(op_spec, "mte2_bytes", 0.0) or 0.0)
-    old_mte3 = float(getattr(op_spec, "mte3_bytes", 0.0) or 0.0)
-    old_hbm = float(getattr(op_spec, "hbm_bytes", 0.0) or 0.0)
-    old_flops = float(getattr(op_spec, "flops", 0.0) or 0.0)
-    old_vec = float(getattr(op_spec, "vector_ops", 0.0) or 0.0)
+    old_mte2, old_mte3, old_hbm, old_vec, old_flops, _ = _logical_rw(op_spec)
     if old_elems > 0 and (old_mte2 > 0.0 or old_mte3 > 0.0):
-        old_dt = str(getattr(op_spec, "dtype", None) or eff_dt)
+        old_dt = _logical_dtype(op_spec, eff_dt)
         old_eb_f = float(dtype_bytes(old_dt))
         old_bt = old_shape[-1] if old_shape else bt
         elem_ratio = float(new_elems) / float(old_elems)
@@ -5852,18 +6211,19 @@ def _align_l1_triangular_solve_op_spec(
         hbm_b = mte2_b + mte3_b
         flops = float(new_elems * bt) / _TRIL_FLOP_DIVISOR
         vec_ops = float(new_elems)
-    return _dc_replace(
+    recurrent = _dc_replace(op_spec.execution.recurrent, chunks=Slot.of(chunks), chunk=Slot.of(bt))
+    attn = _dc_replace(op_spec.execution.attention, heads=Slot.of(heads), head_dim=Slot.of(bt))
+    exec_c = _dc_replace(op_spec.execution, recurrent=recurrent, attention=attn)
+    return _update_logical_node(
         op_spec,
-        local_shape=new_shape,
-        semantic_shape=new_shape,
-        padded_shape=new_shape,
-        launch_shape=new_shape,
+        shape=new_shape,
         dtype=eff_dt,
         flops=flops,
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=hbm_b,
-        vector_ops=vec_ops,
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=hbm_b,
+        vec=vec_ops,
+        execution=exec_c,
     )
 
 
@@ -5871,15 +6231,22 @@ _L1_SHAPE_ALIGN_ATTN_RES_BUILDERS: frozenset[str] = frozenset({"attn_res_prefix"
 
 
 def _align_l1_attn_res_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     uabi_raw: str,
-) -> Any:
-    """Bind ``attn_res_prefix`` ``OpSpec`` to exact executed ``tokens``, ``width``, and ``valid_blocks``."""
+) -> object:
+    """Bind ``attn_res_prefix`` ``LogicalOpNode`` to exact executed ``tokens``, ``width``, and ``valid_blocks``."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.leaf_specs import AttnResParams, HyperConnKernelSpec
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens")) or _safe_int(shape.get("m"))
     w = _safe_int(shape.get("width")) or _safe_int(shape.get("n"))
     if t is None or t <= 0 or w is None or w <= 0:
@@ -5896,122 +6263,125 @@ def _align_l1_attn_res_op_spec(
     elems = t * w
     mte2_b = float((vb + 1) * elems) * eb_f
     mte3_b = float(elems) * eb_f
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    meta["capacity"] = cap
-    meta["bank_capacity"] = cap
-    meta["valid_blocks"] = vb
-    meta["valid_history"] = vb
-    meta["block_token_stride"] = cap * w
-    meta["input_format"] = eff_dt
-    meta["output_format"] = eff_dt
-    meta["read_bytes"] = mte2_b
-    meta["write_bytes"] = mte3_b
-    if uabi_raw:
-        meta["native_kind"] = uabi_raw
-    return _dc_replace(
+    dt_code = _standalone_dtype_code(eff_dt)
+    k_decl = op_spec.execution.kernels.value if op_spec.execution.kernels.present else KernelExecutionDeclarations()
+    if k_decl.hyper_connection.present and k_decl.hyper_connection.value.attn_res.present:
+        prev_ar = k_decl.hyper_connection.value.attn_res.value
+        next_ar = _dc_replace(prev_ar, bank_capacity=cap, valid_blocks=vb, block_token_stride=cap * w)
+        next_hc = _dc_replace(
+            k_decl.hyper_connection.value,
+            variant="attn_res_prefix",
+            tokens=t,
+            hidden_size=w,
+            dtype=dt_code,
+            attn_res=Slot.of(next_ar),
+        )
+    else:
+        next_hc = HyperConnKernelSpec(
+            variant="attn_res_prefix",
+            tokens=t,
+            hidden_size=w,
+            dtype=dt_code,
+            attn_res=Slot.of(AttnResParams(cap, vb, cap * w)),
+        )
+    token_work = _dc_replace(op_spec.execution.token_work, tokens=Slot.of(t))
+    exec_c = _dc_replace(
+        op_spec.execution,
+        token_work=token_work,
+        kernels=Slot.of(_dc_replace(k_decl, hyper_connection=Slot.of(next_hc))),
+    )
+    return _update_logical_node(
         op_spec,
-        local_shape=(t, w),
-        semantic_shape=(t, w),
-        padded_shape=(t, w),
-        launch_shape=(t, w),
+        shape=(t, w),
         dtype=eff_dt,
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=mte2_b + mte3_b,
-        vector_ops=float(vb * elems),
-        metadata=tuple(sorted(meta.items())),
+        native_kind=uabi_raw if uabi_raw else None,
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=mte2_b + mte3_b,
+        vec=float(vb * elems),
+        execution=exec_c,
     )
 
 
 def _align_l1_kv_compress_epilog_op_spec(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase,
-    shape: Mapping[str, Any],
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     uabi_raw: str,
-) -> Any:
+) -> object:
     """Bind ``kv_compress_epilog`` to exact ``(tokens, width)`` quantizing vs non-quantizing work."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.domain_types import SymbolName
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     w = _safe_int(shape.get("width"))
     if t is None or t <= 0 or w is None or w <= 0:
         return op_spec
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    old_epilog = dict(meta.get("kv_epilog_work") or {})
-    old_cache = dict(meta.get("cache_epilog") or {})
     cache_dt = _norm_dtype_token(rec.canonical_key.dtypes.get("cache") or "")
+    existing_kv_dt = (
+        op_spec.quant.kv_cache_dtype.value.value
+        if op_spec.quant.kv_cache_dtype.present
+        else ""
+    )
     is_quant = (
         uabi_raw in _KV_COMPRESS_QUANT_ABIS
         or (bool(cache_dt) and cache_dt != eff_dt)
-        or bool(old_epilog.get("quantizing"))
+        or (bool(existing_kv_dt) and existing_kv_dt != eff_dt)
     )
-    group_size = max(1, _safe_int(old_epilog.get("group_size")) or _KV_COMPRESS_GROUP_SIZE)
+    group_size = max(1, op_spec.quant.group_size.value if op_spec.quant.group_size.present else _KV_COMPRESS_GROUP_SIZE)
     read_b = float(t * w) * eb_f
     if is_quant:
         scale_row_b = math.ceil(w / group_size) * _KV_COMPRESS_SCALE_BYTES
         out_row_b = float(w + scale_row_b)
         write_b = float(t) * out_row_b
         vec_ops = float(t * w * (_KV_COMPRESS_ALU_OPS + _KV_COMPRESS_REDUCE_OPS))
-        target_dt = str(old_epilog.get("target_dtype") or "fp8_e4m3")
     else:
         out_row_b = float(w) * eb_f
         write_b = float(t) * out_row_b
         vec_ops = 0.0
-        target_dt = eff_dt
-    native_kind = uabi_raw or str(meta.get("native_kind") or "aclnnKvCompressEpilog")
-    meta["native_kind"] = native_kind
-    meta["native_quantize_and_scatter"] = is_quant
-    meta["kv_epilog_work"] = {
-        **old_epilog,
-        "quantizing": is_quant,
-        "kind": native_kind,
-        "rows": t,
-        "width": w,
-        "group_size": group_size,
-        "row_bytes": int(round(out_row_b)),
-        "source_dtype": eff_dt,
-        "target_dtype": target_dt,
-        "alu_ops_per_elem": _KV_COMPRESS_ALU_OPS,
-        "reduce_ops_per_elem": _KV_COMPRESS_REDUCE_OPS,
-        "sync_turns_per_row": _KV_COMPRESS_SYNC_FLAGS,
-    }
-    meta["cache_epilog"] = {
-        **old_cache,
-        "kind": native_kind,
-        "row_bytes": int(round(out_row_b)),
-        "quantized_payload_dtype": target_dt,
-        "group_size": group_size,
-        "quantizing": is_quant,
-    }
-    return _dc_replace(
+    prev_nk = op_spec.execution.lowering.native_kind.value.value if op_spec.execution.lowering.native_kind.present else ""
+    native_kind = uabi_raw or prev_nk or "aclnnKvCompressEpilog"
+    attn = _dc_replace(op_spec.execution.attention, cache_epilog=Slot.of(SymbolName(native_kind)))
+    mem = _dc_replace(op_spec.execution.memory, row_bytes=Slot.of(out_row_b))
+    exec_c = _dc_replace(op_spec.execution, attention=attn, memory=mem)
+    return _update_logical_node(
         op_spec,
         family="kv_compress_epilog",
         recipe="kv_compress_epilog",
-        local_shape=(t, w),
-        semantic_shape=(t, w),
-        padded_shape=(t, w),
-        launch_shape=(t, w),
+        shape=(t, w),
         dtype=eff_dt,
-        mte2_bytes=read_b,
-        mte3_bytes=write_b,
-        hbm_bytes=read_b + write_b,
-        vector_ops=vec_ops,
-        metadata=tuple(sorted(meta.items())),
+        native_kind=native_kind,
+        mte2=read_b,
+        mte3=write_b,
+        hbm=read_b + write_b,
+        vec=vec_ops,
+        execution=exec_c,
     )
 
 
 def _align_l1_lightning_indexer_op_spec(
-    op_spec: Any,
-    shape: Mapping[str, Any],
+    op_spec: object,
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     uabi_raw: str,
-) -> Any:
+) -> object:
     """Bind ``lightning_indexer`` (``aclnnQuantLightningIndexerV2`` / V1 / V2) to executed ``q_len`` & ``seq_len``."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_contracts import SequenceLengthPair
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     seqs = max(1, _safe_int(shape.get("sequences")) or 1)
     q_len = _safe_int(shape.get("q_len"))
     kv_len = _safe_int(shape.get("seq_len")) or _safe_int(shape.get("kv_len"))
@@ -6021,70 +6391,64 @@ def _align_l1_lightning_indexer_op_spec(
     if q_len is None or kv_len is None or kv_len <= 0:
         return op_spec
     query_rows = raw_tokens if (raw_tokens and raw_tokens > 0) else (seqs * q_len)
-    raw_lsh = getattr(op_spec, "local_shape", ()) or ()
+    raw_lsh = _logical_shape(op_spec)
     old_heads = _safe_int(raw_lsh[1]) if len(raw_lsh) >= SHAPE_RANK_3D else None
     old_dim = _safe_int(raw_lsh[2]) if len(raw_lsh) >= SHAPE_RANK_3D else None
     heads = max(1, _safe_int(shape.get("eff_heads")) or _safe_int(shape.get("heads")) or old_heads or _INDEXER_DEFAULT_HEADS)
-    head_dim = max(1, _safe_int(shape.get("eff_head_dim")) or _safe_int(shape.get("head_dim")) or _safe_int(shape.get("width")) or old_dim or _INDEXER_DEFAULT_HEAD_DIM)
+    head_dim = max(
+        1,
+        _safe_int(shape.get("eff_head_dim"))
+        or _safe_int(shape.get("head_dim"))
+        or _safe_int(shape.get("width"))
+        or old_dim
+        or _INDEXER_DEFAULT_HEAD_DIM,
+    )
     top_k = max(1, min(_safe_int(shape.get("top_k")) or _INDEXER_DEFAULT_TOPK, kv_len))
     total_kv = _safe_int(shape.get("total_kv_tokens")) or (seqs * kv_len)
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    if uabi_raw:
-        meta["native_kind"] = uabi_raw
-    meta["kv_lens"] = (kv_len,) * seqs
-    meta["q_len"] = q_len
-    meta["seq_len"] = kv_len
-    meta["kv_len"] = kv_len
-    meta["sequences"] = seqs
-    meta["top_k"] = top_k
-
     q_dt = _norm_dtype_token(shape.get("query_dtype") or eff_dt) or eff_dt
     k_dt = _norm_dtype_token(shape.get("cache_dtype") or q_dt) or q_dt
     q_eb = float(dtype_bytes(q_dt))
     k_eb = float(dtype_bytes(k_dt))
-    raw_ledger = meta.get(_LIGHTNING_INDEXER_QUANT_LEDGER_KEY)
-    if isinstance(raw_ledger, Mapping):
-        ledger = dict(raw_ledger)
-        block_size = max(1, _safe_int(ledger.get("block_size")) or _LIGHTNING_INDEXER_DEFAULT_BLOCK_SIZE)
-        blocks = max(1, math.ceil(kv_len / block_size))
-        wave_rows = max(1, _safe_int(ledger.get("wave_rows")) or _LIGHTNING_INDEXER_DEFAULT_CORES)
-        waves = max(1, math.ceil(query_rows / wave_rows))
-        key_row_bytes = int(round(float(head_dim) * k_eb)) + (
-            math.ceil(head_dim / _LIGHTNING_INDEXER_MX_GROUP) * _LIGHTNING_INDEXER_FP8_SCALE_BYTES
-            if k_eb <= 1.0
-            else 0
+    spans = tuple((q_len, kv_len) for _ in range(seqs))
+    attn = op_spec.execution.attention
+    idx_geom = attn.indexed_attention_geometry
+    if idx_geom.present:
+        idx_geom = Slot.of(_dc_replace(
+            idx_geom.value,
+            query_rows=Slot.of(query_rows),
+            context_rows=Slot.of(total_kv),
+            logical_heads=Slot.of(heads),
+            head_dim=Slot.of(head_dim),
+            top_k=Slot.of(top_k),
+            kv_lengths=(kv_len,) * seqs,
+        ))
+    next_attn = _dc_replace(
+        attn,
+        kv_lens=(kv_len,) * seqs,
+        sequences=tuple(SequenceLengthPair(q_len, kv_len) for _ in range(seqs)),
+        query_rows=Slot.of(query_rows),
+        heads=Slot.of(heads),
+        head_dim=Slot.of(head_dim),
+        sel_topk=Slot.of(top_k),
+        indexed_attention_geometry=idx_geom,
+    )
+    kernels_slot = op_spec.execution.kernels
+    if kernels_slot.present and kernels_slot.value.sparse_indexer.present:
+        si = kernels_slot.value.sparse_indexer.value
+        next_si = _dc_replace(
+            si,
+            batch_size=seqs,
+            query_tokens=query_rows,
+            scanned_rows=total_kv,
+            index_heads=heads,
+            index_dim=head_dim,
+            topk_items=top_k,
+            request_spans=spans,
+            query_dtype=_standalone_dtype_code(q_dt),
+            cache_dtype=_standalone_dtype_code(k_dt),
         )
-        q_row_bytes = int(round(float(heads * head_dim) * q_eb))
-        output_bytes = query_rows * top_k * _LIGHTNING_INDEXER_INDEX_BYTES
-        ledger["query_rows"] = query_rows
-        ledger["keys"] = kv_len
-        ledger["completed_keys"] = kv_len
-        ledger["payload_keys"] = total_kv
-        ledger["blocks"] = blocks
-        ledger["heads"] = heads
-        ledger["dim"] = head_dim
-        ledger["head_dim"] = head_dim
-        ledger["topk"] = top_k
-        ledger["wave_rows"] = wave_rows
-        ledger["waves"] = waves
-        ledger["key_row_bytes"] = key_row_bytes
-        ledger["query_row_bytes"] = q_row_bytes
-        ledger["output_bytes"] = output_bytes
-        ledger["request_key_spans"] = tuple((q_len, kv_len) for _ in range(seqs))
-        ledger.pop("wave_key_ranges", None)
-        meta[_LIGHTNING_INDEXER_QUANT_LEDGER_KEY] = ledger
-
-    if isinstance(meta.get("indexer_contract"), Mapping):
-        ic = dict(meta["indexer_contract"])
-        ic["query_tokens"] = query_rows
-        ic["kv_tokens"] = total_kv
-        ic["seq_len"] = kv_len
-        ic["q_len"] = q_len
-        ic["heads"] = heads
-        ic["head_dim"] = head_dim
-        ic["top_k"] = top_k
-        meta["indexer_contract"] = ic
-
+        kernels_slot = Slot.of(_dc_replace(kernels_slot.value, sparse_indexer=Slot.of(next_si)))
+    exec_c = _dc_replace(op_spec.execution, attention=next_attn, kernels=kernels_slot)
     flops = _GEMM_FLOPS_PER_MAC * float(query_rows * heads * kv_len * head_dim)
     q_bytes = float(query_rows * heads * head_dim) * q_eb
     k_bytes = float(total_kv * head_dim) * k_eb
@@ -6092,31 +6456,34 @@ def _align_l1_lightning_indexer_op_spec(
     mte3_b = float(query_rows * top_k * _LIGHTNING_INDEXER_INDEX_BYTES)
     vec_ops = float(query_rows * kv_len * heads)
     eff_mat_dt = q_dt if q_dt not in {"int32", "int64"} else "bf16"
-    return _dc_replace(
+    return _update_logical_node(
         op_spec,
-        local_shape=(query_rows, heads, head_dim),
-        semantic_shape=(query_rows, heads, head_dim),
-        padded_shape=(query_rows, heads, head_dim),
-        launch_shape=(query_rows, heads, head_dim),
+        shape=(query_rows, heads, head_dim),
         dtype=eff_mat_dt,
+        native_kind=uabi_raw if uabi_raw else None,
         flops=flops,
         matrix_flops=((eff_mat_dt, flops),),
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=mte2_b + mte3_b,
-        vector_ops=vec_ops,
-        metadata=tuple(sorted(meta.items())),
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=mte2_b + mte3_b,
+        vec=vec_ops,
+        execution=exec_c,
     )
 
 
 def _align_l1_incre_flash_attention_op_spec(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase,
-    shape: Mapping[str, Any],
-) -> Any:
+    shape: Mapping[str, object],
+) -> object:
     """Align ``incre_flash_attention`` ``kv_dtype`` to ``actual_executed_shape``/``dtypes``."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     exec_kv_dt = _norm_dtype_token(
         shape.get("cache_dtype")
         or shape.get("kv_dtype")
@@ -6128,57 +6495,80 @@ def _align_l1_incre_flash_attention_op_spec(
     )
     if not exec_kv_dt:
         return op_spec
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    old_kv_dt = _norm_dtype_token(
-        meta.get("kv_dtype")
-        or meta.get("kv_format")
-        or meta.get("kv_cache_dtype")
-        or meta.get("cache_dtype")
-        or ""
-    )
-    contract_raw = meta.get("attention_contract")
-    if not old_kv_dt and isinstance(contract_raw, Mapping):
-        old_kv_dt = _norm_dtype_token(contract_raw.get("kv_dtype") or "")
+    old_kv_dt = ""
+    if op_spec.quant.kv_cache_dtype.present:
+        old_kv_dt = _norm_dtype_token(op_spec.quant.kv_cache_dtype.value.value)
+    elif op_spec.logical_attrs.kv_dtype.present:
+        old_kv_dt = _norm_dtype_token(op_spec.logical_attrs.kv_dtype.value.value)
+    elif op_spec.execution.attention.attention_contract.present:
+        old_kv_dt = _norm_dtype_token(op_spec.execution.attention.attention_contract.value.geometry.kv_dtype.value)
+    else:
+        meta = _extract_metadata_dict(op_spec)
+        old_kv_dt = _norm_dtype_token(
+            meta.get("kv_dtype")
+            or meta.get("kv_format")
+            or meta.get("kv_cache_dtype")
+            or meta.get("cache_dtype")
+            or ""
+        )
     if not old_kv_dt or old_kv_dt == exec_kv_dt:
         return op_spec
-    meta["kv_dtype"] = exec_kv_dt
-    meta["kv_format"] = exec_kv_dt
-    meta["kv_cache_dtype"] = exec_kv_dt
-    meta["cache_dtype"] = exec_kv_dt
-    if isinstance(contract_raw, Mapping):
-        contract_upd = dict(contract_raw)
-        contract_upd["kv_dtype"] = exec_kv_dt
-        meta["attention_contract"] = contract_upd
+    exec_kv_code = _standalone_dtype_code(exec_kv_dt)
+    next_quant = _dc_replace(op_spec.quant, kv_cache_dtype=Slot.of(exec_kv_code))
+    next_attrs = _dc_replace(op_spec.logical_attrs, kv_dtype=Slot.of(exec_kv_code))
+    attn = op_spec.execution.attention
+    if attn.attention_contract.present:
+        ac = attn.attention_contract.value
+        next_ac = _dc_replace(ac, geometry=_dc_replace(ac.geometry, kv_dtype=exec_kv_code))
+        attn = _dc_replace(attn, attention_contract=Slot.of(next_ac))
+    exec_c = _dc_replace(op_spec.execution, attention=attn)
     old_eb = max(float(dtype_bytes(old_kv_dt)), MIN_POSITIVE_US)
     new_eb = float(dtype_bytes(exec_kv_dt))
     dt_ratio = new_eb / old_eb
-    old_mte2 = float(getattr(op_spec, "mte2_bytes", 0.0) or 0.0)
-    old_mte3 = float(getattr(op_spec, "mte3_bytes", 0.0) or 0.0)
+    old_mte2, old_mte3, _, _, _, _ = _logical_rw(op_spec)
     new_mte2 = old_mte2 * dt_ratio
-    return _dc_replace(
+    return _update_logical_node(
         op_spec,
-        mte2_bytes=new_mte2,
-        hbm_bytes=new_mte2 + old_mte3,
-        metadata=tuple(sorted(meta.items())),
+        mte2=new_mte2,
+        hbm=new_mte2 + old_mte3,
+        quant=next_quant,
+        execution=exec_c,
+        logical_attrs=next_attrs,
     )
 
 
 def _align_l1_mc2_op_spec(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase | None,
-    shape: Mapping[str, Any],
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     builder_lo: str,
     *,
     ordered_ranks: tuple[int, ...] = (),
-) -> Any:
+) -> object:
     """Bind ``mc2_dispatch*`` / ``mc2_combine*`` to ``actual_executed_shape`` & per-rank wire bytes."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir import op_enums
+    from mindie_agent.sim.ir.domain_types import AxisName
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     exec_arr = shape.get("actual_executed_shape")
-    arr_t = _safe_int(exec_arr[0]) if (isinstance(exec_arr, Sequence) and not isinstance(exec_arr, (str, bytes)) and len(exec_arr) >= SHAPE_RANK_2D) else None
-    arr_w = _safe_int(exec_arr[1]) if (isinstance(exec_arr, Sequence) and not isinstance(exec_arr, (str, bytes)) and len(exec_arr) >= SHAPE_RANK_2D) else None
+    arr_t = (
+        _safe_int(exec_arr[0])
+        if (isinstance(exec_arr, Sequence) and not isinstance(exec_arr, (str, bytes)) and len(exec_arr) >= SHAPE_RANK_2D)
+        else None
+    )
+    arr_w = (
+        _safe_int(exec_arr[1])
+        if (isinstance(exec_arr, Sequence) and not isinstance(exec_arr, (str, bytes)) and len(exec_arr) >= SHAPE_RANK_2D)
+        else None
+    )
     tokens = arr_t or _safe_int(shape.get("tokens"))
     width = arr_w or _safe_int(shape.get("width"))
     if tokens is None or tokens <= 0 or width is None or width <= 0:
@@ -6201,48 +6591,63 @@ def _align_l1_mc2_op_spec(
         or int(round(float(tokens * top_k * width) * eb_f))
     )
     remote_wire_bytes = actual_bytes * float(ep - 1) / float(ep)
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    meta.setdefault("group_axis", "ep")
-    meta.setdefault("comm_axis", "ep")
-    meta["comm_group_size"] = ep
-    meta["ep_size"] = ep
-    meta["num_experts"] = experts
-    meta["top_k"] = top_k
-    if len(ordered_ranks) >= MIN_FABRIC_PARTICIPANTS:
-        meta["ordered_rank_placement"] = ordered_ranks
-        meta["group_ranks"] = ordered_ranks
-        meta["comm_group_size"] = len(ordered_ranks)
-    raw_phase = meta.get("mc2_phase")
-    if isinstance(raw_phase, Mapping):
-        phase_upd = dict(raw_phase)
+    has_ranks = len(ordered_ranks) >= MIN_FABRIC_PARTICIPANTS
+    sharding = _dc_replace(
+        op_spec.sharding,
+        group_axis=op_spec.sharding.group_axis if op_spec.sharding.group_axis.present else Slot.of(AxisName("ep")),
+        comm_axis=op_spec.sharding.comm_axis if op_spec.sharding.comm_axis.present else Slot.of(AxisName("ep")),
+        comm_group_size=Slot.of(len(ordered_ranks) if has_ranks else ep),
+        ep=Slot.of(ep),
+        wire_bytes=Slot.of(remote_wire_bytes),
+        group_ranks=ordered_ranks if has_ranks else op_spec.sharding.group_ranks,
+    )
+    moe = _dc_replace(op_spec.execution.moe, num_experts=Slot.of(experts), top_k=Slot.of(top_k))
+    tr = op_spec.execution.transport.value if op_spec.execution.transport.present else TransportExecutionDeclaration()
+    mc2_phase_slot = tr.mc2_phase
+    if mc2_phase_slot.present:
+        prev_p = mc2_phase_slot.value
+        dt_fmt = op_enums.parse_numeric_format(_standalone_dtype_code(eff_dt).value)
         is_dispatch = "dispatch" in builder_lo
-        phase_upd["kind"] = "dispatch" if is_dispatch else "combine"
-        phase_upd["source_tokens"] = tokens
-        phase_upd["width"] = width
-        phase_upd["top_k"] = top_k
-        phase_upd["ep"] = ep
-        phase_upd["experts"] = experts
-        phase_upd["source_assignments"] = tokens * top_k
-        phase_upd["received_assignments"] = tokens * top_k
-        phase_upd["dtype"] = eff_dt
-        if str(phase_upd.get("dispatch_quant") or "none").strip().lower() in {"", "none"}:
-            phase_upd["payload_dtype"] = eff_dt
-        phase_upd["uniform_payload_bytes"] = actual_bytes
-        for stale in ("route_matrix", "route_matrix_bytes", "global_bs"):
-            phase_upd.pop(stale, None)
-        meta["mc2_phase"] = phase_upd
-    return _dc_replace(
+        keep_payload = prev_p.dispatch_quant.present and prev_p.dispatch_quant.value != "none"
+        next_p = _dc_replace(
+            prev_p,
+            kind=Slot.of("dispatch" if is_dispatch else "combine"),
+            source_tokens=Slot.of(float(tokens)),
+            width=Slot.of(width),
+            top_k=Slot.of(top_k),
+            ep=Slot.of(ep),
+            experts=Slot.of(experts),
+            source_assignments=Slot.of(float(tokens * top_k)),
+            received_assignments=Slot.of(float(tokens * top_k)),
+            dtype=Slot.of(dt_fmt),
+            payload_dtype=prev_p.payload_dtype if keep_payload else Slot.of(dt_fmt),
+            uniform_payload_bytes=Slot.of(actual_bytes),
+            route_matrix=(),
+            route_matrix_bytes=(),
+            global_bs=EMPTY_SLOT,
+        )
+        mc2_phase_slot = Slot.of(next_p)
+    coll_slot = tr.collective
+    if has_ranks and coll_slot.present:
+        coll_slot = Slot.of(_dc_replace(coll_slot.value, explicit_group_ranks=Slot.of(ordered_ranks)))
+    next_tr = _dc_replace(
+        tr,
+        moe_ep_size=Slot.of(ep),
+        moe_num_experts=Slot.of(experts),
+        mc2_phase=mc2_phase_slot,
+        collective=coll_slot,
+    )
+    exec_c = _dc_replace(op_spec.execution, moe=moe, transport=Slot.of(next_tr))
+    return _update_logical_node(
         op_spec,
-        local_shape=(tokens, width),
-        semantic_shape=(tokens, width),
-        padded_shape=(tokens, width),
-        launch_shape=(tokens, width),
+        shape=(tokens, width),
         dtype=eff_dt,
         link_bytes=remote_wire_bytes,
-        mte2_bytes=actual_bytes,
-        mte3_bytes=actual_bytes,
-        hbm_bytes=actual_bytes * _COMPOSITE_TWO_INPUT_MULT,
-        metadata=tuple(sorted(meta.items())),
+        mte2=actual_bytes,
+        mte3=actual_bytes,
+        hbm=actual_bytes * _COMPOSITE_TWO_INPUT_MULT,
+        sharding=sharding,
+        execution=exec_c,
     )
 
 
@@ -6324,44 +6729,6 @@ def _infer_gemm_linear_method(in_dt: str, w_dt: str, ws_dt: str) -> str:
     return "dense"
 
 
-def _sync_op_spec_weight_scale_format(
-    op_spec: Any,
-    meta: dict[str, Any],
-    scale_fmt: str,
-) -> tuple[Any, bool]:
-    """Align ``meta`` and ``precision_abi`` weight-scale format and byte width to ``scale_fmt``."""
-    from dataclasses import replace as _dc_replace
-
-    norm_scale = _norm_dtype_token(scale_fmt)
-    if not norm_scale:
-        return getattr(op_spec, "precision_abi", None), False
-    changed = False
-    for key in ("weight_scale_format", "weight_scale_dtype"):
-        if _norm_dtype_token(meta.get(key)) != norm_scale:
-            meta[key] = norm_scale
-            changed = True
-    if norm_scale == "fp32" and "weight_scale_prepacked" in meta:
-        meta.pop("weight_scale_prepacked", None)
-        changed = True
-    resolved_scale_bytes = _scale_dtype_bytes(norm_scale)
-    if resolved_scale_bytes > 0 and "weight_scale_bytes" in meta:
-        cur_meta_wsb = _safe_int(meta.get("weight_scale_bytes"))
-        fp32_width = int(dtype_bytes("fp32"))
-        if cur_meta_wsb is not None and 0 < cur_meta_wsb <= fp32_width and cur_meta_wsb != resolved_scale_bytes:
-            meta["weight_scale_bytes"] = resolved_scale_bytes
-            changed = True
-    pabi = getattr(op_spec, "precision_abi", None)
-    if pabi is not None:
-        target_bytes = resolved_scale_bytes or int(getattr(pabi, "weight_scale_bytes", 0) or 0)
-        if (
-            _norm_dtype_token(getattr(pabi, "weight_scale_dtype", "")) != norm_scale
-            or int(getattr(pabi, "weight_scale_bytes", 0) or 0) != target_bytes
-        ):
-            pabi = _dc_replace(pabi, weight_scale_dtype=norm_scale, weight_scale_bytes=target_bytes)
-            changed = True
-    return pabi, changed
-
-
 def _resolve_grouped_matmul_rows(
     m: int,
     sources: Sequence[Mapping[str, Any]],
@@ -6411,9 +6778,9 @@ def _resolve_grouped_matmul_rows(
 
 
 def _rebind_l1_grouped_matmul_to_moe(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase,
-    shape: Mapping[str, Any],
+    shape: Mapping[str, object],
     eff_dt: str,
     m: int,
     n: int,
@@ -6421,28 +6788,27 @@ def _rebind_l1_grouped_matmul_to_moe(
     groups: int | None,
     *,
     group_rows_override: tuple[int, ...] | None = None,
-) -> Any:
+) -> object:
     """Rebind ``grouped_matmul`` onto ``grouped_moe``/``grouped_gemm`` with exact ``group_rows``."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir import op_enums
+    from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry
+    from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     ck = rec.canonical_key
     extra = rec.case.extra_fields
     op_attrs = extra.get("op_attrs") if isinstance(extra.get("op_attrs"), Mapping) else {}
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    for stale_key in _GROUPED_MOE_STALE_META_KEYS:
-        meta.pop(stale_key, None)
-    if str(meta.get("layout_a") or "").upper() not in {"", "ND", "CONTIGUOUS"}:
-        meta.pop("layout_a", None)
-    for lay_k in ("layout_b", "weight_layout"):
-        if str(meta.get(lay_k) or "").upper() not in {"", *_GROUPED_MOE_VALID_LAYOUTS_B}:
-            meta.pop(lay_k, None)
     in_dt = _norm_dtype_token(ck.dtypes.get("input") or shape.get("dtype") or eff_dt) or eff_dt
-    w_dt = _norm_dtype_token(
-        ck.dtypes.get("weight") or shape.get("weight_dtype") or meta.get("weight_dtype") or in_dt
-    ) or in_dt
-    out_dt = _norm_dtype_token(
-        ck.dtypes.get("output") or shape.get("output_dtype") or meta.get("output_dtype") or "bf16"
-    ) or "bf16"
+    prev_w_dt = op_spec.quant.weight_dtype.value.value if op_spec.quant.weight_dtype.present else ""
+    prev_out_dt = op_spec.quant.output_dtype.value.value if op_spec.quant.output_dtype.present else ""
+    w_dt = _norm_dtype_token(ck.dtypes.get("weight") or shape.get("weight_dtype") or prev_w_dt or in_dt) or in_dt
+    out_dt = _norm_dtype_token(ck.dtypes.get("output") or shape.get("output_dtype") or prev_out_dt or "bf16") or "bf16"
     ws_dt = _norm_dtype_token(
         ck.dtypes.get("weight_scale")
         or shape.get("weight_scale")
@@ -6462,79 +6828,111 @@ def _rebind_l1_grouped_matmul_to_moe(
         )
     )
     eff_groups = len(group_rows)
-    meta.update({
-        "mode": "grouped_gemm",
-        "m": m,
-        "n": n,
-        "k": k,
-        "group_rows": group_rows,
-        "matrix_group_rows": group_rows,
-        "matrix_groups": eff_groups,
-        "num_experts": eff_groups,
-        "experts": eff_groups,
-        "dtype_a": in_dt,
-        "input_dtype": in_dt,
-        "input_format": in_dt,
-        "dtype_b": w_dt,
-        "weight_dtype": w_dt,
-        "weight_format": w_dt,
-        "output_dtype": out_dt,
-        "output_format": out_dt,
-        "compute_dtype": in_dt,
-        "compute_format": in_dt,
-    })
-    if ws_dt:
-        meta["weight_scale_format"] = ws_dt
-        meta["weight_scale_dtype"] = ws_dt
-    else:
-        for scale_key in _GROUPED_MOE_SCALE_META_KEYS:
-            meta.pop(scale_key, None)
-    if as_dt:
-        meta["act_scale_dtype"] = as_dt
-        meta["activation_scale_format"] = as_dt
-    else:
-        meta.pop("act_scale_dtype", None)
-        meta.pop("activation_scale_format", None)
+    in_code = _standalone_dtype_code(in_dt)
+    w_code = _standalone_dtype_code(w_dt)
+    out_code = _standalone_dtype_code(out_dt)
     raw_wb = ck.quant_meta.get("weight_block")
-    if isinstance(raw_wb, (list, tuple)) and len(raw_wb) == SHAPE_RANK_2D:
-        meta["weight_block"] = tuple(int(v) for v in raw_wb)
+    wb_slot = (
+        Slot.of(tuple(int(v) for v in raw_wb))
+        if (isinstance(raw_wb, (list, tuple)) and len(raw_wb) == SHAPE_RANK_2D)
+        else op_spec.quant.weight_block
+    )
+    prev_w_lay = op_spec.quant.weight_layout
+    if prev_w_lay.present and prev_w_lay.value.upper() not in _GROUPED_MOE_VALID_LAYOUTS_B:
+        prev_w_lay = EMPTY_SLOT
+    next_quant = _dc_replace(
+        op_spec.quant,
+        input_dtype=Slot.of(in_code),
+        dtype_a=Slot.of(in_code),
+        compute_dtype=Slot.of(in_code),
+        weight_dtype=Slot.of(w_code),
+        dtype_b=Slot.of(w_code),
+        output_dtype=Slot.of(out_code),
+        input_format=Slot.of(op_enums.parse_numeric_format(in_code.value)),
+        compute_format=Slot.of(op_enums.parse_numeric_format(in_code.value)),
+        activation_format=Slot.of(in_code),
+        weight_format=Slot.of(op_enums.parse_numeric_format(w_code.value)),
+        output_format=Slot.of(op_enums.parse_numeric_format(out_code.value)),
+        weight_scale_format=Slot.of(op_enums.parse_scale_format(_standalone_dtype_code(ws_dt).value)) if ws_dt else EMPTY_SLOT,
+        activation_scale_format=Slot.of(op_enums.parse_scale_format(_standalone_dtype_code(as_dt).value)) if as_dt else EMPTY_SLOT,
+        weight_scale_bytes=EMPTY_SLOT if not ws_dt else op_spec.quant.weight_scale_bytes,
+        weight_block=wb_slot,
+        weight_layout=prev_w_lay,
+        precision_abi_signature=EMPTY_SLOT,
+        matrix_epilogue=EMPTY_SLOT,
+    )
+    prev_mat = op_spec.execution.matrix.value if op_spec.execution.matrix.present else MatrixExecutionDeclaration()
+    grouped_params = (
+        _dc_replace(prev_mat.grouped.value, group_rows=group_rows, allocated_rows=m, group_list=group_rows)
+        if prev_mat.grouped.present
+        else GroupedMatrixParams(group_rows=group_rows, allocated_rows=m, group_list=group_rows)
+    )
+    next_mat = _dc_replace(
+        prev_mat,
+        matrix_shape=Slot.of((m, n, k)),
+        grouped=Slot.of(grouped_params),
+        expert_rows=group_rows,
+        group_list_values=group_rows,
+        variant=Slot.of("grouped_gemm"),
+    )
+    next_lowering = _dc_replace(
+        op_spec.execution.lowering,
+        matrix_groups=Slot.of(eff_groups),
+        matrix_group_rows=group_rows,
+    )
+    next_moe = _dc_replace(op_spec.execution.moe, num_experts=Slot.of(eff_groups))
+    exec_c = _dc_replace(
+        op_spec.execution,
+        matrix=Slot.of(next_mat),
+        lowering=next_lowering,
+        moe=next_moe,
+    )
+    attrs = _dc_replace(
+        op_spec.logical_attrs,
+        matrix_geometry=Slot.of(LogicalMatrixGeometry(m, n, k)),
+        num_experts=Slot.of(eff_groups),
+    )
     active_groups = sum(1 for row_cnt in group_rows if row_cnt > 0)
     flops = _GEMM_FLOPS_PER_MAC * float(m * n * k)
     mte2_b = float(m * k) * float(dtype_bytes(in_dt)) + float(active_groups * n * k) * float(dtype_bytes(w_dt))
     mte3_b = float(m * n) * float(dtype_bytes(out_dt))
-    new_shape = (m, n, k)
-    return _dc_replace(
+    return _update_logical_node(
         op_spec,
         family="grouped_moe",
         recipe="grouped_moe",
-        local_shape=new_shape,
-        semantic_shape=new_shape,
-        padded_shape=new_shape,
-        launch_shape=new_shape,
+        shape=(m, n, k),
         dtype=in_dt,
-        precision_abi=None,
         flops=flops,
         matrix_flops=((in_dt, flops),),
-        mte2_bytes=mte2_b,
-        mte3_bytes=mte3_b,
-        hbm_bytes=mte2_b + mte3_b,
-        metadata=tuple(sorted(meta.items())),
+        mte2=mte2_b,
+        mte3=mte3_b,
+        hbm=mte2_b + mte3_b,
+        quant=next_quant,
+        execution=exec_c,
+        logical_attrs=attrs,
     )
 
 
 def _align_l1_rotary_op_spec(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase | None,
-    shape: Mapping[str, Any],
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     *,
-    dtypes: Mapping[str, Any] | None = None,
-) -> Any:
+    dtypes: Mapping[str, object] | None = None,
+) -> object:
     """Bind rotary input, output, cos, and sin traffic from individual executed shapes and dtypes."""
     from dataclasses import replace as _dc_replace
 
+    from mindie_agent.sim.ir import op_enums
+    from mindie_agent.sim.ir.leaf_specs import RotaryParams
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+
     _ = eb_f
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     t = _safe_int(shape.get("tokens"))
     rec_heads = _safe_int(shape.get("heads"))
     rec_hdim = _safe_int(shape.get("head_dim"))
@@ -6562,7 +6960,7 @@ def _align_l1_rotary_op_spec(
     )
     if exec_rotary_dim < _ROTARY_EVEN_MOD or exec_rotary_dim % _ROTARY_EVEN_MOD != 0:
         return op_spec
-    rec_dtypes: Mapping[str, Any] = (
+    rec_dtypes: Mapping[str, object] = (
         dtypes
         if dtypes is not None
         else (rec.canonical_key.dtypes if rec is not None else {})
@@ -6588,9 +6986,6 @@ def _align_l1_rotary_op_spec(
         or cos_dt
     ) or cos_dt
     coeff_dt = cos_dt
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    view = dict(meta["native_tensor_view"]) if isinstance(meta.get("native_tensor_view"), Mapping) else {}
-    pwork = dict(meta["partial_rotary_work"]) if isinstance(meta.get("partial_rotary_work"), Mapping) else {}
     rotated_elems = t * heads * exec_rotary_dim
     in_bytes = float(rotated_elems) * float(dtype_bytes(in_dt))
     out_bytes = float(rotated_elems) * float(dtype_bytes(out_dt))
@@ -6601,73 +6996,75 @@ def _align_l1_rotary_op_spec(
     new_mte3 = out_bytes
     new_hbm = new_mte2 + new_mte3
     new_vec = float(rotated_elems) * _ROTARY_OPS_PER_ELEM
-    meta["rotary_dim"] = exec_rotary_dim
-    meta["rotary_width"] = exec_rotary_dim
-    meta["coefficient_dtype"] = coeff_dt
-    if "cos_dtype" in meta or cos_dt != in_dt:
-        meta["cos_dtype"] = cos_dt
-    if "sin_dtype" in meta or sin_dt != in_dt:
-        meta["sin_dtype"] = sin_dt
-    if view:
-        view.update({
-            "rotary_dim": exec_rotary_dim,
-            "coefficient_dtype": coeff_dt,
-            "dtype": in_dt,
-            "partial_slice": (head_dim - exec_rotary_dim, head_dim),
-            "shape": (t, 1, heads, head_dim),
-            "coefficient_shape": (t, 1, 1, exec_rotary_dim),
-        })
-        meta["native_tensor_view"] = view
-    if pwork:
-        pwork.update({
-            "rotated_elements": rotated_elems,
-            "untouched_nope_elements": t * heads * (head_dim - exec_rotary_dim),
-            "input_slice_bytes": in_bytes,
-            "output_slice_bytes": out_bytes,
-            "coefficient_bytes": coeff_once,
-        })
-        meta["partial_rotary_work"] = pwork
-    for ck_shape_key in ("cos_shape", "sin_shape", "coeff_shape"):
-        if ck_shape_key in meta:
-            meta[ck_shape_key] = (t, 1, 1, exec_rotary_dim)
-    if "read_bytes" in meta:
-        meta["read_bytes"] = new_mte2
-    if "write_bytes" in meta:
-        meta["write_bytes"] = new_mte3
-    if "input_format" in meta or in_dt != eff_dt:
-        meta["input_format"] = in_dt
-    if "output_format" in meta or out_dt != in_dt:
-        meta["output_format"] = out_dt
-    new_shape = (t, heads, head_dim)
-    return _dc_replace(
+    in_code = _standalone_dtype_code(in_dt)
+    out_code = _standalone_dtype_code(out_dt)
+    coeff_code = _standalone_dtype_code(coeff_dt)
+    attn = op_spec.execution.attention
+    if attn.rope_parameters.present:
+        next_rope = _dc_replace(
+            attn.rope_parameters.value,
+            rotary_dim=exec_rotary_dim,
+            rotary_width=exec_rotary_dim,
+            num_heads=heads,
+            head_dim=head_dim,
+            coefficient_dtype=coeff_code,
+        )
+    else:
+        next_rope = RotaryParams(
+            rotary_dim=exec_rotary_dim,
+            rotary_width=exec_rotary_dim,
+            num_heads=heads,
+            head_dim=head_dim,
+            coefficient_dtype=coeff_code,
+        )
+    next_attn = _dc_replace(
+        attn,
+        heads=Slot.of(heads),
+        head_dim=Slot.of(head_dim),
+        rope_parameters=Slot.of(next_rope),
+    )
+    exec_c = _dc_replace(op_spec.execution, attention=next_attn)
+    next_quant = _dc_replace(
+        op_spec.quant,
+        input_dtype=Slot.of(in_code),
+        output_dtype=Slot.of(out_code),
+        input_format=Slot.of(op_enums.parse_numeric_format(in_code.value)),
+        output_format=Slot.of(op_enums.parse_numeric_format(out_code.value)),
+    )
+    return _update_logical_node(
         op_spec,
-        local_shape=new_shape,
-        semantic_shape=new_shape,
-        padded_shape=new_shape,
-        launch_shape=new_shape,
+        shape=(t, heads, head_dim),
         dtype=in_dt,
-        hbm_bytes=new_hbm,
-        mte2_bytes=new_mte2,
-        mte3_bytes=new_mte3,
-        vector_ops=new_vec,
-        metadata=tuple(sorted(meta.items())),
+        mte2=new_mte2,
+        mte3=new_mte3,
+        hbm=new_hbm,
+        vec=new_vec,
+        quant=next_quant,
+        execution=exec_c,
     )
 
 
 def _align_l1_gemm_shape_rebind_op_spec(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase,
-    shape: Mapping[str, Any],
+    shape: Mapping[str, object],
     eff_dt: str,
     eb_f: float,
     builder_lo: str,
-) -> Any:
+) -> object:
     """Rebind dense/grouped GEMM ops to executed ``(m, n, k, e)``, operand ports, and scale ABI."""
     from dataclasses import replace as _dc_replace
 
-    from mindie_agent.sim.schema.operators import TensorPrecisionABI
+    from mindie_agent.sim.ir import op_enums
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry
+    from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+    from mindie_agent.sim.schema.operators import TensorPrecisionABI, operator_choice
 
     _ = eb_f
+    if not isinstance(op_spec, LogicalOpNode):
+        return op_spec
     m = _safe_int(shape.get("m")) or _safe_int(shape.get("tokens"))
     n = _safe_int(shape.get("n"))
     k = _safe_int(shape.get("k"))
@@ -6687,35 +7084,36 @@ def _align_l1_gemm_shape_rebind_op_spec(
                 op_spec, rec, shape, eff_dt, m, n, k, len(group_rows),
                 group_rows_override=group_rows,
             )
-    raw_lsh = getattr(op_spec, "local_shape", ()) or ()
-    old_shape = tuple(int(d) for d in raw_lsh if isinstance(d, (int, float)) and not isinstance(d, bool))
+    old_shape = _logical_shape(op_spec)
     if len(old_shape) < SHAPE_RANK_3D:
         return op_spec
     old_m, old_n, old_k = old_shape[-SHAPE_RANK_3D], old_shape[-2], old_shape[-1]
-    meta = dict(getattr(op_spec, "metadata", ()) or ())
-    old_e = _safe_int(meta.get("matrix_groups")) or _safe_int(meta.get("num_experts")) or _DENSE_E1_GROUPS
+    q = op_spec.quant
+    old_e = (
+        (op_spec.execution.lowering.matrix_groups.value if op_spec.execution.lowering.matrix_groups.present else None)
+        or (op_spec.execution.moe.num_experts.value if op_spec.execution.moe.num_experts.present else None)
+        or _DENSE_E1_GROUPS
+    )
     ck = rec.canonical_key
-    old_pabi = getattr(op_spec, "precision_abi", None)
-    old_op_dt = _norm_dtype_token(getattr(op_spec, "dtype", "") or "")
+    old_op_dt = _norm_dtype_token(_logical_dtype(op_spec, ""))
     old_in_dt = _norm_dtype_token(
         old_op_dt
-        or meta.get("activation_format")
-        or meta.get("input_format")
-        or (getattr(old_pabi, "input_dtype", "") if old_pabi is not None else "")
+        or (q.activation_format.value.value if q.activation_format.present else "")
+        or (str(q.input_format.value) if q.input_format.present else "")
         or eff_dt
     ) or eff_dt
     old_w_dt = _norm_dtype_token(
-        meta.get("weight_dtype")
-        or meta.get("weight_format")
-        or (getattr(old_pabi, "weight_dtype", "") if old_pabi is not None else "")
+        (q.weight_dtype.value.value if q.weight_dtype.present else "")
+        or (str(q.weight_format.value) if q.weight_format.present else "")
         or old_in_dt
     ) or old_in_dt
     old_out_dt = _norm_dtype_token(
-        meta.get("output_dtype")
-        or meta.get("output_format")
-        or (getattr(old_pabi, "output_dtype", "") if old_pabi is not None else "")
+        (q.output_dtype.value.value if q.output_dtype.present else "")
+        or (str(q.output_format.value) if q.output_format.present else "")
         or "bf16"
     ) or "bf16"
+    old_ws = _norm_dtype_token(str(q.weight_scale_format.value) if q.weight_scale_format.present else "")
+    old_as = _norm_dtype_token(str(q.activation_scale_format.value) if q.activation_scale_format.present else "")
     in_dt = _norm_dtype_token(ck.dtypes.get("input") or ck.dtypes.get("x") or shape.get("dtype") or old_in_dt) or old_in_dt
     w_dt = _norm_dtype_token(ck.dtypes.get("weight") or shape.get("weight_dtype") or old_w_dt) or in_dt
     out_dt = _norm_dtype_token(ck.dtypes.get("output") or shape.get("output_dtype") or old_out_dt) or old_out_dt
@@ -6734,143 +7132,152 @@ def _align_l1_gemm_shape_rebind_op_spec(
         or ck.quant_meta.get("act_scale_dtype")
         or ck.quant_meta.get("activation_scale_format")
     )
-    pabi, scale_changed = _sync_op_spec_weight_scale_format(op_spec, meta, exec_ws)
+    ws_final = _norm_dtype_token(exec_ws or old_ws)
+    as_final = _norm_dtype_token(exec_as or old_as)
+    ws_bytes_final = _scale_dtype_bytes(ws_final) if ws_final else 0
+    scale_changed = bool(exec_ws) and exec_ws != old_ws
     operand_ports_changed = (
         old_op_dt != in_dt
         or old_in_dt != in_dt
         or old_w_dt != w_dt
         or old_out_dt != out_dt
     )
-    ports_changed = operand_ports_changed
-    if exec_as:
-        for as_key in ("act_scale_dtype", "activation_scale_format"):
-            if _norm_dtype_token(meta.get(as_key)) != exec_as:
-                meta[as_key] = exec_as
-                ports_changed = True
+    ports_changed = operand_ports_changed or (bool(exec_as) and exec_as != old_as)
     shape_same = (m, n, k) == (old_m, old_n, old_k) and (rec_e is None or rec_e == old_e)
-    ws_final = _norm_dtype_token(
-        exec_ws
-        or meta.get("weight_scale_format")
-        or meta.get("weight_scale_dtype")
-        or (getattr(pabi, "weight_scale_dtype", "") if pabi is not None else "")
-    )
-    ws_bytes_final = _scale_dtype_bytes(ws_final) if ws_final else 0
-    as_final = _norm_dtype_token(
-        exec_as
-        or meta.get("activation_scale_format")
-        or meta.get("act_scale_dtype")
-        or (getattr(pabi, "act_scale_dtype", "") if pabi is not None else "")
-    )
-    linear_method = _infer_gemm_linear_method(in_dt, w_dt, ws_final)
+    linear_method_str = _infer_gemm_linear_method(in_dt, w_dt, ws_final)
     accum_dt = "int32" if in_dt in (_QUANT_INT8_OPERAND_TOKENS | _QUANT_INT4_OPERAND_TOKENS) else "fp32"
-    if pabi is not None:
-        if (
-            pabi.linear_method != linear_method
-            or _norm_dtype_token(pabi.input_dtype) != in_dt
-            or _norm_dtype_token(pabi.weight_dtype) != w_dt
-            or _norm_dtype_token(pabi.output_dtype) != out_dt
-            or _norm_dtype_token(pabi.compute_dtype) != in_dt
-            or _norm_dtype_token(pabi.accum_dtype) != accum_dt
-            or _norm_dtype_token(pabi.weight_scale_dtype) != ws_final
-            or int(pabi.weight_scale_bytes) != ws_bytes_final
-            or _norm_dtype_token(pabi.act_scale_dtype) != as_final
-        ):
-            pabi = _dc_replace(
-                pabi,
-                linear_method=linear_method,
-                input_dtype=in_dt,
-                weight_dtype=w_dt,
-                output_dtype=out_dt,
-                compute_dtype=in_dt,
-                accum_dtype=accum_dt,
-                weight_scale_dtype=ws_final,
-                weight_scale_bytes=ws_bytes_final,
-                act_scale_dtype=as_final,
-            )
-            ports_changed = True
-    elif ports_changed or scale_changed or not shape_same:
-        pabi = TensorPrecisionABI(
-            linear_method=linear_method,
-            input_dtype=in_dt,
-            weight_dtype=w_dt,
-            output_dtype=out_dt,
-            compute_dtype=in_dt,
-            accum_dtype=accum_dt,
-            weight_layout=str(meta.get("weight_layout") or meta.get("layout_b") or "ND"),
-            weight_scale_dtype=ws_final,
-            weight_scale_bytes=ws_bytes_final,
-            act_scale_dtype=as_final,
-        )
+    w_layout = str(q.weight_layout.value) if q.weight_layout.present else "ND"
+    pabi = TensorPrecisionABI(
+        linear_method=linear_method_str,
+        input_dtype=in_dt,
+        weight_dtype=w_dt,
+        output_dtype=out_dt,
+        compute_dtype=in_dt,
+        accum_dtype=accum_dt,
+        weight_layout=w_layout,
+        weight_scale_dtype=ws_final,
+        weight_scale_bytes=ws_bytes_final,
+        act_scale_dtype=as_final,
+    )
     if shape_same and not scale_changed and not ports_changed:
         return op_spec
-    for in_key in ("activation_format", "input_format", "compute_format"):
-        meta[in_key] = in_dt
-    for opt_in_key in ("input_dtype", "dtype_a", "compute_dtype"):
-        if opt_in_key in meta:
-            meta[opt_in_key] = in_dt
-    for w_key in ("weight_dtype", "weight_format"):
-        meta[w_key] = w_dt
-    if "dtype_b" in meta:
-        meta["dtype_b"] = w_dt
-    for out_key in ("output_dtype", "output_format"):
-        meta[out_key] = out_dt
-    if pabi is not None and "precision_abi_signature" in meta:
-        meta["precision_abi_signature"] = pabi.abi_signature
+    in_code = _standalone_dtype_code(in_dt)
+    w_code = _standalone_dtype_code(w_dt)
+    out_code = _standalone_dtype_code(out_dt)
+    accum_code = _standalone_dtype_code(accum_dt)
     groups = rec_e if (builder_lo == "grouped_matmul" and rec_e is not None and rec_e > 0) else _DENSE_E1_GROUPS
     flops = _GEMM_FLOPS_PER_MAC * float(m * n * k)
     act_b = float(m * k) * float(dtype_bytes(in_dt))
     weight_b = float(groups * n * k) * float(dtype_bytes(w_dt))
     mte2_b = act_b + weight_b
     mte3_b = float(m * n) * float(dtype_bytes(out_dt))
+    old_mte2, old_mte3, old_hbm, _, old_flops, old_mf = _logical_rw(op_spec)
     need_recompute_work = (
         not shape_same
         or operand_ports_changed
-        or getattr(op_spec, "flops", None) is None
-        or float(getattr(op_spec, "mte2_bytes", 0.0) or 0.0) <= 0.0
+        or old_flops <= 0.0
+        or old_mte2 <= 0.0
     )
-    if need_recompute_work:
-        if "packed_weight_bytes" in meta:
-            meta["packed_weight_bytes"] = weight_b
-        if "weight_bytes" in meta:
-            meta["weight_bytes"] = weight_b
-        if "fixpipe_bytes" in meta:
-            meta["fixpipe_bytes"] = mte3_b
-        if not shape_same or operand_ports_changed:
-            meta.pop("matrix_epilogue", None)
-    new_shape = (groups, m, n, k) if len(old_shape) >= _SHAPE_RANK_4D else (m, n, k)
-    return _dc_replace(
-        op_spec,
-        local_shape=new_shape,
-        semantic_shape=new_shape,
-        padded_shape=new_shape,
-        launch_shape=new_shape,
-        dtype=in_dt,
-        precision_abi=pabi,
-        flops=(flops if need_recompute_work else getattr(op_spec, "flops", flops)),
-        matrix_flops=(
-            ((in_dt, flops),)
-            if need_recompute_work
-            else (
-                ((in_dt, float(sum(float(v) for _, v in op_spec.matrix_flops))),)
-                if getattr(op_spec, "matrix_flops", ())
-                else ((in_dt, flops),)
-            )
+    linear_method_code = operator_choice(
+        linear_method_str,
+        ("dense", "w8a8", "w4a8", "w4a16", "w8a16", "w4a4_laos", "fp8", "mx_fp8", "mx_fp4", "none"),
+    )
+    next_quant = _dc_replace(
+        q,
+        input_dtype=Slot.of(in_code),
+        dtype_a=Slot.of(in_code) if q.dtype_a.present else q.dtype_a,
+        compute_dtype=Slot.of(in_code),
+        accum_dtype=Slot.of(accum_code),
+        weight_dtype=Slot.of(w_code),
+        dtype_b=Slot.of(w_code) if q.dtype_b.present else q.dtype_b,
+        output_dtype=Slot.of(out_code),
+        activation_format=Slot.of(in_code),
+        input_format=Slot.of(op_enums.parse_numeric_format(in_code.value)),
+        compute_format=Slot.of(op_enums.parse_numeric_format(in_code.value)),
+        weight_format=Slot.of(op_enums.parse_numeric_format(w_code.value)),
+        output_format=Slot.of(op_enums.parse_numeric_format(out_code.value)),
+        weight_scale_format=(
+            Slot.of(op_enums.parse_scale_format(_standalone_dtype_code(ws_final).value))
+            if ws_final
+            else q.weight_scale_format
         ),
-        mte2_bytes=(mte2_b if need_recompute_work else getattr(op_spec, "mte2_bytes", mte2_b)),
-        mte3_bytes=(mte3_b if need_recompute_work else getattr(op_spec, "mte3_bytes", mte3_b)),
-        hbm_bytes=((mte2_b + mte3_b) if need_recompute_work else getattr(op_spec, "hbm_bytes", mte2_b + mte3_b)),
-        metadata=tuple(sorted(meta.items())),
+        activation_scale_format=(
+            Slot.of(op_enums.parse_scale_format(_standalone_dtype_code(as_final).value))
+            if as_final
+            else q.activation_scale_format
+        ),
+        weight_scale_bytes=(
+            Slot.of(float(ws_bytes_final))
+            if (ws_bytes_final > 0 and q.weight_scale_bytes.present)
+            else q.weight_scale_bytes
+        ),
+        linear_method=Slot.of(linear_method_code),
+        precision_abi_signature=Slot.of(pabi.abi_signature),
+        packed_weight_bytes=(
+            Slot.of(int(round(weight_b)))
+            if (need_recompute_work and q.packed_weight_bytes.present)
+            else q.packed_weight_bytes
+        ),
+        weight_payload_bytes=(
+            Slot.of(weight_b)
+            if (need_recompute_work and q.weight_payload_bytes.present)
+            else q.weight_payload_bytes
+        ),
+        fixpipe_bytes=(
+            Slot.of(mte3_b)
+            if (need_recompute_work and q.fixpipe_bytes.present)
+            else q.fixpipe_bytes
+        ),
+        matrix_epilogue=EMPTY_SLOT if (need_recompute_work and (not shape_same or operand_ports_changed)) else q.matrix_epilogue,
+    )
+    new_shape = (groups, m, n, k) if len(old_shape) >= _SHAPE_RANK_4D else (m, n, k)
+    attrs = _dc_replace(op_spec.logical_attrs, matrix_geometry=Slot.of(LogicalMatrixGeometry(m, n, k)))
+    mat_slot = op_spec.execution.matrix
+    if mat_slot.present:
+        mat_slot = Slot.of(_dc_replace(mat_slot.value, matrix_shape=Slot.of(new_shape)))
+    elif len(new_shape) >= _SHAPE_RANK_4D:
+        mat_slot = Slot.of(MatrixExecutionDeclaration(matrix_shape=Slot.of(new_shape)))
+    next_lowering = (
+        _dc_replace(op_spec.execution.lowering, matrix_groups=Slot.of(groups))
+        if builder_lo == "grouped_matmul"
+        else op_spec.execution.lowering
+    )
+    exec_c = _dc_replace(op_spec.execution, matrix=mat_slot, lowering=next_lowering)
+    eff_flops = flops if need_recompute_work else old_flops
+    eff_mf = (
+        ((in_dt, flops),)
+        if need_recompute_work
+        else (
+            ((in_dt, float(sum(v for _, v in old_mf))),)
+            if old_mf
+            else ((in_dt, flops),)
+        )
+    )
+    return _update_logical_node(
+        op_spec,
+        shape=new_shape,
+        dtype=in_dt,
+        flops=eff_flops,
+        matrix_flops=eff_mf,
+        mte2=mte2_b if need_recompute_work else old_mte2,
+        mte3=mte3_b if need_recompute_work else old_mte3,
+        hbm=(mte2_b + mte3_b) if need_recompute_work else old_hbm,
+        quant=next_quant,
+        execution=exec_c,
+        logical_attrs=attrs,
     )
 
 
 def _build_composite_l1_op_sequence(
-    op_spec: Any,
+    op_spec: object,
     rec: BoundCampaignCase | None,
-) -> list[Any] | None:
+) -> list[object] | None:
     """Lower composite PyTorch fallback builders to their exact 2-3 op elementwise sequence."""
     from dataclasses import replace as _dc_replace
 
-    if op_spec is None or rec is None:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    if not isinstance(op_spec, LogicalOpNode) or rec is None:
         return None
     ck = rec.canonical_key
     builder_lo = ck.bench_builder.strip().lower()
@@ -6883,16 +7290,16 @@ def _build_composite_l1_op_sequence(
     raw_dt = str(
         shape.get("dtype")
         or ck.dtypes.get("input")
-        or getattr(op_spec, "dtype", None)
+        or _logical_dtype(op_spec)
         or "bf16"
     )
     eff_dt = _norm_dtype_token(raw_dt) or "bf16"
     eb_f = float(dtype_bytes(eff_dt))
     elems = t * w
     payload = float(elems) * eb_f
-    base_oid = str(getattr(op_spec, "op_id", "composite") or "composite")
+    base_oid = str(op_spec.op_id or "composite")
 
-    def _ew_step(suffix: str, native_kind: str, in_mult: float) -> Any:
+    def _ew_step(suffix: str, native_kind: str, in_mult: float) -> LogicalOpNode:
         mte2_b = payload * in_mult
         mte3_b = payload
         step_meta = (
@@ -6902,23 +7309,23 @@ def _build_composite_l1_op_sequence(
             ("read_bytes", mte2_b),
             ("write_bytes", mte3_b),
         )
-        return _dc_replace(
-            op_spec,
+        built = _build_standalone_logical_node(
             op_id=f"{base_oid}.{suffix}",
             family="elementwise",
-            recipe="",
-            local_shape=(t, w),
-            semantic_shape=(t, w),
-            padded_shape=(t, w),
-            launch_shape=(t, w),
+            phase=op_spec.role,
+            layer=op_spec.layer_idx,
+            shape_t=(t, w),
             dtype=eff_dt,
+            recipe="",
             flops=0.0,
             mte2_bytes=mte2_b,
             mte3_bytes=mte3_b,
             hbm_bytes=mte2_b + mte3_b,
             vector_ops=float(elems),
+            requests=op_spec.requests,
             metadata=step_meta,
         )
+        return _dc_replace(built, stage=op_spec.stage, stream=op_spec.stream)
 
     if builder_lo == "vector_mul_gate" and uabi_lo in _COMPOSITE_VECTOR_MUL_GATE_ABIS:
         first_kind = "Sigmoid" if uabi_lo == "sigmoid" else "Add"
@@ -6953,14 +7360,14 @@ def _can_rebind_shape_only_l1(rec: BoundCampaignCase, row: Any) -> bool:
     k = _safe_int(shape.get("k"))
     if not (m and n and k and m > 0 and n > 0 and k > 0):
         return False
-    return getattr(row, "op_spec", None) is not None
+    return _row_op_spec(row) is not None
 
 
 def _align_l1_op_spec_to_executed_shape(
     op_spec: Any,
     rec: BoundCampaignCase | None,
 ) -> Any:
-    """Bind standalone L1 ``OpSpec`` dimensions, bytes, and metadata to ``actual_executed_shape``."""
+    """Bind standalone L1 ``LogicalOpNode`` dimensions, bytes, and metadata to ``actual_executed_shape``."""
     if op_spec is None or rec is None:
         return op_spec
     ck = rec.canonical_key
@@ -6973,10 +7380,10 @@ def _align_l1_op_spec_to_executed_shape(
         shape.get("dtype")
         or ck.dtypes.get("input")
         or ck.dtypes.get("x")
-        or getattr(op_spec, "dtype", None)
+        or _logical_dtype(op_spec)
         or "bf16"
     )
-    eff_dt = _norm_dtype_token(raw_dt) or str(getattr(op_spec, "dtype", None) or "bf16")
+    eff_dt = _norm_dtype_token(raw_dt) or _logical_dtype(op_spec)
     eb_f = float(dtype_bytes(eff_dt))
     if builder_lo in _L1_SHAPE_ALIGN_ROUTING_BUILDERS:
         return _align_l1_routing_op_spec(op_spec, shape, eff_dt, eb_f, uabi_raw)
@@ -7008,7 +7415,7 @@ def _align_l1_op_spec_to_executed_shape(
         )
         and (
             builder_lo in ROTARY_HEAD_CHECK_BUILDERS
-            or str(getattr(op_spec, "family", "") or "").strip().lower() == "rotary"
+            or _logical_family(op_spec).strip().lower() == "rotary"
         )
     ):
         return _align_l1_rotary_op_spec(op_spec, rec, shape, eff_dt, eb_f)
@@ -7017,6 +7424,304 @@ def _align_l1_op_spec_to_executed_shape(
     if builder_lo in _L1_SHAPE_ALIGN_VECTOR_BUILDERS or builder_lo in _L1_SHAPE_ALIGN_ACTIVATION_3D_BUILDERS:
         return _align_l1_vector_op_spec(op_spec, shape, eff_dt, eb_f, builder_lo)
     return op_spec
+
+
+def _standalone_logical_role(phase: str) -> Any:
+    p = str(phase or "decode").strip().lower()
+    if p in {"prefill", "decode", "mixed", "denoise", "text_encode", "vae_decode", "vision_encode", "draft", "verify"}:
+        return p
+    if p == "denoise_step":
+        return "denoise"
+    if p == "draft_prefill":
+        return "draft"
+    return "decode"
+
+
+def _standalone_compute_precision(raw: str) -> Any:
+    tok = _norm_dtype_token(raw) or "bf16"
+    if tok in {"bf16", "fp16", "fp32", "hf32", "int8", "int4", "fp8_e4m3", "fp8_e5m2", "hifloat8", "mxfp8", "mxfp4", "fp4_e2m1"}:
+        return tok
+    return "bf16"
+
+
+def _standalone_dtype_code(raw: str) -> Any:
+    from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
+
+    tok = _norm_dtype_token(raw) or "bf16"
+    try:
+        return parse_dtype_code(tok)
+    except Exception:
+        return DTypeCode.BF16
+
+
+def _standalone_kernel_family(family: str) -> tuple[Any, bool]:
+    from typing import get_args
+
+    from mindie_agent.sim.ir import op_enums
+
+    valid = frozenset(get_args(op_enums.KernelFamily))
+    if family in valid:
+        return op_enums.parse_kernel_family(family), False
+    return op_enums.parse_kernel_family("custom"), True
+
+
+def _build_standalone_logical_node(
+    *,
+    op_id: str,
+    family: str,
+    phase: str,
+    layer: int,
+    shape_t: tuple[int, ...],
+    dtype: str = "bf16",
+    recipe: str = "",
+    flops: float | None = None,
+    matrix_flops: tuple[tuple[str, float], ...] = (),
+    hbm_bytes: float = 0.0,
+    mte2_bytes: float = 0.0,
+    mte3_bytes: float = 0.0,
+    vector_ops: float = 0.0,
+    link_bytes: float = 0.0,
+    requests: tuple[str, ...] = (),
+    precision_abi: Any = None,
+    metadata: tuple[tuple[str, Any], ...] = (),
+    sharding: Any = None,
+    execution: Any = None,
+    quant: Any = None,
+) -> Any:
+    from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.logical_graph import (
+        EMPTY_LOGICAL_OP_ATTRIBUTES,
+        LogicalOpAttributes,
+        LogicalOpNode,
+        TensorSpec,
+    )
+    from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
+    from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpLoweringContract,
+        OpMemoryContract,
+        OpMoeContract,
+    )
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    sem_kind, is_custom = _standalone_kernel_family(family)
+    dt_code = _standalone_dtype_code(dtype)
+    meta = dict(metadata) if metadata else {}
+    out_bytes = max(int(round(mte3_bytes)), math.prod(max(1, int(d)) for d in shape_t) * int(round(dtype_bytes(dt_code.value)))) if shape_t else int(round(mte3_bytes))
+    outputs = (TensorSpec("output", shape_t, dt_code, out_bytes),)
+    inputs = (TensorSpec("input", shape_t, dt_code, int(round(mte2_bytes))),) if mte2_bytes > 0.0 else ()
+    attrs = (
+        LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(int(shape_t[0]), int(shape_t[1]), int(shape_t[2]))))
+        if len(shape_t) == SHAPE_RANK_3D and family in {"gemm", "matmul", "grouped_moe", "grouped_gemm", "linear"}
+        else EMPTY_LOGICAL_OP_ATTRIBUTES
+    )
+    aic_entries: tuple[tuple[Any, float], ...] = ()
+    if matrix_flops:
+        aic_entries = tuple((_standalone_compute_precision(k), float(v)) for k, v in matrix_flops if float(v) > 0.0)
+    elif flops is not None and float(flops) > 0.0:
+        aic_entries = ((_standalone_compute_precision(dtype), float(flops)),)
+    has_rw = bool(aic_entries) or vector_ops > 0.0 or hbm_bytes > 0.0 or mte2_bytes > 0.0 or mte3_bytes > 0.0 or link_bytes > 0.0
+    rw_slot = (
+        Slot.of(ResourceWorkTerms(
+            aic_flops=aic_entries,
+            aiv_ops=float(vector_ops),
+            mte2_aic_bytes=float(mte2_bytes),
+            mte3_bytes=float(mte3_bytes),
+            hbm_read_bytes=float(mte2_bytes if mte2_bytes > 0.0 else (hbm_bytes if mte3_bytes <= 0.0 else 0.0)),
+            hbm_write_bytes=float(mte3_bytes),
+            hccl_bytes=float(link_bytes),
+        ))
+        if has_rw else EMPTY_SLOT
+    )
+    native_kind_raw = str(meta.get("native_kind") or "").strip()
+    group_rows_raw = meta.get("matrix_group_rows") or meta.get("group_rows")
+    group_rows_t = tuple(int(v) for v in group_rows_raw) if isinstance(group_rows_raw, (list, tuple)) else ()
+    matrix_groups_v = _safe_int(meta.get("matrix_groups"))
+    lowering = OpLoweringContract(
+        implementation=Slot.of(recipe) if recipe else EMPTY_SLOT,
+        native_kind=Slot.of(SymbolName(native_kind_raw)) if native_kind_raw else EMPTY_SLOT,
+        semantic_family=Slot.of(OpFamilyId(family)) if is_custom else EMPTY_SLOT,
+        resource_work=rw_slot,
+        matrix_groups=Slot.of(matrix_groups_v) if matrix_groups_v is not None else EMPTY_SLOT,
+        matrix_group_rows=group_rows_t,
+    )
+    num_experts_v = _safe_int(meta.get("num_experts")) or _safe_int(meta.get("experts"))
+    top_k_v = _safe_int(meta.get("top_k"))
+    moe_c = OpMoeContract(
+        num_experts=Slot.of(num_experts_v) if num_experts_v is not None else EMPTY_SLOT,
+        top_k=Slot.of(top_k_v) if top_k_v is not None else EMPTY_SLOT,
+    )
+    api_b = meta.get("api_bytes_per_rank")
+    mem_c = OpMemoryContract(
+        api_bytes_per_rank=Slot.of(float(api_b)) if isinstance(api_b, (int, float)) and float(api_b) > 0.0 else EMPTY_SLOT,
+    )
+    exec_c = execution if execution is not None else OpExecutionContract(lowering=lowering, moe=moe_c, memory=mem_c)
+    if quant is None:
+        w_dt = str(meta.get("weight_format") or meta.get("weight_dtype") or "").strip()
+        o_dt = str(meta.get("output_format") or meta.get("output_dtype") or "").strip()
+        in_dt = str(meta.get("activation_format") or meta.get("input_format") or dtype or "").strip()
+        ws_dt = str(meta.get("weight_scale_format") or meta.get("weight_scale_dtype") or "").strip()
+        as_dt = str(meta.get("activation_scale_format") or meta.get("act_scale_dtype") or "").strip()
+        quant_c = OpQuantContract(
+            input_dtype=Slot.of(_standalone_dtype_code(in_dt)) if in_dt else EMPTY_SLOT,
+            weight_dtype=Slot.of(_standalone_dtype_code(w_dt)) if w_dt else EMPTY_SLOT,
+            output_dtype=Slot.of(_standalone_dtype_code(o_dt)) if o_dt else EMPTY_SLOT,
+            precision_abi_signature=(
+                Slot.of(precision_abi.abi_signature) if precision_abi is not None and hasattr(precision_abi, "abi_signature") else EMPTY_SLOT
+            ),
+            weight_scale_format=Slot.of(_standalone_dtype_code(ws_dt)) if ws_dt else EMPTY_SLOT,
+            activation_scale_format=Slot.of(_standalone_dtype_code(as_dt)) if as_dt else EMPTY_SLOT,
+        )
+    else:
+        quant_c = quant
+    shard_c = (
+        sharding
+        if sharding is not None
+        else OpShardingContract(wire_bytes=Slot.of(float(link_bytes)) if link_bytes > 0.0 else EMPTY_SLOT)
+    )
+    return LogicalOpNode(
+        op_id=op_id,
+        semantic_kind=sem_kind,
+        layer_idx=layer,
+        role=_standalone_logical_role(phase),
+        logical_inputs=inputs,
+        logical_outputs=outputs,
+        data_deps=(),
+        control_deps=(),
+        quant_role=sem_kind,
+        logical_attrs=attrs,
+        quant=quant_c,
+        sharding=shard_c,
+        execution=exec_c,
+        stage=0,
+        requests=requests,
+    )
+
+
+def _build_standalone_collective_node(
+    *,
+    op_id: str,
+    coll_fam: str,
+    coll_rec: str,
+    phase: str,
+    layer_idx: int,
+    shape_t: tuple[int, ...],
+    eff_dt: str,
+    wire_bytes: float,
+    api_bytes: float,
+    comm_axis: str,
+    comm_size: int,
+    ordered_ranks: tuple[int, ...] = (),
+    requests: tuple[str, ...] = (),
+    uabi_raw: str = "",
+    req_algo: str = "",
+    peer_traffic: Any = None,
+    send_split_sizes: tuple[int, ...] = (),
+    payload_matrix_bytes: tuple[tuple[float, ...], ...] = (),
+    local_copy_bytes: float = 0.0,
+) -> Any:
+    from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+    from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+    from mindie_agent.sim.ir.op_contracts import OpShardingContract
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpLoweringContract,
+        OpMemoryContract,
+    )
+    from mindie_agent.sim.ir.op_extended_contracts import (
+        CollectiveExecutionDeclaration,
+        TransportExecutionDeclaration,
+    )
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+    dt_code = _standalone_dtype_code(eff_dt)
+    spec_coll = "send" if coll_fam == "pp_p2p" else coll_fam
+    algo_norm = req_algo.strip().lower()
+    spec_algo: Any = algo_norm if algo_norm else "auto"
+    spec_axis = comm_axis if comm_axis in {"tp", "etp", "local_tp", "sp", "dp", "ep", "cp", "pcp", "dcp", "dcp_tp", "dcp_dp", "dcp_a2a", "dcp_pcp", "pp", "ulysses", "cfg", "pd"} else "tp"
+    proto = CollectiveKernelSpec(
+        collective=spec_coll if spec_coll in {"allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv", "broadcast", "send", "recv", "direct_peer"} else "allreduce",
+        comm_axis=spec_axis,
+        algorithm=spec_algo,
+        payload_bytes=max(0, int(round(api_bytes))),
+        dtype=dt_code,
+        payload_matrix_bytes=payload_matrix_bytes,
+    )
+    coll_decl = CollectiveExecutionDeclaration(
+        explicit_group_ranks=Slot.of(ordered_ranks) if len(ordered_ranks) >= MIN_FABRIC_PARTICIPANTS else EMPTY_SLOT,
+        send_split_sizes=Slot.of(send_split_sizes) if send_split_sizes else EMPTY_SLOT,
+        protocol=Slot.of(proto),
+    )
+    sharding = OpShardingContract(
+        collective=Slot.of(spec_coll) if spec_coll in {"allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv", "broadcast", "gather", "scatter", "send", "recv", "sendrecv", "allgatherv", "direct_peer"} else EMPTY_SLOT,
+        group_axis=Slot.of(AxisName(comm_axis)),
+        comm_axis=Slot.of(AxisName(comm_axis)),
+        comm_group_size=Slot.of(comm_size),
+        group_ranks=ordered_ranks if len(ordered_ranks) >= MIN_FABRIC_PARTICIPANTS else (),
+        wire_bytes=Slot.of(float(wire_bytes)),
+        peer_traffic=Slot.of(peer_traffic) if peer_traffic is not None else EMPTY_SLOT,
+    )
+    execution = OpExecutionContract(
+        lowering=OpLoweringContract(
+            implementation=Slot.of(coll_rec) if coll_rec else EMPTY_SLOT,
+            native_kind=Slot.of(SymbolName(uabi_raw)) if uabi_raw else EMPTY_SLOT,
+        ),
+        memory=OpMemoryContract(
+            api_bytes_per_rank=Slot.of(float(api_bytes)) if api_bytes > 0.0 else EMPTY_SLOT,
+            local_copy_bytes=Slot.of(float(local_copy_bytes)) if local_copy_bytes > 0.0 else EMPTY_SLOT,
+        ),
+        transport=Slot.of(TransportExecutionDeclaration(collective=Slot.of(coll_decl))),
+    )
+    return _build_standalone_logical_node(
+        op_id=op_id,
+        family=coll_fam,
+        phase=phase,
+        layer=layer_idx,
+        shape_t=shape_t,
+        dtype=eff_dt,
+        recipe=coll_rec,
+        link_bytes=wire_bytes,
+        requests=requests,
+        sharding=sharding,
+        execution=execution,
+    )
+
+
+def _decode_a2av_splits_via_logical(
+    raw_splits: Any, eff_dt: str, comm_size: int,
+) -> tuple[Any, tuple[int, ...], tuple[tuple[int, ...], ...]]:
+    from mindie_agent.sim.prediction.execution.operator_replay import (
+        _decode_alltoallv_splits_logical,
+    )
+
+    eb = int(round(dtype_bytes(eff_dt)))
+    send_splits: tuple[int, ...] = ()
+    matrix_bytes: tuple[tuple[float, ...], ...] = ()
+    if isinstance(raw_splits, Sequence) and not isinstance(raw_splits, (str, bytes)):
+        if raw_splits and isinstance(raw_splits[0], Sequence) and not isinstance(raw_splits[0], (str, bytes)):
+            matrix_bytes = tuple(tuple(float(int(v) * eb) for v in row) for row in raw_splits)
+        else:
+            send_splits = tuple(int(v) for v in raw_splits)
+    seed = _build_standalone_collective_node(
+        op_id="decode.a2av",
+        coll_fam="alltoallv",
+        coll_rec="alltoall",
+        phase="decode",
+        layer_idx=0,
+        shape_t=(1, max(1, comm_size)),
+        eff_dt=eff_dt,
+        wire_bytes=0.0,
+        api_bytes=0.0,
+        comm_axis="ep",
+        comm_size=comm_size,
+        send_split_sizes=send_splits,
+        payload_matrix_bytes=matrix_bytes,
+    )
+    peer_traffic, local_copy_bytes = _decode_alltoallv_splits_logical(seed, comm_size)
+    offdiag_matrix = tuple(tuple(int(round(v)) for v in row.payload_bytes) for row in peer_traffic.rows)
+    return peer_traffic, local_copy_bytes, offdiag_matrix
 
 
 def _build_standalone_mc2_op_spec(
@@ -7034,11 +7739,29 @@ def _build_standalone_mc2_op_spec(
     eff_ranks_t: tuple[int, ...],
     rec: BoundCampaignCase | None = None,
 ) -> Any | None:
-    """Construct governed standalone MC2 dispatch/combine ``OpSpec`` reusing ``_align_l1_mc2_op_spec``."""
-    from mindie_agent.sim.schema.operators import OpSpec
+    """Construct governed standalone MC2 dispatch/combine ``LogicalOpNode``."""
+    from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.op_contracts import OpShardingContract
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpLoweringContract,
+        OpMoeContract,
+    )
+    from mindie_agent.sim.ir.op_extended_contracts import (
+        Mc2RoutingDeclaration,
+        TransportExecutionDeclaration,
+    )
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
+    exec_arr = node_shape.get("actual_executed_shape")
+    arr_t = _safe_int(exec_arr[0]) if (isinstance(exec_arr, Sequence) and not isinstance(exec_arr, (str, bytes)) and len(exec_arr) >= SHAPE_RANK_2D) else None
+    arr_w = _safe_int(exec_arr[1]) if (isinstance(exec_arr, Sequence) and not isinstance(exec_arr, (str, bytes)) and len(exec_arr) >= SHAPE_RANK_2D) else None
+    tokens = arr_t or _safe_int(node_shape.get("tokens"))
+    width = arr_w or _safe_int(node_shape.get("width"))
+    if tokens is None or tokens <= 0 or width is None or width <= 0:
+        return None
     is_dispatch = "dispatch" in builder_lo or "dispatch" in uabi_raw.lower()
-    mc2_kind = "dispatch" if is_dispatch else "combine"
     family = "mc2_dispatch" if is_dispatch else "mc2_combine"
     out_dt = _norm_dtype_token(node_dtypes.get("output") or node_shape.get("output_dtype") or "")
     quant_mode = str(
@@ -7059,49 +7782,73 @@ def _build_standalone_mc2_op_spec(
         payload_dt = "fp8_e4m3"
     else:
         payload_dt = eff_dt
-    meta: dict[str, Any] = {
-        "group_axis": "ep",
-        "comm_axis": "ep",
-        "mc2_phase": {
-            "kind": mc2_kind,
-            "dtype": eff_dt,
-            "payload_dtype": payload_dt,
-            "dispatch_quant": quant_mode,
-        },
-    }
-    if len(eff_ranks_t) >= MIN_FABRIC_PARTICIPANTS:
-        meta["ordered_rank_placement"] = eff_ranks_t
-        meta["group_ranks"] = eff_ranks_t
-        meta["comm_group_size"] = len(eff_ranks_t)
-    if uabi_raw:
-        meta["native_kind"] = uabi_raw
-    seed = OpSpec(
+    top_k = max(1, _safe_int(node_shape.get("actual_top_k")) or _safe_int(node_shape.get("top_k")) or 1)
+    rank_count = (
+        len(eff_ranks_t)
+        if len(eff_ranks_t) >= MIN_FABRIC_PARTICIPANTS
+        else (_case_world_size(rec) if rec is not None else 0)
+    )
+    ep = max(MIN_FABRIC_PARTICIPANTS, _safe_int(node_shape.get("group_size")) or rank_count)
+    experts = max(ep, _safe_int(node_shape.get("e")) or _safe_int(node_shape.get("experts")) or ep)
+    actual_bytes = float(
+        _safe_int(node_shape.get("actual_bytes"))
+        or _safe_int(node_shape.get("bytes"))
+        or _safe_int(node_shape.get("nbytes"))
+        or int(round(float(tokens * top_k * width) * eb_f))
+    )
+    remote_wire_bytes = actual_bytes * float(ep - 1) / float(ep)
+    mc2_q = quant_mode if quant_mode in {"none", "mx", "per_token_int8"} else "none"
+    mc2_decl = Mc2RoutingDeclaration(
+        width=Slot.of(width),
+        experts=Slot.of(experts),
+        ep=Slot.of(ep),
+        top_k=Slot.of(top_k),
+        dtype=Slot.of(_standalone_compute_precision(eff_dt)),
+        payload_dtype=Slot.of(_standalone_compute_precision(payload_dt)),
+        source_assignments=Slot.of(float(tokens * top_k)),
+        received_assignments=Slot.of(float(tokens * top_k)),
+        source_tokens=Slot.of(float(tokens)),
+        uniform_payload_bytes=Slot.of(actual_bytes),
+        kind=Slot.of("dispatch" if is_dispatch else "combine"),
+        dispatch_quant=Slot.of(mc2_q),
+    )
+    sharding = OpShardingContract(
+        group_axis=Slot.of(AxisName("ep")),
+        comm_axis=Slot.of(AxisName("ep")),
+        comm_group_size=Slot.of(len(eff_ranks_t) if len(eff_ranks_t) >= MIN_FABRIC_PARTICIPANTS else ep),
+        group_ranks=eff_ranks_t if len(eff_ranks_t) >= MIN_FABRIC_PARTICIPANTS else (),
+        wire_bytes=Slot.of(remote_wire_bytes),
+    )
+    execution = OpExecutionContract(
+        lowering=OpLoweringContract(
+            implementation=Slot.of(_MC2_FULLMESH_RECIPE),
+            native_kind=Slot.of(SymbolName(uabi_raw)) if uabi_raw else EMPTY_SLOT,
+            resource_work=Slot.of(ResourceWorkTerms(
+                mte2_aic_bytes=actual_bytes,
+                mte3_bytes=actual_bytes,
+                hbm_read_bytes=actual_bytes,
+                hbm_write_bytes=actual_bytes,
+                hccl_bytes=remote_wire_bytes,
+            )),
+        ),
+        moe=OpMoeContract(num_experts=Slot.of(experts), top_k=Slot.of(top_k)),
+        transport=Slot.of(TransportExecutionDeclaration(moe_ep_size=Slot.of(ep), moe_num_experts=Slot.of(experts), mc2_phase=Slot.of(mc2_decl))),
+    )
+    return _build_standalone_logical_node(
         op_id=op_id,
         family=family,
         phase=phase,
-        stage=0,
         layer=layer_idx,
-        requests=(),
-        semantic_shape=(1, 1),
-        local_shape=(1, 1),
-        padded_shape=(1, 1),
-        launch_shape=(1, 1),
-        link_bytes=0.0,
-        link_scope="d2d",
+        shape_t=(tokens, width),
         dtype=eff_dt,
         recipe=_MC2_FULLMESH_RECIPE,
-        metadata=tuple(sorted(meta.items())),
+        mte2_bytes=actual_bytes,
+        mte3_bytes=actual_bytes,
+        hbm_bytes=actual_bytes * _COMPOSITE_TWO_INPUT_MULT,
+        link_bytes=remote_wire_bytes,
+        sharding=sharding,
+        execution=execution,
     )
-    aligned = _align_l1_mc2_op_spec(
-        seed,
-        rec,
-        node_shape,
-        eff_dt,
-        eb_f,
-        builder_lo,
-        ordered_ranks=eff_ranks_t,
-    )
-    return None if aligned is seed else aligned
 
 
 def _build_standalone_l2_collective_op(
@@ -7119,12 +7866,7 @@ def _build_standalone_l2_collective_op(
     node_qmeta: Mapping[str, Any] = (),
     rec: BoundCampaignCase | None = None,
 ) -> Any | None:
-    """Construct one canonical standalone collective ``OpSpec`` for an L2 ``timed_node``."""
-    from types import SimpleNamespace
-
-    from mindie_agent.sim.prediction.execution.operator_replay import _decode_alltoallv_splits
-    from mindie_agent.sim.schema.operators import OpSpec
-
+    """Construct one canonical standalone collective ``LogicalOpNode`` for an L2 ``timed_node``."""
     if _is_mc2_dispatch_combine_record(builder_lo, uabi_raw):
         return _build_standalone_mc2_op_spec(
             builder_lo,
@@ -7169,20 +7911,10 @@ def _build_standalone_l2_collective_op(
         else max(MIN_FABRIC_PARTICIPANTS, _safe_int(node_shape.get("group_size")) or MIN_FABRIC_PARTICIPANTS)
     )
     comm_axis = "ep" if coll_fam in {"alltoall", "alltoallv"} else ("pp" if coll_fam == "pp_p2p" else "tp")
-    meta: dict[str, Any] = {
-        "collective": coll_fam,
-        "group_axis": comm_axis,
-        "comm_axis": comm_axis,
-        "comm_group_size": comm_size,
-        "api_bytes_per_rank": float(raw_bytes),
-        "payload_semantics": "logical_activation",
-    }
-    if len(eff_ranks_t) >= MIN_FABRIC_PARTICIPANTS:
-        meta["ordered_rank_placement"] = eff_ranks_t
-        meta["group_ranks"] = eff_ranks_t
-    if uabi_raw:
-        meta["native_kind"] = uabi_raw
     wire_bytes = float(raw_bytes)
+    peer_traffic: Any = None
+    local_copy_total = 0.0
+    send_splits_t: tuple[int, ...] = ()
     if coll_fam == "alltoallv":
         raw_splits = (
             node_shape.get("split_sizes")
@@ -7195,39 +7927,33 @@ def _build_standalone_l2_collective_op(
             if raw_elems >= comm_size and split_style in {"", "uniform"}:
                 base_q, rem_r = divmod(raw_elems, comm_size)
                 raw_splits = tuple(base_q + (1 if i < rem_r else 0) for i in range(comm_size))
-                split_style = "uniform"
         if raw_splits is None:
             return None
-        a2av_meta: dict[str, Any] = {"split_sizes": raw_splits, "dtype": eff_dt}
-        if split_style:
-            a2av_meta["split_style"] = split_style
-        peer_dict, local_copy_bytes, offdiag_matrix = _decode_alltoallv_splits(
-            SimpleNamespace(dtype=eff_dt), a2av_meta, comm_size,
-        )
+        peer_traffic, local_copy_bytes, offdiag_matrix = _decode_a2av_splits_via_logical(raw_splits, eff_dt, comm_size)
         wire_bytes = float(sum(sum(row) for row in offdiag_matrix)) / float(comm_size)
-        meta["peer_traffic"] = peer_dict
-        meta["local_copy_bytes"] = local_copy_bytes
-        meta.update(a2av_meta)
+        local_copy_total = float(max(local_copy_bytes, default=0))
+        if isinstance(raw_splits, Sequence) and not isinstance(raw_splits, (str, bytes)) and raw_splits and isinstance(raw_splits[0], int):
+            send_splits_t = tuple(int(v) for v in raw_splits)
     elif coll_fam in {"allreduce", "allgather", "reduce_scatter", "alltoall", "pp_p2p"}:
         wire_bytes = fabric_wire_bytes_from_api(coll_fam, comm_size, float(raw_bytes))
     shape_elems = max(1, int(round(float(raw_bytes) / max(eb_f, 1.0))))
-    sh = (1, shape_elems)
-    return OpSpec(
+    return _build_standalone_collective_node(
         op_id=op_id,
-        family=coll_fam,
+        coll_fam=coll_fam,
+        coll_rec=coll_rec,
         phase=phase,
-        stage=0,
-        layer=layer_idx,
-        requests=(),
-        semantic_shape=sh,
-        local_shape=sh,
-        padded_shape=sh,
-        launch_shape=sh,
-        link_bytes=wire_bytes,
-        link_scope="d2d",
-        dtype=eff_dt,
-        recipe=coll_rec,
-        metadata=tuple(sorted(meta.items())),
+        layer_idx=layer_idx,
+        shape_t=(1, shape_elems),
+        eff_dt=eff_dt,
+        wire_bytes=wire_bytes,
+        api_bytes=float(raw_bytes),
+        comm_axis=comm_axis,
+        comm_size=comm_size,
+        ordered_ranks=eff_ranks_t,
+        uabi_raw=uabi_raw,
+        peer_traffic=peer_traffic,
+        send_split_sizes=send_splits_t,
+        local_copy_bytes=local_copy_total,
     )
 
 
@@ -7244,7 +7970,7 @@ def _build_standalone_complex_op_spec(
     uabi_raw: str,
     make_op: Any,
 ) -> Any | None:
-    """[Cohesive-Pipeline] Build standalone ``OpSpec`` for attention, MLA, sparse indexer, recurrent, and acceptance ops."""
+    """[Cohesive-Pipeline] Build standalone ``LogicalOpNode`` for attention, MLA, sparse indexer, recurrent, and acceptance ops."""
     if canon_fam in {"attention", "mla"}:
         tokens = max(1, _safe_int(node_shape.get("tokens")) or _safe_int(node_shape.get("m")) or 1)
         seqs = max(1, _safe_int(node_shape.get("actual_sequences")) or _safe_int(node_shape.get("sequences")) or 1)
@@ -7408,7 +8134,7 @@ def _align_l2_node_op_spec(
     raw_op: Any,
     node_doc: Mapping[str, Any],
 ) -> tuple[Any, bool]:
-    """Align a matched live L2 ``OpSpec`` to ``node_doc['shape']``; return ``(op, aligned)``."""
+    """Align a matched live L2 ``LogicalOpNode`` to ``node_doc['shape']``; return ``(op, aligned)``."""
     builder_lo = str(node_doc.get("builder") or "").strip().lower()
     node_shape = node_doc.get("shape") if isinstance(node_doc.get("shape"), Mapping) else {}
     if not builder_lo or not node_shape:
@@ -7418,10 +8144,10 @@ def _align_l2_node_op_spec(
     raw_dt = str(
         node_shape.get("dtype")
         or node_dtypes.get("input")
-        or getattr(raw_op, "dtype", None)
+        or _logical_dtype(raw_op)
         or "bf16"
     )
-    eff_dt = _norm_dtype_token(raw_dt) or str(getattr(raw_op, "dtype", None) or "bf16")
+    eff_dt = _norm_dtype_token(raw_dt) or _logical_dtype(raw_op)
     eb_f = float(dtype_bytes(eff_dt))
     if builder_lo in _L1_SHAPE_ALIGN_ROUTING_BUILDERS:
         aligned = _align_l1_routing_op_spec(raw_op, node_shape, eff_dt, eb_f, uabi_raw)
@@ -7451,7 +8177,7 @@ def _align_l2_node_op_spec(
         )
         and (
             builder_lo in ROTARY_HEAD_CHECK_BUILDERS
-            or str(getattr(raw_op, "family", "") or "").strip().lower() == "rotary"
+            or _logical_family(raw_op).strip().lower() == "rotary"
         )
     ):
         aligned = _align_l1_rotary_op_spec(
@@ -7473,8 +8199,8 @@ def _build_standalone_l2_op_spec(
     eff_ranks_t: tuple[int, ...],
     rec: BoundCampaignCase | None = None,
 ) -> Any | None:
-    """[Cohesive-Pipeline] Construct one canonical standalone ``OpSpec`` from an L2 ``timed_node`` record."""
-    from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
+    """[Cohesive-Pipeline] Construct one canonical standalone ``LogicalOpNode`` from an L2 ``timed_node`` record."""
+    from mindie_agent.sim.schema.operators import TensorPrecisionABI
 
     builder_lo = str(node_doc.get("builder") or "").strip().lower()
     if not builder_lo:
@@ -7515,17 +8241,12 @@ def _build_standalone_l2_op_spec(
         precision_abi: Any = None,
         metadata: tuple[tuple[str, Any], ...] = (),
     ) -> Any:
-        return OpSpec(
+        return _build_standalone_logical_node(
             op_id=op_id,
             family=family,
             phase=phase,
-            stage=0,
             layer=layer_idx,
-            requests=(),
-            semantic_shape=shape_t,
-            local_shape=shape_t,
-            padded_shape=shape_t,
-            launch_shape=shape_t,
+            shape_t=shape_t,
             flops=flops,
             matrix_flops=matrix_flops,
             hbm_bytes=hbm_bytes,
@@ -7813,6 +8534,27 @@ def _build_standalone_l2_op_spec(
     )
 
 
+def _row_op_spec(row: object) -> object | None:
+    """Resolve the canonical ``LogicalOpNode`` carried by a live export/sequence row."""
+    from types import SimpleNamespace
+
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.schema.report import OperatorExportRow
+    from mindie_agent.sim.schema.step import OperatorSequenceRow
+
+    if isinstance(row, (OperatorExportRow, OperatorSequenceRow)):
+        return row.logical_op.value if row.logical_op.present else None
+    if isinstance(row, SimpleNamespace):
+        logical = row.__dict__.get("logical_op")
+        if isinstance(logical, Slot):
+            logical = logical.value if logical.present else None
+        if isinstance(logical, LogicalOpNode):
+            return logical
+        return None
+    return None
+
+
 def _build_standalone_l2_node_ops(
     node_ids: Sequence[str],
     timed_nodes: Sequence[Mapping[str, Any]],
@@ -7823,7 +8565,7 @@ def _build_standalone_l2_node_ops(
     all_spine_rows: Sequence[Any],
     eff_ranks_t: tuple[int, ...],
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Resolve Path A standalone cold-HBM ``OpSpec``s per timed node (reusing live templates when available)."""
+    """Resolve Path A standalone cold-HBM ``LogicalOpNode``s per timed node (reusing live templates when available)."""
     from dataclasses import replace as _dc_replace
     from types import SimpleNamespace
 
@@ -7832,7 +8574,7 @@ def _build_standalone_l2_node_ops(
     )
     pool_rows = [
         row for row in all_spine_rows
-        if getattr(row, "op_spec", None) is not None
+        if _row_op_spec(row) is not None
         and _l2_row_matches_context(
             row,
             ref,
@@ -7854,30 +8596,38 @@ def _build_standalone_l2_node_ops(
                 best_score = sc
                 best_row = row
         if best_row is not None:
-            raw_op = _dc_replace(best_row.op_spec, op_id=f"l2.{nid}")
+            from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+            from mindie_agent.sim.ir.total_values import Slot
+            from mindie_agent.sim.schema.report import OperatorExportRow
+            from mindie_agent.sim.schema.step import OperatorSequenceRow
+
+            matched_node = _row_op_spec(best_row)
+            if not isinstance(matched_node, LogicalOpNode):
+                continue
+            raw_op = _dc_replace(matched_node, op_id=f"l2.{nid}")
             raw_op, _aligned = _align_l2_node_op_spec(raw_op, node_doc)
             if eff_ranks_t:
                 row_is_coll = (
-                    float(getattr(best_row, "link_bytes", 0.0) or 0.0) > 0.0
-                    or is_collective_or_mc2("", "", str(getattr(best_row, "family", "") or ""))
+                    _logical_link_bytes(raw_op) > 0.0
+                    or is_collective_or_mc2("", "", _logical_family(raw_op))
                 )
                 if row_is_coll:
-                    meta = dict(getattr(raw_op, "metadata", ()) or ())
-                    meta["ordered_rank_placement"] = eff_ranks_t
-                    meta["group_ranks"] = eff_ranks_t
-                    meta["comm_group_size"] = len(eff_ranks_t)
-                    raw_op = _dc_replace(raw_op, metadata=tuple(sorted(meta.items())))
+                    raw_op = _with_logical_rank_placement(raw_op, eff_ranks_t)
             node_ops[nid] = raw_op
+            raw_stream = raw_op.stream if (isinstance(raw_op, LogicalOpNode) and raw_op.stream) else _row_stream(best_row)
+            occ = best_row.occurrence if isinstance(best_row, (OperatorExportRow, OperatorSequenceRow)) else (
+                best_row.__dict__.get("occurrence") if isinstance(best_row, SimpleNamespace) else None
+            )
             matched_rows[nid] = SimpleNamespace(
-                op_id=raw_op.op_id,
-                family=raw_op.family,
-                recipe=raw_op.recipe,
-                link_bytes=float(getattr(raw_op, "link_bytes", 0.0) or 0.0),
+                op_id=raw_op.op_id if isinstance(raw_op, LogicalOpNode) else f"l2.{nid}",
+                family=_logical_family(raw_op),
+                recipe=_logical_recipe(raw_op),
+                link_bytes=_logical_link_bytes(raw_op),
                 dur_us=0.0,
                 l_star_lean_us=0.0,
-                op_spec=raw_op,
-                occurrence=getattr(best_row, "occurrence", None),
-                stream=str(getattr(raw_op, "stream", None) or getattr(best_row, "stream", None) or "main"),
+                logical_op=Slot.of(raw_op),
+                occurrence=occ,
+                stream=raw_stream,
             )
             continue
         synth_op = _build_standalone_l2_op_spec(
@@ -7885,26 +8635,28 @@ def _build_standalone_l2_node_ops(
         )
         if synth_op is None:
             return None
+        from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+        from mindie_agent.sim.ir.total_values import Slot
         from mindie_agent.sim.prediction.collectives.topology import Topology
         from mindie_agent.sim.schema.step import OpOccurrence
 
         synth_rep = int(ref.entry.replica)
-        synth_stage = int(getattr(synth_op, "stage", 0) or 0)
+        synth_stage = int(synth_op.stage) if isinstance(synth_op, LogicalOpNode) else 0
         exec_die_ranks = tuple(int(r) for r in Topology(parsed.machine, parsed.runtime.parallel).ranks(synth_rep, synth_stage))
         exec_rank = exec_die_ranks[0] if exec_die_ranks else 0
         node_ops[nid] = synth_op
         matched_rows[nid] = SimpleNamespace(
             op_id=synth_op.op_id,
-            family=synth_op.family,
-            recipe=synth_op.recipe,
-            link_bytes=float(getattr(synth_op, "link_bytes", 0.0) or 0.0),
+            family=_logical_family(synth_op),
+            recipe=_logical_recipe(synth_op),
+            link_bytes=_logical_link_bytes(synth_op),
             dur_us=0.0,
             l_star_lean_us=0.0,
-            op_spec=synth_op,
+            logical_op=Slot.of(synth_op),
             occurrence=OpOccurrence(replica=synth_rep, stage=synth_stage, rank=exec_rank, op_id=synth_op.op_id),
             rank_group=exec_die_ranks,
             evaluated_ranks=(),
-            stream=str(getattr(synth_op, "stream", None) or "main"),
+            stream=str(synth_op.stream or "main") if isinstance(synth_op, LogicalOpNode) else "main",
         )
     return node_ops, matched_rows
 
@@ -8068,8 +8820,8 @@ def _extract_executed_ranks_from_op_row(
     topo = Topology(parsed.machine, parsed.runtime.parallel)
     if _is_mc2_dispatch_combine_record(
         "",
-        str(dict(getattr(op_spec, "metadata", ()) or ()).get("native_kind") or ""),
-        str(getattr(op_spec, "family", "") or ""),
+        str(_extract_metadata_dict(op_spec).get("native_kind") or ""),
+        _logical_family(op_spec),
     ):
         ep_groups = tuple(topo.groups("ep", exec_rep, exec_stage))
         if ep_groups:
@@ -8128,6 +8880,7 @@ def _replay_l2_with_fallback(
     """Execute L2 DAG cold replay with clean standalone fallback when cell topology mismatches."""
     from types import SimpleNamespace
 
+    from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.prediction.collectives.topology import Topology
     from mindie_agent.sim.schema.common import ModelingError
     from mindie_agent.sim.schema.step import OpOccurrence
@@ -8219,21 +8972,21 @@ def _replay_l2_with_fallback(
         )
         if synth is None:
             return None
-        synth_stage = int(getattr(synth, "stage", 0) or 0)
+        synth_stage = int(synth.stage)
         node_die_ranks = tuple(int(r) for r in fb_topo.ranks(fb_replica, synth_stage)) or fb_die_ranks
         fb_ops[nid] = synth
         fb_matched[nid] = SimpleNamespace(
             op_id=synth.op_id,
-            family=synth.family,
-            recipe=synth.recipe,
-            link_bytes=float(getattr(synth, "link_bytes", 0.0) or 0.0),
+            family=_logical_family(synth),
+            recipe=_logical_recipe(synth),
+            link_bytes=_logical_link_bytes(synth),
             dur_us=0.0,
             l_star_lean_us=0.0,
-            op_spec=synth,
+            logical_op=Slot.of(synth),
             occurrence=OpOccurrence(replica=fb_replica, stage=synth_stage, rank=node_die_ranks[0], op_id=synth.op_id),
             rank_group=node_die_ranks,
             evaluated_ranks=(),
-            stream=str(getattr(synth, "stream", None) or "main"),
+            stream=str(synth.stream or "main"),
         )
     try:
         pred_us, lstar_us = _run(fb_parsed, fb_ops, fb_matched, True, eval_replica=fb_replica)
@@ -8252,9 +9005,6 @@ def _replay_l2_subgraph_with_rows(
     parsed: Any | None = None,
 ) -> tuple[float, float, dict[str, Any]] | None:
     """Replay L2 DAG through cold-entry ``Execution`` / ``Engine`` with unique ``OpOccurrence`` join."""
-    from dataclasses import replace as _dc_replace
-
-
     ck = rec.canonical_key
     timed_nodes = ck.timed_nodes.value_or(())
     if not timed_nodes:
@@ -8330,22 +9080,18 @@ def _replay_l2_subgraph_with_rows(
     node_ops: dict[str, Any] = {}
     if matched is not None:
         for nid in node_ids:
-            raw_op = getattr(matched[nid], "op_spec", None)
+            raw_op = _row_op_spec(matched[nid])
             if raw_op is not None:
                 raw_op, was_aligned = _align_l2_node_op_spec(raw_op, node_by_id[nid])
                 if was_aligned:
                     any_aligned = True
                 if eff_ranks_t:
                     row_is_coll = (
-                        float(getattr(matched[nid], "link_bytes", 0.0) or 0.0) > 0.0
-                        or is_collective_or_mc2("", "", str(getattr(matched[nid], "family", "") or ""))
+                        _logical_link_bytes(raw_op) > 0.0
+                        or is_collective_or_mc2("", "", _logical_family(raw_op))
                     )
                     if row_is_coll:
-                        meta = dict(getattr(raw_op, "metadata", ()) or ())
-                        meta["ordered_rank_placement"] = eff_ranks_t
-                        meta["group_ranks"] = eff_ranks_t
-                        meta["comm_group_size"] = len(eff_ranks_t)
-                        raw_op = _dc_replace(raw_op, metadata=tuple(sorted(meta.items())))
+                        raw_op = _with_logical_rank_placement(raw_op, eff_ranks_t)
             node_ops[nid] = raw_op
     elif parsed is not None:
         standalone = _build_standalone_l2_node_ops(
@@ -8404,10 +9150,12 @@ def _lower_step_without_structure(
 ) -> Any:
     """Lower through the Hub with lazy structure export."""
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.schema.step import LoweringRequest
 
+    step_slot = sreq if isinstance(sreq, Slot) else Slot.of(sreq)
     return CanonicalOriginSpine(parsed).lower(
-        parsed, LoweringRequest(step=sreq), scenario_contract=scenario_contract,
+        parsed, LoweringRequest(step=step_slot), scenario_contract=scenario_contract,
         runtime_quant_plan=runtime_quant_plan, stack_lowering_plan=stack_lowering_plan,
     )
 
@@ -8429,7 +9177,7 @@ def _compute_op_row_l_star_us(
         NS_PER_SECOND,
         NS_PER_US,
         _die_peaks_for_stage,
-        _op_lean_resource_demands_ns,
+        _replay_resource_demands_ns,
     )
     from mindie_agent.sim.schema.step import inward_floor_ns
 
@@ -8469,12 +9217,20 @@ def _compute_op_row_l_star_us(
     h2d_bytes = max(agg.get("h2d", 0.0) + agg.get("pcie_h2d", 0.0), solo_h2d)
     d2h_bytes = max(agg.get("d2h", 0.0) + agg.get("pcie_d2h", 0.0), solo_d2h)
     act_dt = str(getattr(parsed.model, "activation_dtype", None) or "bf16")
-    eff_dt = str(getattr(op_spec, "dtype", None) or act_dt)
-    eff_link_bytes = float(getattr(op_spec, "link_bytes", 0.0) or 0.0)
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    eff_dt = _logical_dtype(op_spec, act_dt)
+    eff_link_bytes = _logical_link_bytes(op_spec)
+    eff_recipe = _logical_recipe(op_spec).strip()
+    raw_mf = (
+        op_spec.execution.lowering.resource_work.value.aic_flops
+        if isinstance(op_spec, LogicalOpNode) and op_spec.execution.lowering.resource_work.present
+        else ()
+    )
     if eff_link_bytes <= 0.0:
         eff_link_bytes = float(agg.get("link", 0.0) or 0.0)
     if (
-        str(getattr(op_spec, "recipe", "") or "").strip() == _MC2_FULLMESH_RECIPE
+        eff_recipe == _MC2_FULLMESH_RECIPE
         and eff_link_bytes > 0.0
     ):
         op_meta = _extract_metadata_dict(op_spec)
@@ -8486,13 +9242,12 @@ def _compute_op_row_l_star_us(
         ) or _safe_int(op_meta.get("comm_group_size")) or _safe_int(op_meta.get("ep_size")) or 1
         if ep_size >= MIN_FABRIC_PARTICIPANTS:
             eff_link_bytes = eff_link_bytes / float(ep_size - 1)
-    raw_mf = getattr(op_spec, "matrix_flops", ()) or ()
     mf_pairs = (
         tuple((str(k), float(v)) for k, v in raw_mf.items())
         if isinstance(raw_mf, Mapping)
         else tuple((str(k), float(v)) for k, v in raw_mf)
     )
-    dem, _ = _op_lean_resource_demands_ns(
+    dem, _ = _replay_resource_demands_ns(
         flops=agg.get("cube", 0.0) + agg.get("matrix", 0.0) + agg.get("flops", 0.0),
         vector_ops=agg.get("vector", 0.0) + agg.get("vector_ops", 0.0),
         hbm_read=hbm_read,
@@ -8569,6 +9324,7 @@ def _lower_case_ops_for_replicas(
         extract_layer_index,
         resolve_ascend_kernel_identity,
     )
+    from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.prediction.collectives.topology import Topology
     from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
     from mindie_agent.sim.public.reporting import _distinct_cohort_workloads
@@ -8606,34 +9362,38 @@ def _lower_case_ops_for_replicas(
         lp_by_idx = {i: plan for i, plan in enumerate(eff_case.model.layer_plans)}
         act_dt = str(getattr(eff_case.model, "activation_dtype", None) or "bf16")
         impl_cache: dict[tuple[Any, ...], str] = {}
-        for r_ops in prep.graph.executable:
-            rep = int(r_ops.replica)
+        for raw_rep, r_nodes in prep.graph.executable_nodes:
+            rep = int(raw_rep)
             if rep_filter is not None and rep not in rep_filter:
                 continue
             occ_by_id: dict[str, OpOccurrence] = {}
             rks_by_id: dict[str, tuple[int, ...]] = {}
-            for op in r_ops.ops:
+            for op in r_nodes:
                 if op.op_id == "iteration_input":
                     continue
-                stg = int(getattr(op, "stage", 0) or 0)
+                stg = int(op.stage)
                 rks = tuple(int(r) for r in topo.ranks(rep, stg))
                 rk = rks[0] if rks else 0
                 occ_by_id[op.op_id] = OpOccurrence(replica=rep, stage=stg, rank=rk, op_id=op.op_id)
                 rks_by_id[op.op_id] = rks
-            for op in r_ops.ops:
+            for op in r_nodes:
                 if op.op_id == "iteration_input":
                     continue
                 occ = occ_by_id[op.op_id]
-                preds = tuple(occ_by_id[d] for d in (getattr(op, "deps", ()) or ()) if d in occ_by_id)
-                layer_idx = extract_layer_index(op.op_id, op.layer)
-                meta = dict(op.metadata) if op.metadata else {}
+                dep_ids = dict.fromkeys((*op.data_deps, *op.control_deps, *(p for _, p, _ in op.input_producers)))
+                preds = tuple(occ_by_id[d] for d in dep_ids if d in occ_by_id)
+                layer_idx = extract_layer_index(op.op_id, op.layer_idx)
+                meta = _extract_metadata_dict(op)
+                op_fam = _logical_family(op)
+                op_rec = _logical_recipe(op)
+                op_shape = _logical_shape(op)
                 mscope = str(meta.get("model_scope") or ("draft" if op.op_id.startswith("draft") else "target"))
-                eff_dt = str(op.dtype or meta.get("activation_format") or meta.get("input_format") or act_dt)
+                eff_dt = _logical_dtype(op, default="") or str(meta.get("activation_format") or meta.get("input_format") or act_dt)
                 lplan = lp_by_idx.get(layer_idx) if (mscope == "target" and layer_idx is not None) else None
-                kb = resolve_operator_kernel_binding(op, family=op.family, implementation="", arch_family=arch)
+                kb = resolve_operator_kernel_binding(op, family=op_fam, implementation="", arch_family=arch)
                 kb_id = kb.kernel_id if kb is not None else ""
                 cache_key = (
-                    op.family, op.recipe, op.local_shape, eff_dt,
+                    op_fam, op_rec, op_shape, eff_dt,
                     id(lplan), kb_id, str(meta.get("native_kind") or ""),
                     str(meta.get("implementation") or ""),
                 )
@@ -8641,30 +9401,30 @@ def _lower_case_ops_for_replicas(
                 if impl is None:
                     try:
                         desc = resolve_ascend_kernel_identity(
-                            op.op_id, op, op.family, op.recipe, op.local_shape, eff_dt,
+                            op.op_id, op, op_fam, op_rec, op_shape, eff_dt,
                             eff_case, lplan, (), kernel_binding=kb,
                         )
                         impl = str(desc.ascend_kernel or "")
                     except Exception:
-                        impl = str(kb_id or meta.get("implementation") or meta.get("native_kind") or op.recipe or "")
+                        impl = str(kb_id or meta.get("implementation") or meta.get("native_kind") or op_rec or "")
                     impl_cache[cache_key] = impl
                 rows.append(SimpleNamespace(
                     op_id=op.op_id,
-                    family=str(op.family or ""),
-                    recipe=str(op.recipe or ""),
+                    family=op_fam,
+                    recipe=op_rec,
                     layer=layer_idx,
                     model_scope=mscope,
                     submodule=str(meta.get("structure_block") or meta.get("submodule") or ""),
                     implementation=impl,
                     program_implementation=str(meta.get("program_implementation") or meta.get("native_kind") or ""),
-                    link_bytes=float(getattr(op, "link_bytes", 0.0) or 0.0),
+                    link_bytes=_logical_link_bytes(op),
                     dur_us=0.0,
                     l_star_lean_us=0.0,
-                    op_spec=op,
+                    logical_op=Slot.of(op),
                     occurrence=occ,
                     rank_group=rks_by_id[op.op_id],
                     predecessors=preds,
-                    stream=str(getattr(op, "stream", None) or "main"),
+                    stream=str(op.stream or "main"),
                 ))
     return rows, eff_case_out
 
@@ -8727,7 +9487,7 @@ def _resolve_live_row_ranks(
         ):
             return (int(requested_ranks[0]),)
         return (row_rank,)
-    meta = _extract_metadata_dict(getattr(row, "op_spec", None))
+    meta = _extract_metadata_dict(_row_op_spec(row))
     for key in ("ordered_rank_placement", "group_ranks"):
         raw = meta.get(key)
         if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and raw:
@@ -8782,12 +9542,10 @@ def _evaluate_l1_cold_standalone(
     ordered_ranks: Sequence[int] | None = None,
     rec: BoundCampaignCase | None = None,
 ) -> tuple[float, float, tuple[str, ...], tuple[int, ...]]:
-    """Evaluate one L1 ``OpSpec`` (or composite fallback sequence) standalone via cold ``operator_costs``."""
-    from dataclasses import replace as _dc_replace
-
+    """Evaluate one L1 ``LogicalOpNode`` (or composite fallback sequence) standalone via cold ``operator_costs``."""
     from mindie_agent.sim import operator_costs
 
-    op_spec = getattr(row, "op_spec", None)
+    op_spec = _row_op_spec(row)
     if op_spec is None:
         return float(row.dur_us), float(row.l_star_lean_us), (), ()
     comp_ops = _build_composite_l1_op_sequence(op_spec, rec)
@@ -8815,12 +9573,8 @@ def _evaluate_l1_cold_standalone(
     eval_op = _align_l1_op_spec_to_executed_shape(op_spec, rec)
     ranks_t: tuple[int, ...] = ()
     if ordered_ranks and len(ordered_ranks) >= MIN_FABRIC_PARTICIPANTS:
-        meta = dict(getattr(eval_op, "metadata", ()) or ())
         ranks_t = tuple(int(r) for r in ordered_ranks)
-        meta["ordered_rank_placement"] = ranks_t
-        meta["group_ranks"] = ranks_t
-        meta["comm_group_size"] = len(ranks_t)
-        eval_op = _dc_replace(eval_op, metadata=tuple(sorted(meta.items())))
+        eval_op = _with_logical_rank_placement(eval_op, ranks_t)
     res, entered_mods = _trace_entered_operator_modules(
         REPO_ROOT,
         lambda: operator_costs(parsed, [eval_op]),
@@ -9179,12 +9933,24 @@ def _compose_and_eval_cell(
             compose_kwargs["graph_capture_mode"] = graph_capture
             base_raw_case = compose_case(**compose_kwargs)
             if arm.sparse_kv_offload:
-                single_spine = base_raw_case.setdefault("runtime", {}).setdefault("metadata", {}).get("single_spine")
-                if isinstance(single_spine, dict):
-                    single_spine.setdefault("contract_inputs", {}).setdefault("requested_options", {})[
-                        "sparse_kv_offload"
-                    ] = {"enabled": True}
-                _, _, lplan = resolve_step_contracts(base_raw_case, phase=phase)
+                from mindie_agent.sim.schema.case import SparseKvOffloadOptions
+
+                parsed_offload = parse_case(base_raw_case)
+                if parsed_offload.runtime.spine_contract.present:
+                    receipt = parsed_offload.runtime.spine_contract.value
+                    requested = _dc_replace(
+                        receipt.requested_options,
+                        sparse_kv_offload=Slot.of(SparseKvOffloadOptions(enabled=Slot.of(True))),
+                    )
+                    parsed_offload = _dc_replace(
+                        parsed_offload,
+                        runtime=_dc_replace(
+                            parsed_offload.runtime,
+                            spine_contract=Slot.of(_dc_replace(receipt, requested_options=requested)),
+                        ),
+                    )
+                _, _, lplan = resolve_step_contracts(parsed_offload, phase=phase)
+                base_raw_case = parsed_offload.to_dict()
                 sync_case_lowerings_from_plan(base_raw_case, lplan)
 
             needed_replicas = {
@@ -9304,10 +10070,6 @@ def decode_alltoallv_peer_traffic(
     ordered_ranks: Sequence[int],
 ) -> tuple[dict[str, object], tuple[int, ...], tuple[tuple[int, ...], ...], float, float, dict[str, Any]]:
     """Decode ``alltoallv`` ``split_sizes`` + dtype + ``split_style`` in ordered communicator coords."""
-    from types import SimpleNamespace
-
-    from mindie_agent.sim.prediction.execution.operator_replay import _decode_alltoallv_splits
-
     ck = rec.canonical_key
     case = rec.case
     shape = _case_shape(rec)
@@ -9371,9 +10133,13 @@ def decode_alltoallv_peer_traffic(
     meta: dict[str, Any] = {"split_sizes": raw_splits, "dtype": norm_dt}
     if split_style is not None:
         meta["split_style"] = str(split_style)
-    peer_dict, local_copy_bytes, offdiag_matrix = _decode_alltoallv_splits(
-        SimpleNamespace(dtype=norm_dt), meta, comm_size,
+    peer_traffic, local_copy_bytes, offdiag_matrix = _decode_a2av_splits_via_logical(
+        raw_splits, norm_dt, comm_size,
     )
+    peer_dict: dict[str, object] = {
+        "model": "matrix",
+        "rows": [[int(round(v)) for v in row.payload_bytes] for row in peer_traffic.rows],
+    }
     total_offdiag = sum(sum(row) for row in offdiag_matrix)
     api_bytes = float(
         max(
@@ -9811,9 +10577,11 @@ def evaluate_fabric_collectives(
     workers: int = 1,
     cell_timeout_s: int = DEFAULT_CELL_TIMEOUT_S,
 ) -> tuple[list[ScoredSample], list[str]]:
-    """[Cohesive-Pipeline] Evaluate fabric collectives via ``operator_costs`` and its own transport receipt."""
-    from mindie_agent.sim import compose_case, operator_costs, parse_case
-    from mindie_agent.sim.schema.operators import OpSpec
+    """[Cohesive-Pipeline] Evaluate fabric collectives via ``operator_costs_logical`` and its own transport receipt."""
+    from mindie_agent.sim import compose_case, parse_case
+    from mindie_agent.sim.ir.op_contracts import PeerTraffic, PeerTrafficRow
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
 
     if not records:
         return [], []
@@ -9917,52 +10685,50 @@ def evaluate_fabric_collectives(
             parsed_cache[cache_key] = parsed
 
         sh = (1, max(1, eff_prim_x))
-        meta_items: list[tuple[str, Any]] = [
-            ("collective", coll_fam),
-            ("group_axis", comm_axis),
-            ("comm_axis", comm_axis),
-            ("comm_group_size", parts),
-            ("ordered_rank_placement", ordered_ranks),
-            ("group_ranks", ordered_ranks),
-            ("api_bytes_per_rank", api_bytes),
-            ("payload_semantics", "logical_activation"),
-        ]
         eff_req_algo = (
             ""
             if (coll_fam == "pp_p2p" or _is_ub_fullmesh_placeholder_ring(rec, parsed, req_algo, nom))
             else req_algo
         )
-        if ck.upstream_abi:
-            meta_items.append(("implementation", ck.upstream_abi))
-        if eff_req_algo:
-            meta_items.append(("collective_algorithm", eff_req_algo))
+        eff_dt = _norm_dtype_token(ck.dtypes.get("input") or ck.dtypes.get("x") or shape.get("dtype") or "") or parsed.model.activation_dtype
+        peer_decl: Any = None
         if peer_traffic_dict is not None:
-            meta_items.append(("peer_traffic", peer_traffic_dict))
-        if local_copy_bytes is not None:
-            meta_items.append(("local_copy_bytes", local_copy_bytes))
-        for k_meta, v_meta in a2av_meta.items():
-            meta_items.append((k_meta, v_meta))
-        op_spec = OpSpec(
+            raw_rows = peer_traffic_dict.get("rows")
+            if isinstance(raw_rows, Sequence):
+                peer_decl = PeerTraffic(
+                    rows=tuple(PeerTrafficRow(idx, tuple(float(v) for v in row)) for idx, row in enumerate(raw_rows)),
+                    model=Slot.of("matrix"),
+                )
+        raw_a2av_splits = a2av_meta.get("split_sizes")
+        send_splits_t = (
+            tuple(int(v) for v in raw_a2av_splits)
+            if isinstance(raw_a2av_splits, Sequence) and not isinstance(raw_a2av_splits, (str, bytes)) and raw_a2av_splits and isinstance(raw_a2av_splits[0], int)
+            else ()
+        )
+        op_spec = _build_standalone_collective_node(
             op_id=f"fabric.{case_rec.case_id}",
-            family=coll_fam,
-            dtype=_norm_dtype_token(ck.dtypes.get("input") or ck.dtypes.get("x") or shape.get("dtype") or "") or parsed.model.activation_dtype,
+            coll_fam=coll_fam,
+            coll_rec=coll_rec,
             phase="decode",
-            stage=0,
-            layer=0,
+            layer_idx=0,
+            shape_t=sh,
+            eff_dt=eff_dt,
+            wire_bytes=wire_bytes,
+            api_bytes=api_bytes,
+            comm_axis=comm_axis,
+            comm_size=parts,
+            ordered_ranks=ordered_ranks,
             requests=("fabric:0",),
-            semantic_shape=sh,
-            local_shape=sh,
-            padded_shape=sh,
-            launch_shape=sh,
-            link_bytes=wire_bytes,
-            link_scope="d2d",
-            recipe=coll_rec,
-            metadata=tuple(meta_items),
+            uabi_raw=ck.upstream_abi,
+            req_algo=eff_req_algo,
+            peer_traffic=peer_decl,
+            send_split_sizes=send_splits_t,
+            local_copy_bytes=float(max(local_copy_bytes, default=0)) if local_copy_bytes is not None else 0.0,
         )
         try:
             res, entered_mods = _trace_entered_operator_modules(
                 REPO_ROOT,
-                partial(operator_costs, parsed, [op_spec]),
+                partial(operator_costs_logical, parsed, [op_spec]),
             )
             op_rows = res.get("operators") or ()
             if len(op_rows) != 1:
@@ -10214,7 +10980,7 @@ def evaluate_standalone_unmapped_cases(
                 if op_spec is None:
                     errors.append(f"unknown_standalone_builder:{case_rec.case_id}:{ck.bench_builder}")
                     continue
-                used_recipe = str(getattr(op_spec, "recipe", "") or "") or ck.bench_builder
+                used_recipe = _logical_recipe(op_spec) or ck.bench_builder
                 res, entered_mods = _trace_entered_operator_modules(
                     REPO_ROOT,
                     partial(operator_costs, parsed, [op_spec], replica=eval_replica),
@@ -10559,44 +11325,38 @@ def _record_prepared_step_hits(
     diagnostic_hits: Counter[str] | None = None,
 ) -> None:
     """Record active entered-frame hits; selected implementation/recipe names go to diagnostics only."""
-    for op in getattr(prep, "operators", ()):
-        inner = getattr(op, "op", None)
-        fam = str(getattr(inner, "family", "") or getattr(op, "family", "") or "")
-        rec_name = str(getattr(inner, "recipe", "") or "")
-        impl_id = str(getattr(op, "implementation", "") or "")
-        if not impl_id and inner is not None:
-            meta = _extract_metadata_dict(inner)
-            prog = meta.get("program_execution")
-            if isinstance(prog, Mapping):
-                impl_id = str(prog.get("implementation") or "")
-        _record_op_module_hit(
-            hits,
-            family=fam,
-            recipe=rec_name,
-            implementation=impl_id,
-            impl_to_rel=impl_to_rel,
-            recipe_to_rel=recipe_to_rel,
-            family_inits=family_inits,
-            diagnostic_counter=diagnostic_hits,
-        )
-    graph = getattr(prep, "graph", None)
-    for rk in getattr(graph, "executable", ()):
-        rk_ops = getattr(rk, "ops", None)
-        iter_specs = rk_ops if rk_ops is not None else ((getattr(rk, "op", None),) if getattr(rk, "op", None) is not None else ())
-        for spec in iter_specs:
-            meta = _extract_metadata_dict(spec)
+    from mindie_agent.sim.prediction.spine import PreparedStep
+
+    if isinstance(prep, PreparedStep):
+        for op in prep.operators:
+            meta = _extract_metadata_dict(op)
             prog = meta.get("program_execution")
             impl_id = str(prog.get("implementation") or "") if isinstance(prog, Mapping) else ""
             _record_op_module_hit(
                 hits,
-                family=str(getattr(spec, "family", "") or ""),
-                recipe=str(getattr(spec, "recipe", "") or ""),
+                family=_logical_family(op),
+                recipe=_logical_recipe(op),
                 implementation=impl_id,
                 impl_to_rel=impl_to_rel,
                 recipe_to_rel=recipe_to_rel,
                 family_inits=family_inits,
                 diagnostic_counter=diagnostic_hits,
             )
+        for _rep, rk_nodes in prep.graph.executable_nodes:
+            for spec in rk_nodes:
+                meta = _extract_metadata_dict(spec)
+                prog = meta.get("program_execution")
+                impl_id = str(prog.get("implementation") or "") if isinstance(prog, Mapping) else ""
+                _record_op_module_hit(
+                    hits,
+                    family=_logical_family(spec),
+                    recipe=_logical_recipe(spec),
+                    implementation=impl_id,
+                    impl_to_rel=impl_to_rel,
+                    recipe_to_rel=recipe_to_rel,
+                    family_inits=family_inits,
+                    diagnostic_counter=diagnostic_hits,
+                )
     for mod_rel in entered_modules:
         if mod_rel:
             hits[mod_rel] += 1
@@ -10992,13 +11752,12 @@ def _stage_b_probe_diffusion_hccl_and_vector(
     from dataclasses import replace
 
     from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-    from mindie_agent.sim import compose_case, operator_costs, parse_case
+    from mindie_agent.sim import compose_case, parse_case
     from mindie_agent.sim.catalog.quant import quant_preset
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
     from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
     from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.domain_types import AxisName
-    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
     from mindie_agent.sim.ir.leaf_specs import (
         DiffusionBlockParams,
         DiffusionKernelSpec,
@@ -11006,15 +11765,18 @@ def _stage_b_probe_diffusion_hccl_and_vector(
         VectorNormKernelSpec,
     )
     from mindie_agent.sim.ir.op_contracts import OpShardingContract
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
     from mindie_agent.sim.ir.physical_plan import HcclCommGroup
     from mindie_agent.sim.ir.total_values import Slot
-    from mindie_agent.sim.prediction.frontend.collective_builders import lower_hccl
-    from mindie_agent.sim.prediction.frontend.partial_attention_builders import projection_only
+    from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
+    from mindie_agent.sim.prediction.frontend.collective_builders import lower_hccl_logical
+    from mindie_agent.sim.prediction.frontend.partial_attention_builders import (
+        projection_only_logical,
+    )
     from mindie_agent.sim.prediction.operators.collectives.leaf import CollectiveLeaf
     from mindie_agent.sim.prediction.operators.diffusion.leaf import DiffusionLeaf
     from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
     from mindie_agent.sim.schema.checkpoint import CheckpointProvenance, CheckpointQuantMap
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.workload import RequestView
     from mindie_agent.sim.stacks.diffusion_native import DiffusionNativeStackAdapter
 
@@ -11060,29 +11822,28 @@ def _stage_b_probe_diffusion_hccl_and_vector(
 
     def _run_hccl() -> None:
         api_bytes = float(DEFAULT_MIN_BATCHED_TOKENS * 2)
+        op_node: Any = None
         for fam, algo in (
             ("allreduce", "ring"), ("allreduce", "tree"), ("allgather", "ring"),
             ("reduce_scatter", "ring"), ("alltoall", "direct"),
         ):
-            op_spec = OpSpec(
-                op_id=f"stage_b.{fam}.{algo}", family=fam, phase="decode", stage=0, layer=0,
-                dtype="bf16",
+            op_node = _build_standalone_collective_node(
+                op_id=f"stage_b.{fam}.{algo}",
+                coll_fam=fam,
+                coll_rec=FABRIC_COLLECTIVE_RECIPES.get(fam, (fam, fam))[1],
+                phase="decode",
+                layer_idx=0,
+                shape_t=(1, DEFAULT_MIN_BATCHED_TOKENS),
+                eff_dt="bf16",
+                wire_bytes=fabric_wire_bytes_from_api(fam, 4, api_bytes),
+                api_bytes=api_bytes,
+                comm_axis="tp",
+                comm_size=4,
+                ordered_ranks=(0, 1, 2, 3),
                 requests=("stage_b:0",),
-                semantic_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
-                local_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
-                padded_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
-                launch_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
-                link_bytes=fabric_wire_bytes_from_api(fam, 4, api_bytes),
-                link_scope="d2d",
-                recipe=FABRIC_COLLECTIVE_RECIPES.get(fam, (fam, fam))[1],
-                metadata=(
-                    ("collective", fam), ("group_axis", "tp"), ("comm_group_size", 4),
-                    ("ordered_rank_placement", (0, 1, 2, 3)), ("group_ranks", (0, 1, 2, 3)),
-                    ("collective_algorithm", algo),
-                    ("api_bytes_per_rank", api_bytes),
-                ),
+                req_algo=algo,
             )
-            operator_costs(case_a3, [op_spec])
+            operator_costs_logical(case_a3, [op_node])
         for case, expansion, template in (
             (case_a3, "AICPU_TS", "mesh_oneshot"),
             (case_a3, "AIV", "mesh_oneshot"),
@@ -11093,11 +11854,18 @@ def _stage_b_probe_diffusion_hccl_and_vector(
                 "expansion": expansion, "template": template,
             }}})
             collective = replace(
-                op_spec, family="allreduce", recipe="ring_allreduce",
-                link_bytes=fabric_wire_bytes_from_api("allreduce", ranks, api_bytes),
-                sharding=OpShardingContract(collective=Slot.of("allreduce"), group_axis=Slot.of(AxisName("tp"))),
+                op_node,
+                semantic_kind="allreduce",
+                sharding=OpShardingContract(
+                    collective=Slot.of("allreduce"),
+                    group_axis=Slot.of(AxisName("tp")),
+                    wire_bytes=Slot.of(fabric_wire_bytes_from_api("allreduce", ranks, api_bytes)),
+                ),
+                execution=OpExecutionContract(
+                    lowering=OpLoweringContract(implementation=Slot.of("ring_allreduce")),
+                ),
             )
-            (lowered,) = lower_hccl((collective,), runtime, "bf16")
+            (lowered,) = lower_hccl_logical((collective,), runtime, "bf16", payload_bytes_by_id={collective.op_id: api_bytes})
             declared = lowered.execution.transport.value.collective.value
             hw = resolve_hardware_env(case.machine)
             tier = hw.fabric.value.tier("d2d_intra_node").value
@@ -11115,13 +11883,11 @@ def _stage_b_probe_diffusion_hccl_and_vector(
         hw = resolve_hardware_env(case_a5.machine)
         vector = VectorPhysicsKernel()
         for label, symbol in (("pointwise", cann_symbols.Add), ("copy", "aclnnInplaceCopy")):
-            spec = VectorNormKernelSpec(variant="elementwise_generic", rows=16, width=1024)
+            spec = VectorNormKernelSpec(
+                variant="pointwise_alu" if label == "pointwise" else "tensor_move",
+                rows=16, width=1024,
+            )
             op = _stage_b_leaf_op(f"stage_b.{label}", "vector", symbol, spec)
-            op = replace(op, declared_work=ResourceWorkTerms(
-                aiv_ops_by_dtype=(("bf16", 16384),) if label == "pointwise" else (),
-                hbm_read_bytes=32768, hbm_write_bytes=32768,
-                mte2_aiv_bytes=32768, mte3_bytes=32768,
-            ))
             vector.build_program(op, hw)
         ring = VectorNormKernelSpec(variant="ring_attention_update", rows=256, width=128,
                                     num_heads=16, head_dim=128,
@@ -11134,11 +11900,11 @@ def _stage_b_probe_diffusion_hccl_and_vector(
         ))
         qcfg = quant_preset("bf16", model=Slot.of(parsed_pa.model))
         views = (RequestView(request_id="stage_b:0", q_len=1, context=DEFAULT_CATALOG_SEQ_LEN, samples=True, phase="decode"),)
-        projection_only(
-            prefix="s0.l0", deps=(), stage=0, plan=parsed_pa.model.layer_plans[0],
+        projection_only_logical(
+            prefix="s0.l0", deps="s0.l0.in", stage=0, plan=parsed_pa.model.layer_plans[0],
             views=views, mode="decode", model=parsed_pa.model,
             parallel=parsed_pa.runtime.parallel, quant=qcfg,
-            padded_tokens=1, cache_ids=(), stage_of=lambda _layer: 0,
+            padded_tokens=1, cache_ids={}, stage_of=lambda _layer: 0,
         )
 
     _run_traced_stage_b_probe(repo_root, "vector_and_partial_attention", _run_vector_and_partial, stage_b_hits, failed)
@@ -11169,8 +11935,10 @@ def _stage_b_probe_governed_arch_dispatch(
 
     from mindie_agent.contracts.abi_registry.symbols import GroupedMatmul as GROUPED_MATMUL_ABI
     from mindie_agent.contracts.abi_signatures import lookup_abi_signature
-    from mindie_agent.sim import compose_case, operator_costs, parse_case
+    from mindie_agent.sim import compose_case, parse_case
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.ir.bindings import DTypeCode
+    from mindie_agent.sim.ir.domain_types import SymbolName
     from mindie_agent.sim.ir.leaf_specs import (
         AttentionKernelSpec,
         AttnResParams,
@@ -11181,11 +11949,19 @@ def _stage_b_probe_governed_arch_dispatch(
         MatrixKernelSpec,
         MhcParams,
         MlaParams,
+        MlaPrologParams,
         PagedAttentionParams,
         RecurrentKernelSpec,
         SharedKvParams,
     )
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        NativeAttentionContract,
+        OpAttentionContract,
+        OpExecutionContract,
+        OpLoweringContract,
+    )
     from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
     from mindie_agent.sim.prediction.frontend import paged_mla_builders
     from mindie_agent.sim.prediction.operators.attention.leaf import SFA_V1_ABI
     from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
@@ -11193,7 +11969,6 @@ def _stage_b_probe_governed_arch_dispatch(
         FIA_ABI,
     )
     from mindie_agent.sim.prediction.operators.sharedkv.leaf import SCFA_IMPLEMENTATION
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.structure_native import SPARSE_SHARED_KV_NATIVE_KIND
     from mindie_agent.sim.schema.workload import RequestView
 
@@ -11230,25 +12005,50 @@ def _stage_b_probe_governed_arch_dispatch(
             views=views_pm, plan=parsed_pm.model.layer_plans[0],
             parallel=parsed_pm.runtime.parallel, runtime=parsed_pm.runtime, kv_splits=1, padded_tokens=1,
         )
-        base_prolog_meta = (
-            ("kv_cache_quant_mode", 0), ("tokens", 8), ("hidden_size", 7168),
-            ("num_heads", 128), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
-            ("qk_nope_head_dim", 128), ("qk_rope_head_dim", 64),
-        )
-        op_mp_a3 = OpSpec(
-            op_id="stage_b.mlap.a3", family="mla_prolog", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(8, 7168), local_shape=(8, 7168),
-            padded_shape=(8, 7168), launch_shape=(8, 7168), recipe="mla_prolog", dtype="bf16",
-            metadata=(("requested_abi", "aclnnMlaPrologV3WeightNz"), ("abi", "aclnnMlaPrologV3WeightNz"), ("weight_quant_mode", 0), *base_prolog_meta),
-        )
-        op_mp_a5 = OpSpec(
-            op_id="stage_b.mlap.a5", family="mla_prolog", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(8, 7168), local_shape=(8, 7168),
-            padded_shape=(8, 7168), launch_shape=(8, 7168), recipe="mla_prolog", dtype="bf16",
-            metadata=(("requested_abi", "aclnnMlaPrologV4WeightNz"), ("abi", "aclnnMlaPrologV4WeightNz"), ("weight_quant_mode", 3), *base_prolog_meta),
-        )
-        operator_costs(case_a3, [op_mp_a3])
-        operator_costs(case_a5, [op_mp_a5])
+        def _make_prolog_node(oid: str, abi_sym: str, weight_quant_mode: int) -> Any:
+            contract = NativeAttentionContract(
+                abi=SymbolName(abi_sym),
+                geometry=AttentionKernelSpec(
+                    variant="mla_prolog",
+                    phase="decode",
+                    query_tokens=8,
+                    num_q_heads=128,
+                    head_dim=512,
+                    v_head_dim=512,
+                    query_dtype=DTypeCode.BF16,
+                    kv_dtype=DTypeCode.BF16,
+                    output_dtype=DTypeCode.BF16,
+                    prolog=Slot.of(MlaPrologParams(
+                        7168, 1536, 512, 128, 64,
+                        weight_quant_mode=weight_quant_mode,
+                        kv_cache_quant_mode=0,
+                    )),
+                ),
+            )
+            exec_c = OpExecutionContract(
+                attention=OpAttentionContract(attention_contract=Slot.of(contract)),
+                lowering=OpLoweringContract(
+                    implementation=Slot.of("mla_prolog"),
+                    aclnn_symbol=Slot.of(SymbolName(abi_sym)),
+                    native_kind=Slot.of(SymbolName(abi_sym)),
+                ),
+            )
+            return _build_standalone_logical_node(
+                op_id=oid,
+                family="mla_prolog",
+                phase="decode",
+                layer=0,
+                shape_t=(8, 7168),
+                dtype="bf16",
+                recipe="mla_prolog",
+                requests=("stage_b:0",),
+                execution=exec_c,
+            )
+
+        op_mp_a3 = _make_prolog_node("stage_b.mlap.a3", "aclnnMlaPrologV3WeightNz", 0)
+        op_mp_a5 = _make_prolog_node("stage_b.mlap.a5", "aclnnMlaPrologV4WeightNz", 3)
+        operator_costs_logical(case_a3, [op_mp_a3])
+        operator_costs_logical(case_a5, [op_mp_a5])
 
     _run_traced_stage_b_probe(repo_root, "paged_mla_and_prolog", _run_paged_mla_and_prolog, stage_b_hits, failed)
 
@@ -11296,20 +12096,47 @@ def _stage_b_probe_governed_arch_dispatch(
             op = _stage_b_leaf_op(variant, "kda", symbol, spec, implementation=implementation)
             op = replace(op, abi_binding=replace(op.abi_binding, launch_path=launch))
             spine.lower_kernel(op, resolve_hardware_env(case_a3.machine))
-        op_sfa = OpSpec(
-            op_id="stage_b.sfa", family="attention", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(1, 128, 512), local_shape=(1, 128, 512),
-            padded_shape=(1, 128, 512), launch_shape=(1, 128, 512), recipe=SFA_V1_ABI, dtype="bf16",
-            metadata=(
-                ("requested_abi", SFA_V1_ABI),
-                ("attention_contract", {
-                    "abi": SFA_V1_ABI, "query_tokens": 1, "sequences": ((1, 2048),),
-                    "num_heads": 128, "num_kv_heads": 1, "head_dim": 576, "v_head_dim": 512,
-                    "selected_tokens": 2048, "block_size": 128, "splits": 1, "return_lse": False,
-                }),
+        sfa_contract = NativeAttentionContract(
+            abi=SymbolName(SFA_V1_ABI),
+            geometry=AttentionKernelSpec(
+                variant="mla_decode",
+                phase="decode",
+                batch_size=1,
+                query_tokens=1,
+                num_q_heads=128,
+                num_kv_heads=1,
+                head_dim=576,
+                v_head_dim=512,
+                sequences=((1, 2048),),
+                return_lse=False,
+                query_dtype=DTypeCode.BF16,
+                kv_dtype=DTypeCode.BF16,
+                output_dtype=DTypeCode.BF16,
+                paged=Slot.of(PagedAttentionParams(
+                    page_size=128,
+                    selected_tokens=Slot.of(2048),
+                    kv_splits=1,
+                )),
             ),
         )
-        operator_costs(case_a5, [op_sfa])
+        op_sfa = _build_standalone_logical_node(
+            op_id="stage_b.sfa",
+            family="attention",
+            phase="decode",
+            layer=0,
+            shape_t=(1, 128, 512),
+            dtype="bf16",
+            recipe=SFA_V1_ABI,
+            requests=("stage_b:0",),
+            execution=OpExecutionContract(
+                attention=OpAttentionContract(attention_contract=Slot.of(sfa_contract)),
+                lowering=OpLoweringContract(
+                    implementation=Slot.of(SFA_V1_ABI),
+                    aclnn_symbol=Slot.of(SymbolName(SFA_V1_ABI)),
+                ),
+            ),
+        )
+        operator_costs_logical(case_a5, [op_sfa])
         signature = lookup_abi_signature(op_type=SPARSE_SHARED_KV_NATIVE_KIND)
         if signature is None:
             raise ValueError("stage_b_sharedkv_abi_missing")
@@ -11438,7 +12265,6 @@ def _stage_b_probe_moe_quant_and_wrappers(
     from dataclasses import replace
 
     from mindie_agent.contracts.abi_registry import symbols
-    from mindie_agent.sim import operator_costs
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
     from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.leaf_specs import (
@@ -11449,30 +12275,33 @@ def _stage_b_probe_moe_quant_and_wrappers(
         VectorNormKernelSpec,
     )
     from mindie_agent.sim.ir.total_values import Slot
-    from mindie_agent.sim.prediction.frontend.gdn_call_builders import make_call
+    from mindie_agent.sim.prediction.frontend.gdn_call_builders import make_call_logical
     from mindie_agent.sim.prediction.frontend.grouped_call_builders import (
-        build_quantized_grouped_source_call,
+        build_quantized_grouped_source_call_logical,
+        plan_quant_grouped,
     )
 
     hw_a3, hw_a5 = (resolve_hardware_env(case.machine) for case in (case_a3, case_a5))
     grouped = Slot.of(GroupedMatrixParams(group_rows=(16, 16, 16, 16), allocated_rows=64))
 
     def _run_grouped_and_calls() -> None:
-        gdn_call = make_call("gating", {"rows": 8, "heads": 16})
-        (gating,) = gdn_call.ops
-        rows, heads = gating.local_shape
+        gdn_call = make_call_logical("gating", {"rows": 8, "heads": 16})
+        (gating,) = gdn_call.nodes
+        rows, heads = gating.logical_outputs[0].shape
         spec = VectorNormKernelSpec(variant="gdn_gating", rows=rows, width=heads,
                                     input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32)
         op = _stage_b_leaf_op(gating.op_id, "vector", "fused_gdn_gating_kernel", spec)
         spine.lower_kernel(replace(op, abi_binding=replace(op.abi_binding, launch_path="triton")), hw_a5)
-        qgc = build_quantized_grouped_source_call({
+        qgc_spec, qgc_tiling, _qgc_nodes = build_quantized_grouped_source_call_logical({
             "expert_rows": (16, 16, 16, 16), "n": 2048, "k": 4096,
             "split_item": 2, "group_type": 0, "group_list_type": 1,
             "weight_layout": "FRACTAL_NZ", "x_dtype": "int8", "weight_dtype": "int8",
             "scale_dtype": "float32", "per_token_scale_dtype": "float32", "output_dtype": "bf16",
             "tiling": {"base_m": 128, "base_n": 256, "base_k": 256, "used_cores": 24},
         })
-        operator_costs(case_a5, qgc.ops, recipes=qgc.recipes)
+        plan_quant_grouped(qgc_spec.expert_rows, qgc_spec.n, qgc_spec.k, qgc_tiling)
+        dense = MatrixKernelSpec(variant="dense_gemm", m=64, n=2048, k=4096)
+        spine.lower_kernel(_stage_b_leaf_op("stage_b.dense", "matrix", symbols.Matmul, dense), hw_a5)
         spec = MatrixKernelSpec(variant="grouped_gemm", m=64, n=2048, k=4096, grouped=grouped)
         op = _stage_b_leaf_op("stage_b.gg", "grouped_moe", symbols.GroupedMatmul, spec,
                               implementation="grouped_gemm")

@@ -44,6 +44,34 @@ def captured_launches() -> tuple[Launch, ...]:
     raise AssertionError("recorded Cast, Slice, Cast window is missing")
 
 
+def test_per_operator_error_cannot_cancel(captured_launches: tuple[Launch, ...]) -> None:
+    first, middle, last = captured_launches
+    assert first.duration_us and middle.duration_us and last.duration_us
+    delta = middle.duration_us / 2
+    predicted = (
+        first._replace(duration_us=first.duration_us + delta),
+        middle._replace(duration_us=middle.duration_us - delta),
+        last,
+    )
+    comparison = compare_launches(predicted, captured_launches)
+    assert comparison["passed"]
+    total = first.duration_us + middle.duration_us + last.duration_us
+    assert comparison["observed_work_us"] == pytest.approx(total)
+    assert comparison["absolute_work_error_us"] == pytest.approx(2 * delta)
+    assert comparison["operator_l1_pct"] == pytest.approx(200 * delta / total)
+
+
+def test_abi_expansion_charges_one_parent_once(captured_launches: tuple[Launch, ...]) -> None:
+    first, middle, last = captured_launches
+    assert first.duration_us and middle.duration_us and last.duration_us
+    service = first.duration_us + middle.duration_us
+    parent = tuple(row._replace(duration_us=service, parent=0) for row in (first, middle))
+    assert compare_launches((*parent, last), captured_launches)["operator_l1_pct"] == 0
+    assert compare_launches(parent, captured_launches)["absolute_work_error_us"] == last.duration_us
+    assert compare_launches((*parent, last), (first, middle))["absolute_work_error_us"] == last.duration_us
+    assert compare_launches((first._replace(duration_us=None),), (first,))["operator_l1_pct"] is None
+
+
 def test_adjacent_cast_slice_swap_fails(captured_launches: tuple[Launch, ...]) -> None:
     cast_first, slice_op, cast_last = captured_launches
     assert compare_launches(captured_launches, captured_launches)["passed"]
@@ -137,3 +165,62 @@ def test_sealed_variable_batches_use_silicon_evidence() -> None:
         assert request.sequences == alert["effective_bs_per_dp_verified"]
         assert request.sequences != alert["bs_per_dp_declared"]
         assert options["concurrency"] == alert["concurrency_declared"]
+
+
+def test_truth_pool_separates_scopes_and_prevents_coverage_loss(
+    captured_launches: tuple[Launch, ...], tmp_path: Path,
+) -> None:
+    import gzip
+
+    from scripts.dev.audit_sim_truth_pool import audit, read_pool
+
+    # Real device events, with the intermediate Slice deliberately omitted.
+    first, middle, last = captured_launches
+    assert first.duration_us and middle.duration_us and last.duration_us
+    total = first.duration_us + middle.duration_us + last.duration_us
+    observed = compare_launches((first, last), captured_launches)
+    gap = -100.0 * middle.duration_us / total
+    ts = {
+        "tier": "TS", "status": "PASS", "passed": False, "model_key": "kimi-k3.1",
+        "pool_entry_id": "launch-window", "hw_sku": "Ascend910_9362", "comparison": observed,
+        "timing": {"target_ape_pct": -gap, "target_signed_pct": gap,
+                   "fwd_ape_pct": 0, "fwd_signed_pct": 0},
+    }
+    rows = [
+        ts,
+        dict(ts, tier="STR", pool_entry_id="structure"),
+        dict(ts, status="SKIPPED_TRACE_NOT_OK", pool_entry_id="no-trace"),
+        dict(ts, tier="NGP", status="NGP_EXPECTED_REJECTION", pool_entry_id="expected"),
+        dict(ts, pool_entry_id="forward-only", timing={"fwd_ape_pct": 0, "fwd_signed_pct": 0},
+             comparison=compare_launches(captured_launches, captured_launches)),
+    ]
+    source = tmp_path / "pool.json.gz"
+    with gzip.open(source, "wt", encoding="utf-8") as fh:
+        json.dump({"entries": rows}, fh)
+    pool = read_pool(source)
+    blind = audit(pool)
+    assert blind["ts"] == 2 and blind["exact_ordered"] == 1
+    assert blind["first_divergences"] == [{"observed": "Slice", "predicted": "Cast", "count": 1}]
+    assert not {"timing", "operator_work", "step", "clocks"} & blind.keys()
+    report = audit(pool, timing=True)
+    assert report["clocks"] == {"fwd": 1, "target": 1}
+    assert report["step"] == {"count": 0}
+    assert report["operator_work"] == {"measured": 2, "unavailable": 0, "l1_pct": pytest.approx(-gap / 2)}
+    assert "incomplete full-pool or successful TS coverage" in audit(
+        pool, baseline=pool, require_full=True, timing=True,
+    )["issues"]
+    with pytest.raises(ValueError, match="ID mismatch"):
+        audit({"structure": pool["structure"]}, baseline=pool)
+    dropped = {**pool, "launch-window": dict(ts, status="ERROR")}
+    assert audit(dropped, baseline=pool)["issues"] == ["lost execution launch-window"]
+    changed = {**pool, "launch-window": dict(ts, timing={"fwd_ape_pct": 0, "fwd_signed_pct": 0})}
+    with pytest.raises(ValueError, match="clock changed"):
+        audit(changed, baseline=pool)
+    for bad in (True, float("nan"), float("inf"), -1.0):
+        malformed = {**pool, "launch-window": dict(ts, timing={"target_ape_pct": bad, "target_signed_pct": gap})}
+        with pytest.raises(ValueError):
+            audit(malformed, timing=True)
+    with gzip.open(source, "wt", encoding="utf-8") as fh:
+        json.dump({"entries": [ts, ts]}, fh)
+    with pytest.raises(ValueError, match="duplicate"):
+        read_pool(source)

@@ -15,7 +15,6 @@ from decimal import Decimal
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory
@@ -139,9 +138,14 @@ def test_u133_startup_blocks(capture):
     abis = CanonicalOriginSpine(case).resolve_environment(_STEP).cache_state_abis
     bounds = []
     for limit in (budget - _ROUNDING_GIB, budget + _ROUNDING_GIB):
-        runtime = replace(case.runtime, gpu_memory_utilization=util, metadata=replace_declarations(
-            case.runtime.metadata, {"kv_cache_memory_bytes": int(limit * _GIB)},
-        ))
+        runtime = replace(
+            case.runtime,
+            gpu_memory_utilization=util,
+            execution_overrides=replace(
+                case.runtime.execution_overrides,
+                kv_cache_memory_bytes=Slot.of(int(limit * _GIB)),
+            ),
+        )
         memory = Memory(replace(case, runtime=runtime))
         bounds.append(memory.kv_pool_blocks(abis, (), ()))
     assert bounds[0] <= capture.manager_blocks <= bounds[1]
@@ -170,7 +174,10 @@ def test_startup_covers_recurrent_state_once_and_respects_override():
     profile = replace(profile, total_hbm_bytes=profile.total_hbm_bytes - 1)
     assert memory.kv_pool_blocks(abis, (), (), startup_profile=Slot.of(profile)) == blocks - 1
 
-    runtime = replace(runtime, metadata=replace_declarations(runtime.metadata, {"num_gpu_blocks_override": 7}))
+    runtime = replace(
+        runtime,
+        execution_overrides=replace(runtime.execution_overrides, num_gpu_blocks_override=Slot.of(7)),
+    )
     assert Memory(replace(case, runtime=runtime)).kv_pool_blocks(abis, (), ()) == 7
 
 

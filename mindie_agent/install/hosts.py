@@ -66,6 +66,7 @@ from mindie_agent.core.platform import (
     which_native,
 )
 from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
+from mindie_agent.core.task_target import TASK_TARGET_ENV
 from mindie_agent.install._ssot_compiled import host_binary_names, resolve_host_config_dir
 from mindie_agent.install.api import (
     ALL_HOST_IDS,
@@ -514,7 +515,7 @@ def _select_codex_toml_env_vars(
     platform_kind: PlatformKind | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Filter Codex `config.toml` `env_vars` to platform-relevant & active vars (zero unset `codex doctor` noise)."""
+    """Keep platform defaults, active variables and the target selected at host startup."""
     plat = current_platform() if platform_kind is None else platform_kind
     env_map = os.environ if environ is None else environ
     candidates = [str(v) for v in (raw_env_vars or []) if isinstance(v, str) and v.strip()]
@@ -531,7 +532,8 @@ def _select_codex_toml_env_vars(
     for var in candidates:
         if var in excluded:
             continue
-        if var in core or bool(str(env_map.get(var, "")).strip()):
+        # Each task can start a new host with a different target long after installation.
+        if var == TASK_TARGET_ENV or var in core or bool(str(env_map.get(var, "")).strip()):
             selected.append(var)
     return selected
 
@@ -1352,7 +1354,7 @@ def _codex_marketplace_matches(marketplace: Mapping[str, Any], bundle: Path) -> 
 
 
 class CodexHostInstaller(_BaseHostInstaller):
-    """Codex host driver: native `config.toml` + `$CODEX_HOME/hooks.json` + 3 skills + 660s MCP + 52 env_vars."""
+    """Codex host driver: native `config.toml` + `$CODEX_HOME/hooks.json` + 3 skills + 660s MCP."""
 
     _host_id: HostId = "codex"
     _hooks_count: int = 1

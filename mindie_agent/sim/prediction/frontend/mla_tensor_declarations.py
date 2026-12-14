@@ -11,19 +11,21 @@
 """Declare MLA projection, absorption, and index normalization tensors."""
 from __future__ import annotations
 
+import math
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.checkpoint_reader import (
     lookup_curated_checkpoint,
     resolve_checkpoint_tensor_tag,
 )
-from mindie_agent.sim.catalog.ops import gemm_op, matrix_output_format, vector_op
+from mindie_agent.sim.catalog.ops import matrix_output_format
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, ResourceKey, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -32,6 +34,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
+    EMPTY_OP_EXECUTION_CONTRACT,
     OpExecutionContract,
     OpLoweringContract,
     OpPointwiseContract,
@@ -42,90 +45,25 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     PortByteCount,
 )
 from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwiseSemantics
-from mindie_agent.sim.ir.provenance import OpaqueProvenance
+from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
-from mindie_agent.sim.prediction.lowering import Builder
-from mindie_agent.sim.prediction.ssa_builder import MatmulParams, infer_outputs
-from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.prediction.lowering import resolve_gemm_quant_contract
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    MatmulParams,
+    SsaBridgePhase,
+    infer_outputs,
+)
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
-    from typing import Protocol
+    from collections.abc import Iterable
 
-    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
-    from mindie_agent.sim.schema.operators import OpSpec
-    from mindie_agent.sim.schema.workload import RequestView
-
-    class _AbsorptionBuilder(Protocol):
-        prefix: str
-        model: ModelSpec
-        plan: LayerPlan
-        common: BuilderCoordinates
-
-        @property
-        def quant(self) -> QuantSpec: ...
-
-        def add(self, op: OpSpec, /) -> str: ...
-
-    class _NormalizationBuilder(Protocol):
-        model: ModelSpec
-        prefix: str
-        common: BuilderCoordinates
-
-        def add(self, op: OpSpec, /) -> str: ...
-
-
-class _MlaBuilder(Builder):
-    """Give MLA's shared lowering builder a concrete placement and method contract."""
-
-    prefix: str
-    model: ModelSpec
-    plan: LayerPlan
-    effective_l2_bytes: float
-
-    def __init__(
-        self, prefix: str, plan: LayerPlan, stage: int, views: Sequence[RequestView],
-        model: ModelSpec, mode: str,
-    ) -> None:
-        self.prefix = prefix
-        self.plan = plan
-        self.model = model
-        self.placement: BuilderCoordinates = {
-            "stage": stage, "layer": plan.index,
-            "requests": tuple(view.request_id for view in views), "phase": mode,
-        }
-        self.common: BuilderCoordinates = {
-            "stage": stage, "layer": plan.index, "requests": self.placement["requests"], "phase": mode,
-        }
-        self.ops: list[OpSpec] = []
-
-    if TYPE_CHECKING:
-        quant: QuantSpec
-
-    def add(self, op: OpSpec, /) -> str:
-        self.ops.append(op)
-        return op.op_id
-
-
-class _MlaPlacementContext:
-    def __init__(self, builder: _MlaBuilder) -> None:
-        self.prefix = builder.prefix
-        self.model = builder.model
-        self.plan = builder.plan
-        self.ops = builder.ops
-        self.common = builder.placement
-        self.add = builder.add
-        self._builder = builder
-
-    @property
-    def quant(self) -> QuantSpec:
-        return self._builder.quant
 
 
 _CALLER_ASCEND_CALLER_UPSTREAM = SourceRef('vllm-project/vllm-ascend', '', '', '')
@@ -235,78 +173,147 @@ def batched_matrix_metadata(
     )
 
 
-def absorption_matrix(
-    builder: _AbsorptionBuilder, name: str, deps: Iterable[str], *, tokens: int, heads: int,
-    input_width: int, output_width: int, role: str, ports: OpPortContract | None = None,
-    execution: OpExecutionContract | None = None,
-    output_layout: Slot[TensorLayoutDeclaration] = EMPTY_SLOT,
-) -> str:
-    """Use the checkpoint's dense KV-B slice when the descriptor declares FLOAT."""
-    model = builder.model
-    quant = builder.quant
-    source = OpaqueProvenance()
-    repo_id = declared_field(model.metadata, "checkpoint_repo_id").value_or("")
-    if isinstance(repo_id, str) and repo_id and (checkpoint := lookup_curated_checkpoint(repo_id)).present:
-        tensor = f"model.layers.{builder.plan.index}.self_attn.kv_b_proj.weight"
+def _bridge_phase(phase: str) -> SsaBridgePhase:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise" | "text_encode"
+            | "vae_decode" | "vision_encode" | "draft" | "verify"
+            | "denoise_step" | "draft_prefill"
+        ):
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    bridged = _bridge_phase(phase)
+    if bridged == "draft_prefill":
+        return "draft"
+    if bridged == "denoise_step":
+        return "denoise"
+    return bridged
+
+
+def _quant_dtype_code(dtype: str) -> DTypeCode:
+    if dtype == "w4a8":
+        return DTypeCode.INT4
+    if dtype == "w8a8":
+        return DTypeCode.INT8
+    return parse_dtype_code(dtype)
+
+
+def _resolve_absorption_quant(
+    model: ModelSpec, plan: LayerPlan, quant: QuantSpec,
+) -> tuple[QuantSpec, OpaqueProvenance]:
+    source = EMPTY_PROVENANCE
+    repo_id = model.checkpoint_repo_id
+    if repo_id and (checkpoint := lookup_curated_checkpoint(repo_id)).present:
+        tensor = f"model.layers.{plan.index}.self_attn.kv_b_proj.weight"
         if resolve_checkpoint_tensor_tag(checkpoint.value, tensor).value_or("") == "FLOAT":
             dtype = checkpoint.value.native_float_dtype
-            quant = QuantSpec(name=dtype, weight_format=dtype,
-                              activation_format=dtype, native_format=dtype)
+            quant = QuantSpec(
+                name=dtype, weight_format=dtype, activation_format=dtype, native_format=dtype,
+            )
             source = OpaqueProvenance.from_pairs((
                 ("checkpoint_weight", tensor), ("checkpoint_weight_tag", "FLOAT"),
                 ("weight_preparation_scope", "model_load"),
             ))
+    return quant, source
+
+
+def _build_gemm_node_logical(
+    *, prefix: str, name: str, deps: Iterable[str], input_dims: tuple[int, ...],
+    output_width: int, weight_count: int, quant: QuantSpec, category: str,
+    stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    activation_dtype: str = "", output_dtype: str = "",
+    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
+    execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT,
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE,
+) -> LogicalOpNode:
+    """Assemble one pure SSA ``LogicalOpNode`` GEMM via ``lowering.resolve_gemm_quant_contract``."""
+    m = math.prod(input_dims[:-1]) if len(input_dims) > 1 else 1
+    n, k = int(output_width), int(input_dims[-1])
+    if m < 0 or min(n, k) < 1:
+        raise ModelingError(f"matrix_geometry_invalid:{prefix}.{name}:{m},{n},{k}")
+    resolved = resolve_gemm_quant_contract(
+        quant, category, m, n, k, weight_count=weight_count,
+        activation_dtype=activation_dtype, output_dtype=output_dtype,
+    )
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    x_val = ssa.input("input", input_dims, _quant_dtype_code(resolved.act_dtype))
+    ssa.matmul(
+        x_val, weight_shape=(n, k), transpose_b=True,
+        output_dtype=Slot.of(_quant_dtype_code(resolved.out_dtype)),
+        weight_dtype=Slot.of(_quant_dtype_code(resolved.weight_format)),
+        compute_dtype=Slot.of(_quant_dtype_code(resolved.compute_dtype)),
+        name=name,
+    )
+    (emitted,) = ssa.emit_logical_nodes()
+    matrix = execution.matrix.value_or(MatrixExecutionDeclaration())
+    resolved_exec = replace(
+        execution,
+        lowering=replace(
+            execution.lowering, semantic_family=Slot.of(OpFamilyId("gemm")),
+            matrix_groups=Slot.of(max(1, weight_count)), program_kind=Slot.of("matmul"),
+        ),
+        matrix=Slot.of(replace(
+            matrix,
+            matrix_shape=matrix.matrix_shape if matrix.matrix_shape.present else Slot.of((m, n, k)),
+            quant_category=matrix.quant_category if matrix.quant_category.present else Slot.of(ResourceKey(category)),
+        )),
+    )
+    return replace(
+        emitted, data_deps=tuple(deps), ports=ports, quant=resolved.quant_contract,
+        execution=resolved_exec, provenance=provenance,
+    )
+
+
+def absorption_matrix_logical(
+    *, prefix: str, plan: LayerPlan, model: ModelSpec, quant: QuantSpec,
+    stage: int, requests: tuple[str, ...], phase: str, name: str, deps: Iterable[str],
+    tokens: int, heads: int, input_width: int, output_width: int, role: str,
+    ports: OpPortContract | None = None, execution: OpExecutionContract | None = None,
+    output_layout: Slot[TensorLayoutDeclaration] = EMPTY_SLOT,
+) -> tuple[LogicalOpNode, ...]:
+    """Emit one pure SSA MLA absorption GEMM ``LogicalOpNode``."""
+    eff_quant, source = _resolve_absorption_quant(model, plan, quant)
     base = batched_matrix_metadata(
         tokens=tokens, heads=heads, input_width=input_width, output_width=output_width, role=role,
     )
     if execution is not None:
         base = replace(base, attention=execution.attention, operands=execution.operands)
     out_code = parse_dtype_code(
-        matrix_output_format(quant, "mla_absorb", prequant=quant.native_format or ""),
+        matrix_output_format(eff_quant, "mla_absorb", prequant=eff_quant.native_format or ""),
     )
-    return builder.add(gemm_op(
-        op_id=builder.prefix + "." + name, deps=tuple(deps),
-        m=tokens * heads, n=output_width, k=input_width, weight_count=heads,
-        quant=quant, category="mla_absorb", recipe=name,
-        output_dtype=out_code.value,
-        ports=ports or _batched_matrix_ports(
-            tokens, heads, input_width, output_width,
-            output_dtype=Slot.of(out_code), output_layout=output_layout,
-        ),
-        execution=base, provenance=source, **builder.common,
-    ))
+    resolved_ports = ports or _batched_matrix_ports(
+        tokens, heads, input_width, output_width,
+        output_dtype=Slot.of(out_code), output_layout=output_layout,
+    )
+    return (_build_gemm_node_logical(
+        prefix=prefix, name=name, deps=deps, input_dims=(tokens, heads, input_width),
+        output_width=output_width, weight_count=heads, quant=eff_quant, category="mla_absorb",
+        stage=stage, layer=plan.index, requests=requests, phase=phase,
+        output_dtype=out_code.value, ports=resolved_ports, execution=base, provenance=source,
+    ),)
 
 
 NATIVE_LAYER_NORM_KIND = cann_symbols.LayerNorm
-
-
 NATIVE_LAYER_NORM_KINDS = ("LayerNormV3",)
-
-
-NATIVE_LAYER_NORM_OPS = 8
-
-
 NATIVE_RMS_NORM_KIND = cann_symbols.RmsNorm
-
-
 NATIVE_RMS_NORM_KINDS = ("RmsNorm",)
 
 
-NATIVE_RMS_NORM_OPS = 5
-
-
-FP32_BYTES = int(dtype_bytes("fp32"))
-
-
-def _index_norm(
-    builder: _NormalizationBuilder, source: str, rows: int, width: int, *,
-    dtype: str, output_dtype: str, weight_dtype: str, rms: bool, native: bool,
-    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
-) -> str:
+def _index_norm_logical(
+    *, prefix: str, model: ModelSpec, stage: int, layer: int, requests: tuple[str, ...],
+    phase: str, source: str, rows: int, width: int, dtype: str, output_dtype: str,
+    weight_dtype: str, rms: bool, native: bool, ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
+) -> tuple[LogicalOpNode, ...]:
     gamma = width * int(dtype_bytes(weight_dtype))
     beta = 0 if rms else gamma
-    eps = builder.model.norm_eps if rms else 1e-6
-    kind = "rmsnorm" if rms else "layernorm"
+    eps = model.norm_eps if rms else 1e-6
+    kind: Literal["rmsnorm", "layernorm"] = "rmsnorm" if rms else "layernorm"
     symbol = NATIVE_RMS_NORM_KIND if rms else NATIVE_LAYER_NORM_KIND
     names = NATIVE_RMS_NORM_KINDS if rms else NATIVE_LAYER_NORM_KINDS
     source_ref = RMS_NORM_SOURCE if rms else LAYER_NORM_SOURCE
@@ -315,57 +322,69 @@ def _index_norm(
         path=str(source_ref["relative_path"]), sha256=str(source_ref["source_sha256"]),
         symbol=str(source_ref["symbol"]),
     )
-    op = vector_op(
-        op_id=builder.prefix + ".index_norm", deps=(source,), elements=rows * width,
-        ops_per_element=NATIVE_RMS_NORM_OPS if rms else NATIVE_LAYER_NORM_OPS,
-        family=kind, dtype=dtype, recipe="index_norm", shape=Slot.of((rows, width)),
-        read_bytes_override=Slot.of(rows * width * dtype_bytes(dtype) + (gamma + beta if rows or not rms else 0)),
-        write_bytes_override=Slot.of(rows * width * dtype_bytes(output_dtype)),
-        ports=ports,
-        quant_contract=OpQuantContract(
-            norm_parameter_dtype=Slot.of(DTypeCode(weight_dtype)),
-            norm_weight_dtype=Slot.of(DTypeCode(weight_dtype)),
-            output_format=Slot.of(op_enums.parse_numeric_format(output_dtype)),
-        ),
-        execution=OpExecutionContract(
-            pointwise=OpPointwiseContract(
-                reduction_width=Slot.of(width), norm_has_weight=Slot.of(True), norm_has_bias=Slot.of(not rms),
-                norm_eps=Slot.of(eps), norm_gamma_runtime_bytes=Slot.of(float(gamma)),
-            ),
-            lowering=OpLoweringContract(
-                aclnn_symbol=Slot.of(SymbolName(symbol)) if native else EMPTY_SLOT,
-                native_kind=Slot.of(SymbolName(symbol)) if native else EMPTY_SLOT,
-                native_kinds=tuple(SymbolName(name) for name in names),
-                zero_external_casts=Slot.of(native), native_source=Slot.of(native_declaration),
-            ),
-            operands=Slot.of(OperandExecutionDeclaration(parameter_read_bytes=Slot.of((
-                PortByteCount(PortName("gamma"), float(gamma)), PortByteCount(PortName("beta"), float(beta)),
-            )))),
-        ),
-        **builder.common,
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    return builder.add(op.with_semantics(NormPointwiseSemantics(
-        "rmsnorm" if rms else "layernorm", Slot.of(eps), 0.0, True, not rms, "none", "none",
+    x_val = ssa.input("x", (rows, width), parse_dtype_code(dtype))
+    ssa.norm(
+        x_val, kind=kind, eps=Slot.of(eps), has_weight=True, has_norm_bias=not rms,
+        output_dtype=Slot.of(parse_dtype_code(output_dtype)), name="index_norm",
+    )
+    (emitted,) = ssa.emit_logical_nodes()
+    quant = OpQuantContract(
+        input_format=Slot.of(op_enums.parse_numeric_format(dtype)),
+        output_format=Slot.of(op_enums.parse_numeric_format(output_dtype)),
+        norm_parameter_dtype=Slot.of(DTypeCode(weight_dtype)),
+        norm_weight_dtype=Slot.of(DTypeCode(weight_dtype)),
+    )
+    execution = OpExecutionContract(
+        pointwise=OpPointwiseContract(
+            reduction_width=Slot.of(width), norm_has_weight=Slot.of(True), norm_has_bias=Slot.of(not rms),
+            norm_eps=Slot.of(eps), norm_gamma_runtime_bytes=Slot.of(float(gamma)),
+        ),
+        lowering=OpLoweringContract(
+            semantic_family=Slot.of(OpFamilyId(kind)),
+            aclnn_symbol=Slot.of(SymbolName(symbol)) if native else EMPTY_SLOT,
+            native_kind=Slot.of(SymbolName(symbol)) if native else EMPTY_SLOT,
+            native_kinds=tuple(SymbolName(name) for name in names),
+            zero_external_casts=Slot.of(native), native_source=Slot.of(native_declaration),
+        ),
+        operands=Slot.of(OperandExecutionDeclaration(parameter_read_bytes=Slot.of((
+            PortByteCount(PortName("gamma"), float(gamma)), PortByteCount(PortName("beta"), float(beta)),
+        )))),
+    )
+    semantics = NormPointwiseSemantics(
+        kind, Slot.of(eps), 0.0, True, not rms, "none", "none",
         EMPTY_SLOT, ActivationScalarSpec("none"), EMPTY_SLOT,
-    )))
+    )
+    return (replace(
+        emitted, data_deps=(source,), ports=ports, quant=quant, execution=execution,
+        semantics=Slot.of(semantics),
+    ),)
 
 
-def index_rms_norm(
-    builder: _NormalizationBuilder, *, source: str, rows: int, width: int,
+def index_rms_norm_logical(
+    *, prefix: str, model: ModelSpec, stage: int, layer: int, requests: tuple[str, ...],
+    phase: str, source: str, rows: int, width: int,
     input_dtype: str | None = None, output_dtype: str | None = None, weight_dtype: str | None = None,
-) -> str:
-    dtype = input_dtype or builder.model.activation_dtype
-    return _index_norm(builder, source, rows, width, dtype=dtype, output_dtype=output_dtype or dtype,
-                       weight_dtype=weight_dtype or dtype, rms=True, native=True)
+) -> tuple[LogicalOpNode, ...]:
+    """Emit one pure SSA indexer RMSNorm ``LogicalOpNode``."""
+    dtype = input_dtype or model.activation_dtype
+    return _index_norm_logical(
+        prefix=prefix, model=model, stage=stage, layer=layer, requests=requests, phase=phase,
+        source=source, rows=rows, width=width, dtype=dtype, output_dtype=output_dtype or dtype,
+        weight_dtype=weight_dtype or dtype, rms=True, native=True,
+    )
 
 
-def index_layer_norm(
-    builder: _NormalizationBuilder, *, source: str, rows: int, width: int,
+def index_layer_norm_logical(
+    *, prefix: str, model: ModelSpec, stage: int, layer: int, requests: tuple[str, ...],
+    phase: str, source: str, rows: int, width: int,
     input_dtype: str | None = None, output_dtype: str | None = None, native: bool = True,
     explicit_fp32_wrapper: bool | None = None,
-) -> str:
-    """Lower native LayerNorm or FP32 LayerNorm with affine input legalization."""
-    dtype = input_dtype or builder.model.activation_dtype
+) -> tuple[LogicalOpNode, ...]:
+    """Emit one pure SSA native or FP32 indexer LayerNorm ``LogicalOpNode`` with affine port legalization."""
+    dtype = input_dtype or model.activation_dtype
     resolved_output = output_dtype or dtype
     use_fp32 = (not native) if explicit_fp32_wrapper is None else explicit_fp32_wrapper
     if not use_fp32:
@@ -373,8 +392,9 @@ def index_layer_norm(
             OpPortContract(affine_realizations=(AffinePortRealization("output", accepts_strided=False),))
             if rows > 0 else EMPTY_OP_PORT_CONTRACT
         )
-        return _index_norm(
-            builder, source, rows, width, dtype=dtype, output_dtype=resolved_output,
+        return _index_norm_logical(
+            prefix=prefix, model=model, stage=stage, layer=layer, requests=requests, phase=phase,
+            source=source, rows=rows, width=width, dtype=dtype, output_dtype=resolved_output,
             weight_dtype="fp32", rms=False, native=True, ports=ports,
         )
     ports = (
@@ -383,7 +403,8 @@ def index_layer_norm(
         ))
         if rows > 0 else EMPTY_OP_PORT_CONTRACT
     )
-    return _index_norm(
-        builder, source, rows, width, dtype="fp32", output_dtype="fp32",
+    return _index_norm_logical(
+        prefix=prefix, model=model, stage=stage, layer=layer, requests=requests, phase=phase,
+        source=source, rows=rows, width=width, dtype="fp32", output_dtype="fp32",
         weight_dtype="fp32", rms=False, native=False, ports=ports,
     )

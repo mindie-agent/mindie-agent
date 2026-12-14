@@ -446,7 +446,7 @@ class StateSlotRef:
 
 @dataclass(frozen=True, slots=True)
 class SemanticRegion:
-    """Single-source pre-lowering semantic boundary over existing OpSpec.op_ids (ZERO FLOP/byte fields)."""
+    """Single-source pre-lowering semantic boundary over existing LogicalOpNode.op_id entries (ZERO FLOP/byte fields)."""
     region_id: str
     kind: SemanticRegionKind
     subgraph_kind: str

@@ -24,7 +24,7 @@ from typing import TypedDict
 from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json_pairs
+from mindie_agent.sim.schema.json_codec import freeze_json_pairs
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonValue,
@@ -69,8 +69,6 @@ def draft_config_bool(value: JsonValue, reason: str) -> bool:
 
 
 def draft_companion_fields(raw: Mapping[str, JsonValue]) -> DraftCompanionFields:
-    entries = tuple(raw.items())
-
     def text(key: str) -> str:
         value = raw[key]
         if not isinstance(value, str):
@@ -80,9 +78,13 @@ def draft_companion_fields(raw: Mapping[str, JsonValue]) -> DraftCompanionFields
     def flag(key: str) -> bool:
         return draft_config_bool(raw[key], f"draftspec_{key}_invalid")
 
+    def _opt(key: str) -> JsonValue:
+        if key in raw:
+            return raw[key]
+        return JsonNull.NULL
+
     def optional_flag(key: str) -> Slot[bool]:
-        return decode_slot(declared_field(entries, key).value_or(JsonNull.NULL),
-                           draft_config_bool, f"draftspec_{key}_invalid")
+        return decode_slot(_opt(key), draft_config_bool, f"draftspec_{key}_invalid")
 
     fields: DraftCompanionFields = {
         "sample_from_anchor": optional_flag("sample_from_anchor"),
@@ -102,11 +104,11 @@ def draft_companion_fields(raw: Mapping[str, JsonValue]) -> DraftCompanionFields
         fields["feature_projection_replicated"] = flag("feature_projection_replicated")
     if "embedding_owned_on_pp" in raw:
         fields["embedding_owned_on_pp"] = flag("embedding_owned_on_pp")
-    ids = declared_field(entries, "aux_hidden_state_layer_ids").value_or(JsonNull.NULL)
+    ids = _opt("aux_hidden_state_layer_ids")
     if not is_wire_null(ids):
         reason = "draftspec_aux_hidden_state_layer_ids_invalid"
         fields["aux_hidden_state_layer_ids"] = tuple(wire_integer(item, reason) for item in wire_array(ids, reason))
-    target_width = declared_field(entries, "target_hidden_size").value_or(JsonNull.NULL)
+    target_width = _opt("target_hidden_size")
     if not is_wire_null(target_width):
         fields["target_hidden_size"] = wire_integer(target_width, "draftspec_target_hidden_size_invalid")
     return fields

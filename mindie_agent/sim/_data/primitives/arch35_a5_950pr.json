@@ -1,7 +1,7 @@
 {
   "arch_preset": "npu_arch_3510",
   "cann_version": "unmeasured",
-  "envelope_sha256": "6a45e72f59209416c99cc0ea0a3bef37d8ea7509175afe9bf9f28cec0a54f481",
+  "envelope_sha256": "a03a93632765472d826c5d7c44fb9754dcc2bb149f1ab374ab3fcd5699a672dd",
   "primitives": {
     "P01_datacopy": {
       "evidence_id": "",
@@ -114,7 +114,7 @@
         },
         "l1_to_l0b_transpose_bytes_per_s_per_aic": {
           "bound_kind": "rate_upper",
-          "certified_upper_capacity": 211200000000.0
+          "certified_upper_capacity": 422400000000.0
         },
         "setup_ns": {
           "bound_kind": "latency_lower",
@@ -140,7 +140,7 @@
             "status": "unmeasured"
           },
           "l1_to_l0b_transpose_bytes_per_s_per_aic": {
-            "nominal_bound": 211200000000.0,
+            "nominal_bound": 422400000000.0,
             "status": "unmeasured"
           },
           "setup_ns": {
@@ -215,7 +215,7 @@
         },
         "atomic_rmw_bytes_per_s": {
           "bound_kind": "rate_upper",
-          "certified_upper_capacity": 308800000000.0
+          "certified_upper_capacity": 1600000000000.0
         },
         "mte3_store_bytes_per_s_per_aiv": {
           "bound_kind": "rate_upper",
@@ -245,7 +245,7 @@
             "status": "unmeasured"
           },
           "atomic_rmw_bytes_per_s": {
-            "nominal_bound": 308800000000.0,
+            "nominal_bound": 1600000000000.0,
             "status": "unmeasured"
           },
           "mte3_store_bytes_per_s_per_aiv": {

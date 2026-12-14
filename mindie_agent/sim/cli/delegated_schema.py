@@ -49,22 +49,9 @@ from .options import (
 
 
 def structure_parser(prog: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=prog, description='Export shared model and operator structure without executing a cost model.')
-    parser.add_argument("case", type=Path)
-    parser.add_argument("--phase", required=True, choices=("prefill", "decode"))
-    parser.add_argument("--tokens", required=True, type=int)
-    parser.add_argument("--context", type=int, default=0)
-    parser.add_argument("--sequences", type=int, default=1)
-    parser.add_argument("--scope", choices=("body", "model"), default="model")
-    parser.add_argument("--media-tokens-per-sequence", type=int, default=None)
-    parser.add_argument("--replicas", type=int, nargs="+",
-                        help="Serialize these DP replicas after full-cohort traffic binding")
-    parser.add_argument("--draft-prepare", action="store_true",
-                        help="Include declared draft cache preparation after model prefill")
-    parser.add_argument("--no-body-defaults", dest="apply_body_defaults", action="store_false")
-    parser.add_argument("--no-expand-calls", dest="expand_calls", action="store_false")
-    parser.add_argument("--output", type=Path)
-    return parser
+    from mindie_agent.sim.public.structure import structure_parser as build_parser
+
+    return build_parser(prog)
 
 
 def compare_cohorts_parser(prog: str) -> argparse.ArgumentParser:
@@ -466,7 +453,6 @@ def run_standalone(
     execute: Callable[[argparse.Namespace], dict[str, _PayloadT]],
 ) -> int:
     """Run a delegated entrypoint through the shared Sim result ABI."""
-    from mindie_agent.sim.optimization.framework_solver import SolveBudgetExhausted
 
     args = list(argv)
     stdout_only = "--stdout-only" in args
@@ -500,6 +486,4 @@ def run_standalone(
         if _is_simulation_stop(exc):
             stopped = plain_json_object(wire_mapping(project_json(exc.payload), "simulation_stop_payload"))
             return _emit_payload(stopped, as_json=as_json, read_only=stdout_only)
-        if isinstance(exc, SolveBudgetExhausted):
-            return _emit_payload(exc.payload, as_json=as_json, read_only=stdout_only)
         return _emit_exception(exc, as_json=as_json)

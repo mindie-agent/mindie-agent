@@ -56,7 +56,6 @@ from mindie_agent.sim.prediction.operators.triton import (
     TritonKernel,
 )
 from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
 
 
 def _abi_records(value: object) -> Iterator[abi_resolver._Abi]:
@@ -204,7 +203,7 @@ def _profile_operands(kernel: TritonKernel) -> tuple[
     raise AssertionError(f"missing Triton witness: {kernel}")
 
 
-def triton_witness(kernel: TritonKernel) -> tuple[PhysicalKernelOp, OpSpec]:
+def triton_witness(kernel: TritonKernel) -> tuple[PhysicalKernelOp, LogicalOpNode]:
     """Use the resolver's candidate route even for capture-only catalog symbols."""
     node = LogicalOpNode(kernel, kernel, 0, "decode", (), (), (), (), "")
     policy = StackBindingPolicy("abi-leaf-closure", "decode", "colocated")
@@ -227,7 +226,7 @@ def triton_witness(kernel: TritonKernel) -> tuple[PhysicalKernelOp, OpSpec]:
         execution = replace(execution, kernels=Slot.of(KernelExecutionDeclarations(
             triton=Slot.of(TritonLaunchDeclaration(q_width=Slot.of(256), k_width=Slot.of(128), v_width=Slot.of(128))),
         )))
-    return op, OpSpec(kernel, kernel, "decode", 0, 0, (), shape, shape, shape, shape, execution=execution)
+    return op, replace(node, logical_attrs=attrs, execution=execution)
 
 
 def check_closure(registry: DefaultLeafFamilyRegistry) -> tuple[str, ...]:

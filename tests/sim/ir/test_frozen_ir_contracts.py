@@ -89,7 +89,9 @@ def test_all_capture_modes_are_legal_in_every_phase(mode):
 def test_capture_duplicate_phase_and_speculative_bucket_validation():
     with pytest.raises(ValueError, match="duplicate Phase"):
         CaptureBoundaryPolicy(mode_by_phase=(("decode", "full"), ("decode", "mixed")))
-    spec = SpeculativeExecutionPolicy("mtp", 3, 14, acceptance_mode="uniform_geometric")
+    spec = SpeculativeExecutionPolicy(
+        "mtp", num_speculative_tokens=3, verify_tree_non_root_nodes=14, acceptance_mode="uniform_geometric",
+    )
     assert (spec.verify_query_tokens, spec.max_commit_depth) == (15, 4)
     with pytest.raises(ValueError, match="multiples of verify_query_tokens"):
         EngineFeatureEssenceIR(

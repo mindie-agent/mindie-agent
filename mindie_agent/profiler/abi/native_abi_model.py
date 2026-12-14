@@ -13,7 +13,7 @@
 [Role]
   Resolve one captured native operator against the retained profiler ABI
   catalog, bind its ordered tensor slots without renaming or dropping a
-  dimension, and build the declared ``OpSpec`` work that the canonical
+  dimension, and build the declared ``LogicalOpNode`` work that the canonical
   ``mindie_sim`` operator/call entry points price.
 
 [Invariants]

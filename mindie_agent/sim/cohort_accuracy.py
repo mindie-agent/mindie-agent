@@ -37,9 +37,13 @@ from mindie_agent.contracts.reconciliation import (
     within_law5_limit,
 )
 from mindie_agent.contracts.reconciliation import kendall_tau_b as kendall_tau_b
-from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.body_defaults import consume_target_declaration
-from mindie_agent.sim.prediction.operator_analysis import operator_costs, target_graphs
+from mindie_agent.sim.prediction.evaluation import (
+    ExecutionProgramSelection,
+    expand_programs_logical,
+)
+from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
+from mindie_agent.sim.prediction.operator_analysis import target_graphs_logical
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.json_wire import (
@@ -58,11 +62,11 @@ from mindie_agent.sim.schema.json_wire import (
 from mindie_agent.sim.schema.step import Phase, Scope
 
 from .hub.spine import CanonicalOriginSpine
+from .ir.logical_graph import LogicalOpNode
 from .ir.origin_receipt import AccuracyGateVerdict, StepSummaryMetrics
-from .ir.total_values import Metric, scalar_present
+from .ir.total_values import Metric, Slot, scalar_present
 from .primitives.schema import PrimitiveTable
 from .schema.export_format import EXPOSED_BUCKET_MAP
-from .schema.operators import OpSpec
 
 TIER1_SINGLE_OP: AccuracyTier = "tier1_single_op_2pct"
 TIER2_IN_DOMAIN_STEP: AccuracyTier = "tier2_in_domain_step_6pct"
@@ -134,10 +138,6 @@ def _is_array(value: _ReportValue) -> TypeGuard[Sequence[_ReportValue]]:
     return isinstance(value, (list, tuple))
 
 
-def _is_number(value: _ReportValue) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float))
-
-
 def _record(value: _ReportValue) -> _Record:
     if _is_record(value):
         return value
@@ -151,7 +151,7 @@ def _array(value: _ReportValue) -> Sequence[_ReportValue]:
 
 
 def _number(value: _ReportValue) -> int | float:
-    if _is_number(value):
+    if isinstance(value, (int, float)):
         return value
     raise TypeError("cohort_expected_number")
 
@@ -180,10 +180,6 @@ def _boolean(value: _ReportValue) -> bool:
     if isinstance(value, bool):
         return value
     raise TypeError("cohort_expected_boolean")
-
-
-def _is_string(value: _ReportValue) -> bool:
-    return isinstance(value, str)
 
 
 def _string(value: _ReportValue) -> str:
@@ -462,12 +458,7 @@ def _native_unknown_keys(value: _Record, allowed: set[str], name: str) -> None:
 
 
 def _native_close(left: float, right: float) -> bool:
-    return math.isclose(left, right, rel_tol=_NATIVE_FLOAT_TOLERANCE,
-                        abs_tol=_NATIVE_ABSOLUTE_EPSILON)
-
-
-def _native_within(relative: float) -> bool:
-    return abs(relative) <= _NATIVE_RELATIVE_TOLERANCE + _NATIVE_ABSOLUTE_EPSILON
+    return math.isclose(left, right, rel_tol=_NATIVE_FLOAT_TOLERANCE, abs_tol=_NATIVE_ABSOLUTE_EPSILON)
 
 
 class _DiagnosticTolerance(TypedDict):
@@ -599,8 +590,7 @@ def _native_coverage(report: _Record) -> _Report:
             if not _is_record(values):
                 raise ValueError(f"native_comparison_reconciliation_{key}_must_be_object")
             for window_id, count in values.items():
-                if not _is_string(window_id) or isinstance(count, bool) \
-                        or not isinstance(count, int) or count < 0:
+                if not isinstance(window_id, str) or isinstance(count, bool) or not isinstance(count, int) or count < 0:
                     raise ValueError(f"native_comparison_reconciliation_{key}_invalid")
     for key in ("missing_declared_window_ids", "missing_window_ids",
                 "unexpected_window_ids"):
@@ -635,20 +625,16 @@ def _native_sample(
     reported = _native_number(sample.get("relative_error"), name + ".relative_error")
     if not _native_close(relative, reported):
         raise ValueError(f"{name}_relative_error_inconsistent_with_values")
-    formal_allowed = _native_number(
-        sample.get("formal_allowed_error_ms"), name + ".formal_allowed_error_ms")
+    formal_allowed = _native_number(sample.get("formal_allowed_error_ms"), name + ".formal_allowed_error_ms")
     if not _native_close(formal_allowed, _NATIVE_RELATIVE_TOLERANCE * observed):
         raise ValueError(f"{name}_formal_tolerance_is_not_fixed_10pct_of_observed")
-    signed = _native_number(
-        sample.get("signed_residual_ms", predicted - observed), name + ".signed_residual_ms")
+    signed = _native_number(sample.get("signed_residual_ms", predicted - observed), name + ".signed_residual_ms")
     if not _native_close(signed, predicted - observed):
         raise ValueError(f"{name}_signed_residual_inconsistent_with_values")
-    absolute = _native_number(
-        sample.get("absolute_residual_ms", abs(predicted - observed)),
-        name + ".absolute_residual_ms")
+    absolute = _native_number(sample.get("absolute_residual_ms", abs(predicted - observed)), name + ".absolute_residual_ms")
     if not _native_close(absolute, abs(predicted - observed)):
         raise ValueError(f"{name}_absolute_residual_inconsistent_with_values")
-    within = _native_within(relative)
+    within = abs(relative) <= _NATIVE_RELATIVE_TOLERANCE + _NATIVE_ABSOLUTE_EPSILON
     flag = sample.get("within_tolerance")
     if not isinstance(flag, bool) or flag is not within:
         raise ValueError(f"{name}_verdict_must_follow_formal_observed_denominator")
@@ -705,15 +691,13 @@ def _native_item_common(item: _ReportValue, index: int) -> _NativeItem:
     identity_abi = identity["native_abi_sha256"]
     observation_abi = item.get("observation_abi_digest")
     prediction_abi = item.get("prediction_abi_digest")
-    for field, value in (("observation_abi_digest", observation_abi),
-                         ("prediction_abi_digest", prediction_abi)):
+    for field, value in (("observation_abi_digest", observation_abi), ("prediction_abi_digest", prediction_abi)):
         if value is not None:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{name}_{field}_must_be_nonempty_string")
             if value != identity_abi:
                 raise ValueError(f"{name}_{field}_differs_from_identity_abi")
-    if observation_abi is not None and prediction_abi is not None \
-            and observation_abi != prediction_abi:
+    if observation_abi is not None and prediction_abi is not None and observation_abi != prediction_abi:
         raise ValueError(f"{name}_observation_and_prediction_abi_differ")
     comparison = item.get("comparison")
     if not _is_record(comparison):
@@ -732,9 +716,7 @@ def _native_item_common(item: _ReportValue, index: int) -> _NativeItem:
     if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         raise ValueError(f"{name}_observation_samples_must_be_positive_integer")
     observation_ids = item.get("observation_ids")
-    if observation_ids is not None and (
-            not _is_array(observation_ids)
-            or len(observation_ids) != count):
+    if observation_ids is not None and (not _is_array(observation_ids) or len(observation_ids) != count):
         raise ValueError(f"{name}_observation_ids_inconsistent_with_observation_samples")
     selected_range = item.get("observation_range_ms")
     observation_range: tuple[float, float] | None = None
@@ -819,13 +801,10 @@ def _native_scored_item(common: _NativeItem, diagnostic: _DiagnosticTolerance | 
         raise ValueError(f"{name}.predicted_ms_must_be_nonnegative")
     observed = common["observed"]
     relative = predicted / observed - 1
-    reported = _native_number(
-        comparison.get("relative_error"), name + ".comparison.relative_error")
+    reported = _native_number(comparison.get("relative_error"), name + ".comparison.relative_error")
     if not _native_close(relative, reported):
         raise ValueError(f"{name}_comparison_relative_error_inconsistent_with_values")
-    formal_allowed = _native_number(
-        comparison.get("formal_allowed_error_ms"),
-        name + ".comparison.formal_allowed_error_ms")
+    formal_allowed = _native_number(comparison.get("formal_allowed_error_ms"), name + ".comparison.formal_allowed_error_ms")
     if not _native_close(formal_allowed, _NATIVE_RELATIVE_TOLERANCE * observed):
         raise ValueError(f"{name}_formal_tolerance_is_not_fixed_10pct_of_observed")
     if comparison.get("denominator") != "observed_ms":
@@ -836,26 +815,20 @@ def _native_scored_item(common: _NativeItem, diagnostic: _DiagnosticTolerance | 
     raw_samples = comparison.get("sample_verdicts")
     if not _is_array(raw_samples) or not raw_samples:
         raise ValueError(f"{name}_requires_retained_sample_verdicts")
-    samples = [_native_sample(sample, predicted, position, diagnostic)
-               for position, sample in enumerate(raw_samples)]
+    samples = [_native_sample(sample, predicted, position, diagnostic) for position, sample in enumerate(raw_samples)]
     within = all(sample["within_tolerance"] for sample in samples)
     flag = comparison.get("within_tolerance")
     if not isinstance(flag, bool) or flag is not within:
         raise ValueError(f"{name}_verdict_cannot_hide_a_formal_sample_failure")
-    signed = _native_number(comparison.get("signed_residual_ms", predicted - observed),
-                            name + ".comparison.signed_residual_ms")
+    signed = _native_number(comparison.get("signed_residual_ms", predicted - observed), name + ".comparison.signed_residual_ms")
     if not _native_close(signed, predicted - observed):
         raise ValueError(f"{name}_comparison_signed_residual_inconsistent_with_values")
-    absolute = _native_number(
-        comparison.get("absolute_residual_ms", abs(predicted - observed)),
-        name + ".comparison.absolute_residual_ms")
+    absolute = _native_number(comparison.get("absolute_residual_ms", abs(predicted - observed)), name + ".comparison.absolute_residual_ms")
     if not _native_close(absolute, abs(predicted - observed)):
         raise ValueError(f"{name}_comparison_absolute_residual_inconsistent_with_values")
     worst = max(abs(_number(sample["relative_error"])) for sample in samples)
     if "worst_absolute_relative_error" in comparison:
-        reported_worst = _native_number(
-            comparison["worst_absolute_relative_error"],
-            name + ".comparison.worst_absolute_relative_error")
+        reported_worst = _native_number(comparison["worst_absolute_relative_error"], name + ".comparison.worst_absolute_relative_error")
         if not _native_close(reported_worst, worst):
             raise ValueError(f"{name}_worst_sample_error_inconsistent")
     status = common["status"]
@@ -937,30 +910,23 @@ def _native_counts(
     elif _native_count(counts, "work_only") != work_only:
         raise ValueError("native_comparison_count_mismatch:work_only")
     for key in ("truncated", "partial_coverage"):
-        flag = _native_bool(counts.get(key),
-                            f"native_comparison.counts.{key}")
-        if flag is not coverage[key]:
+        if _native_bool(counts.get(key), f"native_comparison.counts.{key}") is not coverage[key]:
             raise ValueError(f"native_comparison_count_mismatch:{key}")
     samples = sum(len(_array(item["samples"])) for item in items)
     observed_rows = sum(_integer(item["observation_samples"]) for item in items)
-    if "observation_verdicts" in counts \
-            and _native_count(counts, "observation_verdicts") != samples:
-        raise ValueError("native_comparison_count_mismatch:observation_verdicts")
-    sample_within = sum(1 for item in items for sample in _array(item["samples"])
-                        if _record(sample)["within_tolerance"])
-    if "observations_within_tolerance" in counts \
-            and _native_count(counts, "observations_within_tolerance") != sample_within:
-        raise ValueError("native_comparison_count_mismatch:observations_within_tolerance")
-    if "observations_outside_tolerance" in counts \
-            and _native_count(counts, "observations_outside_tolerance") \
-            != samples - sample_within:
-        raise ValueError("native_comparison_count_mismatch:observations_outside_tolerance")
+    sample_within = sum(1 for item in items for sample in _array(item["samples"]) if _record(sample)["within_tolerance"])
+    for key, val in (
+        ("observation_verdicts", samples),
+        ("observations_within_tolerance", sample_within),
+        ("observations_outside_tolerance", samples - sample_within),
+    ):
+        if key in counts and _native_count(counts, key) != val:
+            raise ValueError(f"native_comparison_count_mismatch:{key}")
     if "observations" in counts and all(
-            isinstance(_record(row).get("observation_samples"), int)
-            and not isinstance(_record(row).get("observation_samples"), bool)
-            for row in unpaired_observations):
-        expected_observed = observed_rows + sum(
-            _integer(_record(row)["observation_samples"]) for row in unpaired_observations)
+        isinstance(_record(row).get("observation_samples"), int) and not isinstance(_record(row).get("observation_samples"), bool)
+        for row in unpaired_observations
+    ):
+        expected_observed = observed_rows + sum(_integer(_record(row)["observation_samples"]) for row in unpaired_observations)
         if _native_count(counts, "observations") != expected_observed:
             raise ValueError("native_comparison_count_mismatch:observations")
     for key in ("family_aggregates_used", "name_only_matches", "fused_members_allocated"):
@@ -998,16 +964,14 @@ def native_acceptance(report: _Record) -> _Report:
         raise ValueError("native_comparison_requires_status")
     formal, diagnostic = _native_tolerance(report)
     coverage = _native_coverage(report)
-    boundary_policy = _native_mapping(
-        report.get("boundary_policy"), "native_comparison.boundary_policy")
+    boundary_policy = _native_mapping(report.get("boundary_policy"), "native_comparison.boundary_policy")
     interpretation = report.get("interpretation")
     if interpretation is not None and not isinstance(interpretation, str):
         raise ValueError("native_comparison_interpretation_must_be_string")
     raw_items = report.get("items")
     if not _is_array(raw_items):
         raise ValueError("native_comparison_requires_items")
-    items = [_native_item(item, index, diagnostic)
-             for index, item in enumerate(raw_items)]
+    items = [_native_item(item, index, diagnostic) for index, item in enumerate(raw_items)]
     seen: set[str] = set()
     for item in items:
         item_id = _string(item["item_id"])
@@ -1015,8 +979,7 @@ def native_acceptance(report: _Record) -> _Report:
             raise ValueError("native_comparison_duplicate_item_id")
         seen.add(item_id)
     collections: dict[str, Sequence[_ReportValue]] = {}
-    for key in ("unpaired_observations", "unpaired_predictions", "ambiguous",
-                "failure_matrix"):
+    for key in ("unpaired_observations", "unpaired_predictions", "ambiguous", "failure_matrix"):
         entries = report.get(key, ())
         if not _is_array(entries):
             raise ValueError(f"native_comparison_{key}_must_be_a_list")
@@ -1028,27 +991,20 @@ def native_acceptance(report: _Record) -> _Report:
     unpaired_predictions = deepcopy(list(collections["unpaired_predictions"]))
     ambiguous = deepcopy(list(collections["ambiguous"]))
     failure_matrix = deepcopy(list(collections["failure_matrix"]))
-    denominators = _native_counts(
-        report, items, unpaired_observations, unpaired_predictions, ambiguous, coverage)
+    denominators = _native_counts(report, items, unpaired_observations, unpaired_predictions, ambiguous, coverage)
     for row in failure_matrix:
         if not _is_record(row) or not _is_array(row.get("item_ids", ())):
             raise ValueError("native_comparison_failure_matrix_row_invalid")
     outside = denominators["outside"]
     if outside and not failure_matrix:
         raise ValueError("native_comparison_outside_items_require_failure_matrix")
-    if denominators["work_only"] and not any(
-            _record(row).get("reason") == _NATIVE_WORK_ONLY_REASON
-            for row in failure_matrix):
+    if denominators["work_only"] and not any(_record(row).get("reason") == _NATIVE_WORK_ONLY_REASON for row in failure_matrix):
         raise ValueError("native_comparison_work_only_reason_missing")
-    if coverage["partial_coverage"] and not any(
-            _record(row).get("reason") == "partial_observation_window_coverage"
-            for row in failure_matrix):
+    if coverage["partial_coverage"] and not any(_record(row).get("reason") == "partial_observation_window_coverage" for row in failure_matrix):
         raise ValueError("native_comparison_partial_coverage_reason_missing")
     expected_source_status = (
         "failed" if outside else
-        "inconclusive" if (not items or denominators["work_only"]
-                            or unpaired_observations
-                            or unpaired_predictions or ambiguous) else
+        "inconclusive" if (not items or denominators["work_only"] or unpaired_observations or unpaired_predictions or ambiguous) else
         "partial" if coverage["partial_coverage"] else "passed")
     if source_status != expected_source_status:
         raise ValueError(
@@ -1298,9 +1254,14 @@ def _program_ids(target: _Record, kind: _ReportValue) -> tuple[Sequence[str], _R
     return _member_ids(target, kind), None
 
 
+def _cohort_op_deps(op: LogicalOpNode) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*op.data_deps, *op.control_deps), True))
+
+
 def _predict(
-    case: Case, target: _Record, kind: _ReportValue, by_id: Mapping[str, OpSpec], *,
+    case: Case, target: _Record, kind: _ReportValue, by_id: Mapping[str, LogicalOpNode], *,
     stage_ranks: Callable[[int, int], Sequence[int]],
+    programs: ExecutionProgramSelection | None = None,
 ) -> _Report:
     raw_identifiers, selected_boundary = _program_ids(target, kind)
     identifiers = list({key: None for key in raw_identifiers})
@@ -1309,13 +1270,12 @@ def _predict(
     ops = tuple(by_id[key] for key in identifiers)
     replica = _integer(target["replica"])
     physical_work = _record(target["physical_work"])
-    one_program = (len(ops) == 1 and physical_work.get("launches") == 1
-                   and ops[0].source_boundary != "call")
+    one_program = len(ops) == 1 and physical_work.get("launches") == 1 and ops[0].source_boundary != "call"
     service: Iterable[tuple[str, float]]
+    if programs is None:
+        programs = CanonicalOriginSpine.leaf_replay_recipes(case, Slot.of(case.runtime.kernels))
     if kind == "node" and len(ops) == 1:
-        result = operator_costs(
-            case, ops, replica=replica,
-        )
+        result = operator_costs_logical(case, (ops[0],), replica=replica, recipes=programs)
         if result["operator_occurrences"] != 1:
             raise ValueError("cohort_node_expands_to_multiple_device_programs")
         operators = result["operators"]
@@ -1330,10 +1290,11 @@ def _predict(
         parameters = _report_value(operator["basis"])
     else:
         local = {op.op_id for op in ops}
-        external = {dep: 0 for op in ops for dep in op.deps if dep not in local}
+        external = {dep: 0 for op in ops for dep in _cohort_op_deps(op) if dep not in local}
         graph_result = CanonicalOriginSpine.evaluate_graph_costs(
-            case, {replica: ops}, external_inputs=external,
-            include_submission=False, isolated=False, trace_limit=0)
+            case, {replica: ops}, external_inputs=external, recipes=programs,
+            include_submission=False, isolated=False, trace_limit=0,
+        )
         duration = wire_number(normalize_json(graph_result["duration_ms"]), "cohort_graph_duration_invalid")
         resources = normalize_json(graph_result["resources"], path="cohort_graph_resources")
         if not isinstance(resources, list):
@@ -1502,13 +1463,16 @@ def compare_cohorts(
     manifest = {key: manifest[key] for key in ("graph_id", "execution")}
     targets.clear()
     selected_candidates.clear()
-    graphs = target_graphs(parsed_case, **geometry)
+    graphs = target_graphs_logical(parsed_case, **geometry)
     case = consume_target_declaration(parsed_case, graphs)
     placement = case.machine.validate_placement(case.runtime.parallel)
-    programs = CanonicalOriginSpine.replay_recipes(Slot.of(case.runtime.kernels))
-    by_id = {f"rank:{replica}/{op.op_id}": op
-             for replica, operators in graphs.items() for op in programs.expand(operators)
-             if f"rank:{replica}/{op.op_id}" in needed}
+    programs = CanonicalOriginSpine.leaf_replay_recipes(case, Slot.of(case.runtime.kernels))
+    by_id: dict[str, LogicalOpNode] = {
+        f"rank:{replica}/{op.op_id}": op
+        for replica, operators in graphs.items()
+        for op in expand_programs_logical(programs, operators)
+        if f"rank:{replica}/{op.op_id}" in needed
+    }
     del graphs
     cache: dict[tuple[_ReportValue, ...], _Report] = {}
     windows: list[_Report] = []
@@ -1549,7 +1513,7 @@ def compare_cohorts(
                 _check_symmetric_hardware(case, cohort)
                 if key not in cache:
                     cache[key] = _predict(case, selected, cohort["target_kind"], by_id,
-                                          stage_ranks=placement.stage_ranks)
+                                          stage_ranks=placement.stage_ranks, programs=programs)
                 prediction = cache[key]
             except ValueError as exc:
                 row.update(status="prediction_failed", reason=str(exc))

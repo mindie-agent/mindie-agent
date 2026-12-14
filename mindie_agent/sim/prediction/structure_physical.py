@@ -25,46 +25,46 @@ from hashlib import sha256
 from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, is_zero_kernel_view_node
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
     EMPTY_OP_SHARDING_CONTRACT,
 )
 from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, kernel_work_totals
+from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.prediction.fusion_regions import (
+    lookup_or,
+    node_payload_shape,
+    node_primary_dtype,
+)
 from mindie_agent.sim.prediction.program.recipes import uses_leaf_program
 from mindie_agent.sim.schema.json_wire import plain_json_value, project_json
 
-from .evaluation import select_execution_programs
+from .evaluation import select_execution_programs, select_program_logical
 from .program.implementation_audit import CAPTURE_SEGMENT_FIELD
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
     from mindie_agent.sim.schema.json_wire import JsonObject, JsonValue, PlainJsonValue
-    from mindie_agent.sim.schema.operators import OpSpec
 
     from .evaluation import ExecutionProgramSelection
+    from .program.recipes import RecipeBinding
+
 _WORK = ("flops", "hbm_bytes", "mte2_bytes", "mte3_bytes", "vector_ops", "link_bytes")
 _ANNOTATIONS = frozenset({
     "structure_subgraphs", "structure_subgraph_entries", "structure_subgraph_memberships",
-    "input_conversion_subgraphs", "fused_origin_scopes", "source",
-    "structure_block", "structure_role", "module_id",
-    "fusion_group_key", "fusion_semantic_ids", "fusion_external_outputs",
-    "graph_segment",
-    CAPTURE_SEGMENT_FIELD,
-    "gathered_slice",  # Equal-sized rank slices differ in address, not copy work.
-    "ep_rank",  # Rank placement label; uneven slot/work counts stay hashed.
-    "norm_gamma_role",  # Role label (attn_norm/ffn_norm); format and bytes stay hashed.
+    "input_conversion_subgraphs", "fused_origin_scopes", "source", "structure_block", "structure_role",
+    "module_id", "fusion_group_key", "fusion_semantic_ids", "fusion_external_outputs", "graph_segment",
+    CAPTURE_SEGMENT_FIELD, "gathered_slice", "ep_rank", "norm_gamma_role",
 })
-_IDENTITY = frozenset({"op_id", "deps", "layer", "stage", "requests", "notes"})
 _PRODUCER_REFERENCES = frozenset({
     "topk_ids_producer", "topk_weights_producer", "payload_producer", "inverse_index_producer",
     "activation_payload_producer", "activation_scale_producer",
 })
-_OCCURRENCE_PREFIX = re.compile(
-    r"(?<![\w.])(?:draft(?:\d+|_prefill)\.)?s\d+\.l\d+(?=\.|$)")
-
-
+_OCCURRENCE_PREFIX = re.compile(r"(?<![\w.])(?:draft(?:\d+|_prefill)\.)?s\d+\.l\d+(?=\.|$)")
 _Value = TypeVar("_Value")
 
 
@@ -72,7 +72,9 @@ def _dataclass_instance(value: _Value) -> TypeGuard[DataclassInstance]:
     return not isinstance(value, type(value.__class__)) and is_dataclass(value)
 
 
-def _json_default(item: _Value) -> dict[str, PlainJsonValue]:
+def _json_default(item: _Value) -> dict[str, PlainJsonValue] | None:
+    if item is JsonNull.NULL:
+        return None
     if _dataclass_instance(item):
         fields: dict[str, PlainJsonValue] = asdict(item)
         return fields
@@ -85,10 +87,10 @@ def _signature(value: _Value) -> str:
 
 
 def _local_occurrence(value: str, occurrences: dict[str, str]) -> str:
-    def replace_occurrence(match: re.Match[str]) -> str:
+    def _replace(match: re.Match[str]) -> str:
         return occurrences.setdefault(match[0], f"occ{len(occurrences)}")
 
-    return _OCCURRENCE_PREFIX.sub(replace_occurrence, value)
+    return _OCCURRENCE_PREFIX.sub(_replace, value)
 
 
 def _occurrence_order(pair: tuple[str, PlainJsonValue]) -> tuple[str, str]:
@@ -102,47 +104,37 @@ def _scrub_occurrence(value: PlainJsonValue, occurrences: dict[str, str]) -> Pla
         case list():
             return [_scrub_occurrence(item, occurrences) for item in value]
         case dict():
-            items = sorted(value.items(), key=_occurrence_order)
-            return {_local_occurrence(key, occurrences): _scrub_occurrence(item, occurrences)
-                    for key, item in items}
+            return {_local_occurrence(k, occurrences): _scrub_occurrence(v, occurrences)
+                    for k, v in sorted(value.items(), key=_occurrence_order)}
         case _:
             return value
 
 
 def _metadata(
-    value: PlainJsonValue, references: dict[str, str] | None = None,
-    occurrences: dict[str, str] | None = None,
+    value: PlainJsonValue, references: dict[str, str] | None = None, occurrences: dict[str, str] | None = None,
 ) -> PlainJsonValue:
     if not isinstance(value, dict):
         return value
-    references = {} if references is None else references
-    occurrences = {} if occurrences is None else occurrences
+    refs = {} if references is None else references
+    occs = {} if occurrences is None else occurrences
     result: dict[str, PlainJsonValue] = {}
     for key, item in sorted(value.items()):
         if key in _ANNOTATIONS or item is None:
             continue
         match item:
             case str() if key in _PRODUCER_REFERENCES:
-                # Preserve aliases between repeated-layer inputs without their occurrence IDs.
-                item = references.setdefault(item, f"producer:{len(references)}")
+                item = refs.setdefault(item, f"producer:{len(refs)}")
             case dict():
-                if not item:
-                    continue
-                item = _metadata(item, references, occurrences)
-                if not item:
+                if not item or not (item := _metadata(item, refs, occs)):
                     continue
             case list():
                 if not item:
                     continue
-                # Fusion members retain recipe, shape and order under local IDs.
-                if key == "fusion_semantic_recipes" and isinstance(item, list):
-                    item = [
-                        {**entry, "op_id": f"member:{index}"}
-                        if isinstance(entry, dict) and "op_id" in entry else entry
-                        for index, entry in enumerate(item)
-                    ]
-                item = [_metadata(elem, references, occurrences) for elem in item]
-        result[key] = _scrub_occurrence(item, occurrences)
+                if key == "fusion_semantic_recipes":
+                    item = [{**e, "op_id": f"member:{i}"} if isinstance(e, dict) and "op_id" in e else e
+                            for i, e in enumerate(item)]
+                item = [_metadata(elem, refs, occs) for elem in item]
+        result[key] = _scrub_occurrence(item, occs)
     return result
 
 
@@ -161,114 +153,154 @@ def _invocation_matches(bindings: Mapping[str, JsonValue]) -> list[JsonObject]:
     return matches
 
 
-def _recipe_selection(
-    op: OpSpec, bindings: Mapping[str, JsonValue], *, book: ExecutionProgramSelection | None = None,
-) -> tuple[PlainJsonValue, bool]:
-    """Unbound semantic labels do not distinguish the fallback resource program."""
+def _node_program_label(node: LogicalOpNode) -> str:
+    """Derive canonical program/implementation identity strictly from typed IR slots."""
+    low = node.execution.lowering
+    if low.implementation.present:
+        return low.implementation.value
+    if low.kernel.present:
+        return low.kernel.value.value
+    if low.aclnn_symbol.present:
+        return low.aclnn_symbol.value.value
+    if low.native_kind.present:
+        return low.native_kind.value.value
+    tb = node.execution.fusion.transform_boundary
+    if tb.present and tb.value.implementation.present:
+        return tb.value.implementation.value
+    return node.semantic_kind
 
-    if book is None:
-        book = select_execution_programs(bindings)
-    if op.plan_required or op.recipe in book.recipes or uses_leaf_program(op):
-        return op.recipe, False
+
+_is_zero_kernel_view_logical = is_zero_kernel_view_node
+
+
+def _select_program(
+    family: str, label: str, plan_required: bool, program_kind: str, is_leaf: bool,
+    bindings: Mapping[str, JsonValue], book: ExecutionProgramSelection | None, *,
+    node: LogicalOpNode | None = None,
+) -> tuple[PlainJsonValue, bool]:
+    active = select_execution_programs(bindings) if book is None else book
+    if plan_required or (label and label in active.recipes) or is_leaf:
+        return label, False
     matches = _invocation_matches(bindings)
     if any({"recipe", "kernel"} & rule.keys() for rule in matches):
-        # Invocation rules can use the semantic recipe as
-        # an explicit kernel identity even when resource selection falls back.
-        return op.recipe, False
-    selected = book.select(op)
-    kind = op.execution.lowering.program_kind
-    program_kind = kind.text_or("")
-    generic_matrix = (
-        program_kind == "matmul"
-        and op.family not in book.families
-        and not any("family" in rule for rule in matches))
-    return ({"fallback_program": f"{type(selected).__module__}.{type(selected).__qualname__}"},
-            generic_matrix)
+        return label, False
+    selected: RecipeBinding | None
+    if node is not None:
+        selected = select_program_logical(active, node)
+    elif label and label in active.recipes:
+        selected = active.recipes[label]
+    else:
+        fam_recipe = active.families.get(family)
+        selected = fam_recipe if fam_recipe is not None else active.default
+    generic = program_kind == "matmul" and family not in active.families and not any("family" in r for r in matches)
+    name = f"{type(selected).__module__}.{type(selected).__qualname__}" if selected is not None else "none"
+    return ({"fallback_program": name}, generic)
 
 
-def _compact_contract(value: _Value) -> PlainJsonValue:
+def _compact(value: _Value) -> PlainJsonValue:
     return _metadata(plain_json_value(project_json(value)))
 
 
-def node_physical(
-    op: OpSpec, *, recipe_bindings: Mapping[str, JsonValue] | None = None, book: ExecutionProgramSelection | None = None,
-) -> dict[str, PlainJsonValue]:
-    """Keep every physical axis in OpSpec except its occurrence identity."""
-    declaration: dict[str, PlainJsonValue] = {
-        "family": op.family, "phase": op.phase,
-        "semantic_shape": list(op.semantic_shape), "local_shape": list(op.local_shape),
-        "padded_shape": list(op.padded_shape), "launch_shape": list(op.launch_shape),
-        "flops": op.flops, "hbm_bytes": op.hbm_bytes, "mte2_bytes": op.mte2_bytes,
-        "mte3_bytes": op.mte3_bytes, "vector_ops": op.vector_ops,
-        "link_bytes": op.link_bytes, "link_scope": op.link_scope,
-        "dtype": op.dtype, "layout": op.layout, "returns": list(op.returns),
-        "stream": op.stream, "source_boundary": op.source_boundary,
-    }
+def _attach_shared_contracts(op: LogicalOpNode, decl: dict[str, PlainJsonValue]) -> None:
     if op.kv_pointwise_kind.present:
-        declaration["kv_pointwise_kind"] = op.kv_pointwise_kind.value
+        decl["kv_pointwise_kind"] = op.kv_pointwise_kind.value
     if op.speculative_role.present:
-        declaration["speculative_role"] = op.speculative_role.value
-    if op.precision_abi.present:
-        declaration["precision_abi"] = _compact_contract(op.precision_abi.value)
-    if op.kernel_binding.present:
-        declaration["kernel_binding"] = _compact_contract(op.kernel_binding.value)
-    if op.owner_schedule.present:
-        declaration["owner_schedule"] = _compact_contract(op.owner_schedule.value)
+        decl["speculative_role"] = op.speculative_role.value
     if op.semantics.present:
-        declaration["semantics_kind"] = type(op.semantics.value).__name__
-        declaration["semantics"] = _compact_contract(op.semantics.value)
+        decl["semantics_kind"], decl["semantics"] = type(op.semantics.value).__name__, _compact(op.semantics.value)
     if op.capture.present:
-        declaration["capture"] = _compact_contract(op.capture.value)
-    if op.ports is not EMPTY_OP_PORT_CONTRACT:
-        declaration["ports"] = _compact_contract(op.ports)
-    if op.quant is not EMPTY_OP_QUANT_CONTRACT:
-        declaration["quant"] = _compact_contract(op.quant)
-    if op.sharding is not EMPTY_OP_SHARDING_CONTRACT:
-        declaration["sharding"] = _compact_contract(op.sharding)
-    if op.execution is not EMPTY_OP_EXECUTION_CONTRACT:
-        declaration["execution"] = _compact_contract(op.execution)
-    if op.matrix_flops:
-        declaration["matrix_flops"] = [[dtype, amount] for dtype, amount in op.matrix_flops]
-    if op.port_precision_reqs:
-        declaration["port_precision_reqs"] = _compact_contract(op.port_precision_reqs)
-    declaration["recipe"], generic_matrix = _recipe_selection(op, recipe_bindings or {}, book=book)
-    if generic_matrix:
-        declaration["family"] = "program:matmul"
-    if recipe_bindings:
-        # Preserve stdlib encoding of the raw invocation declarations.
-        return _node_work(op, {**declaration, "recipe_bindings": recipe_bindings}, declaration)
-    return _node_work(op, declaration, declaration)
+        decl["capture"] = _compact(op.capture.value)
+    for name, val, empty in (
+        ("ports", op.ports, EMPTY_OP_PORT_CONTRACT), ("quant", op.quant, EMPTY_OP_QUANT_CONTRACT),
+        ("sharding", op.sharding, EMPTY_OP_SHARDING_CONTRACT), ("execution", op.execution, EMPTY_OP_EXECUTION_CONTRACT),
+    ):
+        if val is not empty:
+            decl[name] = _compact(val)
 
 
-def _node_work(
-    op: OpSpec, signature: Mapping[str, PlainJsonValue | Mapping[str, JsonValue]], declaration: Mapping[str, PlainJsonValue],
+def _resource_work_record(extra: ResourceWorkTerms) -> dict[str, PlainJsonValue]:
+    return {"mte1": extra.mte1_bytes, "mte2_aic": extra.mte2_aic_bytes, "mte2_aiv": extra.mte2_aiv_bytes,
+            "fixpipe": extra.fixpipe_bytes, **{t.pipe: t.amount for t in extra.extended}}
+
+
+def _finalize_physical(
+    declaration: dict[str, PlainJsonValue], work: dict[str, PlainJsonValue],
+    recipe_bindings: Mapping[str, JsonValue] | None,
 ) -> dict[str, PlainJsonValue]:
-    work = {key: declaration[key] for key in _WORK}
-    work["matrix_flops"] = (
-        {term.dtype.value: term.flops for term in op.matrix_flops_typed}
-        if op.matrix_flops_typed else {dtype: amount for dtype, amount in op.matrix_flops}
-    )
-    # Directional copy, operand and output pipes remain independent physical
-    # services; folding them into HBM or generic MTE2 would double-count bytes.
-    resources = op.execution.lowering.resource_work
-    extra = resources.value_or(ResourceWorkTerms())
-    work["resource_work"] = {
-        "mte1": extra.mte1_bytes, "mte2_aic": extra.mte2_aic_bytes,
-        "mte2_aiv": extra.mte2_aiv_bytes, "fixpipe": extra.fixpipe_bytes,
-        **{term.pipe: term.amount for term in extra.extended},
-    }
-    from mindie_agent.sim.prediction.execution.submission import is_zero_kernel_view
+    sig: dict[str, PlainJsonValue | Mapping[str, JsonValue]] = dict(declaration)
+    if recipe_bindings:
+        sig["recipe_bindings"] = recipe_bindings
+    return {"physical_signature": _signature(sig), "physical_work": work}
 
-    unmaterialized_view = (
-        op.family == "tensor_view"
-        and not any(work[key] for key in _WORK)
+
+def _node_physical_logical(
+    node: LogicalOpNode, bindings: Mapping[str, JsonValue] | None, book: ExecutionProgramSelection | None,
+) -> dict[str, PlainJsonValue]:
+    extra = node.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+    shape: list[PlainJsonValue] = list(node_payload_shape(node))
+    mflops: dict[str, PlainJsonValue] = {dt: float(amt) for dt, amt in extra.aic_flops if amt}
+    flops, hbm = float(sum(a for _, a in extra.aic_flops)), float(extra.hbm_read_bytes + extra.hbm_write_bytes)
+    mte2, mte3 = float(extra.mte2_aic_bytes + extra.mte2_aiv_bytes), float(extra.mte3_bytes)
+    vec = float(extra.aiv_ops + sum(a for _, a in extra.aiv_ops_by_dtype))
+    link = float(node.sharding.wire_bytes.value_or(extra.hccl_bytes))
+    sh = node.sharding
+    axis = sh.comm_axis.value.value if sh.comm_axis.present else (sh.group_axis.value.value if sh.group_axis.present else "")
+    low = node.execution.lowering
+    decl: dict[str, PlainJsonValue] = {
+        "family": node.semantic_kind, "phase": node.role, "shape": shape, "flops": flops, "hbm_bytes": hbm,
+        "mte2_bytes": mte2, "mte3_bytes": mte3, "vector_ops": vec, "link_bytes": link, "comm_axis": axis,
+        "dtype": node_primary_dtype(node).value,
+        "layout": "strided" if node.logical_attrs.view.value_or(False) else node.quant.weight_layout.text_or("contiguous"),
+        "returns": [s.name for s in node.logical_outputs[1:]], "stream": node.stream, "source_boundary": node.source_boundary,
+    }
+    _attach_shared_contracts(node, decl)
+    if mflops:
+        decl["matrix_flops"] = [[dt, amt] for dt, amt in mflops.items()]
+    decl["recipe"], generic = _select_program(
+        node.semantic_kind, _node_program_label(node), node.source_boundary == "kernel" or low.program_execution.present,
+        low.program_kind.text_or(""), uses_leaf_program(node), {} if bindings is None else bindings, book, node=node,
     )
-    work["launches"] = int(
-        op.family != "barrier"
-        and not is_zero_kernel_view(op)
-        and not unmaterialized_view
-    )
-    return {"physical_signature": _signature(signature), "physical_work": work}
+    if generic:
+        decl["family"] = "program:matmul"
+    work: dict[str, PlainJsonValue] = {
+        "flops": flops, "hbm_bytes": hbm, "mte2_bytes": mte2, "mte3_bytes": mte3, "vector_ops": vec, "link_bytes": link,
+        "matrix_flops": mflops, "resource_work": _resource_work_record(extra),
+    }
+    work["launches"] = int(node.semantic_kind != "barrier" and not _is_zero_kernel_view_logical(node)
+                           and not (node.semantic_kind == "tensor_view" and not any(work[k] for k in _WORK)))
+    return _finalize_physical(decl, work, bindings)
+
+
+def _node_physical_kernel(
+    kernel: PhysicalKernelOp, bindings: Mapping[str, JsonValue] | None,
+) -> dict[str, PlainJsonValue]:
+    aic, aiv = kernel_work_totals(kernel)
+    rd, wr = float(sum(t.physical_bytes for t in kernel.inputs)), float(sum(t.physical_bytes for t in kernel.outputs))
+    decl: dict[str, PlainJsonValue] = {
+        "family": kernel.family, "capture_mode": kernel.capture_mode, "abi": _compact(kernel.abi_binding),
+        "spec": _compact(kernel.spec), "inputs": _compact(kernel.inputs), "outputs": _compact(kernel.outputs),
+        "workspace_bytes": kernel.workspace_bytes,
+    }
+    if kernel.semantics.present:
+        decl["semantics_kind"], decl["semantics"] = type(kernel.semantics.value).__name__, _compact(kernel.semantics.value)
+    work: dict[str, PlainJsonValue] = {
+        "flops": float(aic), "hbm_bytes": rd + wr, "mte2_bytes": rd, "mte3_bytes": wr, "vector_ops": float(aiv),
+        "link_bytes": 0.0, "matrix_flops": {}, "resource_work": {"mte1": 0.0, "mte2_aic": 0.0, "mte2_aiv": 0.0, "fixpipe": 0.0},
+        "launches": int(kernel.family != "barrier"),
+    }
+    return _finalize_physical(decl, work, bindings)
+
+
+def node_physical(
+    op: LogicalOpNode | PhysicalKernelOp, *,
+    recipe_bindings: Mapping[str, JsonValue] | None = None, book: ExecutionProgramSelection | None = None,
+) -> dict[str, PlainJsonValue]:
+    """Compute physical signature and work over ``LogicalOpNode`` or ``PhysicalKernelOp``."""
+    match op:
+        case LogicalOpNode():
+            return _node_physical_logical(op, recipe_bindings, book)
+        case PhysicalKernelOp():
+            return _node_physical_kernel(op, recipe_bindings)
 
 
 def _physical_record(value: PlainJsonValue) -> dict[str, PlainJsonValue]:
@@ -286,13 +318,10 @@ def _physical_number(value: PlainJsonValue) -> float:
 def _physical_ids(value: _Value) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, str):
         raise TypeError("physical_ids_must_be_an_array")
-    ids: list[str] = []
     items: Sequence[_Value] = value
-    for item in items:
-        if not isinstance(item, str):
-            raise TypeError("physical_id_must_be_a_string")
-        ids.append(item)
-    return ids
+    if any(not isinstance(item, str) for item in items):
+        raise TypeError("physical_id_must_be_a_string")
+    return [item for item in items if isinstance(item, str)]
 
 
 def subgraph_physical(
@@ -304,29 +333,24 @@ def subgraph_physical(
     work: dict[str, float] = dict.fromkeys((*_WORK, "launches"), 0)
     matrix: dict[str, PlainJsonValue] = {}
     resources: dict[str, PlainJsonValue] = {}
-    outputs = set(_physical_ids(group["external_outputs"]))
-    topology = []
+    outputs, topology = set(_physical_ids(group["external_outputs"])), []
     for key in members:
         node = by_id[key]
-        physical_work = _physical_record(node["physical_work"])
-        dependencies = _physical_ids(node["deps"])
+        pw, deps = _physical_record(node["physical_work"]), _physical_ids(node["deps"])
         for field in work:
-            work[field] += _physical_number(physical_work[field])
-        for dtype, amount in _physical_record(physical_work["matrix_flops"]).items():
-            matrix[dtype] = _physical_number(matrix.get(dtype, 0)) + _physical_number(amount)
-        for role, amount in _physical_record(physical_work.get("resource_work", {})).items():
-            resources[role] = _physical_number(resources.get(role, 0)) + _physical_number(amount)
+            work[field] += _physical_number(pw[field])
+        for dt, amt in _physical_record(pw["matrix_flops"]).items():
+            matrix[dt] = _physical_number(lookup_or(matrix, dt, 0)) + _physical_number(amt)
+        raw_rw = pw.get("resource_work")
+        for role, amt in _physical_record(raw_rw if raw_rw is not None else {}).items():
+            resources[role] = _physical_number(lookup_or(resources, role, 0)) + _physical_number(amt)
         topology.append({
             "physical_signature": node["physical_signature"],
-            "internal_dependencies": sorted(positions[dep] for dep in dependencies if dep in positions),
-            "external_dependency_count": sum(dep not in positions for dep in dependencies),
+            "internal_dependencies": sorted(positions[d] for d in deps if d in positions),
+            "external_dependency_count": sum(d not in positions for d in deps),
             "external_output": key in outputs,
         })
-    total: dict[str, PlainJsonValue] = {**work, "matrix_flops": matrix, "resource_work": resources}
     return {
-        "physical_signature": _signature({
-            "members": topology, "implementation": group["implementation"],
-            "coverage": group["coverage"],
-        }),
-        "physical_work": total,
+        "physical_signature": _signature({"members": topology, "implementation": group["implementation"], "coverage": group["coverage"]}),
+        "physical_work": {**work, "matrix_flops": matrix, "resource_work": resources},
     }

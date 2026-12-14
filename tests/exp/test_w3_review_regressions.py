@@ -310,8 +310,14 @@ def test_exp_ledger_clean_wal_readonly_in_chmod_0555_dir_creates_zero_sidecars(
     ro_dir.mkdir()
     db_path = ro_dir / "exp-ledger.sqlite3"
     progress_path = tmp_path / "PROGRESS.md"
-    ledger_init = l.ExperimentLedger(db_path, progress_path=progress_path, data_home=tmp_path)
+    # Some SQLite builds leave an empty WAL and SHM after the last writer closes.
+    # Establish the clean, closed input independently of the read-only operation.
+    source = tmp_path / db_path.name
+    ledger_init = l.ExperimentLedger(source, progress_path=progress_path, data_home=tmp_path)
     ledger_init.init_campaign("ro-camp")
+    wal = source.with_name(source.name + "-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+    source.rename(db_path)
     assert set(ro_dir.iterdir()) == {db_path}
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         os.chmod(ro_dir, 0o555)

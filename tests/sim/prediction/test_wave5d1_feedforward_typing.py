@@ -24,7 +24,7 @@ from mindie_agent.sim.prediction import feedforward
 from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.case import RuntimeStackContext, Software
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
 
@@ -57,11 +57,15 @@ def test_fourth_arch_preserves_ordinary_ffn(fourth_arch, model_key: str, ffn: st
         prefix="ffn", plan=plan, deps="input", stage=0, requests=("r0",), tokens=2,
         model=model, parallel=ParallelSpec(), mode="decode",
     )
-    baseline, baseline_tail = lower(runtime=Software(metadata=(("arch_family", "A5"),)), **kwargs)
-    ops, tail = lower(runtime=Software(metadata=(("arch_family", fourth_arch.lower()),)), **kwargs)
+    baseline, baseline_tail = lower(runtime=Software(stack_context=RuntimeStackContext(target_arch="A5")), **kwargs)
+    ops, tail = lower(runtime=Software(stack_context=RuntimeStackContext(target_arch=fourth_arch.lower())), **kwargs)
     assert tail == baseline_tail == ops[-1].op_id
-    assert [(op.op_id, op.deps, op.local_shape, op.flops, op.hbm_bytes, op.vector_ops) for op in ops] == [
-        (op.op_id, op.deps, op.local_shape, op.flops, op.hbm_bytes, op.vector_ops) for op in baseline
+    assert [
+        (op.op_id, op.semantic_kind, op.data_deps, op.logical_outputs, op.logical_attrs.matrix_geometry, op.execution.lowering.resource_work)
+        for op in ops
+    ] == [
+        (op.op_id, op.semantic_kind, op.data_deps, op.logical_outputs, op.logical_attrs.matrix_geometry, op.execution.lowering.resource_work)
+        for op in baseline
     ]
     assert any(op.execution.lowering.aclnn_symbol == Slot.of(SymbolName(symbols.ClippedSwiglu)) for op in ops)
 

@@ -15,19 +15,20 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from math import prod
-from typing import TYPE_CHECKING, NotRequired, Protocol, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypeAlias, TypedDict
 
 from mindie_agent.contracts.abi_registry.symbols import CANN_QUANT_LIGHTNING_INDEXER_V2_ARCH35
 from mindie_agent.sim.catalog.attention_common import _floor_sum
-from mindie_agent.sim.catalog.config import config_mapping
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import DTypeFlops, SymbolName
+from mindie_agent.sim.catalog.implementation_evidence import ASCEND_CALLER_REPOSITORY
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
     QuantIndexerV2Reduction,
     SparseIndexerKernelSpec,
     visible_index_pairs,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, SequenceLengthPair
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -49,6 +50,8 @@ from mindie_agent.sim.prediction.frontend.native_indexer_work import (
     key_blocks,
     wave_key_ranges_from_spans,
 )
+from mindie_agent.sim.prediction.fusion_regions import lookup_or
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.values.typed import LoweringValue, typed_value
 from mindie_agent.sim.schema.common import ModelingError
 
@@ -56,21 +59,8 @@ if TYPE_CHECKING:
     from mindie_agent.sim.prediction.mechanism import Work
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
-
-    class _IndexerBuilder(Protocol):
-        ops: list[OpSpec]
-
-        @property
-        def model(self) -> ModelSpec: ...
-
-        def work(
-            self, name: str, deps: Sequence[str], shape: tuple[int, ...], /, *,
-            family: str, dtype: str, flops: float = 0, vector: float = 0,
-            read: float = 0, write: float = 0,
-        ) -> str: ...
 
     _RequestKeySpan: TypeAlias = tuple[tuple[tuple[int, int], ...], int, str]
 
@@ -95,6 +85,8 @@ FP32_SCALE_WEIGHT_BYTES = 4
 
 
 FP32_SCORE_BYTES = 4
+INT8_RANKING_KEY_BYTES = 2
+INT8_HEAD_VECTOR_OPS = 4
 
 
 HEAD_REDUCTION_CUBE_TILE_ROWS = 16
@@ -139,6 +131,15 @@ FP32_BYTES = 4
 INT32_BYTES = 4
 
 
+INT8_QLI_OPERANDS = ("q", "k", "w", "q_descale", "k_descale")
+
+
+_ARCH35_INT8_SOURCE = DeclarationSource(
+    name=IMPLEMENTATION, repository=ASCEND_CALLER_REPOSITORY.reference,
+    revision="a28bbccfd85bd09d749ba6ce3a644a9f6b14a022",
+    path="csrc/attention/quant_lightning_indexer_v2/op_kernel/arch35/quant_lightning_indexer_v2_service_cube_arch35.h",
+    line=Slot.of(673), sha256="335ed4f409314a45581994abbb076cb7e7b36a0389c0dbc4c7a12dbe7f2534f0",
+)
 SOURCE = DeclarationSource(
     name=IMPLEMENTATION, repository="ops-transformer",
     revision="a3925fd49cd256ad478d2faf983bf2961b8ae2c8",
@@ -153,12 +154,27 @@ _ARCH35_SOURCE = DeclarationSource(
 )
 
 
-def _indexer_contracts(
-    op: OpSpec, *, source: DeclarationSource, native_kind: str, tokens: int, heads: int,
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case (
+            "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode"
+            | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_quant_indexer_phase:{phase}")
+
+
+def _indexer_contracts_logical(
+    node: LogicalOpNode, *, source: DeclarationSource, native_kind: str, tokens: int, heads: int,
     width: int, plan: LayerPlan, views: Sequence[RequestView], scanned_rows: int,
     dtype: DTypeCode, scale_dtype: DTypeCode, weight_dtype: DTypeCode, work: ResourceWorkTerms,
     block_size: int | None, shared_prefix: bool, reduction: Slot[QuantIndexerV2Reduction] = EMPTY_SLOT,
-) -> OpSpec:
+) -> LogicalOpNode:
     query = TensorGeometry(PortName("query"), Slot.of(dtype), Slot.of((tokens, heads, width)))
     cache = TensorGeometry(PortName("cache"), Slot.of(dtype), Slot.of((1, width)))
     output = TensorGeometry(PortName("indices"), Slot.of(DTypeCode.INT32), Slot.of((tokens, 1, plan.index_topk)))
@@ -185,8 +201,10 @@ def _indexer_contracts(
         topk_items=plan.index_topk, fused_topk=True, causal=not plan.noncausal_attention,
         compress_ratio=plan.compress_ratio, query_dtype=dtype, cache_dtype=dtype,
         head_weight_dtype=weight_dtype, return_values=int8,
+        quant_v2_vector_reduction=int8 and not reduction.present,
         shared_prefix=shared_prefix, quant_v2_reduction=reduction, request_spans=tuple(
-            (end - start, view.context + start) for view in views for start, end in _owned_spans(view)
+            (end - start, max(0, int(view.kv_len)) if plan.noncausal_attention else view.context + end)
+            for view in views for start, end in _owned_spans(view)
         ),
     )
     native_call = NativeCallDeclaration(
@@ -194,14 +212,18 @@ def _indexer_contracts(
         native_kinds=(native_kind,), query_rows=Slot.of(tokens),
     )
     return replace(
-        op, source_boundary="kernel",
-        ports=OpPortContract(tensor_inputs=(query, cache),
-                             tensor_outputs=(output, native_outputs[1]) if int8 else (output,),
-                             native_tensor_view=Slot.of(output),
-                             source_views=native_inputs if int8 else ()),
-        quant=OpQuantContract(query_dtype=Slot.of(dtype), kv_cache_dtype=Slot.of(dtype),
-                              scale_dtype=Slot.of(scale_dtype), weight_dtype=Slot.of(weight_dtype),
-                              selection_output_dtype=Slot.of(DTypeCode.INT32)),
+        node, source_boundary="kernel",
+        ports=OpPortContract(
+            tensor_inputs=(query, cache),
+            tensor_outputs=(output, native_outputs[1]) if int8 else (output,),
+            native_tensor_view=Slot.of(output),
+            source_views=native_inputs if int8 else (),
+        ),
+        quant=OpQuantContract(
+            query_dtype=Slot.of(dtype), kv_cache_dtype=Slot.of(dtype),
+            scale_dtype=Slot.of(scale_dtype), weight_dtype=Slot.of(weight_dtype),
+            selection_output_dtype=Slot.of(DTypeCode.INT32),
+        ),
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 query_rows=Slot.of(tokens), heads=Slot.of(heads), head_dim=Slot.of(width),
@@ -220,24 +242,46 @@ def _indexer_contracts(
     )
 
 
-def bind_indexer_v2_operands(
-    op: OpSpec, inputs: tuple[LoweringValue, ...],
+def bind_indexer_cache_logical(
+    value: LoweringValue, source: LogicalOpNode, spec: Slot[SparseIndexerKernelSpec], *, rank: int, draft: bool,
+) -> LoweringValue:
+    """A carry view supplies historical keys even when the current group is incomplete."""
+    attn = source.execution.attention
+    prefix = f"r{rank}:" + ("draft." if draft else "") + "index"
+    if (spec.present and source.semantic_kind == "view" and attn.cache_kind == Slot.of("index_store")
+            and attn.valid_store_rows == Slot.of(0)):
+        geo = spec.value
+        rows = sum(kv // geo.compress_ratio for _, kv in geo.request_spans)
+        cache = typed_value(
+            producer=f"{prefix}.l{source.layer_idx}.key_cache", output="key_cache", dtype=value["dtype"],
+            shape=(rows, geo.index_dim), role="input", source="index_cache_carry",
+        )
+        return {**cache, "consumer_field": "key_cache"}
+    if source.semantic_kind == "indexer_quant_cache" and value["output"] in {"key_cache", "scale_cache"}:
+        plane = ".scale" if value["output"] == "scale_cache" else ""
+        return {**value, "producer": f"{prefix}{plane}.l{source.layer_idx}.{value['output']}"}
+    return value
+
+
+def bind_indexer_v2_operands_logical(
+    node: LogicalOpNode, inputs: tuple[LoweringValue, ...],
     produced: Mapping[str, tuple[LoweringValue, ...]], rank: int,
 ) -> tuple[LoweringValue, ...]:
+    """Bind quant_lightning_indexer_v2 physical inputs purely from SSA ``LogicalOpNode`` source views."""
     query, weights, *_ = inputs
     source = produced[query["producer"]]
     q_scale = next((value for value in source if value["output"] == "index_scales"), None)
     if q_scale is None:
-        raise ModelingError(f"quant_indexer_v2_query_descale_required:{op.op_id}")
-    cache = f"r{rank}:index.l{op.layer}"
+        raise ModelingError(f"quant_indexer_v2_query_descale_required:{node.op_id}")
+    cache = f"r{rank}:index.l{node.layer_idx}"
     bound: list[LoweringValue] = []
     for view, value, buffer in zip(
-        op.ports.source_views, (query, None, weights, q_scale, None),
+        node.ports.source_views, (query, None, weights, q_scale, None),
         ("", f"{cache}.key_cache", "", "", f"{cache}.scale_cache"), strict=True,
     ):
         role, dtype, shape = view.port.value, view.dtype.value.value, view.shape.value
         if value is not None and (value["dtype"] != dtype or prod(shape) != prod(value["logical_shape"])):
-            raise ModelingError(f"quant_indexer_v2_operand_mismatch:{op.op_id}:{role}")
+            raise ModelingError(f"quant_indexer_v2_operand_mismatch:{node.op_id}:{role}")
         port = typed_value(
             producer=value["producer"] if value is not None else buffer,
             output=value["output"] if value is not None else role,
@@ -311,7 +355,7 @@ def _check_representation(plan: LayerPlan, quant: QuantSpec, parallel: ParallelS
 def _check_domain(
     plan: LayerPlan, quant: QuantSpec, parallel: ParallelSpec, block_size: int | None = None,
 ) -> None:
-    """Validate the selected arch22 native implementation's legal domain.
+    """Validate the adapter's selected INT8 recipe on either architecture.
 
     The generic analytic path remains available for other legal geometry; this
     check only guards the named ``VllmAscendQuantLightningIndexerV2`` selection.
@@ -344,13 +388,6 @@ def _rle_encode(values: Iterable[int]) -> tuple[tuple[int, int], ...]:
         else:
             runs.append((1, value))
     return tuple(runs)
-
-
-def _wave_key_ranges_from_spans(
-    request_spans: Sequence[_RequestKeySpan], wave_rows: int,
-) -> tuple[tuple[tuple[int, int], ...], ...]:
-    """Derive per-wave distinct interval fragments for an explicit core count."""
-    return wave_key_ranges_from_spans(request_spans, wave_rows)
 
 
 def _check_arch35_domain(
@@ -442,18 +479,13 @@ def _request_key_spans(
     return tuple(spans)
 
 
-def declare_arch35(
-    builder: _IndexerBuilder, *, deps: Sequence[str], views: Sequence[RequestView], plan: LayerPlan,
+def _declare_arch35_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    model: ModelSpec, deps: Sequence[str], views: Sequence[RequestView], plan: LayerPlan,
     quant: QuantSpec, parallel: ParallelSpec, block_size: int | None = None,
     prefix_cache_mode: str = "private",
-) -> str:
-    """Declare the CANN 9.2.1 arch35 FP8 (`quant_mode=1`) indexer planner.
-
-    `W_T = ceil(T / C_AIC)` owners each walk `ceil(K / 1024)` valid key blocks:
-    one FP8 Cube dot of `2 * H * 128 * valid_keys`, then the `H`-independent
-    rolling per-token AIV TopK merge of that block. Only the final INT32 token
-    indices reach GM; the score plane stays on chip.
-    """
+) -> LogicalOpNode:
+    """Emit CANN 9.2.1 arch35 FP8 (``quant_mode=1``) indexer planner as a pure SSA ``LogicalOpNode``."""
     del block_size
     ratio = plan.compress_ratio
     noncausal = bool(plan.noncausal_attention if plan is not None else False)
@@ -464,20 +496,17 @@ def declare_arch35(
     keys = max(view_max, default=0)
     payload_keys = _candidate_keys(views, ratio, view_max)[1] if shared else sum(view_max)
     request_spans = _request_key_spans(row_sets, views, ratio, shared)
-    wave_ranges = _wave_key_ranges_from_spans(request_spans, INDEXER_WAVE_ROWS)
+    wave_ranges = wave_key_ranges_from_spans(request_spans, INDEXER_WAVE_ROWS)
     tokens = len(row_completed)
     _check_arch35_domain(plan, quant, parallel, keys, tokens)
     heads, width = plan.index_heads, plan.index_dim
     width = width if isinstance(width, int) and width > 0 else NATIVE_HEAD_DIM
     from mindie_agent.sim.catalog.cache_format import CacheFormat, cache_format
-    declared = config_mapping({key: value for key, value in builder.model.metadata}.get("cache_representations", {}))
-    if "index_k" in declared and cache_format(builder.model, "index_k") != CacheFormat(
+    if model.cache_policy.region_spec("index_k").present and cache_format(model, "index_k") != CacheFormat(
             ARCH35_INDEX_DTYPE, width, ARCH35_SCALE_DTYPE):
         raise ModelingError("quant_lightning_indexer_v2_arch35_domain_mismatch")
     key_row_bytes = width + FP32_BYTES
-    blocks = 0
-    if keys > 0:
-        blocks = key_blocks(keys)
+    blocks = key_blocks(keys) if keys > 0 else 0
     keys_padded = blocks * 1024
     runs = _rle_encode(row_completed)
     waves: int = indexer_waves(tokens)
@@ -492,54 +521,60 @@ def declare_arch35(
         "request_key_spans": request_spans,
         "output_bytes": float(tokens) * plan.index_topk * INT32_BYTES,
     }
-    # Hardware-independent compulsory lower bound (single wave over all rows)
-    # guarantees OpSpec floor <= physical plan for every active AIC count.
     floor_wave_rows = max(1, int(tokens))
     floor_ledger: _Arch35Ledger = {
         **ledger,
         "wave_rows": floor_wave_rows,
         "waves": 1 if tokens else 0,
-        "wave_key_ranges": _wave_key_ranges_from_spans(request_spans, floor_wave_rows),
+        "wave_key_ranges": wave_key_ranges_from_spans(request_spans, floor_wave_rows),
     }
     work: Work = arch35_indexer_work(floor_ledger)
-    result = builder.work(ARCH35_RECIPE, deps, (tokens, heads, width), family="indexer", dtype=ARCH35_INDEX_DTYPE)
-    floor = work.apply(builder.ops[-1])
+    total_flops = sum(v for v in work.matrix.values() if v)
+    res_map = work.resources
+    hbm_total = float(lookup_or(res_map, "hbm", 0.0))
+    mte2_total = float(lookup_or(res_map, "mte2", 0.0))
+    mte3_total = float(lookup_or(res_map, "mte3", 0.0))
+    vec_total = float(lookup_or(res_map, "vector", 0.0))
     resources = ResourceWorkTerms(
-        aic_flops=(("fp8_e4m3", floor.flops),), aiv_ops=floor.vector_ops,
-        mte2_aic_bytes=floor.mte2_bytes, mte3_bytes=floor.mte3_bytes,
-        hbm_read_bytes=floor.hbm_bytes - floor.mte3_bytes, hbm_write_bytes=floor.mte3_bytes,
+        aic_flops=(("fp8_e4m3", total_flops),), aiv_ops=vec_total,
+        mte2_aic_bytes=mte2_total, mte3_bytes=mte3_total,
+        hbm_read_bytes=hbm_total - mte3_total, hbm_write_bytes=mte3_total,
     )
-    builder.ops[-1] = _indexer_contracts(
-        replace(floor, coverage="arch35_fp8_wave_block_indexer_program"), source=_ARCH35_SOURCE,
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    x_val = ssa.input("x", (tokens, heads, width), DTypeCode.FP8_E4M3, producer=NodeId(deps[0]) if deps else None)
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("indexer"), output_dtype=Slot.of(DTypeCode.FP8_E4M3),
+        extra_deps=tuple(NodeId(dep) for dep in deps), name=ARCH35_RECIPE,
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return _indexer_contracts_logical(
+        replace(node, data_deps=tuple(deps)), source=_ARCH35_SOURCE,
         native_kind=ARCH35_IMPLEMENTATION, tokens=tokens, heads=heads, width=width,
         plan=plan, views=views, scanned_rows=keys, dtype=DTypeCode.FP8_E4M3,
         scale_dtype=DTypeCode.FP32, weight_dtype=DTypeCode.FP32, work=resources,
         block_size=None, shared_prefix=shared,
     )
-    return result
 
 
-def declare(
-    builder: _IndexerBuilder, *, deps: Sequence[str], views: Sequence[RequestView], plan: LayerPlan,
+def _declare_logical(
+    *, arch: str, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    model: ModelSpec, deps: Sequence[str], views: Sequence[RequestView], plan: LayerPlan,
     quant: QuantSpec, parallel: ParallelSpec, block_size: int | None = None,
     prefix_cache_mode: str = "private",
-) -> str:
-    """Declare the supported complete boundary without inferring native owners.
-
-    ``block_size`` is the actual KV/index key block size from the runtime. The
-    host tiler requires a multiple of 16 in (0, 1024]; T14 must pass it through
-    the normal builder option when available. When absent, the domain is not
-    silently assumed: the ledger records that the runtime parameter was not
-    supplied.
-    """
+) -> LogicalOpNode:
+    """Emit complete quant_lightning_indexer_v2 boundary as a pure SSA ``LogicalOpNode``."""
+    if arch not in {"A2", "A3", "A5"} or (arch != "A5" and quant.index_dtype == ARCH35_INDEX_DTYPE):
+        raise ModelingError(f"quant_lightning_indexer_v2_arch_mismatch:{arch}:{quant.index_dtype}")
     if quant.index_dtype == ARCH35_INDEX_DTYPE:
-        return declare_arch35(builder, deps=deps, views=views, plan=plan,
-                              quant=quant, parallel=parallel,
-                              block_size=block_size, prefix_cache_mode=prefix_cache_mode)
+        return _declare_arch35_logical(
+            prefix=prefix, stage=stage, layer=layer, requests=requests, phase=phase, model=model,
+            deps=deps, views=views, plan=plan, quant=quant, parallel=parallel,
+            block_size=block_size, prefix_cache_mode=prefix_cache_mode,
+        )
     _check_domain(plan, quant, parallel, block_size)
     tokens = sum(view.q_len for view in views)
-    # Compressed-key counts follow each owned span (causal or noncausal).
-    # PCP chunks pass query_ranges; padding and cache allocation do not create index work.
     ratio = plan.compress_ratio
     noncausal = bool(plan.noncausal_attention if plan is not None else False)
     spans = tuple((view, start, end) for view in views for start, end in _owned_spans(view))
@@ -548,54 +583,67 @@ def declare(
     pairs, visible_rows, sentinel_fills, topk_comparisons = _span_metrics(
         span_geometry, ratio, plan.index_topk, noncausal=noncausal,
     )
-    # QueryNd2Nz, ProcessVec0 and WeightDmaCopy all execute under the same
-    # isFirstS2InnerLoop guard strictly for query rows with >= 1 visible compressed key.
     active_query_rows = visible_rows
     query_bytes = active_query_rows * heads * width
     key_bytes = pairs * width
     scale_weight_bytes = active_query_rows * heads * FP32_SCALE_WEIGHT_BYTES + pairs * 2
-    # Source Vec0 broadcasts (weight * query_scale) over the M=16 matrix
-    # axis once per active query owner on isFirstS2InnerLoop, and writes/reads
-    # that small operand through GM. Only the reduced FP32 score is materialized
-    # in GM per pair, not the 64-head INT32 QK result.
-    weight_workspace_bytes = active_query_rows * heads * HEAD_REDUCTION_CUBE_TILE_ROWS * 2
-    score_workspace_bytes = pairs * FP32_SCORE_BYTES
     output_bytes = tokens * plan.index_topk * (INDEX_ELEMENT_BYTES + FP32_SCORE_BYTES)
-    aic_read_bytes = query_bytes + key_bytes + weight_workspace_bytes
-    aiv_read_bytes = scale_weight_bytes + score_workspace_bytes
-    read_bytes = aic_read_bytes + aiv_read_bytes
-    mte3_write_bytes = weight_workspace_bytes + output_bytes
-    # ProcessQk loads query/key from L1 to L0A/L0B; ProcessWs loads the FP16
-    # score tensor (written to L1 by FixpSToL1) and broadcasted FP16 weights.
-    mte1_bytes = (aic_read_bytes + 2 * pairs * heads) if pairs else 0
-    reduction = QuantIndexerV2Reduction(
-        HEAD_REDUCTION_CUBE_TILE_ROWS, active_query_rows, QUANT_WEIGHT_OPS_PER_HEAD, topk_comparisons, sentinel_fills,
+    int8_flops = 2 * pairs * heads * width
+    reduction: Slot[QuantIndexerV2Reduction] = EMPTY_SLOT
+    if arch == "A5":
+        # The per-token INT8 mode sends QK from L0C to UB. Vec1 applies both
+        # descales, ReLU and head weighting/reduction. Only the ranking keys
+        # visit GM. Actual tiles, padding, reloads and L2 hits belong to the leaf.
+        source = _ARCH35_INT8_SOURCE
+        fixpipe = FP32_SCORE_BYTES * pairs * heads
+        score_bytes = pairs * INT8_RANKING_KEY_BYTES
+        vector: float = INT8_HEAD_VECTOR_OPS * pairs * heads + sentinel_fills
+        aic_read_bytes = query_bytes + key_bytes
+        aiv_read_bytes = scale_weight_bytes + score_bytes
+        resources = ResourceWorkTerms(
+            aic_flops=(("int8", int8_flops),), aiv_ops=vector, fixpipe_bytes=fixpipe,
+            mte1_bytes=aic_read_bytes, mte2_aic_bytes=aic_read_bytes, mte2_aiv_bytes=aiv_read_bytes,
+            mte3_bytes=output_bytes + score_bytes, hbm_read_bytes=aic_read_bytes + aiv_read_bytes,
+            hbm_write_bytes=output_bytes + score_bytes,
+        )
+    else:
+        source = SOURCE
+        weight_workspace_bytes = active_query_rows * heads * HEAD_REDUCTION_CUBE_TILE_ROWS * 2
+        score_workspace_bytes = pairs * FP32_SCORE_BYTES
+        aic_read_bytes = query_bytes + key_bytes + weight_workspace_bytes
+        aiv_read_bytes = scale_weight_bytes + score_workspace_bytes
+        mte3_write_bytes = weight_workspace_bytes + output_bytes
+        mte1_bytes = (aic_read_bytes + 2 * pairs * heads) if pairs else 0
+        reduction = Slot.of(QuantIndexerV2Reduction(
+            HEAD_REDUCTION_CUBE_TILE_ROWS, active_query_rows, QUANT_WEIGHT_OPS_PER_HEAD,
+            topk_comparisons, sentinel_fills,
+        ))
+        reduce_flops, vector = reduction.value.arithmetic(pairs, heads)
+        fixpipe = 2 * pairs * heads + FP32_SCORE_BYTES * pairs
+        resources = ResourceWorkTerms(
+            aic_flops=(("int8", int8_flops), ("fp16", reduce_flops)), aiv_ops=vector,
+            mte1_bytes=mte1_bytes, mte2_aic_bytes=aic_read_bytes, mte2_aiv_bytes=aiv_read_bytes,
+            mte3_bytes=mte3_write_bytes, fixpipe_bytes=fixpipe, hbm_read_bytes=aic_read_bytes + aiv_read_bytes,
+            hbm_write_bytes=mte3_write_bytes + score_workspace_bytes,
+        )
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    reduce_flops, vector = reduction.arithmetic(pairs, heads)
-    matrix = (DTypeFlops(DTypeCode.INT8, 2 * pairs * heads * width),
-              DTypeFlops(DTypeCode.FP16, reduce_flops))
-    fixpipe = 2 * pairs * heads + FP32_SCORE_BYTES * pairs
-    result = builder.work(
-        RECIPE, deps, (tokens, 1, plan.index_topk), flops=sum(item.flops for item in matrix),
-        vector=vector, read=read_bytes, write=mte3_write_bytes, family="indexer", dtype="int8",
+    x_val = ssa.input("x", (tokens, 1, plan.index_topk), DTypeCode.INT8, producer=NodeId(deps[0]) if deps else None)
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("indexer"), output_dtype=Slot.of(DTypeCode.INT8),
+        extra_deps=tuple(NodeId(dep) for dep in deps), name=RECIPE,
     )
-    # Reduced scores are written by Fixpipe directly to GM.
-    resources = ResourceWorkTerms(
-        aic_flops=(("int8", matrix[0].flops), ("fp16", matrix[1].flops)), aiv_ops=vector,
-        mte1_bytes=mte1_bytes, mte2_aic_bytes=aic_read_bytes, mte2_aiv_bytes=aiv_read_bytes,
-        mte3_bytes=mte3_write_bytes, fixpipe_bytes=fixpipe, hbm_read_bytes=read_bytes,
-        hbm_write_bytes=mte3_write_bytes + score_workspace_bytes,
+    (node,) = ssa.emit_logical_nodes()
+    bound = _indexer_contracts_logical(
+        replace(node, data_deps=tuple(deps)), source=source, native_kind="VllmAscendQuantLightningIndexerV2",
+        tokens=tokens, heads=heads, width=width, plan=plan, views=views, scanned_rows=pairs,
+        dtype=DTypeCode.INT8, scale_dtype=DTypeCode.FP16, weight_dtype=DTypeCode.FP16,
+        work=resources, block_size=block_size, shared_prefix=prefix_cache_mode == "shared",
+        reduction=reduction,
     )
-    op = replace(
-        builder.ops[-1], matrix_flops_typed=matrix, hbm_bytes=read_bytes + resources.hbm_write_bytes,
-        coverage="tiled_quantized_indexer_service_pipeline",
-    )
-    builder.ops[-1] = _indexer_contracts(
-        op, source=SOURCE, native_kind="VllmAscendQuantLightningIndexerV2", tokens=tokens,
-        heads=heads, width=width, plan=plan, views=views, scanned_rows=pairs, dtype=DTypeCode.INT8,
-        scale_dtype=DTypeCode.FP16, weight_dtype=DTypeCode.FP16, work=resources, block_size=block_size,
-        shared_prefix=prefix_cache_mode == "shared", reduction=Slot.of(reduction),
-    )
-    op = builder.ops[-1]
-    builder.ops[-1] = op.with_quant(replace(op.quant, fixpipe_bytes=Slot.of(fixpipe)))
-    return result
+    return replace(bound, quant=replace(bound.quant, fixpipe_bytes=Slot.of(fixpipe)))
+
+
+declare_arch35_logical = _declare_arch35_logical
+declare_logical = _declare_logical

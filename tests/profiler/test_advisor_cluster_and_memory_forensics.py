@@ -17,6 +17,7 @@ from mindie_agent.profiler import Event, SourceRef, Window
 from mindie_agent.profiler.analyze.accounting import account_window
 from mindie_agent.profiler.analyze.advisor_rules import (
     ADVISOR_SCHEMA,
+    evaluate_advisor_rules,
     scan_aicpu_fallbacks,
     scan_alignment_and_mte_contention,
     scan_fusible_operator_sequences,
@@ -261,6 +262,31 @@ def test_advisor_alignment_and_multi_stream_mte_contention():
     contention_types = {w["contention_type"] for w in res["mte_contention_windows"]}
     assert "sdma_compute_mte_contention" in contention_types
     assert "multi_stream_cube_vector_mte_contention" in contention_types
+
+
+def test_advisor_combined_scan_preserves_nested_overlap_order_and_half_open_edges():
+    def kernel(name: str, start: float, end: float, stream: str) -> Event:
+        return _make_event(
+            start, end, name, "MatMul", stream_id=stream, input_shapes='"16,256"',
+            pmu={"mte2_ratio": 0.82}, bound_family="cube",
+        )
+
+    events = [
+        kernel("touching", 10, 12, "4"), kernel("inner", 3, 5, "3"),
+        kernel("outer", 0, 10, "1"), kernel("middle", 1, 7, "2"),
+        kernel("same_stream", 7, 9, "1"),
+    ]
+    combined = evaluate_advisor_rules(events=events)
+    individual = scan_alignment_and_mte_contention(events=events)
+    result = combined["alignment_and_mte_contention"]
+    assert result["mte_contention_count"] == individual["mte_contention_count"] == 3
+    assert [(row["kernel_a"], row["kernel_b"], row["overlap_ms"]) for row in result["mte_contention_windows"]] == [
+        ("outer", "middle", 0.006), ("outer", "inner", 0.002), ("middle", "inner", 0.002),
+    ]
+    assert result["findings"] == individual["findings"]
+    assert combined["aicpu_and_cast_storms"] == scan_aicpu_fallbacks(events=events)
+    assert combined["host_sync_and_gc_freezes"] == scan_host_sync_and_gc_freezes(events=events)
+    assert combined["fusible_operator_sequences"] == scan_fusible_operator_sequences(events=events)
 
 
 def test_advisor_host_sync_and_gc_freezes():

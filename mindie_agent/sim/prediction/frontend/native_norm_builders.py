@@ -17,19 +17,23 @@ from math import ceil, prod
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.catalog.implementation_evidence import GAMMA_SOURCE as GAMMA_SOURCE
+from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import mx_quant_terms, vector_cast
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     NativeCallDeclaration,
     TensorGeometry,
 )
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration, PortByteCount
 from mindie_agent.sim.ir.op_semantics import (
+    NormPointwiseSemantics,
     ReductionOrderKind,
     ReductionTreeSpec,
     RoundingMode,
@@ -38,12 +42,14 @@ from mindie_agent.sim.ir.op_semantics import (
     VectorTermBinding,
 )
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec
-
-from .mx_quant_work import group32_lane_ops
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -60,11 +66,6 @@ QUANT_SOURCE = SourceRef(
     relative_path="vllm_ascend/compilation/passes/norm_quant_fusion_pass.py",
     source_sha256="e17b2cb3afeb45283885bf807022e7608b70400e153983f15f8967bd76cb0748",
 ).to_declaration("norm_quant_fusion")
-GAMMA_SOURCE = SourceRef(
-    repository="vllm-ascend", revision=_CALLER_REVISION,
-    relative_path="vllm_ascend/ops/layernorm.py",
-    source_sha256="3782d77a4d1a5493121ee51c676b455304ccfdcd1abccbe58b45f5d4ad861a1e",
-).to_declaration("gamma_shift")
 _GEMMA_NORM = cann_symbols.GemmaRmsNorm.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
 _GEMMA_NORM_SOURCE = SourceRef(
     repository="vllm-project/vllm-ascend",
@@ -81,33 +82,33 @@ _FP32_BYTES = 4
 
 
 _QUANT_INPUT_DTYPES = frozenset({"bf16", "fp16"})
-
-
-_NORM_OPS_PER_ELEMENT = (5, 6, 7)
-
-
-_GENERIC_QUANT_OPS_PER_ELEMENT = 4
-
-
-_GENERIC_QUANT_ROW_REDUCE_OPS = 2
+_RANK_2D = 2
 
 
 def uses_gemma_swigluoai_norm(model: ModelSpec, plan: LayerPlan) -> bool:
     """Recognize the unit-offset Gemma caller paired with SwiGLU-OAI."""
-    normalization = declared_field(model.catalog_facts, "normalization").value_or({})
-    return (
-        plan.ffn_activation == "swigluoai"
-        and isinstance(normalization, dict)
-        and normalization.get("norm_weight_offset") == 1.0
-        and normalization.get("norm_multiply_before_output_cast") is True
-    )
+    if plan.ffn_activation != "swigluoai":
+        return False
+    for key, value in reversed(model.catalog_facts):
+        if key == "normalization":
+            return (
+                isinstance(value, dict)
+                and "norm_weight_offset" in value
+                and value["norm_weight_offset"] == 1.0
+                and "norm_multiply_before_output_cast" in value
+                and value["norm_multiply_before_output_cast"] is True
+            )
+    return False
 
 
-def declare_gemma_rmsnorm(op: OpSpec, *, rows: int, width: int, gamma_dtype: str) -> OpSpec:
-    """Record the standalone Gemma caller signature for native ABI resolution."""
-    if op.dtype != gamma_dtype or op.dtype not in _QUANT_INPUT_DTYPES | {"fp32"}:
-        return op
-    dtype = Slot.of(DTypeCode(op.dtype))
+def declare_gemma_rmsnorm_logical(
+    node: LogicalOpNode, *, rows: int, width: int, gamma_dtype: str,
+) -> LogicalOpNode:
+    """Record the standalone Gemma caller signature on a pure SSA ``LogicalOpNode``."""
+    dt_str = node_primary_dtype(node).value
+    if dt_str != gamma_dtype or dt_str not in _QUANT_INPUT_DTYPES | {"fp32"}:
+        return node
+    dtype = Slot.of(DTypeCode(dt_str))
     shape = Slot.of((rows, width))
     call = NativeCallDeclaration(
         abi_id=Slot.of(cann_symbols.GemmaRmsNorm), source=Slot.of(_GEMMA_NORM_SOURCE),
@@ -121,15 +122,11 @@ def declare_gemma_rmsnorm(op: OpSpec, *, rows: int, width: int, gamma_dtype: str
             TensorGeometry(PortName("rstd"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of((rows, 1))),
         ),
     )
-    return op.with_execution(replace(op.execution, lowering=replace(
-        op.execution.lowering, native_implementation=Slot.of(call),
+    return replace(node, execution=replace(node.execution, lowering=replace(
+        node.execution.lowering, native_implementation=Slot.of(call),
         native_kind=Slot.of(SymbolName(_GEMMA_NORM)),
         rms_norm_source_class=Slot.of("GemmaRMSNorm"),
     )))
-
-
-def _with(returns: tuple[str, ...], name: str) -> tuple[str, ...]:
-    return returns if name in returns else (*returns, name)
 
 
 def rms_terms(
@@ -181,21 +178,6 @@ def _mx_layout(width: int, rows: int) -> tuple[int, int, tuple[int, ...]]:
     return groups, padded, (int(rows), padded // 2, 2)
 
 
-def _norm_vector_part(op: OpSpec, rows: int, width: int, *, quant_component: int) -> int | None:
-    """Known semantic norm work around a fused quantizer, or None.
-
-    The norm portion is left exactly as the producer declared; only the
-    quantizer phase is replaced by its source ledger. An unknown composition
-    is reported rather than silently rewritten.
-    """
-    elements = int(rows) * int(width)
-    for count in _NORM_OPS_PER_ELEMENT:
-        expected = count * elements
-        if op.vector_ops - quant_component == expected:
-            return expected
-    return None
-
-
 class _QuantContract(TypedDict):
     kind: str
     family: str
@@ -209,21 +191,20 @@ class _QuantContract(TypedDict):
     source: DeclarationSource
 
 
-def _quant_contract(
-    op: OpSpec, family: str, rows: int, width: int, *, dtype: str, bias: bool,
+def _quant_contract_logical(
+    fields: OpQuantContract, family: str, rows: int, width: int, *, dtype: str, bias: bool,
 ) -> _QuantContract:
     """Validate the selected quantizer ABI and return its materialization."""
     if dtype not in _QUANT_INPUT_DTYPES:
         raise ModelingError(
             f"ascend_native_norm_quant_input_dtype_unsupported:{family}:{dtype}")
-    fields = op.quant
     gamma = fields.norm_parameter_dtype
     gamma_dtype = gamma.value.value.strip().lower() if gamma.present else ""
     if gamma_dtype and gamma_dtype != dtype:
         raise ModelingError(
             f"ascend_native_norm_quant_gamma_dtype_mismatch:{family}:{dtype}:{gamma_dtype}")
     output = fields.output_format.text_or("")
-    if family == "add_rmsnorm_quant" and output == "int8":
+    if family in {"add_rmsnorm_quant", "rmsnorm_quant"} and output == "int8":
         if (fields.activation_group_size.value_or(0) != width
                 or fields.activation_scale_format.text_or("") != "fp32"
                 or fields.activation_scale_shape.value_or(()) != (rows,)
@@ -233,8 +214,9 @@ def _quant_contract(
         payload = rows * width
         scale = rows * _FP32_BYTES
         return {
-            "kind": "AddRmsNormDynamicQuant",
-            "family": "add_rmsnorm_quant",
+            "kind": ("AddRmsNormDynamicQuant" if family == "add_rmsnorm_quant"
+                     else "RmsNormDynamicQuant"),
+            "family": family,
             "quant_groups": 1,
             "quant_group_size": width,
             "payload_bytes": payload,
@@ -251,9 +233,6 @@ def _quant_contract(
         if bias:
             raise ModelingError(
                 "ascend_native_norm_mx_quant_beta_not_in_declared_abi")
-    elif family == "rmsnorm_quant" and output == "int8":
-        raise ModelingError(
-            "ascend_native_norm_plain_int8_quant_kernel_not_established")
     else:
         raise ModelingError("ascend_native_norm_quantization_domain_not_supported")
     if (fields.activation_group_size.value_or(0) != _MX_GROUP
@@ -279,53 +258,71 @@ def _quant_contract(
     }
 
 
-def _generic_norm_quant_work(rows: int, width: int, groups: int) -> int:
-    return _GENERIC_QUANT_OPS_PER_ELEMENT * rows * width + _GENERIC_QUANT_ROW_REDUCE_OPS * rows * groups
+def _norm_input_dtype(node: LogicalOpNode) -> str:
+    if node.quant.input_dtype.present:
+        return node.quant.input_dtype.value.value
+    if node.quant.input_format.present:
+        return node.quant.input_format.value
+    if node.logical_inputs:
+        return node.logical_inputs[0].dtype.value
+    return node_primary_dtype(node).value
 
 
-def _native_vector_work(
-    op: OpSpec, quant: _QuantContract | None, rows: int, width: int, extra_work: int,
-) -> tuple[float, OperandExecutionDeclaration]:
-    operands = op.execution.operands.value_or(OperandExecutionDeclaration())
-    if quant is None:
-        return op.vector_ops + extra_work, replace(
-            operands,
-            native_norm_extra_vector_ops=Slot.of(max(operands.native_norm_extra_vector_ops.value_or(0.0), extra_work)),
-        )
-    prior_norm = operands.native_norm_vector_ops
-    prior_quant = operands.native_norm_quant_vector_ops
-    prior_extra = operands.native_norm_extra_vector_ops.value_or(0.0)
-    if prior_norm.present and prior_quant.present and op.vector_ops == prior_norm.value + prior_quant.value + prior_extra:
-        return op.vector_ops + extra_work, operands
-    groups = quant["quant_groups"]
-    elements = rows * width
-    generic = _generic_norm_quant_work(rows, width, groups)
-    is_mx = quant["kind"].endswith("MxQuant")
-    component = generic
-    norm = _norm_vector_part(op, rows, width, quant_component=component)
-    if is_mx and norm is None:
-        component = elements
-        norm = _norm_vector_part(op, rows, width, quant_component=component)
-    if norm is None:
-        if is_mx:
-            raise ModelingError("ascend_native_norm_mx_quant_work_composition_unknown")
-        return op.vector_ops + extra_work, operands
-    quant_work = rows * group32_lane_ops(width, op.dtype) if is_mx else component
-    return norm + quant_work + extra_work, replace(
-        operands, native_norm_vector_ops=Slot.of(float(norm)), native_norm_quant_vector_ops=Slot.of(float(quant_work)),
-        native_norm_extra_vector_ops=Slot.of(float(extra_work)),
+def gamma_shift_logical(
+    node: LogicalOpNode, width: int, shift: float, dtype: str | None = None, *,
+    op_id: str | None = None,
+) -> LogicalOpNode:
+    """Emit the caller-side ``aclnnAdds(gamma, shift)`` launch as a pure SSA ``LogicalOpNode``."""
+    lowering = node.execution.lowering
+    code = dtype or _norm_input_dtype(node)
+    dt = DTypeCode(code)
+    ssa = LogicalGraphBuilder(
+        layer_idx=node.layer_idx, role=node.role, stage=node.stage, requests=node.requests,
+    )
+    x_val = ssa.input("x", (width,), dt)
+    ssa.native_vector(
+        ((PortName("x"), x_val),),
+        family=OpFamilyId("elementwise"),
+        output_dtype=Slot.of(dt),
+        output_layout=Slot.of(TensorLayout.contiguous((width,))),
+        name=op_id or (node.op_id + ".gamma_shift"),
+        stream=node.stream,
+    )
+    (gamma_node,) = ssa.emit_logical_nodes(stage=node.stage, requests=node.requests, phase=node.role)
+    num_fmt = Slot.of(op_enums.parse_numeric_format(code))
+    return replace(
+        gamma_node,
+        ports=EMPTY_OP_PORT_CONTRACT,
+        quant=OpQuantContract(input_format=num_fmt, output_format=num_fmt, weight_offset=Slot.of(shift)),
+        execution=OpExecutionContract(lowering=OpLoweringContract(
+            semantic_family=Slot.of(OpFamilyId("elementwise")),
+            native_source=Slot.of(GAMMA_SOURCE),
+            structure_block=lowering.structure_block,
+            structure_role=lowering.structure_role,
+        )),
     )
 
 
-def lower_op(
-    op: OpSpec, *, has_bias: bool | None = None, external_gamma_shift: bool = False,
-) -> tuple[OpSpec, ...]:
-    pointwise = op.execution.pointwise
-    lowering = op.execution.lowering
-    if (op.dtype not in {"bf16", "fp16", "fp32"} or len(op.local_shape) != 2
+def _with_output_spec(
+    outputs: tuple[TensorSpec, ...], name: str, shape: tuple[int, ...], dtype: DTypeCode, nbytes: int,
+) -> tuple[TensorSpec, ...]:
+    if any(spec.name == name for spec in outputs[1:]):
+        return outputs
+    return (*outputs, TensorSpec(name, shape, dtype, nbytes))
+
+
+def lower_op_logical(
+    node: LogicalOpNode, *, has_bias: bool | None = None, external_gamma_shift: bool = False,
+) -> tuple[LogicalOpNode, ...]:
+    """Bind an Ascend native norm declaration strictly on pure SSA ``LogicalOpNode``s."""
+    pointwise = node.execution.pointwise
+    lowering = node.execution.lowering
+    dtype_str = _norm_input_dtype(node)
+    shape = node_primary_shape(node)
+    if (dtype_str not in {"bf16", "fp16", "fp32"} or len(shape) != _RANK_2D
             or not pointwise.norm_has_weight.value_or(False)):
         raise ModelingError("ascend_native_norm_requires_weighted_row_norm")
-    rows, width = op.local_shape
+    rows, width = shape
     if rows < 1 or width < 1:
         raise ModelingError("ascend_native_norm_requires_positive_row_geometry")
     shift = pointwise.norm_weight_offset.value_or(0.0)
@@ -337,19 +334,19 @@ def lower_op(
     bias = bias_before if has_bias is None else has_bias
     if not isinstance(bias, bool) or (bias_before and not bias):
         raise ModelingError("ascend_native_norm_bias_cannot_remove_declared_affine")
-    qmeta = _quant_contract(op, op.family, rows, width, dtype=op.dtype, bias=bias) \
-        if op.family in {"rmsnorm_quant", "add_rmsnorm_quant"} else None
-    if qmeta is not None and "norm" in op.returns:
+    qmeta = _quant_contract_logical(node.quant, node.semantic_kind, rows, width, dtype=dtype_str, bias=bias) \
+        if node.semantic_kind in {"rmsnorm_quant", "add_rmsnorm_quant"} else None
+    existing_returns = tuple(spec.name for spec in node.logical_outputs[1:])
+    if qmeta is not None and "norm" in existing_returns:
         raise ModelingError(
-            f"ascend_native_norm_quant_materialized_norm_output_unsupported:{op.family}")
-    if qmeta is not None and "rstd" in op.returns:
+            f"ascend_native_norm_quant_materialized_norm_output_unsupported:{node.semantic_kind}")
+    if qmeta is not None and "rstd" in existing_returns:
         raise ModelingError(
-            f"ascend_native_norm_quant_materialized_rstd_output_unsupported:{op.family}")
+            f"ascend_native_norm_quant_materialized_rstd_output_unsupported:{node.semantic_kind}")
     declared_api = lowering.api.value if lowering.api.present else None
-    if op.family == "add_rmsnorm":
+    if node.semantic_kind == "add_rmsnorm":
         if declared_api is None:
-            gemma_caller = lowering.rms_norm_source_class.text_or("") == \
-                "AscendGemmaRMSNorm"
+            gemma_caller = lowering.rms_norm_source_class.text_or("") == "AscendGemmaRMSNorm"
             kind = "AddRmsNorm" if (gemma_caller or shift == 1.0) and not bias else "AddRmsNormBias"
         elif declared_api in {"AddRmsNorm", "AddRmsNormBias"}:
             kind = str(declared_api)
@@ -361,61 +358,42 @@ def lower_op(
         source = ADD_RMS_SOURCE if kind == "AddRmsNorm" else ADD_SOURCE
     elif qmeta is not None:
         if declared_api is not None:
-            raise ModelingError(
-                "ascend_native_norm_native_api_only_for_unquantized_add")
+            raise ModelingError("ascend_native_norm_native_api_only_for_unquantized_add")
         kind = qmeta["kind"]
         stats_bytes = 0
         source = qmeta["source"]
     else:
-        raise ModelingError(f"ascend_native_norm_family_unknown:{op.family}")
-    extra_read = width * dtype_bytes(op.dtype) if bias and not bias_before else 0
-    extra_work = rows * width if bias and not bias_before else 0
-    vector_ops, operands = _native_vector_work(op, qmeta, rows, width, extra_work)
-    read = op.mte2_bytes + extra_read
-    write = op.mte3_bytes + (stats_bytes if "rstd" not in op.returns else 0)
-    expected_store: float = (qmeta["payload_bytes"] + qmeta["scale_bytes"]
-                      if qmeta is not None else 0)
-    add_family = op.family == "add_rmsnorm" or (
+        raise ModelingError(f"ascend_native_norm_family_unknown:{node.semantic_kind}")
+    add_family = node.semantic_kind == "add_rmsnorm" or (
         qmeta is not None and qmeta["family"] == "add_rmsnorm_quant")
-    if add_family and qmeta is not None:
-        expected_store += rows * width * dtype_bytes(op.dtype)
-    if qmeta is not None and op.mte3_bytes + stats_bytes < expected_store:
-        raise ModelingError("ascend_native_norm_quant_store_below_declared_outputs")
-    normalized_bytes = (qmeta["payload_bytes"] if qmeta is not None
-                        else rows * width * dtype_bytes(op.dtype))
-    declared_residual = (rows * width * dtype_bytes(op.dtype)
-                         if add_family else 0)
-    # The producer's mte3 is the single store billing.  An empty return list is
-    # the ordinary semantic fused norm before its external outputs are named;
-    # only add the residual when that mte3 actually covers both stores.  A
-    # non-empty list without "residual" is an explicit absence (for example an
-    # O0 final norm): do not invent that output or a virtual byte.
-    residual_covered = (not add_family) or (
-        op.mte3_bytes >= declared_residual + normalized_bytes)
+    dt_code = DTypeCode(dtype_str)
+    row_bytes = round(rows * width * dtype_bytes(dtype_str))
+    normalized_bytes = qmeta["payload_bytes"] if qmeta is not None else row_bytes
+    declared_residual = row_bytes if add_family else 0
     residual_materialized = add_family and (
-        qmeta is not None or "residual" in op.returns
-        or (not op.returns and residual_covered))
-    residual_bytes = declared_residual if residual_materialized else 0
-    returns = op.returns
+        qmeta is not None or "residual" in existing_returns or not existing_returns
+    )
+    outputs = node.logical_outputs or (TensorSpec("output", (rows, width), dt_code, normalized_bytes),)
     if qmeta is None:
-        returns = _with(returns, "rstd")
+        outputs = _with_output_spec(outputs, "rstd", (rows, 1), DTypeCode.FP32, stats_bytes)
         if residual_materialized:
-            returns = _with(returns, "residual")
+            outputs = _with_output_spec(outputs, "residual", (rows, width), dt_code, declared_residual)
     else:
-        returns = _with(returns, "activation_scales")
+        scale_dt = DTypeCode.FP8_E8M0 if qmeta["scale_layout"] == "NCL" else DTypeCode.FP32
+        outputs = _with_output_spec(outputs, "activation_scales", qmeta["scale_shape"], scale_dt, qmeta["scale_bytes"])
         if add_family:
-            returns = _with(returns, "residual")
-
-    output = "payload" if qmeta is not None else "norm"
-    writes: tuple[PortByteCount, ...] = (PortByteCount(PortName(output), normalized_bytes),)
-    if residual_materialized and residual_covered:
-        writes += (PortByteCount(PortName("residual"), residual_bytes),)
+            outputs = _with_output_spec(outputs, "residual", (rows, width), dt_code, declared_residual)
+    output_port = "payload" if qmeta is not None else "norm"
+    writes: tuple[PortByteCount, ...] = (PortByteCount(PortName(output_port), normalized_bytes),)
+    if residual_materialized:
+        writes += (PortByteCount(PortName("residual"), declared_residual),)
     if stats_bytes:
         writes += (PortByteCount(PortName("rstd"), stats_bytes),)
     if qmeta is not None:
         writes += (PortByteCount(PortName("activation_scales"), qmeta["scale_bytes"]),)
+    operands = node.execution.operands.value_or(OperandExecutionDeclaration())
     execution = replace(
-        op.execution,
+        node.execution,
         pointwise=replace(pointwise, norm_has_bias=Slot.of(bias), norm_weight_offset=Slot.of(0.0)),
         operands=Slot.of(replace(operands, write_bytes=Slot.of(writes))),
         lowering=replace(
@@ -425,39 +403,33 @@ def lower_op(
             )),
         ),
     )
-    deps = op.deps
-    prefix: list[OpSpec] = []
+    deps = node.data_deps
+    prefix: list[LogicalOpNode] = []
     if shift:
-        gamma = vector_op(
-            op_id=op.op_id + ".gamma_shift", deps=(), stage=op.stage, layer=op.layer,
-            requests=op.requests, elements=width, ops_per_element=1, dtype=op.dtype,
-            family="elementwise", phase=op.phase, recipe="gemma_gamma_shift", shape=Slot.of((width,)),
-            read_bytes_override=Slot.of(width * dtype_bytes(op.dtype)),
-            write_bytes_override=Slot.of(width * dtype_bytes(op.dtype)),
-            quant_contract=replace(op.quant, weight_offset=Slot.of(shift)),
-            execution=OpExecutionContract(lowering=replace(
-                OpExecutionContract().lowering, native_source=Slot.of(GAMMA_SOURCE),
-                structure_block=lowering.structure_block, structure_role=lowering.structure_role,
-            )),
-        )
-        prefix.append(replace(gamma, stream=op.stream))
+        gamma = gamma_shift_logical(node, width, shift, dtype=dtype_str)
+        prefix.append(gamma)
         deps = (*deps, gamma.op_id)
-    selected = replace(
-        op, deps=deps, vector_ops=vector_ops,
-        mte2_bytes=read, mte3_bytes=write, hbm_bytes=read + write,
-        returns=returns, execution=execution,
+    selected_quant = (
+        replace(node.quant, source_dtype=Slot.of(dt_code))
+        if qmeta is not None and not node.quant.source_dtype.present
+        else node.quant
     )
+    semantics = node.semantics
+    if shift and semantics.present and isinstance(semantics.value, NormPointwiseSemantics):
+        semantics = Slot.of(replace(semantics.value, gamma_offset=0.0))
+    selected = replace(node, data_deps=deps, logical_outputs=outputs, quant=selected_quant, execution=execution,
+                       semantics=semantics)
     if kind == "RmsNormDynamicMxQuant" and qmeta is not None and width % (2 * _MX_GROUP) == 0:
         def port(name: str, layout: tuple[int, ...], code: DTypeCode) -> TensorPortContract:
             size = ceil(prod(layout) * dtype_bytes(code))
             return TensorPortContract(name, "ND", code, layout, layout, size, size)
 
-        gamma_code = op.quant.norm_parameter_dtype.value_or(op.quant.norm_weight_dtype.value_or(DTypeCode(op.dtype)))
+        gamma_code = node.quant.norm_parameter_dtype.value_or(node.quant.norm_weight_dtype.value_or(dt_code))
         vector = _rms_mx_semantics(
-            port("x", (rows, width), DTypeCode(op.dtype)), port("gamma", (width,), gamma_code),
+            port("x", (rows, width), dt_code), port("gamma", (width,), gamma_code),
             port("payload", (rows, width), DTypeCode.FP8_E4M3),
             port("activation_scales", qmeta["scale_shape"], DTypeCode.FP8_E8M0),
             pointwise.norm_eps.value_or(1e-6), _MX_GROUP,
         )
-        selected = selected.with_semantics(vector)
+        selected = replace(selected, semantics=Slot.of(vector))
     return (*prefix, selected)

@@ -34,14 +34,15 @@ from mindie_agent.sim.catalog.cache_components import _context_shard_blocks
 from mindie_agent.sim.catalog.cache_format import gqa_kv_formats
 from mindie_agent.sim.catalog.cache_pages import CachePageGroup
 from mindie_agent.sim.catalog.cache_pools import (
+    REGIME_SHARED_SLAB_PRIVATE_AUX,
     REGIME_UNIFORM_INDEPENDENT,
     HybridPoolReceipt,
     _ceil_div,
     _draft_is_dcp_sharded,
     _draft_row_bytes_int,
     evaluate_hybrid_pool_receipt,
+    resolve_pool_allocator_contract,
 )
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.context_parallel import (
     cp_interleave,
     dcp_indexer_sharded,
@@ -49,7 +50,7 @@ from mindie_agent.sim.catalog.context_parallel import (
     owned_positions,
 )
 from mindie_agent.sim.ir import CacheDtypeBinding
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.json_wire import wire_array, wire_mapping
 from mindie_agent.sim.schema.model import ModelSpec
@@ -187,14 +188,13 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         dspark = model.auxiliary.value.dspark
         if not dspark.present or dspark.value.attention_kind.strip().lower() != "mla":
             return None
-        fields = self.case.runtime.metadata
-        if (not entry_value(fields, "latent_moe_dspark_c8_mla").value_or(False)
-                or entry_value(fields, "raw_eager").value_or(False)):
+        rt = self.case.runtime
+        if (not rt.speculative_input.latent_moe_dspark_c8_mla
+                or rt.stack_context.raw_eager):
             return None
         arch = str(
             self.case.machine.arch_family
-            or entry_value(fields, "arch_family").value_or("")
-            or entry_value(fields, "device_arch").value_or("")
+            or rt.stack_context.target_arch
             or ""
         ).strip().lower()
         if arch == "a5":
@@ -464,24 +464,17 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         ))
 
     def _draft_context_cap(self, draft: DraftSpec) -> int:
-        from mindie_agent.sim.catalog.draft_spec import effective_draft_context_cap
-        return effective_draft_context_cap(draft, self.case.runtime.metadata)
+        candidates = (draft.max_position_embeddings, self.case.runtime.speculative_input.draft_max_model_len)
+        return min((cap for cap in candidates if cap > 0), default=0)
 
     def _resolve_draft_tp(self) -> int:
-        """Resolve draft tensor-parallel degree strictly from contract/runtime metadata."""
+        """Resolve draft tensor-parallel degree strictly from typed speculative input."""
         rt = self.case.runtime
-        fields = rt.metadata
-        contract = entry_value(fields, "speculative_contract").value_or(JsonNull.NULL)
-        spec_cfg = entry_value(fields, "speculative_config").value_or(JsonNull.NULL)
-        raw_values = (
-            contract.get("draft_tp") if isinstance(contract, dict) else None,
-            entry_value(fields, "draft_tp").value_or(JsonNull.NULL),
-            (spec_cfg.get("draft_tensor_parallel_size") or spec_cfg.get("draft_tp"))
-            if isinstance(spec_cfg, dict) else None,
-        )
-        for value in raw_values:
-            if not isinstance(value, bool) and (draft_tp := _wire_int(value)) > 0:
-                return draft_tp
+        spec_in = rt.speculative_input
+        if spec_in.speculative_contract.present and spec_in.speculative_contract.value.draft_tp > 0:
+            return spec_in.speculative_contract.value.draft_tp
+        if spec_in.speculative_draft_tensor_parallel_size > 0:
+            return spec_in.speculative_draft_tensor_parallel_size
         return max(1, int(rt.parallel.tp))
 
     def _draft_dcp_rank(self, rank: int, cp: int) -> int:
@@ -848,15 +841,44 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             if block_size_override is not None and int(block_size_override) > 0
             else cp_interleave(Slot.of(case.runtime))
         )
+        shard_qsa = False
+        qsa_parallel = p
+        qsa_rows = tokens
+        if p.pcp > 1 and not self.paired_sfa and not self.pages.groups and any(
+            lp.attention == "gqa" and lp.indexer for lp in model.layer_plans
+        ):
+            contract = resolve_pool_allocator_contract(
+                model, p,
+                block_size=Slot.of(block_size_override) if block_size_override is not None else EMPTY_SLOT,
+                runtime=Slot.of(case.runtime),
+                query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT,
+                phase=phase,
+            )
+            if contract.pool_regime == REGIME_SHARED_SLAB_PRIVATE_AUX and contract.context_shards > 1:
+                shard_qsa = True
+                qsa_parallel = ParallelSpec.from_mapping({
+                    **p.to_dict(), "cp": 1, "dcp": 1, "pcp": 1, "cp_plan": "none",
+                    "prefill_cp_plan": "none", "decode_cp_plan": "none",
+                })
+                cp_rank = 0 if rank is None else (
+                    ((int(rank) // max(1, int(p.tp))) % max(1, int(p.pcp))) * max(1, int(p.cp))
+                    + (int(rank) % max(1, int(p.cp)))
+                ) % contract.context_shards
+                qsa_rows = (
+                    owned_positions(0, tokens - 1, contract.context_shards, contract.normalized_block_size, cp_rank)
+                    if tokens > 0 else 0
+                )
         stages: list[_CacheStageParts] = [
             {"payload": 0.0, "scale": 0.0, "total": 0.0, "components": {}}
             for _ in range(p.pp)
         ]
         for layer in model.layer_plans:
+            qsa = shard_qsa and layer.attention == "gqa" and layer.indexer
             components = layer_cache_components(
-                model, layer, p, tokens, capacity_padded=padded,
+                model, layer, qsa_parallel if qsa else p, qsa_rows if qsa else tokens, capacity_padded=padded,
                 interleave=interleave, block_size=Slot.of(block_size_override) if block_size_override is not None else EMPTY_SLOT,
-                rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT,
+                rank=EMPTY_SLOT if qsa else (Slot.of(rank) if rank is not None else EMPTY_SLOT),
+                owner_spans=EMPTY_SLOT if qsa else (Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT),
                 runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
             )
             covered = self.pages.covered.get(layer.index, ()) if skip_covered else ()

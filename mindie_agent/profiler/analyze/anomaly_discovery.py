@@ -38,11 +38,12 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from . import accounting
-from .scene_detector import StepSample, SteadyWindow, coerce_step_sample
+from .scene_detector import SteadyWindow, StepSample, coerce_step_sample
 from .wait_provenance import WaitOverlapIndex, event_error, event_scope, overlap_scope, valid_events
 
 AI_CPU = "aicpu"
@@ -448,7 +449,20 @@ def assess_aicpu_exposure(
         if not core_intervals:
             limitations.append(f"missing_ai_core_events:step={step},rank={rank}")
             continue
-        masked = sum(intersection_ms(interval, core_intervals) for interval in merged_aicpu) * 1000.0
+        # Walk the two interval unions once per scope. A single core span can
+        # overlap multiple disjoint AICPU tasks, and vice versa.
+        merged_core = merge_intervals(core_intervals)
+        masked = 0.0
+        cursor = 0
+        for start, end in merged_aicpu:
+            while cursor < len(merged_core) and merged_core[cursor][1] <= start:
+                cursor += 1
+            while cursor < len(merged_core) and merged_core[cursor][0] < end:
+                left, right = merged_core[cursor]
+                masked += min(end, right) - max(start, left)
+                if right > end:
+                    break
+                cursor += 1
         masked = min(masked, duration_us)
         total_us += duration_us
         masked_us += masked

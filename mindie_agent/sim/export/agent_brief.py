@@ -19,6 +19,7 @@ from typing import Literal, TypeAlias
 
 from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.sim.catalog.npu_checkpoints import normalize_hw_family, resolve_default_checkpoint
+from mindie_agent.sim.ir.modeling_contracts import ModelingReport
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
@@ -39,6 +40,7 @@ from mindie_agent.sim.schema.report import (
 )
 
 from .action_plan import ComparisonPlan
+from .modeling import MODEL_SCHEMA, modeling_payload
 from .public_view import (
     AGENT_BRIEF_V2_SCHEMA,
     BRIEF_CI_LIMIT,
@@ -47,11 +49,11 @@ from .public_view import (
     ExportContractError,
     deployment_label,
     project_agent_brief_mapping,
-    project_codesign_opportunities,
     project_delivery,
     project_delivery_comparison,
     project_dual_track_bounds,
     project_export_surface,
+    require_modeling_source,
     require_step_kpis,
 )
 
@@ -171,10 +173,10 @@ def build_agent_brief_v2(
     lang: Literal["en", "zh"] = "en",
 ) -> _PlainBrief:
     """Build the v2 mandatory core from the finalized evaluation or diagnostic."""
-    return _compact_agent_brief_to_budget(_project_public_brief(_build_raw_brief(
+    return _finish_brief(bundle, _build_raw_brief(
         bundle, run_id=run_id, data_manifest_sha256=data_manifest_sha256, generated_files=generated_files,
         script_audit=script_audit, comparison_plan=comparison_plan, lang=lang,
-    )))
+    ))
 
 
 def _build_raw_brief(
@@ -264,11 +266,6 @@ def _build_raw_brief(
             raw["dual_track_bounds"] = bounds
         if script_audit is not None:
             raw["script_audit"] = script_audit
-        if surface.co_design_opportunities:
-            opportunities: list[_PlainBrief] = project_codesign_opportunities(surface.co_design_opportunities)
-            raw["codesign_opportunities"] = opportunities
-        if surface.tiered_optimization_ladder.present:
-            raw["tiered_optimization_ladder"] = surface.tiered_optimization_ladder.value
         if comparison_plan is not None:
             raw["kernel_actions"] = [
                 {**_brief_record(plain_json_value(project_json(item))), "kernel": item.target_kernel}
@@ -303,11 +300,47 @@ def build_agent_brief(
             "before_origin_sha256": before.origin_receipt_sha256, "after_origin_sha256": after.origin_receipt_sha256,
             **delivery_comparison,
         }
-    return _compact_agent_brief_to_budget(_project_public_brief(brief))
+    return _finish_brief(after_bundle or before_bundle, brief)
+
+
+def _finish_brief(bundle: ExportBundle, brief: Mapping[str, _BriefValue]) -> _PlainBrief:
+    projected = _project_public_brief(brief)
+    if bundle.infeasible_receipt.present or not bundle.modeling_report.present:
+        return _compact_agent_brief_to_budget(projected)
+    report = bundle.modeling_report.value
+    require_modeling_source(bundle)
+    # The existing plugin consumes these three keys. Keep all estimates
+    # tied to a ranked replay and trim only the opportunity prefix.
+    for limit in range(3, -1, -1):
+        wire = modeling_payload(report, opportunity_limit=limit)
+        for key in ("tiered_optimization_ladder", "codesign_opportunities", "kernel_actions"):
+            projected[key] = plain_json_value(wire[key])
+        projected["modeling"] = {
+            "t_sim_ns": report.t_sim_ns, "l_hw_global_ns": report.bounds.l_hw_global_ns,
+            "physical_plan_sha256": report.physical_plan_sha256, "origin_receipt_sha256": report.origin_receipt_sha256,
+            "primitive_table_sha256": report.primitive_table_sha256,
+            "fusion_candidates": report.fusion_candidates, "optimization_candidates": report.optimization_candidates,
+            "l_arch_practical_ns": report.bounds.l_arch_practical_ns,
+            "fusion_evaluated": report.fusion_evaluated, "optimization_evaluated": report.optimization_evaluated,
+            "opportunity_count": plain_json_value(wire["opportunity_count"]),
+            "opportunities_truncated": plain_json_value(wire["opportunities_truncated"]),
+        }
+        if _brief_utf8_len(projected) <= BRIEF_WIRE_LIMIT:
+            break
+    return _compact_agent_brief_to_budget(projected)
+
+
+def build_modeling_agent_brief(report: ModelingReport) -> JsonObject:
+    """Keep conserved totals and counts even if a long kernel name exceeds the budget."""
+    for limit in range(3, -1, -1):
+        compact = modeling_payload(report, opportunity_limit=limit)
+        if _brief_utf8_len(compact) <= BRIEF_WIRE_LIMIT:
+            return compact
+    raise ExportContractError(_REQUIRED_FIELDS_EXCEED_BUDGET)
 
 
 def encode_agent_brief(brief: Mapping[str, _BriefValue]) -> bytes:
-    if brief.get("schema") != AGENT_BRIEF_V2_SCHEMA:
+    if brief.get("schema") not in (AGENT_BRIEF_V2_SCHEMA, MODEL_SCHEMA):
         raise ExportContractError("AGENT_BRIEF_SCHEMA_REQUIRED:mindie-sim.agent-brief/2")
     payload = _wire_bytes(brief)
     if len(payload) > BRIEF_WIRE_LIMIT:
@@ -383,7 +416,7 @@ def export_agent_brief(
         )
         atomic_write_bytes(Path(third), encode_agent_brief(brief))
         return brief
-    if not isinstance(second, (str, Path)):
+    if second is None or isinstance(second, ExportBundle):
         raise ValueError("export_agent_brief_requires_output_path")
     raw = _legacy_infeasible_brief(first)
     if lang is not None:
@@ -460,6 +493,7 @@ __all__ = [
     "AGENT_BRIEF_PRETTY_LIMIT_BYTES",
     "build_agent_brief",
     "build_agent_brief_v2",
+    "build_modeling_agent_brief",
     "encode_agent_brief",
     "export_agent_brief",
     "format_executive_digest_markdown",

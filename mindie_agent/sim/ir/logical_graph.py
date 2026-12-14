@@ -18,6 +18,7 @@ from typing import Literal, TypeAlias
 from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
+from .affine_legalize import BITS_PER_BYTE, is_dense_bits
 from .bindings import (
     DTypeCode,
     LayerQuantBinding,
@@ -27,15 +28,31 @@ from .bindings import (
     ValidatedDomainId,
     _cache_canonical_defaults,
     _require_dtype_code,
+    cached_canonical_sha256,
+    canonical_json_value,
     canonical_sha256,
 )
+from .cache_abi import KvPointwiseKind, dtype_bytes
 from .comm_group_algebra import CANONICAL_RANK_GRID_ORDER
 from .feature_plan import StepPhase
-from .leaf_linkage import SpeculativeMethod
+from .leaf_linkage import SpeculativeMethod, SpeculativeRole
+from .leaf_program import ResourceWorkTerms
 from .linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
+from .op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    EMPTY_OP_QUANT_CONTRACT,
+    EMPTY_OP_SHARDING_CONTRACT,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PhysicalCaptureDeclaration,
+)
 from .op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttributes
 from .op_enums import KernelFamily, PcpLanePolicy, QuantRole
-from .op_semantics import OpAlgebraicSemantics
+from .op_enums import StateObligationPlane as StateObligationPlane
+from .op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT, OpExecutionContract
+from .op_semantics import CollectiveSemantics, OpAlgebraicSemantics
+from .provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from .total_values import EMPTY_SLOT, Slot
 
 _SHA256_HEX_LENGTH = 64
@@ -228,9 +245,7 @@ class SpeculativeContract:
 
 
 LogicalRole = StepPhase | Literal["draft", "verify"]
-StateObligationPlane: TypeAlias = Literal[
-    "kv_k", "kv_v", "kv_latent", "dsa_index", "local_window_kv", "ssm", "conv", "offload_tier",
-]
+SourceBoundaryKind: TypeAlias = Literal["", "kernel", "call"]
 LogicalNodeKey: TypeAlias = tuple[int, str]
 # State effect fields are owner, native layer, plane, resident bytes, write bytes, and versions.
 LogicalStateEffect: TypeAlias = tuple[LogicalNodeKey, int, StateObligationPlane, int, int, int, int]
@@ -318,6 +333,8 @@ class SuperKernelRegionSpec:
 
 @dataclass(frozen=True, slots=True)
 class LogicalOpNode:
+    """Canonical SSA logical operator node with INV-SEMANTIC-FACTORIZATION."""
+
     op_id: str
     semantic_kind: KernelFamily
     layer_idx: int
@@ -334,6 +351,19 @@ class LogicalOpNode:
     is_component_exit: bool = False
     published_call_output_port: Slot[str] = EMPTY_SLOT
     logical_attrs: LogicalOpAttributes = EMPTY_LOGICAL_OP_ATTRIBUTES
+    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT
+    quant: OpQuantContract = EMPTY_OP_QUANT_CONTRACT
+    sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT
+    execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT
+    capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE
+    stage: int = 0
+    requests: tuple[str, ...] = ()
+    stream: str = ""
+    source_boundary: SourceBoundaryKind = ""
+    contraction_members: tuple[LogicalOpNode, ...] = ()
+    speculative_role: Slot[SpeculativeRole] = EMPTY_SLOT
+    kv_pointwise_kind: Slot[KvPointwiseKind] = EMPTY_SLOT
 
     @property
     def declares_component_exit(self) -> bool:
@@ -341,6 +371,40 @@ class LogicalOpNode:
 
     def publishes_call_output(self, port: str) -> bool:
         return self.published_call_output_port.present and self.published_call_output_port.value == port
+
+    def semantic_projection(self) -> JsonObject:
+        """Canonical causal fields for a logical node, omitting opaque provenance recursively."""
+        encode = canonical_json_value
+        return {
+            "control_deps": encode(self.control_deps),
+            "data_deps": encode(self.data_deps),
+            "layer_idx": encode(self.layer_idx),
+            "input_producers": encode(self.input_producers),
+            "native_layer_id": encode(self.native_layer_id),
+            "logical_inputs": encode(self.logical_inputs),
+            "logical_outputs": encode(self.logical_outputs),
+            "op_id": encode(self.op_id),
+            "quant_role": encode(self.quant_role),
+            "role": encode(self.role),
+            "semantic_kind": encode(self.semantic_kind),
+            "semantics": encode(self.semantics),
+            "source_bindings": encode(self.source_bindings),
+            "is_component_exit": encode(self.is_component_exit),
+            "published_call_output_port": encode(self.published_call_output_port),
+            "logical_attrs": encode(self.logical_attrs),
+            "ports": encode(self.ports),
+            "quant": encode(self.quant),
+            "sharding": encode(self.sharding),
+            "execution": encode(self.execution),
+            "capture": encode(self.capture),
+            "stage": encode(self.stage),
+            "requests": encode(self.requests),
+            "stream": encode(self.stream),
+            "source_boundary": encode(self.source_boundary),
+            "contraction_members": [member.semantic_projection() for member in self.contraction_members],
+            "speculative_role": encode(self.speculative_role),
+            "kv_pointwise_kind": encode(self.kv_pointwise_kind),
+        }
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -360,6 +424,19 @@ class LogicalOpNode:
             "is_component_exit": encode(self.is_component_exit),
             "published_call_output_port": encode(self.published_call_output_port),
             "logical_attrs": encode(self.logical_attrs),
+            "ports": encode(self.ports),
+            "quant": encode(self.quant),
+            "sharding": encode(self.sharding),
+            "execution": encode(self.execution),
+            "capture": encode(self.capture),
+            "provenance": encode(self.provenance),
+            "stage": encode(self.stage),
+            "requests": encode(self.requests),
+            "stream": encode(self.stream),
+            "source_boundary": encode(self.source_boundary),
+            "contraction_members": encode(self.contraction_members),
+            "speculative_role": encode(self.speculative_role),
+            "kv_pointwise_kind": encode(self.kv_pointwise_kind),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -367,7 +444,10 @@ class LogicalOpNode:
             wire(self.control_deps), wire(self.data_deps), wire(self.layer_idx), wire(self.input_producers), wire(self.native_layer_id),
             wire(self.logical_inputs), wire(self.logical_outputs), wire(self.op_id), wire(self.quant_role), wire(self.role),
             wire(self.semantic_kind), wire(self.semantics), wire(self.source_bindings), wire(self.is_component_exit),
-            wire(self.published_call_output_port), wire(self.logical_attrs),
+            wire(self.published_call_output_port), wire(self.logical_attrs), wire(self.ports), wire(self.quant),
+            wire(self.sharding), wire(self.execution), wire(self.capture), wire(self.provenance), wire(self.stage),
+            wire(self.requests), wire(self.stream), wire(self.source_boundary), wire(self.contraction_members),
+            wire(self.speculative_role), wire(self.kv_pointwise_kind),
         )
 
 
@@ -414,7 +494,7 @@ class LogicalModelGraph:
 
     @property
     def graph_payload_sha256(self) -> str:
-        return canonical_sha256(self)
+        return cached_canonical_sha256(self)
 
     @property
     def logical_graph_sha256(self) -> str:
@@ -450,3 +530,80 @@ class LogicalModelGraph:
 def logical_boundary_sha256(payload_sha256: str, roots: tuple[tuple[int, str], ...]) -> str:
     """Commit the graph payload and its root interface for independent replay."""
     return canonical_sha256((payload_sha256, roots))
+
+
+ZERO_KERNEL_VIEW_FAMILIES = frozenset({
+    "view", "reshape", "alias", "slice_view", "transpose_view",
+    "permute_view", "no_op", "noop", "metadata_only",
+})
+_NON_STRIDED_VIEW_FAMILIES = frozenset({"barrier", "view"})
+
+
+def _node_primary_shape(node: LogicalOpNode) -> tuple[int, ...]:
+    if node.logical_outputs and node.logical_outputs[0].shape:
+        return node.logical_outputs[0].shape
+    if node.ports.tensor_outputs and node.ports.tensor_outputs[0].shape.present:
+        return node.ports.tensor_outputs[0].shape.value
+    if node.ports.output_layout.present and node.ports.output_layout.value.shape.present:
+        return node.ports.output_layout.value.shape.value
+    return ()
+
+
+def _node_primary_dtype(node: LogicalOpNode) -> str:
+    if node.logical_outputs:
+        return node.logical_outputs[0].dtype.value
+    if node.ports.tensor_outputs and node.ports.tensor_outputs[0].dtype.present:
+        return node.ports.tensor_outputs[0].dtype.value.value
+    if node.logical_inputs:
+        return node.logical_inputs[0].dtype.value
+    return "bf16"
+
+
+def _resource_work_nonzero(work: ResourceWorkTerms) -> bool:
+    return (
+        any((work.aiv_ops, work.mte1_bytes, work.mte2_aic_bytes, work.mte2_aiv_bytes,
+             work.mte3_bytes, work.fixpipe_bytes, work.hbm_read_bytes, work.hbm_write_bytes,
+             work.l2_bytes, work.hccl_bytes, work.aicpu_ms))
+        or any(amount for _, amount in (*work.aic_flops, *work.aiv_ops_by_dtype))
+        or any(term.amount for term in work.extended)
+        or any(term.byte_count for term in work.fabric_work)
+    )
+
+
+def is_zero_kernel_view_node(node: LogicalOpNode) -> bool:
+    """True for dense zero-kernel views, aliases, and internal non-kernel stages (INV-AFFINE-BIT-LEGALIZATION)."""
+    family = node.semantic_kind
+    strided = (
+        node.logical_attrs.view.value_or(False) and family not in _NON_STRIDED_VIEW_FAMILIES
+        and not node.ports.alias_of.present and node.ports.materialization != Slot.of("view")
+    )
+    if strided or family in {"slice_view", "tensor_view"}:
+        if node.ports.materialized.value_or(False):
+            return False
+        declared = node.ports.source_layout if node.ports.source_layout.present else (
+            node.ports.output_layout if node.ports.alias_of.present else EMPTY_SLOT
+        )
+        if declared.present:
+            source, quant, fallback = declared.value, node.quant, _node_primary_dtype(node)
+            shape = source.shape.value_or(_node_primary_shape(node))
+            src_dt = quant.input_dtype.value.value if quant.input_dtype.present else quant.input_format.text_or(fallback)
+            dst_dt = quant.output_dtype.value.value if quant.output_dtype.present else quant.output_format.text_or(fallback)
+            if src_dt.casefold() != dst_dt.casefold():
+                return False
+            elem_bits = int(BITS_PER_BYTE * dtype_bytes(dst_dt))
+            aligned = source.offset * elem_bits % max(BITS_PER_BYTE, elem_bits) == 0
+            if source.strides or not shape:
+                return aligned and is_dense_bits(shape, tuple(stride * elem_bits for stride in source.strides), elem_bits)
+            return not strided and aligned
+        if strided:
+            return False
+    if family in ZERO_KERNEL_VIEW_FAMILIES or node.ports.alias_of.present or node.execution.lowering.launch_count.value_or(-1) == 0:
+        return True
+    if family != "tensor_view" or node.ports.materialized.value_or(False):
+        return False
+    if node.execution.lowering.resource_work.present and _resource_work_nonzero(node.execution.lowering.resource_work.value):
+        return False
+    has_collective = node.sharding.wire_bytes.value_or(0.0) > 0.0 or (
+        node.semantics.present and isinstance(node.semantics.value, CollectiveSemantics)
+    )
+    return not any((node.execution.memory.mte1_bytes.value_or(0.0), node.quant.fixpipe_bytes.value_or(0.0), has_collective))

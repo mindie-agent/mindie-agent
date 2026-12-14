@@ -352,6 +352,24 @@ def test_older_cann_uses_msprof_without_probing_native(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native CANN discovery requires Linux")
+def test_offline_export_resolves_toolkit_before_driver_stubs(tmp_path: Path) -> None:
+    install = discover_cann9(_create_synthetic_cann_tree(tmp_path / "cann"), host_machine="aarch64")
+    with pytest.raises(ProfilerUsageError, match="--cpu-only"):
+        build_cann_runtime_env(install, cpu_only=True)
+    devlib = install.arch_dir / "devlib"
+    devlib.mkdir()
+    (devlib / "libascend_hal.so").touch()
+    driver = tmp_path / "driver" / "lib64"
+    driver.mkdir(parents=True)
+    (driver / "libascend_hal.so").touch()
+    base = {"LD_LIBRARY_PATH": str(driver)}
+    offline = build_cann_runtime_env(install, base, cpu_only=True, driver_root=driver.parent)
+    libs = offline["LD_LIBRARY_PATH"].split(os.pathsep)
+    assert libs.index(str(install.arch_dir / "lib64")) < libs.index(str(devlib)) < libs.index(str(driver))
+    assert str(devlib) not in build_cann_runtime_env(install, base, driver_root=driver.parent)["LD_LIBRARY_PATH"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native CANN discovery requires Linux")
 def test_cann92_native_capability_requires_runtime_symbols(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

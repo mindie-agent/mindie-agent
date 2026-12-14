@@ -309,13 +309,13 @@ def test_in_repo_corpora_auto_discovered_zero_write_query(
     (
         ("vLLM-Ascend ACL 图整图和分段图如何选，图捕获分桶与内存池有什么关系？",
          "full-piecewise-bucket-and-mempool", 1),
-        ("vLLM-Ascend ACL 图捕获失效，重放失败怎么定位？", "capture-invalidation-triage", 4),
+        ("vLLM-Ascend ACL 图捕获失效，重放失败怎么定位？", "capture-invalidation-triage", 5),
         ("整图和分段图如何选，图捕获分桶与内存池有什么关系？", "full-piecewise-bucket-and-mempool", 1),
-        ("图捕获失效，重放失败怎么定位？", "capture-invalidation-triage", 4),
+        ("图捕获失效，重放失败怎么定位？", "capture-invalidation-triage", 5),
         ("图模式整图和分段图如何选？", "full-piecewise-bucket-and-mempool", 1),
-        ("静态图失效，重放失败怎么定位？", "capture-invalidation-triage", 4),
+        ("静态图失效，重放失败怎么定位？", "capture-invalidation-triage", 5),
         ("昇腾ACL图分桶与内存池配置", "full-piecewise-bucket-and-mempool", 1),
-        ("昇腾ACL图重放失败与失效定位", "capture-invalidation-triage", 4),
+        ("昇腾ACL图重放失败与失效定位", "capture-invalidation-triage", 5),
         ("vLLM-Ascend的ACL图分桶与内存池", "full-piecewise-bucket-and-mempool", 1),
     ),
 )

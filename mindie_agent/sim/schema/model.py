@@ -30,16 +30,16 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.feature_plan import ModelDomainKind
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import (
     ModelingError,
     _int,
     _mapping,
-    _metadata,
     _positive_float,
     _unknown,
 )
@@ -55,6 +55,9 @@ from mindie_agent.sim.schema.model_types import (
     EngramSpec,
     LayerPlan,
     LayerSequence,
+    ModelCachePolicy,
+    ModelCoverageReport,
+    ModelLoweringHints,
     QuantSpec,
     VisionSpec,
 )
@@ -175,6 +178,11 @@ _UNIFORM_EXPERT_ROUTING: tuple[()] = ()
 ACCOUNTING_SCOPES = frozenset({"text_backbone", "full_checkpoint"})
 
 
+_DEFAULT_MODEL_COVERAGE = ModelCoverageReport()
+_DEFAULT_MODEL_CACHE_POLICY = ModelCachePolicy()
+_DEFAULT_MODEL_LOWERING_HINTS = ModelLoweringHints()
+
+
 @dataclass(frozen=True, slots=True)
 class _ModelSpecFields:
     name: str
@@ -204,7 +212,6 @@ class _ModelSpecFields:
     layer_plans: LayerSequence[LayerPlan] = LayerSequence()
     state_bytes_per_request: float = 0.0
     catalog_facts: tuple[tuple[str, JsonValue], ...] = ()
-    metadata: tuple[tuple[str, JsonValue], ...] = ()
     quant: Slot[QuantSpec] = EMPTY_SLOT
     vision: Slot[VisionSpec] = EMPTY_SLOT
     engram: Slot[EngramSpec] = EMPTY_SLOT
@@ -214,6 +221,17 @@ class _ModelSpecFields:
     #: ``full_checkpoint`` scope requires exact tower/projector declarations.
     accounting_scope: str = "text_backbone"
     zero_expert_num: int = 0
+    checkpoint_repo_id: str = ""
+    source_model_type: str = ""
+    domain: ModelDomainKind = ""
+    use_cla: bool = False
+    language_model_only: bool = False
+    checkpoint_quant_declared: bool = False
+    max_position_embeddings: int = 0
+    mrope_section: Slot[tuple[int, ...]] = EMPTY_SLOT
+    coverage: ModelCoverageReport = field(default_factory=ModelCoverageReport)
+    cache_policy: ModelCachePolicy = field(default_factory=ModelCachePolicy)
+    lowering_hints: ModelLoweringHints = field(default_factory=ModelLoweringHints)
 
 
 @dataclass(frozen=True, slots=True, init=False, weakref_slot=True)
@@ -249,7 +267,6 @@ class ModelSpec(_ModelSpecFields):
         layer_plans: Iterable[LayerPlan] = LayerSequence(),
         state_bytes_per_request: float = 0.0,
         catalog_facts: tuple[tuple[str, JsonValue], ...] = (),
-        metadata: tuple[tuple[str, JsonValue], ...] = (),
         quant: Slot[QuantSpec] = EMPTY_SLOT,
         vision: Slot[VisionSpec] = EMPTY_SLOT,
         engram: Slot[EngramSpec] = EMPTY_SLOT,
@@ -257,8 +274,19 @@ class ModelSpec(_ModelSpecFields):
         body_layers: int = 0,
         accounting_scope: str = "text_backbone",
         zero_expert_num: int = 0,
+        checkpoint_repo_id: str = "",
+        source_model_type: str = "",
+        domain: ModelDomainKind = "",
+        use_cla: bool = False,
+        language_model_only: bool = False,
+        checkpoint_quant_declared: bool = False,
+        max_position_embeddings: int = 0,
+        mrope_section: Slot[tuple[int, ...]] = EMPTY_SLOT,
+        coverage: ModelCoverageReport = _DEFAULT_MODEL_COVERAGE,
+        cache_policy: ModelCachePolicy = _DEFAULT_MODEL_CACHE_POLICY,
+        lowering_hints: ModelLoweringHints = _DEFAULT_MODEL_LOWERING_HINTS,
     ) -> None:
-        scope = str(accounting_scope or "text_backbone")
+        scope = str(accounting_scope) if accounting_scope else "text_backbone"
         if scope not in ACCOUNTING_SCOPES:
             raise ModelingError(f"model_accounting_scope_unknown:{scope}")
         _ModelSpecFields.__init__(
@@ -290,7 +318,6 @@ class ModelSpec(_ModelSpecFields):
             layer_plans=LayerSequence.from_layers(layer_plans),
             state_bytes_per_request=state_bytes_per_request,
             catalog_facts=catalog_facts,
-            metadata=metadata,
             quant=quant,
             vision=vision,
             engram=engram,
@@ -298,14 +325,48 @@ class ModelSpec(_ModelSpecFields):
             body_layers=body_layers,
             accounting_scope=scope,
             zero_expert_num=zero_expert_num,
+            checkpoint_repo_id=checkpoint_repo_id,
+            source_model_type=source_model_type,
+            domain=domain,
+            use_cla=use_cla,
+            language_model_only=language_model_only,
+            checkpoint_quant_declared=checkpoint_quant_declared,
+            max_position_embeddings=max_position_embeddings,
+            mrope_section=mrope_section,
+            coverage=coverage,
+            cache_policy=cache_policy,
+            lowering_hints=lowering_hints,
         )
 
+    @property
+    def fact_normalization(self) -> str:
+        """Declared normalization kind from ``catalog_facts``."""
+        for key, value in reversed(self.catalog_facts):
+            if key == "normalization" and isinstance(value, str):
+                return value
+        return ""
 
     @property
-    def checkpoint_repo_id(self) -> str:
-        """The repository identifier declared in the model's source provenance."""
-        for key, value in reversed(self.metadata):
-            if key == "checkpoint_repo_id" and isinstance(value, str):
+    def fact_qk_norm_scope(self) -> str:
+        """Declared QK-norm scope from ``catalog_facts``."""
+        for key, value in reversed(self.catalog_facts):
+            if key == "qk_norm_scope" and isinstance(value, str):
+                return value
+        return ""
+
+    @property
+    def fact_need_fp32_gate(self) -> bool:
+        """Whether ``catalog_facts`` requires FP32 router gating."""
+        for key, value in reversed(self.catalog_facts):
+            if key == "need_fp32_gate" and isinstance(value, bool):
+                return value
+        return False
+
+    @property
+    def fact_model_type(self) -> str:
+        """Declared checkpoint ``model_type`` from ``catalog_facts``."""
+        for key, value in reversed(self.catalog_facts):
+            if key == "model_type" and isinstance(value, str):
                 return value
         return ""
 
@@ -354,8 +415,13 @@ class ModelSpec(_ModelSpecFields):
             "attention": encode(self.attention),
             "auxiliary": encode(self.auxiliary),
             "body_layers": encode(self.body_layers),
+            "cache_policy": encode(self.cache_policy),
             "catalog_facts": encode(self.catalog_facts),
+            "checkpoint_quant_declared": encode(self.checkpoint_quant_declared),
+            "checkpoint_repo_id": encode(self.checkpoint_repo_id),
             "compute_dtype": encode(self.compute_dtype),
+            "coverage": encode(self.coverage),
+            "domain": encode(self.domain),
             "engram": encode(self.engram),
             "expert_routing": encode(self.expert_routing),
             "expert_routing_source": encode(self.expert_routing_source),
@@ -364,11 +430,14 @@ class ModelSpec(_ModelSpecFields):
             "hidden_size": encode(self.hidden_size),
             "intermediate_size": encode(self.intermediate_size),
             "kv_dtype": encode(self.kv_dtype),
+            "language_model_only": encode(self.language_model_only),
             "layer_plans": encode(self.layer_plans.layers),
             "layers": encode(self.layers),
-            "metadata": encode(self.metadata),
+            "lowering_hints": encode(self.lowering_hints),
+            "max_position_embeddings": encode(self.max_position_embeddings),
             "mla": encode(self.mla),
             "moe_intermediate_size": encode(self.moe_intermediate_size),
+            "mrope_section": encode(self.mrope_section),
             "name": encode(self.name),
             "norm_eps": encode(self.norm_eps),
             "num_experts": encode(self.num_experts),
@@ -377,9 +446,11 @@ class ModelSpec(_ModelSpecFields):
             "num_shared_experts": encode(self.num_shared_experts),
             "quant": encode(self.quant),
             "quantization": encode(self.quantization),
+            "source_model_type": encode(self.source_model_type),
             "state_bytes_per_request": encode(self.state_bytes_per_request),
             "tie_word_embeddings": encode(self.tie_word_embeddings),
             "top_k": encode(self.top_k),
+            "use_cla": encode(self.use_cla),
             "vision": encode(self.vision),
             "vocab_size": encode(self.vocab_size),
             "weight_dtype": encode(self.weight_dtype),
@@ -392,7 +463,6 @@ class ModelSpec(_ModelSpecFields):
 
     def to_dict(self) -> JsonObject:
         data = self.canonical_fields(project_json)
-        data["metadata"] = {key: project_json(value) for key, value in self.metadata}
         data["catalog_facts"] = {key: project_json(value) for key, value in self.catalog_facts}
         return data
 
@@ -580,7 +650,6 @@ class RequestSpec(_RequestSpecFields):
 class _WorkloadSpecFields:
     requests: tuple[RequestSpec, ...]
     synthetic: bool = False
-    metadata: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -591,25 +660,16 @@ class WorkloadSpec(_WorkloadSpecFields):
         self,
         requests: tuple[RequestSpec, ...],
         synthetic: bool = False,
-        metadata: tuple[tuple[str, str], ...] = (),
         *,
         _pure_model: bool = False,
     ) -> None:
         requests = _sequence_snapshot(requests, "workload.requests_invalid")
-        original_pairs = _sequence_snapshot(metadata, "workload.metadata_invalid")
-        pairs: list[tuple[str, str]] = []
-        for pair in original_pairs:
-            entries = _sequence_snapshot(pair, "workload.metadata_invalid")
-            if len(entries) != 2 or any(not isinstance(item, str) for item in entries):
-                raise ModelingError("workload.metadata_invalid")
-            pairs.append((entries[0], entries[1]))
         _WorkloadSpecFields.__init__(
             self,
             requests=requests,
             synthetic=synthetic,
-            metadata=tuple(pairs),
         )
-        if not (_pure_model and not requests and not synthetic and not pairs):
+        if not (_pure_model and not requests and not synthetic):
             _validate_workload(self, RequestSpec)
 
 
@@ -640,12 +700,7 @@ class WorkloadSpec(_WorkloadSpecFields):
                 for i in range(count)
             )
             synthetic = bool(raw.get("synthetic", True))
-        provenance: list[tuple[str, str]] = []
-        for key, item in _metadata(raw):
-            if not isinstance(item, str):
-                raise ModelingError("workload.metadata_invalid")
-            provenance.append((key, item))
-        return cls(requests=requests, synthetic=synthetic, metadata=tuple(provenance))
+        return cls(requests=requests, synthetic=synthetic)
 
     def validate_model(self, model: ModelSpec, runtime: _WorkloadRuntime) -> None:
         for request in self.requests:
@@ -667,14 +722,12 @@ class WorkloadSpec(_WorkloadSpecFields):
             "requests": [request.to_dict() for request in self.requests],
             "num_requests": len(self.requests),
             "synthetic": self.synthetic,
-            "metadata": {key: value for key, value in self.metadata},
         }
 
     def wire_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "requests": encode(self.requests),
             "synthetic": encode(self.synthetic),
-            "metadata": encode(self.metadata),
         }
 
 def _lengths(value: JsonValue, count: int, reason: str, *, minimum: int = 1) -> list[int]:

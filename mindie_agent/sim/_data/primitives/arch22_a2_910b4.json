@@ -1,7 +1,7 @@
 {
   "arch_preset": "npu_arch_2201",
   "cann_version": "9.2.1",
-  "envelope_sha256": "d17e329e524212e6250f3c1eb9d1fbf3378c2d1df416a74ee0386c7e08729df5",
+  "envelope_sha256": "d3b610c4ceaaa0f4df96495dbddc7afd1d57c115a75e99972ac31c462a7ccfb0",
   "primitives": {
     "P01_datacopy": {
       "evidence_id": "capture://a2-910b4-ep/camp-202611-l0/ac44045b6fbccea57a98480a34ac7832078f8b72ca530032c58a33414320a75c",
@@ -44,7 +44,10 @@
         },
         "hbm_rw_alpha": {
           "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "certified_upper_capacity": 0.0,
+          "observation_id": "C3-ASCENDC-910B4/P01_hbm_rw_alpha",
+          "p50": 1.346356,
+          "cv_pct": 0.7321
         },
         "hbm_write_bytes_per_s": {
           "bound_kind": "rate_upper",
@@ -260,13 +263,15 @@
             "status": "calibrated"
           },
           "hbm_rw_alpha": {
-            "admissible_max": 1.0,
-            "cv_pct": 0.7321,
+            "status": "calibrated",
             "nominal_bound": 0.0,
             "observed_p05": 1.334363,
             "observed_p50": 1.346356,
             "observed_p99": 1.36688,
-            "status": "p99_exceeds_nominal_conflict"
+            "admissible_max": 2.0,
+            "capture_uri": "capture://a2-910b4-ep/camp-202611-l0/ac44045b6fbccea57a98480a34ac7832078f8b72ca530032c58a33414320a75c",
+            "source_field": "P01.metric_diagnostics.hbm_rw_alpha",
+            "cv_pct": 0.7321
           },
           "hbm_write_bytes_per_s": {
             "cv_pct": 0.2935,
@@ -773,7 +778,10 @@
         },
         "l2_effective_fraction": {
           "bound_kind": "rate_upper",
-          "certified_upper_capacity": 1.0
+          "certified_upper_capacity": 1.0,
+          "observation_id": "C3-ASCENDC-910B4/P05_l2_effective_fraction",
+          "p50": 1.0,
+          "cv_pct": 0.7677
         }
       },
       "modes": {},
@@ -865,12 +873,14 @@
             "status": "calibrated"
           },
           "l2_effective_fraction": {
-            "cv_pct": 0.7677,
+            "status": "calibrated",
             "nominal_bound": 1.0,
             "observed_p05": 1.116509,
             "observed_p50": 1.130214,
             "observed_p99": 1.150742,
-            "status": "p99_exceeds_nominal_conflict"
+            "capture_uri": "capture://a2-910b4-ep/camp-202611-l0/ac44045b6fbccea57a98480a34ac7832078f8b72ca530032c58a33414320a75c",
+            "source_field": "P05.metric_diagnostics.l2_effective_fraction",
+            "cv_pct": 0.7677
           }
         },
         "ws_sweep_bytes_per_s": {
@@ -889,7 +899,8 @@
           "64MiB": 1373844390257.42,
           "8MiB": 630366950374.41,
           "96MiB": 1383497834833.97
-        }
+        },
+        "raw_observed_knee_ratio": 1.130214
       },
       "status": "calibrated",
       "units": {

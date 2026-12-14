@@ -45,7 +45,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -120,8 +120,8 @@ ABI_TARGETS: tuple[dict[str, Any], ...] = (
     {
         "key": "npu_quant_matmul",
         "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"),
+        # The builder passes this exact keyword. Grouped matmul uses a different spelling.
         "args": ("pertoken_scale",),
-        "arg_aliases": {"pertoken_scale": ("pertoken_scale", "per_token_scale")},
     },
     {"key": "npu_grouped_matmul", "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"), "args": ("per_token_scale", "group_list_type")},
     {"key": "npu_moe_init_routing_v2", "namespaces": (NPU_OPS_NAMESPACE, "torch_npu"), "args": ()},
@@ -234,17 +234,21 @@ def resolve_allowed_phy_ids(
     return parse_allowed_phy_ids(env.get(ALLOWED_PHY_IDS_ENV))
 
 
-def _platform_resolver() -> Any:
+def _runtime_resolver() -> tuple[str, Callable[[int], object]]:
+    """Use the bound runtime. An available mapping that fails is authoritative."""
+    from ._device_identity import cann_resolver
+
     try:
-        module = importlib.import_module("vllm_ascend.platform")
+        native = cann_resolver()
     except TimeoutError:
         raise
-    except Exception as exc:
-        _LOGGER.warning("Could not load the vLLM Ascend device resolver: %s", exc)
-        return None
-    platform_cls = getattr(module, "NPUPlatform", None)
-    resolver = getattr(platform_cls, "visible_device_id_to_physical_device_id", None)
-    return resolver if callable(resolver) else None
+    except (OSError, AttributeError) as exc:
+        _LOGGER.warning("CANN device ID API unavailable, checking the Ascend platform: %s", exc)
+    else:
+        return "aclrtGetPhyDevIdByUserDevId", native
+    module = importlib.import_module("vllm_ascend.platform")
+    resolver = module.NPUPlatform.visible_device_id_to_physical_device_id
+    return "vllm_ascend.NPUPlatform.visible_device_id_to_physical_device_id", resolver
 
 
 def _property_value(properties: Any, aliases: Sequence[str]) -> Any:
@@ -300,32 +304,28 @@ def device_properties(
 
 def resolve_physical_die(ordinal: int, *, resolver: Any = None) -> dict[str, Any]:
     """Resolve the physical die id of an already bound ordinal."""
-    source, physical = "unavailable", None
-    candidate = resolver if callable(resolver) else _platform_resolver()
-    if callable(candidate):
-        source = "vllm_ascend.NPUPlatform.visible_device_id_to_physical_device_id"
-        try:
-            resolved = candidate(ordinal)
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            return {
-                "schema": PHYSICAL_DIE_SCHEMA,
-                "ordinal": int(ordinal),
-                "physical_id": None,
-                "source": source,
-                "error": _bounded_text(exc),
-            }
-        if isinstance(resolved, int) and not isinstance(resolved, bool):
-            physical = resolved
-        elif isinstance(resolved, (list, tuple)) and len(resolved) == 1:
-            physical = int(resolved[0])
+    source = "unavailable"
+    physical: int | None = None
+    error: str | None = None
+    try:
+        if resolver is None:
+            source, resolver = _runtime_resolver()
+        else:
+            source = "caller"
+        resolved = resolver(ordinal)
+        if isinstance(resolved, bool) or not isinstance(resolved, int) or not 0 <= resolved <= MAX_DEVICE_ORDINAL:
+            raise ValueError("resolver did not return a valid physical device ID")
+        physical = resolved
+    except TimeoutError:
+        raise
+    except (AttributeError, ImportError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        error = _bounded_text(exc) or type(exc).__name__
     return {
         "schema": PHYSICAL_DIE_SCHEMA,
         "ordinal": int(ordinal),
         "physical_id": physical,
         "source": source,
-        "error": None,
+        "error": error,
     }
 
 
@@ -512,19 +512,6 @@ def measure_memory(
     }
 
 
-def _schema_arguments(schema: Any) -> tuple[str, ...]:
-    text = str(schema or "")
-    start, end = text.find("("), text.find(")", text.find("(") + 1)
-    if start < 0 or end < 0:
-        return ()
-    names: list[str] = []
-    for part in re.split(r",(?![^()]*\))", text[start + 1 : end]):
-        identifiers = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", part.split("=", 1)[0].strip())
-        if identifiers:
-            names.append(identifiers[-1])
-    return tuple(names)
-
-
 def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
     """Enumerate installed operator packets, overloads and schemas without inspect.signature."""
     entries: list[dict[str, Any]] = []
@@ -570,12 +557,18 @@ def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
                 break
             record["overloads"] = names
             arguments: list[str] = []
+            required = set(target["args"])
+            compatible_overload = False
             for name in names or ["default"]:
                 try:
                     schema = getattr(packet, name)._schema if names else getattr(packet, "_schema", None)
-                    if schema is None and not names:
+                    if schema is None:
+                        if names:
+                            raise ValueError(f"Missing dispatcher schema for overload {name}")
                         continue
-                    overload_arguments = _schema_arguments(schema)
+                    # Use the dispatcher declaration. Tensor(a!) and other
+                    # annotations contain parentheses inside the argument list.
+                    overload_arguments = tuple(arg.name for arg in schema.arguments)
                     schema_text = _bounded_text(schema)
                 except TimeoutError:
                     raise
@@ -585,6 +578,8 @@ def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
                                        "reason": _bounded_text(exc)})
                     continue
                 arguments.extend(overload_arguments)
+                if required.issubset(overload_arguments):
+                    compatible_overload = True
                 if len(record["schemas"]) < _MAX_OVERLOAD_SCHEMAS:
                     record["schemas"].append(schema_text)
                     record["overload_schemas"].append(
@@ -602,10 +597,10 @@ def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 abi_errors.append({"target": target["key"], "stage": "schema", "reason": _bounded_text(exc)})
                 break
-            if text_sig:
+            if not names and text_sig:
                 record["python_signature"] = _bounded_text(text_sig)
                 arguments.extend(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(text_sig)))
-            elif code_obj is not None:
+            elif not names and code_obj is not None:
                 varnames = tuple(getattr(code_obj, "co_varnames", ()))
                 arg_total = int(getattr(code_obj, "co_argcount", 0)) + int(
                     getattr(code_obj, "co_kwonlyargcount", 0)
@@ -613,14 +608,15 @@ def inspect_operator_schemas(namespaces: Mapping[str, Any]) -> dict[str, Any]:
                 arguments.extend(varnames[:arg_total])
             supported = set(arguments)
             record["arguments"] = sorted(supported)
-            arg_aliases: Mapping[str, tuple[str, ...]] = target.get("arg_aliases") or {}
-            record["argument_support"] = {
-                name: any(alias in supported for alias in arg_aliases.get(name, (name,)))
-                for name in target["args"]
-            }
-            record["missing_arguments"] = [
-                name for name in target["args"] if not record["argument_support"][name]
-            ]
+            record["argument_support"] = {name: name in supported for name in target["args"]}
+            record["missing_arguments"] = [name for name in target["args"] if name not in supported]
+            # The union describes discovery, but the builder makes one call.
+            if names and required and not compatible_overload and not record["missing_arguments"]:
+                abi_errors.append({
+                    "target": target["key"],
+                    "stage": "binding",
+                    "reason": "No single overload accepts " + ", ".join(target["args"]) + " together.",
+                })
             break
         entries.append(record)
     return {
@@ -883,11 +879,18 @@ def _canaries(
             return add(left, left).item()
 
         results.append(run_numeric_canary("vector_add_unit", run_vector_add, lambda: 2.0))
-    schema_failures = {entry["target"].split(".", 1)[0] for entry in operators["abi_errors"]}
+    schema_failures = {
+        entry["target"].split(".", 1)[0]: (
+            "incompatible_overloads" if entry.get("stage") == "binding" else "schema_query_failed"
+        )
+        for entry in operators["abi_errors"]
+    }
     for target in operators["targets"]:
         name = f"schema:{target['key']}"
         if target["key"] in schema_failures:
-            results.append({"name": name, "status": "failed", "reason": "schema_query_failed"})
+            results.append({"name": name, "status": "failed", "reason": schema_failures[target["key"]]})
+        elif target["available"] and target.get("missing_arguments"):
+            results.append({"name": name, "status": "failed", "reason": "required_arguments_missing"})
         elif target["available"]:
             results.append({"name": name, "status": "ok", "overload_count": len(target["overloads"])})
         else:

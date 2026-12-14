@@ -52,7 +52,7 @@ def test_hotmodels_norm_and_q_projection_launches(tmp_path):
         model = load_model(family)
         attention = next(plan for plan in model.layer_plans if plan.attention == "gqa")
         hidden = model.hidden_size
-        epsilon = dict(model.catalog_facts).get("norm_eps") or dict(model.metadata).get("norm_eps", 1e-6)
+        epsilon = model.norm_eps
         operands.append((
             torch.ones((32, hidden), dtype=torch.bfloat16, device=device),
             torch.ones(hidden, dtype=torch.bfloat16, device=device),

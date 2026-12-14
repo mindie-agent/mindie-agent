@@ -99,11 +99,11 @@ flowchart LR
   - **`ideal-target`**：遵守盘上量化精度边界的硬件可实现理想融合参考栈；
   - **`raw-eager`**：无算子融合、无图捕获的逐算子 Eager 基线栈。
 
-### 3.3 Track A 单一执行核心
+### 3.3 Track A 单一 SSA 执行核心与治理棘轮
 
-`prediction/frontend/` 中的前端构建器组装逻辑图（`LogicalModelGraph`）。`hub/lowering.py` 生成物理算子执行计划，`hub/abi_resolver.py` 解析 CANN ABI，`hub/leaf_registry.py` 将计划绑定到 L3 叶子算子实现。`prediction/operators/` 下的叶子包包含 51 个 Python 模块，其设计职责是根据类型化输入进行纯算子建模。`hub/evaluator.py` 将降阶后的叶子程序提交给 `prediction/runtime/engine.py` 中的离散事件引擎 `Engine`。
+`prediction/frontend/` 中的前端构建器通过 `prediction/ssa/assemble.py` 与 `prediction/ssa_builder.py` 直接构造纯 SSA 逻辑图（`LogicalModelGraph` / `LogicalOpNode`），全链路统一使用强类型 `DTypeCode` 精度枚举（`NumericFormat` / `ScaleFormat` / `WeightOffsetFormat` 全部收口至 `DTypeCode`，零裸 `Slot.of("<dtype>")`）。`hub/lowering/` 子包（13 个纯 SSA 模块，软上限 `<= 16`、零同级私有导入）生成物理算子执行计划，`hub/abi/` 子包（9 个模块，软上限 `<= 12`、零同级私有导入，由 `_data/abi/abi_schema_manifest.json` 纯声明式规格表驱动、零 `source_recipe` / `temp_legacy` / `legacy_tag` 并经 `hub/abi_resolver.py` 门面暴露）解析 CANN ABI，`hub/leaf_registry.py` 将计划绑定到 L3 叶子算子实现。`prediction/operators/` 下的叶子包包含 51 个 Python 模块，仅基于强类型输入执行纯物理建模；`hub/evaluator.py` 将降阶后的叶子程序提交给 `prediction/runtime/engine.py` 中的离散事件引擎 `Engine`。
 
-Wave 4B 退役了 Track B 算子外壳和三个旧注册表（`prediction/operators/registry.py`、`prediction/operators/diffusion/registry.py` 和 `prediction/physical_recipe_registry.py`），并将 `prediction/program/implementation_registry.py` 重构为 L4 前端绑定表 `prediction/frontend/software_bindings.py`。`prediction/execution/` 下的五个文件中，`runner.py`、`lazy_submit.py`、`lazy_dag.py` 和 `state.py` 已退役，`split_barrier.py` 已迁至 `prediction/runtime/split_barrier.py`。`AG015-B` 以 `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` 为叶子算子可达性校验的见证根。
+Campaign II-B 已完成单一 SSA 代数闭环，彻底物理删除遗留双轨算子外壳、过渡桥模块与 3 个不可达孤儿模块（`execution/capture_barriers.py`、`frontend/mx_quant_work.py`、`sharding/ffn_rules.py`）；Wave 4B 已退役 Track B 算子外壳与三个旧注册表，并将 `implementation_registry.py` 重构为 `prediction/frontend/software_bindings.py`。`AG015-B` 以 `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` 为叶子可达性见证根；永久零容忍棘轮 **`AG027`**（锁定单 SSA 闭环、`hub/{abi,lowering}/` 同级零私导与软模块上限、零 `source_recipe`/`temp_legacy` 及 `DTypeCode` 统一）与 **`AG026`**（Gate 2B 禁用无类型配置键值袋与旧声明读取助手）共同防止架构回潮。
 
 ---
 
@@ -156,11 +156,13 @@ Track A 求值器将降阶后的程序提交给 `mindie_agent/sim/prediction/run
 | **`pd_prefill`** | 纯 Prefill 实例池 | **禁止传入**（显式报错拦截） | **必填** | 仅评估首词延迟与吞吐边界，不伪造 Decode 指标 |
 | **`pd_decode`** | 纯 Decode 实例池 | **必填** | **禁止传入**（显式报错拦截） | 必须显式声明 `ReadyStateAssumption`（HBM 预置或 DRAM/SSD 池化恢复带宽） |
 
-### 6.2 四阶段优化瀑布、原始对偶物理下界（`L*`）与软硬协同建议
+### 6.2 从一次执行推导资源下界和可验证的优化机会
 
-- **四阶段三归属因果优化瀑布（`optimization/ladder.py`）**：在同一引擎上沿 `基线图 (Before) -> 配置调优图 (ops_config) -> 框架改写图 (framework_python) -> 算子精调图 (kernel_dev_tune)` 逐步归因每项改动的真实端到端收益，并在每次内存布局变化时重新计算 `ResidentMemoryReceipt` 摘要。
-- **独立理论物理下界证明（`rewrite/dual_cert.py` & `optimization/dual_bound.py`）**：严格基于 `PrimitiveTable` 计算算子级（`current_op`）与降维前全局级（`global_pre_lowering`）理论物理下界 `L*`（涵盖方向感知必选 HBM 扇区并集、主机 `HostStaging` 必选传输与不可避免的跨卡通信割集）。`DualTrackBoundSummary` 清晰拆分“当前仿真耗时与理论物理极限的差距”以及“融合/算子调优可回收的空间”。
-- **可执行软硬协同机会卡（`optimization/codesign.py`）**：自动识别超大子图融合（`MegaFusionBound`）、空间换时间策略（循环状态快照环、吸收态投影、激活重计算）与跨层卸载机会，生成面向 `TileLang / AscendC / Catlass` 算子研发的结构化优化建议。
+`evaluate_modeling` 用同一次 Engine 执行记录计算耗时、资源归因和下界。`ir/modeling_contracts.py` 中的报告绑定物理计划和执行回执的摘要，导出层直接读取该报告。
+
+- `modeling/bounds.py` 用各设备实际发出的工作量和可用资源求硬件下界，再纳入依赖关键路径。下界只对声明的工作与候选集合成立。L2 已命中的读取不计入必经 HBM 流量。
+- `modeling/linear_program.py` 逐项校验对偶证书和路径见证。任一候选若能绕过某项工作，该项就不能作为所有候选的必经开销。
+- 启用搜索后，候选方案在同一硬件和输入上重新执行。报告区分实际复测的耗时变化与尚未实现的理论空间。`evaluate_formula_kernel` 只给出显式张量和资源的服务时间下界。
 
 ---
 
@@ -223,7 +225,7 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
     {
       "id": "L0_SCHEMA",
       "layer": "L0",
-      "interface": "ir/stack_protocol.py declares stack hooks. ir/total_values.py owns total values. schema/json_wire.py and schema/overrides.py own JSON and overrides at ingress.",
+      "interface": "ir/stack_protocol.py declares stack hooks. ir/total_values.py owns total values. schema/json_wire.py and schema/overrides.py own JSON and overrides at ingress. ir/modeling_contracts.py defines the read-only execution and resource report.",
       "selectors": [
         "mindie_agent/sim/schema/**",
         "mindie_agent/sim/_data/certification/*.json",
@@ -273,24 +275,11 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
       ]
     },
     {
-      "id": "L3_TEMPLATES",
-      "layer": "L3",
-      "selectors": [
-        "mindie_agent/sim/templates/**"
-      ],
-      "allowed_edges": [
-        "L0_SCHEMA",
-        "L2_ENGINE_RUNTIME",
-        "L2_PROGRAM_SCHED"
-      ]
-    },
-    {
       "id": "L2_ENGINE_RUNTIME",
       "layer": "L2",
       "selectors": [
         "mindie_agent/sim/prediction/runtime/**",
         "mindie_agent/sim/prediction/engine_periodic/**",
-        "mindie_agent/sim/prediction/execution/capture_barriers.py",
         "mindie_agent/sim/prediction/engine.py",
         "mindie_agent/sim/prediction/graph.py",
         "mindie_agent/sim/prediction/network/exposed_breakdown.py",
@@ -303,7 +292,7 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
       "allowed_edges": [
         "L0_SCHEMA",
         "L2_PROGRAM_SCHED",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L3_OPERATORS_SHARDING"
       ]
     },
@@ -321,9 +310,11 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "mindie_agent/sim/prediction/streams.py",
         "mindie_agent/sim/prediction/tensors.py",
         "mindie_agent/sim/prediction/lowering.py",
+        "mindie_agent/sim/prediction/ssa/**",
         "mindie_agent/sim/prediction/ssa_builder.py",
         "mindie_agent/sim/prediction/structure_groups.py",
         "mindie_agent/sim/prediction/fusion_regions.py",
+        "mindie_agent/sim/prediction/superkernel_fusion.py",
         "mindie_agent/sim/prediction/ownership.py",
         "mindie_agent/sim/prediction/projections.py",
         "mindie_agent/sim/prediction/rewrite_mhc_rules.py",
@@ -383,7 +374,11 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
     {
       "id": "L3_OPERATORS_SHARDING",
       "layer": "L3",
-      "ep_transport": ["frontend/expert_parallelism.py", "frontend/expert_overlap.py", "frontend/moe_transport_builders.py"],
+      "ep_transport": [
+        "frontend/expert_parallelism.py",
+        "frontend/expert_overlap.py",
+        "frontend/moe_transport_builders.py"
+      ],
       "selectors": [
         "mindie_agent/sim/prediction/operators/**",
         "mindie_agent/sim/prediction/execution/__init__.py",
@@ -410,7 +405,6 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "mindie_agent/sim/prediction/fusion/pool.py",
         "mindie_agent/sim/prediction/sharding/__init__.py",
         "mindie_agent/sim/prediction/sharding/context_parallel.py",
-        "mindie_agent/sim/prediction/sharding/ffn_rules.py",
         "mindie_agent/sim/prediction/frontend/**",
         "mindie_agent/sim/prediction/disaggregated/**",
         "mindie_agent/sim/prediction/pd_connector/**",
@@ -440,12 +434,11 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
@@ -462,18 +455,17 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L2_HUB_RESOLVERS"
       ]
     },
     {
-      "id": "L5A_COMPOSE_REWRITE",
+      "id": "L5A_COMPOSE",
       "layer": "L5a",
       "selectors": [
         "mindie_agent/sim/compose/__init__.py",
         "mindie_agent/sim/compose/inputs.py",
         "mindie_agent/sim/compose/runtime.py",
-        "mindie_agent/sim/rewrite/**",
         "mindie_agent/sim/feature_mechanisms.py",
         "mindie_agent/sim/runtime_advisor.py",
         "mindie_agent/sim/sku_comparison.py",
@@ -485,21 +477,20 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L5B_OPT_SOLVE_EXPORT_CLI",
+        "L5B_MODELING_SOLVE_EXPORT_CLI",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
     },
     {
-      "id": "L5B_OPT_SOLVE_EXPORT_CLI",
+      "id": "L5B_MODELING_SOLVE_EXPORT_CLI",
       "layer": "L5b",
       "selectors": [
-        "mindie_agent/sim/optimization/**",
+        "mindie_agent/sim/modeling/**",
         "mindie_agent/sim/sweep/**",
         "mindie_agent/sim/solve.py",
         "mindie_agent/sim/reporting.py",
@@ -518,13 +509,12 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L1_WORKLOAD",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L5A_COMPOSE_REWRITE",
+        "L5A_COMPOSE",
         "L5_OBSERVATIONS_SSOT",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
@@ -554,8 +544,8 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
         "L3_OPERATORS_SHARDING",
-        "L5A_COMPOSE_REWRITE",
-        "L5B_OPT_SOLVE_EXPORT_CLI",
+        "L5A_COMPOSE",
+        "L5B_MODELING_SOLVE_EXPORT_CLI",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
@@ -565,6 +555,15 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
       "layer": "L2",
       "selectors": [
         "mindie_agent/sim/hub/__init__.py",
+        "mindie_agent/sim/hub/abi/__init__.py",
+        "mindie_agent/sim/hub/abi/port_projection.py",
+        "mindie_agent/sim/hub/abi/query_attention.py",
+        "mindie_agent/sim/hub/abi/query_indexer.py",
+        "mindie_agent/sim/hub/abi/resolver.py",
+        "mindie_agent/sim/hub/abi/rule_engine.py",
+        "mindie_agent/sim/hub/abi/signatures.py",
+        "mindie_agent/sim/hub/abi/spec_loader.py",
+        "mindie_agent/sim/hub/abi/types.py",
         "mindie_agent/sim/hub/abi_resolver.py",
         "mindie_agent/sim/hub/feature_resolver.py",
         "mindie_agent/sim/hub/hardware_env.py",
@@ -574,7 +573,7 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L5A_COMPOSE_REWRITE"
+        "L5A_COMPOSE"
       ]
     },
     {
@@ -584,7 +583,19 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "mindie_agent/sim/hub/evaluator.py",
         "mindie_agent/sim/hub/graph_rewrite.py",
         "mindie_agent/sim/hub/leaf_registry.py",
-        "mindie_agent/sim/hub/lowering.py",
+        "mindie_agent/sim/hub/lowering/__init__.py",
+        "mindie_agent/sim/hub/lowering/abi_ports.py",
+        "mindie_agent/sim/hub/lowering/abi_query.py",
+        "mindie_agent/sim/hub/lowering/compile.py",
+        "mindie_agent/sim/hub/lowering/contractions.py",
+        "mindie_agent/sim/hub/lowering/kernel_spec.py",
+        "mindie_agent/sim/hub/lowering/physical_inputs.py",
+        "mindie_agent/sim/hub/lowering/seal.py",
+        "mindie_agent/sim/hub/lowering/semantics.py",
+        "mindie_agent/sim/hub/lowering/specs_domain.py",
+        "mindie_agent/sim/hub/lowering/specs_matrix_attn.py",
+        "mindie_agent/sim/hub/lowering/types.py",
+        "mindie_agent/sim/hub/lowering/values.py",
         "mindie_agent/sim/hub/roofline.py",
         "mindie_agent/sim/hub/spine.py"
       ],
@@ -598,8 +609,8 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L5B_OPT_SOLVE_EXPORT_CLI",
-        "L5A_COMPOSE_REWRITE"
+        "L5B_MODELING_SOLVE_EXPORT_CLI",
+        "L5A_COMPOSE"
       ]
     }
   ]
@@ -611,15 +622,14 @@ Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执�
 
 ```mermaid
 flowchart TD
-    L0_SCHEMA["L0_SCHEMA (L0)\nir/** (incl. ir/graph_rewriter.py), schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3"]
+    L0_SCHEMA["L0_SCHEMA (L0)\nir/** (incl. ir/modeling_contracts.py, ir/graph_rewriter.py, unified DTypeCode NumericFormat/ScaleFormat/WeightOffsetFormat), schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3, AG027/AG026 Permanent Ratchets"]
 
     L1_WORKLOAD["L1_WORKLOAD (L1)\nworkload/**, _data/workloads/*.json\nJoint session profiles and bounded token-count dataset ingress"]
     L1_HW_PRIM_ABI["L1_HW_PRIM_ABI (L1)\nbackends/**, primitives/**, hardware_derivation.py,\n_data/abi/*.json, _data/primitives/*.json, _data/profiles/*.json\nAscend + Neutral Primitives ONLY (0 NVIDIA/CUDA), Single PrimitiveTable SSOT (AG019), OperatorAbiValidator,\nprimitives/loader.py:resolve_gather_cold_bw (sealed P01_datacopy gather_v2_cold_surface), ascend_channels.py physical ceiling preserved separate from service overrides"]
     L1_CATALOG["L1_CATALOG (L1)\ncatalog/**, _data/model_configs/*.json, _data/checkpoints/*.json, model_catalog.py\nStreaming CheckpointQuantMap, curated_checkpoints.json, CacheStateABI Delegate, engram.py explicit transfer-mode binding (UVA vs pinned HostStaging),\npaired_sfa.py manager-block minimum, kernel-page divisibility & physical kernel-page ID expansion"]
-    L3_TEMPLATES["L3_TEMPLATES (L3)\ntemplates/**\nFormulaKernelSpec, CATLASS/DSL Live+Static Periodic & Streaming Oracle, 216K/248K UB,\nCompact Row-Aligned Wave Repetition (fuse_region.py), dsl_catalog -> L0 commit_tokens_for_view (AG010)"]
 
-    L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, execution/capture_barriers.py, engine.py, graph.py + L2 metrics\nTrack A discrete-event Engine (Python and C11 ABI v2), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
-    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, ssa_builder.py\nStreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
+    L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, engine.py, graph.py + L2 metrics\nTrack A discrete-event Engine (Python and C11 ABI v2), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
+    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, ssa/assemble.py, ssa_builder.py\nSingle-SSA LogicalOpNode assembly (AG027), StreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
     L2_COLLECTIVES["L2_COLLECTIVES (L2)\nprediction/collectives/**, sharding/{local_tp,routing,sequence_parallel}.py\nPhysical Directional Ports (host_solo:dir:dR), RootComplexKey, Uncapped Issuance,\nExact shard packing once, (owner, round) clockwise/reverse ring chunks, explicit rank-shard hierarchical_2d & selected-rail lookup,\nSingle JSON-safe physical invocation receipt (ordered communicator ranks in groups & invocation_id; sorted participants for set ops only; deduplicated per-source TX/RX/switch demands preserving pair-only traffic; dual physical directional ceiling vs matched service rate, zero P18 link-capacity overwrite/cross-scope fallback/unproven 280 GB/s cut; single boundary-matched startup publisher; ledger total_wire_bytes)"]
     L2_CAPACITY_OFFLOAD["L2_CAPACITY_OFFLOAD (L2)\nprediction/{capacity,cache_path,cache_execution,offload}/**\nResidentMemoryReceipt (current/reclaimable/peak + allocation_digest), Full-Duplex H2D/D2H,\noffload/policy.py:resolve_sku_host_dma_rates calibrated service rate & provenance separate from 64 GB/s physical die & RootComplexKey cuts"]
 
@@ -627,23 +637,20 @@ flowchart TD
 
     L4_STACKS["L4_STACKS (L4 — Core Firewall)\nstacks/**, _data/stacks/*.json (incl. checkpoint_registry.py)\nRuntimeStackAdapter, registry.py bootstraps stack hooks, vllm_ascend/wire.py translates legacy fields, diffusion-native, ideal-target, raw-eager,\nSource ABI selection, CaptureBucketRule and StarsSubmitPolicy per occurrence or captured segment,\nvllm_ascend/{adapter,quant_policy}.py publishes backend index kernel page in per-layer CacheStateABI.kernel_block_size"]
 
-    L5A_COMPOSE_REWRITE["L5A_COMPOSE_REWRITE (L5a)\ncompose/{__init__,inputs,runtime}.py, rewrite/**, feature_mechanisms.py, custom_hardware.py\nProcess-Cache-Safe Compose (manager block divisibility + physical kernel-page ID expansion; compose/runtime.py unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config),\nPure Forward K2/K3 catalog_replay, Directional Interval-Union Compulsory HBM (rewrite/reload_bounds.py:compute_compulsory_hbm_cut),\nSingle Semantic-Origin Specialization DualCert (dual_cert.py: current_op + global_pre_lowering; HostStaging H2D + per-die/RootComplexKey compulsory cuts; route-specific global cuts only when unavoidable), Zero Reverse Pattern-Guessing (AG020),\nOne-way physical invocation receipt & clock-precision bound check (dual_cert.py, verify.py); ReshardAction semantic cut from one origin"]
-    L5B_OPT_SOLVE_EXPORT_CLI["L5B_OPT_SOLVE_EXPORT_CLI (L5b)\noptimization/**, sweep/**, solve.py, reporting.py, export/{models,bundle,operator_matrix,matrix_writer,ooxml,*.py}, cli/{matrix,*.py}, public/**, onboarding/**, spine.py\nNeutral Spine (zero dup transport serializer; unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config), DualTrackBoundSummary,\nPlaced Per-Die ResidentGrantEntry Workspaces (fusion_witness/ladder), One-Way abi_attribution & framework_solver <- L3 Native Port Projectors (AG020), AG018-Pure Export,\nspine.py, reporting.py & export/{models,bundle}.py consume evaluated transport receipt, directional compute_compulsory_hbm_cut (no MTE proration) & HostStaging H2D/RootComplexKey cuts (retiring 5-slot fabric-last zeroing); operator_matrix.py exports BUILDER_TO_CANONICAL_FAMILY_MAP & structured geometry/ABI builder routing (inference/MLA attention, lightning_indexer, legal kv_kernel_block_size vs allocator, 2D vocab_embedding; no hardcoded ring/range(gsize))"]
+    L5A_COMPOSE["L5A_COMPOSE (L5a)\ncompose/**, feature_mechanisms.py, custom_hardware.py\nCase composition, graph capture buckets and block geometry"]
+    L5B_MODELING_SOLVE_EXPORT_CLI["L5B_MODELING_SOLVE_EXPORT_CLI (L5b)\nmodeling/**, sweep/**, solve.py, reporting.py, export/**, cli/**, public/**, onboarding/**\nExecution evidence, resource bounds, candidate replays, SLA search and read-only reports"]
     L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)\nL5 observations/**, structure/**, calibration/**, reconciliation/** (incl. campaign_integrity.py), prediction/structure_*.py, study.py\nCANN 9.3 Profiler SSOT, Packaged mindie sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns},\ncampaign_reconcile.py sealed cache-alias resolution & CasePredictionReference binding (retiring replay_step_dag_us/L1-median step) consumed by verify_law5_silicon_bands.py with candidate-independent frozen M1/M2/M3b boundaries, cold L1 + same-Engine L2 + transitive Spine DAG check & witnessed ACTIVE=268/268 gate"]
 
-    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi_resolver.py resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
-    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering.py builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
+    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi/** (9 table-driven modules, soft cap <=12, zero private sibling imports, zero source_recipe/temp_legacy via AG027) resolves CANN ABIs via hub/abi_resolver.py.\nHardware, feature, and checkpoint quantization resolution"]
+    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering/** (13 pure-SSA modules, soft cap <=16, zero private sibling imports via AG027) builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
 
     subgraph RETIRED["Retired Shims & Legacy Modules (Excluded from AG015-A Runtime Graph)"]
-        W0_RET["Wave 4B retired the Track B operator shell and three legacy registries.\nprediction/program/implementation_registry.py became the L4 binding table prediction/frontend/software_bindings.py.\nFive prediction/execution/ files retired or moved. runner.py, lazy_submit.py, lazy_dag.py, and state.py retired. split_barrier.py moved to prediction/runtime/split_barrier.py."]
+        W0_RET["Campaign II-B retired legacy dual-track operator shells, SSA/port bridge shims, and orphans capture_barriers.py, mx_quant_work.py, ffn_rules.py (locked by AG027/AG026).\nWave 4B retired Track B shells, three legacy registries, and runner/lazy_submit/lazy_dag/state; implementation_registry.py became frontend/software_bindings.py and split_barrier.py moved to prediction/runtime/."]
     end
 
     L1_HW_PRIM_ABI --> L0_SCHEMA
     L1_CATALOG --> L0_SCHEMA
     L1_CATALOG --> L1_HW_PRIM_ABI
-    L3_TEMPLATES --> L0_SCHEMA
-    L3_TEMPLATES --> L2_ENGINE_RUNTIME
-    L3_TEMPLATES --> L2_PROGRAM_SCHED
 
     L2_ENGINE_RUNTIME --> L0_SCHEMA
     L2_ENGINE_RUNTIME --> L2_PROGRAM_SCHED
@@ -670,7 +677,6 @@ flowchart TD
     L3_OPERATORS_SHARDING --> L0_SCHEMA
     L3_OPERATORS_SHARDING --> L1_HW_PRIM_ABI
     L3_OPERATORS_SHARDING --> L1_CATALOG
-    L3_OPERATORS_SHARDING --> L3_TEMPLATES
     L3_OPERATORS_SHARDING --> L2_ENGINE_RUNTIME
     L3_OPERATORS_SHARDING --> L2_PROGRAM_SCHED
     L3_OPERATORS_SHARDING --> L2_COLLECTIVES
@@ -680,29 +686,27 @@ flowchart TD
     L4_STACKS --> L1_HW_PRIM_ABI
     L4_STACKS --> L1_CATALOG
 
-    L5A_COMPOSE_REWRITE --> L0_SCHEMA
-    L5A_COMPOSE_REWRITE --> L1_HW_PRIM_ABI
-    L5A_COMPOSE_REWRITE --> L1_CATALOG
-    L5A_COMPOSE_REWRITE --> L3_TEMPLATES
-    L5A_COMPOSE_REWRITE --> L2_ENGINE_RUNTIME
-    L5A_COMPOSE_REWRITE --> L2_PROGRAM_SCHED
-    L5A_COMPOSE_REWRITE --> L2_CAPACITY_OFFLOAD
-    L5A_COMPOSE_REWRITE --> L3_OPERATORS_SHARDING
-    L5A_COMPOSE_REWRITE --> L5B_OPT_SOLVE_EXPORT_CLI
+    L5A_COMPOSE --> L0_SCHEMA
+    L5A_COMPOSE --> L1_HW_PRIM_ABI
+    L5A_COMPOSE --> L1_CATALOG
+    L5A_COMPOSE --> L2_ENGINE_RUNTIME
+    L5A_COMPOSE --> L2_PROGRAM_SCHED
+    L5A_COMPOSE --> L2_CAPACITY_OFFLOAD
+    L5A_COMPOSE --> L3_OPERATORS_SHARDING
+    L5A_COMPOSE --> L5B_MODELING_SOLVE_EXPORT_CLI
 
     L1_WORKLOAD --> L0_SCHEMA
-    L5B_OPT_SOLVE_EXPORT_CLI --> L1_WORKLOAD
-    L5B_OPT_SOLVE_EXPORT_CLI --> L0_SCHEMA
-    L5B_OPT_SOLVE_EXPORT_CLI --> L1_HW_PRIM_ABI
-    L5B_OPT_SOLVE_EXPORT_CLI --> L1_CATALOG
-    L5B_OPT_SOLVE_EXPORT_CLI --> L3_TEMPLATES
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_ENGINE_RUNTIME
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_PROGRAM_SCHED
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_COLLECTIVES
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_CAPACITY_OFFLOAD
-    L5B_OPT_SOLVE_EXPORT_CLI --> L3_OPERATORS_SHARDING
-    L5B_OPT_SOLVE_EXPORT_CLI --> L5A_COMPOSE_REWRITE
-    L5B_OPT_SOLVE_EXPORT_CLI --> L5_OBSERVATIONS_SSOT
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L1_WORKLOAD
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L0_SCHEMA
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L1_HW_PRIM_ABI
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L1_CATALOG
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_ENGINE_RUNTIME
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_PROGRAM_SCHED
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_COLLECTIVES
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_CAPACITY_OFFLOAD
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L3_OPERATORS_SHARDING
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L5A_COMPOSE
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L5_OBSERVATIONS_SSOT
 
     L5_OBSERVATIONS_SSOT --> L0_SCHEMA
     L5_OBSERVATIONS_SSOT --> L1_HW_PRIM_ABI
@@ -711,16 +715,16 @@ flowchart TD
     L5_OBSERVATIONS_SSOT --> L2_PROGRAM_SCHED
     L5_OBSERVATIONS_SSOT --> L2_COLLECTIVES
     L5_OBSERVATIONS_SSOT --> L3_OPERATORS_SHARDING
-    L5_OBSERVATIONS_SSOT --> L5A_COMPOSE_REWRITE
-    L5_OBSERVATIONS_SSOT --> L5B_OPT_SOLVE_EXPORT_CLI
+    L5_OBSERVATIONS_SSOT --> L5A_COMPOSE
+    L5_OBSERVATIONS_SSOT --> L5B_MODELING_SOLVE_EXPORT_CLI
 
     W0_RET -. "physically removed" .-> L3_OPERATORS_SHARDING
 
     style RETIRED fill:#fff0f0,stroke:#c00,stroke-dasharray: 5 5
     style W0_RET fill:#ffe0e0,stroke:#c00,stroke-dasharray: 5 5
-    L5A_COMPOSE_REWRITE --> L2_HUB_RESOLVERS
-    L5B_OPT_SOLVE_EXPORT_CLI --> L2_HUB_RESOLVERS
-    L5B_OPT_SOLVE_EXPORT_CLI --> L4_HUB_SPINE
+    L5A_COMPOSE --> L2_HUB_RESOLVERS
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L2_HUB_RESOLVERS
+    L5B_MODELING_SOLVE_EXPORT_CLI --> L4_HUB_SPINE
     L5_OBSERVATIONS_SSOT --> L2_HUB_RESOLVERS
     L2_HUB_RESOLVERS --> L0_SCHEMA
     L2_HUB_RESOLVERS --> L1_HW_PRIM_ABI
@@ -736,17 +740,17 @@ flowchart TD
     L4_HUB_SPINE --> L3_OPERATORS_SHARDING
     L2_CAPACITY_OFFLOAD --> L3_OPERATORS_SHARDING
     L2_ENGINE_RUNTIME --> L3_OPERATORS_SHARDING
-    L2_ENGINE_RUNTIME --> L5A_COMPOSE_REWRITE
-    L2_HUB_RESOLVERS --> L5A_COMPOSE_REWRITE
+    L2_ENGINE_RUNTIME --> L5A_COMPOSE
+    L2_HUB_RESOLVERS --> L5A_COMPOSE
     L2_PROGRAM_SCHED --> L4_HUB_SPINE
     L3_OPERATORS_SHARDING --> L2_HUB_RESOLVERS
     L3_OPERATORS_SHARDING --> L4_HUB_SPINE
-    L3_OPERATORS_SHARDING --> L5A_COMPOSE_REWRITE
-    L4_HUB_SPINE --> L5A_COMPOSE_REWRITE
-    L4_HUB_SPINE --> L5B_OPT_SOLVE_EXPORT_CLI
+    L3_OPERATORS_SHARDING --> L5A_COMPOSE
+    L4_HUB_SPINE --> L5A_COMPOSE
+    L4_HUB_SPINE --> L5B_MODELING_SOLVE_EXPORT_CLI
     L4_STACKS --> L2_HUB_RESOLVERS
-    L4_STACKS --> L5A_COMPOSE_REWRITE
-    L5A_COMPOSE_REWRITE --> L4_HUB_SPINE
+    L4_STACKS --> L5A_COMPOSE
+    L5A_COMPOSE --> L4_HUB_SPINE
     L5_OBSERVATIONS_SSOT --> L4_HUB_SPINE
 ```
 

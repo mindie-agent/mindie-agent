@@ -37,6 +37,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from mindie_agent.contracts.matrix import UNIT_OFFSET_RMS_NORM_BINDING
+
 from .operators_attention_mla import ATTENTION_MLA_BUILDERS
 from .operators_common import (
     A5_ONLY_FP8_DTYPES,
@@ -287,7 +289,7 @@ def resolve_builder_strict(
     if fam == "add_rmsnorm":
         return ("add_rms_norm", "aclnnAddRmsNorm")
     if fam == "rmsnorm":
-        return ("gemma_rms_norm", "aclnnGemmaRmsNorm") if "gemma" in rec else ("rms_norm", "aclnnRmsNorm")
+        return UNIT_OFFSET_RMS_NORM_BINDING if "gemma" in rec else ("rms_norm", "aclnnRmsNorm")
     if fam == "layernorm":
         return ("layer_norm", "aclnnLayerNorm")
 

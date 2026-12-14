@@ -93,8 +93,6 @@ _MAX_SAFE_JS_INT: int = (1 << 53) - 1
 _MAX_WAIT_MS: int = 600_000
 _MCP_TEXT_BYTES: int = 32 * 1024
 _MAX_READ_CHARS: int = 500_000
-_KB_QUERY_MAX_BUDGET: int = 64_000
-_KB_EXPLAIN_MAX_BUDGET: int = 128_000
 _PINNED_REF_RE = re.compile(r"@([1-9]\d*)$")
 _NODE_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _WINDOWS_RESERVED_NODE_NAMES: frozenset[str] = frozenset(
@@ -581,29 +579,6 @@ def _validate_node_prefix(raw_prefix: Any) -> str | None:
 def _adapt_kb_query(args: Mapping[str, Any]) -> KbQueryOp:
     query = _nonempty_str(args.get("query"), field="query").strip()
     node_prefix = _validate_node_prefix(args.get("node_prefix"))
-    budget = args.get("token_budget")
-    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 256):
-        raise AdapterInputError(
-            "token_budget < 256",
-            error_code="invalid_argument",
-            input_repair=InputRepairHint(
-                field="token_budget",
-                problem="budget_too_small",
-                expected=f"256..{_KB_QUERY_MAX_BUDGET}",
-                suggestion="Use >=256.",
-            ),
-        )
-    if budget is not None and budget > _KB_QUERY_MAX_BUDGET:
-        raise AdapterInputError(
-            f"token_budget > {_KB_QUERY_MAX_BUDGET}",
-            error_code="invalid_argument",
-            input_repair=InputRepairHint(
-                field="token_budget",
-                problem="budget_too_large",
-                expected=f"256..{_KB_QUERY_MAX_BUDGET}",
-                suggestion=f"Use <={_KB_QUERY_MAX_BUDGET}.",
-            ),
-        )
     cond = args.get("conditions")
     return KbQueryOp(
         query=query,
@@ -613,7 +588,7 @@ def _adapt_kb_query(args: Mapping[str, Any]) -> KbQueryOp:
         mode=args.get("mode", "reuse"),
         navigation_only=validate_strict_bool(args.get("navigation_only"), field="navigation_only", default=True),
         known_refs=tuple(str(r) for r in (args.get("known_refs") or ())),
-        token_budget=budget,
+        token_budget=args.get("token_budget"),
     )
 
 
@@ -645,36 +620,13 @@ def _adapt_kb_explain(args: Mapping[str, Any]) -> KbExplainOp:
                         suggestion="Pin each ref with @<revision> (e.g. unit_id@1) for intent='reference'.",
                     ),
                 )
-    budget = args.get("token_budget")
-    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 256):
-        raise AdapterInputError(
-            "token_budget < 256",
-            error_code="invalid_argument",
-            input_repair=InputRepairHint(
-                field="token_budget",
-                problem="budget_too_small",
-                expected=f"256..{_KB_EXPLAIN_MAX_BUDGET}",
-                suggestion="Use >=256.",
-            ),
-        )
-    if budget is not None and budget > _KB_EXPLAIN_MAX_BUDGET:
-        raise AdapterInputError(
-            f"token_budget > {_KB_EXPLAIN_MAX_BUDGET}",
-            error_code="invalid_argument",
-            input_repair=InputRepairHint(
-                field="token_budget",
-                problem="budget_too_large",
-                expected=f"256..{_KB_EXPLAIN_MAX_BUDGET}",
-                suggestion=f"Use <={_KB_EXPLAIN_MAX_BUDGET}.",
-            ),
-        )
     cond = args.get("conditions")
     return KbExplainOp(
         refs=refs,
         conditions=dict(cond) if isinstance(cond, Mapping) else None,
         intent=intent,
         known_refs=tuple(str(r) for r in (args.get("known_refs") or ())),
-        token_budget=budget,
+        token_budget=args.get("token_budget"),
     )
 
 
@@ -982,8 +934,13 @@ def _compact_kb_body(op: KernelOp, result: KbResult) -> dict[str, Any]:
     payload = result.payload
     tail = {"effect_state": str(result.effect_state), **_receipt_fields(result), **_degraded_fields(result)}
     if isinstance(op, KbQueryOp) and op.navigation_only and op.token_budget is None:
-        cards_val = payload.get("cards")
-        raw_cards: list[Any] = cards_val if isinstance(cards_val, list) else []
+        # Exploration can return only promoted foundations. Reference-only
+        # matches must stay explicitly separate from applicable direct hits.
+        raw_cards: list[tuple[str, Mapping[str, Any]]] = []
+        for group in ("cards", "reference_cards", "foundation_cards"):
+            entries = payload.get(group)
+            if isinstance(entries, list):
+                raw_cards.extend((group, item) for item in entries if isinstance(item, Mapping))
         hits_val = payload.get("known_ref_hits")
         raw_hits: list[Any] = hits_val if isinstance(hits_val, list) else []
         total_cards = len(raw_cards) + int(payload.get("omitted_count") or 0)
@@ -991,38 +948,33 @@ def _compact_kb_body(op: KernelOp, result: KbResult) -> dict[str, Any]:
         if "schema" in payload:
             body["schema"] = payload["schema"]
         body["cards"] = []
-        kept_cards: list[dict[str, Any]] = []
-        for item in raw_cards:
-            if not isinstance(item, Mapping):
-                continue
-            ref = str(item.get("ref") or "")
-            uid = str(item.get("unit_id") or "")
+        kept_count = 0
+        for group, item in raw_cards:
+            card = {"ref": str(item.get("ref") or ""), "unit_id": str(item.get("unit_id") or "")}
             title = str(item.get("title") or "")
-            card: dict[str, Any] = {"ref": ref, "unit_id": uid}
-            if title:
-                with_title = {**card, "title": title}
-                probe_t = {**body, "cards": [*kept_cards, with_title], **tail}
-                if total_cards > len(kept_cards) + 1:
-                    probe_t["truncated"] = True
-                    probe_t["more"] = total_cards - len(kept_cards) - 1
-                if _json_len(probe_t) <= _KB_COMPACT_MAX_BYTES:
-                    kept_cards.append(with_title)
-                    continue
-            probe = {**body, "cards": [*kept_cards, card], **tail}
-            if total_cards > len(kept_cards) + 1:
-                probe["truncated"] = True
-                probe["more"] = total_cards - len(kept_cards) - 1
-            if _json_len(probe) <= _KB_COMPACT_MAX_BYTES or not kept_cards:
-                kept_cards.append(card)
+            options = [{**card, "title": title}, card] if title else [card]
+            if not kept_count:
+                options.append({"ref": card["ref"]})
+            for option in options:
+                kept = [*body.get(group, ()), option]
+                probe = {**body, group: kept, **tail}
+                more = total_cards - kept_count - 1
+                if more > 0 or result.truncated:
+                    probe["truncated"] = True
+                    if more > 0:
+                        probe["more"] = more
+                if _json_len(probe) <= _KB_COMPACT_MAX_BYTES:
+                    body[group] = kept
+                    kept_count += 1
+                    break
             else:
                 break
-        body["cards"] = kept_cards
-        more_cards = max(0, total_cards - len(kept_cards))
+        more_cards = max(0, total_cards - kept_count)
         if more_cards > 0 or result.truncated:
             body["truncated"] = True
             if more_cards > 0:
                 body["more"] = more_cards
-        if not kept_cards and raw_hits:
+        if not kept_count and raw_hits:
             kept_hits: list[str] = []
             for hit in raw_hits:
                 hit_s = str(hit)
@@ -1375,6 +1327,8 @@ class _BaseAdapter:
         escape = getattr(err, "native_escape_hint", None) or _NATIVE_ESCAPE_HINTS.get(
             canon_op, "Continue directly via native shell/ssh."
         )
+        if payload["error_code"] in {"no_default_target", "target_port_required"}:
+            escape = "Never guess a target."
         payload["native_escape_hint"] = str(escape)
         if effect_state is EffectState.UNKNOWN:
             reconcile = _RECONCILE_COMMANDS.get(canon_op, "Inspect remote target state via native ssh before retrying.")

@@ -56,6 +56,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
@@ -483,6 +484,15 @@ def normalize_plan(raw_plan: Mapping[str, Any]) -> dict[str, Any]:
                 for ck, cv in extra_comm.items():
                     node.setdefault(ck, cv)
                 case["nodes"] = [node]
+            counts = key["per_expert_token_counts"]
+            if key["bench_builder"] == "grouped_matmul" and counts is not None and len(case["nodes"]) == 1:
+                # Canonical counts must describe the actual distribution even when a node uses prefix sums.
+                node = case["nodes"][0]
+                mode = node.setdefault("group_list_type", 1)
+                expected = list(accumulate(counts)) if mode == 0 else counts
+                if (type(mode) is not int or mode not in (0, 1)
+                        or not isinstance(node["group_list"], (list, tuple)) or list(node["group_list"]) != expected):
+                    raise ProfilerUsageError("bench_effective_key_mismatch: group_list")
             normalized.append(case)
     else:
         plan_modes = list(clean.get("execution_modes") or ["eager"])

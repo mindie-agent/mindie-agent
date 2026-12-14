@@ -27,6 +27,7 @@ provenance:
   attribution: Adapted from CANNBot-Knowledge ops/ascendc/operators/aclnn/nn/quant,
     operators/direct/nn/quant, and apis/simd_api/adv_api/quantization documentation
   evidence_refs:
+  - https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/ops/ascendc/operators/aclnn/nn/quant/dynamic_mx_quant_950.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/ops/ascendc/operators/aclnn/nn/quant/dynamic_mx_quant_with_dual_axis_950.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/ops/ascendc/operators/aclnn/nn/quant/dynamic_dual_level_mx_quant_950.md
@@ -40,7 +41,7 @@ provenance:
 related:
 - unit-add-rmsnorm-dynamic-quant-rope-cache-and-grad-sop
 - unit-cannbot-dsl-matmul-and-catlass-gemm-epilogue-sop
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 status: active
 summary: Standard operating procedure for Ascend quantization and dequantization operators,
@@ -94,7 +95,8 @@ Apply this SOP when implementing, integrating, or debugging quantization and deq
 ### Step 2: Ascend 950 Microscaling (`MXFP8` / `MXFP4`) & Dual-Axis Quantization
 1. **32-Element Micro-Block `E8M0` Scale Derivation (`dynamic_mx_quant_950`)**:
    - Reshape the quantization axis into groups of 32 elements (`pad` tail with zeros if $D \bmod 32 \ne 0$).
-   - For each 32-element group, find the maximum biased exponent among the 32 elements, subtract the target format's maximum normal exponent ($E_{\max} = 8$ for `e4m3fn`, $15$ for `e5m2`, $1$ for `e2m1`), and store the shared exponent as an 8-bit `UE8M0` scale (or use hardware MX quantization instructions in `vf(mode="simd")` / SIMT `_asc_cvt_float2_to_fp8x2`).
+   - Check the selected scaling algorithm first. For OCP MX v1.0 §6.3 with finite positive block maximum magnitude `amax`, compute the unbiased scale exponent `e = floor(log2(amax)) - Emax`. When `e` is representable in E8M0, the scale is `2**e`, encoded as `e + 127`. Divide by the scale before rounding and saturating. Follow the operator contract for zero blocks, nonfinite inputs and out-of-range scales.
+   - OCP MX tables 2, 5 and 7 give `Emax` values of 8 for E4M3, 15 for E5M2 and 2 for E2M1. E2M1 has exponent bias 1 and a maximum magnitude of 6. For an E2M1 block with `amax = 6`, this rule gives scale 1 (byte 127). A scale of 2 would halve the values before rounding.
    - In `dynamic_dual_level_mx_quant_950`, combine a global/per-tensor FP32 scale with per-32-element `E8M0` micro-scales to preserve dynamic range for `MXFP4`.
 2. **Single-Pass Dual-Axis MX Quantization (`dynamic_mx_quant_with_dual_axis_950`)**:
    - Tile the 2D input $[M, K]$ into $32 \times 32$ tiles in UB.

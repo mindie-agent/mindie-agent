@@ -15,15 +15,15 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import AttentionTrafficPlan
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.prediction.prefix_reads import (
     CacheAccess,
-    apply_prefix_read_plan,
+    PrefixReadPlan,
     plan_prefix_reads,
 )
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.runtime_features import canonical_prefix_cache_key
 
 if TYPE_CHECKING:
@@ -34,21 +34,6 @@ if TYPE_CHECKING:
 RECIPE_NAME = "batch_prefix_attention"
 
 
-def select(op: OpSpec, runtime: Software | None) -> str | None:
-    """Return the registered recipe name for an eligible shared-KV scan."""
-    if (runtime.prefix_cache_mode if runtime is not None else "private") != "shared":
-        return None
-    if (runtime.prefix_read_mode if runtime is not None else "auto") == "per_sequence":
-        return None
-    attention = op.execution.attention
-    traffic = attention.attention_traffic_plan
-    if not (traffic.present and attention.cert_kv_hbm_read_bytes.present
-            and traffic.value.cache_read_bytes.present
-            and attention.cert_kv_hbm_read_bytes.value < traffic.value.cache_read_bytes.value):
-        return None
-    return RECIPE_NAME
-
-
 def _view_query_tokens(view: RequestView) -> int:
     ranges = view.query_ranges
     if ranges:
@@ -57,20 +42,45 @@ def _view_query_tokens(view: RequestView) -> int:
     return max(1, int(view.q_len or 1))
 
 
-def apply_attention_prefix_reads(
-    op: OpSpec, *, views: Sequence[RequestView], sweeps_by_view: Sequence[int],
+def _with_prefix_traffic_logical(
+    node: LogicalOpNode, external: float, core_reads: float,
+) -> LogicalOpNode:
+    attention = node.execution.attention
+    traffic = attention.attention_traffic_plan.value_or(AttentionTrafficPlan())
+    return replace(
+        node,
+        execution=replace(
+            node.execution,
+            attention=replace(
+                attention,
+                cert_kv_hbm_read_bytes=Slot.of(external),
+                attention_traffic_plan=Slot.of(replace(traffic, cache_read_bytes=Slot.of(core_reads))),
+            ),
+        ),
+    )
+
+
+def annotate_sparse_prefix_unknown_logical(
+    node: LogicalOpNode, runtime: Software | None,
+) -> LogicalOpNode:
+    """Record on a ``LogicalOpNode`` why dynamic sparse TopK skips key-read deduplication."""
+    if runtime is None or runtime.prefix_cache_mode != "shared":
+        return node
+    return replace(
+        node,
+        provenance=node.provenance.with_entry("prefix_read_reason", "sparse_selected_rows_unknown"),
+    )
+
+
+def _plan_attention_prefix_reads(
+    *, views: Sequence[RequestView], sweeps_by_view: Sequence[int],
     shared_sweeps_by_view: Sequence[int], row_bytes: float, layer_index: int,
-    runtime: Software | None, kernel_reuse: str = "tile", allow_recipe_rebind: bool = True,
-    kv_hbm_bytes: float | None = None,
-    kv_mte2_bytes: float | None = None,
+    runtime: Software, kernel_reuse: str = "tile",
     unique_prefix_rows_by_view: Sequence[int] | None = None,
     unique_rows_by_view: Sequence[int] | None = None,
     shared_intervals_by_view: Sequence[tuple[tuple[int, int], ...]] | None = None,
     geometry: MemoryHierarchySpec | None = None,
-) -> OpSpec:
-    """Replace the precharged KV components with their physical union."""
-    if runtime is None or (runtime.prefix_cache_mode if runtime is not None else "private") != "shared":
-        return op
+) -> tuple[PrefixReadPlan, str]:
     prefix_caps = (
         tuple(int(value) for value in unique_prefix_rows_by_view)
         if unique_prefix_rows_by_view is not None else None
@@ -80,11 +90,10 @@ def apply_attention_prefix_reads(
         if unique_rows_by_view is not None else None
     )
     interval_caps = (
-        tuple(tuple((int(lo), int(hi)) for lo, hi in item)
-              for item in shared_intervals_by_view)
+        tuple(tuple((int(lo), int(hi)) for lo, hi in item) for item in shared_intervals_by_view)
         if shared_intervals_by_view is not None else None
     )
-    accesses = []
+    accesses: list[CacheAccess] = []
     for idx, (view, sweeps, shared) in enumerate(
         zip(views, sweeps_by_view, shared_sweeps_by_view, strict=True)
     ):
@@ -107,8 +116,7 @@ def apply_attention_prefix_reads(
             context_tokens=context_tokens,
             q_len=q_tokens,
             prefix_tokens=max(0, physical_prefix),
-            prefix_key=canonical_prefix_cache_key(
-                "shared", view.prefix_cache_key),
+            prefix_key=canonical_prefix_cache_key("shared", view.prefix_cache_key),
             row_bytes=float(row_bytes),
             layer=int(layer_index),
             component="kv",
@@ -117,48 +125,72 @@ def apply_attention_prefix_reads(
             window_tokens=0,
             shared_intervals=() if interval_caps is None else interval_caps[idx],
         ))
-    read_mode = str((runtime.prefix_read_mode if runtime is not None else "auto") or "auto")
-    plan = plan_prefix_reads(
-        accesses, mode=read_mode, kernel_reuse=kernel_reuse, geometry=geometry
+    read_mode = str(runtime.prefix_read_mode or "auto")
+    plan = plan_prefix_reads(accesses, mode=read_mode, kernel_reuse=kernel_reuse, geometry=geometry)
+    return plan, read_mode
+
+
+def apply_attention_prefix_reads_logical(
+    node: LogicalOpNode, *, views: Sequence[RequestView], sweeps_by_view: Sequence[int],
+    shared_sweeps_by_view: Sequence[int], row_bytes: float, layer_index: int,
+    runtime: Software | None, kernel_reuse: str = "tile",
+    kv_hbm_bytes: float | None = None,
+    unique_prefix_rows_by_view: Sequence[int] | None = None,
+    unique_rows_by_view: Sequence[int] | None = None,
+    shared_intervals_by_view: Sequence[tuple[tuple[int, int], ...]] | None = None,
+    geometry: MemoryHierarchySpec | None = None,
+) -> tuple[LogicalOpNode, bool]:
+    """Update typed prefix-read contracts directly on pure SSA ``LogicalOpNode``.
+
+    Returns ``(updated_node, read_reuse_applied)``.
+    """
+    if runtime is None or runtime.prefix_cache_mode != "shared":
+        return node, False
+    plan, _ = _plan_attention_prefix_reads(
+        views=views, sweeps_by_view=sweeps_by_view, shared_sweeps_by_view=shared_sweeps_by_view,
+        row_bytes=row_bytes, layer_index=layer_index, runtime=runtime, kernel_reuse=kernel_reuse,
+        unique_prefix_rows_by_view=unique_prefix_rows_by_view,
+        unique_rows_by_view=unique_rows_by_view,
+        shared_intervals_by_view=shared_intervals_by_view, geometry=geometry,
     )
-    updated = apply_prefix_read_plan(
-        op, plan, hbm_component=kv_hbm_bytes, mte2_component=kv_mte2_bytes)
-    if plan.read_reuse_applied:
-        updated = _with_prefix_traffic(updated, plan.unique_hbm_bytes, plan.l2_to_core_bytes)
-        if allow_recipe_rebind and read_mode != "per_sequence":
-            updated = replace(updated, recipe=RECIPE_NAME)
-    return updated
-
-
-def annotate_sparse_prefix_unknown(op: OpSpec, runtime: Software | None) -> OpSpec:
-    """Record why dynamic sparse TopK skips key-read deduplication without row IDs."""
-    if runtime is None or (runtime.prefix_cache_mode if runtime is not None else "private") != "shared":
-        return op
-    return replace(op, provenance=op.provenance.with_entry(
-        "prefix_read_reason", "sparse_selected_rows_unknown"))
-
-
-def _with_prefix_traffic(op: OpSpec, external: float, core_reads: float) -> OpSpec:
-    attention = op.execution.attention
+    attention = node.execution.attention
     traffic = attention.attention_traffic_plan.value_or(AttentionTrafficPlan())
-    return op.with_execution(replace(op.execution, attention=replace(
-        attention,
-        cert_kv_hbm_read_bytes=Slot.of(external),
-        attention_traffic_plan=Slot.of(replace(traffic, cache_read_bytes=Slot.of(core_reads))),
-    )))
+    cert_hbm = node.execution.memory.cert_hbm_bytes
+    if plan.read_reuse_applied and cert_hbm.present:
+        precharged = float(plan.logical_query_bytes) if kv_hbm_bytes is None else float(kv_hbm_bytes)
+        adjusted = max(0.0, cert_hbm.value - precharged + float(plan.unique_hbm_bytes))
+        cert_hbm = Slot.of(min(cert_hbm.value, adjusted))
+    updated = replace(
+        node,
+        execution=replace(
+            node.execution,
+            attention=replace(
+                attention,
+                cert_kv_hbm_read_bytes=Slot.of(plan.unique_hbm_bytes)
+                if plan.read_reuse_applied else attention.cert_kv_hbm_read_bytes,
+                attention_traffic_plan=Slot.of(replace(
+                    traffic, cache_read_bytes=Slot.of(plan.l2_to_core_bytes),
+                )),
+            ),
+            memory=replace(node.execution.memory, cert_hbm_bytes=cert_hbm),
+        ),
+    )
+    if plan.read_reuse_applied:
+        updated = _with_prefix_traffic_logical(updated, plan.unique_hbm_bytes, plan.l2_to_core_bytes)
+    return updated, bool(plan.read_reuse_applied)
 
 
-def apply_sparse_prefix_reads(
-    op: OpSpec, *, views: Sequence[RequestView], row_bytes: float, runtime: Software | None,
+def apply_sparse_prefix_reads_logical(
+    node: LogicalOpNode, *, views: Sequence[RequestView], row_bytes: float, runtime: Software | None,
     hierarchy: MemoryHierarchySpec, kv_hbm_bytes: float, kv_mte2_bytes: float,
-) -> OpSpec:
-    """Bound unknown selections by their physical shared/private KV union."""
+) -> tuple[LogicalOpNode, float | None]:
+    """Bound unknown sparse selections on ``LogicalOpNode``; return ``(node, external_kv_bytes | None)``."""
     if ((runtime.prefix_cache_mode if runtime is not None else "private") != "shared"
             or (runtime.prefix_read_mode if runtime is not None else "auto") == "per_sequence"
             or is_raw_eager(runtime)):
-        return annotate_sparse_prefix_unknown(op, runtime)
-    shared: dict[str, int]
-    shared, private = {}, 0
+        return annotate_sparse_prefix_unknown_logical(node, runtime), None
+    shared: dict[str, int] = {}
+    private = 0
     for view in views:
         if view.q_len <= 0 or view.padding:
             continue
@@ -166,18 +198,17 @@ def apply_sparse_prefix_reads(
         key = canonical_prefix_cache_key("shared", view.prefix_cache_key)
         shared[key] = max(shared.get(key, 0), prefix)
         private += max(0, int(view.kv_len) - prefix)
-    # With no row IDs the complete candidate plane is a conservative union
-    # bound. Never assume each query selects the same TopK rows.
-    working_set = min(float(kv_mte2_bytes),
-                      (sum(shared.values()) + private) * row_bytes)
+    working_set = min(float(kv_mte2_bytes), (sum(shared.values()) + private) * row_bytes)
     retained = min(working_set, float(hierarchy.effective_l2_bytes))
-    spill = (max(0.0, 1.0 - retained / working_set)
-             if working_set else 0.0)
-    external = min(float(kv_hbm_bytes), working_set
-                   + max(0.0, kv_mte2_bytes - working_set) * spill)
-    updated = _with_prefix_traffic(op, external, kv_mte2_bytes)
-    return replace(
-        updated, hbm_bytes=op.hbm_bytes - kv_hbm_bytes + external,
-        provenance=op.provenance.with_entry(
-            "prefix_read_reason", "shared_sparse_candidate_working_set_with_l2_spill"),
+    spill = max(0.0, 1.0 - retained / working_set) if working_set else 0.0
+    external = min(float(kv_hbm_bytes), working_set + max(0.0, kv_mte2_bytes - working_set) * spill)
+    updated = _with_prefix_traffic_logical(node, external, kv_mte2_bytes)
+    return (
+        replace(
+            updated,
+            provenance=updated.provenance.with_entry(
+                "prefix_read_reason", "shared_sparse_candidate_working_set_with_l2_spill",
+            ),
+        ),
+        external,
     )

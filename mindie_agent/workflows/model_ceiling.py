@@ -63,6 +63,7 @@ from mindie_agent.core.io import atomic_write_text, safe_read_bounded
 from mindie_agent.core.outcome import EffectState, ExitCode, MindieCoreError, PreconditionError
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.result import rehydrate_worker_error, serialize_worker_error
+from mindie_agent.core.task_target import resolve_task_target, task_target
 from mindie_agent.integrations.api import DEFAULT_SERVING_STACK, SUPPORTED_SERVING_STACKS
 from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
@@ -90,7 +91,6 @@ from mindie_agent.workflows.api import (
     WorkUnitSpec,
 )
 from mindie_agent.workflows.calibrate_stack import (
-    _require_calibration_driver,
     discover_calibration_bundle,
     verify_workflow_calibration_bundle,
 )
@@ -921,6 +921,7 @@ def _extract_bundle_sku_hint(
 
 def _build_placement_metadata(target: str, force_local: bool) -> dict[str, Any]:
     """Build canonical placement metadata persisted in campaign specs for faithful resume."""
+    target = resolve_task_target(target, force_local=force_local) or target
     clean_target = str(target or "auto").strip() or "auto"
     eff_force = bool(force_local)
     if clean_target not in ("auto", "local"):
@@ -977,6 +978,7 @@ def _resolve_resume_placement(
     force_local: bool | None,
 ) -> tuple[str, bool]:
     """Restore persisted placement unless explicit resume override flags were supplied."""
+    target = resolve_task_target(target, force_local=bool(force_local))
     persisted_target, persisted_force = _restore_persisted_placement(meta)
     if target is None and force_local is None:
         return persisted_target, persisted_force
@@ -1026,9 +1028,7 @@ def validate_calibration_overlay(
                 auto_disc = True
         if eff_bundle is None:
             continue
-        if isinstance(eff_bundle, Mapping):
-            _require_calibration_driver(eff_bundle.get("target_stack") or eff_bundle.get("target") or {})
-        else:
+        if not isinstance(eff_bundle, Mapping):
             manifest_path = Path(eff_bundle).expanduser()
             if manifest_path.is_dir():
                 manifest_path /= "calibration_bundle.v1.json"
@@ -3096,7 +3096,7 @@ def run_model_ceiling(
     offload_policy: Any = None
     offload_decision: Any = None
     offload_info: dict[str, Any] | None = None
-    if local_probe is None and effective_mode != _ANALYTICAL_PREVIEW_MODE:
+    if local_probe is None and effective_mode != _ANALYTICAL_PREVIEW_MODE and task_target() is None:
         from mindie_agent.offload.router import probe_local_environment
 
         local_probe = probe_local_environment(advisor_module=_CeilingSimAdvisor())

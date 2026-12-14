@@ -53,7 +53,6 @@ from mindie_agent.sim.ir.window_lag import (
     TransferPlaneKind,
     TwoHopHostStaged,
 )
-from mindie_agent.sim.optimization.contracts import ElimWitness as OptimizationElimWitness
 from mindie_agent.sim.prediction.capacity.contracts import HBM, HOST_DRAM, SSD_NVME, MemoryPolicy
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
@@ -239,7 +238,6 @@ def test_four_tier_policy_reuses_physical_transfer_contracts():
 
 
 def test_elimination_and_superkernel_use_canonical_contracts():
-    assert OptimizationElimWitness is ElimWitness
     assert AbiSuperKernelRegionSpec is SchemaSuperKernelRegionSpec is SuperKernelRegionSpec
     witness = ElimWitness("tx41", "scratchpad:0", 1, 3, 4, 8, version=7)
     region = SuperKernelRegionSpec("sk1", ((0, "mm"), (0, "norm")), "compiler-rev", "sk_mm_norm", (witness,))

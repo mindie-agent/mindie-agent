@@ -36,11 +36,12 @@ from mindie_agent.sim.ir.bindings import (
 from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId, SymbolName
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, ContextParallelParams
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
     OpAttentionContract,
     OpExecutionContract,
+    OpLoweringContract,
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
@@ -50,7 +51,6 @@ from mindie_agent.sim.prediction.frontend.sparse_mla_builders import (
 from mindie_agent.sim.prediction.mechanism import Geometry
 from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.operators import OpSpec
 
 RECIPE_ID = "staged_gqa_decode"
 MQSMLA_RECIPE = "aclnn_mixed_quant_sparse_flash_mla"
@@ -287,10 +287,21 @@ def gqa_decode_op(requests, *, heads=4, kv_heads=2, dim=8, recipe=RECIPE_ID,
         query_dtype=parse_dtype_code(query_dtype), kv_dtype=parse_dtype_code(kv_dtype), causal=causal, window_size=window,
         cp=Slot.of(ContextParallelParams(1, cp)) if cp > 1 else Slot(),
     )
-    return OpSpec(
-        "gqa_decode", "attention", "decode", 0, 0,
-        tuple(f"r{index}" for index in range(len(requests))), shape, shape, shape, shape,
-        recipe=recipe, dtype=query_dtype, execution=OpExecutionContract(
+    dtype_code = parse_dtype_code(query_dtype)
+    tensor = TensorSpec("x", shape, dtype_code, tokens * max(1, length) * heads * dim * 2)
+    return LogicalOpNode(
+        op_id="gqa_decode",
+        semantic_kind="attention",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="attention",
+        requests=tuple(f"r{index}" for index in range(len(requests))),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(implementation=Slot.of(recipe)),
             attention=OpAttentionContract(attention_contract=Slot.of(NativeAttentionContract(
                 SymbolName("aclnnFusedInferAttentionScore"), geometry,
             ))),
@@ -396,7 +407,7 @@ def sparse_mla_metadata_raw_case() -> dict:
 __all__ = [
     "Engine",
     "Geometry",
-    "OpSpec",
+    "LogicalOpNode",
     "PAGED_MLA_BUFFERS",
     "RecipeContext",
     "Resource",

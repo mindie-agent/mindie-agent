@@ -49,19 +49,22 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, runtime_checkable
 
-from mindie_agent.sim.ir.affine_legalize import is_dense_bits
 from mindie_agent.sim.ir.bindings import DispatchEnvelopeSpec, PrimitiveTableBinding
 from mindie_agent.sim.ir.domain_types import SubmissionScheduleSpec
+from mindie_agent.sim.ir.logical_graph import (
+    ZERO_KERNEL_VIEW_FAMILIES as ZERO_KERNEL_VIEW_FAMILIES,
+)
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, is_zero_kernel_view_node
 from mindie_agent.sim.ir.origin_receipt import ObsWallTiming
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.case import Software
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 from mindie_agent.sim.schema.json_wire import JsonTree, project_json
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 from ..engine import Allocation, Engine, Event, Resource
@@ -77,10 +80,6 @@ US_PER_MS = 1000.0
 STARS_CREDITS_PER_DIE = 64
 P15_PRIMITIVE_ID = "P15_rts_stars"
 _P15_OWNER_ALL = "all"
-ZERO_KERNEL_VIEW_FAMILIES = frozenset({
-    "view", "reshape", "alias", "slice_view", "transpose_view",
-    "permute_view", "no_op", "noop", "metadata_only",
-})
 _ZERO_WORK_FIELDS = (
     "flops", "hbm_bytes", "mte2_bytes", "mte3_bytes", "vector_ops", "link_bytes",
 )
@@ -132,21 +131,13 @@ class RunnerTransfers:
         speculative = any(view.draft_proposal_tokens for view in requests if not view.padding)
         # model_runner.py:_prepare_inputs_impl copies the entire allocated
         # query_start_loc array, while idx_mapping and cu_num_logits use live requests.
-        proposal = legacy_proposal = skip_cpu_sync = False
-        for name, value in runtime.metadata:
-            if name == "draft_proposal_tokens":
-                proposal = bool(value)
-            elif name == "num_speculative_tokens":
-                legacy_proposal = bool(value)
-            elif name == "skip_spec_cpu_length_sync":
-                skip_cpu_sync = bool(value)
-        speculator = speculative or proposal or legacy_proposal
+        spec_in = runtime.speculative_input
+        speculator = speculative or bool(spec_in.draft_proposal_count) or bool(spec_in.num_speculative_tokens)
         return cls(
             active * _INT32_BYTES,
             (runtime.max_num_seqs + _FIA_QUERY_OFFSETS_EXTRA) * _INT32_BYTES,
             (active + 1) * _INT32_BYTES if speculative else 0,
-            runtime.max_num_seqs * _INT32_BYTES
-            if speculator and (runtime.parallel.pp > 1 or not skip_cpu_sync) else 0,
+            runtime.max_num_seqs * _INT32_BYTES if speculator else 0,
         )
 
 
@@ -172,19 +163,9 @@ def requires_pre_replay_sync(runtime: Software, mode: str, *, draft: bool) -> bo
     """The legacy full-graph wrapper fences the current stream before replay."""
     if mode != "aclgraph_full":
         return False
-    runner_v2 = True
-    enpu = False
-    spec_method = draft_mode = ""
-    for name, value in runtime.metadata:
-        if name == "model_runner_v2":
-            runner_v2 = bool(value)
-        elif name == "enable_enpu":
-            enpu = bool(value)
-        elif name == "spec_method":
-            spec_method = value if isinstance(value, str) else ""
-        elif name == "draft_mode":
-            draft_mode = value if isinstance(value, str) else ""
-    return not runner_v2 and not enpu and not (draft and (spec_method or draft_mode) in {"eagle", "eagle3"})
+    runner_v2 = runtime.stack_context.model_runner_v2.value_or(True)
+    spec_in = runtime.speculative_input
+    return not runner_v2 and not (draft and (spec_in.spec_method or spec_in.draft_mode) in {"eagle", "eagle3"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +195,9 @@ class SubmissionPolicy(SubmissionScheduleSpec):
         replay_default: Slot[float] = EMPTY_SLOT, device_boundary: bool = False,
         framework_default: Slot[float] = EMPTY_SLOT, piecewise: bool = False,
     ) -> tuple[float, float]:
-        """Resolve framework dispatch and host enqueue in milliseconds."""
+        """Split an inclusive measured enqueue into frontend and submission service."""
+        if self.device_only:
+            return 0.0, 0.0
         if self.kernel_launch_ms.present:
             eager = self.kernel_launch_ms.value
         elif envelope.present and envelope.value.host_submit_ms:
@@ -226,7 +209,12 @@ class SubmissionPolicy(SubmissionScheduleSpec):
             eager = eager_default.value_or(device_default)
         if not captured:
             framework = self.framework_dispatch_ms
-            if not framework.value_or(0.0) and framework_default.present:
+            if not framework.present and framework_default.present:
+                # The proxy is a contrast computed from this same P15 host
+                # measurement. Splitting it out must preserve the billed total.
+                if not self.kernel_launch_ms.present and envelope.present and envelope.value.host_submit_ms:
+                    frontend = min(eager, framework_default.value)
+                    return frontend, eager - frontend
                 framework = framework_default
             if not framework.present and not (self.device_only or device_boundary):
                 raise ModelingError("framework_dispatch_ms_or_device_only_boundary_required")
@@ -241,7 +229,7 @@ class SubmissionPolicy(SubmissionScheduleSpec):
             replay = eager
         # Piecewise capture enters the compiled callable and graph wrapper per segment.
         if piecewise and not self.graph_replay_host_ms:
-            return self.framework_dispatch_ms.value_or(0.0) or framework_default.value_or(0.0), replay
+            return self.framework_dispatch_ms.value_or(framework_default.value_or(0.0)), replay
         return self.graph_replay_host_ms, replay
 
 
@@ -447,52 +435,10 @@ class ScheduledIteration:
         }
 
 
-def is_zero_kernel_view(op: OpSpec) -> bool:
+def is_zero_kernel_view(op: LogicalOpNode) -> bool:
     """True for dense zero-kernel views, aliases, and internal non-kernel stages (INV-AFFINE-BIT-LEGALIZATION)."""
-    family = op.family.strip().lower()
-    strided = op.layout.strip().lower() == "strided"
-    if strided or family in {"slice_view", "tensor_view"}:
-        if op.ports.materialized.value_or(False):
-            return False
-        declared = op.ports.source_layout
-        if not declared.present and op.ports.alias_of.present:
-            declared = op.ports.output_layout
-        if declared.present:
-            source = declared.value
-            shape = source.shape.value_or(op.local_shape)
-            quant = op.quant
-            src_dtype = quant.input_dtype.value.value if quant.input_dtype.present else quant.input_format.text_or(op.dtype)
-            dst_dtype = quant.output_dtype.value.value if quant.output_dtype.present else quant.output_format.text_or(op.dtype)
-            if src_dtype.casefold() != dst_dtype.casefold():
-                return False
-            elem_bits = int(8 * dtype_bytes(dst_dtype))
-            # Source strides and offsets are declared in elements. Packed
-            # sub-byte consumers still need a byte-addressable starting point.
-            if source.strides or not shape:
-                return (source.offset * elem_bits % max(8, elem_bits) == 0
-                        and is_dense_bits(shape, tuple(stride * elem_bits for stride in source.strides), elem_bits))
-            return not strided and source.offset * elem_bits % max(8, elem_bits) == 0
-        if strided:
-            return False
-    if family in ZERO_KERNEL_VIEW_FAMILIES or op.ports.alias_of.present:
-        return True
-    lowering = op.execution.lowering
-    if lowering.launch_count.value_or(-1) == 0:
-        return True
-    if family != "tensor_view" or op.ports.materialized.value_or(False):
-        return False
-    if lowering.resource_work.present:
-        work = lowering.resource_work.value
-        if (any((work.aiv_ops, work.mte1_bytes, work.mte2_aic_bytes, work.mte2_aiv_bytes,
-                 work.mte3_bytes, work.fixpipe_bytes, work.hbm_read_bytes, work.hbm_write_bytes,
-                 work.l2_bytes, work.hccl_bytes, work.aicpu_ms))
-                or any(amount for _, amount in (*work.aic_flops, *work.aiv_ops_by_dtype))
-                or any(term.amount for term in work.extended)
-                or any(term.byte_count for term in work.fabric_work)):
-            return False
-    return not any((op.execution.memory.mte1_bytes.value_or(0.0),
-                    op.quant.fixpipe_bytes.value_or(0.0), op.flops, op.hbm_bytes,
-                    op.mte2_bytes, op.mte3_bytes, op.vector_ops, op.link_bytes))
+    return is_zero_kernel_view_node(op)
+
 
 def _merge_ns_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     cleaned = sorted((int(a), int(b)) for a, b in intervals if int(b) > int(a))
@@ -502,21 +448,17 @@ def _merge_ns_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int,
     for start, end in cleaned[1:]:
         prev_start, prev_end = merged[-1]
         if start <= prev_end:
-            if end > prev_end:
-                merged[-1] = (prev_start, end)
+            merged[-1] = (prev_start, max(prev_end, end))
         else:
             merged.append((start, end))
     return merged
 
 
 def _to_ns_intervals(intervals_ms: Iterable[tuple[float, float]]) -> list[tuple[int, int]]:
-    raw = []
-    for start_ms, end_ms in intervals_ms:
-        s_ns = int(round(float(start_ms) * NS_PER_MS))
-        e_ns = int(round(float(end_ms) * NS_PER_MS))
-        if e_ns > s_ns:
-            raw.append((s_ns, e_ns))
-    return _merge_ns_intervals(raw)
+    return _merge_ns_intervals(
+        (s_ns, e_ns) for start_ms, end_ms in intervals_ms
+        if (e_ns := int(round(float(end_ms) * NS_PER_MS))) > (s_ns := int(round(float(start_ms) * NS_PER_MS)))
+    )
 
 
 def interval_union_ns(intervals_ms: Iterable[tuple[float, float]]) -> int:
@@ -524,16 +466,12 @@ def interval_union_ns(intervals_ms: Iterable[tuple[float, float]]) -> int:
     return sum(end - start for start, end in _to_ns_intervals(intervals_ms))
 
 
-def _diff_ns_intervals(
-    desc: list[tuple[int, int]], comp: list[tuple[int, int]]
-) -> int:
+def _diff_ns_intervals(desc: list[tuple[int, int]], comp: list[tuple[int, int]]) -> int:
     if not desc:
         return 0
     if not comp:
         return sum(end - start for start, end in desc)
-    uncovered = 0
-    c_idx = 0
-    c_len = len(comp)
+    uncovered, c_idx, c_len = 0, 0, len(comp)
     for d_start, d_end in desc:
         cursor = d_start
         while c_idx < c_len and comp[c_idx][1] <= cursor:
@@ -558,10 +496,7 @@ def compute_uncovered_stars_ns(
     compute_intervals_ms: Iterable[tuple[float, float]],
 ) -> int:
     """Measure ``D \\ C`` in integer ns across all ``N >= 1`` streams."""
-    return _diff_ns_intervals(
-        _to_ns_intervals(descriptor_intervals_ms),
-        _to_ns_intervals(compute_intervals_ms),
-    )
+    return _diff_ns_intervals(_to_ns_intervals(descriptor_intervals_ms), _to_ns_intervals(compute_intervals_ms))
 
 
 @dataclass(frozen=True, slots=True)
@@ -614,14 +549,9 @@ class StarsDescriptorRecord:
 
     def retire(self) -> tuple[Slot[tuple[float, float]], Slot[tuple[float, float]]]:
         """Snapshot numeric intervals and release all live Engine Event handles."""
-        issue_iv = self.issue_interval_ms
-        comp_iv = self.compute_interval_ms
-        self.retired_issue_interval_ms = issue_iv
-        self.retired_compute_interval_ms = comp_iv
-        self.issue_start_event = EMPTY_SLOT
-        self.issue_done_event = EMPTY_SLOT
-        self.kernel_start_event = EMPTY_SLOT
-        self.kernel_done_event = EMPTY_SLOT
+        issue_iv, comp_iv = self.issue_interval_ms, self.compute_interval_ms
+        self.retired_issue_interval_ms, self.retired_compute_interval_ms = issue_iv, comp_iv
+        self.issue_start_event = self.issue_done_event = self.kernel_start_event = self.kernel_done_event = EMPTY_SLOT
         return issue_iv, comp_iv
 
 
@@ -716,60 +646,67 @@ def _read_p15_metric_ns(
     return Slot.of(val) if val > 0.0 else EMPTY_SLOT
 
 
+def _p15_parameter_ms(parameters: Mapping[str, FrozenJsonValue], key: str, default_ms: float) -> float:
+    if key not in parameters:
+        return default_ms
+    value = parameters[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
+        raise ModelingError(f"p15_invalid_ns:{key}:{value!r}")
+    return float(value) / NS_PER_MS
+
+
+def kernel_minimum_ms(
+    envelope: Slot[DispatchEnvelopeSpec], table: Slot[_PrimitiveCellLookup], owner_kind: str,
+) -> float:
+    """Use the P15 execution class of the actual leaf, including mixed AIC+AIV kernels."""
+    default_ms = envelope.value.min_kernel_floor_ms if envelope.present else 0.0
+    if not table.present or owner_kind not in {"aic", "aiv", "mix"}:
+        return default_ms
+    return _p15_parameter_ms(_p15_parameters(_extract_p15_cell(table)), f"min_kernel_floor_{owner_kind}_ns", default_ms)
+
+
 def resolve_stars_launch_eligibility(
     table_or_ctx: Slot[_PrimitiveCellLookup | _RecipeContextView],
-    *,
-    owner_kind: str = "aiv",
-    submission_mode: str = "eager",
-    has_kernel_work: bool = True,
-    declared_spec: Slot[StarsSpec] = EMPTY_SLOT,
-    metric_reader: Slot[_MetricReader] = EMPTY_SLOT,
+    *, owner_kind: str = "aiv", submission_mode: str = "eager", has_kernel_work: bool = True,
+    declared_spec: Slot[StarsSpec] = EMPTY_SLOT, metric_reader: Slot[_MetricReader] = EMPTY_SLOT,
 ) -> StarsLaunchEligibility:
     """Single canonical resolver for P15 STARS first-issue and interval eligibility."""
-    norm_owner = str(owner_kind or "aic").strip().lower()
-    norm_mode = str(submission_mode or "eager").strip().lower()
-    declared_interval_ns = (
-        float(declared_spec.value.issue_interval_us) * NS_PER_US if declared_spec.present else 0.0
-    )
-    declared_first_ns = (
-        float(declared_spec.value.first_issue_us) * NS_PER_US if declared_spec.present else 0.0
-    )
+    norm_owner, norm_mode = str(owner_kind or "aic").strip().lower(), str(submission_mode or "eager").strip().lower()
+    declared_interval_ns = float(declared_spec.value.issue_interval_us) * NS_PER_US if declared_spec.present else 0.0
+    declared_first_ns = float(declared_spec.value.first_issue_us) * NS_PER_US if declared_spec.present else 0.0
+    fallback_first_total = declared_interval_ns + declared_first_ns if declared_first_ns > 0.0 else 0.0
     cell_result = _extract_p15_cell(table_or_ctx)
     if not cell_result.present:
-        total_ns = declared_interval_ns + declared_first_ns if declared_first_ns > 0.0 else 0.0
         return StarsLaunchEligibility(
-            issue_interval_eligible=declared_interval_ns > 0.0,
-            first_issue_eligible=declared_first_ns > 0.0,
-            issue_interval_ns=declared_interval_ns,
-            first_issue_total_ns=total_ns,
-            first_issue_extra_ns=declared_first_ns,
-            owner_kind=norm_owner,
-            submission_mode=norm_mode,
+            issue_interval_eligible=declared_interval_ns > 0.0, first_issue_eligible=declared_first_ns > 0.0,
+            issue_interval_ns=declared_interval_ns, first_issue_total_ns=fallback_first_total,
+            first_issue_extra_ns=declared_first_ns, owner_kind=norm_owner, submission_mode=norm_mode,
         )
     cell = cell_result.value
     params: Mapping[str, FrozenJsonValue] = cell.parameters
+    if norm_mode in {"aclgraph", "aclgraph_full", "aclgraph_piecewise"}:
+        # NPUGraph is one host enqueue per segment. The device only consumes
+        # its own task issue parameter, with no additional eager startup.
+        interval_ns = _p15_parameter_ms(params, "aclgraph_replay_issue_ns", declared_interval_ns / NS_PER_MS) * NS_PER_MS
+        return StarsLaunchEligibility(
+            issue_interval_eligible=interval_ns > 0.0, first_issue_eligible=False, issue_interval_ns=interval_ns,
+            first_issue_total_ns=0.0, first_issue_extra_ns=0.0, owner_kind=norm_owner, submission_mode=norm_mode,
+        )
     interval_inc = bool(params.get("issue_interval_includes_min_kernel", False))
     first_inc = bool(params.get("first_issue_includes_min_kernel", False))
     measured_owner = str(params.get("issue_interval_owner") or _P15_OWNER_ALL).strip().lower()
-    interval_metric = "npugraph_issue_ns" if norm_mode == "aclgraph" else "issue_interval_ns"
+    interval_metric = "issue_interval_ns"
     interval_band = cell.metrics.get(interval_metric)
     interval_measured = interval_band is not None and interval_band.p50.present
-    interval_allowed = (
-        not (has_kernel_work and interval_inc)
-        and (
-            measured_owner in {_P15_OWNER_ALL, norm_owner}
-            or (not has_kernel_work and not interval_measured)
-        )
+    interval_allowed = not (has_kernel_work and interval_inc) and (
+        measured_owner in {_P15_OWNER_ALL, norm_owner} or (not has_kernel_work and not interval_measured)
     )
-    if interval_allowed:
-        read_interval = _read_p15_metric_ns(cell, interval_metric, declared_interval_ns, metric_reader)
-        interval_ns = read_interval.value_or(declared_interval_ns)
-    else:
-        interval_ns = declared_interval_ns
-
-    first_metric = f"{norm_owner}_first_issue_ns"
-    first_allowed = not (has_kernel_work and first_inc)
-    first_total_ns = 0.0
+    interval_ns = (
+        _read_p15_metric_ns(cell, interval_metric, declared_interval_ns, metric_reader).value_or(declared_interval_ns)
+        if interval_allowed else declared_interval_ns
+    )
+    first_metric, first_allowed = f"{norm_owner}_first_issue_ns", not (has_kernel_work and first_inc)
+    first_total_ns, first_extra_ns = fallback_first_total, declared_first_ns
     if first_allowed and first_metric in cell.metrics:
         if metric_reader.present:
             first_total_ns = float(metric_reader.value(first_metric))
@@ -779,29 +716,13 @@ def resolve_stars_launch_eligibility(
             if measured_first.present:
                 first_total_ns = measured_first.value
                 first_extra_ns = max(0.0, first_total_ns - interval_ns)
-            else:
-                first_extra_ns = declared_first_ns
-                first_total_ns = (
-                    declared_interval_ns + declared_first_ns if declared_first_ns > 0.0 else 0.0
-                )
-    else:
-        first_extra_ns = declared_first_ns
-        first_total_ns = (
-            declared_interval_ns + declared_first_ns if declared_first_ns > 0.0 else 0.0
-        )
-
     return StarsLaunchEligibility(
         issue_interval_eligible=interval_allowed and interval_ns > 0.0,
         first_issue_eligible=first_allowed and first_total_ns > 0.0,
-        issue_interval_ns=interval_ns,
-        first_issue_total_ns=first_total_ns,
-        first_issue_extra_ns=first_extra_ns,
-        owner_kind=norm_owner,
-        submission_mode=norm_mode,
-        issue_interval_includes_min_kernel=interval_inc,
-        first_issue_includes_min_kernel=first_inc,
+        issue_interval_ns=interval_ns, first_issue_total_ns=first_total_ns, first_issue_extra_ns=first_extra_ns,
+        owner_kind=norm_owner, submission_mode=norm_mode,
+        issue_interval_includes_min_kernel=interval_inc, first_issue_includes_min_kernel=first_inc,
     )
-
 
 
 def net_stars_pacing(
@@ -811,17 +732,18 @@ def net_stars_pacing(
     """Return issue interval and idle startup after removing the billed kernel floor."""
     if not envelope.present:
         return 0.0, 0.0
-    dispatch = envelope.value
-    cell = _extract_p15_cell(table)
-    params = _p15_parameters(cell)
-    minimum = dispatch.min_kernel_floor_ms if minimum_already_billed else 0.0
+    dispatch, params = envelope.value, _p15_parameters(_extract_p15_cell(table))
+    minimum = kernel_minimum_ms(envelope, table, owner_kind) if minimum_already_billed else 0.0
     interval = dispatch.issue_interval_ms
     if params.get("issue_interval_includes_min_kernel", dispatch.issue_interval_includes_min_kernel):
         interval = max(0.0, interval - minimum)
     if params.get("issue_interval_owner", _P15_OWNER_ALL) not in (_P15_OWNER_ALL, owner_kind):
         interval = 0.0
-    first = dispatch.aic_first_issue_ms if owner_kind == "aic" else dispatch.aiv_first_issue_ms
-    if params.get("first_issue_includes_min_kernel", False):
+    first = dispatch.aic_first_issue_ms if owner_kind in {"aic", "mix"} else dispatch.aiv_first_issue_ms
+    first_includes_minimum = params.get("first_issue_includes_min_kernel")
+    if first_includes_minimum is None:
+        first_includes_minimum = dispatch.issue_interval_includes_min_kernel
+    if first_includes_minimum:
         first = max(0.0, first - minimum)
     return interval, first
 
@@ -830,24 +752,16 @@ def p15_first_issue_ms(
     table_or_ctx: _PrimitiveCellLookup | _RecipeContextView, *, owner_kind: str = "aiv", has_kernel_work: bool = True,
 ) -> float:
     """Return dispatch-only P15 first-issue latency in ms (0.0 when kernel-inclusive or absent)."""
-    return resolve_stars_launch_eligibility(
-        Slot.of(table_or_ctx), owner_kind=owner_kind, has_kernel_work=has_kernel_work,
-    ).first_issue_total_ms
+    return resolve_stars_launch_eligibility(Slot.of(table_or_ctx), owner_kind=owner_kind, has_kernel_work=has_kernel_work).first_issue_total_ms
 
 
 def p15_issue_interval_ms(
-    table_or_ctx: _PrimitiveCellLookup | _RecipeContextView,
-    *,
-    owner_kind: str = "aiv",
-    submission_mode: str = "eager",
-    has_kernel_work: bool = True,
+    table_or_ctx: _PrimitiveCellLookup | _RecipeContextView, *, owner_kind: str = "aiv",
+    submission_mode: str = "eager", has_kernel_work: bool = True,
 ) -> float:
     """Return dispatch-only P15 issue-interval latency in ms (0.0 when kernel-inclusive or absent)."""
     return resolve_stars_launch_eligibility(
-        Slot.of(table_or_ctx),
-        owner_kind=owner_kind,
-        submission_mode=submission_mode,
-        has_kernel_work=has_kernel_work,
+        Slot.of(table_or_ctx), owner_kind=owner_kind, submission_mode=submission_mode, has_kernel_work=has_kernel_work,
     ).issue_interval_ms
 
 
@@ -912,11 +826,30 @@ class StarsDescriptorQueue:
         queue.credit_pool = f"die:{die}:stars_credits"
         return queue
 
+    @staticmethod
+    def replay_issue_ms(envelope: Slot[DispatchEnvelopeSpec], table: Slot[_PrimitiveCellLookup]) -> float:
+        """Return device time per captured task. Host replay is outside this queue."""
+        fallback = envelope.value.graph_task_issue_ms if envelope.present else 0.0
+        return _p15_parameter_ms(_p15_parameters(_extract_p15_cell(table)), "aclgraph_replay_issue_ns", fallback)
+
+    @staticmethod
+    def submit_replay_task(engine: Engine, die: int, name: str, ready: Event, issue_ms: float) -> Event:
+        """All captured streams on a die arbitrate on one physical FIFO issue port."""
+        if not issue_ms:
+            return ready
+        row = f"die:{die}:stars_issue"
+        if row not in engine.resources:
+            engine.extend((Resource(row, 1.0, "ms", "fifo"),))
+        return engine.submit(f"{name}:graph_task_issue", {row: issue_ms}, after=(ready,), owner=name)
+
     def submit_ready(
         self, engine: Engine, name: str, ready: Event, completed: Event, *,
-        interval_ms: float, first_ms: float,
+        interval_ms: float, first_ms: float, declared_pacing: bool = False,
     ) -> tuple[Event, Event]:
         """Issue in readiness order, holding one credit until device completion."""
+        if declared_pacing:
+            interval_ms = self.spec.issue_interval_us / US_PER_MS
+            first_ms = interval_ms + self.spec.first_issue_us / US_PER_MS
         credit = Allocation(f"{name}:credit", self.credit_pool, 1.0)
         issued = engine.future(f"{name}:issued")
 
@@ -938,7 +871,7 @@ class StarsDescriptorQueue:
                 engine.resolve(issued)
 
             self._ready_lane_tails[index] = Slot.of(engine.submit(
-                f"{name}:{label}", {lane: service}, after=dependencies, caps={lane: 1.0},
+                f"{name}:{label}", {lane: service}, after=dependencies, caps={lane: 1.0}, owner=name,
                 on_complete=publish, native_hook=True,
             ))
 
@@ -1206,43 +1139,23 @@ class StarsDescriptorQueue:
         )
 
     def submit_kernel(
-        self,
-        engine: Engine,
-        *,
-        replay: int,
-        stream: str,
-        kernel_occurrence: int,
-        descriptor_ready: Event,
-        work: Mapping[str, float],
-        data_deps: Iterable[Event] = (),
-        owner: str = "",
-        die: Slot[int] = EMPTY_SLOT,
-        op: Slot[OpSpec] = EMPTY_SLOT,
+        self, engine: Engine, *, replay: int, stream: str, kernel_occurrence: int,
+        descriptor_ready: Event, work: Mapping[str, float], data_deps: Iterable[Event] = (),
+        owner: str = "", die: Slot[int] = EMPTY_SLOT, op: Slot[LogicalOpNode] = EMPTY_SLOT,
     ) -> tuple[Event, Slot[StarsDescriptorRecord]]:
         """Issue descriptor (skipping zero-kernel views) and enforce stream order."""
         if op.present and is_zero_kernel_view(op.value):
-            deps = (descriptor_ready, *tuple(data_deps))
             view_done = engine.submit(
                 f"{self.namespace}view:r{replay}:{stream}:occ{kernel_occurrence}",
-                after=deps,
-                owner=owner,
+                after=(descriptor_ready, *tuple(data_deps)), owner=owner,
             )
             return view_done, EMPTY_SLOT
-        die_num = die.value_or(self.die_id)
-        stream_name = str(stream or "main")
+        die_num, stream_name = die.value_or(self.die_id), str(stream or "main")
         prev_stream_done = self._stream_last_kernel_done.get((die_num, stream_name))
         record, credit_alloc = self.issue_descriptor(
-            engine,
-            replay=replay,
-            stream=stream_name,
-            kernel_occurrence=kernel_occurrence,
-            descriptor_ready=descriptor_ready,
-            owner=owner,
-            die=Slot.of(die_num),
-            has_kernel_work=bool(work),
+            engine, replay=replay, stream=stream_name, kernel_occurrence=kernel_occurrence,
+            descriptor_ready=descriptor_ready, owner=owner, die=Slot.of(die_num), has_kernel_work=bool(work),
         )
-        # Descriptor prefetch overlaps prior compute under descriptor_ready,
-        # while device kernel execution strictly preserves FIFO stream order.
         kernel_deps = [record.issue_done_event.value]
         if prev_stream_done is not None:
             kernel_deps.append(prev_stream_done)
@@ -1251,36 +1164,24 @@ class StarsDescriptorQueue:
             f"{self.namespace}stars_kernel:{self.scope_key}:r{replay}:d{die_num}:"
             f"{stream_name}:occ{kernel_occurrence}:ord{record.descriptor_id.descriptor_ordinal}"
         )
-        kernel_done = engine.submit(
-            prefix,
-            dict(work),
-            after=tuple(kernel_deps),
-            owner=owner,
-            coupled=len(work) > 1,
-        )
-        kernel_start = engine.start_boundary(kernel_done, f"{prefix}:start")
+        kernel_done = engine.submit(prefix, dict(work), after=tuple(kernel_deps), owner=owner, coupled=len(work) > 1)
         self.bind_kernel_execution(
             engine, record, credit_alloc,
-            kernel_start=kernel_start, kernel_done=kernel_done, owner=owner,
+            kernel_start=engine.start_boundary(kernel_done, f"{prefix}:start"), kernel_done=kernel_done, owner=owner,
         )
         return kernel_done, Slot.of(record)
 
     def summary(self) -> dict[str, int | str]:
         """Compute exact integer-ns descriptor, compute union, and uncovered time."""
-        active_desc = _to_ns_intervals(
+        desc_ns = _merge_ns_intervals((*self._retired_desc_ns, *_to_ns_intervals(
             iv for rec in self._active_records.values() for iv in rec.issue_interval_ms.entries
-        )
-        active_comp = _to_ns_intervals(
+        )))
+        comp_ns = _merge_ns_intervals((*self._retired_comp_ns, *_to_ns_intervals(
             iv for rec in self._active_records.values() for iv in rec.compute_interval_ms.entries
-        )
-        desc_ns = _merge_ns_intervals((*self._retired_desc_ns, *active_desc))
-        comp_ns = _merge_ns_intervals((*self._retired_comp_ns, *active_comp))
+        )))
         return {
-            "scope": self.scope_key,
-            "lanes": int(self.spec.lanes),
-            "queue_depth": int(self.spec.queue_depth),
-            "release_policy": self.spec.release_policy,
-            "descriptor_count": self._descriptor_count,
+            "scope": self.scope_key, "lanes": int(self.spec.lanes), "queue_depth": int(self.spec.queue_depth),
+            "release_policy": self.spec.release_policy, "descriptor_count": self._descriptor_count,
             "active_records": len(self._active_records),
             "descriptor_union_ns": self._folded_desc_ns + sum(e - s for s, e in desc_ns),
             "compute_union_ns": self._folded_comp_ns + sum(e - s for s, e in comp_ns),

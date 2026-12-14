@@ -24,14 +24,19 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
 from itertools import combinations
+from typing import Literal
 
 from mindie_agent.sim import target_graphs
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_SHARDING_CONTRACT
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.prediction.topology import Topology
-from mindie_agent.sim.schema.operators import OpSpec
 
 from _support.hardware import hardware_case
 
@@ -59,8 +64,22 @@ def case(*, dp=1, tp=1, pp=1, ep=1, prompt=4, output=3, requests=None):
 
 def exchange(volume, *, family="alltoall", axis="tp", stage=0, sharding=EMPTY_OP_SHARDING_CONTRACT):
     """One explicit collective of ``volume`` per-rank link bytes on ``axis``."""
-    return OpSpec("exchange", family, "prefill", stage, 0, (), (1,), (1,), (1,), (1,),
-                  link_bytes=volume, sharding=replace(sharding, group_axis=Slot.of(AxisName(axis))))
+    sem_kind: Literal["allreduce", "alltoall"] = "allreduce" if family == "allreduce" else "alltoall"
+    tensor = TensorSpec("x", (1,), DTypeCode.BF16, 2)
+    return LogicalOpNode(
+        op_id="exchange",
+        semantic_kind=sem_kind,
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role=sem_kind,
+        semantics=Slot.of(CollectiveSemantics(collective_kind=family, comm_domain=axis, ordered_group_ranks=())),
+        sharding=replace(sharding, group_axis=Slot.of(AxisName(axis)), wire_bytes=Slot.of(float(volume))),
+        stage=stage,
+    )
 
 
 def topology(raw):
@@ -137,17 +156,32 @@ def isolated_calls(raw):
 
 
 def copy_op(work=2000, **changes):
-    """Contiguous bf16 copy of ``work`` HBM bytes with recipe ``copy``."""
-    return replace(OpSpec(
-        "copy", "copy", "prefill", 0, 0, ("r",),
-        (work // 2,), (work // 2,), (work // 2,), (work // 2,),
-        hbm_bytes=work, dtype="bf16", layout="contiguous", recipe="copy",
-    ), **changes)
+    """Contiguous bf16 copy of ``work`` HBM bytes with implementation ``copy``."""
+    tensor = TensorSpec("x", (work // 2,), DTypeCode.BF16, work)
+    node = LogicalOpNode(
+        op_id="copy",
+        semantic_kind="tensor_copy",
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="tensor_copy",
+        requests=("r",),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                implementation=Slot.of("copy"),
+                resource_work=Slot.of(ResourceWorkTerms(hbm_read_bytes=float(work) / 2, hbm_write_bytes=float(work) / 2)),
+            ),
+        ),
+    )
+    return replace(node, **changes) if changes else node
 
 
 def joint_case():
     """One-device case whose copy recipe is served by a joint native queue."""
-    rule = {"id": "observed-copy", "match": {"recipe": copy_op(4000).recipe},
+    rule = {"id": "observed-copy", "match": {"recipe": "copy"},
             "coordinates": {"bytes": {"path": "work.hbm"}},
             "domain": {"bytes": {"min": 1000, "max": 4000}},
             "response": {"fixed_us": 2000},

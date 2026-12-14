@@ -28,7 +28,6 @@ from mindie_agent.sim.export.agent_brief import (
 from mindie_agent.sim.export.html_report import _escape_script_json, export_html_workbench
 from mindie_agent.sim.export.matrix_projection import enumerate_parallel_arms
 from mindie_agent.sim.export.public_view import ExportContractError, project_agent_brief_mapping
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.pipeline_schedule import KernelDesignCard, KernelMicroarchTelemetry
 from mindie_agent.sim.ir.sla_ramp import SlaRampPoint, SlaRampSeries
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, scalar_present
@@ -67,8 +66,7 @@ def _operator(op_id: str, *, flops: int, vector_ops: int, hbm_bytes: int) -> Ope
     )
 
 
-@pytest.fixture
-def bundle() -> ExportBundle:
+def build_export_fixture() -> ExportBundle:
     kpis = StepKpiReceipt(
         step_span_ns=1_234_567, idle_or_wait_ns=34_567, step_l_star_ns=1_000_000,
         step_conservation_err_ns=0, waterfall_residual_ns=Metric.unobserved(), allocated_dies=2, used_dies=2,
@@ -103,6 +101,11 @@ def bundle() -> ExportBundle:
         kpi_receipt=EMPTY_SLOT if kpis is None else Slot.of(kpis), origin_receipt_sha256="a" * 64,
         repro_argv=Slot.of(("mindie-sim", "report")), repro_cmd="mindie-sim report", repro_status="runnable",
     )
+
+
+@pytest.fixture(name="bundle")
+def _export_fixture() -> ExportBundle:
+    return build_export_fixture()
 
 
 @pytest.mark.parametrize("lang", ("en", "zh"))
@@ -167,9 +170,6 @@ def test_workbench_charts_and_uncertainty_states(bundle: ExportBundle, tmp_path:
         SlaRampPoint(5, 900_000, scalar_present(0.8), scalar_present(0.9), 42, 12, True, True, "hbm"),
     )
     ramp = SlaRampSeries("decode", "tpot_ms", 1.0, points, 1, 5, 6, 5, False, ((3, 4),))
-    ladder = FiveLevelLadderMetrics(
-        40, 40, 60, 80, 100, 100, 20, 20, 20, 20, 25.0, 20, "model", 100, 80, 100, 80, 20,
-    )
     dim = SlaDimensionReceipt(
         "tpot_ms", 0.99, "context", "device_commit", "step_latency", Slot.of(1.0), Metric.unobserved(), "UNRESOLVED",
         8, 8.0, Metric.unobserved(), "unresolved_tail", "fixture",
@@ -179,14 +179,14 @@ def test_workbench_charts_and_uncertainty_states(bundle: ExportBundle, tmp_path:
         joint_dependence_model="degenerate", badge="IDEAL_FIXED_UPPER_BOUND",
     )
     chart_case = replace(
-        bundle, five_level_ladder=EMPTY_SLOT if ladder is None else Slot.of(ladder), sla_ramp=EMPTY_SLOT if ramp is None else Slot.of(ramp), workload_distribution=EMPTY_SLOT if workload is None else Slot.of(workload),
+        bundle, sla_ramp=EMPTY_SLOT if ramp is None else Slot.of(ramp), workload_distribution=EMPTY_SLOT if workload is None else Slot.of(workload),
         kpi_receipt=Slot.of(replace(bundle.kpi_receipt.value, sla_dimensions=(dim,), sla_verdict="UNRESOLVED", tail_status="unresolved_tail")),
         operators=tuple(replace(op, archetype_id="dense", subgraph_region="attention", stream_index=index % 2)
                         for index, op in enumerate(bundle.operators)),
     )
     html = export_html_workbench(chart_case, tmp_path / "charts.html").read_text(encoding="utf-8")
     assert html.count("<svg ") == 6
-    assert "Waterfall delta: 20 ns" in html and "Single-Archetype Representative · dense" in html
+    assert "Step bounds and gaps" in html and "Single-Archetype Representative · dense" in html
     assert "b_goodput_opt=5" in html and "b_sla_max=5" in html and "Unresolved 3–4" in html
     assert 'fill="#f28b8b"' in html and 'data-state="unresolved_tail"' in html
     assert "[IDEAL_FIXED_UPPER_BOUND]" in html and "Stage 0" in html

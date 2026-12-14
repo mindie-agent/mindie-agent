@@ -18,10 +18,10 @@ from typing import Literal
 from mindie_agent.sim.catalog.draft import draft_companion_fields, draft_config_bool
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonValue,
+    is_wire_null,
     wire_array,
     wire_integer,
     wire_mapping,
@@ -100,17 +100,17 @@ class CompanionDraft:
 
     @classmethod
     def from_checkpoint_config(cls, raw: Mapping[str, JsonValue]) -> CompanionDraft:
-        raw_fields = tuple(raw.items())
-        spec = wire_mapping(declared_field(raw_fields, "speculators_config").value_or({}),
-                            "draft_speculators_config_invalid")
-        dflash = wire_mapping(declared_field(raw_fields, "dflash_config").value_or({}),
-                              "draft_dflash_config_invalid")
-        transformer = wire_mapping(declared_field(raw_fields, "transformer_layer_config").value_or({}),
-                                   "draft_transformer_layer_config_invalid")
-        config = {**transformer, **spec, **dflash, **raw}
-        fields = tuple(config.items())
-        architectures = wire_array(declared_field(fields, "architectures").value_or([]),
-                                   "draft_checkpoint_architectures_invalid")
+        def _field(mapping: Mapping[str, JsonValue], key: str, default: JsonValue) -> JsonValue:
+            if key not in mapping:
+                return default
+            val = mapping[key]
+            return default if val is None or is_wire_null(val) else val
+
+        spec = wire_mapping(_field(raw, "speculators_config", {}), "draft_speculators_config_invalid")
+        dflash = wire_mapping(_field(raw, "dflash_config", {}), "draft_dflash_config_invalid")
+        transformer = wire_mapping(_field(raw, "transformer_layer_config", {}), "draft_transformer_layer_config_invalid")
+        config: dict[str, JsonValue] = {**transformer, **spec, **dflash, **raw}
+        architectures = wire_array(_field(config, "architectures", []), "draft_checkpoint_architectures_invalid")
         declared_algorithm = next(
             (_CHECKPOINT_ALGORITHMS[name] for name in architectures
              if isinstance(name, str) and name in _CHECKPOINT_ALGORITHMS),
@@ -122,13 +122,13 @@ class CompanionDraft:
         extra = draft_companion_fields(config)
 
         def integer(key: str, default: JsonValue = JsonNull.NULL) -> int:
-            return wire_integer(declared_field(fields, key).value_or(default), f"draft_checkpoint_{key}_invalid")
+            return wire_integer(_field(config, key, default), f"draft_checkpoint_{key}_invalid")
 
         def boolean(key: str, default: bool) -> bool:
-            return draft_config_bool(declared_field(fields, key).value_or(default), f"draft_checkpoint_{key}_invalid")
+            return draft_config_bool(_field(config, key, default), f"draft_checkpoint_{key}_invalid")
 
         is_dspark = method == "dspark"
-        raw_window = declared_field(fields, "sliding_window").value_or(JsonNull.NULL)
+        raw_window = _field(config, "sliding_window", JsonNull.NULL)
         window = 0 if raw_window is JsonNull.NULL else integer("sliding_window")
         if is_dspark and not window:
             raise ModelingError("draft_checkpoint_requires_swa_geometry")
@@ -139,7 +139,7 @@ class CompanionDraft:
             ))
             if method == "dflash2" else EMPTY_SLOT
         )
-        layer_types = wire_array(declared_field(fields, "layer_types").value_or([]), "draft_layer_types_invalid")
+        layer_types = wire_array(_field(config, "layer_types", []), "draft_layer_types_invalid")
         full_layers = tuple(index for index, kind in enumerate(layer_types) if kind == "full_attention")
         causal = boolean("causal", boolean("full_attention_causal", method not in {"dflash", "dflash2"}))
         separate_window_mask = "sliding_window_non_causal" in config or (
@@ -147,8 +147,7 @@ class CompanionDraft:
         )
         target_layers = tuple(
             wire_integer(value, "draft_target_layer_id_invalid")
-            for value in wire_array(declared_field(fields, "target_layer_ids").value_or([]),
-                                    "draft_target_layer_ids_invalid")
+            for value in wire_array(_field(config, "target_layer_ids", []), "draft_target_layer_ids_invalid")
         )
         return cls(
             "dspark" if is_dspark else "eagle3" if method == "eagle3" else "dflash",

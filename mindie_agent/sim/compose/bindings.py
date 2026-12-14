@@ -18,7 +18,6 @@ from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS
 from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 from mindie_agent.sim.ir.total_values import JsonNull
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import plain_json_value
 
 if TYPE_CHECKING:
@@ -153,12 +152,11 @@ def binding_origin(runtime: Software | None, section: str, name: str) -> str | N
     section_map = runtime.kernels.get(section)
     if not isinstance(section_map, (dict, list, str)) or name not in section_map:
         return None
-    table = declared_field(runtime.metadata, RECIPE_BINDING_ORIGINS_KEY)
-    if table.present and isinstance(table.value, dict):
-        declared = table.value.get(f"{section}.{name}")
-        if isinstance(declared, str) and declared in ALLOWED_BINDING_ORIGINS:
-            return declared
-    if section == "lowerings" and is_automatic_lowering(runtime.metadata, name):
+    overrides = runtime.execution_overrides
+    declared = overrides.binding_origin_for(section, name)
+    if declared.present:
+        return declared.value
+    if section == "lowerings" and name in overrides.automatic_lowerings:
         return "body_default"
     return "caller"
 

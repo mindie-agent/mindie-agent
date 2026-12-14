@@ -16,34 +16,36 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import predict
 from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_specs import RecurrentKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
 from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration
+from mindie_agent.sim.ir.op_enums import KernelFamily
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
-from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.attention_builders import gqa
+from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.prediction.frontend.attention_builders import gqa_logical
 from mindie_agent.sim.prediction.frontend.gqa_request_geometry import (
     _selected_supports_sparse_selection,
 )
 from mindie_agent.sim.prediction.frontend.mla_resource_fusion import (
     _ARCH35_PROFILE,
-    lower_native_fusions,
+    lower_native_fusions_logical,
 )
 from mindie_agent.sim.prediction.frontend.mqsmla_builders import _serialize_manifest_binding
 from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import GDN_RECURRENT_RECIPE
 from mindie_agent.sim.prediction.frontend.software_bindings import (
     Selection,
-    lower_operators,
+    lower_operators_logical,
     select,
 )
 from mindie_agent.sim.prediction.operators.linear_attention.leaf import GDN_CHUNK32_TOKENS
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.prediction.structure_groups import _DeclaredSubgraph, _MlaPrologView
-from mindie_agent.sim.prediction.transforms import lower_implementations
+from mindie_agent.sim.prediction.transforms import lower_implementations_logical
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import (
     ManifestBinding,
     RecipeLoweringBinding,
@@ -61,7 +63,7 @@ pytestmark = pytest.mark.tier0
 _FIRST_SEGMENT = 1
 _NEXT_SEGMENT = _FIRST_SEGMENT + 1
 _CAPTURE_KEY = CaptureSegmentKey("body", "body", _FIRST_SEGMENT)
-_MLA_OPTIONS = {"roles": ["mla_prolog"]}
+_MLA_OPTIONS: dict[str, JsonValue] = {"roles": ["mla_prolog"]}
 _TWO_REQUESTS = 2
 _OUTPUT_TOKENS_WITH_DECODE = 2
 _KDA_QUERY_TOKENS = 64
@@ -73,14 +75,23 @@ _RECURRENT_CASE_OPTIONS = {
 }
 
 
-def _op(op_id: str, family: str, *, phase: str = "decode") -> OpSpec:
-    return OpSpec(
-        op_id=op_id, family=family, phase=phase, stage=0, layer=0, requests=(),
-        semantic_shape=(), local_shape=(), padded_shape=(), launch_shape=(), dtype="bf16",
+def _op(op_id: str, family: KernelFamily, *, phase: str = "decode") -> LogicalOpNode:
+    role: LogicalRole = "denoise" if phase == "denoise_step" else "decode"
+    tensor = TensorSpec("x", (), DTypeCode.BF16, 0)
+    return LogicalOpNode(
+        op_id=op_id,
+        semantic_kind=family,
+        layer_idx=0,
+        role=role,
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role=family,
     )
 
 
-def _assert_declarative_lowering(stack: str, binding: RecipeLoweringBinding, op: OpSpec) -> Selection:
+def _assert_declarative_lowering(stack: str, binding: RecipeLoweringBinding, op: LogicalOpNode) -> Selection:
     lowerings = {binding.selector: compile_selector_lowering_policy(((binding, dict(binding.options)),))}
     selected = select(lowerings, binding.selector)
     assert selected is not None
@@ -89,8 +100,8 @@ def _assert_declarative_lowering(stack: str, binding: RecipeLoweringBinding, op:
 
     runtime = Software(stack_impl=stack, kernels={"lowerings": lowerings}, lowering_passes=())
     ops = (op,)
-    assert lower_operators(ops, lowerings, final=True) == ops
-    assert lower_implementations(ops, runtime, "bf16") == ops
+    assert lower_operators_logical(ops, lowerings, final=True) == ops
+    assert lower_implementations_logical(ops, runtime, "bf16") == ops
     return selected
 
 
@@ -112,7 +123,7 @@ def test_diffusion_native_binding_survives_frontend(
     options = (("op_name", op_name),) if implementation == "mindie_sd_custom_ops" else ()
     binding = RecipeLoweringBinding(selector, implementation, options=options)
     selected = _assert_declarative_lowering(
-        "diffusion-native", binding, _op(selector, selector, phase="denoise_step"),
+        "diffusion-native", binding, _op(selector, "elementwise", phase="denoise_step"),
     )
     assert selected.options["op_name"] == op_name
     assert _selected_supports_sparse_selection(selected) is sparse
@@ -121,7 +132,7 @@ def test_diffusion_native_binding_survives_frontend(
 @pytest.mark.parametrize("implementation", ["ascendc_grouped_nd_bf16", "ascend_w4a8_msd_grouped_down"])
 def test_vllm_ascend_grouped_gemm_binding_survives_frontend(implementation: str) -> None:
     binding = RecipeLoweringBinding("grouped_gemm", implementation)
-    _assert_declarative_lowering("vllm-ascend", binding, _op("moe.down", binding.selector))
+    _assert_declarative_lowering("vllm-ascend", binding, _op("moe.down", "grouped_gemm"))
 
 
 def test_diffusion_native_custom_gqa_binding_reaches_request_builder() -> None:
@@ -133,12 +144,12 @@ def test_diffusion_native_custom_gqa_binding_reaches_request_builder() -> None:
     selected = select(runtime.kernels["lowerings"], "gqa_attention")
     assert selected is not None and selected.name == "mindie_sd_custom_ops"
     view = RequestView.create("request", 1, 0, False, "prefill")
-    attention = gqa(
+    attention = gqa_logical(
         prefix="layer", plan=model.layer_plans[0], views=(view,), stage=0, deps="input",
         model=model, parallel=runtime.parallel, quant=model.quant.value, mode=view.phase,
         padded_tokens=view.q_len, runtime=runtime, machine=case.machine,
     )
-    assert any(op.family == "attention" for op in attention.ops)
+    assert any(node.semantic_kind == "attention" for node in attention.nodes)
 
 
 def test_vllm_ascend_grouped_gemm_bf16_nd_option_emits_declarative_binding() -> None:
@@ -154,7 +165,7 @@ def test_vllm_ascend_grouped_gemm_bf16_nd_option_emits_declarative_binding() -> 
     )
     binding, = (entry for entry in plan.recipe_bindings if entry.selector == "grouped_gemm")
     assert binding.recipe_id == "ascendc_grouped_nd_bf16"
-    _assert_declarative_lowering("vllm-ascend", binding, _op("moe.down", binding.selector))
+    _assert_declarative_lowering("vllm-ascend", binding, _op("moe.down", "grouped_gemm"))
 
 
 def test_mqsmla_serializes_mapping_and_typed_manifest_binding() -> None:
@@ -163,16 +174,24 @@ def test_mqsmla_serializes_mapping_and_typed_manifest_binding() -> None:
     assert _serialize_manifest_binding(binding) == binding.to_dict()
 
 
-def _mla_members(capture: PhysicalCaptureDeclaration) -> tuple[OpSpec, OpSpec]:
+def _mla_members(capture: PhysicalCaptureDeclaration) -> tuple[LogicalOpNode, LogicalOpNode]:
     group = _DeclaredSubgraph(
         "layer.mla_prolog", role=Slot.of("mla_prolog"),
         mla_prolog=Slot.of(_MlaPrologView(0, 0, "", "", (), "", "", "", False)),
     )
-    norm = replace(_op("kv.norm", "rmsnorm"), recipe="kv_norm", capture=Slot.of(capture))
+    norm = replace(
+        _op("kv.norm", "rmsnorm"),
+        capture=Slot.of(capture),
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("kv_norm"))),
+    )
     store = replace(
-        _op("kv.store", "kv_store"), recipe="kv_store", deps=(norm.op_id,),
-        capture=Slot.of(capture), execution=OpExecutionContract(lowering=OpLoweringContract(
-            structure_subgraph_memberships=(group,), structure_subgraphs=(group,),
+        _op("kv.store", "cache_store"),
+        data_deps=(norm.op_id,),
+        capture=Slot.of(capture),
+        execution=OpExecutionContract(lowering=OpLoweringContract(
+            implementation=Slot.of("kv_store"),
+            structure_subgraph_memberships=(group,),
+            structure_subgraphs=(group,),
         )),
     )
     return norm, store
@@ -183,12 +202,12 @@ def test_mla_fusion_preserves_capture_assignment() -> None:
         graph_captured=Slot.of(True), segment_ordinal=_FIRST_SEGMENT,
         segment=Slot.of(_CAPTURE_KEY), mode=Slot.of("aclgraph_piecewise"),
     ))
-    options = {**_MLA_OPTIONS, "traffic_profile": _ARCH35_PROFILE}
-    fused, = lower_native_fusions(members, Software(), options)
+    options: dict[str, JsonValue] = {**_MLA_OPTIONS, "traffic_profile": _ARCH35_PROFILE}
+    fused, = lower_native_fusions_logical(members, Software(), options)
     assert fused.capture.value.graph_captured.value
     assert fused.capture.value.segment_ordinal == _FIRST_SEGMENT
-    assert fused.capture_replay.segment.value == _CAPTURE_KEY
-    assert fused.capture_replay.mode.value == "aclgraph_piecewise"
+    assert fused.capture.value.segment.value == _CAPTURE_KEY
+    assert fused.capture.value.mode.value == "aclgraph_piecewise"
 
 
 @pytest.mark.parametrize(("first", "second"), [
@@ -203,9 +222,9 @@ def test_mla_fusion_rejects_mixed_capture_assignment(
     first: PhysicalCaptureDeclaration, second: PhysicalCaptureDeclaration,
 ) -> None:
     norm, store = _mla_members(second)
-    members = (norm.with_capture(first), store)
+    members = (replace(norm, capture=Slot.of(first)), store)
     with pytest.raises(ModelingError, match="^native_fusion_crosses_graph_capture_boundary$"):
-        lower_native_fusions(members, Software(), _MLA_OPTIONS)
+        lower_native_fusions_logical(members, Software(), _MLA_OPTIONS)
 
 
 def test_gdn_default_chunk32_prefill_replays_all_three_leaves() -> None:

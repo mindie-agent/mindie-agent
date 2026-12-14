@@ -116,10 +116,14 @@ def test_w3_qa_mcp_kb_schema_keywords_minimum_and_intent_guidance() -> None:
         kb_bytes = sum(len(json.dumps(by_name[k], separators=(",", ":")).encode("utf-8")) for k in ("kb_query", "kb_explain"))
         assert kb_bytes <= 954, f"KB schema exceeded 954 B: {kb_bytes}"
 
-        for tool_name in ("kb_query", "kb_explain"):
-            desc = by_name[tool_name]["description"].lower()
-            assert ("kb" in desc) or ("knowledge base" in desc)
-            assert by_name[tool_name]["inputSchema"]["properties"]["token_budget"].get("minimum") == 256
+        for tool_name, maximum in (("kb_query", 64_000), ("kb_explain", 128_000)):
+            tool = by_name[tool_name]
+            # The wire name identifies both tools even where an optional description is absent.
+            assert tool["name"].startswith("kb_")
+            assert len(json.dumps(tool, separators=(",", ":")).encode("utf-8")) <= 450
+            props = tool["inputSchema"]["properties"]
+            assert props["conditions"]["type"] == "object"
+            assert props["token_budget"] == {"type": "integer", "minimum": 256, "maximum": maximum}
 
         exp_desc = by_name["kb_explain"]["description"].lower()
         assert "apply" in exp_desc and "condition" in exp_desc and "reference" in exp_desc and "@rev" in exp_desc

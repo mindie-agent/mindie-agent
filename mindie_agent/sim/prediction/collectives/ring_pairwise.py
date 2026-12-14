@@ -33,17 +33,128 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, TypeVar, runtime_checkable
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    runtime_checkable,
+)
 
+from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow, TransportOptions
-from mindie_agent.sim.schema.operators import OpSpec
 
-from ..communication import CommunicationWork, RoutedMessage
+from ..communication import CommunicationWork, RoutedHop, RoutedMessage
 from .peer_traffic import PeerTraffic
 from .transport import CollectiveTopologySpec, TopologySource, _OnCompletion
+
+_CollectiveOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+
+_P2P_FAMILIES = frozenset({
+    "p2p", "pp_p2p", "p2p_send_recv", "hcom_send", "hcom_send_", "hcom_receive_",
+    "hcom_recv_", "hcclsend", "hcclrecv", "hcclsendrecv", "send_recv",
+    "send", "recv", "cache_transfer", "state_publish", "state_transfer",
+})
+_COLLECTIVE_FAMILY_ALIASES = MappingProxyType({
+    "all_reduce": "allreduce", "tp_allreduce": "allreduce", "tp_all_reduce": "allreduce",
+    "hcclallreduce": "allreduce", "hccl_allreduce": "allreduce",
+    "reducescatter": "reduce_scatter", "tp_reduce_scatter": "reduce_scatter",
+    "sp_reduce_scatter": "reduce_scatter", "hcclreducescatter": "reduce_scatter",
+    "hccl_reduce_scatter": "reduce_scatter",
+    "all_gather": "allgather", "tp_allgather": "allgather", "sp_allgather": "allgather",
+    "hcclallgather": "allgather", "hccl_allgather": "allgather",
+    "all_to_all": "alltoall", "hcclalltoall": "alltoall",
+    "all_to_all_v": "alltoallv", "hcclalltoallv": "alltoallv",
+})
+
+
+def _canonical_collective_family(raw: str, *, collapse_p2p: bool = False) -> str:
+    token = raw.strip().lower()
+    if collapse_p2p and token in _P2P_FAMILIES:
+        return "p2p"
+    mapped = _COLLECTIVE_FAMILY_ALIASES.get(token)
+    return mapped if mapped is not None else token
+
+
+def _collective_semantics(op: _CollectiveOp) -> CollectiveSemantics | None:
+    if op.semantics.present:
+        match op.semantics.value:
+            case CollectiveSemantics() as sem:
+                return sem
+            case _:
+                return None
+    return None
+
+
+def _physical_collective_spec(op: PhysicalKernelOp) -> CollectiveKernelSpec | None:
+    match op.spec:
+        case CollectiveKernelSpec() as spec:
+            return spec
+        case _:
+            return None
+
+
+def _physical_family(op: PhysicalKernelOp) -> str:
+    spec = _physical_collective_spec(op)
+    return spec.collective if spec is not None else op.family
+
+
+def _collective_family_of(op: _CollectiveOp) -> str:
+    sem = _collective_semantics(op)
+    if sem is not None:
+        return sem.collective_kind
+    if isinstance(op, PhysicalKernelOp):
+        return _physical_family(op)
+    if op.sharding.collective.present:
+        return op.sharding.collective.value
+    return op.semantic_kind
+
+
+def _physical_dtype(op: PhysicalKernelOp) -> str | None:
+    spec = _physical_collective_spec(op)
+    if spec is not None:
+        return spec.dtype.value
+    if op.outputs:
+        return op.outputs[0].dtype.value
+    return op.inputs[0].dtype.value if op.inputs else None
+
+
+def _logical_port_dtype(op: LogicalOpNode) -> str | None:
+    if op.logical_outputs:
+        return op.logical_outputs[0].dtype.value
+    if op.logical_inputs:
+        return op.logical_inputs[0].dtype.value
+    for geom in (*op.ports.tensor_outputs, *op.ports.tensor_inputs):
+        if geom.dtype.present:
+            return geom.dtype.value.value
+    return None
+
+
+def _collective_dtype(op: _CollectiveOp) -> str | None:
+    if isinstance(op, PhysicalKernelOp):
+        return _physical_dtype(op)
+    dt = op.quant.comm_dtype if op.quant.comm_dtype.present else op.quant.payload_dtype
+    if dt.present:
+        return dt.value.value
+    return _logical_port_dtype(op)
+
+
+def _collective_declared_hbm_bytes(op: _CollectiveOp) -> float:
+    if isinstance(op, PhysicalKernelOp):
+        return 0.0
+    rw = op.execution.lowering.resource_work
+    if rw.present:
+        return float(rw.value.total_hbm_bytes)
+    return float(op.execution.memory.cert_hbm_bytes.value) if op.execution.memory.cert_hbm_bytes.present else 0.0
 
 if TYPE_CHECKING:
     from ..engine import Engine, Event
@@ -64,6 +175,23 @@ if TYPE_CHECKING:
         def collective_plan(self) -> Callable[[], _CollectiveProgram] | None: ...
 
 
+_EngineT = TypeVar("_EngineT", contravariant=True)
+
+
+class _ParticipantGroup(Protocol[_EngineT]):
+    @property
+    def ranks(self) -> tuple[int, ...]: ...
+
+    def start_participants(
+        self, engine: _EngineT, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]: ...
+
+
+class _MessageGroup(Protocol):
+    @property
+    def messages(self) -> tuple[RoutedMessage, ...]: ...
+
+
 class CollectivePlanOptions(TypedDict, total=False):
     max_inflight_per_rank: int | None
     chunk_bytes: int | None
@@ -82,7 +210,7 @@ class _PlanOptionsSource(Protocol):
     @property
     def plan_options(
         self,
-    ) -> CollectivePlanOptions | Callable[[OpSpec], CollectivePlanOptions]: ...
+    ) -> CollectivePlanOptions | Callable[[_CollectiveOp], CollectivePlanOptions]: ...
 
 
 @runtime_checkable
@@ -94,7 +222,7 @@ class _GroupRailSource(Protocol):
 _RecipeValue = TypeVar("_RecipeValue")
 
 
-def plan_options(recipe: _RecipeValue, op: OpSpec) -> CollectivePlanOptions:
+def plan_options(recipe: _RecipeValue, op: _CollectiveOp) -> CollectivePlanOptions:
     """A source template may derive its finite peer window from group geometry."""
     if not isinstance(recipe, _PlanOptionsSource):
         return {}
@@ -117,6 +245,83 @@ def _ready_by_rank(ranks: tuple[int, ...], ready_by_rank: Mapping[int, Event]) -
 def _joint_complete(engine: ProgramRuntime, name: str, events: Iterable[Event], ready: Event, owner: str) -> Event:
     return engine.submit(name + ":complete", after=tuple(events) or (ready,),
                          owner=owner)
+
+
+def _start_plan_groups(
+    groups: Iterable[_ParticipantGroup[_EngineT]],
+    ranks: tuple[int, ...],
+    engine: _EngineT,
+    name: str,
+    ready_by_rank: Mapping[int, Event],
+    *,
+    owner: str,
+    error_prefix: str,
+) -> dict[int, Event]:
+    _ready_by_rank(ranks, ready_by_rank)
+    events: dict[int, Event] = {}
+    for index, group in enumerate(groups):
+        part = group.start_participants(
+            engine, f"{name}:group{index}",
+            {rank: ready_by_rank[rank] for rank in group.ranks}, owner=owner,
+        )
+        overlap = set(events) & set(part)
+        if overlap:
+            raise ModelingError(f"{error_prefix}_rank_accounted_twice:" + ",".join(map(str, sorted(overlap))))
+        events.update(part)
+    if set(events) != set(ranks):
+        raise ModelingError(f"{error_prefix}_group_completion_missing")
+    return events
+
+
+def _validate_direct_messages(groups: Iterable[_MessageGroup], path_model: str, error_prefix: str) -> None:
+    if path_model not in {"direct", "store_forward"}:
+        raise ModelingError(f"{error_prefix}_path_model_unsupported:{path_model}")
+    if path_model == "direct" and any(len(message.hops) != 1 for group in groups for message in group.messages):
+        raise ModelingError(f"{error_prefix}_multihop_requires_store_forward_declaration")
+
+
+def _accumulate_hop_resources(
+    hop: RoutedHop,
+    useful: dict[str, float],
+    wire: dict[str, float],
+    transactions: dict[str, int | None],
+    frames: dict[str, tuple[int, int] | None],
+) -> None:
+    for resource in hop.demand:
+        useful[resource] = (useful[resource] + hop.useful_bytes) if resource in useful else hop.useful_bytes
+        wire[resource] = (wire[resource] + hop.wire_bytes) if resource in wire else hop.wire_bytes
+        existing_tx = transactions.get(resource)
+        if resource not in transactions:
+            transactions[resource] = hop.transactions
+        elif hop.transactions is None or existing_tx is None:
+            transactions[resource] = None
+        else:
+            transactions[resource] = existing_tx + hop.transactions
+        if resource not in frames:
+            frames[resource] = hop.transaction_frame
+        elif frames[resource] != hop.transaction_frame:
+            frames[resource] = None
+
+
+def _lower_transport_collective(
+    context: _CollectiveRecipeContext, *, stage_name: str, path_model: str, error_prefix: str, empty_without_link: bool,
+) -> KernelProgram:
+    from ..program.stages import KernelProgram, Stage
+
+    if any(amount for role, amount in context.native_work.items() if role != "link"):
+        raise ModelingError(f"{error_prefix}_requires_transport_only_work")
+    if path_model not in {"direct", "store_forward"}:
+        raise ModelingError(f"{error_prefix}_path_model_unsupported:{path_model}")
+    has_link = bool(context.native_work["link"]) if "link" in context.native_work else False
+    if context.collective_plan is None:
+        if not has_link:
+            return KernelProgram((), minimum_ms=context.minimum_ms)
+        raise ModelingError(f"{error_prefix}_requires_bound_topology")
+    if empty_without_link and not has_link:
+        return KernelProgram((), minimum_ms=context.minimum_ms)
+    plan = context.collective_plan()
+    plan.validate_path_model(path_model)
+    return KernelProgram((Stage(stage_name, program=Slot.of(plan)),), minimum_ms=context.minimum_ms)
 
 
 @dataclass(frozen=True)
@@ -228,31 +433,10 @@ class RingPlan:
     def start_participants(
         self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        _ready_by_rank(self.ranks, ready_by_rank)
-        events: dict[int, Event] = {}
-        for index, group in enumerate(self.groups):
-            part = group.start_participants(
-                engine, f"{name}:group{index}",
-                {rank: ready_by_rank[rank] for rank in group.ranks}, owner=owner)
-            overlap = set(events) & set(part)
-            if overlap:
-                raise ModelingError(
-                    "ring_collective_rank_accounted_twice:"
-                    + ",".join(map(str, sorted(overlap))))
-            events.update(part)
-        if set(events) != set(self.ranks):
-            raise ModelingError("ring_collective_group_completion_missing")
-        return events
+        return _start_plan_groups(self.groups, self.ranks, engine, name, ready_by_rank, owner=owner, error_prefix="ring_collective")
 
     def validate_path_model(self, path_model: str) -> None:
-        if path_model not in {"direct", "store_forward"}:
-            raise ModelingError(
-                f"ring_collective_path_model_unsupported:{path_model}")
-        if path_model == "direct" and any(
-                len(message.hops) != 1
-                for group in self.groups for message in group.messages):
-            raise ModelingError(
-                "ring_collective_multihop_requires_store_forward_declaration")
+        _validate_direct_messages(self.groups, path_model, "ring_collective")
 
 
 @dataclass(frozen=True)
@@ -442,21 +626,7 @@ class PairwisePlan:
     def start_participants(
         self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        _ready_by_rank(self.ranks, ready_by_rank)
-        events: dict[int, Event] = {}
-        for index, group in enumerate(self.groups):
-            part = group.start_participants(
-                engine, f"{name}:group{index}",
-                {rank: ready_by_rank[rank] for rank in group.ranks}, owner=owner)
-            overlap = set(events) & set(part)
-            if overlap:
-                raise ModelingError(
-                    "pairwise_collective_rank_accounted_twice:"
-                    + ",".join(map(str, sorted(overlap))))
-            events.update(part)
-        if set(events) != set(self.ranks):
-            raise ModelingError("pairwise_collective_group_completion_missing")
-        return events
+        return _start_plan_groups(self.groups, self.ranks, engine, name, ready_by_rank, owner=owner, error_prefix="pairwise_collective")
 
     def validate_path_model(self, path_model: str) -> None:
         if path_model not in {"direct", "store_forward"}:
@@ -504,19 +674,10 @@ class RingCollective:
     algorithm: ClassVar[str] = "ring"
 
     def lower(self, context: _CollectiveRecipeContext) -> KernelProgram:
-        from ..program.stages import KernelProgram, Stage
-
-        if any(amount for role, amount in context.native_work.items() if role != "link"):
-            raise ModelingError("ring_collective_requires_transport_only_work")
-        if self.path_model not in {"direct", "store_forward"}:
-            raise ModelingError(f"ring_collective_path_model_unsupported:{self.path_model}")
-        if not context.native_work.get("link"):
-            return KernelProgram((), minimum_ms=context.minimum_ms)
-        if context.collective_plan is None:
-            raise ModelingError("ring_collective_requires_bound_topology")
-        plan = context.collective_plan()
-        plan.validate_path_model(self.path_model)
-        return KernelProgram((Stage("ring", program=Slot.of(plan)),), minimum_ms=context.minimum_ms)
+        return _lower_transport_collective(
+            context, stage_name="ring", path_model=self.path_model,
+            error_prefix="ring_collective", empty_without_link=True,
+        )
 
 
 @dataclass(frozen=True)
@@ -527,21 +688,10 @@ class PairwiseCollective:
     algorithm: ClassVar[str] = "pairwise"
 
     def lower(self, context: _CollectiveRecipeContext) -> KernelProgram:
-        from ..program.stages import KernelProgram, Stage
-
-        if any(amount for role, amount in context.native_work.items() if role != "link"):
-            raise ModelingError("pairwise_collective_requires_transport_only_work")
-        if self.path_model not in {"direct", "store_forward"}:
-            raise ModelingError(
-                f"pairwise_collective_path_model_unsupported:{self.path_model}")
-        if context.collective_plan is None:
-            if not context.native_work.get("link"):
-                return KernelProgram((), minimum_ms=context.minimum_ms)
-            raise ModelingError("pairwise_collective_requires_bound_topology")
-        plan = context.collective_plan()
-        plan.validate_path_model(self.path_model)
-        return KernelProgram((Stage("pairwise", program=Slot.of(plan)),),
-                             minimum_ms=context.minimum_ms)
+        return _lower_transport_collective(
+            context, stage_name="pairwise", path_model=self.path_model,
+            error_prefix="pairwise_collective", empty_without_link=False,
+        )
 
 
 @dataclass(frozen=True)
@@ -630,31 +780,10 @@ class OneShotPlan:
     def start_participants(
         self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        _ready_by_rank(self.ranks, ready_by_rank)
-        events: dict[int, Event] = {}
-        for index, group in enumerate(self.groups):
-            part = group.start_participants(
-                engine, f"{name}:group{index}",
-                {rank: ready_by_rank[rank] for rank in group.ranks}, owner=owner)
-            overlap = set(events) & set(part)
-            if overlap:
-                raise ModelingError(
-                    "oneshot_collective_rank_accounted_twice:"
-                    + ",".join(map(str, sorted(overlap))))
-            events.update(part)
-        if set(events) != set(self.ranks):
-            raise ModelingError("oneshot_collective_group_completion_missing")
-        return events
+        return _start_plan_groups(self.groups, self.ranks, engine, name, ready_by_rank, owner=owner, error_prefix="oneshot_collective")
 
     def validate_path_model(self, path_model: str) -> None:
-        if path_model not in {"direct", "store_forward"}:
-            raise ModelingError(
-                f"oneshot_collective_path_model_unsupported:{path_model}")
-        if path_model == "direct" and any(
-                len(message.hops) != 1
-                for group in self.groups for message in group.messages):
-            raise ModelingError(
-                "oneshot_collective_multihop_requires_store_forward_declaration")
+        _validate_direct_messages(self.groups, path_model, "oneshot_collective")
 
     def accounting(self, *, source_ranks: Iterable[int] | None = None) -> CommunicationWork:
         """Derive wire/useful/framing accounting directly from executed messages."""
@@ -690,18 +819,7 @@ class OneShotPlan:
                 for hop in message.hops:
                     routed_useful += hop.useful_bytes
                     physical_wire += hop.wire_bytes
-                    for resource in hop.demand:
-                        useful[resource] = useful.get(resource, 0.0) + hop.useful_bytes
-                        wire[resource] = wire.get(resource, 0.0) + hop.wire_bytes
-                        previous_tx = transactions.get(resource, 0)
-                        if hop.transactions is None or previous_tx is None:
-                            transactions[resource] = None
-                        else:
-                            transactions[resource] = previous_tx + hop.transactions
-                        if resource not in transaction_frames:
-                            transaction_frames[resource] = hop.transaction_frame
-                        elif transaction_frames[resource] != hop.transaction_frame:
-                            transaction_frames[resource] = None
+                    _accumulate_hop_resources(hop, useful, wire, transactions, transaction_frames)
                     path_latency += hop.latency_ms
                 group_path_latency = max(group_path_latency, path_latency)
                 max_path_latency = max(max_path_latency, path_latency)
@@ -727,20 +845,7 @@ class OneShotCollective:
     algorithm: ClassVar[str] = "oneshot"
 
     def lower(self, context: _CollectiveRecipeContext) -> KernelProgram:
-        from ..program.stages import KernelProgram, Stage
-
-        if any(amount for role, amount in context.native_work.items() if role != "link"):
-            raise ModelingError("oneshot_collective_requires_transport_only_work")
-        if self.path_model not in {"direct", "store_forward"}:
-            raise ModelingError(
-                f"oneshot_collective_path_model_unsupported:{self.path_model}")
-        if context.collective_plan is None:
-            if not context.native_work.get("link"):
-                return KernelProgram((), minimum_ms=context.minimum_ms)
-            raise ModelingError("oneshot_collective_requires_bound_topology")
-        if not context.native_work.get("link"):
-            return KernelProgram((), minimum_ms=context.minimum_ms)
-        plan = context.collective_plan()
-        plan.validate_path_model(self.path_model)
-        return KernelProgram((Stage("oneshot", program=Slot.of(plan)),),
-                             minimum_ms=context.minimum_ms)
+        return _lower_transport_collective(
+            context, stage_name="oneshot", path_model=self.path_model,
+            error_prefix="oneshot_collective", empty_without_link=True,
+        )

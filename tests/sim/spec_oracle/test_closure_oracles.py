@@ -67,7 +67,13 @@ from mindie_agent.sim.export.xlsx_summary import (
     populate_summary_sheet,
 )
 from mindie_agent.sim.hub import spine as spine_mod
-from mindie_agent.sim.hub.evaluator import _bind_l2_reads, _residency_access
+from mindie_agent.sim.hub.abi_resolver import (
+    DCCI_AFTER_KERNEL_END,
+    SUPERKERNEL_FAMILY,
+    DefaultAbiCapabilityResolver,
+    load_cann_abi_snapshot,
+)
+from mindie_agent.sim.hub.evaluator import _bind_l2_reads, _residency_access, lower_physical_kernel
 from mindie_agent.sim.hub.feature_resolver import (
     FeatureCompositionWitness,
     FeatureMechanismResolver,
@@ -77,6 +83,8 @@ from mindie_agent.sim.hub.feature_resolver import (
     RationalErrorStep,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.hub.lowering import SuperKernelTransaction, seal_superkernel_region
 from mindie_agent.sim.hub.roofline import dram_service, kernel_roofline
 from mindie_agent.sim.ir.affine_legalize import (
     AliasZeroCopyWitness,
@@ -102,14 +110,16 @@ from mindie_agent.sim.ir.bindings import (
     PhysicalRouteKey,
     ResourceKey,
     StoragePoolId,
+    ValidatedDomainId,
     canonical_json_value,
     canonical_sha256,
 )
-from mindie_agent.sim.ir.ceiling_ir import EventDagSpec
+from mindie_agent.sim.ir.ceiling_ir import DualBoundCertificate, EventDagSpec
 from mindie_agent.sim.ir.conservation import BitAffineIndexMap
 from mindie_agent.sim.ir.hub_contracts import ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility
 from mindie_agent.sim.ir.leaf_program import (
+    DeliveryTerm,
     DirectionalHbmAccess,
     LeafStageSpec,
     ResourceWorkTerms,
@@ -123,7 +133,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     VectorNormKernelSpec,
 )
 from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec, derive_reshard
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.logical_graph import ElimWitness, LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_semantics import (
     ActivationScalarSpec,
     LinearSemantics,
@@ -148,7 +158,8 @@ from mindie_agent.sim.ir.window_lag import (
     verify_two_window_splice,
 )
 from mindie_agent.sim.ir.workload_distribution import HandoffDemand
-from mindie_agent.sim.optimization.fusion_witness import verify_fusion_equivalence
+from mindie_agent.sim.modeling.contracts import ResourceChoiceProgram
+from mindie_agent.sim.modeling.linear_program import check_bound_certificate, solve_farkas_dual
 from mindie_agent.sim.prediction.cache_execution import CacheExecution
 from mindie_agent.sim.prediction.cache_path import SpeculativeTreeCommit
 from mindie_agent.sim.prediction.disaggregated import serving as pd_serving
@@ -176,26 +187,14 @@ from mindie_agent.sim.prediction.sharding.routing import (
     select_realization,
 )
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
+from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.public import reporting, sdk
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.reconciliation.contracts import ProfilerCapture
 from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
 from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
-from mindie_agent.sim.rewrite.dual_cert import (
-    FeasibleSpaceCoverageWitness,
-    GlobalSpaceLowerBound,
-    ResourceChoiceProgram,
-    _Demands,
-    _FeasibleSpaceProgram,
-    _memory_demands,
-    _resource_relaxation_digest,
-    check_optimality_certificate,
-    solve_dual_lower_bound,
-)
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.json_wire import encode_json
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.parallel import AxisPartition, TensorShardingSpec
 from mindie_agent.sim.schema.step import StepRequest
@@ -208,13 +207,14 @@ from mindie_agent.sim.sweep.pd import (
 )
 from tests.profiler.test_wave5c2_dvfs_sk_bridge import _CLOCK, _HARDWARE, _estimate, _kernel
 from tests.sim._support.hardware import hardware_case
+from tests.sim.hub.test_wave5c2_superkernel_and_4th_arch import a5_step as a5_step
+from tests.sim.hub.test_wave5c2_superkernel_and_4th_arch import region_inputs as region_inputs
 from tests.sim.hub.test_wave5r1_red_examples_and_admission import (
     _project_sealed_winner,
     assert_global_bound_contracts,
     assert_single_receipt_static,
 )
 from tests.sim.offload.test_wave5c2_khop_and_lag import _attempt
-from tests.sim.optimization.test_wave5c2_fusion_witness import _memory_case
 from tests.sim.prediction.test_wave5c2_disagg_resources import _handoff
 from tests.sim.prediction.test_wave5c2_disagg_resources import two_die_handoff as two_die_handoff
 from tests.sim.prediction.test_wave5c2_scoped_spec_commit import (
@@ -379,27 +379,14 @@ def test_inv_plan_identity() -> None:
 
 def test_inv_cert_published_field() -> None:
     resources = ResourceChoiceProgram(1, (10,), ())
-    obligations = ("mandatory-task:0",)
-    logical_sha = canonical_sha256(obligations)
-    program = _FeasibleSpaceProgram(
-        resources.num_resources, resources.global_work, resources.site_modes, logical_sha, obligations, 10,
-        canonical_sha256((logical_sha, obligations, 10, _resource_relaxation_digest(resources))),
-    )
-    dag = EventDagSpec((10,), ())
-    global_cert, _ = solve_dual_lower_bound(program, dag, bound_scope="global_pre_lowering")
-    assert global_cert.global_bound == Slot.of(
-        GlobalSpaceLowerBound(logical_sha, 10, 10, (FeasibleSpaceCoverageWitness(obligations, 10),)),
-    )
-    current_cert, _ = solve_dual_lower_bound(program, dag, bound_scope="current_op")
-    assert check_optimality_certificate(program, dag, current_cert)
-    assert not check_optimality_certificate(program, dag, replace(current_cert, l_global_ns=10))
+    dag = EventDagSpec((3,), ())
+    proof, _ = solve_farkas_dual(resources)
     published = {"valid_10": 10, "tampered_1000": 1000}
-    observed = {label: check_optimality_certificate(
-        program, dag, replace(global_cert, l_global_ns=value),
+    observed = {label: check_bound_certificate(
+        resources, dag, DualBoundCertificate(proof, (), 0, value),
     ) for label, value in published.items()}
     expected = {label: oracle_certificate_published_field(10, value) for label, value in published.items()}
-    # The global dual packer's HBM input uses full directional coverage by
-    # default, including a second read already served entirely from L2.
+    # Only a miss crosses the external DRAM bus on a second resident read.
     state = Slot.of(AdmissionMemoryView({0: 4096}))
     address = AddressRunPlan((AddressRun(0, 1, 1024, 1024),), sector_bytes=Slot.of(64))
     pattern = MemoryAccessPattern("warm", 0, 0, 0, "read", "mte2_aiv", 1024, address,
@@ -407,16 +394,8 @@ def test_inv_cert_published_field() -> None:
     admit_memory_ledger(pattern, state, commit=True)
     ledger, resolved, _ = admit_memory_ledger(pattern, state, commit=True)
     assert ledger.l2_hit_bytes == 1024 and ledger.dram_miss_copy_bytes == 0
-    record = directional_access_record_for(resolved, ledger, missed_coverage=Slot.of(SectorCoverage()))
-    case = _qwen_pd_case()
-    hw = resolve_hardware_env(case.machine.dies[0].sku)
-    demands = _Demands(case, load_primitives(hw.canonical_sku), "certified_upper", hw)
-    _memory_demands(demands, case, (), {}, (), access_records=(record,))
-    scope = (0, 0, 0)
-    read_ns = demands.fixed.get((*scope, "hbm_bus_r"), Fraction())
-    read_bytes = read_ns * demands.rate(scope, "hbm_bus_r") / 10**9
-    assert read_bytes.denominator == 1
-    observed["warm_compulsory_hbm_bytes"] = int(read_bytes)
+    record = directional_access_record_for(resolved, ledger)
+    observed["warm_compulsory_hbm_bytes"] = record.dram_miss_bytes
     key = (0, "warm", 0, 1024, 0)
     expected["warm_compulsory_hbm_bytes"] = oracle_l2_access_sequence(64, [(key, 1024)], (key,))[1]
     _assert_ratchet("INV-CERT-PUBLISHED-FIELD", observed, expected)
@@ -763,13 +742,18 @@ def test_inv_comm_algebra() -> None:
             0, Slot.of(group), 0, "aclgraph_full", (), (),
             capture_eligibility=Slot.of(CaptureEligibility(True, "aclgraph_full", "device_kernel")),
         )
-        return CollectiveLeaf().build_program(op, hw).total_work
+        return CollectiveLeaf().build_program(op, hw)
 
     ar = collective("allreduce", 2, ((0, 64), (64, 0)))
-    observed = {"ar_reduction_ops": ar.total_aiv_ops}
+    # The CCU performs the reduction, so the independent logical count
+    # comes from delivered elements and must not allocate vector service.
+    assert ar.total_work.total_aiv_ops == 0
+    reduced = sum(n * item.amount for stage, n in ar.stage_runs() for item in stage.deliveries
+                  if item.counter_id == "hccl_reduce_elements")
+    observed = {"ar_reduction_ops": reduced}
     expected = {"ar_reduction_ops": oracle_collective_work("allreduce", 2, 64, False)["reduction_ops"]}
     for count in (1, 2):
-        work = collective("alltoall", count)
+        work = collective("alltoall", count).total_work
         observed[f"alltoall_{count}"] = {"wire_bytes": work.hccl_bytes, "read_bytes": work.hbm_read_bytes,
                                           "write_bytes": work.hbm_write_bytes}
         expected[f"alltoall_{count}"] = oracle_collective_work("alltoall", count, 64, False)
@@ -867,8 +851,17 @@ def test_inv_pd_decode_sum() -> None:
     blocks = tuple(_certified_decode_blocks(request.prompt_tokens, request.prompt_tokens, request.output_tokens, step))
     end_context, _, elapsed = _sum_decode_prefix(request.prompt_tokens, blocks, len(full_spans))
     assert end_context == contexts.stop
-    _assert_ratchet("INV-PD-DECODE-SUM", {"decode_34_step_sum_ns": int(elapsed)},
-                    {"decode_34_step_sum_ns": oracle_pd_decode_sum(full_spans)})
+    # Profiles and scheduling may change the timings. Every prefix must
+    # still equal the literal sum at its own contexts, without truncation.
+    errors = []
+    for count in range(len(full_spans) + 1):
+        final, _, prefix = _sum_decode_prefix(request.prompt_tokens, blocks, count)
+        assert final == request.prompt_tokens + count
+        errors.append(abs(prefix - oracle_pd_decode_sum(full_spans[:count])))
+    assert max(errors) == 0
+    assert elapsed.denominator == 1
+    _assert_ratchet("INV-PD-DECODE-SUM", {"final_sum_error_ns": abs(int(elapsed) - oracle_pd_decode_sum(full_spans))},
+                    {"final_sum_error_ns": 0})
 
 
 def test_inv_causal_dvfs_waterfall() -> None:
@@ -932,10 +925,11 @@ def test_closure_ratchet_rejects_expired_red_wave() -> None:
 
 def test_inv_semantic_factorization() -> None:
     shape = (8, 8)
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 128)
     capture_a = OpaqueProvenance.from_diagnostic("source_note", "capture-a")
     capture_b = OpaqueProvenance.from_diagnostic("source_note", "capture-b")
-    linear = OpSpec(
-        "linear", "matrix", "decode", 0, 0, (), shape, shape, shape, shape,
+    linear = LogicalOpNode(
+        "linear", "matrix", 0, "decode", (tensor,), (tensor,), (), (), "matrix",
         semantics=Slot.of(LinearSemantics(transpose_b=True)), provenance=capture_a,
     )
     same = replace(linear, provenance=capture_b)
@@ -945,7 +939,7 @@ def test_inv_semantic_factorization() -> None:
         residual_order="none", gated_norm_order="none", variance_reduction=Slot(),
         activation=ActivationScalarSpec("none"), cast_spec=Slot(),
     )
-    norm = replace(linear, op_id="norm", family="rmsnorm", semantics=Slot.of(norm_semantics))
+    norm = replace(linear, op_id="norm", semantic_kind="rmsnorm", quant_role="rmsnorm", semantics=Slot.of(norm_semantics))
     shifted = replace(norm, semantics=Slot.of(replace(norm_semantics, gamma_offset=1.0)))
     projections = tuple(op.semantic_projection() for op in (linear, same, flipped, norm, shifted))
     digests = tuple(map(canonical_sha256, projections))
@@ -1038,9 +1032,17 @@ def test_inv_ledger_port_bijection(qwen_step) -> None:
 def test_inv_affine_bit_legalization() -> None:
     extent, stride, elem, base, start, end, alignment = 2, 32, 16, 0, 0, 64, 16
     index = BitAffineIndexMap((extent,), base, (stride,), elem)
+    from mindie_agent.sim.ir.op_contracts import OpPortContract
+    from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
+
     shape = (extent,)
-    view = OpSpec("strided_view", "slice_view", "decode", 0, 0, (), shape, shape, shape, shape, dtype="bf16",
-                  layout="strided")
+    view_tensor = TensorSpec("x", shape, DTypeCode.BF16, extent * 2)
+    view = LogicalOpNode(
+        "strided_view", "slice_view", 0, "decode", (view_tensor,), (view_tensor,), (), (), "slice_view",
+        ports=OpPortContract(source_layout=Slot.of(TensorLayoutDeclaration(
+            Slot.of(shape), (stride // elem,), Slot.of((end // elem,)),
+        ))),
+    )
     zero_kernel = is_zero_kernel_view(view)
     layout = BitAffineLayout("buffer", end, alignment, base, shape, (stride,), elem, DTypeCode.BF16)
     auth = AuthorizedBitRegion("producer", "output", 0, start, end)
@@ -1269,7 +1271,7 @@ def test_inv_struct_feature_comp() -> None:
     ))
 
 
-def test_inv_reduced_homomorphism(routing_receipts) -> None:
+def test_inv_reduced_homomorphism(routing_receipts) -> None:  # noqa: F811
     observed, expected = {}, {}
     for name, stages, retained_stages, indices in _CERTIFIED_WORDS:
         model = _resolve_model_spec(name)
@@ -1308,17 +1310,56 @@ def test_inv_reduced_homomorphism(routing_receipts) -> None:
     _assert_ratchet("INV-REDUCED-HOMOMORPHISM", observed, expected)
 
 
-def test_inv_fusion_equiv() -> None:
-    graph, witness = _memory_case()
-    work = verify_fusion_equivalence(graph, witness)
-    with pytest.raises(ModelingError, match="fusion_transaction_conservation"):
-        verify_fusion_equivalence(graph, replace(witness, region=replace(witness.region, eliminations=())))
-    with pytest.raises(ModelingError, match="fold"):
-        wrong_fold = replace(witness.operand_witnesses[0], constant=9)
-        verify_fusion_equivalence(graph, replace(witness, operand_witnesses=(wrong_fold,), precision_budget=1))
+@pytest.mark.usefixtures("region_inputs")
+def test_inv_fusion_equiv(request: pytest.FixtureRequest) -> None:
+    ordinary, hw, region, core, query, _ = request.getfixturevalue("region_inputs")
+    anchor = ordinary.occurrence_key
+    members = (region.members[0], (anchor[0], "consume"))
+    domain = ValidatedDomainId(f"die:{anchor[2]}:l2")
+    witness = ElimWitness(
+        "tx41", "l2:intermediate", 0, 1, 16, 16, version=7,
+        producer=Slot.of(members[0]), consumers=(members[1],), coherence_domain=Slot.of(domain),
+    )
+    txs = tuple(SuperKernelTransaction(
+        key, "write", size, members[0], (members[1],), 7, domain,
+    ) for key, size in (("tx41", 16), ("retained", 8), ("spill", 4)))
+    lowered = lower_physical_kernel(ordinary, hw, DefaultLeafFamilyRegistry()).source
+
+    def phase(idx, writes, l2):
+        work = ResourceWorkTerms(
+            aic_flops=lowered.total_work.aic_flops if idx == 0 else (),
+            aiv_ops=64 if idx else 0, l2_bytes=l2, hbm_write_bytes=sum(tx.bytes for tx in writes),
+        )
+        deliveries = tuple(DeliveryTerm(tx.transaction_id, tx.bytes) for tx in writes)
+        if l2:
+            deliveries = (*deliveries, DeliveryTerm(witness.replacement_residence_id, l2))
+        return replace(
+            lowered, occurrence_key=(*anchor[:3], members[idx][1]), execution_kind="dag",
+            stages=(LeafStageSpec(members[idx][1], work=work, deliveries=deliveries),),
+            branches=(), tile_waves=(), sync_edges=(), use_c11_wave_accel=False, total_work=work,
+        )
+
+    original = (phase(0, txs[:2], 0), phase(1, (), 0))
+    candidate = (phase(0, txs[1:2], 16), phase(1, txs[2:], 16))
+    declaration = replace(region, members=members, eliminations=(witness,))
+    abi = DefaultAbiCapabilityResolver().resolve_superkernel(
+        region=declaration, core_type=core, hw=hw, snapshot=load_cann_abi_snapshot("A5"), query=query,
+    )
+    op = replace(ordinary, abi_binding=abi, family=SUPERKERNEL_FAMILY, source_logical_ids=tuple(x[1] for x in members))
+    with pytest.raises(ModelingError, match="superkernel_elimination_identity_mismatch"):
+        seal_superkernel_region(op, hw, candidate, unfused=original, dcci_writeback_bytes=Slot.of(12),
+                                transactions=(replace(txs[0], version=8), *txs[1:]))
+    program = seal_superkernel_region(
+        op, hw, candidate, unfused=original, dcci_writeback_bytes=Slot.of(12), transactions=txs,
+    )
+    assert program.memory_delta.l2_working_set_bytes >= witness.bytes
+    assert program.phases[-1].total_work.hbm_write_bytes == 12
     _assert_ratchet("INV-FUSION-EQUIV", {
-        "write_bytes": work.write_bytes, "spill_bytes": work.spill_bytes, "fences": list(work.fences),
-        "dcci": work.dcci, "exposed_launches": work.exposed_launches,
+        "write_bytes": program.phases[0].total_work.hbm_write_bytes,
+        "spill_bytes": program.phases[1].total_work.hbm_write_bytes,
+        "fences": [edge for p in program.phases for edge in p.sync_edges],
+        "dcci": sum(st.stage_id == DCCI_AFTER_KERNEL_END for p in program.phases for st in p.stages),
+        "exposed_launches": len(program.abi.device_kernel_expansion),
     }, oracle_fusion_equiv((8,), (4,), True))
 
 
@@ -1351,7 +1392,7 @@ def test_inv_khop_offload_conservation() -> None:
     _assert_ratchet("INV-KHOP-OFFLOAD-CONSERVATION", observed, expected)
 
 
-def test_inv_disagg_resource_conservation(two_die_handoff) -> None:
+def test_inv_disagg_resource_conservation(two_die_handoff) -> None:  # noqa: F811
     engine, execution, ranks = two_die_handoff
     handoff = _handoff("request", 0, 1)
     flow, totals, _ = pd_serving._handoff_memory_work(handoff, "request", execution, ranks)

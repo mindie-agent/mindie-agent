@@ -102,7 +102,7 @@ MAX_SKILL_LINES: int = 20
 MAX_SKILL_TOKENS: int = 600
 MAX_LOGO_SVG_BYTES: int = 20 * 1024
 MAX_KIMI_SYSTEM_PROMPT_BYTES: int = 467
-CODEX_PASSTHROUGH_ENV_COUNT: int = 52
+CODEX_PASSTHROUGH_ENV_COUNT: int = 53
 _LICENSE_HEADER_LINES = (
     "Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.",
     "MindIE is licensed under Mulan PSL v2.",
@@ -554,7 +554,7 @@ def load_ssot(ssot_path: Path | None = None) -> PluginsSsot:
         raise PreconditionError(
             "SSOT_CODEX_ENV_COUNT",
             f"Expected {CODEX_PASSTHROUGH_ENV_COUNT} unique Codex passthrough env_vars, got {len(codex_env)}",
-            "Maintain exact 52-variable enterprise passthrough profile for Codex.",
+            f"Maintain the {CODEX_PASSTHROUGH_ENV_COUNT}-variable passthrough profile for Codex.",
         )
 
     surface_raw = str(mcp_raw.get("surface", "all"))

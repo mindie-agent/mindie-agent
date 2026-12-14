@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -141,19 +141,52 @@ def _run_exp_promote_to_kb(rest: list[str], op_id: str) -> int:
         return ns
     as_json, data_home = bool(ns.as_json or cli_kit.scan_cli_modes(rest)[0]), ns.data_home or resolve_data_home()
     from mindie_agent.exp.cli import _default_ledger_path
-    from mindie_agent.exp.ledger import ExperimentLedger, ExperimentNotFoundError
+    from mindie_agent.exp.ledger import (
+        ExperimentLedger,
+        ExperimentNotFoundError,
+        build_distill_candidate,
+    )
     try:
         from mindie_agent.knowledge.distill import parse_distill_payload, run_distill
         exp_id, camp = _resolve_exp_ctx(ns.exp_id, ns.campaign, data_home)
         ledger_path = ns.ledger if ns.ledger is not None else _default_ledger_path()
-        cand = ExperimentLedger(db_path=ledger_path, data_home=data_home).export_distill_candidate(camp, exp_id, title=ns.title, domain=ns.domain, tier=ns.tier, observation=ns.observation, root_cause=ns.root_cause, fix=ns.fix, require_distill_ready=not ns.allow_unverified)
-        task_state, ws_root, materials, proposal = parse_distill_payload(cand, default_workspace_root=(ns.workspace_root.expanduser() if ns.workspace_root else Path.cwd()))
+        verified = ExperimentLedger(db_path=ledger_path, data_home=data_home).verify_experiment(camp, exp_id)
+        cand = build_distill_candidate(
+            verified, title=ns.title, domain=ns.domain, tier=ns.tier, observation=ns.observation,
+            root_cause=ns.root_cause, fix=ns.fix, require_distill_ready=not ns.allow_unverified,
+        )
+        # The ledger always exports AB/BA statistics. KB reserves ablation_receipt
+        # for an independently reproduced report. A verified single experiment
+        # retains its fingerprint and artifact hashes as a single observation.
+        gate = verified.record.gate_verdict
+        kb_input = cand
+        if (
+            ns.tier in ("L2", "L3") and gate.distill_ready and gate.ablation_retained is None
+            and len(verified.record.parent_exp_ids) < 2
+            and not any(item.ref.schema.startswith("mindie-bench-ablation/") for item in verified.artifacts)
+        ):
+            kb_input = {**cand, "ablation_receipt": None}
+        task_state, ws_root, materials, proposal = parse_distill_payload(
+            kb_input, default_workspace_root=(ns.workspace_root.expanduser() if ns.workspace_root else Path.cwd())
+        )
         rcpt = run_distill(task_state=task_state, workspace_root=ws_root, materials=materials, proposal=proposal, kb_root=ns.kb_root, config_home=ns.config_home, dry_run=ns.dry_run)
-        payload = {"exp_id": exp_id, "campaign_id": camp, "candidate": cand, "distill_receipt": rcpt}
+        payload = {"exp_id": exp_id, "campaign_id": camp, "candidate": kb_input, "distill_receipt": rcpt}
         if rcpt.ok:
             res: ToolResult[Any] = ToolResult(outcome=OutcomeState.SUCCEEDED, op_id=op_id, payload=payload, exit_code=ExitCode.OK)
         elif rcpt.reason.startswith("consent_denied:"):
             res = ToolResult(outcome=OutcomeState.FAILED, op_id=op_id, payload=payload, is_error=True, exit_code=ExitCode.PRECONDITION_DENIED, error_code="CONSENT_DENIED", message=rcpt.reason, remediation=f"mindie sharing allow-root {ws_root}", effect_state=EffectState.NOT_APPLIED)
+        elif rcpt.reason == "value_gate_rejected:ablation_requires_verified_hash_linked_evidence":
+            res = ToolResult(
+                outcome=OutcomeState.FAILED, op_id=op_id, payload=payload, is_error=True,
+                exit_code=ExitCode.USAGE_ERROR, error_code="DISTILL_REJECTED", message=rcpt.reason,
+                remediation=(
+                    "Supply a mindie-distill-candidate/1 containing the full mindie-bench-ablation/1 "
+                    "report in ablation_receipt, its evidence/... path in evidence_refs and the "
+                    "report file SHA-256 in fingerprint.source_digest. Validate with "
+                    "mindie kb distill --input-file candidate.json --dry-run --json"
+                ),
+                effect_state=EffectState.NOT_APPLIED,
+            )
         else:
             ec = ExitCode.DOMAIN_GATE_3 if rcpt.reason == "redaction_blocked" else ExitCode.RUNTIME_ERROR
             res = ToolResult(outcome=OutcomeState.FAILED, op_id=op_id, payload=payload, is_error=True, exit_code=ec, error_code=rcpt.reason.upper(), message=rcpt.reason, effect_state=EffectState.NOT_APPLIED)
@@ -168,6 +201,19 @@ def _run_exp_promote_to_kb(rest: list[str], op_id: str) -> int:
         return cli_kit.emit_error_result(exc, as_json=as_json, op_id=op_id)
 
 
+def _run_remote_plan(target: str, preview_args: tuple[str, ...]) -> Mapping[str, object]:
+    """Only send a read-only planning command to the host that owns the C7 report."""
+    from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
+    from mindie_agent.offload.executor import execute_offloaded, require_success_json
+    from mindie_agent.offload.router import route_workload
+
+    policy = OffloadPolicy(tier=WorkloadTier.T2, command_domain="exp", command_name="task",
+                           target=target, requires_zero_raw_pull=True)
+    argv = ("python3", "-m", "mindie_agent", "exp", "task", "plan", *preview_args)
+    receipt = execute_offloaded(policy, route_workload(policy), argv, require_json_summary=True)
+    return require_success_json(receipt)
+
+
 def run_exp_cli(argv: Sequence[str] | None = None) -> int:
     """L3 `exp` CLI orchestrator for `promote-to-kb`, delegating all else to `exp.cli`."""
     from mindie_agent.exp import cli as exp_cli
@@ -178,7 +224,7 @@ def run_exp_cli(argv: Sequence[str] | None = None) -> int:
     if first == "promote-to-kb" and "--schema" not in pre:
         idx = args.index(first)
         return _run_exp_promote_to_kb(args[:idx] + args[idx + 1 :], generate_op_id())
-    return int(exp_cli.run_cli(args))
+    return int(exp_cli.run_cli(args, run_remote_plan=_run_remote_plan))
 
 
 def wrap_json_cli_error(parser: argparse.ArgumentParser, rc: int, captured_out: str, captured_err: str) -> int:

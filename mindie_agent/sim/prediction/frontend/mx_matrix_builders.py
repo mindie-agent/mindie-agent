@@ -12,33 +12,33 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeGuard
 
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import MatrixProjectionGeometry, NativeSelection
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixBackingDeclaration,
     MatrixExecutionDeclaration,
     OperandExecutionDeclaration,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.values.typed import rebind_op_precision
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import node_matrix_shape
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import PreparedKernelHint, PreparedKernelLayerEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
     from typing import Protocol
 
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
 
     class _MatrixSelection(Protocol):
         @property
@@ -58,10 +58,19 @@ _CALLER_QUANTIZATION_METHODS_W8A8_W8A8_MXFP8_PY = SourceRef('', '', 'vllm_ascend
 IMPLEMENTATION = "ascend_prepared_mx32_matrix"
 
 
-PROFILE = "prepared_mx32_aic_matrix"
-
-
 _ROLE_RECIPES = (("q_b", "q_b"), ("grouped_output_a", "wo_a"), ("grouped_output_b", "wo_b"))
+_ROLE_CATEGORIES: Mapping[str, str] = MappingProxyType({
+    "q_b": "mla.q_b",
+    "grouped_output_a": "mla.o_a",
+    "grouped_output_b": "mla.o_b",
+})
+_CATEGORY_TO_ROLE: Mapping[str, tuple[str, str]] = MappingProxyType({
+    "mla.q_b": ("q_b", "q_b"),
+    "mla.o_a": ("grouped_output_a", "wo_a"),
+    "mla.o_b": ("grouped_output_b", "wo_b"),
+})
+_ROLE_SEMANTIC_RECIPE: Mapping[str, str] = MappingProxyType(dict(_ROLE_RECIPES))
+_MATRIX_RANK = 3
 
 
 SOURCE = MappingProxyType({
@@ -109,76 +118,102 @@ def runtime_quant(quant: QuantSpec, category: str) -> QuantSpec:
 
 
 def prepare_model(model: ModelSpec, runtime: Software, selection: _MatrixSelection) -> ModelSpec:
+    del runtime
     roles = _roles(selection)
     from mindie_agent.sim.catalog.quant import projection_quant
-    layers = {}
+    layer_entries: list[PreparedKernelLayerEntry] = []
+    layer_indices: list[int] = []
     for plan in model.layer_plans:
         if plan.attention != "mla":
             continue
         supported = [r for r in roles if (r == "q_b" and plan.q_lora_rank)
                      or (r != "q_b" and plan.o_groups > 0)]
         for role in supported:
-            category = {"q_b": "mla.q_b", "grouped_output_a": "mla.o_a",
-                        "grouped_output_b": "mla.o_b"}[role]
-            runtime_quant(projection_quant(model.quant.value, plan), category)
-        layers[str(plan.index)] = tuple(recipe for role, recipe in _ROLE_RECIPES if role in supported)
-    declaration = project_json({
-        "layers": layers, "projection_recipes": roles,
-        "scale_storage": "replace_checkpoint_scales", "source": SOURCE,
-        "preparation_boundary": "declared_post_load_residency; preparation_latency_outside_body",
-    })
-    entries = ((key, value) for key, value in model.metadata if key != "prepared_mx32_matrix")
-    return replace(model, metadata=tuple(sorted((*entries, ("prepared_mx32_matrix", declaration)))))
+            runtime_quant(projection_quant(model.quant.value, plan), _ROLE_CATEGORIES[role])
+        layer_indices.append(plan.index)
+        layer_entries.append(PreparedKernelLayerEntry(
+            layer_index=plan.index,
+            matrix_names=tuple(recipe for role, recipe in _ROLE_RECIPES if role in supported),
+        ))
+    hint = PreparedKernelHint(
+        implementation=IMPLEMENTATION,
+        layer_indices=tuple(sorted(set(layer_indices))),
+        layers=tuple(layer_entries),
+        projection_recipes=roles,
+        scale_storage="replace_checkpoint_scales",
+        preparation_boundary="declared_post_load_residency; preparation_latency_outside_body",
+    )
+    return replace(model, lowering_hints=replace(model.lowering_hints, prepared_mx32_matrix=Slot.of(hint)))
 
 
-def apply(ops: Iterable[OpSpec], selection: _MatrixSelection, *, local_tokens: int | None = None) -> tuple[OpSpec, ...]:
+def _matched_role(node: LogicalOpNode, categories: frozenset[str]) -> tuple[str, str] | None:
+    matrix = node.execution.matrix
+    if not matrix.present or not matrix.value.quant_category.present:
+        return None
+    cat = matrix.value.quant_category.value.value
+    if cat not in categories:
+        return None
+    return _CATEGORY_TO_ROLE[cat]
+
+
+def _prepared_weight_bytes(m: int, n: int, k: int, groups: int) -> tuple[int, int]:
+    payload = groups * n * k if m else 0
+    scales = groups * n * (k // MX_SCALE_GROUP_PAIR) * MX_SCALE_PAIR_BYTES if m else 0
+    return payload, scales
+
+
+def apply_logical(
+    nodes: Sequence[LogicalOpNode], selection: _MatrixSelection, *, local_tokens: int | None = None,
+) -> tuple[LogicalOpNode, ...]:
+    """Bind prepared MX32 matrix declarations strictly on pure SSA ``LogicalOpNode``s."""
     selected_roles = _roles(selection)
-    roles = {recipe for role, recipe in _ROLE_RECIPES if role in selected_roles}
-    result, seen = [], set()
-    for op in ops:
-        if op.recipe not in roles:
-            result.append(op)
+    categories = frozenset(_ROLE_CATEGORIES[role] for role in selected_roles)
+    result: list[LogicalOpNode] = []
+    seen: set[str] = set()
+    for node in nodes:
+        matched = _matched_role(node, categories)
+        if matched is None:
+            result.append(node)
             continue
-        seen.add(op.recipe)
-        lowering, quant = op.execution.lowering, op.quant
-        if (len(op.local_shape) != 3 or lowering.program_kind.text_or("") != "matmul"
-                or op.plan_required or lowering.selection.present
-                or quant.matrix_epilogue.present or op.execution.pointwise.bias.value_or(False)):
-            raise ModelingError("prepared_mx32_requires_unbound_bias_free_matrix:" + op.op_id)
-        m, n, k = op.local_shape
+        role, semantic_name = matched
+        seen.add(role)
+        lowering, quant = node.execution.lowering, node.quant
+        mat_shape = node_matrix_shape(node)
+        if (len(mat_shape) != _MATRIX_RANK or lowering.program_kind.text_or("") != "matmul"
+                or lowering.selection.present
+                or quant.matrix_epilogue.present or node.execution.pointwise.bias.value_or(False)):
+            raise ModelingError("prepared_mx32_requires_unbound_bias_free_matrix:" + node.op_id)
+        m, n, k = mat_shape
         groups = lowering.matrix_groups.value_or(1)
         if k % MX_SCALE_GROUP_PAIR or n % NZ_N_GRANULE or m % groups:
-            raise ModelingError("prepared_mx32_requires_K64_N32_integer_groups:" + op.op_id)
+            raise ModelingError("prepared_mx32_requires_K64_N32_integer_groups:" + node.op_id)
         if (quant.activation_format.value_or(DTypeCode.BF16) != DTypeCode.FP8_E4M3
                 or quant.weight_format.text_or("") != "fp8_e4m3"
                 or quant.activation_group_size.value_or(0) != MX_SCALE_GROUP
                 or quant.activation_scale_format.text_or("") != "fp8_e8m0"
                 or quant.output_format.text_or("") != "bf16"):
-            raise ModelingError("prepared_mx32_requires_e4m3_mx32_bf16_output:" + op.op_id)
-        original = quant.packed_weight_bytes.value_or(0)
-        payload = groups * n * k if m else 0
-        scales = groups * n * (k // MX_SCALE_GROUP_PAIR) * MX_SCALE_PAIR_BYTES if m else 0
-        delta = payload + scales - original
+            raise ModelingError("prepared_mx32_requires_e4m3_mx32_bf16_output:" + node.op_id)
+        payload, scales = _prepared_weight_bytes(m, n, k, groups)
         layout = "fp8_block1x32_fp8_e8m0"
-        matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
-        abi = op.precision_abi
+        matrix = node.execution.matrix.value_or(MatrixExecutionDeclaration())
         backing = replace(
             matrix.backing.value_or(MatrixBackingDeclaration()),
-            weight_representation=Slot.of(op_enums.parse_weight_representation(layout)), mx_scale_group=Slot.of(MX_SCALE_GROUP),
-            prepared_checkpoint_weight_block=Slot.of(abi.value.weight_block) if abi.present else EMPTY_SLOT,
-            prepared_checkpoint_weight_layout=Slot.of(op_enums.parse_tensor_layout(abi.value.weight_layout)) if abi.present else EMPTY_SLOT,
+            weight_representation=Slot.of(op_enums.parse_weight_representation(layout)),
+            mx_scale_group=Slot.of(MX_SCALE_GROUP),
         )
         updated = replace(
-            op, recipe=PROFILE, layout=layout, mte3_bytes=0,
-            hbm_bytes=op.hbm_bytes + delta, mte2_bytes=op.mte2_bytes + delta,
+            node,
             quant=replace(
-                quant, packed_weight_bytes=Slot.of(payload + scales), weight_scale_bytes=Slot.of(float(scales)),
-                weight_scale_format=Slot.of("fp8_e8m0"), fixpipe_bytes=Slot.of(op.mte3_bytes),
+                quant,
+                packed_weight_bytes=Slot.of(payload + scales),
+                weight_scale_bytes=Slot.of(float(scales)),
+                weight_scale_format=Slot.of(DTypeCode.FP8_E8M0),
             ),
             execution=replace(
-                op.execution,
+                node.execution,
                 lowering=replace(
-                    lowering, selection=Slot.of(NativeSelection(implementation=IMPLEMENTATION, selector_label="mx_matrix")),
+                    lowering,
+                    selection=Slot.of(NativeSelection(implementation=IMPLEMENTATION, selector_label="mx_matrix")),
                     prepared_mx32_matrix=Slot.of(MatrixProjectionGeometry(
                         m=Slot.of(m), n=Slot.of(n), k=Slot.of(k), group_size=Slot.of(groups),
                         dtype=Slot.of(DTypeCode("fp8_e4m3")), transpose_b=Slot.of(True),
@@ -186,18 +221,16 @@ def apply(ops: Iterable[OpSpec], selection: _MatrixSelection, *, local_tokens: i
                 ),
                 matrix=Slot.of(replace(matrix, backing=Slot.of(backing))),
                 operands=Slot.of(replace(
-                    op.execution.operands.value_or(OperandExecutionDeclaration()),
+                    node.execution.operands.value_or(OperandExecutionDeclaration()),
                     weight_bytes=Slot.of(float(payload + scales)),
                 )),
             ),
-            provenance=op.provenance.with_entry("source", str(SOURCE)).with_entry("semantic_recipe", op.recipe),
+            provenance=node.provenance.with_entry("source", str(SOURCE)).with_entry("semantic_recipe", semantic_name),
         )
-        if abi.present:
-            updated = rebind_op_precision(updated, replace(
-                abi.value, weight_layout=layout, weight_block=(1, MX_SCALE_GROUP),
-                weight_scale_dtype="fp8_e8m0", weight_scale_bytes=1,
-            ))
         result.append(updated)
-    if roles - seen and local_tokens != 0:
-        raise ModelingError("prepared_mx32_projection_unmatched:" + ",".join(sorted(roles-seen)))
+    unmatched = set(selected_roles) - seen
+    if unmatched and local_tokens != 0:
+        raise ModelingError(
+            "prepared_mx32_projection_unmatched:" + ",".join(sorted(_ROLE_SEMANTIC_RECIPE[r] for r in unmatched))
+        )
     return tuple(result)

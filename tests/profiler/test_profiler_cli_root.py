@@ -19,8 +19,13 @@ from mindie_agent.profiler.__main__ import SUBCOMMANDS, main
 
 
 def test_root_help_lists_all_commands(capsys):
-    assert len(SUBCOMMANDS) == len(set(SUBCOMMANDS)) == 19
-    assert {"analyze", "bench", "build-shim", "fabric-probe"} <= set(SUBCOMMANDS)
+    expected = {
+        "inventory", "analyze", "correlate", "compare", "reconcile", "comm", "advisor", "sql",
+        "kernels", "export-sim-case", "export-raw", "capture", "build-shim", "inspect-op",
+        "inspect-op-abi", "fabric-probe", "aclgraph", "version", "doctor", "bench",
+    }
+    assert set(SUBCOMMANDS) == expected
+    assert len(SUBCOMMANDS) == len(expected)
     for flag in ("-h", "--help"):
         assert main([flag]) == 0
         assert set(SUBCOMMANDS) <= set(capsys.readouterr().out.split())

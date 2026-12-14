@@ -63,9 +63,8 @@ from mindie_agent.sim.export.xlsx_summary import (
     SUMMARY_COLS,
     populate_summary_sheet,
 )
-from mindie_agent.sim.ir.bindings import ObservedClockSpec
+from mindie_agent.sim.ir.bindings import DTypeCode, ObservedClockSpec
 from mindie_agent.sim.ir.total_values import Metric, Slot
-from mindie_agent.sim.optimization.ladder import summarize_origin_dual_track_bounds
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
 from mindie_agent.sim.public import reporting
 from mindie_agent.sim.public.origin import OriginStepEvaluation, finalize_evaluation
@@ -73,7 +72,7 @@ from mindie_agent.sim.public.reporting import export_comparison_xlsx
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
-from mindie_agent.sim.schema.step import NS_PER_MS, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -90,8 +89,7 @@ EXPORT_GOVERNED_FILES: tuple[Path, ...] = (
 FORBIDDEN_EXPORT_PREFIXES: tuple[str, ...] = (
     'mindie_agent.sim.prediction.spine',
     'mindie_agent.sim.stacks',
-    'mindie_agent.sim.rewrite',
-    'mindie_agent.sim.optimization',
+    'mindie_agent.sim.modeling',
     'mindie_agent.sim.sweep',
     'mindie_agent.sim.api',
     'mindie_agent.sim.reporting',
@@ -101,7 +99,6 @@ TEST_LAYER_COUNT = 2
 TEST_TP_SHARD = 2
 TEST_PROMPT_TOKENS = 256
 TEST_OUTPUT_TOKENS = 64
-TEST_LADDER_TRIALS = 2
 TEST_OBSERVED_CLOCK_MHZ = 7_000.0
 TEST_HBM_RATE_MULTIPLIER = 8
 
@@ -211,27 +208,7 @@ def _project_evaluation(*args, **kwargs):
     return project_bundle(finalize_evaluation(*args, **kwargs))
 
 
-def test_evaluate_origin_has_no_track_b_solver_reference() -> None:
-    path = REPO_ROOT / "mindie_agent" / "sim" / "public" / "reporting.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    evaluate = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "evaluate_origin")
-    forbidden = {"solve_five_level_ladder", "prepare_scenario", "oracle"}
-    referenced_names: set[str] = set()
-    for node in ast.walk(evaluate):
-        if isinstance(node, ast.Name):
-            referenced_names.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            referenced_names.add(node.attr)
-        elif isinstance(node, ast.alias):
-            referenced_names.add(node.name.rsplit(".", 1)[-1])
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            referenced_names.add(node.module.rsplit(".", 1)[-1])
-    forbidden_references = referenced_names & forbidden
-    assert not forbidden_references
-
-
-@pytest.mark.parametrize("apply_target_envelope", (False, True))
-def test_dual_track_bounds_reuse_calibrated_origin(apply_target_envelope: bool) -> None:
+def test_modeling_reuses_calibrated_origin() -> None:
     case, req = _compose_compact_case({
         "backend": "ascend", "sku": GEN5_DT_SKU,
         "device": {"observed_aicore_freq_mhz": TEST_OBSERVED_CLOCK_MHZ},
@@ -248,69 +225,42 @@ def test_dual_track_bounds_reuse_calibrated_origin(apply_target_envelope: bool) 
     assert isinstance(overlay, CalibratedRateOverlay)
     assert overlay.compute_peaks
 
-    expected = api.optimize_ladder(case, req, max_trials=TEST_LADDER_TRIALS, primitive_table=primitive_table)
-    origin = reporting.evaluate_origin(
-        case, request=req, include_dual_track_bounds=True, apply_target_envelope=apply_target_envelope,
-        target_synthesis=False, target_max_trials=TEST_LADDER_TRIALS, primitive_table=primitive_table,
+    expected = api.evaluate_modeling(case, req, primitive_table=primitive_table)
+    assert expected.t_sim_ns == evaluated.summary.step_span_ns
+    assert expected.physical_plan_sha256 == evaluated.physical_plan_sha256
+    assert expected.primitive_table_sha256 == primitive_table.envelope_sha256
+    assert 0 < expected.bounds.l_hw_global_ns <= expected.bounds.l_arch_practical_ns <= expected.t_sim_ns
+    faster_overlay = replace(
+        overlay,
+        hbm_read_bytes_per_s=Slot.of(overlay.hbm_read_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
+        hbm_write_bytes_per_s=Slot.of(overlay.hbm_write_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
+        hbm_rw_alpha=Slot.of(0.0),
     )
-    bounds = origin.bundle.dual_track_bounds.value
-    assert isinstance(bounds, DualTrackBoundSummary)
-    assert bounds == expected.dual_track_bounds
-    assert origin.bundle.origin_receipt_sha256 == evaluated.receipt_sha256
-    assert bounds.t_sim_ns == evaluated.summary.step_span_ns == origin.bundle.kpi_receipt.value.step_span_ns
-    assert 0 < bounds.l_global_ns <= bounds.l_cur_ship_ns <= bounds.u_cur_ns <= bounds.t_sim_ns
-    assert bounds.l_global_ns <= bounds.l_cur_fused_ns <= bounds.u_fused_ns <= bounds.u_cur_ns
-    assert sum(record.attributed_gain_ns for record in bounds.attributions) == bounds.t_sim_ns - bounds.u_fused_ns
-    if apply_target_envelope:
-        tiered = origin.bundle.effective_config["tiered_optimization_ladder"]
-        assert round(tiered["hardware_l_star_ms"] * NS_PER_MS) == bounds.l_global_ns
-        assert round(tiered["baseline_step_ms"] * NS_PER_MS) == bounds.t_sim_ns
-    else:
-        faster_overlay = replace(
-            overlay,
-            hbm_read_bytes_per_s=Slot.of(overlay.hbm_read_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
-            hbm_write_bytes_per_s=Slot.of(overlay.hbm_write_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
-            hbm_rw_alpha=Slot.of(0.0),
-        )
-        faster_hardware = replace(hardware, rate_overlay=Slot.of(faster_overlay))
-        faster_step = replace(step, evaluated_origin=replace(evaluated, hardware_env=faster_hardware))
-        with pytest.raises(ModelingError, match="origin_evaluation_plan_mismatch"):
-            reporting.evaluate_origin(case, step_eval=faster_step, include_dual_track_bounds=True,
-                                      apply_target_envelope=False, primitive_table=primitive_table)
-        calibrated = summarize_origin_dual_track_bounds(
-            case, req, faster_step.evaluated_origin, primitive_table=primitive_table,
-        )
-        assert 0 < calibrated.l_global_ns < bounds.l_global_ns
-        assert calibrated.t_sim_ns == bounds.t_sim_ns
+    faster_hardware = replace(hardware, rate_overlay=Slot.of(faster_overlay))
+    faster_step = replace(step, evaluated_origin=replace(evaluated, hardware_env=faster_hardware))
+    with pytest.raises(ModelingError, match="origin_evaluation_plan_mismatch"):
+        reporting.evaluate_origin(case, step_eval=faster_step, primitive_table=primitive_table)
 
 
 def test_dual_track_propagation_across_bundle_brief_digest_and_summary(tmp_path: Path) -> None:
-    """Propagate ``FiveLevelReport.dual_track_bounds`` through all L5b read-only export surfaces."""
+    """Carry a sealed bounds summary through the read-only surfaces."""
     case, req = _compose_compact_case()
-    rep = api.optimize_ladder(case, req, max_trials=TEST_LADDER_TRIALS)
-    expected = rep.dual_track_bounds
-    assert isinstance(expected, DualTrackBoundSummary)
-    assert expected.bound_scope == "global_pre_lowering"
-
     bundle_plain = reporting.build_export_bundle(reporting.evaluate_origin(case, request=req))
-    origin_via_flag = reporting.evaluate_origin(
-        case,
-        request=req,
-        include_dual_track_bounds=True,
-        target_max_trials=TEST_LADDER_TRIALS,
-    )
-    origin_via_report = reporting.evaluate_origin(
-        case,
-        request=req,
-        five_level_report=rep,
-    )
-    bundle_via_flag = reporting.build_export_bundle(origin_via_flag)
-    bundle_via_report = reporting.build_export_bundle(origin_via_report)
+    origin = reporting.evaluate_origin(case, request=req, include_dual_track_bounds=True)
+    bundle_via_report = reporting.build_export_bundle(origin)
+    model = origin.bundle.modeling_report.value
+    assert model.origin_receipt_sha256 == bundle_via_report.origin_receipt_sha256
+    assert model.physical_plan_sha256 == bundle_via_report.graph_id
+    for key in ("physical_plan_sha256", "origin_receipt_sha256"):
+        foreign = replace(model, **{key: "0" * 64})
+        with pytest.raises(ModelingError, match="modeling_.*_mismatch"):
+            build_agent_brief(replace(bundle_via_report, modeling_report=Slot.of(foreign)))
+    expected = origin.bundle.dual_track_bounds.value
+    assert isinstance(expected, DualTrackBoundSummary)
+    assert not bundle_plain.modeling_report.present
     assert not bundle_plain.dual_track_bounds.present
     assert expected.t_sim_ns == bundle_plain.kpi_receipt.value.step_span_ns
-    assert bundle_via_flag.dual_track_bounds.value == expected
     assert bundle_via_report.dual_track_bounds.value == expected
-    assert bundle_via_report.five_level_ladder.value is rep.ladder
 
     brief_plain = build_agent_brief(bundle_plain)
     assert "dual_track_bounds" not in brief_plain
@@ -576,19 +526,45 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
 
     from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
     from mindie_agent.sim.export import matrix_projection as om
-    from mindie_agent.sim.ir.op_contracts import EMPTY_OP_QUANT_CONTRACT, OpQuantContract
+    from mindie_agent.sim.ir.bindings import parse_dtype_code
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_contracts import (
+        EMPTY_OP_QUANT_CONTRACT,
+        OpPortContract,
+        OpQuantContract,
+    )
+    from mindie_agent.sim.ir.op_enums import KernelFamily
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT
     from mindie_agent.sim.prediction.results import OpOccurrence
     from mindie_agent.sim.schema.bench_matrix import ParallelArmSpec
-    from mindie_agent.sim.schema.operators import OpSpec
 
     def _row(
         shape: tuple[int, ...],
         *,
-        family: str,
+        family: KernelFamily,
         recipe: str = "",
         dtype: str = "bf16",
         quant: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
     ) -> SimpleNamespace:
+        dtype_code = parse_dtype_code(dtype)
+        tensor = TensorSpec("x", shape, dtype_code, 2)
+        node = LogicalOpNode(
+            op_id=f"l0.{recipe or family}",
+            semantic_kind=family,
+            layer_idx=0,
+            role="decode",
+            logical_inputs=(tensor,),
+            logical_outputs=(tensor,),
+            data_deps=(),
+            control_deps=(),
+            quant_role=family,
+            ports=OpPortContract(output_shape=Slot.of(shape)),
+            quant=quant,
+            execution=OpExecutionContract(
+                lowering=OpLoweringContract(implementation=Slot.of(recipe) if recipe else EMPTY_SLOT),
+            ),
+        )
         return SimpleNamespace(
             shape=shape,
             family=family,
@@ -597,17 +573,32 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
             layer=0,
             link_bytes=0.0,
             occurrence=OpOccurrence(0, 0, Slot.of(0), f"l0.{recipe or family}"),
-            op_spec=Slot.of(OpSpec(
-                f"l0.{recipe or family}", family, "decode", 0, 0, (), shape, shape, shape, shape,
-                recipe=recipe, dtype=dtype, quant=quant,
-            )),
+            logical_op=Slot.of(node),
+            physical_kernel=EMPTY_SLOT,
         )
 
     par = ParallelArmSpec.create(arm_id="arm0", tp=1, dp=1, pp=1, ep=1, num_devices=Slot.of(1))
     model_stub = SimpleNamespace(layer_plans=(), num_experts=1)
 
     gdn_row = _row((16, 32, 128, 128), family="recurrent_vector", recipe="ascend_recurrent_gdn_fp32_state")
-    gdn_sh = om._op_shape_dict(gdn_row, "recurrent_gated_delta_rule", seq_len=2048, concurrency=16, parallel=par, phase="decode", q_len_step=1, meta_dict={**operator_contract_wire(gdn_row.op_spec.value), "heads": 32, "key_heads": 16, "head_dim_k": 128, "head_dim_v": 128}, model_spec=model_stub, group_ranks=(0,))
+    gdn_sh = om._op_shape_dict(
+        gdn_row,
+        "recurrent_gated_delta_rule",
+        seq_len=2048,
+        concurrency=16,
+        parallel=par,
+        phase="decode",
+        q_len_step=1,
+        meta_dict={
+            **operator_contract_wire(gdn_row.logical_op.value),
+            "heads": 32,
+            "key_heads": 16,
+            "head_dim_k": 128,
+            "head_dim_v": 128,
+        },
+        model_spec=model_stub,
+        group_ranks=(0,),
+    )
     assert gdn_sh["tokens"] == 16 and gdn_sh["heads"] == 32 and gdn_sh["head_dim"] == 128 and gdn_sh["v_head_dim"] == 128 and gdn_sh["state_dim"] == 128 and gdn_sh["key_heads"] == 16
     gdn_v1 = om._v1_shape_dims("recurrent_vector", "recurrent_gated_delta_rule", {"local_shape": [16, 32, 128, 128], "recipe": "ascend_recurrent_gdn_fp32_state"}, {"heads": 32, "key_heads": 16, "head_dim_k": 128, "head_dim_v": 128}, {}, batch=16)
     assert gdn_v1 == gdn_sh
@@ -658,7 +649,10 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
     in_s, in_dt, in_fm, out_s, out_dt, out_fm = om._resolve_op_port_abi(gdn_row, "recurrent_gated_delta_rule", gdn_sh, ck_gdn, None)
     assert in_dt == "BF16;FP32" and out_dt == "BF16;FP32" and "16,32,128,128" in in_s and "16,32,128,128" in out_s and in_fm == "ND;ND" and out_fm == "ND;ND"
 
-    fp32_cast = _row((128, 4096), family="cast", recipe="situ_cast_fp32", dtype="fp32", quant=OpQuantContract(input_format=Slot.of("bf16"), output_format=Slot.of("fp32")))
+    fp32_cast = _row(
+        (128, 4096), family="cast", recipe="situ_cast_fp32", dtype="fp32",
+        quant=OpQuantContract(input_format=Slot.of(DTypeCode.BF16), output_format=Slot.of(DTypeCode.FP32)),
+    )
     ck_cast = om.build_canonical_kernel_key(
         fp32_cast, sku=GEN5_DT_SKU, soc_arch="A5", builder="dtype_cast", upstream_abi="aclnnCast", abi_backend="cann_aclnn",
         phase="decode", seq_len=128, concurrency=1, capture_mode="eager", parallel=par, kv_block_size=128,
@@ -676,7 +670,6 @@ def test_operator_matrix_preserves_3d4d_shapes_and_fp32_state_dtype() -> None:
 
 def test_slice_never_maps_to_aclnn_clamp_and_situ_eager_recipes_resolve_cleanly() -> None:
     """Lock ``Slice != aclnnClamp`` across export/results/kernel_catalog and all 9 ``situ_*`` eager recipes."""
-    from mindie_agent.sim.export import kernel_catalog
     from mindie_agent.sim.export import matrix_projection as om
     from mindie_agent.sim.prediction import results as pred_results
 
@@ -696,8 +689,6 @@ def test_slice_never_maps_to_aclnn_clamp_and_situ_eager_recipes_resolve_cleanly(
 
     for arch in ("A2", "A3", "A5"):
         assert pred_results._ground_symbol_in_abi_registry("Slice", arch, backend_stack="aclnn") is None
-        entry, _ = kernel_catalog._lookup_probed_abi_entry_with_status("Slice", arch, "shipping")
-        assert entry is None
         pad_hit = pred_results._ground_symbol_in_abi_registry("PadV3", arch, backend_stack="aclnn")
         assert pad_hit is not None and pad_hit[0] == "MemSet"
         gdn_hit = pred_results._ground_symbol_in_abi_registry("ChunkFwdH", arch, backend_stack="aclnn")
@@ -728,3 +719,116 @@ def test_slice_never_maps_to_aclnn_clamp_and_situ_eager_recipes_resolve_cleanly(
             family="cast", recipe=cast_rec, impl="Cast", dtypes=("fp32",), meta={"aclnn_symbol": "aclnnCast"},
         )
         assert (b_c, a_c) == ("dtype_cast", "aclnnCast")
+
+
+def test_export_catalog_and_matrix_projection_consume_pure_ssa_and_physical_kernels() -> None:
+    """Verify ``kernel_catalog`` & ``matrix_projection`` accept pure ``LogicalOpNode`` / ``PhysicalKernelOp``."""
+    from mindie_agent.sim.export import kernel_catalog as kc
+    from mindie_agent.sim.export import matrix_projection as mp
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MatrixKernelSpec
+    from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+    from mindie_agent.sim.public.sdk import compose_case
+    from mindie_agent.sim.schema.step import StepRequest
+
+    case = compose_case("qwen3-30b-a3b", GEN5_DT_SKU, options={
+        "admission_mode": SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+        "layers": 1, "dp": 1, "tp": 2, "ep": 2, "num_devices": 2, "quant": "fp8",
+    })
+    spine = CanonicalOriginSpine(case)
+    inv = spine.resolve_invocation(StepRequest(
+        "decode", tokens=1, context=128, sequences=2, scope="model",
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    ))
+    compiled = spine.compile_invocation(inv.program, inv)
+    logical_nodes = inv.logical_graph.nodes_by_rank[0][1]
+    rank0_kernels = dict(compiled.physical_plan.kernels_by_rank)[0]
+
+    matrix_kernel: PhysicalKernelOp = next(k for k in rank0_kernels if isinstance(k.spec, MatrixKernelSpec))
+    attn_kernel: PhysicalKernelOp = next(k for k in rank0_kernels if isinstance(k.spec, AttentionKernelSpec))
+    comm_kernel: PhysicalKernelOp = next(
+        k for k in rank0_kernels if k.semantics.present and isinstance(k.semantics.value, CollectiveSemantics)
+    )
+    assert isinstance(matrix_kernel.spec, MatrixKernelSpec)
+    assert isinstance(attn_kernel.spec, AttentionKernelSpec)
+    assert comm_kernel.semantics.present and isinstance(comm_kernel.semantics.value, CollectiveSemantics)
+    m_spec = matrix_kernel.spec
+    a_spec = attn_kernel.spec
+    c_sem = comm_kernel.semantics.value
+    matrix_node = next(n for n in logical_nodes if n.op_id == matrix_kernel.occurrence_key[-1])
+
+    m_wire = kc.export_op_contract_wire(matrix_kernel)
+    assert m_wire["aclnn_symbol"] == matrix_kernel.abi_binding.aclnn_symbol
+    assert m_wire["input_format"] == m_spec.dtype_a.value
+    assert m_wire["weight_format"] == m_spec.dtype_b.value
+    assert m_wire["output_format"] == m_spec.output_dtype.value
+
+    a_wire = kc.export_op_contract_wire(attn_kernel)
+    assert a_wire["head_dim"] == a_spec.head_dim
+    assert a_wire["kv_heads"] == a_spec.num_kv_heads
+
+    c_wire = kc.export_op_contract_wire(comm_kernel)
+    assert c_wire["comm_axis"] == c_sem.comm_domain
+
+    node_wire = kc.export_op_contract_wire(matrix_node)
+    assert isinstance(node_wire, Mapping)
+
+    disp_dtype = kc.resolve_operator_display_dtype(
+        matrix_node.op_id, matrix_node, matrix_node.semantic_kind, "", "bf16", case,
+        op_spec_by_key={(0, matrix_node.op_id): matrix_kernel}, replica=0,
+    )
+    assert disp_dtype
+    desc = kc.resolve_ascend_kernel_identity(
+        matrix_kernel.occurrence_key[-1], matrix_kernel, matrix_kernel.family, "",
+        (m_spec.m, m_spec.n, m_spec.k),
+        m_spec.dtype_a.value, case, None, (),
+    )
+    assert desc.ascend_kernel == matrix_kernel.abi_binding.aclnn_symbol
+    assert desc.abi_entry_id == matrix_kernel.abi_binding.abi_id
+    assert desc.is_shipping_abi == (
+        matrix_kernel.abi_binding.abi_available
+        and matrix_kernel.abi_binding.abi_verification_basis in {"verified_shipping", "range_inferred_shipping"}
+    )
+
+    assert mp._op_link_scope(comm_kernel) == c_sem.comm_domain
+    meta_out: dict[str, Any] = {}
+    mp._overlay_op_quant_meta(matrix_kernel, meta_out)
+    assert meta_out["weight_dtype"] == m_spec.dtype_b.value
+    node_meta_out: dict[str, Any] = {}
+    mp._overlay_op_quant_meta(matrix_node, node_meta_out)
+    assert node_meta_out["weight_dtype"] == m_spec.dtype_b.value
+
+    for dead_proto in ("_HasArchFamily", "_HasDevices", "_HasDraft", "_HasHeads", "_HasKvHeads", "_HasKvLoraRank", "_HasValueHeadDim"):
+        assert not hasattr(kc, dead_proto)
+    for dead_mp in ("LADDER_KV_FAMILIES", "build_v1_node_fields", "collapse_device_kernel_groups", "slot_plan_for", "explicit_ledger"):
+        assert not hasattr(mp, dead_mp)
+
+    assert mp.__file__ is not None and kc.__file__ is not None
+    mp_src = Path(mp.__file__).resolve().read_text(encoding="utf-8")
+    mp_tree = ast.parse(mp_src)
+    mp_forbidden = (
+        "mindie_agent.sim.prediction",
+        "mindie_agent.sim.hub.spine",
+        "mindie_agent.sim.hub.evaluator",
+        "mindie_agent.sim.hub.lowering",
+        "mindie_agent.sim.modeling",
+    )
+    bad_mp_imports = [
+        node.module for node in ast.walk(mp_tree)
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(mp_forbidden)
+    ]
+    bad_mp_getattrs = [
+        node.lineno for node in ast.walk(mp_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+    ]
+    assert bad_mp_imports == []
+    assert bad_mp_getattrs == []
+    kc_lines = Path(kc.__file__).resolve().read_text(encoding="utf-8").splitlines()
+    bad_kc_recipes = [
+        node.lineno for node in ast.walk(ast.parse("\n".join(kc_lines)))
+        if isinstance(node, ast.Attribute) and node.attr == "recipe"
+        and "TEMP_B4_BRIDGE" not in "\n".join(kc_lines[max(0, node.lineno - 4):node.lineno])
+        and "op.recipe" not in kc_lines[node.lineno - 1]
+    ]
+    assert bad_kc_recipes == []

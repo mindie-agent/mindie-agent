@@ -13,13 +13,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 from math import ceil, prod
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from mindie_agent.sim.catalog.cache_format import CacheFormat, _lookup_region_decl, cache_format
-from mindie_agent.sim.catalog.ops import cache_store_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
     CacheRepresentation,
     ControlEdgeRecord,
     KvPortGeometry,
@@ -27,50 +29,29 @@ from mindie_agent.sim.ir.op_contracts import (
     OpQuantContract,
     PortBindingRecord,
 )
-from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    MemoryAccessDeclaration,
+    NativeCallDeclaration,
+    TensorGeometry,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
+    OpLoweringContract,
     OpMemoryContract,
+    OpPointwiseContract,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.frontend.mla_compression_builders import (
+    resolve_quant_matmul_contracts_logical,
+)
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
-
-    class _IndexStoreBuilder(Protocol):
-        prefix: str
-        common: BuilderCoordinates
-
-        def add(self, op: OpSpec, /) -> str: ...
-
-
-    class _IndexBuilder(Protocol):
-        @property
-        def model(self) -> ModelSpec: ...
-        @property
-        def plan(self) -> LayerPlan | None: ...
-        @property
-        def common(self) -> Mapping[str, str]: ...
-        @property
-        def ops(self) -> list[OpSpec]: ...
-
-        def matrix(
-            self, name: str, deps: tuple[str, ...], m: int, n: int, k: int, /, *, category: str,
-        ) -> str: ...
-
-        def vector(
-            self, name: str, deps: tuple[str, ...], elements: int, operations: int, /, *,
-            family: str, shape: Slot[tuple[int, ...]], dtype: str = ...,
-            read_bytes_override: Slot[float] = ..., write_bytes_override: Slot[float] = ...,
-            returns: tuple[str, ...] = ...,
-        ) -> str: ...
 
 FP4_SCALE_VALUES_PER_BLOCK = 4
 
@@ -78,7 +59,19 @@ FP4_SCALE_VALUES_PER_BLOCK = 4
 MXFP4_GROUP_SIZE = 32
 
 
-INDEX_QUANTIZATION_OPS_PER_VALUE = 4
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case (
+            "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode"
+            | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def _plan_format(quant: QuantSpec | None, width: int) -> CacheFormat:
@@ -93,21 +86,37 @@ def _plan_format(quant: QuantSpec | None, width: int) -> CacheFormat:
     return CacheFormat(dtype, int(width), scale)
 
 
-def index_plane_store(
-    builder: _IndexStoreBuilder, *, name: str, payload: TensorGeometry,
-    cache: CacheRepresentation, kind: op_enums.CacheKind, control: str = "",
-) -> str:
+def index_plane_store_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    name: str, payload: TensorGeometry, cache: CacheRepresentation,
+    kind: op_enums.CacheKind, control: str = "",
+) -> tuple[LogicalOpNode, ...]:
+    """Emit one pure SSA index-plane ``cache_store`` ``LogicalOpNode``."""
     rows, *row_shape = payload.shape.value
     physical_width = prod(row_shape) // cache.packed_elements.value_or(1)
-    slot_dtype = DTypeCode("int64")
+    slot_dtype = DTypeCode.INT64
     slot_bytes = rows * dtype_bytes(slot_dtype.value)
     source = payload.producer.value.value
     dtype = payload.dtype.value
     row_bytes = physical_width * dtype_bytes(dtype.value)
-    op = cache_store_op(
-        op_id=f"{builder.prefix}.{name}", deps=(source, control) if control else (source,), recipe=name,
-        kind=kind, rows=rows, row_bytes=row_bytes, dtype=dtype.value, **builder.common,
-        quant_contract=OpQuantContract(slot_dtype=Slot.of(slot_dtype)),
+    deps = (source, control) if control else (source,)
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    x_val = ssa.input(
+        "x", (max(1, rows), max(1, int(row_bytes))), dtype,
+        producer=NodeId(source), port=payload.producer_port.value,
+    )
+    ssa.cache_store(
+        x_val, kind="cache_store", cache_kind=Slot.of(kind), kv_plane_count=Slot.of(1),
+        kv_layout="ND", row_bytes=Slot.of(int(row_bytes)), name=name,
+    )
+    (emitted,) = ssa.emit_logical_nodes()
+    return (replace(
+        emitted,
+        data_deps=deps,
+        control_deps=(control,) if control else (),
+        quant=OpQuantContract(slot_dtype=Slot.of(slot_dtype)),
         ports=OpPortContract(
             tensor_inputs=(payload,),
             tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(dtype), Slot.of((rows, physical_width))),),
@@ -116,39 +125,70 @@ def index_plane_store(
             control_edges=Slot.of((ControlEdgeRecord(NodeId(control)),)) if control else EMPTY_SLOT,
         ),
         execution=OpExecutionContract(
-            attention=OpAttentionContract(kv_plane_count=Slot.of(1), valid_store_rows=Slot.of(rows),
-                                          kv_layout=Slot.of("ND"), packed_cache=Slot.of(cache)),
-            memory=OpMemoryContract(cache_row_bytes=Slot.of(row_bytes), slot_table_bytes=Slot.of(slot_bytes)),
+            attention=OpAttentionContract(
+                cache_kind=Slot.of(kind), cache_visible=Slot.of(True),
+                kv_plane_count=Slot.of(1), valid_store_rows=Slot.of(rows),
+                kv_layout=Slot.of("ND"), packed_cache=Slot.of(cache),
+            ),
+            memory=OpMemoryContract(
+                cache_row_bytes=Slot.of(row_bytes), slot_table_bytes=Slot.of(slot_bytes),
+                memory_accesses=(MemoryAccessDeclaration(kind, "write", rows * row_bytes, residency=Slot.of("cache")),),
+            ),
         ),
-    )
-    return builder.add(replace(op, mte2_bytes=op.mte2_bytes + slot_bytes, hbm_bytes=op.hbm_bytes + slot_bytes))
+    ),)
 
 
-def index_representation(
-    b: _IndexBuilder, name: str, value: str, rows: int, width: int, *,
-    quant: QuantSpec | None, model: ModelSpec, rotate_basis: bool,
-) -> str:
+def index_representation_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    name: str, value: str, rows: int, width: int,
+    quant: QuantSpec | None, model: ModelSpec, plan: LayerPlan | None,
+    rotate_basis: bool, producer_node: LogicalOpNode | None = None,
+    matmul_quant: QuantSpec | None = None,
+) -> tuple[tuple[LogicalOpNode, ...], str]:
+    """Emit pure SSA Hadamard rotation + quantization/cast ``LogicalOpNode``s."""
     if rows == 0:
-        return value
+        return (), value
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    patches: dict[str, tuple[OpPortContract, OpQuantContract, OpExecutionContract]] = {}
+    act_dt = parse_dtype_code(canonical_format(model.activation_dtype))
+    act_fmt = op_enums.parse_numeric_format(model.activation_dtype)
+    current_id = value
+    current_node = producer_node
     if rotate_basis:
-        rotated = b.matrix(
-            name + "_hadamard", (value,), rows, width, width, category="norm")
-        value = b.vector(
-            name + "_basis_scale", (rotated,), rows * width, 1,
-            family="elementwise", shape=Slot.of((rows, width)),
+        eff_quant = matmul_quant if matmul_quant is not None else quant
+        if eff_quant is None:
+            raise ModelingError("indexer_hadamard_quant_required")
+        mm_act, mm_w, mm_out, mm_comp, mm_quant, mm_exec = resolve_quant_matmul_contracts_logical(
+            eff_quant, "norm", rows, width, width,
         )
-        basis = b.ops[-1]
-        b.ops[-1] = replace(basis, execution=replace(
-            basis.execution,
-            attention=replace(basis.execution.attention, basis=Slot.of("hadamard")),
-            pointwise=replace(basis.execution.pointwise, normalization=Slot.of("inverse_sqrt_width")),
-        ))
-    elements = rows * width
-    plan: LayerPlan | None = b.plan
+        src_val = ssa.input("x", (rows, width), mm_act, producer=NodeId(current_id))
+        rot_val = ssa.matmul(
+            src_val, weight_shape=(width, width), transpose_b=True,
+            output_dtype=Slot.of(mm_out), weight_dtype=Slot.of(mm_w),
+            compute_dtype=Slot.of(mm_comp), name=name + "_hadamard",
+        )
+        patches[rot_val.producer] = (EMPTY_OP_PORT_CONTRACT, mm_quant, mm_exec)
+        scale_in = ssa.input("x", (rows, width), act_dt, producer=NodeId(rot_val.producer))
+        (basis_val,) = ssa.native_vector(
+            ((PortName("x"), scale_in),), family=OpFamilyId("elementwise"),
+            output_dtype=Slot.of(act_dt), name=name + "_basis_scale",
+        )
+        patches[basis_val.producer] = (
+            EMPTY_OP_PORT_CONTRACT,
+            OpQuantContract(input_format=Slot.of(act_fmt), output_format=Slot.of(act_fmt)),
+            OpExecutionContract(
+                lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId("elementwise"))),
+                attention=OpAttentionContract(basis=Slot.of("hadamard")),
+                pointwise=OpPointwiseContract(normalization=Slot.of("inverse_sqrt_width")),
+            ),
+        )
+        current_id = basis_val.producer
+        current_node = None
     owner_id = int(plan.index_k_owner_layer_id if plan is not None else -1) if plan is not None else -1
     layer_plans = (model.layer_plans if model is not None else ()) or ()
     fmt_plan = layer_plans[owner_id] if (0 <= owner_id < len(layer_plans)) else plan
-    phase = b.common.get("phase")
     fmt_owner = Slot.of(fmt_plan) if fmt_plan is not None else EMPTY_SLOT
     if _lookup_region_decl(model, "index_k", plan=fmt_owner, phase=phase or "").present:
         fmt = cache_format(model, "index_k", plan=fmt_owner, phase=phase or "")
@@ -156,19 +196,24 @@ def index_representation(
         # Missing explicit source region restores the original plan logical
         # query/key representation; cache_format's kv fallback is not storage.
         fmt = _plan_format(quant, width)
-    producer = next((op for op in reversed(b.ops) if op.op_id == value), None)
-    output = producer.ports.tensor_outputs[0] if producer is not None and producer.ports.tensor_outputs else None
-    input_dtype = (
-        output.dtype.text_or("") if output is not None and output.dtype.present
-        else producer.quant.output_format.text_or(producer.dtype) if producer is not None
-        else model.activation_dtype
-    )
-    if (fmt.dtype == input_dtype and fmt.packed_elements == 1
-            and not fmt.group_size):
-        return value
-    # Compute may remain FP8/BF16/MXFP4 while the backing cache row is packed
-    # in a byte container (e.g. uint8). Keep logical compute dtype distinct from
-    # storage_payload_dtype while preserving physical row bytes.
+    if rotate_basis:
+        input_dtype = model.activation_dtype
+    else:
+        output = current_node.ports.tensor_outputs[0] if current_node is not None and current_node.ports.tensor_outputs else None
+        input_dtype = (
+            output.dtype.text_or("") if output is not None and output.dtype.present
+            else current_node.quant.output_format.text_or(
+                current_node.logical_outputs[0].dtype.value if current_node.logical_outputs else model.activation_dtype
+            ) if current_node is not None
+            else model.activation_dtype
+        )
+    if fmt.dtype == input_dtype and fmt.packed_elements == 1 and not fmt.group_size:
+        emitted = tuple(
+            replace(n, ports=patches[n.op_id][0], quant=patches[n.op_id][1], execution=patches[n.op_id][2])
+            if n.op_id in patches else n
+            for n in ssa.emit_logical_nodes()
+        )
+        return emitted, current_id
     if fmt.packed_elements > 1:
         compute_dtype = (
             "mxfp4" if fmt.packed_elements == 2 and fmt.group_size == MXFP4_GROUP_SIZE
@@ -184,36 +229,53 @@ def index_representation(
             # MXFP4 indexer ABI: scales are [.., 2, 2], not [.., 32].
             native_scale_shape = (rows, 2, 2)
     scaled = bool(fmt.group_size) or compute_dtype not in {"bf16", "fp16", "fp32"}
-    quantized = b.vector(
-        name + ("_quantize" if scaled else "_cast"), (value,), elements,
-        INDEX_QUANTIZATION_OPS_PER_VALUE if scaled else 1,
-        family="quantize" if scaled else "cast", dtype=compute_dtype, shape=Slot.of((rows, width)),
-        read_bytes_override=Slot.of(elements * dtype_bytes(input_dtype)),
-        write_bytes_override=Slot.of(rows * fmt.row_bytes(width)),
-        returns=("index_scales",) if fmt.group_size else (),
+    fam = "quantize" if scaled else "cast"
+    in_dt = parse_dtype_code(canonical_format(input_dtype))
+    comp_dt = parse_dtype_code(canonical_format(compute_dtype))
+    scale_fmt_str = "fp8_e8m0" if fmt.scale_dtype == "uint8" else fmt.scale_dtype
+    scale_format = op_enums.parse_scale_format(scale_fmt_str)
+    extra_outs = (
+        (TensorGeometry(
+            PortName("index_scales"),
+            Slot.of(parse_dtype_code(canonical_format(scale_fmt_str))),
+            Slot.of(native_scale_shape or (rows, scale_count)),
+        ),)
+        if fmt.group_size else ()
     )
-    op = b.ops[-1]
+    q_in = ssa.input("x", (rows, width), in_dt, producer=NodeId(current_id))
+    q_vals = ssa.native_vector(
+        ((PortName("x"), q_in),), family=OpFamilyId(fam), output_dtype=Slot.of(comp_dt),
+        native_call=Slot.of(NativeCallDeclaration(outputs=(
+            TensorGeometry(PortName("payload" if scaled else "output"), Slot.of(comp_dt), Slot.of((rows, width))),
+        ))),
+        extra_outputs=extra_outs,
+        name=name + ("_quantize" if scaled else "_cast"),
+    )
     row_bytes = fmt.row_bytes(width)
-    # The index cache stores exponent-only FP8 scales in a byte container.
-    scale_format = op_enums.parse_scale_format(
-        "fp8_e8m0" if fmt.scale_dtype == "uint8" else fmt.scale_dtype,
-    )
-    b.ops[-1] = replace(
-        op,
-        quant=replace(
-            op.quant, input_format=Slot.of(op_enums.parse_numeric_format(input_dtype)), output_format=Slot.of(op_enums.parse_numeric_format(compute_dtype)),
+    patches[q_vals[0].producer] = (
+        EMPTY_OP_PORT_CONTRACT,
+        OpQuantContract(
+            input_format=Slot.of(op_enums.parse_numeric_format(input_dtype)),
+            output_format=Slot.of(op_enums.parse_numeric_format(compute_dtype)),
             scale_format=Slot.of(scale_format),
-            scale_count=Slot.of(scale_count), scale_shape=Slot.of((rows, scale_count) if scale_count else ()),
-            native_scale_shape=Slot.of(native_scale_shape), packed_elements=Slot.of(fmt.packed_elements),
+            scale_count=Slot.of(scale_count),
+            scale_shape=Slot.of((rows, scale_count) if scale_count else ()),
+            native_scale_shape=Slot.of(native_scale_shape),
+            packed_elements=Slot.of(fmt.packed_elements),
         ),
-        execution=replace(
-            op.execution,
-            attention=replace(op.execution.attention, cache_representation=Slot.of(CacheRepresentation(
+        OpExecutionContract(
+            lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId(fam))),
+            attention=OpAttentionContract(cache_representation=Slot.of(CacheRepresentation(
                 region="index_k", dtype=DTypeCode(fmt.dtype),
                 scale_dtype=Slot.of(DTypeCode(fmt.scale_dtype)) if fmt.group_size else EMPTY_SLOT,
                 group_size=Slot.of(fmt.group_size), packed_elements=Slot.of(fmt.packed_elements),
             ))),
-            memory=replace(op.execution.memory, physical_row_bytes=Slot.of(row_bytes)),
+            memory=OpMemoryContract(physical_row_bytes=Slot.of(row_bytes)),
         ),
     )
-    return quantized
+    emitted = tuple(
+        replace(n, ports=patches[n.op_id][0], quant=patches[n.op_id][1], execution=patches[n.op_id][2])
+        if n.op_id in patches else n
+        for n in ssa.emit_logical_nodes()
+    )
+    return emitted, q_vals[0].producer

@@ -28,9 +28,8 @@
     cache.  Pruning never fails a build.
   * One stable ``.cann_abi_build.lock`` serializes compile, publish, and
     eviction; per-variant ``.*.lock`` siblings are never created or unlinked.
-  * A compiler timeout surfaces as the builtin ``TimeoutError`` (never as a
-    bare ``subprocess.TimeoutExpired``); an unpublished ``tmp_so`` is always
-    removed, including on timeout.
+  * A compiler timeout raises ``ShimBuildTimeoutError``, a ``TimeoutError`` subtype.
+    Caller deadlines propagate unchanged. Unpublished binaries are removed.
 
 [Timeouts & Locks]
   ``ensure_capture_shim_binary`` enforces a bounded ``timeout_s`` compiler
@@ -92,6 +91,10 @@ _PROFILER_SYMBOLS = {
         "aclprofDestroyConfig", "aclprofStart", "aclprofStop",
     ),
 }
+
+
+class ShimBuildTimeoutError(TimeoutError):
+    """The shim builder exhausted its own time budget."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +386,7 @@ def build_cann_runtime_env(
     base_env: Mapping[str, str] | None = None,
     *,
     driver_root: str | os.PathLike[str] = "/usr/local/Ascend/driver",
+    cpu_only: bool = False,
 ) -> dict[str, str]:
     """Return a clean environment matching CANN 9.x ``set_env.sh`` + MSPTI/profiler."""
 
@@ -404,14 +408,17 @@ def build_cann_runtime_env(
         root / "tools" / "mspti" / "lib64",
         arch_dir / "tools" / "mspti" / "lib64",
         root / "tools" / "profiler" / "lib64",
-        drv / "lib64",
-        drv / "lib64" / "common",
-        drv / "lib64" / "driver",
     ]
-    has_real_driver = any(
-        (p / "libascend_hal.so").is_file()
-        for p in (drv / "lib64" / "driver", drv / "lib64" / "common", drv / "lib64")
-    )
+    driver_dirs = (drv / "lib64", drv / "lib64" / "common", drv / "lib64" / "driver")
+    if cpu_only:
+        # Only resolve missing driver symbols from devlib. Its other stubs
+        # cannot replace the real CANN libraries needed by torch_npu.
+        devlib = arch_dir / "devlib"
+        if not (devlib / "libascend_hal.so").is_file():
+            raise ProfilerUsageError(f"--cpu-only requires the CANN offline library under {devlib}")
+        lib_dirs.append(devlib)
+    else:
+        lib_dirs.extend(driver_dirs)
     ordered_libs: list[str] = []
     for p in lib_dirs:
         s = str(p)
@@ -420,7 +427,7 @@ def build_cann_runtime_env(
     for item in env.get("LD_LIBRARY_PATH", "").split(os.pathsep):
         if item and item not in ordered_libs:
             ordered_libs.append(item)
-    if not has_real_driver:
+    if not cpu_only and not any((p / "libascend_hal.so").is_file() for p in driver_dirs):
         for devlib in (root / "devlib", arch_dir / "devlib"):
             s = str(devlib)
             if devlib.is_dir() and s not in ordered_libs:
@@ -716,6 +723,7 @@ def _compile_shim(
                 "-lm",
             ]
         )
+        compile_budget_s = deadline.remaining_s()
         try:
             proc = run_owned(ProcessSpec(
                 argv=tuple(cmd), deadline=deadline, max_capture_bytes=8192,
@@ -727,7 +735,9 @@ def _compile_shim(
                 f"failed to invoke C compiler {compiler!r} for CANN 9.x shim: {exc}"
             ) from exc
         if proc.timed_out:
-            raise TimeoutError(f"C compiler {compiler!r} exceeded timeout_s={deadline.remaining_s():.2f}s shim build deadline")
+            raise ShimBuildTimeoutError(
+                f"C compiler {compiler!r} exceeded timeout_s={compile_budget_s:.2f}s shim build deadline"
+            )
         if proc.exit_code != 0 or not _is_nonempty_file(tmp_so):
             stderr = (proc.stderr or proc.stdout).decode(errors="replace").strip()
             raise ProfilerError(
@@ -797,7 +807,7 @@ def ensure_capture_shim_binary(
         return so_path
 
     if build_deadline.is_expired():
-        raise TimeoutError("capture deadline exhausted before acquiring the shim build lock")
+        raise ShimBuildTimeoutError("capture deadline exhausted before acquiring the shim build lock")
     lock_budget = SHIM_BUILD_LOCK_TIMEOUT_S
     if lock_timeout_s is not None:
         lock_budget = min(lock_budget, lock_timeout_s)
@@ -807,7 +817,7 @@ def ensure_capture_shim_binary(
             raise ProfilerLockTimeoutError(f"timed out waiting for shim build lock: {lock_path}")
         _sweep_stale_temporaries(target_dir)
         if build_deadline.is_expired():
-            raise TimeoutError("capture deadline exhausted before compiling the shim")
+            raise ShimBuildTimeoutError("capture deadline exhausted before compiling the shim")
         if _is_nonempty_file(so_path):
             _touch_shim_recency(so_path)
         else:

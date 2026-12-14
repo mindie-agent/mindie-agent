@@ -57,7 +57,7 @@ class TriageFinding:
 
     rank_id: int | None
     timestamp: str | None
-    category: str  # One of 14 MODEL_FAULT_CATEGORIES
+    category: str  # One of MODEL_FAULT_CATEGORIES
     severity: Literal["critical", "error", "warning"]
     error_code: str | None
     aicore_subunit: str | None  # MTE1-3/VEC/CUBE/BIU/CCU/IFU/FIXP

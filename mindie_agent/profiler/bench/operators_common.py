@@ -1957,7 +1957,9 @@ def cast_weight_nz(
     builder: str = "matmul",
     required: bool = False,
     customize_dtype: Any = None,
+    input_dtype: Any = None,
     require_exact_format: bool = False,
+    nz_variants: tuple[int, ...] = (),
 ) -> Any:
     """Cast weights to ``ACL_FORMAT_FRACTAL_NZ`` (29) on NPU when available."""
     cast_op = resolve_op(torch, "npu_format_cast", context=context, allow_torch_attr=False)
@@ -1967,21 +1969,27 @@ def cast_weight_nz(
     if callable(cast_op):
         weight = materialize_contiguous_zero_offset(weight)
         kwargs = {"customize_dtype": customize_dtype} if customize_dtype is not None else {}
+        if input_dtype is not None:
+            kwargs["input_dtype"] = input_dtype
         converted = cast_op(weight, code, **kwargs)
-        if require_exact_format and not allow_cpu_smoke:
+        if (require_exact_format or nz_variants) and not allow_cpu_smoke:
             get_format = require_kernel(
                 torch, case or {}, context, ("get_npu_format",),
                 builder=builder, upstream_abi="get_npu_format",
             )
             actual = int(get_format(converted))
-            if actual != nz_code:
+            accepted = (nz_code, *nz_variants)
+            if actual not in accepted:
+                expected = "|".join(map(str, accepted))
                 raise_unmodeled(
                     case or {}, builder=builder, upstream_abi="npu_format_cast",
-                    reason=f"weight_format_mismatch:required={nz_code}:realized={actual}",
+                    reason=f"weight_format_mismatch:required={expected}:realized={actual}",
                     context=context,
                 )
         return converted
-    if require_exact_format or customize_dtype is not None or (required and not allow_cpu_smoke):
+    if require_exact_format or nz_variants or customize_dtype is not None or input_dtype is not None or (
+        required and not allow_cpu_smoke
+    ):
         raise_unmodeled(
             case or {},
             builder=builder,

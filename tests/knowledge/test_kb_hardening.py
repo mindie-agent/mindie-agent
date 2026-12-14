@@ -27,8 +27,18 @@ from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.knowledge import cli, sync
 from mindie_agent.knowledge.api import KbExplainRequest, KbQueryRequest, QuickDistillInput
 from mindie_agent.knowledge.conditions import match_conditions
-from mindie_agent.knowledge.distill import redact_proposal_local, scaffold_distill_proposal
-from mindie_agent.knowledge.index import FrozenKnowledgeSnapshot, IndexIntegrityError
+from mindie_agent.knowledge.distill import (
+    parse_distill_payload,
+    redact_proposal_local,
+    run_distill,
+    scaffold_distill_proposal,
+    validate_proposal_projection,
+)
+from mindie_agent.knowledge.index import (
+    FrozenKnowledgeSnapshot,
+    IndexIntegrityError,
+    build_frozen_snapshot,
+)
 from mindie_agent.knowledge.maintenance import (
     RetrievalEvalCase,
     evaluate_retrieval_suite,
@@ -748,6 +758,208 @@ def test_quick_distill_cli_update_preserves_snapshot_metadata(
     )
     assert unit.conditions == {"soc": "Ascend910_93"}
     assert unit.inherits_from == (parent,)
+
+
+def test_distill_payload_requires_explicit_non_conflicting_write_intent(tmp_path: Path) -> None:
+    source = dict(
+        schema="mindie-distill-input/2",
+        title="图模式 Graph 捕获",
+        observation="Capture succeeded for the second request.",
+        workspace_root=str(tmp_path),
+    )
+    for invalid in (0, 1, "false", None):
+        with pytest.raises(ValueError, match="force_new must be a boolean"):
+            parse_distill_payload(dict(source, force_new=invalid))
+    with pytest.raises(ValueError, match="--force-new"):
+        parse_distill_payload(dict(source, force_new=True, update_ref="unit-graph@1"))
+    _, _, _, plain = parse_distill_payload(source)
+    _, _, _, forced = parse_distill_payload(dict(source, force_new=True, title="算子 Graph 捕获"))
+    assert plain is not None and forced is not None
+    assert plain.unit_id == forced.unit_id
+    assert plain.id_policy == "from_title"
+    assert forced.id_policy == "force_new"
+
+
+def test_quick_distill_titles_never_silently_replace_local_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kb = tmp_path / "kb"
+    cfg = tmp_path / "config"
+    write_consent(
+        tier=ConsentTier.LOCAL_ONLY, project_roots=[str(tmp_path)], updated_by="tester", config_home=cfg
+    )
+    evidence = tmp_path / "observation.txt"
+    evidence.write_text("Three controlled measurements of the same request.\n", encoding="utf-8")
+    argv = [
+        "distill", "--kb-root", str(kb), "--config-home", str(cfg), "--workspace-root", str(tmp_path),
+        "--title", "Graph capture", "--evidence", str(evidence), "--json", "--observation",
+    ]
+    first = "Capture remained stable across three requests with the same length."
+    second = "Capture fell back to eager mode when the request length changed."
+    assert cli.main([*argv, first]) == 0, capsys.readouterr()
+    capsys.readouterr()
+    directory = kb / "local" / "nodes" / "local-notes"
+    original = directory / "unit-graph-capture.md"
+    before = original.read_bytes()
+    assert cli.main([*argv, first]) == 0
+    assert "noop" in capsys.readouterr().out
+    assert cli.main([*argv, second]) != 0
+    message = capsys.readouterr().out
+    assert "duplicate_detected" in message and "--force-new" in message and "--update" in message
+    assert cli.main([*argv, second, "--force-new", "--dry-run"]) == 0
+    capsys.readouterr()
+    assert list(directory.glob("*.md")) == [original]
+    for obs in (second, first):
+        assert cli.main([*argv, obs, "--force-new"]) == 0, capsys.readouterr()
+        capsys.readouterr()
+    assert original.read_bytes() == before
+    assert sorted(p.name for p in directory.glob("*.md")) == [
+        "unit-graph-capture-2.md", "unit-graph-capture-3.md", "unit-graph-capture.md"
+    ]
+    assert second in (directory / "unit-graph-capture-2.md").read_text(encoding="utf-8")
+    assert cli.main([*argv, second, "--update", "unit-graph-capture@1", "--force-new"]) != 0
+    assert "--force-new" in capsys.readouterr().out
+    assert original.read_bytes() == before
+    prior = SnapshotManager(kb_root=kb).current()
+    uid = "unit-graph-capture"
+    materials, pending = scaffold_distill_proposal(
+        QuickDistillInput(
+            title="Graph capture", observation=first, update_ref=f"{uid}@1",
+            evidence_paths=(str(evidence),), workspace_root=str(tmp_path),
+        ),
+        existing_units={uid: prior.units[prior.id_to_idx[uid]]},
+    )
+    assert cli.main([*argv, second, "--update", "unit-graph-capture@1"]) == 0, capsys.readouterr()
+    committed = original.read_bytes()
+    stale = run_distill(
+        task_state="completed", workspace_root=tmp_path, materials=materials, proposal=pending,
+        kb_root=kb, config_home=cfg,
+    )
+    assert not stale.ok and "Stale --update ref" in stale.reason
+    assert original.read_bytes() == committed
+    snapshot = SnapshotManager(kb_root=kb).current()
+    assert snapshot.units[snapshot.id_to_idx["unit-graph-capture"]].revision == 2
+    assert snapshot.units[snapshot.id_to_idx["unit-graph-capture-2"]].revision == 1
+
+
+def test_quick_distill_prioritizes_visible_terms_and_keeps_link_paths_searchable(tmp_path: Path) -> None:
+    destination = "file:///var/outputs/jobs/weekly/failed/artifacts/heliotrope/result.txt"
+    text = f'[Report]({destination} "Trace") parser'
+    evidence = tmp_path / "result.txt"
+    evidence.write_text(text, encoding="utf-8")
+    quick = QuickDistillInput(
+        title="Cache loader", observation=text, root_cause="[Format](../details/format.md) drift",
+        fix="Rebuild", error_codes=("EX1234",), evidence_paths=(str(evidence),),
+    )
+    materials, proposal = scaffold_distill_proposal(quick)
+    assert proposal.triggers.keywords == (
+        "cache", "loader", "report", "trace", "parser", "format", "drift", "rebuild"
+    )
+    assert proposal.triggers.error_signatures == quick.error_codes
+    assert proposal.title == quick.title and proposal.summary == quick.fix
+    assert text in proposal.body and quick.root_cause in proposal.body
+    assert materials[0].content == text
+
+    kb = tmp_path / "kb"
+    cfg = tmp_path / "config"
+    write_consent(
+        tier=ConsentTier.LOCAL_ONLY, project_roots=[str(tmp_path)], updated_by="tester", config_home=cfg
+    )
+    receipt = run_distill(
+        task_state="completed", workspace_root=tmp_path, materials=materials, proposal=proposal,
+        kb_root=kb, config_home=cfg, model_mode="off",
+    )
+    assert receipt.ok and receipt.action == "written" and receipt.model_calls == 0
+    snap = build_snapshot(local_root=kb / "local")
+    unit = snap.units[snap.id_to_idx[proposal.unit_id]]
+    assert {"parser", "drift", "rebuild"} <= unit.header_terms
+    assert "heliotrope" not in unit.header_terms
+    for query in ("heliotrope", destination, "parser drift rebuild"):
+        result = create_read_engine(snapshot=snap).kb_query(KbQueryRequest(query=query, navigation_only=True))
+        assert result.cards[0].ref == unit.ref
+
+
+@pytest.mark.parametrize("literal", [
+    "file:///traces/job.json",
+    r"\[详情](file:///traces/job.json)",
+    "`[详情](file:///traces/job.json)`",
+    "``[详情](file:///traces/job.json)``",
+    "~~~\n[详情](file:///traces/job.json)\n~~~",
+    "````\n```\n[详情](file:///traces/job.json)\n````",
+    "日志\n    [详情](file:///traces/job.json)",
+    "[详情](file:///traces/job.json",
+])
+def test_quick_distill_preserves_literal_and_code_keywords(literal: str) -> None:
+    quick = QuickDistillInput(title="执行记录", observation=literal, root_cause="decoder")
+    _, proposal = scaffold_distill_proposal(quick)
+    assert proposal.triggers.keywords == ("file", "traces", "job", "json", "decoder")
+    assert literal in proposal.body
+
+
+def test_quick_distill_distinguishes_calls_and_links_on_one_line() -> None:
+    text = "handler[slot](decoder) `[说明](literal.log)` 见[详情](../runs/(old)/trace.md)"
+    _, proposal = scaffold_distill_proposal(
+        QuickDistillInput(title="执行记录", observation=text, root_cause="Overflow", fix="Restart")
+    )
+    assert proposal.triggers.keywords == (
+        "handler", "slot", "decoder", "literal", "log", "overflow", "restart", "runs"
+    )
+    assert text in proposal.body
+
+
+def test_quick_distill_reuses_spare_keyword_slots_for_link_destinations() -> None:
+    quick = QuickDistillInput(title="执行记录", observation="[详情](<file:///traces/job.json>)")
+    _, link_only = scaffold_distill_proposal(quick)
+    _, mixed = scaffold_distill_proposal(replace(quick, fix="Decoder"))
+    assert link_only.triggers.keywords == ("file", "traces", "job", "json")
+    assert mixed.triggers.keywords == ("decoder", *link_only.triggers.keywords)
+    assert mixed.summary == "Decoder" and quick.observation in mixed.body
+
+
+def test_quick_distill_error_codes_keep_explicit_order_and_diagnostic_context() -> None:
+    quick = QuickDistillInput(
+        title="RTS 161001",
+        observation="报错EL0009，ErrCode=573921. CANN 496215, HCCL 684921.",
+        root_cause="返回码为267921，错误码：573921。ACL_ERROR_RT_MEMORY_ALLOCATION(207001).",
+        fix="Decode 207008 ACL_ERROR_RT_NO_STREAM_RESOURCE first.",
+        error_codes=(" 312948 ", "161001", "312948"),
+    )
+    _, proposal = scaffold_distill_proposal(quick)
+    assert proposal.triggers.error_signatures == (
+        "312948", "161001", "EL0009", "573921", "496215", "684921", "267921", "207001", "207008"
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "782347 events sampled at offset 125600.",
+    "Tolerance 0.163728, latency 135689.75 ms.",
+    "CANN 300000 tokens, HCCL 120064 bytes, ACL 180450 微秒。",
+    "Error rate=0.861724, error_code=6719200, bufferEX1234A.",
+])
+def test_quick_distill_measurements_are_not_error_signatures(text: str) -> None:
+    quick = QuickDistillInput(title="Runtime error", observation=text)
+    _, proposal = scaffold_distill_proposal(quick)
+    assert not proposal.triggers.error_signatures
+    assert text in proposal.body and proposal.summary == text
+
+
+def test_quick_distill_context_size_stays_searchable_without_filtering_other_topics() -> None:
+    size = str(2**19)
+    sample = QuickDistillInput(
+        title="Runtime error statistics", observation=f"Processed {size} tokens.", domain="logs/samples",
+    )
+    topic = QuickDistillInput(title="Queue allocation", observation="Reserve buffers.", domain="memory")
+    units = []
+    for quick in (sample, topic):
+        materials, draft = scaffold_distill_proposal(quick)
+        unit, _ = validate_proposal_projection(draft, materials, {})
+        units.append(unit)
+    snapshot = build_frozen_snapshot(units, keep_inline_bodies=True)
+    engine = create_read_engine(snapshot=snapshot, enable_session_dedup=False)
+    scoped = engine.kb_query(KbQueryRequest(query=f"Queue allocation CANN {size} tokens", node_prefix="memory"))
+    assert [card.ref for card in scoped.cards] == [units[1].ref]
+    literal = engine.kb_query(KbQueryRequest(query=size, node_prefix="logs"))
+    assert [card.ref for card in literal.cards] == [units[0].ref]
 
 
 def test_quick_distill_prose_and_nested_redaction() -> None:

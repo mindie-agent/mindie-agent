@@ -170,6 +170,11 @@ def projection_quant(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
             "weight_format": quant.native_format,
             "activation_format": quant.native_format,
         }
+    if plan.attention == "gdn" and plan.hyper_connections and quant.name == "W8A8_MXFP8":
+        defaults["gdn"] = {
+            "weight_format": quant.native_format,
+            "activation_format": quant.native_format,
+        }
     if _is_v41_body_layer_plan(plan):
         native_fields: dict[str, FrozenJsonValue] = {
             "weight_format": quant.native_format,
@@ -232,7 +237,7 @@ _STANDARD_MXFP4_EXCLUSIONS: tuple[str, ...] = (
     "mtp", "norm", "router", "lm_head", "embedding", "mhc", "attn_res_proj",
     "compressor", "engram_gate", "vision", "projector", "conv_weight_f32", "conv_weight_bf16",
 )
-_STANDARD_MXFP8_EXCLUSIONS: tuple[str, ...] = ("gdn", *_STANDARD_MXFP4_EXCLUSIONS)
+_STANDARD_MXFP8_EXCLUSIONS: tuple[str, ...] = _STANDARD_MXFP4_EXCLUSIONS
 _MXFP4_ROUTED_ACTIVATION = _normalize_override_fields({
     "activation_format": "fp8_e4m3",
     "activation_group_size": MX_EXPERT_BLOCK,
@@ -609,6 +614,7 @@ _RECIPE_ALIASES = MappingProxyType({
     "quarot_mxfp8_mxfp4": "mxfp8_mxfp4",
     "w4a8_mxfp4": "w4a8_mxfp",
     "mxfp4_w4a8": "w4a8_mxfp",
+    "w4a4_flatquant_dynamic": "w4a4",
 })
 _MX_RECIPES: Mapping[str, tuple[QuantNumericFamily, Callable[[], QuantSpec]]] = MappingProxyType({
     "mxfp8": ("mxfp8", _quant_mxfp8),
@@ -707,8 +713,7 @@ def _integer_recipe(
     weight_dtype = f"int{w}"
     activation_dtype = native_dtype if weight_only else f"int{a}"
     base = f"w{w}a{a}"
-    # The stack uses the W4A16 projection family for weight-only kernels.
-    projection = "w4a16" if weight_only else base
+    projection = base
     if mode == "static":
         projection = f"{base}_static"
     group = 1 if widths == (_INT8_BITS, _INT8_BITS) else _PACKED_INT_GROUP
@@ -717,6 +722,33 @@ def _integer_recipe(
     if a == _INT8_BITS:
         name = f"{base}_static" if mode == "static" else f"{base}_dynamic"
     per_channel = group == 1
+    category_overrides: tuple[tuple[str, OverrideFields], ...] = ()
+    if widths == (_INT4_BITS, _INT4_BITS) and mode in {"dynamic", "laos"}:
+        w8_fields = _normalize_override_fields(
+            {
+                "weight_format": "int8",
+                "activation_format": "int8",
+                "weight_block": [1, 1],
+                "output_format": native_dtype,
+            },
+            _CATEGORY_OVERRIDE_ALLOWED,
+        )
+        w4_fields = _normalize_override_fields(
+            {
+                "weight_format": "int4",
+                "activation_format": "int4",
+                "weight_block": [1, _PACKED_INT_GROUP],
+                "output_format": "fp16",
+            },
+            _CATEGORY_OVERRIDE_ALLOWED,
+        )
+        category_overrides = (
+            ("attn.o", w8_fields),
+            ("attn.qkv", w8_fields),
+            ("dense_mlp.down", w8_fields),
+            ("dense_mlp.gate", w4_fields),
+            ("dense_mlp.up", w4_fields),
+        )
     spec = QuantSpec(
         name=name.upper(), weight_format=weight_dtype, activation_format=activation_dtype,
         expert_weight_format=weight_dtype, native_format=native_dtype,
@@ -725,6 +757,7 @@ def _integer_recipe(
         kv_dtype=native_dtype, index_dtype=native_dtype, index_scale_dtype="none",
         exclusions=_STANDARD_MXFP4_EXCLUSIONS,
         activation_scale_format="" if weight_only else "fp32",
+        category_overrides=category_overrides,
         runtime_weight_scale_format=native_dtype if per_channel else "",
         runtime_weight_scale_bytes=dtype_bytes(native_dtype) if per_channel else 0.0,
         runtime_activation_scale_format="fp32" if per_channel else "",

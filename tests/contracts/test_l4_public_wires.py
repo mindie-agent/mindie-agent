@@ -35,6 +35,7 @@ from mindie_agent.profiler.sim_export.sim_bridge import export_sim_case
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.public.structure import export_structure
+from mindie_agent.sim.schema.json_wire import plain_json_object
 
 TESTS = Path(__file__).resolve().parents[1]
 CAPTURES = TESTS / "profiler/fixtures"
@@ -183,7 +184,7 @@ def test_five_key_sim_case_a3_placement():
         }
     )
     parsed = parse_case(exported)
-    runtime = exported["runtime"]
+    runtime = plain_json_object(parsed.runtime.to_dict())
     producer = {
         "hardware": {
             key: exported["machine"][key] for key in ("architecture", "sku", "num_devices")
@@ -199,13 +200,13 @@ def test_five_key_sim_case_a3_placement():
                 "max_model_len",
                 "kv_block_size",
                 "enable_chunked_prefill",
-                "metadata",
+                "profiler_provenance",
             )
         },
     }
     case = roundtrip(wire.read_sim_case, wire.write_sim_case, producer)
     assert case.parallelism.project()["tp"] == parsed.runtime.parallel.tp == 4
-    assert case.runtime.project()["metadata"]["profiler_provenance"]["no_forward_latency_leakage"]
+    assert case.runtime.project()["profiler_provenance"]["no_forward_latency_leakage"]
 
 
 def test_bench_observation_pinned_a5_campaign(campaign):

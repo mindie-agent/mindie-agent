@@ -56,7 +56,7 @@ PHYSICS_CORE_ROOTS = (
     'mindie_agent/sim/primitives',
     'mindie_agent/sim/backends',
     'mindie_agent/sim/catalog',
-    'mindie_agent/sim/templates',
+    'mindie_agent/sim/modeling',
 )
 PYTHON_SUFFIX = ".py"
 NUMERIC_PLACEHOLDER = "__NUM__"

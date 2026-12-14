@@ -10,6 +10,8 @@ inherits_from:
 - unit-vllm-ascend-npu-runtime-and-graph-invariants
 provenance:
   evidence_refs:
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/worker/v2/eplb.py#L87-L107
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py#L212-L236
   - vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/worker/v2/model_runner.py
   - vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/worker/v2/block_table.py
   - vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/worker/v2/eplb.py
@@ -18,7 +20,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/worker/v2/model_runner.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: ModelRunner V2 persistent InputBatch, UVA block tables, state managers, and
@@ -57,6 +59,7 @@ Use this SOP when operating or debugging `vllm_ascend/worker/v2/model_runner.py`
    - Standard attention models use `DefaultModelState`; hybrid recurrent + attention models (e.g., Qwen3.5, Kimi K3) use `MambaHybridModelState` (`vllm_ascend/worker/v2/model_states/mamba_hybrid.py`) to manage conv/SSM state indices alongside paged KV blocks.
 4. **Coordinate EPLB lifecycle through `AscendEPLBController` (`vllm_ascend/worker/v2/eplb.py`):**
    - `AscendEPLBController` coordinates expert load collection, asynchronous rebalance policy execution, and non-blocking HBM expert weight transfers at the end of `execute_model`, ensuring `expert_map` updates are committed only between forward steps.
+   - In V2 at `d201b447`, inspect the phase that last wrote each validity mask. The target-dependent proposer fills its draft buffer at prefill and multi-step decode boundaries. Prefill copies the active input padding flags. Decode marks the current requests valid. Dummy runs leave the mask padded. Comparing shapes or storage addresses alone cannot establish that the active rows match. Capture expert counts and the active row count for successive batches before interpreting a change in load balance.
 
 ## Verification
 

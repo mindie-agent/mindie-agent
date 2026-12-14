@@ -14,6 +14,7 @@ from math import isfinite
 
 from mindie_agent.contracts import reconciliation as shared
 from mindie_agent.contracts.capture_evidence import CaptureEvidence
+from mindie_agent.contracts.ir.hardware import MAX_HBM_RW_ALPHA
 from mindie_agent.contracts.reconciliation import is_clock_sensitive_pipe
 from mindie_agent.sim.hub.abi_resolver import SuperKernelAbiBinding
 from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv, canonical_sha256
@@ -102,7 +103,7 @@ def _project_hardware(hw: ResolvedHardwareEnv) -> shared.ExpectedHardwareProfile
     if arch is not None and (
         isfinite(arch.hbm_read_gbps) and arch.hbm_read_gbps > 0
         and isfinite(arch.hbm_write_gbps) and arch.hbm_write_gbps > 0
-        and isfinite(arch.hbm_rw_alpha) and 0 <= arch.hbm_rw_alpha <= 1
+        and isfinite(arch.hbm_rw_alpha) and 0 <= arch.hbm_rw_alpha <= MAX_HBM_RW_ALPHA
     ):
         read, write, alpha = arch.hbm_read_gbps, arch.hbm_write_gbps, arch.hbm_rw_alpha
 

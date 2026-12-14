@@ -14,10 +14,9 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, TypeVar
 
-from mindie_agent.sim.prediction.frontend.attention_prefix_reads import (
-    _with_prefix_traffic,
-    annotate_sparse_prefix_unknown,
-)
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import AttentionTrafficPlan
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.index_pool_builders import (
     ROW_SHARD_ALIAS,
     ROW_SHARD_OPTION,
@@ -31,7 +30,6 @@ from mindie_agent.sim.prediction.frontend.native_indexer_work import (
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Device
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.parallel import GlobalRank
 
 if TYPE_CHECKING:
@@ -42,10 +40,8 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec, RankCoord
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
-    from mindie_agent.sim.schema.stack import StackValue
     from mindie_agent.sim.schema.workload import RequestView
 
 _Option = TypeVar("_Option")
@@ -60,16 +56,13 @@ def _candidate_pools(views: tuple[RequestView, ...], plan: LayerPlan) -> int:
 
 
 def _explicit_width(options: Mapping[str, _Option] | None, runtime: Software | None) -> int | None:
-    width: _Option | StackValue | None = None if options is None else options.get(ROW_SHARD_OPTION)
+    del runtime
+    width: _Option | None = None if options is None else options.get(ROW_SHARD_OPTION)
     if width is None and options is not None:
         width = options.get(ROW_SHARD_ALIAS)
-    if width is None and runtime is not None:
-        explicit = declared_field(runtime.metadata, ROW_SHARD_OPTION)
-        alias = declared_field(runtime.metadata, ROW_SHARD_ALIAS)
-        width = explicit.value if explicit.present else alias.value if alias.present else None
     if width is None:
         return None
-    if type(width) is not int or width < 1:
+    if not isinstance(width, int) or isinstance(width, bool) or width < 1:
         raise ModelingError("index_pool_row_shard_tp_invalid")
     return width
 
@@ -160,18 +153,22 @@ def _wave_pool_geometry(
     return tuple(mte2_by_wave), tuple(phys_by_wave), tuple(wave_scanned)
 
 
-def _apply_pool_prefix_reads(
-    op: OpSpec, *, views: tuple[RequestView, ...], plan: LayerPlan, pool_row_bytes: int,
+def _apply_pool_prefix_reads_logical(
+    node: LogicalOpNode, *, views: tuple[RequestView, ...], plan: LayerPlan, pool_row_bytes: int,
     runtime: Software | None, hierarchy: MemoryHierarchySpec, kv_hbm_bytes: float, kv_mte2_bytes: float,
-) -> OpSpec:
-    """Apply L2 residency to distinct complete pool rows (no fractional-token drift)."""
+) -> tuple[LogicalOpNode, float | None]:
+    """Apply L2 residency to distinct complete pool rows on a pure SSA ``LogicalOpNode``."""
     from mindie_agent.sim.prediction.lowering import is_raw_eager
     from mindie_agent.sim.schema.runtime_features import canonical_prefix_cache_key
 
     if ((runtime.prefix_cache_mode if runtime is not None else "private") != "shared"
             or (runtime.prefix_read_mode if runtime is not None else "auto") == "per_sequence"
             or is_raw_eager(runtime)):
-        return annotate_sparse_prefix_unknown(op, runtime)
+        if runtime is not None and runtime.prefix_cache_mode == "shared":
+            return replace(
+                node, provenance=node.provenance.with_entry("prefix_read_reason", "sparse_selected_rows_unknown"),
+            ), None
+        return node, None
     pool = max(1, int(plan.index_kpool))
     shared_groups: dict[str, int] = {}
     private_pools = 0
@@ -181,8 +178,7 @@ def _apply_pool_prefix_reads(
         last_offset = max((end for _, end in _view_owned_offsets(view)), default=int(view.q_len))
         extent = int(view.kv_len) if plan.noncausal_attention else int(view.context) + last_offset
         complete_pools = max(0, extent // pool)
-        prefix = min(max(0, int(view.prefix_tokens or 0)),
-                     max(0, int(view.context)))
+        prefix = min(max(0, int(view.prefix_tokens or 0)), max(0, int(view.context)))
         shared_pools = min(complete_pools, prefix // pool)
         if shared_pools:
             key = canonical_prefix_cache_key("shared", view.prefix_cache_key)
@@ -194,12 +190,23 @@ def _apply_pool_prefix_reads(
     spill = max(0.0, 1.0 - retained / working_set) if working_set else 0.0
     external = min(float(kv_hbm_bytes),
                    working_set + max(0.0, float(kv_mte2_bytes) - working_set) * spill)
-    updated = _with_prefix_traffic(op, external, kv_mte2_bytes)
-    return replace(
-        updated, hbm_bytes=op.hbm_bytes - kv_hbm_bytes + external,
-        provenance=op.provenance.with_entry(
-            "prefix_read_reason", "shared_sparse_candidate_working_set_with_l2_spill"),
+    attention = node.execution.attention
+    traffic = attention.attention_traffic_plan.value_or(AttentionTrafficPlan())
+    updated = replace(
+        node,
+        execution=replace(
+            node.execution,
+            attention=replace(
+                attention,
+                cert_kv_hbm_read_bytes=Slot.of(external),
+                attention_traffic_plan=Slot.of(replace(traffic, cache_read_bytes=Slot.of(kv_mte2_bytes))),
+            ),
+        ),
+        provenance=node.provenance.with_entry(
+            "prefix_read_reason", "shared_sparse_candidate_working_set_with_l2_spill",
+        ),
     )
+    return updated, external
 
 
 def _machine_aic_and_arch(machine: Hardware | None, runtime: Software | None) -> tuple[int, str]:
@@ -222,9 +229,9 @@ def _machine_aic_and_arch(machine: Hardware | None, runtime: Software | None) ->
                     arch_fam = "A5"
         if aics <= 0:
             aics = machine.compute_units if isinstance(machine, Device) else 0
-    if runtime is not None:
-        r_fam = str(declared_field(runtime.metadata, "arch_family").value_or("") or "").strip().upper()
-        if r_fam and machine is None:
+    if runtime is not None and machine is None:
+        r_fam = runtime.stack_context.target_arch
+        if r_fam:
             arch_fam = r_fam
     if aics <= 0:
         aics = DEFAULT_ARCH22_AIC_COUNT if arch_fam in {"A2", "A3"} else DEFAULT_ARCH35_AIC_COUNT

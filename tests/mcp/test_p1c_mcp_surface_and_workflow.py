@@ -35,6 +35,7 @@ from mindie_agent.core.api import (
 )
 from mindie_agent.install.api import ALL_HOST_IDS
 from mindie_agent.install.channel import read_cached_channel_entry
+from mindie_agent.knowledge.api import generate_mcp_tool_schemas
 from mindie_agent.mcp import __main__ as mcp_main
 from mindie_agent.mcp.api import (
     AdapterFamily,
@@ -787,15 +788,19 @@ def test_p1c_kb_property_descriptions_within_954_bytes_and_password_target_hints
     assert kb_sum <= 954
     assert kb_arr <= 954
 
-    # Both kb_query and kb_explain expose concise property description hints.
-    assert any(
-        isinstance(prop.get("description"), str) and prop["description"].strip()
-        for prop in kb_by_name["kb_query"]["inputSchema"]["properties"].values()
-    )
-    assert any(
-        isinstance(prop.get("description"), str) and prop["description"].strip()
-        for prop in kb_by_name["kb_explain"]["inputSchema"]["properties"].values()
-    )
+    # SDK hints stay available. The compact host projection may remove prose
+    # only, preserving every machine-readable constraint in both contracts.
+    for tool in generate_mcp_tool_schemas():
+        schema = tool["inputSchema"]
+        assert any(
+            isinstance(prop.get("description"), str) and prop["description"].strip()
+            for prop in schema["properties"].values()
+        )
+        for prop in schema["properties"].values():
+            prop.pop("description", None)
+        assert kb_by_name[tool["name"]]["inputSchema"] == schema
+        assert schema["additionalProperties"] is False
+        assert schema["properties"]["conditions"]["type"] == "object"
 
     # Password rejection hints in BOTH schemas.py and router.py use `mindie remote auth setup <target> --prompt`.
     _, pw_hint = lookup_repair_hint("bash", "password", family="canonical")

@@ -43,7 +43,7 @@ from mindie_agent.sim.prediction.operators.linear_attention.leaf import LINEAR_A
 from mindie_agent.sim.prediction.operators.sparse_indexer import leaf as indexer_leaf
 from mindie_agent.sim.schema.common import ModelingError
 from scripts.ci.sim import _arch_governance_runtime as runtime_checks
-from scripts.ci.sim import check_template_provenance
+from scripts.ci.sim import check_operator_provenance
 
 pytestmark = pytest.mark.tier0
 
@@ -283,29 +283,33 @@ def test_arch_governance_repo_map_overrides_refs_root_and_validates_sha(tmp_path
     assert any(v.rule == "AG005" and "not a git blob" in v.message for v in bad_types)
 
 
+# Live shipped-case compilation + leaf ownership probe exceeds 15s tier0 budget on ARM workers.
+@pytest.mark.case_timeout(45)
 def test_governance_checks_live_recipe_and_implementation_ownership():
     assert runtime_checks.verify_ag006_ownership() == ()
 
 
-def test_template_provenance_resolves_declared_cann_symbols_statically(tmp_path):
-    symbols = tmp_path / "mindie_agent/contracts/abi_registry/symbols.py"
-    symbols.parent.mkdir(parents=True)
-    symbols.write_text('MlaProlog: Final = "aclnnMlaProlog"\nraise RuntimeError("do not import")\n', encoding="utf-8")
-    catalog = tmp_path / "mindie_agent/sim/templates/catalog.py"
+def test_operator_provenance_reads_static_pins_and_rejects_missing_inputs(tmp_path):
+    catalog = tmp_path / "mindie_agent/sim/prediction/operators/attention/leaf.py"
     catalog.parent.mkdir(parents=True)
     catalog.write_text(
-        "from mindie_agent.contracts.abi_registry import symbols as cann_symbols\n"
-        "TemplateSourceRef('repo', 'revision', 'file', 'digest', cann_symbols.MlaProlog, (1, 1))\n"
-        "TemplateSourceRef('repo', 'revision', 'file', 'digest', cann_symbols.Unknown, (1, 1))\n",
+        "from mindie_agent.sim.schema.datapath import SourceRef as Pin\n"
+        f"REV = '{'a' * 40}'\n"
+        f"Pin('repo', REV, 'kernels/' + 'attention.cpp', '{'b' * 64}')\n"
+        "Pin('repo', unknown, 'missing.cpp', 'bad')\n"
+        "raise RuntimeError('the scanner must not execute this module')\n",
         encoding="utf-8",
     )
-    refs, violations = check_template_provenance._ast_references(tmp_path)
-    assert [ref["symbol"] for _, ref in refs] == ["aclnnMlaProlog"]
+    refs, violations = check_operator_provenance._ast_references(tmp_path)
+    assert [ref["relative_path"] for _, ref in refs] == ["kernels/attention.cpp"]
     assert violations == [
-        check_template_provenance.Violation(
-            "mindie_agent/sim/templates/catalog.py:3", "invalid_static_source_ref:unknown_cann_symbol:Unknown",
+        check_operator_provenance.Violation(
+            f"{catalog.relative_to(tmp_path).as_posix()}:4", "invalid_static_source_ref:nonliteral_reference_field:unknown",
         ),
     ]
+    checked, violations = check_operator_provenance.verify(tmp_path, refs_root=tmp_path)
+    assert checked == 1
+    assert any(issue.reason.startswith("source_repository_missing:") for issue in violations)
 
 
 def test_governance_checks_registered_implementation_ids_and_kernel_family():
@@ -330,6 +334,9 @@ def test_composed_decode_dispatches_recurrence_inside_linear_attention():
     assert op.validate_executable_abi().abi_available is True
     assert program.family == "linear_attention"
     assert program.implementation_id == "ascend_gdn_decode"
+    assert op.spec.state_dtype == "fp32"
+    assert program.tile_waves
+    assert sum(stage.work.total_aiv_ops * count for stage, count in program.stage_runs()) == op.spec.gdn_decode_work()
     assert len(modules) >= 2
     assert all(module == "mindie_agent.sim.prediction.operators.linear_attention.leaf" for module in modules)
 
@@ -612,7 +619,7 @@ def test_ag010_enforces_unidirectional_layer_dag_and_ignores_type_checking(tmp_p
             "from mindie_agent.sim.schema import hardware\n"
             "if TYPE_CHECKING:\n    from mindie_agent.sim import compose\n",
         ),
-        ("mindie_agent/sim/compose.py", 'from mindie_agent.sim.prediction.operators import demo\n'),
+        ("mindie_agent/sim/compose.py", 'from mindie_agent.sim.sweep import demo\n'),
     ):
         target = proj / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -812,6 +819,8 @@ def test_ag013_export_receipts_blocks_canned_prose_paths_targets_and_hybrid_labe
     assert any("aiv_ccu_hybrid" in fp for fp in fps)
 
 
+# Full-repo AG014 AST scan exceeds 15s default timeout under A3 -n 64 concurrency.
+@pytest.mark.case_timeout(45)
 def test_ag014_default_on_strict_catches_model_branches_and_allows_non_model_locals(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -1030,18 +1039,18 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
     (exp / "bad_export.py").write_text(
         '"""[Role] Violates AG018 across all import forms."""\n'
         "import importlib\n"
-        "import mindie_agent.sim.optimization.ladder\n"
+        "import mindie_agent.sim.modeling.bounds\n"
         "from ..prediction.spine import default_spine\n"
         "from ..sweep import pd\n"
         "def lazy_leak(mod_name: str):\n"
         "    from mindie_agent.sim.stacks.vllm_ascend.speculative import build_va_serving_rules\n"
-        "    from mindie_agent.sim.rewrite import schema\n"
+        "    from mindie_agent.sim.modeling import contracts\n"
         "    from mindie_agent.sim.api import evaluate_step\n"
         "    from mindie_agent.sim.reporting import build_export_bundle\n"
         '    importlib.import_module("mindie_agent.sim.prediction." + "spine")\n'
-        '    __import__("mindie_agent.sim.optimization.codesign")\n'
+        '    __import__("mindie_agent.sim.modeling.report_builder")\n'
         "    importlib.import_module(mod_name)\n"
-        "    return build_va_serving_rules, schema, default_spine, pd, evaluate_step, build_export_bundle\n",
+        "    return build_va_serving_rules, contracts, default_spine, pd, evaluate_step, build_export_bundle\n",
         encoding="utf-8",
     )
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG018"]
@@ -1049,14 +1058,14 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
     assert paths == {"mindie_agent/sim/export/bad_export.py"}
     msgs = "\n".join(v.message for v in findings)
     for token in (
-        'mindie_agent.sim.optimization.ladder',
+        'mindie_agent.sim.modeling.bounds',
         'mindie_agent.sim.prediction.spine',
         'mindie_agent.sim.stacks.vllm_ascend.speculative',
-        'mindie_agent.sim.rewrite',
+        'mindie_agent.sim.modeling',
         'mindie_agent.sim.sweep',
         'mindie_agent.sim.api',
         'mindie_agent.sim.reporting',
-        'mindie_agent.sim.optimization.codesign',
+        'mindie_agent.sim.modeling.report_builder',
         "opaque dynamic import",
     ):
         assert token in msgs, f"missing AG018 violation for {token!r}:\n{msgs}"
@@ -1067,11 +1076,9 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
 def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp_path):
     proj = tmp_path / "repo"
     prim = proj / "mindie_agent" / "sim" / "primitives"
-    opt = proj / "mindie_agent" / "sim" / "optimization"
-    rew = proj / "mindie_agent" / "sim" / "rewrite"
+    modeling = proj / "mindie_agent" / "sim" / "modeling"
     prim.mkdir(parents=True)
-    opt.mkdir(parents=True)
-    rew.mkdir(parents=True)
+    modeling.mkdir(parents=True)
 
     # Canonical owner mindie_agent/sim/primitives/schema.py is permitted to define PrimitiveTable & UncertaintyBand.
     (prim / "schema.py").write_text(
@@ -1084,14 +1091,14 @@ def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp
         encoding="utf-8",
     )
     # Unrelated classes elsewhere remain allowed.
-    (opt / "clean_contracts.py").write_text(
+    (modeling / "clean_contracts.py").write_text(
         '"""[Role] Clean optimization contract."""\n'
         "class BilinearContractionSpec:\n"
         "    pool_capacity_bytes: int\n",
         encoding="utf-8",
     )
     # Parallel named capacity tables, renamed duck-typed structs, protocols, and scale helpers must fail AG019.
-    (opt / "bad_capacity.py").write_text(
+    (modeling / "bad_capacity.py").write_text(
         '"""[Role] Parallel capacity table violation."""\n'
         "from typing import Protocol\n"
         "_CAPACITY_UNIT_SCALE = {'b/s': 1}\n"
@@ -1108,7 +1115,7 @@ def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp
         "    def upper_capacity(self, pid: str) -> float | None: ...\n",
         encoding="utf-8",
     )
-    (rew / "shadow_rates.py").write_text(
+    (modeling / "shadow_rates.py").write_text(
         '"""[Role] Renamed structural shadow capacity table."""\n'
         "class ShadowRates:\n"
         "    primitive_id: str\n"
@@ -1122,8 +1129,8 @@ def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG019"]
     paths = {v.path.as_posix() for v in findings}
     assert paths == {
-        "mindie_agent/sim/optimization/bad_capacity.py",
-        "mindie_agent/sim/rewrite/shadow_rates.py",
+        "mindie_agent/sim/modeling/bad_capacity.py",
+        "mindie_agent/sim/modeling/shadow_rates.py",
     }
     msgs = "\n".join(v.message for v in findings)
     for token in (
@@ -1148,17 +1155,17 @@ def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
     proj = tmp_path / "repo"
     for rel, code in (
         (
-            "mindie_agent/sim/templates/clean_l3.py",
+            "mindie_agent/sim/prediction/operators/clean_l3.py",
             "from mindie_agent.sim.prediction.program import stages\n"
             "from mindie_agent.sim.prediction.runtime import engine\n",
         ),
         (
-            "mindie_agent/sim/templates/bad_l3_up.py",
+            "mindie_agent/sim/prediction/operators/bad_l3_up.py",
             'from mindie_agent.sim.stacks import registry\n',
         ),
         (
-            "mindie_agent/sim/prediction/runtime/bad_l2_to_templates.py",
-            'from mindie_agent.sim.templates import contracts\n',
+            "mindie_agent/sim/prediction/runtime/bad_l2_to_operators.py",
+            'from mindie_agent.sim.prediction.operators import contracts\n',
         ),
     ):
         target = proj / rel
@@ -1167,21 +1174,21 @@ def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
 
     ag010 = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG010"]
     assert {v.path.as_posix() for v in ag010} == {
-        "mindie_agent/sim/templates/bad_l3_up.py",
-        "mindie_agent/sim/prediction/runtime/bad_l2_to_templates.py",
+        "mindie_agent/sim/prediction/operators/bad_l3_up.py",
+        "mindie_agent/sim/prediction/runtime/bad_l2_to_operators.py",
     }
 
-    # Verify {templates, prediction.operators} cycle is rejected as an illegal package SCC.
+    # Verify {modeling, sweep} cycle is rejected as an illegal package SCC.
     cyc = tmp_path / "cycle_repo"
     for rel, code in (
-        ("mindie_agent/sim/templates/reg.py", 'from mindie_agent.sim.prediction.operators import demo\n'),
-        ("mindie_agent/sim/prediction/operators/demo/__init__.py", 'from mindie_agent.sim.templates import reg\n'),
+        ("mindie_agent/sim/modeling/reg.py", 'from mindie_agent.sim.sweep import demo\n'),
+        ("mindie_agent/sim/sweep/demo.py", 'from mindie_agent.sim.modeling import reg\n'),
     ):
         target = cyc / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(code, encoding="utf-8")
     cyc_fps = {v.fingerprint for v in arch_gov.scan_repository(cyc) if v.rule == "AG010"}
-    assert 'AG010:package_scc:mindie_agent.sim.prediction.operators,mindie_agent.sim.templates' in cyc_fps
+    assert 'AG010:package_scc:mindie_agent.sim.modeling,mindie_agent.sim.sweep' in cyc_fps
 
     # Hard-lock: any non-empty _LEGACY_UPWARD_IMPORTS must fail immediately.
     monkeypatch.setattr(
@@ -1193,81 +1200,7 @@ def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
         arch_gov.scan_repository(proj)
 
 
-MAX_LEGACY_PRIVATE_SHARDS = 13
-_FORBIDDEN_REWRITE_ABI_SYMBOLS = frozenset({"ProbedAbiRegistry", "default_abi_registry"})
-
-
-@pytest.mark.case_timeout(45)
-def test_rewrite_shard_retirement_and_abi_import_firewall() -> None:
-    import ast
-
-    retired_shard = "mindie_agent/sim/rewrite/_oracle_prefetch.py"
-    assert not (SIM_SRC_ROOT / retired_shard).exists()
-    assert not (SIM_SRC_ROOT / "mindie_agent/sim/rewrite/algebra.py").exists()
-    assert retired_shard not in runtime_checks._LEGACY_PRIVATE_SHARD_FILES
-    assert len(runtime_checks._LEGACY_PRIVATE_SHARD_FILES) <= MAX_LEGACY_PRIVATE_SHARDS
-
-    rewrite_dir = SIM_SRC_ROOT / "mindie_agent" / "sim" / "rewrite"
-    for py_path in sorted(rewrite_dir.glob("*.py")):
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        rel = py_path.relative_to(SIM_SRC_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert "_oracle_prefetch" not in alias.name, f"{rel} imports _oracle_prefetch"
-                    assert "backends.abi_registry" not in alias.name, f"{rel} imports abi_registry"
-                    if py_path.name == "oracle.py":
-                        assert "catalog_replay" not in alias.name, f"{rel} imports catalog_replay"
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                names = {alias.name for alias in node.names}
-                assert "_oracle_prefetch" not in mod and "_oracle_prefetch" not in names, (
-                    f"{rel} imports _oracle_prefetch"
-                )
-                assert "backends.abi_registry" not in mod and "abi_registry" not in names, (
-                    f"{rel} imports abi_registry"
-                )
-                assert not (names & _FORBIDDEN_REWRITE_ABI_SYMBOLS), (
-                    f"{rel} imports forbidden ABI symbols: {sorted(names & _FORBIDDEN_REWRITE_ABI_SYMBOLS)}"
-                )
-                if py_path.name == "oracle.py":
-                    assert "catalog_replay" not in mod and "catalog_replay" not in names, (
-                        f"{rel} imports catalog_replay"
-                    )
-            elif isinstance(node, ast.Call):
-                fn = node.func
-                call_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-                if call_name in {"import_module", "__import__"} and node.args and isinstance(node.args[0], ast.Constant):
-                    target = str(node.args[0].value)
-                    assert "_oracle_prefetch" not in target, f"{rel} dynamically imports _oracle_prefetch"
-                    assert "abi_registry" not in target, f"{rel} dynamically imports abi_registry"
-                    if py_path.name == "oracle.py":
-                        assert "catalog_replay" not in target, f"{rel} dynamically imports catalog_replay"
-
-    for py_path in sorted((SIM_SRC_ROOT / "mindie_agent" / "sim").rglob("*.py")):
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        rel = py_path.relative_to(SIM_SRC_ROOT).as_posix()
-        in_rewrite = py_path.parent == rewrite_dir
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert "rewrite.algebra" not in alias.name, f"{rel} imports rewrite.algebra"
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                names = {alias.name for alias in node.names}
-                assert "rewrite.algebra" not in mod, f"{rel} imports rewrite.algebra"
-                if in_rewrite and node.level >= 1:
-                    assert mod != "algebra" and "algebra" not in names, f"{rel} imports relative .algebra"
-                elif mod.endswith("rewrite"):
-                    assert "algebra" not in names, f"{rel} imports rewrite.algebra"
-            elif isinstance(node, ast.Call):
-                fn = node.func
-                call_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-                if call_name in {"import_module", "__import__"} and node.args and isinstance(node.args[0], ast.Constant):
-                    assert "rewrite.algebra" not in str(node.args[0].value), f"{rel} dynamically imports rewrite.algebra"
-
-
-def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
+def test_frontend_requires_a_quantization_plan() -> None:
     import ast
 
     def _parse(rel: str) -> ast.Module:
@@ -1294,26 +1227,8 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
         assert "None" not in ann and "Optional" not in ann and "Any" not in ann
         assert default is None, f"{fn.name}.{param} must be strictly required (found default {ast.unparse(default)!r})"
 
-    # 1. FiveLevelReport required non-Optional dual-track fields.
-    ladder_tree = _parse("mindie_agent/sim/optimization/ladder.py")
-    report_cls = next(n for n in ladder_tree.body if isinstance(n, ast.ClassDef) and n.name == "FiveLevelReport")
-    fields = {
-        stmt.target.id: (ast.unparse(stmt.annotation), stmt.value)
-        for stmt in report_cls.body
-        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
-    }
-    for fname, expected in (
-        ("global_dual_certificate", "OptimalityCertificate"),
-        ("global_dual_subgradient", "DualSubgradientReport"),
-        ("dual_track_bounds", "DualTrackBoundSummary"),
-    ):
-        ann, val = fields[fname]
-        assert ann == expected and "None" not in ann and "Optional" not in ann
-        assert val is None, f"FiveLevelReport.{fname} must have no default value"
-
-    # 2. frontend/ports.py mandatory RuntimeQuantPlan & deleted quant_plan is None branch.
     ports_tree = _parse("mindie_agent/sim/prediction/frontend/ports.py")
-    for fn_name in ("build_semantic_regions", "_attach_state_slots", "_layer_context_maps"):
+    for fn_name in ("build_semantic_regions_logical", "_attach_state_slots", "_layer_context_maps"):
         _assert_strict_param(_find_func(ports_tree, fn_name), "quant_plan", "RuntimeQuantPlan")
     for node in ast.walk(ports_tree):
         if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "quant_plan":
@@ -1321,144 +1236,26 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
                 "ports.py must not contain quant_plan is None / is not None fallback branches"
             )
 
-    # 3. dual_cert.py & dual_bound.py mandatory PrimitiveTable.
-    dual_cert_tree = _parse("mindie_agent/sim/rewrite/dual_cert.py")
-    for fn_name in (
-        "build_global_pre_lowering_inputs",
-        "solve_global_pre_lowering_bound",
-        "compute_global_compulsory_lower_bound_ns",
-    ):
-        _assert_strict_param(_find_func(dual_cert_tree, fn_name), "primitive_table", "PrimitiveTable")
-    dual_bound_tree = _parse("mindie_agent/sim/optimization/dual_bound.py")
-    _assert_strict_param(_find_func(dual_bound_tree, "certify_global_pre_lowering_bound"), "primitive_table", "PrimitiveTable")
-
-    # 4. fusion_witness.py strict PrimitiveTable, datapath, budgets, and scenario_context (zero _resolve_datapath).
-    fw_tree = _parse("mindie_agent/sim/optimization/fusion_witness.py")
-    assert not any(isinstance(n, ast.FunctionDef) and n.name == "_resolve_datapath" for n in fw_tree.body)
-    gen_fn = _find_func(fw_tree, "generate_forward_witness_candidates")
-    _assert_strict_param(gen_fn, "datapath", "DatapathCapabilitySpec")
-    _assert_strict_param(gen_fn, "aic_budget", "int")
-    _assert_strict_param(gen_fn, "aiv_budget", "int")
-    _assert_strict_param(_find_func(fw_tree, "evaluate_forward_witnesses"), "primitive_table", "PrimitiveTable")
-    mm_fn = _find_func(fw_tree, "validate_megamoe_hardware_contract")
-    _assert_strict_param(mm_fn, "aic_budget", "int")
-    _assert_strict_param(mm_fn, "aiv_budget", "int")
-    discovery = _find_func(fw_tree, "_discover_executable_witnesses")
-    _assert_strict_param(discovery, "context", "_WitnessScenarioContext")
-    _assert_strict_param(_find_func(fw_tree, "_sibling_merge_candidates"), "scenario_context", "_WitnessScenarioContext")
-    assert any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-        and node.func.id == discovery.name and any(isinstance(arg, ast.Name) and arg.id == "scen_ctx" for arg in node.args)
-        for node in ast.walk(gen_fn)
-    )
-
-
-_FORBIDDEN_FRAMEWORK_SOLVER_MODS = frozenset({
-    'mindie_agent.sim.rewrite.algebra',
-    "rewrite.algebra",
-    'mindie_agent.sim.rewrite.catalog_replay',
-    "rewrite.catalog_replay",
-})
-_FORBIDDEN_FRAMEWORK_SOLVER_SYMBOLS = frozenset({
-    "algebra",
-    "catalog_replay",
-    "discover_algebraic_rewrites_for_ops",
-    "classify_op_traits",
-    "DEFAULT_SHIPPING_STACK_PASSES",
-    "pinned_abi_version",
-    "_verify_mainline_fuse_region",
-    "_build_direct_region_abi_query",
-    "pending_verdicts",
-    "register_verdict",
-    "_bind_verified_plan",
-    "classify_abi_query",
-})
-
-
-def test_framework_solver_rewrite_algebra_and_recipe_ast_firewall() -> None:
-    """Pass 4.2b-2b: framework_solver has zero algebra/catalog_replay imports, zero .recipe matching, zero direct ABI verify."""
-    import ast
-
-    solver_path = SIM_SRC_ROOT / "mindie_agent" / "sim" / "optimization" / "framework_solver.py"
-    tree = ast.parse(solver_path.read_text(encoding="utf-8"), filename=str(solver_path))
-    imported_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not any(tok in alias.name for tok in _FORBIDDEN_FRAMEWORK_SOLVER_MODS), alias.name
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not any(tok in mod for tok in _FORBIDDEN_FRAMEWORK_SOLVER_MODS), mod
-            for alias in node.names:
-                assert alias.name not in _FORBIDDEN_FRAMEWORK_SOLVER_SYMBOLS, f"{mod}.{alias.name}"
-                imported_names.add(alias.name)
-        elif isinstance(node, ast.Name):
-            assert node.id not in _FORBIDDEN_FRAMEWORK_SOLVER_SYMBOLS, node.id
-        elif isinstance(node, ast.Attribute):
-            assert node.attr != "recipe", "framework_solver.py must not perform .recipe matching (AG020-B)"
-            assert node.attr not in _FORBIDDEN_FRAMEWORK_SOLVER_SYMBOLS, node.attr
-        elif isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Attribute):
-                assert fn.attr != "verify", "framework_solver.py must delegate ABI checks strictly to abi_attribution"
-            call_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-            if call_name in {"import_module", "__import__"} and node.args and isinstance(node.args[0], ast.Constant):
-                target = str(node.args[0].value)
-                assert not any(tok in target for tok in _FORBIDDEN_FRAMEWORK_SOLVER_MODS), target
-    assert "generate_forward_witness_candidates" in imported_names
-    assert any(
-        isinstance(node, ast.ImportFrom) and node.module == "abi_attribution" and node.level == 1
-        and any(alias.name == "tag_discovered_fusions" for alias in node.names)
-        for node in ast.walk(tree)
-    )
-
-    attribution_path = solver_path.with_name("abi_attribution.py")
-    attribution = ast.parse(attribution_path.read_text(encoding="utf-8"), filename=str(attribution_path))
-    assert any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tag_discovered_fusions"
-        for node in ast.walk(tree)
-    )
-    for caller, callee in (("tag_discovered_fusions", "tag_framework_fusion"),
-                           ("tag_framework_fusion", "classify_abi_query")):
-        function = next(node for node in attribution.body if isinstance(node, ast.FunctionDef) and node.name == caller)
-        assert any(
-            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == callee
-            for node in ast.walk(function)
-        ), (caller, callee)
-
 
 def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> None:
     """Pass 4.2b-3b: AG020-A/B/C permanent zero-allowlist AST & import firewall and monotonic concept owners."""
     proj = tmp_path / "repo"
-    rew = proj / "mindie_agent" / "sim" / "rewrite"
-    opt = proj / "mindie_agent" / "sim" / "optimization"
+    modeling = proj / "mindie_agent" / "sim" / "modeling"
     pred = proj / "mindie_agent" / "sim" / "prediction"
-    for directory in (rew, opt, pred):
+    for directory in (modeling, pred):
         directory.mkdir(parents=True)
 
-    # Clean allowed files: forward catalog_replay symbols, structural classify_op_traits,
-    # abi_attribution.py (.recipe + abi_registry both allowed), non-semantic .recipe checks, and prediction/.
-    (rew / "verify.py").write_text(
-        '"""[Role] Structural commutativity helper."""\n'
-        "from mindie_agent.sim.rewrite.catalog_replay import (\n"
-        "    bind_catalog_recipe, replay_catalog_binding, streamk_crossing_partials,\n"
-        ")\n"
+    (modeling / "verify.py").write_text(
+        "from mindie_agent.sim.ir.modeling_contracts import ModelingReport\n"
         "def classify_op_traits(op):\n"
         "    return op.family\n",
         encoding="utf-8",
     )
-    (rew / "clean_oracle.py").write_text(
+    (modeling / "clean_oracle.py").write_text(
         '"""[Role] Non-semantic recipe book checks."""\n'
         "def check(op):\n"
         '    r = str(op.recipe or "").strip()\n'
         '    return r.startswith("rewrite_formula:") or op.recipe in {"gemm", "aclnnMatmul"}\n',
-        encoding="utf-8",
-    )
-    (opt / "abi_attribution.py").write_text(
-        '"""[Role] One-way read-only ABI attribution."""\n'
-        "from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry, default_abi_registry\n"
-        "def classify(op):\n"
-        '    return "swiglu" in op.recipe and op.recipe.startswith("flash_mla")\n',
         encoding="utf-8",
     )
     (pred / "clean_op.py").write_text(
@@ -1473,7 +1270,7 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         "import importlib\n"
         "import mindie_agent.sim.rewrite.algebra\n"
         "from mindie_agent.sim.rewrite import _oracle_prefetch\n"
-        "from mindie_agent.sim.rewrite.catalog_replay import select_catlass_candidates, _infer_dsl_problem\n"
+        "from mindie_agent.sim.prediction.catalog import select_catlass_candidates, _infer_dsl_problem\n"
         "_NONLINEAR_RECIPE_TOKENS = frozenset({'swiglu'})\n"
         "_SEMANTIC_ATTN_FLOPS = 1\n"
         "_DSL_RECIPE_ALIAS = {}\n"
@@ -1487,8 +1284,8 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         '    return importlib.import_module("mindie_agent.sim.rewrite." + "algebra")\n',
         encoding="utf-8",
     )
-    # AG020-B + AG020-C violations in rewrite/ and optimization/fusion_witness.py.
-    (rew / "bad_ag020_bc.py").write_text(
+    # Reject reverse inference and ABI access in all modeling modules.
+    (modeling / "bad_ag020_bc.py").write_text(
         '"""[Role] Violates AG020-B and AG020-C."""\n'
         "import importlib, re\n"
         "from ..backends import abi_registry\n"
@@ -1504,8 +1301,8 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         "    return (abi_registry, ProbedAbiRegistry, a, b, c, d, e)\n",
         encoding="utf-8",
     )
-    (opt / "fusion_witness.py").write_text(
-        '"""[Role] Violates AG020-B and AG020-C in fusion_witness."""\n'
+    (modeling / "attribution.py").write_text(
+        '"""[Role] Violates AG020-B and AG020-C in attribution."""\n'
         "import mindie_agent.sim.backends.abi_registry\n"
         "from mindie_agent.sim.backends.abi_registry import default_abi_registry\n"
         "def bad(op):\n"
@@ -1516,13 +1313,13 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG020"]
     assert {v.path.as_posix() for v in findings} == {
         "mindie_agent/sim/prediction/bad_ag020_a.py",
-        "mindie_agent/sim/rewrite/bad_ag020_bc.py",
-        "mindie_agent/sim/optimization/fusion_witness.py",
+        "mindie_agent/sim/modeling/bad_ag020_bc.py",
+        "mindie_agent/sim/modeling/attribution.py",
     }
     msgs = "\n".join(v.message for v in findings)
     for token in (
         'AG020-A forbidden import mindie_agent.sim.rewrite.algebra',
-        'AG020-A forbidden import mindie_agent.sim.rewrite._oracle_prefetch',
+        'AG020-A forbidden import from mindie_agent.sim.rewrite',
         "AG020-A forbidden reverse-guessing import select_catlass_candidates",
         "AG020-A forbidden reverse-guessing import _infer_dsl_problem",
         "AG020-A forbidden constant _NONLINEAR_RECIPE_TOKENS",
@@ -1565,6 +1362,8 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         ("ResolvedLayerGeometry", "mindie_agent/sim/schema/scenario.py"),
         ("resolve_layer_geometry", "mindie_agent/sim/schema/scenario.py"),
         ("OperatorAbiValidator", "mindie_agent/sim/backends/abi_registry.py"),
-        ("certify_global_pre_lowering_bound", "mindie_agent/sim/optimization/dual_bound.py"),
+        ("ModelingReport", "mindie_agent/sim/ir/modeling_contracts.py"),
+        ("check_farkas_dual", "mindie_agent/sim/modeling/linear_program.py"),
+        ("check_bound_certificate", "mindie_agent/sim/modeling/linear_program.py"),
     ):
         assert arch_gov.CANONICAL_CONCEPT_OWNERS[sym] == (owner,)

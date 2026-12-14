@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.profiler.bench import abi
+from mindie_agent.profiler.bench._device_identity import _checked_id, cann_resolver
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from tests.profiler.live_npu_bench_support import visible_live_phy_ids
 
@@ -120,6 +121,40 @@ def test_physical_allowlist_is_fail_closed_on_mismatch_and_unresolvable():
     unresolved = abi.resolve_physical_die(0, resolver={}.get)
     assert unresolved["physical_id"] is None
     assert unresolved["ordinal"] == 0
+    assert unresolved["source"] == "caller"
+    assert unresolved["error"]
+
+
+@pytest.mark.parametrize("value", [False, -1, "0", [0], (True,), 0.0, abi.MAX_DEVICE_ORDINAL + 1])
+def test_physical_resolver_requires_one_integer_id(value):
+    identity = abi.resolve_physical_die(0, resolver={0: value}.get)
+    assert identity["physical_id"] is None
+    assert identity["source"] == "caller"
+    assert identity["error"]
+
+
+def test_device_mapping_rejects_an_unchanged_output_on_cann_failure():
+    assert _checked_id("aclrtGetPhyDevIdByUserDevId", 0, 0) == 0
+    with pytest.raises(RuntimeError, match="rc=107001"):
+        _checked_id("aclrtGetPhyDevIdByUserDevId", 107001, 0)
+    with pytest.raises(ValueError, match="invalid device ID"):
+        _checked_id("aclrtGetUserDevIdByPhyDevId", 0, -1)
+
+
+@pytest.mark.live_npu
+def test_cann_roundtrip_requires_the_current_bound_ordinal(live_runtime):
+    torch, _ = live_runtime
+    phy_id = visible_live_phy_ids()[0]
+    torch.npu.set_device(0)
+    resolve = cann_resolver()
+    assert resolve(0) == phy_id
+    with pytest.raises(ValueError, match="bound device"):
+        resolve(1)
+    assert torch.npu.current_device() == 0
+    identity = abi.resolve_physical_die(0)
+    assert identity["physical_id"] == phy_id
+    assert identity["source"] == "aclrtGetPhyDevIdByUserDevId"
+    assert identity["error"] is None
 
 
 @pytest.mark.live_npu
@@ -210,7 +245,7 @@ def test_operator_registry_inspection_reports_schemas_and_missing_arguments(cpu_
     assert grouped["missing_arguments"] == []
     assert grouped["overloads"] == ["default"]
     assert by_key["npu_quant_matmul"]["available"] is False
-    assert by_key["npu_quant_matmul"]["missing_arguments"] == ["per_token_scale"]
+    assert by_key["npu_quant_matmul"]["missing_arguments"] == ["pertoken_scale"]
     assert "npu_quant_matmul" in inspected["unavailable"]
     assert "npu_fusion_attention" in inspected["available"]
     assert inspected["abi_errors"] == []
@@ -409,17 +444,17 @@ def test_operator_inspection_keeps_per_overload_arguments(cpu_registry):
         "npu_quant_matmul.fp8(Tensor x, Tensor w, *, Tensor? scale=None) -> Tensor"
     )
     registry.define(
-        "npu_quant_matmul.int8(Tensor x, Tensor w, *, Tensor? per_token_scale=None) -> Tensor"
+        "npu_quant_matmul.int8(Tensor x, Tensor w, *, Tensor? pertoken_scale=None) -> Tensor"
     )
     inspected = abi.inspect_operator_schemas({"npu": ops})
     grouped = inspected["targets"][0]
     by_overload = {item["overload"]: item["arguments"] for item in grouped["overload_schemas"]}
     assert by_overload == {
         "fp8": ["scale", "w", "x"],
-        "int8": ["per_token_scale", "w", "x"],
+        "int8": ["pertoken_scale", "w", "x"],
     }
-    assert grouped["argument_support"]["per_token_scale"] is True
-    assert grouped["arguments"] == ["per_token_scale", "scale", "w", "x"]
+    assert grouped["argument_support"]["pertoken_scale"] is True
+    assert grouped["arguments"] == ["pertoken_scale", "scale", "w", "x"]
     assert inspected["abi_errors"] == []
 
 
@@ -502,3 +537,84 @@ def test_abi_cli_scopes_standalone_devices_before_loading_runtime(
     assert payload["device"]["physical_id"] == phy_id
     assert payload["device"]["allowed_phy_ids"] == [phy_id]
     assert payload["status"] == "ok", _missing_operator_arguments(payload)
+
+
+def test_quant_matmul_needs_the_builders_exact_scale_keyword(cpu_registry):
+    registry, ops = cpu_registry
+    registry.define(
+        "npu_quant_matmul(Tensor x, Tensor w, *, Tensor? per_token_scale=None) -> Tensor"
+    )
+    inspected = abi.inspect_operator_schemas({"npu": ops})
+    quant = next(row for row in inspected["targets"] if row["key"] == "npu_quant_matmul")
+    assert "per_token_scale" in quant["arguments"]
+    assert quant["argument_support"]["pertoken_scale"] is False
+    assert quant["missing_arguments"] == ["pertoken_scale"]
+    assert abi.collect_abi_summary(operators=inspected)["status"] == "degraded"
+    checks = {row["name"]: row for row in abi._canaries(None, inspected)}
+    assert checks["schema:npu_quant_matmul"]["status"] == "failed"
+
+
+def test_quant_matmul_schema_preserves_arguments_after_tensor_alias_annotations(cpu_registry):
+    registry, ops = cpu_registry
+    registry.define(
+        "npu_quant_matmul(Tensor(a!) x, Tensor w, *, Tensor? pertoken_scale=None) -> Tensor(a!)"
+    )
+    inspected = abi.inspect_operator_schemas({"npu": ops})
+    quant = next(row for row in inspected["targets"] if row["key"] == "npu_quant_matmul")
+    assert quant["arguments"] == ["pertoken_scale", "w", "x"]
+    assert quant["missing_arguments"] == []
+    assert abi.collect_abi_summary(operators=inspected)["status"] == "ok"
+
+
+def test_grouped_matmul_requires_one_overload_accepting_both_keywords(cpu_registry):
+    registry, ops = cpu_registry
+    registry.define(
+        "npu_grouped_matmul.scale(Tensor[] x, Tensor[] w, *, Tensor[]? per_token_scale=None) -> Tensor[]"
+    )
+    registry.define(
+        "npu_grouped_matmul.mode(Tensor[] x, Tensor[] w, *, int group_list_type=0) -> Tensor[]"
+    )
+    inspected = abi.inspect_operator_schemas({"npu": ops})
+    grouped = next(row for row in inspected["targets"] if row["key"] == "npu_grouped_matmul")
+    assert grouped["argument_support"] == {"per_token_scale": True, "group_list_type": True}
+    assert grouped["missing_arguments"] == []
+    assert abi.collect_abi_summary(operators=inspected)["status"] == "degraded"
+    error, = inspected["abi_errors"]
+    assert error["target"] == "npu_grouped_matmul" and "overload" in error["reason"]
+
+
+def test_grouped_matmul_accepts_a_later_complete_overload(cpu_registry):
+    registry, ops = cpu_registry
+    registry.define(
+        "npu_grouped_matmul.mode(Tensor[] x, Tensor[] w, *, int group_list_type=0) -> Tensor[]"
+    )
+    registry.define(
+        "npu_grouped_matmul.full(Tensor[] x, Tensor[] w, *, "
+        "Tensor[]? per_token_scale=None, int group_list_type=0) -> Tensor[]"
+    )
+    inspected = abi.inspect_operator_schemas({"npu": ops})
+    assert inspected["abi_errors"] == []
+    assert abi.collect_abi_summary(operators=inspected)["status"] == "ok"
+
+
+@pytest.mark.live_npu
+def test_matmul_builders_find_their_exact_keywords_in_one_live_overload(live_runtime):
+    torch, torch_npu = live_runtime
+    phy_id = visible_live_phy_ids()[0]
+    receipt = abi.build_abi_receipt(
+        torch=torch, torch_npu=torch_npu, allowed_phy_ids=(phy_id,),
+        environ={**os.environ, abi.LOCAL_RANK_ENV: "0"},
+        namespaces={"npu": torch.ops.npu},
+    )
+    assert receipt["device"]["physical_id"] == phy_id
+    rows = {row["key"]: row for row in receipt["operators"]["targets"]}
+    expected = {
+        "npu_quant_matmul": {"pertoken_scale"},
+        "npu_grouped_matmul": {"per_token_scale", "group_list_type"},
+    }
+    for key, required in expected.items():
+        row = rows[key]
+        assert row["available"] and not row["missing_arguments"]
+        assert set(row["required_arguments"]) == required
+        assert any(required.issubset(item["arguments"]) for item in row["overload_schemas"])
+    assert receipt["status"] == "ok", receipt["abi_errors"]

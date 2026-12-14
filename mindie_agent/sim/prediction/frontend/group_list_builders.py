@@ -18,9 +18,10 @@ from itertools import accumulate
 from typing import Literal
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
@@ -29,10 +30,11 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import node_output_spec
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
 
 _CALLER_ASCEND_CALLER_REPOSITORY = SourceRef('vllm-ascend', '', '', '')
 
@@ -62,9 +64,6 @@ SOURCES: tuple[SourceRef, ...] = (
 )
 
 
-RECIPE = "expert_group_list_cumsum"
-
-
 _CUMSUM_DTYPE = "int64"
 
 
@@ -80,66 +79,119 @@ SOURCE = DeclarationSource(
 )
 
 
-def lower(ops: Sequence[OpSpec], native_roles: Collection[str]) -> tuple[OpSpec, ...]:
+def bind_local_group_list(
+    node: LogicalOpNode, source: str, local_experts: int, capacity: int, encoding: Literal["count", "cumsum"],
+) -> LogicalOpNode:
+    """Bind the router's complete local group table, including empty experts."""
+    if node.semantic_kind != "grouped_gemm":
+        return node
+    matrix = node.execution.matrix.value_or(MatrixExecutionDeclaration())
+    operands = node.execution.operands.value_or(OperandExecutionDeclaration())
+    if operands.group_list_producer.present:
+        return node
+    group = matrix.grouped.value_or(GroupedMatrixParams(allocated_rows=capacity))
+    if group.group_list and group.group_list_type != encoding:
+        raise ModelingError("routed_group_list_encoding_mismatch")
+    execution = replace(
+        node.execution,
+        matrix=Slot.of(replace(matrix, grouped=Slot.of(replace(group, group_list_type=encoding)))),
+        operands=Slot.of(replace(
+            operands, group_list_producer=Slot.of(NodeId(source)),
+            group_list_dtype=Slot.of(DTypeCode.INT64), group_list_shape=Slot.of((local_experts,)),
+        )),
+    )
+    return replace(node, data_deps=tuple(dict.fromkeys((*node.data_deps, source), True)), execution=execution)
+
+
+def _is_grouped_gate_up_node(node: LogicalOpNode) -> bool:
+    if node.semantic_kind != "grouped_gemm":
+        return False
+    w_kind = node.execution.moe.expert_slot_weight_kind
+    if w_kind == Slot.of("gate_up"):
+        return True
+    if any(g.role.text_or("").startswith("grouped_gate_up") for g in node.execution.lowering.structure_subgraph_memberships):
+        return True
+    return w_kind != Slot.of("down") and not w_kind.present
+
+
+def _is_dispatch_exchange(source: LogicalOpNode) -> bool:
+    return (
+        source.execution.moe.ffn_role == Slot.of("expert_dispatch")
+        or source.semantic_kind in {"alltoall", "alltoallv", "mc2_protocol"}
+    )
+
+
+def _is_aux_exchange(source: LogicalOpNode) -> bool:
+    return (
+        source.execution.moe.ffn_role == Slot.of("expert_scale_dispatch")
+        or source.execution.memory.payload_kind.text_or("") in {"row_scale", "block_scale"}
+        or source.sharding.ep_alltoall_relay_stage.text_or("") == "inter_relay"
+        or source.sharding.ep_alltoall_overlap_branch.value_or(False)
+    )
+
+
+def _is_pack_producer(source: LogicalOpNode) -> bool:
+    if not source.execution.moe.num_experts.value_or(0):
+        return False
+    return (
+        source.execution.moe.ffn_role == Slot.of("route_pack")
+        or source.execution.moe.moe_init_routing.present
+        or source.semantic_kind == "moe_init_routing"
+        or (
+            source.semantic_kind == "routing"
+            and (
+                source.quant.packed_layout.text_or("") == "expert_grouped"
+                or (source.ports.topk_ids_producer.present and source.ports.payload_producer.present)
+            )
+        )
+    )
+
+
+def _lower_logical(nodes: Sequence[LogicalOpNode], native_roles: Collection[str]) -> tuple[LogicalOpNode, ...]:
+    """Insert pure SSA ``prefix_sum`` group-list conversions ahead of INT8 grouped gate-up nodes."""
     if "grouped_gate_up_activation_quant" not in native_roles:
         raise ModelingError("group_list_prefix_requires_fused_gate_up_quant_consumer")
-    by_id = {op.op_id: op for op in ops}
-    result: list[OpSpec] = []
+    by_id = {node.op_id: node for node in nodes}
+    result: list[LogicalOpNode] = []
     pos_by_id: dict[str, int] = {}
     materialized_producers: set[str] = set()
-    for op in ops:
-        if op.family != "grouped_gemm" or op.recipe not in {
-                "grouped_gate_up", "balanced_grouped_gate_up"}:
-            pos_by_id[op.op_id] = len(result)
-            result.append(op)
+    for node in nodes:
+        if not _is_grouped_gate_up_node(node):
+            pos_by_id[node.op_id] = len(result)
+            result.append(node)
             continue
-        if op.quant.activation_format != Slot.of(DTypeCode.INT8) or op.quant.weight_format.text_or("") != "int8":
+        if node.quant.activation_format != Slot.of(DTypeCode.INT8) or node.quant.weight_format.text_or("") != "int8":
             raise ModelingError("group_list_prefix_requires_selected_int8_fused_gate_up")
-        # Resolve the receiver-local count producer: under EP > 1 the dispatch
-        # collective establishes receiver-local expert counts; under EP == 1 the
-        # local route_pack/moe_init_routing_v3 producer owns them directly.
-        pending, visited, pack_producers, dispatch_producers = list(op.deps), set(), [], []
+        pending, visited, pack_producers, dispatch_producers = list(node.data_deps), set(), [], []
         while pending:
             key = pending.pop()
             if key in visited or key not in by_id:
                 continue
             visited.add(key)
             source = by_id[key]
-            if source.layer != op.layer:
+            if source.layer_idx != node.layer_idx:
                 continue
-            if (
-                source.recipe == "expert_dispatch"
-                or source.family in {"alltoall", "alltoallv", "mc2_protocol"}
-            ):
-                is_aux_exchange = (
-                    source.recipe == "expert_scale_dispatch"
-                    or source.execution.memory.payload_kind.text_or("") in {"row_scale", "block_scale"}
-                    or source.sharding.ep_alltoall_relay_stage.text_or("") == "inter_relay"
-                    or source.sharding.ep_alltoall_overlap_branch.value_or(False)
-                )
-                if not is_aux_exchange:
+            if _is_dispatch_exchange(source):
+                if not _is_aux_exchange(source):
                     dispatch_producers.append(source)
-                pending.extend(source.deps)
-            elif (source.recipe in {"route_pack", "moe_init_routing_v3"}
-                    and source.execution.moe.num_experts.value_or(0)):
+                pending.extend(source.data_deps)
+            elif _is_pack_producer(source):
                 pack_producers.append(source)
             else:
-                pending.extend(source.deps)
-        if len(pack_producers) != 1:
-            raise ModelingError("group_list_prefix_requires_one_local_count_producer")
-        if len(dispatch_producers) > 1:
+                pending.extend(source.data_deps)
+        if len(pack_producers) != 1 or len(dispatch_producers) > 1:
             raise ModelingError("group_list_prefix_requires_one_local_count_producer")
         pack_producer = pack_producers[0]
         producer = dispatch_producers[0] if dispatch_producers else pack_producer
         global_experts = pack_producer.execution.moe.num_experts.value_or(0)
-        experts = op.execution.lowering.matrix_weight_bank_groups.value_or(global_experts)
+        experts = node.execution.lowering.matrix_weight_bank_groups.value_or(global_experts)
         if experts < 1 or experts > global_experts:
             raise ModelingError("group_list_prefix_requires_local_count_list")
         if not dispatch_producers and experts != global_experts:
             raise ModelingError("group_list_prefix_requires_receiver_local_count_producer")
         count_bytes = experts * _CUMSUM_ELEMENT_BYTES
         if (
-            "expert_counts" not in producer.returns
+            node_output_spec(producer, "expert_counts") is None
             and producer.op_id not in materialized_producers
             and producer.op_id in pos_by_id
         ):
@@ -147,52 +199,60 @@ def lower(ops: Sequence[OpSpec], native_roles: Collection[str]) -> tuple[OpSpec,
             current = result[idx]
             result[idx] = replace(
                 current,
-                mte3_bytes=float(current.mte3_bytes) + float(count_bytes),
-                hbm_bytes=float(current.hbm_bytes) + float(count_bytes),
-                returns=(*current.returns, "expert_counts"),
+                logical_outputs=(
+                    *current.logical_outputs,
+                    TensorSpec("expert_counts", (experts,), DTypeCode.INT64, count_bytes),
+                ),
             )
             materialized_producers.add(producer.op_id)
         name = producer.op_id + ".group_list_prefix"
-        adds = max(0, experts - 1)
-        count_and_prefix_bytes = 2 * count_bytes
-        prefix = OpSpec(
-            precision_abi=EMPTY_SLOT,
-            op_id=name, family="prefix_sum", phase=op.phase, stage=op.stage,
-            layer=op.layer, requests=op.requests, deps=(producer.op_id,),
-            semantic_shape=(experts,), local_shape=(experts,),
-            padded_shape=(experts,), launch_shape=(1,), dtype=_CUMSUM_DTYPE, layout="flat",
-            recipe=RECIPE,
-            vector_ops=float(adds),
-            hbm_bytes=count_and_prefix_bytes + _CUMSUM_ELEMENT_BYTES,
-            mte2_bytes=float(count_bytes), mte3_bytes=float(count_bytes),
-            source_boundary="kernel", stream=op.stream,
-            capture=op.capture,
+        builder = LogicalGraphBuilder(
+            layer_idx=node.layer_idx, role=node.role, stage=node.stage, requests=node.requests,
+        )
+        counts_val = builder.input(
+            "expert_counts", (experts,), DTypeCode.INT64,
+            producer=NodeId(producer.op_id), port=PortName("expert_counts"),
+        )
+        builder.moe_routing(
+            counts_val, kind="prefix_sum",
+            output_dtype=Slot.of(DTypeCode.INT64),
+            single_block_launch=Slot.of(True),
+            name=name, stream=node.stream, capture=node.capture,
+        )
+        (raw_prefix,) = builder.emit_logical_nodes()
+        prefix = replace(
+            raw_prefix,
+            source_boundary="kernel",
             sharding=OpShardingContract(group_count=Slot.of(experts)),
             execution=OpExecutionContract(lowering=OpLoweringContract(
                 source=Slot.of(SOURCE), native_kind=Slot.of(SymbolName("Cumsum")),
                 execution_core=Slot.of("aicore_simd"),
-                structure_block=op.execution.lowering.structure_block,
-                structure_role=op.execution.lowering.structure_role,
+                structure_block=node.execution.lowering.structure_block,
+                structure_role=node.execution.lowering.structure_role,
             )),
             provenance=OpaqueProvenance.from_diagnostic(
                 "conversion", _CALLER_OPS_FUSED_MOE_MOE_UTILS_PY_205_214.relative_path,
             ),
         )
         pos_by_id[name] = len(result)
-        pos_by_id[op.op_id] = len(result) + 1
-        matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
-        grouped = matrix.grouped.value_or(GroupedMatrixParams(group_rows=op.sharding.group_rows))
-        counts = grouped.group_list or grouped.group_rows
+        pos_by_id[node.op_id] = len(result) + 1
+        matrix = node.execution.matrix.value_or(MatrixExecutionDeclaration())
+        grouped = matrix.grouped.value_or(GroupedMatrixParams(group_rows=node.sharding.group_rows))
+        counts = grouped.group_rows if not grouped.group_list else grouped.group_list
         prefixes = tuple(accumulate(counts)) if grouped.group_list_type != "cumsum" else grouped.group_list
         execution = replace(
-            op.execution,
+            node.execution,
             matrix=Slot.of(replace(matrix, grouped=Slot.of(replace(
                 grouped, group_list_type="cumsum", group_list=prefixes,
             )))),
             operands=Slot.of(replace(
-                op.execution.operands.value_or(OperandExecutionDeclaration()),
-                group_list_producer=Slot.of(NodeId(name)), group_list_dtype=Slot.of(op_enums.parse_numeric_format(_CUMSUM_DTYPE)),
+                node.execution.operands.value_or(OperandExecutionDeclaration()),
+                group_list_producer=Slot.of(NodeId(name)),
+                group_list_dtype=Slot.of(op_enums.parse_numeric_format(_CUMSUM_DTYPE)),
             )),
         )
-        result.extend((prefix, replace(op, deps=(*op.deps, name), execution=execution)))
+        result.extend((prefix, replace(node, data_deps=(*node.data_deps, name), execution=execution)))
     return tuple(result)
+
+
+lower_logical = _lower_logical

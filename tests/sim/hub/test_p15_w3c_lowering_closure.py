@@ -57,8 +57,9 @@ from mindie_agent.sim.ir.leaf_specs import (
     SharedKvParams,
     SparseIndexerKernelSpec,
 )
-from mindie_agent.sim.ir.logical_graph import SpeculativeContract
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, SpeculativeContract, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
+from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry, LogicalOpAttributes
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
     OpAttentionContract,
@@ -78,10 +79,10 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity.ledger import project_memory_capacity
 from mindie_agent.sim.prediction.graph import GraphPolicy
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
+from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.schema.case import Software
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
@@ -110,8 +111,19 @@ def pipeline():
 def _spec(graph, pipeline, family, shape, *, phase="decode", recipe="", case=EMPTY_SLOT, **declarations):
     _, _, plan, _ = pipeline
     abi = plan.kernels_by_rank[0][1][0].abi_binding
-    op = OpSpec(family, family, phase, 0, 0, (), shape, shape, shape, shape, dtype="bf16", recipe=recipe, **declarations)
-    return _kernel_spec(op, graph, abi, (), case)
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 2)
+    mat_geo = Slot.of(LogicalMatrixGeometry(*shape)) if (len(shape) == 3 and family in {"matrix", "grouped_moe", "mx_quant_matrix"}) else EMPTY_SLOT
+    attrs = LogicalOpAttributes(matrix_geometry=mat_geo)
+    if recipe:
+        execution = declarations.get("execution", OpExecutionContract())
+        declarations["execution"] = replace(
+            execution,
+            lowering=replace(execution.lowering, implementation=Slot.of(recipe)) if not execution.lowering.implementation.present else execution.lowering,
+        )
+    node = LogicalOpNode(
+        family, family, 0, phase, (tensor,), (tensor,), (), (), family, logical_attrs=attrs, **declarations,
+    )
+    return _kernel_spec(node, graph, abi, (), case)
 
 
 def _native_attention(symbol, **geometry):
@@ -397,8 +409,12 @@ def test_typed_replay_uses_executed_leaf_work_and_shared_precedence(pipeline):
     n1, collective, matrix = result.kernels
     assert (n1.traffic_basis, collective.traffic_basis, matrix.traffic_basis) == ("executed_leaf",) * 3
     assert n1.l_star_us == pytest.approx(5)
-    assert collective.start_us == pytest.approx(n1.start_us + n1.duration_us)
-    assert matrix.start_us == pytest.approx(collective.start_us + collective.duration_us)
+    # The host replays the captured graph once. Each task on the same
+    # stream still needs a STARS issue after its input becomes ready.
+    issue_us = plan.hardware_env.dispatch_envelope.value.graph_task_issue_ms * 1000
+    assert issue_us > 0
+    assert collective.start_us == pytest.approx(n1.start_us + n1.duration_us + issue_us)
+    assert matrix.start_us == pytest.approx(collective.start_us + collective.duration_us + issue_us)
     assert result.critical_path_us <= result.duration_us
     assert all(item.l_star_us <= item.duration_us + 1e-6 for item in result.kernels)
 
@@ -411,20 +427,23 @@ def test_typed_collective_uses_directed_transport_cut(pipeline):
     demand = project_subgraph_demand(plan.subgraph_demand, plan.kernels_by_rank, retained)
     plan = replace(plan, kernels_by_rank=retained, subgraph_demand=demand)
     directed_us = 52.0
-    transport = next(op for op in execution.executable[0].ops if op.op_id == "embedding_allreduce")
-    rate = transport.link_bytes / (directed_us / 1000)
+    transport = next(op for op in execution.logical_nodes[0][1] if op.op_id == "embedding_allreduce")
+    link_bytes = derive_node_link_bytes(transport)
+    rate = link_bytes / (directed_us / 1000)
     intra_package, *other_links = execution.case.machine.links
     link = replace(intra_package, capacity_bytes_per_ms=rate, peak_capacity_bytes_per_ms=Slot.of(rate))
     case = replace(execution.case, machine=replace(execution.case.machine, links=(link, *other_links)))
 
     def lower(op, hw):
         leaf = _VectorLeaf().build_program(op, hw)
-        work = ResourceWorkTerms(hccl_bytes=op.declared_work.hccl_bytes)
+        work = ResourceWorkTerms(hccl_bytes=link_bytes)
         leaf = replace(leaf, total_work=work, stages=(LeafStageSpec("link", work),))
         return lower_leaf_program(leaf, hw)
 
     key = kernel.occurrence_key[0], kernel.occurrence_key[-1]
-    cuts = _directed_cuts(Slot.of(CanonicalOriginSpine.Topology(case.machine, case.runtime.parallel)), execution.executable, (key,))
+    cuts = _directed_cuts(
+        Slot.of(CanonicalOriginSpine.Topology(case.machine, case.runtime.parallel)), execution.logical_nodes, (key,),
+    )
     plan = replace(plan, directed_wire_cuts_us=tuple(cuts.items()))
     replay = build_typed_replay(plan, (kernel,), lower)
     receipt, = replay.kernels

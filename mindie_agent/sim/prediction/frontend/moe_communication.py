@@ -15,29 +15,17 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.prediction.runtime.contracts import JsonField
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.stack import StackPairs, StackValue
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.feature_plan import ResolvedMoeComm
     from mindie_agent.sim.schema.json_codec import FrozenJsonValue
-
-
-class _MoeFeatures(Protocol):
-    @property
-    def metadata(self) -> StackPairs: ...
-
-    @property
-    def graph_buckets(self) -> Sequence[int]: ...
-
-    @property
-    def tp(self) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,9 +88,15 @@ def _fused_level(deployment: Mapping[str, StackValue]) -> StackValue | None:
 
 def ascend_moe_arch(declarations: StackPairs) -> str:
     """Resolve the normalized SoC family used at the MoE caller boundary."""
-    profile = declared_field(declarations, "va_profile").value_or(False)
+    entries = dict(declarations)
+    profile = entries.get("va_profile")
     for key in ("soc_arch", "arch_family", "soc_version", "hardware_sku"):
-        arch = str(declared_field(declarations, key).value_or("") or "").upper()
+        if key not in entries:
+            continue
+        raw_val = entries[key]
+        if raw_val is None or raw_val is JsonNull.NULL:
+            continue
+        arch = str(raw_val or "").upper()
         if arch in {"A2", "A3", "A5"}:
             return arch
         if arch.startswith("ASCEND910B"):
@@ -112,7 +106,7 @@ def ascend_moe_arch(declarations: StackPairs) -> str:
         if arch.startswith("ASCEND950"):
             return "A5"
     if isinstance(profile, Mapping):
-        return str(profile.get("hardware_arch") or "").upper()
+        return str(profile["hardware_arch"] or "").upper() if "hardware_arch" in profile else ""
     return ""
 
 
@@ -358,10 +352,16 @@ class MoeCommConfig:
             raise ModelingError(f"moe_comm_config_invalid:{error}") from None
 
     @classmethod
-    def from_features(cls, features: MoeSelectionFeatures, *, ep: int, top_k: int,
-                      experts: int, mode: str = "") -> MoeCommConfig | None:
+    def from_features(
+        cls, features: MoeSelectionFeatures, *, ep: int, top_k: int,
+        experts: int, mode: str = "", raw_declarations: StackPairs | None = None,
+    ) -> MoeCommConfig | None:
         """Build the selector input from normalized deployment features."""
-        declarations = tuple((field.name, field.to_wire()) for field in features.declarations)
+        declarations = (
+            raw_declarations
+            if raw_declarations is not None
+            else tuple((field.name, field.to_wire()) for field in features.declarations)
+        )
         deployment = dict(declarations)
         additional = _additional(deployment)
         resolved = features.resolved_moe_comm
@@ -375,7 +375,7 @@ class MoeCommConfig:
             raw_fused = _comm_int(raw_level or 0)
         enable_fused = bool(raw_fused)
         declared_mode = str(deployment.get("moe_comm_mode", "") or "").strip().lower()
-        if not mode and declared_mode == ALLTOALL:
+        if not mode and declared_mode in {ALLTOALL, ALLGATHER, "alltoallv", "ep_alltoall"}:
             return None
         arch = ascend_moe_arch(declarations)
         explicit_mega = deployment.get("moe_mega_moe_supported")

@@ -11,7 +11,7 @@
 """Evaluation-to-export L5b orchestrator outside pure read-only ``mindie_sim.export``.
 
 [Role] Bridge ``PredictionSpine``, ``compose.runtime.resolve_step_contracts``,
-  ``optimization.ladder.solve_target_step_receipt``, ``optimization.codesign``,
+  ``modeling.build_modeling_report``,
   ``rewrite.schema.load_rewrite_plan``, and ``stacks.vllm_ascend.speculative``
   into pure read-only ``mindie_sim.export`` views (``ExportBundle``,
   ``OperatorMatrixManifest``, ``BenchPlanV2``) so ``mindie_sim/export/**``
@@ -32,12 +32,10 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import partial
 from hashlib import sha256
-from operator import itemgetter
 from pathlib import Path
-from time import monotonic
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -46,9 +44,7 @@ from typing import (
     TypeAlias,
     TypedDict,
     TypeGuard,
-    TypeVar,
     Unpack,
-    runtime_checkable,
 )
 
 from mindie_agent.contracts.ir.types import Phase as PhaseKind
@@ -65,6 +61,7 @@ from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 from mindie_agent.sim.catalog.cache import DEFAULT_CACHE_BLOCK_SIZE
 from mindie_agent.sim.catalog.npu_checkpoints import normalize_hw_family
 from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.compose.inputs import matrix_machine, resolve_hardware_sku
 from mindie_agent.sim.compose.runtime import resolve_case_contracts, resolve_step_contracts
 from mindie_agent.sim.coverage import model_coverage
 from mindie_agent.sim.export import export_comparison_xlsx as _publish_comparison_xlsx
@@ -87,7 +84,6 @@ from mindie_agent.sim.export.matrix_projection import (
     ROUND_PCT_DIGITS,
     ROUND_US_DIGITS,
     _fabric_v2_cases_for_sku,
-    _hardware_machine_direct,
     _MatrixValue,
     _resolve_local_kv_abi_divisor,
     _resolve_model_label,
@@ -144,15 +140,16 @@ from mindie_agent.sim.ir.bindings import (
     canonical_sha256,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, FirstTokenCommitBoundary
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
+    LogicalOpNode,
     ParallelTopology,
     SpeculativeContract,
     logical_boundary_sha256,
 )
+from mindie_agent.sim.ir.modeling_contracts import ModelingReport
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_SHARDING_CONTRACT, OpShardingContract
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt, ReceiptScope
 from mindie_agent.sim.ir.physical_plan import (
@@ -161,7 +158,7 @@ from mindie_agent.sim.ir.physical_plan import (
     PhysicalKernelPlan,
     PhysicalReplayContext,
 )
-from mindie_agent.sim.ir.sla_ramp import SolveBudgetController, SolveCoverageReceipt
+from mindie_agent.sim.ir.sla_ramp import SolveBudgetController
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
@@ -170,29 +167,11 @@ from mindie_agent.sim.ir.total_values import (
     Metric,
     Slot,
 )
-from mindie_agent.sim.optimization.codesign import (
-    collect_codesign_opportunities,
-    kernel_synthesis_specs,
-)
-from mindie_agent.sim.optimization.contracts import TieredOptimizationLadder
-from mindie_agent.sim.optimization.framework_solver import (
-    FrameworkSolveBudget,
-    SolveBudgetExhausted,
-)
-from mindie_agent.sim.optimization.ladder import (
-    FiveLevelReport,
-    solve_tiered_optimization_ladder,
-    summarize_origin_dual_track_bounds,
-)
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.evaluation import _resolve_default_primitive_table
 from mindie_agent.sim.prediction.execution.dispatch import cohorts
 from mindie_agent.sim.prediction.memory_accounting import evaluate_hbm_admissibility
 from mindie_agent.sim.prediction.network.sla import _cohort_hw_signature
 from mindie_agent.sim.prediction.operator_analysis import cohort_sequence_counts
-from mindie_agent.sim.prediction.program.implementation_audit import (
-    nested_boundary,
-)
 from mindie_agent.sim.prediction.runtime.engine import check_active_deadline
 from mindie_agent.sim.prediction.runtime.leaf_lowering import LoweredLeafProgram, lower_leaf_program
 from mindie_agent.sim.prediction.spine import propagate_receipt_dual_track_bounds
@@ -201,7 +180,6 @@ from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.public.origin import (
     OriginStepEvaluation,
     OriginStepRow,
-    _applied_pipeline_receipts,
     _resolve_case_stack_track,
     _select_final_receipt_stage,
     finalize_evaluation,
@@ -217,12 +195,6 @@ from mindie_agent.sim.reporting import (
     prepare_msprof_trace,
     resolve_dual_track_bounds,
 )
-from mindie_agent.sim.rewrite.apply import AppliedPlan, ResolvedScenario
-from mindie_agent.sim.rewrite.dual_cert import DualSubgradientReport
-from mindie_agent.sim.rewrite.oracle import compile_applied_origin
-from mindie_agent.sim.rewrite.schema import Edit, FuseRegion, RewritePlan, load_rewrite_plan
-from mindie_agent.sim.rewrite.step_compiler import _PreparedGraph
-from mindie_agent.sim.rewrite.verify import verify_applied_origin_timing
 from mindie_agent.sim.schema.bench_matrix import (
     BYTES_PER_GB,
     DEFAULT_SEQ_MIN,
@@ -243,13 +215,12 @@ from mindie_agent.sim.schema.bench_matrix import (
     SeqCliffPoint,
     StepSummary,
 )
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.case import Case, Software, SparseKvOffloadOptions
 from mindie_agent.sim.schema.common import ModelingError, _text, dtype_bytes
 from mindie_agent.sim.schema.hardware import Device, Hardware
 from mindie_agent.sim.schema.hardware_links import Link
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
-    PlainJsonValue,
     encode_json,
     is_wire_null,
     json_payload,
@@ -262,14 +233,12 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.model import ModelSpec, WorkloadSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import GlobalRank, ParallelSpec
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 from mindie_agent.sim.schema.report import (
     DEFAULT_EXPORT_TARGET_TRIALS,
     DEFAULT_GAP_RADAR_TOP_K,
     MIB_BYTES,
-    NS_PER_US,
     US_PER_MS,
     ComparisonRequest,
     ExportBundle,
@@ -280,7 +249,7 @@ from mindie_agent.sim.schema.report import (
     TraceProjection,
     XlsxProjection,
 )
-from mindie_agent.sim.schema.scenario import CoDesignOpportunity, DualTrackBoundSummary
+from mindie_agent.sim.schema.scenario import DualTrackBoundSummary
 from mindie_agent.sim.schema.stack import (
     StackTrackSpec,
     _SummarizeCompanion,
@@ -385,32 +354,6 @@ if TYPE_CHECKING:
 _WireValue: TypeAlias = JsonTree
 _OccurrenceProjection: TypeAlias = dict[tuple[int, int, str], dict[str, _WireValue]]
 _PrimitiveOverride: TypeAlias = PrimitiveTable | Literal[False] | None
-_RewriteInput: TypeAlias = RewritePlan | Mapping[str, PlainJsonValue] | str | Path
-_TargetResult: TypeAlias = tuple[
-    OriginStepEvaluation, TieredOptimizationLadder | None, tuple[CoDesignOpportunity, ...],
-    tuple[JsonObject, ...], bool, tuple[str, ...], SolveCoverageReceipt | None,
-]
-
-
-class _SolveTieredLadder(Protocol):
-    def __call__(
-        self, case: Case, request: StepRequest, candidate: OriginStepEvaluation,
-        replay_applied: Callable[[ResolvedScenario, AppliedPlan, ReplayOptions], OriginStepEvaluation], /, *,
-        baseline: StepEvaluation | None, replay: ReplayOptions, rewrite_plan: RewritePlan | None,
-        primitive_table: PrimitiveTable | None, max_trials: int, allow_synthesis: bool,
-        controller: FrameworkSolveBudget,
-    ) -> tuple[
-        OriginStepEvaluation, TieredOptimizationLadder, tuple[FuseRegion, ...],
-        tuple[Edit, ...], DualSubgradientReport, SolveCoverageReceipt,
-    ]: ...
-
-
-class _ProjectPipelineReceipts(Protocol):
-    def __call__(
-        self, pipelines: Sequence[FusedPipelineDescriptor], /, *, applied_edits: Sequence[JsonObject],
-    ) -> tuple[JsonObject, ...]: ...
-
-
 def _wire_items(value: _WireValue) -> Sequence[_WireValue]:
     if isinstance(value, Sequence):
         return value
@@ -540,16 +483,30 @@ def _evaluate_step_via_spine(
     replay: ReplayOptions,
     primitive_table: _PrimitiveOverride,
     streams: tuple[StreamPlan, ...],
+    modeling: bool = False, search: bool = False, max_trials: int = DEFAULT_EXPORT_TARGET_TRIALS,
 ) -> tuple[
     OriginStepEvaluation,
     _OccurrenceProjection,
     _OccurrenceProjection,
     Slot[StackTrackSpec],
+    Slot[ModelingReport],
 ]:
     if streams:
         raise ModelingError("canonical_step_stream_override_unavailable")
     spine, environment, logical, plan = compile_origin_step(eval_case, step_req, primitive_table=primitive_table)
-    receipt = evaluate_origin_step(spine, plan, step_req, replay)
+    model: Slot[ModelingReport] = EMPTY_SLOT
+    if modeling:
+        from .modeling_api import model_compiled_step
+
+        if primitive_table is False:
+            raise ModelingError("modeling_requires_primitive_table")
+        receipt, recorded_model = model_compiled_step(
+            eval_case, step_req, logical, plan, replay=replay, primitive_table=primitive_table,
+            search=search, max_trials=max_trials,
+        )
+        model = Slot.of(recorded_model)
+    else:
+        receipt = evaluate_origin_step(spine, plan, step_req, replay)
     step_eval = project_origin_step(
         eval_case, step_req, environment, plan, receipt,
         rewritten=plan,
@@ -558,7 +515,7 @@ def _evaluate_step_via_spine(
     structure = project_origin_structure(logical, plan, StructureRequest(step_req, native_evidence=True))
     struct_by_occ, subgraph_by_occ = _structure_maps_from_payload(structure.payload)
     _, _, lowering = resolve_step_contracts(eval_case, step_req)
-    return _with_native_fusion_lineage(step_eval), struct_by_occ, subgraph_by_occ, lowering.track_spec
+    return _with_native_fusion_lineage(step_eval), struct_by_occ, subgraph_by_occ, lowering.track_spec, model
 
 
 def _with_native_fusion_lineage(step_eval: StepEvaluation) -> OriginStepEvaluation:
@@ -571,7 +528,9 @@ def _with_native_fusion_lineage(step_eval: StepEvaluation) -> OriginStepEvaluati
             continue
         if not isinstance(row, OriginStepRow):
             raise ModelingError("reporting_requires_origin_step_row")
-        ids = _replacement_ids(row.op_spec.value if row.op_spec.present else None) or row.physical_kernel.source_logical_ids
+        ids = _fusion_replaced_ids(
+            row.logical_op.value if row.logical_op.present else None
+        ) or row.physical_kernel.source_logical_ids
         if len(ids) < 2:
             continue
         owner = row.occurrence
@@ -582,18 +541,14 @@ def _with_native_fusion_lineage(step_eval: StepEvaluation) -> OriginStepEvaluati
     return replace(step_eval, pipelines=tuple(pipelines))
 
 
-def _replacement_ids(op: OpSpec | None) -> tuple[str, ...]:
+def _fusion_replaced_ids(op: LogicalOpNode | PhysicalKernelOp | None) -> tuple[str, ...]:
     if op is None:
         return ()
-    values = nested_boundary(op).get("replaced_occurrences", ())
-    if not isinstance(values, Sequence):
-        raise ModelingError("operator_audit_occurrences_expected_sequence")
-    ids: list[str] = []
-    for value in values:
-        if not isinstance(value, str):
-            raise ModelingError("operator_audit_occurrence_expected_text")
-        ids.append(value)
-    return tuple(ids)
+    if isinstance(op, PhysicalKernelOp):
+        return op.source_logical_ids
+    fusion = op.execution.fusion
+    boundary = fusion.transform_boundary if fusion.transform_boundary.present else fusion.fusion_boundary
+    return boundary.value.replaced_occurrences if boundary.present else ()
 
 
 def _compute_va_serving_rules_summary(
@@ -604,10 +559,8 @@ def _compute_va_serving_rules_summary(
     summarize: _SummarizeCompanion,
 ) -> Mapping[str, JsonValue]:
     hw_fam = normalize_hw_family(str(parsed.machine.sku or parsed.machine.name or resolve_arch_family_tag(parsed)))
-    spec_tokens = 0
-    for key, value in parsed.runtime.metadata:
-        if key == "draft_proposal_tokens":
-            spec_tokens = _wire_int_or(value, 0)
+    raw_proposals = parsed.runtime.speculative_input.draft_proposal_tokens
+    spec_tokens = raw_proposals if isinstance(raw_proposals, int) else 0
     inferred = max(0, int(step_req.tokens) - 1) if step_req.phase == "decode" else 0
     proposals = spec_tokens if spec_tokens > 0 else inferred
     p = parsed.runtime.parallel
@@ -625,110 +578,6 @@ def _compute_va_serving_rules_summary(
     )
 
 
-def _project_verified_edits(edits: Sequence[Edit]) -> tuple[JsonObject, ...]:
-    """Render caller edit evidence once the target step has verified the plan."""
-    receipts = []
-    for edit in edits:
-        operation = edit.operation
-        record: JsonObject = {
-            "edit_id": edit.edit_id,
-            "opcode": type(operation).__name__,
-            "status": "applied",
-            "verified": True,
-        }
-        if isinstance(operation, FuseRegion):
-            record.update(
-                members=[member.id for member in operation.members],
-                fusion_tier=str(operation.fusion_tier),
-                abi_ids=[boundary.abi_id for boundary in operation.kernel_boundaries if boundary.abi_id],
-            )
-        receipts.append(record)
-    return tuple(receipts)
-
-
-def _run_target_receipt_for_case(
-    eval_case: Case,
-    step_req: StepRequest,
-    *,
-    replay: ReplayOptions,
-    primitive_table: _PrimitiveOverride,
-    ext_plan: RewritePlan | None,
-    target_max_trials: int,
-    allow_synthesis: bool,
-    comparison_baseline: StepEvaluation | None,
-    controller: FrameworkSolveBudget,
-) -> _TargetResult:
-    spine = CanonicalOriginSpine(eval_case, primitive_table=Slot.of(primitive_table)
-                                 if isinstance(primitive_table, PrimitiveTable) else EMPTY_SLOT)
-    if primitive_table is False:
-        raise ModelingError("canonical_step_disable_primitive_table_unavailable")
-    invocation = spine.resolve_invocation(step_req)
-    environment = invocation.environment
-    compiled = spine.compile_invocation(invocation.program, invocation)
-    plan = compiled.physical_plan
-    bound_table = spine.primitive_table.value if spine.primitive_table.present else None
-    native = project_origin_step(
-        eval_case, step_req, environment, plan, evaluate_origin_step(spine, plan, step_req, replay),
-        rewritten=compiled.executable, primitive_table=bound_table,
-    )
-    native = _with_native_fusion_lineage(native)
-    if not native.evaluated_origin.memory.fits_hbm:
-        return native, None, (), (), False, (), None
-    baseline = comparison_baseline if _same_fixed_step(comparison_baseline, native) else None
-    source_case = compiled.case
-
-    def replay_applied(
-        resolved: ResolvedScenario, applied: AppliedPlan, options: ReplayOptions,
-    ) -> OriginStepEvaluation:
-        def compile_bound(rewritten: _PreparedGraph) -> PhysicalKernelPlan:
-            return spine.compile_rewrite_variant(invocation, rewritten, source_case, plan, spine.primitive_table)
-
-        def expand_calls(ops: tuple[OpSpec, ...]) -> tuple[OpSpec, ...]:
-            return spine.expand_source_calls(ops, source_case.runtime.kernels)
-
-        physical, pipelines = compile_applied_origin(
-            plan, resolved, applied, compile_bound=compile_bound,
-            expand_calls=expand_calls,
-            bind_residual_norm=partial(spine.bind_rewrite_residual_norm, source_case),
-        )
-        if physical is plan:
-            return native
-        if not controller.reserve_eval():
-            raise SolveBudgetExhausted(controller.finalize(covered_frontier_count=0, unresolved_candidates=1))
-        started = monotonic()
-        try:
-            receipt = evaluate_origin_step(spine, physical, step_req, options)
-        finally:
-            controller.record_reserved_eval(
-                elapsed_ms=(monotonic() - started) * 1000, aggregate_rss_bytes=controller.entry_rss_bytes,
-            )
-        evaluated = project_origin_step(
-            source_case, step_req, environment, physical, receipt,
-            rewritten=physical, primitive_table=bound_table,
-        )
-        if not isinstance(evaluated, OriginStepEvaluation):
-            raise ModelingError("reporting_requires_origin_step_evaluation")
-        verify_applied_origin_timing(evaluated)
-        return _with_native_fusion_lineage(replace(evaluated, tier="should_achieve", pipelines=pipelines))
-
-    solve_ladder: _SolveTieredLadder = solve_tiered_optimization_ladder
-    selected, ladder, regions, edits, pricing, coverage = solve_ladder(
-        eval_case, step_req, native, replay_applied,
-        baseline=baseline, replay=replay, rewrite_plan=ext_plan,
-        primitive_table=bound_table or _resolve_default_primitive_table(eval_case),
-        max_trials=target_max_trials, allow_synthesis=allow_synthesis, controller=controller,
-    )
-    co_opps = collect_codesign_opportunities(
-        selected.effective_case.value, step_request=step_req, primitive_table=bound_table,
-        specs=kernel_synthesis_specs(baseline or native, selected, ladder.proposals),
-        fuse_regions=regions,
-    )
-    restored = selected is baseline and baseline is not native
-    project_pipelines: _ProjectPipelineReceipts = _applied_pipeline_receipts
-    applied = project_pipelines(selected.pipelines, applied_edits=_project_verified_edits(edits))
-    return selected, ladder, co_opps, applied, restored, pricing.tight_resources, coverage
-
-
 def _same_fixed_step(before: StepEvaluation | None, after: StepEvaluation | None) -> TypeGuard[OriginStepEvaluation]:
     if not isinstance(before, OriginStepEvaluation) or not isinstance(after, OriginStepEvaluation) or before.request != after.request:
         return False
@@ -740,37 +589,6 @@ def _same_fixed_step(before: StepEvaluation | None, after: StepEvaluation | None
         and before.physical_plan.workload_binding_sha256 == after.physical_plan.workload_binding_sha256
         and before.evaluated_origin.memory.fits_hbm
     )
-
-
-_BundleT = TypeVar("_BundleT", bound=ExportBundle)
-
-
-def project_tiered_floor(
-    bundle: _BundleT, ladder: Mapping[str, _WireValue], *, tight_resources: tuple[str, ...] | None = None,
-) -> _BundleT:
-    """Use the common certificate for comparison KPIs while retaining raw origin evidence."""
-    floor_ms = ladder["hardware_l_star_ms"]
-    if not isinstance(floor_ms, (int, float)):
-        raise ModelingError("tiered_optimization_invalid_comparison_floor")
-    root_ns = round(floor_ms * NS_PER_MS)
-    kpi = bundle.kpi_receipt.value
-    if not 0 < root_ns <= kpi.step_span_ns:
-        raise ModelingError("tiered_optimization_invalid_comparison_floor")
-    return replace(
-        bundle, step_l_star_ns=root_ns, step_l_star_lean_us=root_ns / NS_PER_US, step_certificate_valid=True,
-        step_tight_resources=(bundle.step_tight_resources if tight_resources is None else tight_resources),
-        kpi_receipt=Slot.of(replace(
-            kpi, step_l_star_ns=root_ns,
-            l_star_attainment_pct=Metric.present(100 * root_ns / kpi.step_span_ns),
-            l_star_gap_ratio=Metric.present(kpi.step_span_ns / root_ns),
-        )),
-    )
-
-
-@runtime_checkable
-class _ReportWithLadder(Protocol):
-    @property
-    def ladder(self) -> FiveLevelLadderMetrics: ...
 
 
 class _ReplaceBundleConfig(Protocol):
@@ -889,7 +707,6 @@ def evaluate_origin(
     target_synthesis: bool = True,
     comparison_baseline: StepEvaluation | None = None,
     target_max_trials: int = DEFAULT_EXPORT_TARGET_TRIALS,
-    rewrite_plan: _RewriteInput | None = None,
     allow_unbound_formula: bool = False,
     top_k_radar: int = DEFAULT_GAP_RADAR_TOP_K,
     primitive_table: _PrimitiveOverride = None,
@@ -898,7 +715,6 @@ def evaluate_origin(
     deployment_total_dies: int | None = None,
     pd_pool_summary: Mapping[str, _WireValue] | None = None,
     serve_script_supplied: bool = False,
-    five_level_report: FiveLevelReport | None = None,
     dual_track_bounds: DualTrackBoundSummary | None = None,
     include_dual_track_bounds: bool = False,
     t_obs_ns: int | None = None,
@@ -933,8 +749,6 @@ def evaluate_origin(
             "missing_explicit_step_request: build_export_bundle requires explicit request or step_eval "
             "(silent decode StepRequest fabrication with 1024 context was deleted)."
         )
-    if rewrite_plan is not None and apply_target_envelope is False:
-        raise ModelingError("rewrite_plan_conflicts_with_apply_target_envelope_false")
     if engine_step_receipt is not None:
         for stage in engine_step_receipt.stages:
             if stage.step_eval.present and stage.step_eval.value is not step_eval:
@@ -943,13 +757,11 @@ def evaluate_origin(
                 if stage_step.request.admission_mode != step_req.admission_mode:
                     raise ModelingError(f"export_stage_admission_mode_mismatch:{stage.stage_id}")
                 _validate_export_step(parsed, stage_step.request, stage_step)
-    ext_plan = load_rewrite_plan(rewrite_plan) if rewrite_plan is not None else None
-    has_explicit_edits = ext_plan is not None and bool(ext_plan.edits)
-    track_name = _resolve_case_stack_track(parsed)
-    should_synthesize = True if rewrite_plan is not None else (
-        apply_target_envelope if apply_target_envelope is not None
-        else (track_name == "target" and step_eval is None and engine_step_receipt is None)
+    requested_search = apply_target_envelope if apply_target_envelope is not None else (
+        _resolve_case_stack_track(parsed) == "target" and step_eval is None and engine_step_receipt is None
     )
+    need_model = requested_search or (include_dual_track_bounds and dual_track_bounds is None)
+    search = requested_search and target_synthesis
     caller_supplied_eval = step_eval is not None or engine_step_receipt is not None
     cohort_workloads = () if caller_supplied_eval else _distinct_cohort_workloads(parsed, step_req)
     eff_case = parsed
@@ -958,69 +770,68 @@ def evaluate_origin(
     eff_receipt = engine_step_receipt
     struct_by_occ: _OccurrenceProjection = {}
     subgraph_by_occ: _OccurrenceProjection = {}
-    co_opps: tuple[CoDesignOpportunity, ...] = ()
-    applied_receipts: tuple[JsonObject, ...] = ()
-    reverted = False
-    plan_digest = ""
-    plan_verified = False
     resolved_track: Slot[StackTrackSpec] = EMPTY_SLOT
-
-    tiered_ladder: TieredOptimizationLadder | None = None
-    tight_resources: tuple[str, ...] = ()
-    coverage: SolveCoverageReceipt | None = None
-    if should_synthesize and eff_receipt is None:
-        controller = FrameworkSolveBudget(target_max_trials, defer_deadline_until_search=True)
-        candidates = []
-        for group, c_case, c_req in cohort_workloads or (((0,), parsed, step_req),):
-            result = _run_target_receipt_for_case(
-                c_case, c_req, replay=replay, primitive_table=primitive_table,
-                ext_plan=ext_plan, target_max_trials=target_max_trials,
-                allow_synthesis=target_synthesis, comparison_baseline=comparison_baseline, controller=controller,
-            )
-            candidates.append((int(round(result[0].span_ms * NS_PER_MS)), -int(group[0]), c_case, result))
-        _, _, eff_case, best = max(candidates, key=itemgetter(0, 1))
-        eff_eval, tiered_ladder, co_opps, applied_receipts, reverted, tight_resources, coverage = best
-        eff_req = eff_eval.request
-        plan_digest = eff_eval.physical_plan.rewrite_plan_digest
-        plan_verified = tiered_ladder is not None
+    model: Slot[ModelingReport] = EMPTY_SLOT
     if eff_eval is None and eff_receipt is None:
         if cohort_workloads:
-            best_eval_item = None
+            best_eval_item: tuple[
+                tuple[int, int],
+                Case,
+                StepRequest,
+                OriginStepEvaluation,
+                _OccurrenceProjection,
+                _OccurrenceProjection,
+                Slot[StackTrackSpec],
+                Slot[ModelingReport],
+            ] | None = None
             for grp, c_case, c_req in cohort_workloads:
-                c_eval, c_struct, c_sub, c_track = _evaluate_step_via_spine(
+                c_eval, c_struct, c_sub, c_track, c_model = _evaluate_step_via_spine(
                     c_case, c_req, replay=replay, primitive_table=primitive_table, streams=streams,
+                    modeling=need_model, search=search, max_trials=target_max_trials,
                 )
                 key = (int(round(float(c_eval.span_ms) * NS_PER_MS)), -int(grp[0]))
                 if best_eval_item is None or key > best_eval_item[0]:
-                    best_eval_item = (key, c_case, c_req, c_eval, c_struct, c_sub, c_track)
+                    best_eval_item = (key, c_case, c_req, c_eval, c_struct, c_sub, c_track, c_model)
             assert best_eval_item is not None
-            _, eff_case, eff_req, eff_eval, struct_by_occ, subgraph_by_occ, resolved_track = best_eval_item
+            _, eff_case, eff_req, eff_eval, struct_by_occ, subgraph_by_occ, resolved_track, model = best_eval_item
         else:
-            eff_eval, struct_by_occ, subgraph_by_occ, resolved_track = _evaluate_step_via_spine(
+            eff_eval, struct_by_occ, subgraph_by_occ, resolved_track, model = _evaluate_step_via_spine(
                 parsed, step_req, replay=replay, primitive_table=primitive_table, streams=streams,
+                modeling=need_model, search=search, max_trials=target_max_trials,
             )
 
+    if eff_eval is None:
+        raise ModelingError("reporting_requires_step_evaluation")
+    eff_eval = _validate_export_step(eff_case, eff_req, eff_eval)
+    if need_model and not model.present:
+        from .modeling_api import model_compiled_step
+
+        if primitive_table is False:
+            raise ModelingError("modeling_requires_primitive_table")
+        # A caller-provided receipt is immutable. Recreate its causal trace on
+        # the exact plan, without searching or substituting a different origin.
+        _, recorded_model = model_compiled_step(
+            eff_case, eff_req, source.logical_graph, eff_eval.physical_plan, replay=replay,
+            primitive_table=primitive_table, search=search, max_trials=target_max_trials,
+        )
+        model = Slot.of(recorded_model)
+    if model.present:
+        recorded = model.value
+        if (recorded.physical_plan_sha256 != eff_eval.physical_plan.physical_plan_sha256
+                or recorded.t_sim_ns != eff_eval.evaluated_origin.summary.step_span_ns):
+            raise ModelingError("modeling_export_origin_mismatch")
     eff_dual_track = resolve_dual_track_bounds(
-        five_level_report=five_level_report,
-        dual_track_bounds=dual_track_bounds,
-        engine_step_receipt=eff_receipt,
-        t_obs_ns=t_obs_ns,
+        dual_track_bounds=dual_track_bounds, engine_step_receipt=eff_receipt, t_obs_ns=t_obs_ns,
     )
-    if eff_dual_track is None and include_dual_track_bounds and primitive_table is not False:
-        if not isinstance(eff_eval, OriginStepEvaluation):
-            raise ModelingError("dual_track_origin_evidence_required")
-        eval_case = eff_eval.effective_case
-        if not eval_case.present:
-            raise ModelingError("step_evaluation_missing_effective_case")
-        bound_table = eff_eval.primitive_table
-        eff_pt = primitive_table if primitive_table is not None else (bound_table.value if bound_table.present else None)
-        if eff_pt is None:
-            eff_pt = _resolve_default_primitive_table(eval_case.value)
-        if not isinstance(eff_pt, PrimitiveTable):
-            raise ModelingError("dual_cert_primitive_table_required")
+    if eff_dual_track is None and include_dual_track_bounds:
+        # Fixed issued work only. Independent alternatives have different
+        # obligations and cannot be used as bounds on the original graph.
+        bounds = model.value.bounds
         eff_dual_track = resolve_dual_track_bounds(
-            dual_track_bounds=summarize_origin_dual_track_bounds(
-                eval_case.value, eff_req, eff_eval.evaluated_origin, primitive_table=eff_pt, tiered_ladder=tiered_ladder,
+            dual_track_bounds=DualTrackBoundSummary(
+                t_sim_ns=bounds.t_sim_ns, l_global_ns=bounds.l_hw_global_ns,
+                l_cur_ship_ns=bounds.l_arch_practical_ns, l_cur_fused_ns=bounds.l_arch_practical_ns,
+                u_cur_ns=bounds.t_sim_ns, u_fused_ns=bounds.t_sim_ns, bound_scope="current_op",
             ),
             t_obs_ns=t_obs_ns,
         )
@@ -1029,9 +840,6 @@ def evaluate_origin(
             eff_receipt, dual_track_bounds=eff_dual_track,
         )
 
-    if eff_eval is None:
-        raise ModelingError("reporting_requires_step_evaluation")
-    eff_eval = _validate_export_step(eff_case, eff_req, eff_eval)
     summarize = stack_runtime_policy(eff_eval.stack_id).speculation.summarize
     va_summary = (
         _compute_va_serving_rules_summary(eff_case, step_req=eff_req, cache_dtype=cache_dtype, summarize=summarize.value)
@@ -1049,11 +857,7 @@ def evaluate_origin(
         engram_host_offload=engram_host_offload,
         include_vision_tower=include_vision_tower,
         apply_preset_to_ignored=apply_preset_to_ignored,
-        target_envelope_applied=bool(should_synthesize or eff_receipt is not None),
-        rewrite_plan_sha256=plan_digest,
-        rewrite_verification_passed=plan_verified,
-        applied_edit_receipts=applied_receipts,
-        reverted_to_native_baseline=reverted,
+        target_envelope_applied=eff_receipt is not None,
         allow_unbound_formula=allow_unbound_formula,
         top_k_radar=top_k_radar,
         primitive_table=None if primitive_table is False else primitive_table,
@@ -1061,30 +865,18 @@ def evaluate_origin(
         deployment_total_dies=deployment_total_dies,
         pd_pool_summary=normalize_json_object(pd_pool_summary) if pd_pool_summary is not None else None,
         serve_script_supplied=serve_script_supplied,
-        co_design_opportunities=co_opps,
         va_serving_rules_summary=va_summary,
         struct_by_occ={key: plain_json_object(normalize_json_object(row)) for key, row in struct_by_occ.items()},
         subgraph_by_occ={key: plain_json_object(normalize_json_object(row)) for key, row in subgraph_by_occ.items()},
-        fold_archetypes=(not caller_supplied_eval and observations_path is None and not has_explicit_edits),
-        five_level_ladder=five_level_report.ladder if isinstance(five_level_report, _ReportWithLadder) else None,
+        fold_archetypes=(not caller_supplied_eval and observations_path is None),
     )
     bundle = origin.bundle
     config: dict[str, _WireValue] = dict(bundle.effective_config)
     config.update(admission_payload(eff_eval.evaluated_origin))
-    if tiered_ladder is not None:
-        tiered_payload: dict[str, _WireValue] = dict(tiered_ladder.to_dict())
-        config["tiered_optimization_ladder"] = tiered_payload
-        config["tiered_baseline_origin_sha256"] = (
-            comparison_baseline.evaluated_origin.receipt_sha256
-            if _same_fixed_step(comparison_baseline, eff_eval) else ""
-        )
-        config["tiered_root_tight_resources"] = tight_resources
-        assert coverage is not None
-        coverage_payload: dict[str, _WireValue] = asdict(coverage)
-        config["tiered_optimization_coverage"] = coverage_payload
-        bundle = project_tiered_floor(bundle, tiered_payload, tight_resources=tight_resources)
-    elif engine_step_receipt is not None:
-        config["tiered_optimization_status"] = "tiered_evidence_unavailable"
+    if model.present:
+        bundle = replace(bundle, modeling_report=model)
+        if _same_fixed_step(comparison_baseline, eff_eval):
+            config["comparison_baseline_origin_sha256"] = comparison_baseline.evaluated_origin.receipt_sha256
     if not resolved_track.present:
         _, _, lowering = resolve_step_contracts(eff_case, eff_req)
         resolved_track = lowering.track_spec
@@ -1114,7 +906,6 @@ class _OriginOptions(TypedDict, total=False):
     target_synthesis: bool
     comparison_baseline: StepEvaluation | None
     target_max_trials: int
-    rewrite_plan: _RewriteInput | None
     allow_unbound_formula: bool
     top_k_radar: int
     primitive_table: _PrimitiveOverride
@@ -1123,7 +914,6 @@ class _OriginOptions(TypedDict, total=False):
     deployment_total_dies: int | None
     pd_pool_summary: Mapping[str, _WireValue] | None
     serve_script_supplied: bool
-    five_level_report: FiveLevelReport | None
     dual_track_bounds: DualTrackBoundSummary | None
     include_dual_track_bounds: bool
     t_obs_ns: int | None
@@ -1370,17 +1160,22 @@ def _compose_cell_case(
         _stack_phase=str(phase),
     )
     runtime = _case_record_at(raw_case, "runtime")
-    if arm.sparse_kv_offload:
-        runtime_fields = _case_record_at(runtime, "metadata")
-        spine_fields = _case_record_at(runtime_fields, "single_spine")
-        inputs = _case_record_at(spine_fields, "contract_inputs")
-        _case_record_at(inputs, "requested_options")["sparse_kv_offload"] = True
     model_fields = _case_record_at(raw_case, "model")
     if _wire_int_or(model_fields.get("num_experts"), 0) > 0:
         rt_par = dict(_case_record_at(runtime, "parallel"))
         rt_par["expert_tp"] = int(arm.routed_expert_tp)
         runtime["parallel"] = rt_par
     parsed = parse_case(raw_case)
+    if arm.sparse_kv_offload and parsed.runtime.spine_contract.present:
+        receipt = parsed.runtime.spine_contract.value
+        updated_receipt = replace(
+            receipt,
+            requested_options=replace(
+                receipt.requested_options,
+                sparse_kv_offload=SparseKvOffloadOptions.from_wire(True),
+            ),
+        )
+        parsed = replace(parsed, runtime=replace(parsed.runtime, spine_contract=Slot.of(updated_receipt)))
     if phase == "prefill":
         chunk = min(prompt_tok, DEFAULT_PREFILL_CHUNK_CAP)
         step_req = StepRequest(phase="prefill", tokens=chunk, context=max(0, prompt_tok - chunk),
@@ -1574,19 +1369,19 @@ def load_campaign_manifest(campaign: CampaignManifest | Mapping[str, BenchJson] 
     """Load and cryptographically verify a ``mindie-bench-campaign/1`` manifest."""
     if isinstance(campaign, CampaignManifest):
         campaign = campaign.to_dict(include_seal=True)
-    if isinstance(campaign, (str, Path)):
-        p = Path(campaign)
-        try:
-            raw_bytes = p.read_bytes()
-        except TimeoutError:
-            raise
-        except OSError as exc:
-            raise ModelingError(f"campaign_read_failed:{p.name}:{exc}") from exc
-        if len(raw_bytes) > MAX_CAMPAIGN_JSON_BYTES:
-            raise ModelingError(f"campaign_json_too_large:{p.name}")
-        raw_map: dict[str, BenchJson] = json.loads(raw_bytes.decode("utf-8"))
-        return verify_campaign_integrity(raw_map, base_dir=p.parent, verify_case_raw_sha256=True)
-    return verify_campaign_integrity(campaign, verify_case_raw_sha256=True)
+    if isinstance(campaign, Mapping):
+        return verify_campaign_integrity(campaign, verify_case_raw_sha256=True)
+    p = Path(campaign)
+    try:
+        raw_bytes = p.read_bytes()
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        raise ModelingError(f"campaign_read_failed:{p.name}:{exc}") from exc
+    if len(raw_bytes) > MAX_CAMPAIGN_JSON_BYTES:
+        raise ModelingError(f"campaign_json_too_large:{p.name}")
+    raw_map: dict[str, BenchJson] = json.loads(raw_bytes.decode("utf-8"))
+    return verify_campaign_integrity(raw_map, base_dir=p.parent, verify_case_raw_sha256=True)
 
 
 def _match_campaign_plan(
@@ -1595,7 +1390,7 @@ def _match_campaign_plan(
 ) -> BenchPlanV2:
     sku = camp_manifest.version_fingerprint.sku
     for include_fab in (False, True):
-        plans = _build_bench_plans_by_sku_pure(manifest, include_fabric=include_fab)
+        plans = build_bench_plans_by_sku(manifest, include_fabric=include_fab)
         sku_plan = plans.get(sku)
         if sku_plan is not None and camp_manifest.plan_sha256 == sku_plan.plan_sha256:
             return sku_plan
@@ -1686,7 +1481,7 @@ def build_operator_matrix(
             presets_per_sku[r_sku].add(preset)
         if r_sku not in nominal_specs:
             nominal_specs[r_sku] = HardwareNominalSpec.from_ascend_profile(r_sku, profiles[r_sku])
-            _m, dev = _hardware_machine_direct(r_sku)
+            dev = matrix_machine(r_sku, packages_per_node=DEFAULT_TP).dies[0]
             devices_by_sku[r_sku] = dev
 
     cell_dispositions: list[MatrixCellDisposition] = []
@@ -1733,6 +1528,12 @@ def build_operator_matrix(
     return enrich_manifest_with_campaign(manifest, campaign)[0] if campaign is not None else manifest
 
 
+def _fabric_machines(manifest: OperatorMatrixManifest, include_fabric: bool) -> dict[str, Hardware]:
+    if not include_fabric:
+        return {}
+    return {sku: matrix_machine(sku, packages_per_node=DEFAULT_TP) for sku in manifest.nominal_specs}
+
+
 def build_bench_plans_by_sku(
     spec_or_manifest: MatrixSpec | OperatorMatrixManifest,
     *,
@@ -1745,7 +1546,9 @@ def build_bench_plans_by_sku(
         spec_or_manifest if isinstance(spec_or_manifest, OperatorMatrixManifest)
         else build_operator_matrix(spec_or_manifest, layers=layers, feature_track=feature_track)
     )
-    return _build_bench_plans_by_sku_pure(manifest, include_fabric=include_fabric)
+    return _build_bench_plans_by_sku_pure(
+        manifest, include_fabric=include_fabric, fabric_machines=_fabric_machines(manifest, include_fabric),
+    )
 
 
 def build_bench_plan(
@@ -1762,7 +1565,8 @@ def build_bench_plan(
         else build_operator_matrix(spec_or_manifest, layers=layers, feature_track=feature_track)
     )
     return _build_bench_plan_pure(
-        manifest, sku=sku, include_fabric=include_fabric,
+        manifest, sku=resolve_hardware_sku(sku) if sku is not None else None,
+        include_fabric=include_fabric, fabric_machines=_fabric_machines(manifest, include_fabric),
     )
 
 
@@ -1808,7 +1612,7 @@ def build_fabric_operator_curve_rows(
         return lower_leaf_program(registry.lookup(op).kernel.build_program(op, hw), hw)
 
     for sku, nom_spec in sorted(nominal_specs.items()):
-        machine, _die = _hardware_machine_direct(sku)
+        machine = matrix_machine(sku, packages_per_node=DEFAULT_TP)
         hardware = resolve_hardware_env(machine)
         if hardware.dispatch_envelope.present:
             # The probe includes eager submission. Equal launch terms disable
@@ -1822,9 +1626,9 @@ def build_fabric_operator_curve_rows(
         if not hardware.fabric.present:
             raise ModelingError(f"fabric_curve_hardware_fabric_missing:{sku}")
         fabric = hardware.fabric.value
-        raw_cases = build_fabric_cases(build_hardware_view(sku))
+        raw_cases = build_fabric_cases(build_hardware_view(machine))
         replay_cases: dict[int, Case] = {}
-        v2_cases = _fabric_v2_cases_for_sku(sku, nom_spec.soc_arch)
+        v2_cases = _fabric_v2_cases_for_sku(sku, nom_spec.soc_arch, machine)
         for fab, v2_case in zip(raw_cases, v2_cases, strict=True):
             op_type = str(fab["recipe"])
             if op_type not in _FABRIC_PROTOCOL_COLLECTIVES:
@@ -1971,7 +1775,7 @@ def prepare_operator_matrix_export(
         build_fabric_operator_curve_rows(manifest.nominal_specs, measured_by_case_id=measured, admission_mode=admission_mode)
         if include_fabric and not plan_only else ()
     )
-    plans = _build_bench_plans_by_sku_pure(manifest, include_fabric=include_fabric) if plan_only or emit_bench_plan else {}
+    plans = build_bench_plans_by_sku(manifest, include_fabric=include_fabric) if plan_only or emit_bench_plan else {}
     return prepare_operator_matrix(
         manifest, plan_only=plan_only, fabric_points=fabric_points,
         plans=tuple(
@@ -2047,7 +1851,7 @@ def _project_sealed_winner(
     if request is None:
         if context.logical_phase == "mixed":
             raise ModelingError("solution_export_mixed_phase_requires_step_request")
-        phase = "denoise_step" if context.logical_phase == "denoise" else context.logical_phase
+        phase: PhaseKind = "denoise_step" if context.logical_phase == "denoise" else context.logical_phase
         sequences = tuple(sum(not view.padding for view in views) for _, views in plan.requests_by_replica)
         request = StepRequest(
             phase, context.prompt_tokens, context.context_tokens,
@@ -2158,7 +1962,6 @@ def _export_solution_artifacts(
     compare_track: str,
     target_track: str,
     mode: str,
-    rewrite_plan: _RewriteInput | None = None,
 ) -> dict[str, _WireValue]:
     """Lazily emit ``--xlsx`` / ``--trace`` with explicit role-tagged Before/After polarity."""
     del model, hardware, runtime_stack, wf_kw, prompt_tokens, output_tokens
@@ -2180,9 +1983,7 @@ def _export_solution_artifacts(
             cmp_req = ComparisonRequest(
                 before_case_digest=before_bundle.case_digest,
                 after_case_digest=after_bundle.case_digest,
-                comparison_policy=(
-                    "signed_comparison" if rewrite_plan is not None else "monotonic_optimization"
-                ),
+                comparison_policy="signed_comparison",
                 require_model_scope=(scope == "model"),
             )
             receipt = export_comparison_xlsx(
@@ -2205,7 +2006,6 @@ class _SolveArtifactWriter(Protocol):
         before_solved: Mapping[str, _SealedSolutionValue], after_solved: Mapping[str, _SealedSolutionValue] | None,
         prompt_tokens: int, output_tokens: int, scope: str, xlsx_path: str | Path | None,
         trace_path: str | Path | None, compare_track: str, target_track: str, mode: str,
-        rewrite_plan: _RewriteInput | None = None,
     ) -> dict[str, _WireValue]: ...
 
 
@@ -2253,7 +2053,6 @@ class _SolveOptionsWithoutMode(TypedDict, total=False):
     compare_track: str | None
     target_track: str | None
     mode: str
-    rewrite_plan: _RewriteInput | None
     allow_unbound_formula: bool | None
     primitive_table: PrimitiveTable | None
     artifact_writer: _SolveArtifactWriter | None

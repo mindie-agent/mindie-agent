@@ -37,6 +37,7 @@ from mindie_agent.core.cli_kit import SPILL_THRESHOLD_BYTES, emit_cli_completion
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import ExitCode, normalize_exit_code
 from mindie_agent.core.redact import redact_json_value, redact_text_local
+from mindie_agent.core.task_target import resolve_task_target, task_target
 from mindie_agent.sim.schema.json_wire import (
     PlainJsonValue,
     plain_json_object,
@@ -60,6 +61,15 @@ from .parser import PUBLIC_COMMANDS as PUBLIC_COMMANDS
 from .sku import SKU_COMMANDS, run_sku_command
 
 __all__ = ["PUBLIC_COMMANDS", "_main", "main", "parser", "run"]
+
+# These routes own their own local file, onboarding, or delegated CLI protocol.
+# They cannot return a placement receipt through the Sim worker transport.
+_CHECKOUT_COMMANDS = (DELEGATED_COMMANDS - {"extensions"}) | {
+    "matrix", "headroom", "onboard", "onboard-sku", "onboard-operator", "probe-soc",
+    "diff-campaigns", "profiler-rows",
+}
+# doctor and remote-guide probe the selected worker and can compile its C11 accelerator.
+_INFORMATION_COMMANDS = {"catalog", "quickstart", "extensions"}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -228,6 +238,11 @@ def _run_route(
     show_help = "-h" in head or "--help" in head
     route, rest = resolve_route(raw, describe=schema or show_help)
     command = route.command
+    if not (schema or show_help) and command in _CHECKOUT_COMMANDS and (host := task_target()):
+        raise CliUsageError(
+            f"Sim {command} has no remote placement adapter. Run this command in the checkout on "
+            f"{host} with MINDIE_TASK_TARGET cleared in that worker process."
+        )
     if command in DELEGATED_COMMANDS:
         if schema or show_help:
             from mindie_agent.core.cli_kit import resolve_subparser
@@ -254,7 +269,10 @@ def _run_route(
         args = root.parse_args([command, *rest])
     except SystemExit as exc:
         return int(exc.code or 0)
-    args.placement_target = "local" if placement.force_local else placement.target
+    target = placement.target
+    if command not in _INFORMATION_COMMANDS or target not in (None, "local"):
+        target = resolve_task_target(target, force_local=placement.force_local)
+    args.placement_target = "local" if placement.force_local else target
     options: _RouteArguments = args
     if command == "solve" and options.deployment is None:
         raise CliUsageError("solve requires --deployment")
@@ -268,17 +286,20 @@ def _run_route(
     if preflight is not None:
         preflight(args)
     if run_placed is not None and not placement.force_local and (
-        placement.target not in (None, "local") or (placement.target is None and command == "optimize")
+        target not in (None, "local") or (target is None and command == "optimize")
     ):
         if budget is not None and options.budget_s is None:
             rest = ("--budget-s", str(budget), *rest)
         argv = (command, *rest)
-        target = placement.target or "auto"
+        target = target or "auto"
         if as_json:
             return _forward_placed_result(run_placed, argv, target)
         return run_placed(argv, target, force_local=False, as_json=False)
     if run_placed is None and options.placement_target not in (None, "local"):
-        raise CliUsageError("remote --target requires the mindie sim entrypoint")
+        raise CliUsageError(
+            "remote --target requires the mindie sim entrypoint. Run the same command through mindie sim "
+            "or from the task host checkout with MINDIE_TASK_TARGET cleared there."
+        )
 
     result = run(args) if stdout_only and "from_script" in args and options.from_script == "-" else execute(args)
     markdown = None

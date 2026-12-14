@@ -19,6 +19,8 @@ inherits_from:
 - unit-vllm-ascend-hccl-and-dp-collective-invariants
 provenance:
   evidence_refs:
+  - https://www.hiascend.com/doc_center/source/zh/canncommercial/850/commlib/hixlug/llmcdv2_42_23.html
+  - https://www.hiascend.com/doc_center/source/zh/canncommercial/80RC2/apiref/envvar/envref_07_0083.html
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/optimizations/experience/rules/pd_layerwise_kv_push_event_sync.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/runtime/pd_prefill_kv_block_release_vs_decode_pull.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/optimizations/experience/rules/pd_kv_transfer_timeout_from_hccl_rdma_budget.md
@@ -30,7 +32,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/optimizations/experience/rules/pd_layerwise_kv_push_event_sync.md
   source_type: cannbot_optimization_rule_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: 'Prefill-Decode (PD) disaggregation KV transfer: 2 MiB HIXL alignment, layerwise
@@ -73,7 +75,7 @@ Use this SOP when bringing up or optimizing Prefill-Decode (PD) disaggregated KV
    - Under pull-mode KV transfer (where Decode ranks pull KV blocks asynchronously after Prefill finishes), freeing Prefill KV blocks immediately at the end of the Prefill forward pass allows the next Prefill batch to overwrite those HBM pages while Decode RDMA reads are still in flight.
    - Retain Prefill KV blocks in a `transferring` reference-counted state until all participating Decode TP/DP ranks return pull-completion ACKs (or switch to push-mode where the Prefill transfer thread frees blocks only after `batch_transfer_sync` returns).
 
-4. **Derive KV-transfer timeout from HCCL RDMA retry arithmetic (`pd_kv_transfer_timeout_from_hccl_rdma_budget.md`).**
-   - Never hardcode a short KV-transfer wait timeout below the transport layer's retry window. Enforce:
-     $$\text{kv\_transfer\_timeout\_s} \ge \text{HCCL\_RDMA\_TIMEOUT} \times (\text{HCCL\_RDMA\_RETRY\_CNT} + 1) + \text{queuing\_grace\_s}$$
-     and set Gloo CPU control-plane variables (`GLOO_IGNORE_IPV6=1`, `GLOO_SOCKET_IFNAME=<nic>`) consistently across all instances (`online_gloo_cpu_comm_domain_env_bringup.md`, `multi_instance_online_master_addr.md`).
+4. **Check the transport and the KV pull deadline.**
+   - Identify the connector's actual data path. On a path using HCCL RDMA, `HCCL_RDMA_TIMEOUT` is an exponent `t`. The minimum retry interval is `4.096e-6 × 2^t` seconds. With `r = HCCL_RDMA_RETRY_CNT`, the nominal budget spans `r + 1` attempts. Measure queue delay and actual completion time separately.
+   - For CANN 8.5 LLM-DataDist, start from the KV pull timeout `T` in seconds. For `T > 0`, use `t = ceil(log2(T × 1e6 / ((r + 1) × 4.096)))` within the device's supported range. For example, `T = 1` and `r = 7` give `t = 15`. Check the connector's own timeout policy for other backends.
+   - Validate the CPU control channel independently. Where Gloo is in use, verify that `GLOO_SOCKET_IFNAME` selects a reachable interface on each node.

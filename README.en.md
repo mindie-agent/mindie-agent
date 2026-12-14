@@ -66,6 +66,12 @@ Please install and set up MindIE-Agent (https://gitcode.com/Ascend/MindIE-Agent)
 
 Once installed, **there are zero activation slash commands to memorize**. Non-Ascend projects experience zero prompt bloat; whenever your prompt touches Ascend hardware, kernels, serving engines, or remote clusters, your agent invokes the right MCP tools and CLI engines automatically.
 
+**To optimize serving**, substitute your model, load, server and paths below. Include any TTFT, TPOT or attainment targets. Omit launch or trace paths if unavailable.
+
+> Improve steady decode throughput for Qwen4 on one A5. Run eight concurrent requests, six with 256 input tokens and two with 2048. Generate 96 tokens each. Use registered server `inference-a`, launch script `/srv/model/start.sh` and profile `/srv/traces/run-1`. Preserve model accuracy. You may use subagents.
+
+The [optimization skill](skills/mindie-optimize/SKILL.md) guides agents through screening with existing data and small tests, followed by independent whole-service comparisons. For manual verification see [task handoff, remote execution and metric definitions](docs/cli-and-mcp.en.md#handing-optimization-tasks-between-hosts).
+
 <details>
 <summary>🤖 <b>AI Agent Auto-Setup Playbook (Click to expand / Parsed directly by AI Agents)</b></summary>
 

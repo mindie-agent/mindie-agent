@@ -217,6 +217,10 @@ GAP_KINDS = frozenset({
 })
 
 
+class UnsupportedDcpError(ModelingError):
+    """The selected stack rejected the requested decode context parallel width."""
+
+
 class ExtensionError(ModelingError):
     """A declared extension source or selected provider is unusable."""
 

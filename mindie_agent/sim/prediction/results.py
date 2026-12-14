@@ -34,8 +34,10 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_ENTRY_PREFIX,
 )
 from mindie_agent.sim.ir.bindings import ResolvedAbiCapability, validate_executable_abi
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import NativeCallDeclaration
 from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.abi import ProbedAbiEntry
 from mindie_agent.sim.schema.common import ModelingError
@@ -46,7 +48,6 @@ from mindie_agent.sim.schema.operators import (
     KernelBackend,
     KernelBinding,
     KernelReadiness,
-    OpSpec,
 )
 from mindie_agent.sim.schema.stack import StackValue
 from mindie_agent.sim.schema.step import (
@@ -214,12 +215,25 @@ class _ResolvedSources(Protocol):
     def sources(self) -> Sequence[SourceRef]: ...
 
 
-def resolve_operator_kernel_binding(
-    op: OpSpec | None, *, family: str, implementation: str, arch_family: str,
+def _node_binding_label(lowering: OpLoweringContract, fallback: str) -> str:
+    for text in (
+        lowering.implementation.value if lowering.implementation.present else "",
+        lowering.kernel.value.value if lowering.kernel.present else "",
+        lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else "",
+        lowering.native_kind.value.value if lowering.native_kind.present else "",
+    ):
+        if text:
+            return text
+    return fallback
+
+
+def _resolve_kernel_binding_logical(
+    node: LogicalOpNode | PhysicalKernelOp | None, *, family: str, implementation: str, arch_family: str,
     resolved: _ResolvedKernelBinding | _ResolvedSources | None = None, abi: ResolvedAbiCapability | None = None,
-    require_executable: bool = False,
+    require_executable: bool = False, recipe_hint: str = "",
 ) -> KernelBinding | None:
-    """Resolve an immutable truthful hardware ``KernelBinding`` from ABI/registry evidence."""
+    if isinstance(node, PhysicalKernelOp):
+        abi, family, implementation = abi or node.abi_binding, family or node.family, implementation or node.abi_binding.implementation_id
     if abi is not None:
         try:
             binding = validate_executable_abi(abi)
@@ -227,17 +241,14 @@ def resolve_operator_kernel_binding(
             if require_executable:
                 raise ModelingError(f"unresolved_executable_kernel_binding:{abi.implementation_id}") from exc
             return None
-        if binding.abi_verification_basis in {"caller_unverified", "composite_fallback"}:
+        if binding.abi_verification_basis in {"caller_unverified", "composite_fallback"} or not binding.device_kernel_expansion:
             if require_executable:
-                raise ModelingError(f"unverified_executable_kernel_binding:{binding.implementation_id}")
-            return None
-        if not binding.device_kernel_expansion:
-            if require_executable:
-                raise ModelingError(f"missing_device_kernel_expansion:{binding.implementation_id}")
+                code = "unverified_executable_kernel_binding" if binding.abi_verification_basis in {"caller_unverified", "composite_fallback"} else "missing_device_kernel_expansion"
+                raise ModelingError(f"{code}:{binding.implementation_id}")
             return None
         return KernelBinding(
             kernel_id=binding.device_kernel_expansion[0],
-            backend=_NAMESPACE_TO_KERNEL_BACKEND.get(binding.launch_path, "Custom-Ops"),
+            backend=_NAMESPACE_TO_KERNEL_BACKEND.get(binding.launch_path) or "Custom-Ops",
             arch_family=arch_family,
             readiness="proposed_pr" if binding.abi_verification_basis == "proposed_pr" else "shipping",
             recipe_id=binding.implementation_id,
@@ -246,46 +257,39 @@ def resolve_operator_kernel_binding(
         raise ModelingError(f"canonical_executable_abi_required:{implementation}")
     if isinstance(resolved, _ResolvedKernelBinding) and isinstance(resolved_binding := resolved.kernel_binding, KernelBinding):
         return resolved_binding
-    if op is not None and op.kernel_binding.present:
-        return op.kernel_binding.value
-    fam = str(family or (op.family if op is not None else "") or "").strip().lower()
-    recipe = str((op.recipe if op is not None else "") or "").strip()
+    logical = node if isinstance(node, LogicalOpNode) else None
+    lowering = logical.execution.lowering if logical is not None else OpLoweringContract()
+    fam = str(family or (logical.semantic_kind if logical is not None else "") or "").strip().lower()
     impl = str(implementation or "").strip()
+    recipe = str(recipe_hint or _node_binding_label(lowering, impl)).strip()
     arch_norm = str(arch_family or "Arch22").strip() or "Arch22"
     arch_up = arch_norm.upper()
     soc_arch = "A5" if arch_up in ARCH35_TOKENS else ("A3" if arch_up in ARCH22_TOKENS else ("A2" if arch_up in ARCH20_TOKENS else arch_up))
     res_sources = resolved.sources if isinstance(resolved, _ResolvedSources) else ()
     src_ref = res_sources[0] if (res_sources and isinstance(res_sources[0], SourceRef)) else None
-
-    if fam in _LOGICAL_KERNEL_FAMILIES or (op is not None and op.source_boundary == "call"):
-        return KernelBinding(kernel_id=fam or "logical_op", backend="Logical", arch_family=arch_norm, readiness="shipping", source_ref=Slot.of(src_ref) if src_ref is not None else Slot(), recipe_id=recipe)
-
-    lowering = op.execution.lowering if op is not None else OpLoweringContract()
+    if fam in _LOGICAL_KERNEL_FAMILIES or (logical is not None and logical.source_boundary == "call"):
+        return KernelBinding(
+            kernel_id=fam or "logical_op", backend="Logical", arch_family=arch_norm, readiness="shipping",
+            source_ref=Slot.of(src_ref) if src_ref is not None else Slot(), recipe_id=recipe,
+        )
     call = lowering.native_call.value_or(NativeCallDeclaration())
-    call_kind = call.native_kinds[0] if call.native_kinds else ""
-    first_kind = lowering.native_kinds[0].value if lowering.native_kinds else ""
     symbol = (
         (lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else "")
         or lowering.abi_id.value_or("") or call.abi_id.value_or("")
         or (lowering.native_kind.value.value if lowering.native_kind.present else "")
-        or first_kind or call_kind
+        or (lowering.native_kinds[0].value if lowering.native_kinds else "")
+        or (call.native_kinds[0] if call.native_kinds else "")
     )
     if not symbol:
         return None
-    readiness: KernelReadiness = (
-        "synthesized_target" if impl.startswith("rewrite_formula:") else "shipping"
-    )
+    readiness: KernelReadiness = "synthesized_target" if impl.startswith("rewrite_formula:") else "shipping"
     abi_bk = ""
-    if symbol and readiness not in {"synthesized_target", "tiler_extension"}:
-        grounded = _ground_symbol_in_abi_registry(
-            symbol, soc_arch, backend_stack=CANN_CALL_NAMESPACE, prefer_proposed=(readiness == "proposed_pr"),
-        )
+    if readiness not in {"synthesized_target", "tiler_extension"}:
+        grounded = _ground_symbol_in_abi_registry(symbol, soc_arch, backend_stack=CANN_CALL_NAMESPACE, prefer_proposed=False)
         if grounded is None:
             return None
         symbol, abi_bk, g_track, g_src = grounded
-        src_ref = src_ref or g_src
-        readiness = "proposed_pr" if g_track == "unmerged_pr" else "shipping"
-
+        src_ref, readiness = src_ref or g_src, ("proposed_pr" if g_track == "unmerged_pr" else "shipping")
     if not symbol or _BANNED_LEGACY_DSL in symbol.lower():
         return None
     sym_low = symbol.lower()
@@ -296,4 +300,19 @@ def resolve_operator_kernel_binding(
             else "Triton" if sym_low.startswith(("triton.", "_triton")) else "PyTorch-NPU" if sym_low.startswith(("torch_npu.", "torch."))
             else "Host" if fam in {"host", "h2d", "d2h", "engram_rh2d"} else "CANN")
     )
-    return KernelBinding(kernel_id=symbol, backend=(backend if backend in KERNEL_BACKENDS else "CANN"), arch_family=arch_norm, readiness=readiness, source_ref=Slot.of(src_ref) if src_ref is not None else Slot(), recipe_id=recipe)
+    return KernelBinding(
+        kernel_id=symbol, backend=(backend if backend in KERNEL_BACKENDS else "CANN"), arch_family=arch_norm,
+        readiness=readiness, source_ref=Slot.of(src_ref) if src_ref is not None else Slot(), recipe_id=recipe,
+    )
+
+
+def resolve_operator_kernel_binding(
+    op: LogicalOpNode | PhysicalKernelOp | None, *, family: str, implementation: str, arch_family: str,
+    resolved: _ResolvedKernelBinding | _ResolvedSources | None = None, abi: ResolvedAbiCapability | None = None,
+    require_executable: bool = False,
+) -> KernelBinding | None:
+    """Resolve an immutable truthful hardware ``KernelBinding`` from ABI/registry evidence."""
+    return _resolve_kernel_binding_logical(
+        op, family=family, implementation=implementation, arch_family=arch_family,
+        resolved=resolved, abi=abi, require_executable=require_executable,
+    )

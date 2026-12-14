@@ -24,6 +24,7 @@ from dataclasses import replace
 
 import pytest
 from mapping_fixtures import CARRIERS, Deadline, ReadOnly
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.analyze.structure_mapping import (
     StructureMapper,
@@ -173,6 +174,25 @@ def test_structure_callback_errors(route, site, error_type, tmp_path, monkeypatc
     assert not list(tmp_path.iterdir())
 
 
+def test_structure_regeneration_never_implicitly_downgrades_shipping():
+    services = _sim_export_services()
+    case = services.compose_case(
+        "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
+    )
+    with pytest.raises(ValueError, match="five_tuple_not_certified:.*exact_cann_patch_required"):
+        services.export_structure(case, phase="decode", tokens=1, context=16)
+
+    probe_case = services.compose_case(
+        "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
+    with pytest.raises(ValueError, match="stage_e_certified_request_conflicts_with_probe_case"):
+        services.export_structure(
+            probe_case, phase="decode", tokens=1, context=16,
+            admission_mode=SimulationAdmissionMode.CERTIFIED_SHIPPING,
+        )
+
+
 def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs():
     from mindie_agent.profiler.analyze.sim_structure_ingress import (
         _export_structure,
@@ -181,21 +201,21 @@ def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs
     from mindie_agent.sim.public.structure import export_structure
 
     services = _sim_export_services()
+    probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = services.compose_case(
         "deepseek-v3.2", "a3", tp=8, ep=8, prompt_tokens=64, output_tokens=4,
-        layers=4, mtp_proposal_tokens=1,
+        layers=4, mtp_proposal_tokens=1, admission_mode=probe,
     )
     exported = export_structure(
         case, phase="prefill", tokens=4, context=0, sequences=1,
-        scope="model", draft_prepare=True,
+        scope="model", draft_prepare=True, admission_mode=probe,
     )
     assert exported["execution"]["draft_prepare"] is True
     draft_nodes = [n for n in exported["nodes"] if str(n["op_id"]).startswith("draft_prefill.")]
     assert draft_nodes
-    target_draft = next(
-        n for n in draft_nodes
-        if n.get("contract") and n["contract"][0] == "rmsnorm"
-    )
+    target_draft, = (n for n in draft_nodes if n["op_id"] == "draft_prefill.s0.l0.norm1")
+    assert target_draft["contract"] == ["rmsnorm", [4, 7168], "bf16", True]
+    assert target_draft["operator"]["local_shape"] == [4, 7168]
     rows, hidden = target_draft["contract"][1]
     event = Event(
         rank_id="0", rank_index=0, name="RmsNorm",
@@ -248,7 +268,12 @@ def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs
     cohorts_cmp = report["sim_cohort_comparison"]
     assert cohorts_cmp["schema_version"] == "mindie-sim.cohort-comparison/1"
     assert cohorts_cmp["declared_execution"]["draft_prepare"] is True
-    assert cohorts_cmp["windows"][0]["cohorts"][0]["status"] in {"compared", "reference_only"}
+    cohort = cohorts_cmp["windows"][0]["cohorts"][0]
+    assert cohort["status"] == "compared", cohort.get("reason")
+    assert cohort["prediction"]["per_call_ms"] > 0
+    assert cohort["prediction"]["representative_target_id"] == target_draft["node_id"]
+    assert cohorts_cmp["law5"]["failed_predictions"] == 0
+    assert cohorts_cmp["graph_id"] == exported["graph_id"]
 
     def broken_draft_export(case_doc, **kwargs):
         raise ValueError("matrix_geometry_invalid:draft_prefill.context_kv0.qkv_a:256,0,7168")

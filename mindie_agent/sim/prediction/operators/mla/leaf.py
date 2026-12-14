@@ -19,7 +19,8 @@ from typing import Final, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
-from mindie_agent.sim.ir import FabricPortKey, FabricTierSpec, ResolvedHardwareEnv
+from mindie_agent.contracts.ir.hardware import hbm_service_time
+from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import ResourceKey
 from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
@@ -40,12 +41,14 @@ from mindie_agent.sim.ir.leaf_program import (
     PipeName,
     PipePlacement,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
     fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.operators.collectives.fabric_physics import tier_port_key
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
     MlaOperandPorts,
     OperandParts,
@@ -254,8 +257,9 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
     if (group is None or group.fabric_tier == "infer" or len(group.ranks) != degree
             or len(set(group.ranks)) != degree or g.rank not in group.ranks):
         raise ValueError(f"mla_context_parallel_group_missing:{op.occurrence_key}")
-    # Honest retention for PCP: ContextParallelParams lacks compressor_width / pcp_c2_send_rows.
-    payload = g.query_bytes * (degree - 1) if dcp else op.declared_work.hccl_bytes
+    pcp_rows = sum(cp.pcp_rank_q_lens) if cp.pcp_rank_q_lens else g.spec.query_tokens
+    pcp_row_bytes = ceil((g.mla.kv_lora_rank + g.mla.qk_rope_head_dim) * dtype_bytes(g.spec.kv_dtype))
+    payload = g.query_bytes * (degree - 1) if dcp else pcp_rows * pcp_row_bytes * (degree - 1)
     if payload <= 0:
         raise ValueError(f"mla_context_parallel_payload_missing:{op.occurrence_key}")
     if not hw.fabric.present:
@@ -269,8 +273,8 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
     next_rank = group.ranks[(rank_index + 1) % degree]
     prev_rank = group.ranks[(rank_index - 1) % degree]
     ports = (
-        _fabric_port(tier, g.rank, next_rank, fabric.ranks_per_node, "tx"),
-        _fabric_port(tier, g.rank, prev_rank, fabric.ranks_per_node, "rx"),
+        tier_port_key(tier, g.rank, next_rank, fabric.ranks_per_node, "tx"),
+        tier_port_key(tier, g.rank, prev_rank, fabric.ranks_per_node, "rx"),
     )
     physical = group.effective_rank_peak_gbps or tier.aggregate_physical_peak_gbps(degree)
     wire_peak = min(physical, tier.physical_peak_gbps * tier.rails)
@@ -288,33 +292,6 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
         deliveries=(DeliveryTerm("hccl_tx_bytes", payload), DeliveryTerm("hccl_rx_bytes", payload)),
     )
     return _Communication((g.stage(name + "_startup", latency_ms=startup), transfer), payload / (wire_peak * _BYTES_PER_GB_PER_US), payload)
-
-
-def _fabric_port(
-    tier: FabricTierSpec, rank: int, peer: int, ranks_per_node: int, direction: Literal["tx", "rx"],
-) -> FabricPortKey:
-    protocol = tier.protocol.upper()
-    kind: Literal["nic_port", "pcie_rc", "switch_rail", "hccs_port", "sio_link"]
-    node = rank // ranks_per_node
-    endpoint = str(rank)
-    if protocol.startswith("SIO"):
-        kind = "sio_link"
-        endpoint = f"{rank}->{peer}"
-    elif protocol.startswith(("ROCE", "URMA")):
-        kind = "nic_port"
-        endpoint = str(node)
-    elif protocol.startswith("PCIE"):
-        kind = "pcie_rc"
-    elif tier.semantics == "shared":
-        kind = "switch_rail"
-        domain = rank // tier.domain_max_ranks
-        node = domain * tier.domain_max_ranks // ranks_per_node
-        endpoint = str(domain)
-    else:
-        kind = "hccs_port" if protocol.startswith("HCCS") else "switch_rail"
-        if tier.semantics == "per_pair":
-            endpoint = f"{rank}->{peer}"
-    return FabricPortKey(kind, node, f"{tier.tier}:{endpoint}", direction)
 
 
 def _decode_matrix(
@@ -365,7 +342,7 @@ def _decode_matrix(
         caps.append(PipeCapTerm("fixpipe", fixpipe_rate * len(active) / _MS_PER_SECOND))
     return LeafStageSpec(
         name, ResourceWorkTerms(aic_flops=((precision, cube),), mte1_bytes=lhs + rhs, fixpipe_bytes=fixpipe),
-        caps=tuple(caps), placement=tuple(PipePlacement(pipe, active) for pipe in ("aic", "mte1", "fixpipe")),
+        caps=tuple(caps), placement=(PipePlacement("aic", active), PipePlacement("mte1", active), PipePlacement("fixpipe", active)),
     )
 
 
@@ -652,10 +629,15 @@ def _dense_stages(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv,
     history = sum(kv - q for q, kv in active)
     if mla.absorbed or not mla.chunked_history_load or not history:
         projection = () if mla.absorbed else (g.kv_projection("kv_b_current", sum(kv for _, kv in active), precision),)
-        return (*projection, g.attention("attention", sum(_pairs(q, kv, spec.causal, spec.window_size)
-                                                          for q, kv in active),
-                                         sum(min(kv, spec.window_size + q - 1) if spec.window_size else kv
-                                             for q, kv in active), precision, partial=False))
+        attention = g.attention("attention", sum(_pairs(q, kv, spec.causal, spec.window_size) for q, kv in active),
+                                sum(min(kv, spec.window_size + q - 1) if spec.window_size else kv
+                                    for q, kv in active), precision, partial=False)
+        out_access = tuple(a for a in attention.hbm_accesses if a.direction == "write")
+        compute = replace(attention, work=replace(attention.work, hbm_write_bytes=0),
+                          hbm_accesses=tuple(a for a in attention.hbm_accesses if a.direction == "read"))
+        output_stage = LeafStageSpec("attention_output", ResourceWorkTerms(hbm_write_bytes=attention.work.hbm_write_bytes),
+                                     hbm_accesses=out_access)
+        return (*projection, compute, output_stage)
 
     # Current rows are already projected as an MLA input. History is gathered from the paged latent and RoPE planes.
     kv_elem = dtype_bytes(spec.kv_dtype)
@@ -770,19 +752,18 @@ class MlaPhysics:
                 useful = ((precision, useful_cube),)
             else:
                 stages = _dense_stages(g, op, hw, precision)
-        if stages and stages[-1].stage_id == "attention":
-            # The final output DMA follows the attention producer on every architecture.
-            attention = stages[-1]
-            out_access = tuple(a for a in attention.hbm_accesses if a.direction == "write")
-            compute = replace(attention, work=replace(attention.work, hbm_write_bytes=0),
-                              hbm_accesses=tuple(a for a in attention.hbm_accesses if a.direction == "read"))
-            output = LeafStageSpec("attention_output", ResourceWorkTerms(hbm_write_bytes=attention.work.hbm_write_bytes),
-                                   hbm_accesses=out_access)
-            stages = (*stages[:-1], compute, output)
         prefix: tuple[LeafStageSpec, ...] = ()
         if spec.query_tokens:
             setup_ns = hw.primitive_band("P03_fixpipe", "setup_ns").value_or(_NS_PER_SECOND / arch.clock_hz)
-            prefix = (LeafStageSpec("fixpipe_setup", ResourceWorkTerms(), latency_ms=setup_ns / _NS_PER_MS, stage_role="fixpipe_setup"), *communication.stages)
+            prefix = (LeafStageSpec("fixpipe_setup", ResourceWorkTerms(), latency_ms=setup_ns / _NS_PER_MS, stage_role=StageRole.FIXPIPE_SETUP), *communication.stages)
+        if spec.query_tokens and op.logical_attrs.selection_index_read_bytes.present:
+            index_bytes = ceil(op.logical_attrs.selection_index_read_bytes.value)
+            index_port = mla_operand_port(op.input_ports, "indices", "sparse_indices", "cmp_sparse_indices")
+            if index_bytes:
+                prefix = (*prefix, g.stage(
+                    "load_selection_indices",
+                    accesses=g.transfers("read", ((index_bytes, index_port),)),
+                ))
         chain = (*prefix, *(stages[:1] if decode_edges else stages))
         edges = (*tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(chain)), *decode_edges)
         stages = (*prefix, *stages)
@@ -811,7 +792,7 @@ class MlaPhysics:
         compute_us = max(cube_us, fixpipe_us, total.vector_time_us(dict(hw.vector_peaks_tflops)))
         read_us = read / (arch.hbm_read_gbps * _BYTES_PER_GB_PER_US)
         write_us = write / (arch.hbm_write_gbps * _BYTES_PER_GB_PER_US)
-        hbm_us = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
+        hbm_us = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
         link_us = communication.physical_floor_us
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "MIX",
@@ -862,14 +843,18 @@ class SparseAttentionEnvelopePhysics:
         else:
             kv_row = qk_w * dtype_bytes(spec.kv_dtype)
         paired_dcp = abi.implementation_id == PAIRED_SFA_FLOAT_RECIPE and spec.cp.present and spec.cp.value.dcp_degree > 1
-        if paired_dcp:
-            # Honest retention: paired_mla_attention_analytic under DCP>1 shards KV reads while spec.sequences/pairs stay unsharded.
-            read_bytes = ceil(op.declared_work.hbm_read_bytes)
+        dcp_degree = spec.cp.value.dcp_degree if paired_dcp else 1
+        topk = spec.paged.value.selected_tokens.value if (spec.paged.present and spec.paged.value.selected_tokens.present) else 0
+        if paired_dcp and spec.sequences:
+            kv_pairs = sum(q * ceil((min(kv, topk) if topk else kv) / dcp_degree) for q, kv in spec.sequences if q > 0)
+        elif paired_dcp:
+            kv_pairs = ceil(pairs / dcp_degree)
         else:
-            sparse_sel = ((spec.paged.present and spec.paged.value.selected_tokens.present)
-                          or op.logical_attrs.selection_index_read_bytes.present or any(p.port_name == "sparse_indices" for p in op.input_ports))
-            sel_read = max(round(op.logical_attrs.selection_index_read_bytes.value_or(0.0)), pairs * _INT32_BYTES) if sparse_sel else 0
-            read_bytes = (ceil(spec.query_tokens * heads * qk_w * dtype_bytes(spec.query_dtype)) + ceil(pairs * kv_row) + sel_read) if (spec.query_tokens and pairs) else 0
+            kv_pairs = pairs
+        sparse_sel = ((spec.paged.present and spec.paged.value.selected_tokens.present)
+                      or op.logical_attrs.selection_index_read_bytes.present or any(p.port_name == "sparse_indices" for p in op.input_ports))
+        sel_read = max(round(op.logical_attrs.selection_index_read_bytes.value_or(0.0)), kv_pairs * _INT32_BYTES) if sparse_sel else 0
+        read_bytes = (ceil(spec.query_tokens * heads * qk_w * dtype_bytes(spec.query_dtype)) + ceil(kv_pairs * kv_row) + sel_read) if (spec.query_tokens and pairs) else 0
         out_rows = op.output_ports[0].logical_shape[0] if op.output_ports and op.output_ports[0].logical_shape else spec.query_tokens
         lse_words = _PAIRED_SFA_LSE_WORDS if (paired_dcp and spec.variant == "mla_decode" and (mla is None or not mla.lse_merge_enabled)) else 1
         lse_bytes = out_rows * heads * lse_words * _FP32_BYTES if spec.return_lse else 0
@@ -879,7 +864,7 @@ class SparseAttentionEnvelopePhysics:
                                  mte3_bytes=float(write_bytes), hbm_read_bytes=float(read_bytes), hbm_write_bytes=float(write_bytes))
         compute_us = max(sum(f / (hw.native_cube_peak_tflops(dt) * _US_PER_SECOND) for dt, f in work.aic_flops), work.vector_time_us(dict(hw.vector_peaks_tflops)))
         read_us, write_us = read_bytes / (arch.hbm_read_gbps * _BYTES_PER_GB_PER_US), write_bytes / (arch.hbm_write_gbps * _BYTES_PER_GB_PER_US)
-        hbm_us = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
+        hbm_us = hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "MIX",
             op.capture_eligibility.value_or(CaptureEligibility(op.capture_mode != "eager", op.capture_mode, "device_kernel")),

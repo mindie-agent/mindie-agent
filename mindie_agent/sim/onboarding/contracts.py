@@ -24,13 +24,23 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.sim.backends.ascend import ResolvedSkuProfile as ResolvedSkuProfile
 from mindie_agent.sim.catalog.context_parallel import validate_cp_geometry
 from mindie_agent.sim.feature_mechanisms import read_stack_manifest
+from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+from mindie_agent.sim.ir.ceiling_ir import (
+    DagEdge,
+    DualBoundCertificate,
+    EventDagSpec,
+    FarkasCertificate,
+)
 from mindie_agent.sim.ir.total_values import JsonNull, Slot
+from mindie_agent.sim.modeling import ResourceChoiceProgram, check_bound_certificate
 from mindie_agent.sim.observations import multilevel
 from mindie_agent.sim.observations.acquisition import (
     sanitize_public_warning as sanitize_public_warning,
@@ -40,9 +50,8 @@ from mindie_agent.sim.observations.multilevel import (
     FrozenFitManifest,
     FrozenFitParameter,
 )
-from mindie_agent.sim.optimization import dual_bound
 from mindie_agent.sim.schema import defaults
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.json_wire import PlainJsonValue
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import STACK_HOOKS
@@ -140,6 +149,98 @@ else:
 
 class _WindowKwargs(typing.TypedDict, total=False):
     creationflags: int
+_ONBOARDING_FAMILY_DEFAULTS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    "attention": ("attention", "latent_attention0"),
+    "indexer": ("indexer", "lightning_indexer"),
+    "sparse_indexer": ("indexer", "lightning_indexer"),
+    "lightning_indexer": ("indexer", "lightning_indexer"),
+    "rmsnorm": ("rmsnorm", "rmsnorm"),
+    "add_rmsnorm": ("add_rmsnorm", "add_rmsnorm"),
+    "layernorm": ("layernorm", "layernorm"),
+    "swiglu": ("swiglu", "swiglu"),
+    "rotary": ("elementwise", "rotary"),
+    "gemm": ("gemm", "linear"),
+    "matmul": ("gemm", "linear"),
+    "linear": ("gemm", "linear"),
+    "grouped_gemm": ("grouped_gemm", "grouped_matmul"),
+    "routing": ("moe_init_routing", "moe_init_routing_v3"),
+    "moe_init_routing": ("moe_init_routing", "moe_init_routing_v3"),
+    "kv_compress_epilog": ("kv_compress_epilog", "kv_store"),
+    "attention_merge": ("attention_merge", "dcp_lse_merge"),
+    "dcp_allgather": ("dcp_allgather", "dcp_allgather"),
+    "allgather": ("allgather", "allgather"),
+    "allreduce": ("allreduce", "allreduce"),
+    "alltoall": ("alltoall", "alltoall"),
+    "reduce_scatter": ("reduce_scatter", "reduce_scatter"),
+    "dcp_query_pack": ("elementwise", "dcp_query_pack"),
+    "dcp_output_pack": ("elementwise", "dcp_output_pack"),
+})
+
+_BUILDER_REGISTRY_ABI_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "absorbed_mla": (cann_symbols.FusedInferAttentionScore,),
+    "lightning_indexer": (cann_symbols.LightningIndexer, cann_symbols.QuantLightningIndexerV2),
+    "rms_norm": ("torch_npu.npu_rms_norm",),
+    "add_rms_norm": ("torch_npu.npu_add_rms_norm", "AddRmsNormBias"),
+    "layer_norm": ("_layer_norm_fwd_1pass_kernel_npu",),
+    "swiglu": (cann_symbols.SwiGlu,),
+    "rotary_embedding": ("torch_npu.npu_rotary_mul",),
+    "matmul": (cann_symbols.Matmul,),
+    "grouped_matmul": (cann_symbols.GroupedMatmul,),
+    "moe_init_routing": ("torch_npu.npu_moe_init_routing_v2",),
+    "kv_compress_epilog": (cann_symbols.KvRmsNormRopeCacheV2,),
+    "dcp_lse_attention_merge": (cann_symbols.RingAttentionUpdateV2,),
+    "all_gather": ("hcom_allGather",),
+    "all_reduce": ("hcom_allReduce",),
+    "all_to_all": ("hcom_alltoall", "hcom_alltoallv"),
+    "all_to_all_v": ("hcom_alltoallv", "hcom_alltoall"),
+    "reduce_scatter": ("hcom_reduceScatter",),
+    "dcp_query_pack": ("_q_gather_prep_head_major_kernel",),
+    "dcp_output_pack": ("_pack_dcp_output_lse_kernel", "_pack_dcp_output_lse_batched_kernel"),
+})
+
+
+def is_onboarding_family(family: str) -> bool:
+    """Return True when ``family`` has a canonical onboarding builder/ABI mapping."""
+    return str(family or "").strip() in _ONBOARDING_FAMILY_DEFAULTS
+
+
+def resolve_onboarding_builder_and_abi(
+    arch: str,
+    family: str,
+    recipe: str = "",
+    *,
+    prefer_quant_indexer: bool = False,
+) -> tuple[str, str, str, str]:
+    """Resolve ``(pfam, prec, builder, probed_abi_symbol)`` via canonical builder + ProbedAbiRegistry."""
+    from mindie_agent.sim.export.matrix_projection import resolve_builder_strict
+
+    fam_key = str(family or "").strip()
+    if fam_key in _ONBOARDING_FAMILY_DEFAULTS:
+        pfam, default_rec = _ONBOARDING_FAMILY_DEFAULTS[fam_key]
+    else:
+        # Direct leaf requests are resolved by the strict builder registry below.
+        pfam, default_rec = fam_key, recipe.strip() or fam_key
+    prec = str(recipe or "").strip() or default_rec
+    resolve_rec = "all_to_all" if (fam_key == "alltoall" and prec == "alltoall") else prec
+    builder, upstream_abi = resolve_builder_strict(pfam, resolve_rec, "", ())
+    cands = _BUILDER_REGISTRY_ABI_IDS.get(builder)
+    if cands is None:
+        cands = (upstream_abi,)
+    if builder == "lightning_indexer" and prefer_quant_indexer:
+        cands = (cann_symbols.QuantLightningIndexerV2, cann_symbols.LightningIndexer)
+    reg = resolve_abi_registry()
+    for abi_id in cands:
+        hits = reg.lookup(abi_id, arch, available_only=True)
+        if hits:
+            return pfam, default_rec, builder, str(hits[0].symbol_or_kernel)
+    raise UnmodeledCapabilityError(
+        capability="profiler_abi",
+        entry=f"{arch}:{fam_key}",
+        code="profiler_abi_unavailable",
+        message=f"profiler_abi_unavailable:arch={arch}:family={fam_key}:candidates={list(cands)}",
+    )
+
+
 def _is_list_or_tuple(value: _DocumentValue) -> typing.TypeGuard[Sequence[_DocumentValue]]:
     return isinstance(value, (list, tuple))
 def _as_int(value: _DocumentValue | bytes | bytearray | typing.SupportsInt | typing.SupportsIndex) -> int:
@@ -323,8 +424,13 @@ def write_atomic_bytes(path: str | Path, data: bytes) -> Path:
 
 def write_atomic_json(path: str | Path, payload: _DocumentValue) -> Path:
     return write_atomic_bytes(path, (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
+
+
 def _require(condition: bool, message: str) -> None:
-    _require(bool(condition), message)
+    if not condition:
+        raise ModelingError(message)
+
+
 def _int_at_least(value: _DocumentValue, minimum: int) -> bool:
     return type(value) is int and value >= minimum
 
@@ -440,7 +546,6 @@ class TilingAxes:
 
 def _uses_lightning_v1(clean: str, *, arch_preset: str, upstream_abi: str, query_dtype: str, cache_dtype: str) -> bool:
     if abi := upstream_abi.strip().lower():
-        from mindie_agent.sim.export.matrix_projection import resolve_onboarding_builder_and_abi
         _, _, _, lightning_v1 = resolve_onboarding_builder_and_abi("A5", "indexer")
         return abi in _LIGHTNING_V1_ALIASES or abi == lightning_v1.lower()
     dtypes = {str(dt or "").strip().lower() for dt in (query_dtype, cache_dtype) if str(dt or "").strip()}
@@ -841,7 +946,7 @@ def load_frozen_fit_manifest(fits_source: str | Path | _Document | FrozenFitMani
         return FrozenFitManifest(default_fit_id, "mindie-frozen-fits/1", ()), ""
     if isinstance(fits_source, FrozenFitManifest):
         return fits_source, _fit_manifest_digest(fits_source)
-    raw = read_bounded_json(fits_source) if isinstance(fits_source, (str, Path)) else fits_source
+    raw = fits_source if isinstance(fits_source, Mapping) else read_bounded_json(fits_source)
     if not isinstance(raw, Mapping):
         raise ModelingError("frozen_fit_manifest_not_mapping")
     params: list[FrozenFitParameter] = []
@@ -996,28 +1101,39 @@ def _strict_int(val: _DocumentValue, name: str) -> int:
     if type(val) is not int:
         raise ModelingError(f"lean_witness_non_int:{name}:{val!r}")
     return val
-def _parse_certificate_witness(row: _Document) -> tuple[dual_bound.ResourceChoiceProgram, dual_bound.EventDagSpec, dual_bound.OptimalityCertificate] | None:
+
+def _witness_array(value: _DocumentValue) -> Sequence[_DocumentValue]:
+    if not isinstance(value, (tuple, list)):
+        raise ModelingError("lean_certificate_array_required")
+    return value
+
+
+def _parse_certificate_witness(row: _Document) -> tuple[ResourceChoiceProgram, EventDagSpec, DualBoundCertificate] | None:
     p_raw, d_raw, c_raw = row.get("program"), row.get("dag"), row.get("certificate")
     if p_raw is None and d_raw is None and c_raw is None:
         return None
     if not (isinstance(p_raw, Mapping) and isinstance(d_raw, Mapping) and isinstance(c_raw, Mapping)):
         raise ModelingError("lean_certificate_witness_incomplete")
-    prog = dual_bound.ResourceChoiceProgram(_strict_int(p_raw["num_resources"], "num_resources"),
-        tuple(_strict_int(value, "global_work") for value in _wire_items(p_raw["global_work"])), tuple(
-            tuple(tuple(_strict_int(value, "site_modes") for value in _wire_items(mode)) for mode in _wire_items(site))
-            for site in _wire_items(p_raw.get("site_modes", ()))),)
-    quanta = tuple(_strict_int(value, "node_quantum_ns") for value in _wire_items(d_raw["node_quantum_ns"]))
-    edges = tuple(dual_bound.DagEdge(_strict_int(_wire_field(edge, "src"), "src"), _strict_int(_wire_field(edge, "dst"), "dst"),
-            _strict_int(_wire_field(edge, "wire_ns"), "wire_ns"),) for edge in _wire_items(d_raw.get("edges", ())))
+    if set(c_raw) - {"farkas", "path_edges", "sink_node_id", "l_star_lean_ns"}:
+        raise ModelingError("lean_certificate_unrecognized_fields")
+    prog = ResourceChoiceProgram(_strict_int(p_raw["num_resources"], "num_resources"),
+        tuple(_strict_int(value, "global_work") for value in _witness_array(p_raw["global_work"])), tuple(
+            tuple(tuple(_strict_int(value, "site_modes") for value in _witness_array(mode)) for mode in _witness_array(site))
+            for site in _witness_array(p_raw.get("site_modes", ()))),)
+    _require(prog.num_resources > 0, "lean_certificate_no_resources")
+    quanta = tuple(_strict_int(value, "node_quantum_ns") for value in _witness_array(d_raw["node_quantum_ns"]))
+    edges = tuple(DagEdge(_strict_int(_wire_field(edge, "src"), "src"), _strict_int(_wire_field(edge, "dst"), "dst"),
+            _strict_int(_wire_field(edge, "wire_ns"), "wire_ns"),) for edge in _witness_array(d_raw.get("edges", ())))
     f_raw = c_raw["farkas"]
+    _require(isinstance(f_raw, Mapping), "lean_certificate_farkas_invalid")
     scale = _strict_int(_wire_field(f_raw, "scale_d"), "scale_d")
     fields = _document(f_raw)
-    farkas = dual_bound.FarkasCertificate(scale, tuple(_strict_int(value, "lambda_num") for value in _wire_items(fields["lambda_num"])),
-        tuple(_strict_int(value, "mu_num") for value in _wire_items(fields.get("mu_num", ()))), _strict_int(fields["lower_bound_ns"], "lower_bound_ns"),)
+    farkas = FarkasCertificate(scale, tuple(_strict_int(value, "lambda_num") for value in _witness_array(fields["lambda_num"])),
+        tuple(_strict_int(value, "mu_num") for value in _witness_array(fields.get("mu_num", ()))), _strict_int(fields["lower_bound_ns"], "lower_bound_ns"),)
     sink = _strict_int(c_raw["sink_node_id"], "sink_node_id")
     _require(0 <= sink < len(quanta), f"lean_certificate_sink_out_of_range:{sink}")
-    dag = dual_bound.EventDagSpec(quanta, edges)
-    certificate = dual_bound.OptimalityCertificate(farkas, tuple(_strict_int(value, "path_edges") for value in _wire_items(c_raw.get("path_edges", ()))), sink,
+    dag = EventDagSpec(quanta, edges)
+    certificate = DualBoundCertificate(farkas, tuple(_strict_int(value, "path_edges") for value in _witness_array(c_raw.get("path_edges", ()))), sink,
         _strict_int(c_raw["l_star_lean_ns"], "l_star_lean_ns"),)
     return prog, dag, certificate
 
@@ -1049,7 +1165,7 @@ def check_lean_non_inversion(rows: Sequence[_Document], *, require_non_empty: bo
             violations.append(f"lean_certificate_malformed:{cid}:{exc}")
         if witness is not None:
             cert_checked, witness_sha = True, program_dag_sha256(_document(row["program"]), _document(row["dag"]))
-            if not (dual_bound.check_optimality_certificate(*witness) and witness[2].l_star_lean_ns == l_star):
+            if not (check_bound_certificate(*witness) and witness[2].l_star_lean_ns == l_star):
                 cert_valid = False
                 violations.append(f"lean_certificate_invalid:{cid}")
         elif verify_certificates:
@@ -1128,7 +1244,7 @@ def run_arch_governance_gate(repo_root: str | Path | None = None, *, strict: boo
     done = run_python_script(script, args, cwd=root, timeout_s=timeout_s)
     text = (done.stdout or "") + ("\n" + done.stderr if done.stderr else "")
     m = _VIOLATION_COUNT_RE.search(text)
-    cnt = int(m.group(1)) if m else (0 if done.returncode == 0 else 1)
+    cnt = int(text[m.start(1):m.end(1)]) if m else (0 if done.returncode == 0 else 1)
     ok = done.returncode == 0 and cnt == 0
     return GateCheckOutcome("arch_governance", ok, "pass" if ok else "fail", "0 violations" if ok else "; ".join(ln for ln in text.splitlines() if ln.strip())[:_PREVIEW_CHAR_LIMIT], (("violations", cnt), ("returncode", done.returncode)))
 
@@ -1149,22 +1265,6 @@ def run_test_orthogonality_gate(repo_root: str | Path | None = None, *, strict: 
             detail = (done.stderr or done.stdout or "orthogonality_gate_error").strip()
     ok = done.returncode == 0 and fails == 0
     return GateCheckOutcome("test_orthogonality", ok, "pass" if ok else "fail", detail, (("findings", fails), ("returncode", done.returncode)))
-
-def run_template_provenance_gate(repo_root: str | Path | None = None, *, refs_root: str | Path | None = None, repo_map: Mapping[str, str | Path] | None = None, runtime: bool = True, timeout_s: int = DEFAULT_GATE_SUBPROCESS_TIMEOUT_S) -> GateCheckOutcome:
-    gate = _gate_script(repo_root, "scripts/check_template_provenance.py", "template_provenance")
-    if isinstance(gate, GateCheckOutcome):
-        return gate
-    root, script = gate
-    args = ["--root", str(root), "--format", "json", *([] if runtime else ["--no-runtime"])]
-    _extend_ref_args(args, refs_root, repo_map)
-    done = run_python_script(script, args, cwd=root, timeout_s=timeout_s)
-    try:
-        parsed = _document(_json_loads(done.stdout))
-        checked, viols = _as_int(parsed.get("checked", 0)), list(_wire_items(parsed.get("violations") or []))
-    except ValueError:
-        return GateCheckOutcome("template_provenance", False, "fail", (done.stderr or done.stdout).strip())
-    ok = done.returncode == 0 and not viols
-    return GateCheckOutcome("template_provenance", ok, "pass" if ok else "fail", f"0 violations ({checked} refs)" if ok else "; ".join(str(_document(v).get("reason")) for v in viols[:_PREVIEW_LINES]), (("checked", checked), ("violations", len(viols))))
 
 def run_tail_cluster_diagnosis(residuals: Sequence[_Document], *, repo_root: str | Path | None = None, threshold_pct: float = DEFAULT_HELDOUT_APE_THRESHOLD_PCT, lineage: Sequence[_Document] = (), engine_receipts: Sequence[_Document] = (), output_path: str | Path | None = None, timeout_s: int = DEFAULT_GATE_SUBPROCESS_TIMEOUT_S) -> PlainJsonValue:
     cand = resolve_repo_root(repo_root)
@@ -1213,7 +1313,12 @@ def finalize_stage4_certification(*, schema: str, target_kind: typing.Literal["s
         gates.append(GateCheckOutcome("capture_files_sha256", cap_ok, "pass" if cap_ok else "fail", cap_detail, (("verified_count", cap_cnt), ("required", bool(require_capture_files)))))
         if cap_bundle_sha:
             eff_artifacts["verified_captures_sha256"] = cap_bundle_sha
-    lean_rows = list(_wire_items(read_bounded_json(lean_bounds_json))) if isinstance(lean_bounds_json, (str, Path)) else list(lean_bounds_json or ())
+    if lean_bounds_json is None:
+        lean_rows: list[_DocumentValue] = []
+    elif isinstance(lean_bounds_json, Sequence) and not isinstance(lean_bounds_json, str):
+        lean_rows = list(lean_bounds_json)
+    else:
+        lean_rows = list(_wire_items(read_bounded_json(lean_bounds_json)))
     lean_records = [_document(row) for row in lean_rows]
     exp_timings = {str(r["case_id"]): (_as_int(r["predicted_ns"]), _as_int(r["measured_ns"]), r.get("measured_p99_ns"), r.get("program_dag_sha256")) for r in heldout}
     lean_ok, lean_checked, lean_viols = check_lean_non_inversion(lean_records, expected_case_timings=exp_timings)

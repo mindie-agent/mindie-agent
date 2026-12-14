@@ -19,6 +19,7 @@ from typing import Final
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
+from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
@@ -34,6 +35,7 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafStageSpec,
     MemoryFootprintDelta,
     PipeCapTerm,
+    PipeName,
     ResourceWorkTerms,
     SyncEdge,
 )
@@ -399,7 +401,7 @@ def _theoretical_bound(work: ResourceWorkTerms, hw: ResolvedHardwareEnv) -> Theo
         if work.fixpipe_bytes:
             compute = max(compute, work.fixpipe_bytes * 1e6 / arch.chip_pipe_rate("fixpipe"))
     read_us, write_us = work.hbm_read_bytes / (read * 1e3), work.hbm_write_bytes / (write * 1e3)
-    hbm = max(read_us + alpha * write_us, write_us + alpha * read_us)
+    hbm = hbm_service_time(read_us, write_us, alpha)
     return TheoreticalLowerBound(compute, hbm, 0.0, l_star_us=max(compute, hbm))
 
 
@@ -475,11 +477,12 @@ def _pipe_caps(work: ResourceWorkTerms, hw: ResolvedHardwareEnv) -> tuple[PipeCa
     arch = hw.microarch.value
     overlay = dict(hw.rate_overlay.value.rates) if hw.rate_overlay.present else {}
     available = dict(arch.pipe_rates_per_s)
-    caps = []
-    for pipe, amount in (
+    pipe_work: tuple[tuple[PipeName, float], ...] = (
         ("mte1", work.mte1_bytes), ("mte2_aic", work.mte2_aic_bytes), ("mte2_aiv", work.mte2_aiv_bytes),
         ("fixpipe", work.fixpipe_bytes), ("mte3", work.mte3_bytes),
-    ):
+    )
+    caps: list[PipeCapTerm] = []
+    for pipe, amount in pipe_work:
         if not amount or (pipe not in available and pipe not in {"mte1", "fixpipe"}):
             continue
         nominal = arch.chip_pipe_rate(pipe)

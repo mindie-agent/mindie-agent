@@ -21,21 +21,28 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import CANN_ARCH22_BINARY_SUPPORT
 from mindie_agent.sim.catalog.cache import index_row_bytes, packed_region_row_bytes
 from mindie_agent.sim.catalog.speculative_state import resolve_speculative_query_tokens
+from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.sparse_builders import strip_case as strip_case
+from mindie_agent.sim.schema.case import (
+    LayerIntEntry,
+    Software,
+    SparseKvOffloadBudgetSpec,
+    SparseKvOffloadOptions,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import project_json, wire_array, wire_integer, wire_number
+from mindie_agent.sim.schema.model_types import CachePageGroupSpec
 from mindie_agent.sim.schema.stack import StackValue
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec, WorkloadSpec
 
 
 class SparseOffloadConfig:
-    """Access model configuration for the sparse-offload frontend's current ABI."""
+    """Structured accessor over projected sparse KV offload budget payloads."""
 
     def __init__(self, source: StackValue | None) -> None:
         self._source = source if isinstance(source, Mapping) else {}
@@ -430,6 +437,81 @@ def sparse_kv_offload_memory_budget(
     }
 
 
+def _typed_offload_budget(budget: SparseOffloadBudget) -> SparseKvOffloadBudgetSpec:
+    """Project a computed ``SparseOffloadBudget`` onto the frozen typed schema contract."""
+    opts = budget["options"]
+    typed_opts = SparseKvOffloadOptions(
+        dram_size_per_dp_gb=Slot.of(float(opts["dram_size_per_dp_gb"])),
+        topk_buffer_size=Slot.of(int(opts["topk_buffer_size"])),
+        miss_rate=Slot.of(float(opts["miss_rate"])),
+        use_fused_copy_sfa=Slot.of(bool(opts["use_fused_copy_sfa"])),
+        use_fused_overlap=Slot.of(bool(opts["use_fused_overlap"])),
+        keep_device_kv_cache=Slot.of(bool(opts["keep_device_kv_cache"])),
+        store_index_k_on_host=Slot.of(bool(opts["store_index_k_on_host"])),
+        layerwise_kv_offload=Slot.of(bool(opts["layerwise_kv_offload"])),
+        num_shared_layers=Slot.of(int(opts["num_shared_layers"])),
+        soc_family=Slot.of(opts["soc_family"]) if opts["soc_family"] else EMPTY_SLOT,
+        page_size=Slot.of(int(opts["page_size"])),
+    )
+    prov_pairs: list[tuple[str, str]] = [
+        (key, value if isinstance(value, str) else str(value))
+        for key, value in sorted(budget["hardware_support"].items())
+        if value is not None and value is not JsonNull.NULL
+    ]
+    source = budget["source"]
+    prov_pairs.extend((
+        ("repository", source["repository"]),
+        ("version", source["version"]),
+        ("kernels", ",".join(source["kernels"])),
+        ("caller", source["caller"]),
+    ))
+    stage_bytes = budget["static_npu_bytes_per_stage_rank"]
+    return SparseKvOffloadBudgetSpec(
+        implementation=budget["implementation"],
+        options=Slot.of(typed_opts),
+        tp=budget["tp"],
+        tp_groups=budget["tp_groups"],
+        offload_layers=budget["offload_layers"],
+        offload_layers_by_stage=budget["offload_layers_by_stage"],
+        full_indexer_layers=budget["full_indexer_layers"],
+        shared_indexer_layers=budget["shared_indexer_layers"],
+        kv_row_bytes=budget["kv_row_bytes"],
+        index_row_bytes=budget["index_row_bytes"],
+        kv_row_bytes_by_layer=tuple(
+            LayerIntEntry(layer_index=idx, value=val)
+            for idx, val in sorted(budget["kv_row_bytes_by_layer"].items())
+        ),
+        index_row_bytes_by_layer=tuple(
+            LayerIntEntry(layer_index=idx, value=val)
+            for idx, val in sorted(budget["index_row_bytes_by_layer"].items())
+        ),
+        block_size=budget["block_size"],
+        topk_buffer_size=budget["topk_buffer_size"],
+        copy_sfa_pool_capacity=budget["copy_sfa_pool_capacity"],
+        topk_buffer_rows=budget["topk_buffer_rows"],
+        topk_buffer_width=budget["topk_buffer_width"],
+        topk_buffer_bytes_per_layer=budget["topk_buffer_bytes_per_layer"],
+        lru_table_bytes_per_layer=budget["lru_table_bytes_per_layer"],
+        slot_map_bytes_per_layer=budget["slot_map_bytes_per_layer"],
+        static_npu_bytes_per_offload_layer=budget["static_npu_bytes_per_offload_layer"],
+        static_npu_bytes_per_stage_rank=Slot.of(stage_bytes) if stage_bytes else EMPTY_SLOT,
+        dram_pool_bytes_per_dp=budget["dram_pool_bytes_per_dp"],
+        dram_alignment_reserve_bytes=budget["dram_alignment_reserve_bytes"],
+        usable_dram_bytes_per_dp=budget["usable_dram_bytes_per_dp"],
+        usable_dram_bytes_per_layer=budget["usable_dram_bytes_per_layer"],
+        dram_block_bytes=budget["dram_block_bytes"],
+        dram_limit_blocks=budget["dram_limit_blocks"],
+        dram_max_tokens_per_dp=budget["dram_max_tokens_per_dp"],
+        workload_limit_blocks=budget["workload_limit_blocks"],
+        active_npu_kv_layers=budget["active_npu_kv_layers"],
+        h2d_effective_bw_gbps=budget["h2d_effective_bw_gbps"],
+        d2h_effective_bw_gbps=budget["d2h_effective_bw_gbps"],
+        h2d_alpha_us=float(budget["h2d_alpha_us"]) if budget["h2d_alpha_us"] is not None else 0.0,
+        d2h_alpha_us=float(budget["d2h_alpha_us"]) if budget["d2h_alpha_us"] is not None else 0.0,
+        provenance=OpaqueProvenance.from_pairs(prov_pairs),
+    )
+
+
 def prepare_case(
     model: ModelSpec, runtime: Software, machine: Hardware | None, workload: WorkloadSpec | None, binding: _SparseOffloadSelection,
     *, shipping_available: Callable[[str, str], bool] | None = None,
@@ -449,9 +531,18 @@ def prepare_case(
     # - When layerwise_kv_offload=True (Prefill layerwise offload), only
     #   active_npu_kv_layers retain NPU HBM mla_kv residency simultaneously.
     memory_cfg = dict(runtime.memory)
-    runtime_meta = {key: value for key, value in runtime.metadata}
-    base_groups = runtime_meta.get("sparse_kv_offload_base_page_groups", memory_cfg.get("cache_page_groups", []))
-    existing_groups = list(wire_array(base_groups, "sparse_kv_offload_invalid_page_groups"))
+    base_slot = runtime.execution_overrides.sparse_kv_offload_base_page_groups
+    if base_slot.present:
+        base_group_specs = base_slot.value
+        existing_groups: list[JsonValue] = [spec.to_wire_dict() for spec in base_group_specs]
+    else:
+        raw_base = memory_cfg.get("cache_page_groups", [])
+        existing_groups = list(wire_array(raw_base, "sparse_kv_offload_invalid_page_groups"))
+        base_group_specs = tuple(
+            CachePageGroupSpec.from_mapping(item)
+            for item in existing_groups
+            if isinstance(item, Mapping)
+        )
     row_by_layer: Mapping[int, int] = budget.get("kv_row_bytes_by_layer") or {}
     num_shared = max(0, int(opts["num_shared_layers"]))
     if not opts["keep_device_kv_cache"] and not opts["layerwise_kv_offload"]:
@@ -485,16 +576,21 @@ def prepare_case(
         })
     memory_cfg["cache_page_groups"] = existing_groups
 
-    budget_wire = project_json(budget)
-    model_meta = {key: value for key, value in model.metadata}
-    model_meta["sparse_kv_offload"] = budget_wire
-    runtime_meta.update(
-        sparse_kv_offload=budget_wire,
-        sparse_kv_offload_base_page_groups=project_json(base_groups),
+    typed_budget = _typed_offload_budget(budget)
+    updated_cache_policy = replace(
+        model.cache_policy,
+        sparse_kv_offload=True,
+        sparse_kv_offload_base_page_groups=Slot.of(base_group_specs),
+    )
+    updated_exec = replace(
+        runtime.execution_overrides,
+        sparse_kv_offload=True,
+        sparse_kv_offload_budget=Slot.of(typed_budget),
+        sparse_kv_offload_base_page_groups=Slot.of(base_group_specs),
     )
     return (
-        replace(model, metadata=tuple(sorted(model_meta.items()))),
-        replace(runtime, memory=memory_cfg, metadata=tuple(sorted(runtime_meta.items()))),
+        replace(model, cache_policy=updated_cache_policy),
+        replace(runtime, memory=memory_cfg, execution_overrides=updated_exec),
     )
 
 

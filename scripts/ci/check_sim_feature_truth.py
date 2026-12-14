@@ -41,8 +41,9 @@ RULES = {
     "F10": "100PCT_RECEIPT_REPORT_BIJECTION",
     "F11": "100PCT_FAIL_CLOSED_MUTEX_AND_PURE_REGRESSIONS",
 }
-HUB_PROBES = {"hub/spine.py", "hub/lowering.py", "hub/evaluator.py"}
+HUB_PROBES = {"hub/spine.py", "hub/evaluator.py"}
 PROBE_PREFIXES = (
+    "hub/lowering/",
     "prediction/transforms", "prediction/spine", "prediction/rewrite", "prediction/fusion",
     "prediction/sharding", "prediction/frontend", "rewrite/", "optimization/", "sweep/",
 )
@@ -52,7 +53,7 @@ LOSSY_NAMES = {"_COMPOSE_PASSTHROUGH_KEYS", "_COMPOSE_FORWARD_KEYS"}
 DEAD_SCRIPT_KEYS = {"script_additional_config", "script_compilation_config"}
 DATA_NAMESPACES = {"profiles", "primitives", "abi", "model_configs", "checkpoints", "stacks"}
 BLACKBOX_KEYS = {"speedup_factor", "fusion_discount", "op_latency_lut", "attainment_ratios_vs_ascendc_l0"}
-CONSUMERS = ("hub/graph_rewrite.py", "hub/abi_resolver.py", "prediction/frontend", "prediction/sharding")
+CONSUMERS = ("hub/graph_rewrite.py", "hub/abi_resolver.py", "hub/abi/", "prediction/frontend", "prediction/sharding")
 TRACKS = {"eager", "shipping", "proposed", "target"}
 ROLES = {"colocated", "pd_prefill", "pd_decode"}
 MUTEX_IDS = {f"MX-{number:02d}" for number in range(1, 16)}
@@ -346,7 +347,7 @@ def annotation_names(node: ast.AST) -> set[str]:
 def feature_readers(trees: Mapping[str, ast.Module]) -> set[str]:
     return {
         name for path, tree in trees.items()
-        if not path.startswith(("schema/", "ir/", "compose/")) and path != "rewrite/_stack.py"
+        if not path.startswith(("schema/", "ir/", "compose/"))
         for node in ast.walk(tree)
         for name in (
             node.attr if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) else "",

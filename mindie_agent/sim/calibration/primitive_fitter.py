@@ -26,7 +26,6 @@ from mindie_agent.contracts.calibration_custody import (
     CalibrationBundleCustody,
     assert_no_blackbox_luts,
     canonical_bundle_sha256,
-    check_driver_quarantine,
     verify_calibration_bundle,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -426,8 +425,26 @@ def _merge_packaged_prior(cells: Mapping[str, JsonObject], baseline: PrimitiveTa
 
         current_modes = _section(current, "modes")
         conflicted_modes = {label.partition(".")[0] for label in diagnostics}
+        prior_cell = baseline.cell(key)
         for mode, prior_mode in _section(original, "modes").items():
             current_mode = current_modes.get(mode, {})
+            if prior_cell.execution_metrics and isinstance(prior_mode, dict):
+                # Execution bands inherit the source cell's status and evidence.
+                # A donor launch sample must not relabel a packaged point observation.
+                bands = _section(prior_mode, "metrics")
+                status = prior_cell.mode_status(Slot.of(mode))
+                if (not bands or status == "unsupported" or mode in conflicted_modes or current_mode
+                        or diagnostics.keys() & bands.keys()):
+                    continue
+                if status != "calibrated" and not all(
+                    isinstance(band, dict) and "observation_id" in band for band in bands.values()
+                ):
+                    continue
+                # Resolve the source cell's inherited attributes before transplanting the mode.
+                current_modes[mode] = {"evidence_id": prior_cell.evidence_id, **prior_mode, "status": status}
+                prior_bands.extend(f"{key}.{mode}.{metric}" for metric in bands)
+                used_prior = True
+                continue
             if (
                 mode not in conflicted_modes and isinstance(prior_mode, dict)
                 and not diagnostics.keys() & prior_mode.keys() and prior_mode.get("status") == "calibrated"
@@ -458,7 +475,6 @@ def fit_primitives(captures: tuple[FitCapture, ...], *, campaign_id: str = "offl
     if type(env.calibration_clock_mhz) is not int or env.calibration_clock_mhz <= 0:
         raise ValueError("primitive_fit_clock_mhz_invalid")
     hardware = resolve_hardware_env(env.sku, mode="disabled")
-    check_driver_quarantine(hardware.soc_arch, env.driver_version)
     if env.sku != hardware.canonical_sku:
         raise ValueError("primitive_fit_requires_canonical_sku")
     spec = sealer.load_sku_hardware_spec(env.sku)

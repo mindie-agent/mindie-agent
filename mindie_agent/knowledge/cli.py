@@ -50,6 +50,7 @@ from mindie_agent.core.outcome import (
     SubmissionState,
 )
 from mindie_agent.core.result import InputRepairHint, ToolResult
+from mindie_agent.knowledge.api import MAX_EXPLAIN_TOKEN_BUDGET, MAX_QUERY_TOKEN_BUDGET
 
 __all__ = (
     "build_parser",
@@ -247,6 +248,12 @@ def _cmd_distill(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser
     payload = load_distill_payload(input_src) if input_src else None
     if payload is not None and args.update:
         payload["update_ref"] = args.update
+    if payload is not None and args.force_new:
+        payload["force_new"] = True
+    if (args.update or (payload and payload.get("update_ref"))) and (
+        args.force_new or (payload and payload.get("force_new"))
+    ):
+        raise ValueError("Choose either --update or --force-new.")
     existing_units = None
     if args.update or (payload is not None and payload.get("update_ref")):
         snapshot = SnapshotManager(kb_root=args.kb_root).current()
@@ -334,6 +341,8 @@ def _cmd_distill(args: argparse.Namespace, _leaf_parser: argparse.ArgumentParser
             as_json=as_json,
         )
     remediation = None
+    if receipt.action == "duplicate_detected":
+        remediation = "Use --update with the current ref to revise this unit or --force-new to keep both."
     if receipt.reason in (
         "value_gate_rejected:l1_forbids_evidence_strength:single_observation",
         "value_gate_rejected:trivial_unreproduced_observation",
@@ -697,7 +706,10 @@ def build_parser() -> AgentArgumentParser:
         help="Return lightweight navigation cards only (disable adaptive inline expansion).",
     )
     p_q.add_argument("--known-ref", dest="known_refs", action="append", default=None, help="Known ref[@rev] to deduplicate.")
-    p_q.add_argument("--token-budget", type=int, default=None)
+    p_q.add_argument(
+        "--token-budget", type=int, default=None,
+        help=f"Estimated output tokens (1..{MAX_QUERY_TOKEN_BUDGET}, default 8000).",
+    )
     p_q.add_argument("--feeds-root", type=Path, default=None)
     p_q.add_argument("--local-root", type=Path, default=None)
     _add_common_kb_flags(p_q)
@@ -710,7 +722,10 @@ def build_parser() -> AgentArgumentParser:
     p_e.add_argument("--conditions", default=None, help="JSON object of observed conditions.")
     p_e.add_argument("--intent", choices=("apply", "reference"), default="apply")
     p_e.add_argument("--known-ref", dest="known_refs", action="append", default=None)
-    p_e.add_argument("--token-budget", type=int, default=None)
+    p_e.add_argument(
+        "--token-budget", type=int, default=None,
+        help=f"Estimated output tokens (1..{MAX_EXPLAIN_TOKEN_BUDGET}, default 16000).",
+    )
     p_e.add_argument("--feeds-root", type=Path, default=None)
     p_e.add_argument("--local-root", type=Path, default=None)
     _add_common_kb_flags(p_e)

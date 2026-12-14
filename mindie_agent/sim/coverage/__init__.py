@@ -21,14 +21,13 @@ import csv
 import json
 import os
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
-from functools import cmp_to_key
+from collections.abc import Iterable, Mapping
 from hashlib import sha256
-from operator import lt
 from pathlib import Path
 from typing import Protocol, TypedDict
 
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue
+from mindie_agent.sim.schema.json_wire import JsonValue
+from mindie_agent.sim.schema.model_types import ModelCoverageReport
 
 from .inventory import (
     INVENTORY_SCHEMA,
@@ -78,23 +77,17 @@ COMPARISON_COVERAGE_SCHEMA = "mindie-sim.comparison-coverage/1"
 
 class _CoverageModel(Protocol):
     @property
-    def metadata(self) -> Iterable[tuple[str, JsonValue | Sequence[JsonValue]]]: ...
+    def coverage(self) -> ModelCoverageReport: ...
 
 
 class _ModelCoverage(TypedDict):
-    model_coverage: JsonValue | Sequence[JsonValue]
+    model_coverage: str
     unmodeled_features: list[JsonValue]
     degraded_submodules: list[JsonValue]
     prediction_scope: str
 
 
-def _feature_names(value: JsonValue | Sequence[JsonValue]) -> list[JsonValue]:
-    if not isinstance(value, (Sequence, Mapping)):
-        raise TypeError(f"'{type(value).__name__}' object is not iterable")
-    return list(value)
-
-
-def _prediction_scope(coverage: JsonValue | Sequence[JsonValue]) -> str:
+def _prediction_scope(coverage: str) -> str:
     if coverage == "complete":
         return "declared_model_structure"
     if coverage == "partial":
@@ -103,42 +96,23 @@ def _prediction_scope(coverage: JsonValue | Sequence[JsonValue]) -> str:
 
 
 def model_coverage(model: _CoverageModel) -> _ModelCoverage:
-    coverage: JsonValue | Sequence[JsonValue] = "unknown"
-    raw_features: JsonValue | Sequence[JsonValue] = ()
-    raw_submodules: JsonValue | Sequence[JsonValue] = ()
-    for key, value in model.metadata:
-        if key == "model_coverage":
-            coverage = value
-        elif key == "unmodeled_features":
-            raw_features = value
-        elif key == "degraded_submodules":
-            raw_submodules = value
+    report = model.coverage
+    coverage = report.status
     return {
         "model_coverage": coverage,
-        "unmodeled_features": _feature_names(raw_features),
-        "degraded_submodules": _feature_names(raw_submodules),
+        "unmodeled_features": list(report.unmodeled_features),
+        "degraded_submodules": list(report.degraded_submodules),
         "prediction_scope": _prediction_scope(coverage),
     }
 
 
-def _compare_features(left: JsonNull | str | int | float, right: JsonNull | str | int | float) -> int:
-    if isinstance(left, JsonNull) or isinstance(right, JsonNull):
-        raise TypeError(f"'<' not supported between instances of '{type(left).__name__}' and '{type(right).__name__}'")
-    less: bool = lt(left, right)
-    if less:
-        return -1
-    greater: bool = lt(right, left)
-    return 1 if greater else 0
-
-
 def _combined_features(values: Iterable[JsonValue]) -> list[JsonValue]:
-    unique: set[JsonNull | str | int | float] = set()
+    unique: set[str] = set()
     for value in values:
-        if isinstance(value, (list, dict)):
-            raise TypeError(f"unhashable type: '{type(value).__name__}'")
+        if not isinstance(value, str):
+            raise TypeError(f"expected coverage feature label string, got '{type(value).__name__}'")
         unique.add(value)
-    ordered = sorted(unique, key=cmp_to_key(_compare_features))
-    return list(ordered)
+    return list(sorted(unique))
 
 
 def combine_coverage(models: Iterable[_CoverageModel]) -> _ModelCoverage:

@@ -20,6 +20,6 @@
 """
 from __future__ import annotations
 
-from . import context_parallel, ffn_rules, local_tp, routing, sequence_parallel
+from . import context_parallel, local_tp, routing, sequence_parallel
 
-__all__ = ["context_parallel", "ffn_rules", "local_tp", "routing", "sequence_parallel"]
+__all__ = ["context_parallel", "local_tp", "routing", "sequence_parallel"]

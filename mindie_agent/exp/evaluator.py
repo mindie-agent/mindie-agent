@@ -63,6 +63,7 @@ __all__ = (
     "parse_compare_trials",
     "parse_pr_ab_trials",
     "recommended_gate_from_sim",
+    "required_pair_count",
     "walk",
 )
 
@@ -212,9 +213,25 @@ def _required_number(value: object, name: str) -> float:
     return number
 
 
+_GUARD_FIELDS = frozenset({
+    "regressed", "passed", "ok", "status", "speedup_ratio", "ratio", "regression_pct",
+    "baseline", "candidate", "baseline_metric", "candidate_metric", "direction",
+})
+_GUARD_METADATA = frozenset({"name", "rounds", "round_count", "paired_rounds"})
+
+
 def _decode_guard(name: str, raw: object) -> _GuardObservation:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("guard name must be a nonempty string")
     if not isinstance(raw, Mapping):
         return _GuardObservation(name, _required_number(raw, name), None)
+    if "name" in raw and (not isinstance(raw["name"], str) or not raw["name"].strip()):
+        raise ValueError("guard name must be a nonempty string")
+    # A summary flag must not silently swallow named workloads or a second metric.
+    if raw.keys() - _GUARD_FIELDS - _GUARD_METADATA or any(
+        arm in raw and f"{arm}_metric" in raw for arm in ("baseline", "candidate")
+    ):
+        raise ValueError(f"{name} requires one unambiguous guard observation")
     flag_keys = raw.keys() & {"passed", "ok", "regressed"}
     for key in flag_keys:
         if type(raw[key]) is not bool:
@@ -267,9 +284,7 @@ def guard_regression(
     if guard_workloads is None:
         return False, ()
     if isinstance(guard_workloads, Mapping):
-        fields = {"regressed", "passed", "ok", "status", "speedup_ratio", "ratio", "regression_pct",
-                  "baseline", "candidate", "baseline_metric", "candidate_metric", "direction"}
-        if guard_workloads.keys() & fields:
+        if guard_workloads.keys() & _GUARD_FIELDS:
             entries = [(guard_workloads.get("name", "guard"), guard_workloads)]
         else:
             entries = list(guard_workloads.items())
@@ -329,6 +344,26 @@ class _PairedStatistics:
     blocks: tuple[tuple[str, float], ...]
     order_effects: tuple[tuple[str, float], ...]
     problems: tuple[str, ...]
+
+
+def _unpaired_observation(trial: TrialMeasurement) -> bool:
+    """A one-sided observation carries no second execution to include in a pair."""
+    if trial.thermal_throttled or trial.baseline_status != "unpaired" or trial.candidate_status != "unpaired":
+        return False
+    if trial.candidate_metric is None:
+        metric = _finite_float_or_none(trial.baseline_metric)
+        missing_run, missing_hash = trial.candidate_run_id, trial.candidate_evidence_sha256
+    elif trial.baseline_metric is None:
+        metric = _finite_float_or_none(trial.candidate_metric)
+        missing_run, missing_hash = trial.baseline_run_id, trial.baseline_evidence_sha256
+    else:
+        return False
+    return metric is not None and metric > 0 and not missing_run and not missing_hash
+
+
+def required_pair_count(trials: Sequence[TrialMeasurement]) -> int:
+    """Only explicit, valid one-sided observations may be omitted from pairing."""
+    return sum(not _unpaired_observation(row) for row in trials)
 
 
 def _qualification_problem(
@@ -495,7 +530,10 @@ def evaluate_ab_gate(
     if ci_lower is None:
         problems.append(f"insufficient_independent_blocks:{len(ratios)}<5")
     paired = "unbalanced_ab_ba_order:expected_both_AB_and_BA" not in problems
-    stats_ok = len(stats.pairs) >= min_paired_rounds and ci_lower is not None
+    # A declared one-sided row remains visible in the ledger and contributes no
+    # pair. Reject damaged pairs even when the remaining subset looks sufficient.
+    expected_pairs = required_pair_count(trials)
+    stats_ok = len(stats.pairs) == expected_pairs and len(stats.pairs) >= min_paired_rounds and ci_lower is not None
     order_effects = dict(stats.order_effects)
     if paired and max(order_effects.values()) / min(order_effects.values()) > 1 + 2 * noise_margin:
         problems.append("material_ab_ba_order_effect")
@@ -1000,7 +1038,18 @@ def _coerce_trial_entry(raw: Mapping[str, Any], default_index: int) -> TrialMeas
         or (isinstance(pair_status, str) and pair_status.startswith("excluded_"))
     )
     default_status = "completed" if pair_status == "paired" else "unknown"
-    if pair_invalid:
+    base_status: RunStatus | Literal["unpaired"]
+    cand_status: RunStatus | Literal["unpaired"]
+    # The profiler uses a pair status. Serialized TrialMeasurement rows instead
+    # carry both arm statuses. A conflicting declaration must never excuse a pair.
+    explicit_arms = raw.keys() & {"baseline_status", "candidate_status"}
+    unpaired = (
+        pair_status == "unpaired" and not explicit_arms
+        or pair_status is None and raw.get("baseline_status") == raw.get("candidate_status") == "unpaired"
+    )
+    if unpaired and outputs_ok is not False:
+        base_status = cand_status = "unpaired"
+    elif pair_invalid:
         base_status = cand_status = "measurement_invalid"
     else:
         if pair_status not in (None, "paired", "completed", "compared", "ok", "comparable", "succeeded"):
@@ -1008,7 +1057,11 @@ def _coerce_trial_entry(raw: Mapping[str, Any], default_index: int) -> TrialMeas
         base_status = parse_run_status(raw.get("baseline_status", default_status), "baseline_status")
         cand_status = parse_run_status(raw.get("candidate_status", default_status), "candidate_status")
 
-    def metric(value: object, name: str) -> float | None:
+    def metric(name: str, *aliases: str) -> float | None:
+        keys = raw.keys() & set(aliases)
+        if len(keys) > 1:
+            raise ValueError(f"ambiguous {name}: {', '.join(sorted(keys))}")
+        value = raw[next(iter(keys))] if keys else None
         if value is None:
             return None
         number = _finite_float_or_none(value)
@@ -1033,12 +1086,8 @@ def _coerce_trial_entry(raw: Mapping[str, Any], default_index: int) -> TrialMeas
     return TrialMeasurement(
         round_index=round_index,
         order=cast(Literal["AB", "BA"], order),
-        baseline_metric=metric(
-            raw.get("baseline_metric", raw.get("baseline", raw.get("base_ms"))), "baseline metric"
-        ),
-        candidate_metric=metric(
-            raw.get("candidate_metric", raw.get("candidate", raw.get("pr_ms"))), "candidate metric"
-        ),
+        baseline_metric=metric("baseline metric", "baseline_metric", "baseline", "base_ms"),
+        candidate_metric=metric("candidate metric", "candidate_metric", "candidate", "pr_ms"),
         baseline_status=base_status,
         candidate_status=cand_status,
         evidence_sha256=str(raw.get("evidence_sha256", "")),

@@ -157,17 +157,20 @@ def test_a5_mxfp_swiglu_group_quant_routed_and_shared_with_hbm_conservation() ->
         shared_sgq = [k for k in sgq if k.occurrence_key[-1].endswith(".shared.down.quantize")]
         assert len(routed_sgq) == _LAYERS
         assert len(shared_sgq) == _LAYERS
+        evaluated_by_key = {row.occurrence_key: row for row in receipt.kernels}
         for k in sgq:
             assert k.abi_binding.abi_id == "SwigluGroupQuant"
             assert k.abi_binding.aclnn_symbol == "_C_ascend.npu_swiglu_group_quant"
             assert k.semantics.present and isinstance(k.semantics.value, VectorSemantics)
-            assert k.declared_work.hbm_read_bytes > 0
-            assert k.declared_work.hbm_write_bytes > 0
+            prog = spine.lower_kernel(k, plan.hardware_env).source
+            assert prog.total_work.hbm_read_bytes > 0
+            assert prog.total_work.hbm_write_bytes > 0
+            assert evaluated_by_key[k.occurrence_key].hbm_write_bytes > 0
         # MXFP4 grouped gate-up + SwigluGroupQuant stay separate kernels with real HBM traffic.
         routed_gate = [k for op_id, k in kernels.items() if op_id.endswith(".expert_up")]
         assert len(routed_gate) == _LAYERS
         for gate in routed_gate:
-            assert gate.declared_work.hbm_write_bytes > 0
+            assert spine.lower_kernel(gate, plan.hardware_env).source.total_work.hbm_write_bytes > 0
         sgq_ids = {k.occurrence_key[-1] for k in sgq}
         sgq_violations = [
             v for v in receipt.subgraph_conservation.value.violations if v.source_id in sgq_ids
@@ -208,8 +211,9 @@ def test_a5_opaque_dsa_v41_attention_skips_rmsnorm_mx_quant_preserving_glm53() -
         if "RmsNormDynamicMxQuant" in k.abi_binding.device_kernel_expansion
     }
     assert {
-        "s0.l0.gate_up.quantize", "s0.l1.gate_up.quantize", "s0.l2.gate_up.quantize", "s0.l3.q_b.quantize",
+        "s0.l0.gate_up.quantize", "s0.l1.gate_up.quantize", "s0.l2.gate_up.quantize",
     } <= glm_rmx
+    assert "DynamicMxQuant" in glm_kernels["s0.l3.q_b.quantize"].abi_binding.device_kernel_expansion
     assert "GroupedMatmulSwigluQuantV2" in glm_kernels["s0.l3.expert_down.quantize"].abi_binding.device_kernel_expansion
     assert not any("SwigluGroupQuant" in k.abi_binding.device_kernel_expansion for k in glm_kernels.values())
 

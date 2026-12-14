@@ -8,7 +8,7 @@ tier: L3
 category: workflow
 evidence_strength: reproduced_empirical
 status: active
-revision: 1
+revision: 2
 conditions:
   accelerator: ascend
   compiler_backend: npugraph_ex
@@ -37,6 +37,8 @@ provenance:
   source_ref: cannbot-skills:graph/npugraph-ex-dead-code
   source_locator: https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/graph/npugraph-ex-tensor-move/SKILL.md
   evidence_refs:
+  - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/gemma3.py#L152-L163
+  - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/rotary_embedding/__init__.py#L74-L85
   - https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/graph/npugraph-ex-dead-code/SKILL.md
   - https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/graph/npugraph-ex-tensor-move/SKILL.md
   - https://gitcode.com/cann/cannbot-skills/blob/f305e200aa4b1e1fed73cd21ff1f083b8df25a1e/graph/npugraph-ex-View2Out/SKILL.md
@@ -77,8 +79,8 @@ torch_npu.npu_scatter_pa_kv_cache(key, value, key_cache, value_cache, slot_mappi
 ### Step 3: Optimize RoPE `cos`/`sin` Cache Indexing
 **Anti-Pattern**: Slicing and expanding `[1, max_seq, 1, head_dim]` `cos`/`sin` tables with multi-axis fancy indexing (`cos[:, position_ids, :, :]`), which emits non-contiguous `ViewCopy` + `BroadcastTo` kernels every layer.
 **Remediation**:
-- Pre-flatten `cos_sin_cache` to 2D `[max_seq_len, head_dim]` at model init.
-- Index once at the model top-level before the decoder layer loop using `torch.index_select(cos_cache, 0, position_ids.view(-1))` (or pass `cos`, `sin` directly into `torch_npu.npu_rotary_mul` / `npu_apply_rotary_pos_emb`), sharing the gathered tensor across all $L$ decoder layers.
+- Group layers by effective rotary parameters, position IDs, dtype and layout. In vLLM 0.32.0, Gemma3 reads `rope_parameters[layer_type]`. Sliding and full attention can require different tables even at the same tensor shape.
+- Within a group with identical tables and indices, gather once per forward using `torch.index_select(cos_cache, 0, position_ids.view(-1))` on a compatible 2D cache. Repeat for sine. Compare per-layer outputs before and after hoisting. Refresh results whenever positions change.
 
 ### Step 4: Verify Dead Code Elimination (`_prune_dead_code_before` & `_dead_code_elimination_pass`)
 - `_prune_dead_code_before` strips unused `getitem` outputs from multi-output operators (e.g., unused attention softmax LSE or dropout masks) before reinplace analysis so phantom users(`len(node.users) > 1`) do not falsely block `can_inplace()`.

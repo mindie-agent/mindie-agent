@@ -49,11 +49,14 @@ def placement_target(
     host: str, *, force_local: bool, tier: Literal["T0", "T1", "T2", "T3"]
 ) -> IntegrationTarget:
     from mindie_agent.core.cli_kit import InputPayloadError
+    from mindie_agent.core.task_target import resolve_task_target
 
     if not host.strip() or (force_local and host not in {"auto", "local"}):
         raise InputPayloadError(
             "Pass one nonempty placement target or --force-local", error_code="INVALID_ARGUMENTS"
         )
+    if tier != "T0":
+        host = resolve_task_target(host, force_local=force_local) or host
     return IntegrationTarget(host="local" if force_local else host.strip(), tier=tier)
 
 

@@ -224,11 +224,11 @@ def test_optimize_publishes_the_same_canonical_incumbent(case: Case, tmp_path, c
     path = tmp_path / "case.json"
     path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
     assert main(["sim", "optimize", str(path), *_PROBE_FLAGS, "--phase", "decode", "--tokens", "1",
-                 "--context", str(PROMPT_TOKENS), "--max-trials", "0", "--force-local"]) == 0
+                 "--context", str(PROMPT_TOKENS), "--max-trials", "1", "--force-local"]) == 0
     envelope = json.loads(capsys.readouterr().out)
     request = StepRequest("decode", 1, PROMPT_TOKENS, scope="model", admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
-    result = envelope
-    assert result["mainline_eval"]["graph_id"] == receipt.physical_plan_sha256
-    assert result["dual_track_bounds"]["t_sim_ns"] == receipt.summary.step_span_ns
+    assert envelope["schema"] == "mindie-sim.modeling/1"
+    assert envelope["physical_plan_sha256"] == receipt.physical_plan_sha256
+    assert envelope["t_sim_ns"] == receipt.summary.step_span_ns

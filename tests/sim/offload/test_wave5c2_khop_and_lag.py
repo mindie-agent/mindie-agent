@@ -33,6 +33,7 @@ from mindie_agent.sim.ir.leaf_program import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier, OneHopDirectDma
 from mindie_agent.sim.prediction.collectives.ports import RootComplexKey
+from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.offload import (
     OffloadPolicy,
     StateAccess,
@@ -56,7 +57,6 @@ from mindie_agent.sim.prediction.runtime.engine_types import Resource
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import IterationWork
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 pytestmark = pytest.mark.tier0
@@ -89,7 +89,7 @@ def _policy(**options):
 
 
 def _work():
-    return IterationWork(
+    return LogicalIterationWork(
         (), IterationPlan((RequestView("req", 1, 8, True, "decode"),)), 1, 1, 1, EMPTY_SLOT, "decode", "test",
     )
 
@@ -239,7 +239,9 @@ def test_slotted_registry_gc_and_explicit_release(moe_case):
     del slotted
     gc.collect()
     assert not execution._offload_access_batches
-    work = _work()
+    work = LogicalIterationWork(
+        (), IterationPlan((RequestView("req", 1, 8, True, "decode"),)), 1, 1, 1, EMPTY_SLOT, "decode", "test",
+    )
     _access_registry(execution, work)["probe"] = ()
     assert _access_registry(execution, work) == {"probe": ()}
     assert release_offload_access(execution, work) == 1
@@ -353,3 +355,133 @@ def test_lag_two_preserves_old_seed_through_short_first_window():
     second = kernel.start_window(engine, "lag2", ready, iterations=1, start_iteration=1, seeds=first.carry_out)
     engine.advance()
     assert (first.complete.time, second.complete.time) == (3, 6)
+
+
+def test_b4_offload_pure_logical_nodes_and_work(moe_case) -> None:
+    """Offload accesses, expert, and KV modules run natively on LogicalOpNode / LogicalIterationWork."""
+    from mindie_agent.sim.ir.bindings import DTypeCode, ResourceKey
+    from mindie_agent.sim.ir.leaf_specs import CausalConvParams, RecurrentKernelSpec
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration
+    from mindie_agent.sim.ir.op_domain_contracts import MemoryAccessDeclaration
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpFusionContract,
+        OpLoweringContract,
+        OpMemoryContract,
+        OpMoeContract,
+    )
+    from mindie_agent.sim.ir.op_extended_contracts import (
+        KernelExecutionDeclarations,
+        MatrixExecutionDeclaration,
+    )
+    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
+    from mindie_agent.sim.prediction.offload.accesses import (
+        _accesses_from_ops,
+        _declared_memory_accesses,
+    )
+    from mindie_agent.sim.prediction.offload.expert import (
+        _resolve_active_experts_from_op,
+        is_routed_expert_entry_op,
+    )
+    from mindie_agent.sim.prediction.offload.kv import (
+        _writer_occurrences,
+        is_kv_or_state_entry_op,
+        schedule_kv_iteration_offload,
+    )
+
+    routed_node = LogicalOpNode(
+        "moe_gemm_0", "grouped_gemm", 0, "decode", (), (), (), (), "moe_ffn",
+        execution=OpExecutionContract(
+            moe=OpMoeContract(expected_active_experts=Slot.of(8.0)),
+            matrix=Slot.of(MatrixExecutionDeclaration(quant_category=Slot.of(ResourceKey("routed_expert")))),
+        ),
+    )
+    dense_node = LogicalOpNode("dense_0", "matmul", 0, "decode", (), (), (), (), "matmul")
+    assert is_routed_expert_entry_op(routed_node)
+    assert not is_routed_expert_entry_op(dense_node)
+    assert _resolve_active_experts_from_op(routed_node) == 8.0
+
+    execution = _execution(moe_case, _policy(expert_ddr_ratio=0.1))
+    ready = execution.engine.submit("ready")
+    done = schedule_expert_layer_offload(execution, "expert_ssa", 0, 0, 0, 1, ready, op=routed_node)
+    execution.engine.advance()
+    assert done is not None and done.done
+
+    kv_node = LogicalOpNode(
+        "kv_store_0", "cache_store", 0, "decode", (),
+        (TensorSpec("kv_out", (1, 16, 128), DTypeCode.BF16, 4096),),
+        (), (), "cache",
+        execution=OpExecutionContract(
+            memory=OpMemoryContract(memory_accesses=(MemoryAccessDeclaration("kv_cache", "write", 4096.0),)),
+            lowering=OpLoweringContract(resource_work=Slot.of(ResourceWorkTerms(mte3_bytes=4096.0))),
+        ),
+        requests=("req-0",),
+    )
+    conv_node = LogicalOpNode(
+        "conv_0", "recurrent", 0, "decode", (), (), (), (), "linear_attention",
+        execution=OpExecutionContract(
+            kernels=Slot.of(KernelExecutionDeclarations(
+                recurrent=Slot.of(RecurrentKernelSpec(
+                    variant="causal_conv_update",
+                    causal_conv=Slot.of(CausalConvParams(channels=128, kernel_width=4)),
+                )),
+            )),
+        ),
+    )
+    fused_conv_node = LogicalOpNode(
+        "fused_conv_0", "vector", 0, "decode", (), (), (), (), "linear_attention",
+        execution=OpExecutionContract(fusion=OpFusionContract(fusion_role=Slot.of("causal_conv1d"))),
+    )
+    draft_kv_node = replace(kv_node, op_id="draft_kv", capture=Slot.of(PhysicalCaptureDeclaration(producer_scope="draft")))
+
+    assert is_kv_or_state_entry_op(kv_node)
+    assert is_kv_or_state_entry_op(conv_node)
+    assert is_kv_or_state_entry_op(fused_conv_node)
+    assert not is_kv_or_state_entry_op(draft_kv_node)
+    assert len(_writer_occurrences((kv_node, conv_node, draft_kv_node))) == 2
+
+    plan = IterationPlan((RequestView("req-0", 1, 16, True, "decode"),), 0, "decode")
+    logical_work = LogicalIterationWork((kv_node,), plan, 1, 1, 1, EMPTY_SLOT, "decode", "none")
+    accesses = _accesses_from_ops(logical_work)
+    assert accesses and accesses[0].bytes == 4096.0 and accesses[0].producer == "kv_store_0"
+    assert _declared_memory_accesses(logical_work, kv_node) == accesses
+
+    kv_exec = _execution(moe_case, _policy(kvc_ddr_ratio=1.0))
+    kv_ready = kv_exec.engine.submit("kv_ready")
+    events = schedule_kv_iteration_offload(
+        kv_exec, "iter0", 0, _work(), kv_ready, (kv_node,), {"kv_store_0": kv_ready},
+    )
+    kv_exec.engine.advance()
+    assert isinstance(events, tuple)
+
+
+def test_b4_offload_ast_core_retired_legacy_fields() -> None:
+    """Pure offload core helpers must not read legacy operator scalars or .recipe."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    banned_attrs_by_fn = {
+        "mindie_agent/sim/prediction/offload/accesses.py": (
+            {"_node_write_bytes", "_node_scope", "_declared_memory_accesses_logical"},
+            {"recipe", "hbm_bytes", "capture_replay"},
+        ),
+        "mindie_agent/sim/prediction/offload/expert.py": (
+            {"_is_routed_expert_entry_node", "_resolve_active_experts_from_op"},
+            {"recipe", "local_shape"},
+        ),
+        "mindie_agent/sim/prediction/offload/kv.py": (
+            {"_is_kv_or_state_entry_node", "_writer_occurrences"},
+            {"recipe", "capture_replay", "local_shape"},
+        ),
+    }
+    for rel_path, (fn_names, banned) in banned_attrs_by_fn.items():
+        tree = ast.parse((root / rel_path).read_text(encoding="utf-8"))
+        found = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in fn_names:
+                found.add(node.name)
+                attrs = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+                assert not (attrs & banned), f"{rel_path}:{node.name} read banned attrs {attrs & banned}"
+        assert found == fn_names

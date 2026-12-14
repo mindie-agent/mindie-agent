@@ -38,7 +38,6 @@ from mindie_agent.sim.schema.json_codec import (
     FrozenJsonMapping,
     FrozenJsonValue,
     JsonValue,
-    declared_field,
 )
 from mindie_agent.sim.schema.model_types import LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -828,17 +827,15 @@ def select_realization(
 ) -> BalancedRouting | SourceForceEplb | RoutingRealization | ExplicitTokenRouting | None:
     raw, _ = split_routing_features(runtime.routing)
     # INV-FORCE-EPLB-AND-SPEC-COMMIT: an explicit caller cannot fall through to balanced routing.
-    if runtime.kernels.get("force_eplb_source") is None and any(
-        key == "force_eplb_mode" and value != "off" for key, value in runtime.metadata
-    ):
+    if runtime.kernels.get("force_eplb_source") is None and runtime.sharding_overrides.force_eplb_mode != "off":
         raise ModelingError("source_force_eplb_requires_caller_descriptor")
     forced = select(
         runtime, layer, tokens=tokens, valid_tokens=valid_tokens,
         global_tokens=global_tokens, token_shards=token_shards,
         valid_source_tokens=valid_source_tokens, replica=replica, source_geometry=source_geometry)
     if forced is not None:
-        transport = declared_field(runtime.metadata, "force_eplb_transport")
-        if transport.present and transport.value != forced.transport:
+        transport = runtime.sharding_overrides.force_eplb_transport
+        if transport and transport != forced.transport:
             raise ModelingError("source_force_eplb_transport_mismatch")
         return forced
     if raw.get("policy") == "balanced" and set(raw) == {"policy"}:

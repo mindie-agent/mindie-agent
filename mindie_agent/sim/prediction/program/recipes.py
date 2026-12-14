@@ -8,29 +8,34 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Pure L2 RecipeBook dispatch engine, call expansion, and host/recurrent recipes.
+"""Pure L2 RecipeBook dispatch, call expansion, and host/recurrent recipes.
 
-[Role] Provide the canonical L2 ``RecipeBook`` selection/preparation/expansion
-  engine, ``GENERIC_MATRIX_PROGRAM``, ``expand_call``, ``HostStaging``, and
-  ``RecurrentScan`` (with O(1) indexed recurrent-scan lowering).
-[Invariants] Explicit caller recipes and programs take strict precedence over
-  injected defaults; ``select`` and ``expand`` caches are bounded. Zero imports
-  from L3 ``operators`` or ``sharding``.
-[Timeouts & Locks] Selection and expansion caches are bounded by
-  ``_SELECT_CACHE_LIMIT`` and ``_EXPAND_CACHE_LIMIT``; no I/O or locks.
+[Role] Canonical L2 ``ExecutionPrograms``, ``expand_call_logical``, ``HostStaging``, ``RecurrentScan``.
+[Invariants] Explicit caller bindings override defaults; bounded caches; zero L3 ``operators``/``sharding`` imports.
+[Timeouts & Locks] Caches bounded by ``_SELECT_CACHE_LIMIT``/``_EXPAND_CACHE_LIMIT``; no I/O.
 [Side-Effect Policy] Pure recipe lookup, call expansion, and lowering.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, overload, runtime_checkable
 
+from mindie_agent.sim.ir.bindings import NodeId
+from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.leaf_specs import RecurrentKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import (
+    OpPortContract,
+    PhysicalCaptureDeclaration,
+    PortBindingRecord,
+)
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.physical_plan import FUSED_MOE_IMPLEMENTATIONS, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
 
 from .binding import Recipe, RecipeContext, TransferRecipe
 from .implementation_audit import capture_segment_key
@@ -41,20 +46,32 @@ if TYPE_CHECKING:
     from ..mechanism import Geometry, PlannedRecipe
 
 RecipeBinding: TypeAlias = "Recipe | PlannedRecipe"
-
-
-_RecentExpansion: TypeAlias = tuple[tuple[OpSpec, ...], bool, tuple[OpSpec, ...]]
-
+_ProgramOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+_RecentExpansion: TypeAlias = tuple[tuple[_ProgramOp, ...], bool, tuple[_ProgramOp, ...]]
 
 class _RecipeFactory(Protocol):
     def __call__(self, **fields: JsonValue) -> RecipeBinding: ...
 
+@runtime_checkable
+class _LogicalPreparer(Protocol):
+    def prepare_logical(self, op: LogicalOpNode, geometry: Geometry, /) -> tuple[LogicalOpNode, Recipe]: ...
 
 @runtime_checkable
-class _RecipePreparer(Protocol):
-    def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]: ...
+class _LogicalExpander(Protocol):
+    @property
+    def kernels_logical(self) -> Callable[[LogicalOpNode], Sequence[LogicalOpNode]] | None: ...
 
-GENERIC_MATRIX_PROGRAM = "matmul"
+
+def _is_logical_preparer(recipe: RecipeBinding | None) -> TypeGuard[_LogicalPreparer]:
+    return isinstance(recipe, _LogicalPreparer)
+
+
+def _is_logical_expander(recipe: RecipeBinding | None) -> TypeGuard[_LogicalExpander]:
+    return isinstance(recipe, _LogicalExpander)
+
+def _is_op_tuple(ops: Iterable[_ProgramOp]) -> TypeGuard[tuple[_ProgramOp, ...]]:
+    return ops.__class__ is tuple
+
 _SELECT_CACHE_LIMIT = 4096
 _EXPAND_CACHE_LIMIT = 16384
 _FULL_CLASS = 0
@@ -62,242 +79,271 @@ _TAIL_CLASS = 1
 _STATE_SLOTS = 1
 _OUTPUT_ORDINAL = 0
 _PANEL_SLOT = 0
+_MEGAMOE_NATIVE_KIND = Slot.of(SymbolName("MegaMoe"))
 
 
-def expand_call(op: OpSpec, kernels: Callable[[OpSpec], Sequence[OpSpec]]) -> tuple[OpSpec, ...]:
-    """Expand one call-boundary ``OpSpec`` into child kernel ops plus join barrier."""
-    children = tuple(kernels(op))
-    ids = {child.op_id: op.op_id + "/" + child.op_id for child in children}
-    segment = capture_segment_key(op)
-    source_capture = op.capture_replay
-    source_segment = Slot.of(segment) if segment is not None else EMPTY_SLOT
-    declared = op.execution.lowering.native_call
+def _op_family(op: _ProgramOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        return op.family
+    sem = op.execution.lowering.semantic_family
+    return sem.value.value if sem.present else op.semantic_kind
 
-    def expand_child(child: OpSpec) -> OpSpec:
-        expanded = replace(
-            child, op_id=ids[child.op_id],
-            deps=tuple(dict.fromkeys((*op.deps, *(ids[dep] for dep in child.deps)), False)),
-            stage=op.stage, layer=op.layer, requests=op.requests, phase=op.phase,
-            stream=child.stream or op.stream,
-        )
-        source_lowering = op.execution.lowering
-        lowering = expanded.execution.lowering
-        lowering = replace(
-            lowering,
-            native_call=declared if declared.present else lowering.native_call,
-            structure_block=(source_lowering.structure_block if source_lowering.structure_block.present
-                             else lowering.structure_block),
-            structure_role=(source_lowering.structure_role if source_lowering.structure_role.present
-                            else lowering.structure_role),
-        )
-        expanded = expanded.with_execution(replace(expanded.execution, lowering=lowering))
-        if op.capture.present or expanded.capture.present or source_segment.present:
-            capture = expanded.capture_replay
-            expanded = expanded.with_capture(replace(
-                capture,
-                layer=Slot.of(op.layer),
-                segment=capture.segment if capture.segment.present else source_segment,
-                graph_captured=(capture.graph_captured if capture.graph_captured.present
-                                else source_capture.graph_captured),
-                mode=capture.mode if capture.mode.present else source_capture.mode,
-                graph_replay_scope=(capture.graph_replay_scope if capture.graph_replay_scope.present
-                                    else source_capture.graph_replay_scope),
-            ))
-        return expanded
 
-    expanded = tuple(expand_child(child) for child in children)
-    consumed = {dep for child in children for dep in child.deps}
-    terminal = tuple(ids[child.op_id] for child in children if child.op_id not in consumed)
-    join = OpSpec(
-        op.op_id, "barrier", op.phase, op.stage, op.layer, op.requests,
-        op.semantic_shape, op.local_shape, op.padded_shape, op.launch_shape,
-        precision_abi=EMPTY_SLOT, dtype=op.dtype, deps=terminal or op.deps, stream=op.stream,
+def _is_megamoe_op(op: _ProgramOp) -> bool:
+    if isinstance(op, PhysicalKernelOp):
+        return op.fused_expert_geometry.present or op.abi_binding.implementation_id in FUSED_MOE_IMPLEMENTATIONS
+    return (
+        op.execution.moe.megamoe_geometry.present
+        or op.execution.lowering.native_kind == _MEGAMOE_NATIVE_KIND
+        or op.execution.lowering.implementation.value_or("") in FUSED_MOE_IMPLEMENTATIONS
     )
-    lowering = replace(
-        join.execution.lowering,
-        structure_block=op.execution.lowering.structure_block,
-        structure_role=op.execution.lowering.structure_role,
+
+
+def _typed_lowering_keys(op: LogicalOpNode) -> tuple[str, ...]:
+    low = op.execution.lowering
+    return tuple(k for k in (
+        low.kernel.value.value if low.kernel.present else "",
+        low.implementation.value_or(""),
+        low.native_kind.value.value if low.native_kind.present else "",
+        low.aclnn_symbol.value.value if low.aclnn_symbol.present else "",
+        low.abi_id.value_or(""),
+    ) if k)
+
+
+def _binding_keys(op: _ProgramOp) -> tuple[str, ...]:
+    if isinstance(op, PhysicalKernelOp):
+        abi = op.abi_binding
+        return tuple(k for k in (abi.implementation_id, abi.abi_id, abi.aclnn_symbol, op.occurrence_key[3]) if k)
+    return (*_typed_lowering_keys(op), op.op_id)
+
+
+def _op_boundary_and_kind(op: _ProgramOp) -> tuple[str, str]:
+    if isinstance(op, PhysicalKernelOp):
+        return "", ""
+    return op.source_boundary, op.execution.lowering.program_kind.text_or("")
+
+
+def _op_binding_label(op: _ProgramOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        abi = op.abi_binding
+        return abi.implementation_id or abi.abi_id or abi.aclnn_symbol or op.family
+    keys = _typed_lowering_keys(op)
+    return keys[0] if keys else _op_family(op)
+
+
+def _inherit_call_lowering(src: OpLoweringContract, dst: OpLoweringContract) -> OpLoweringContract:
+    return replace(
+        dst,
+        native_call=src.native_call if src.native_call.present else dst.native_call,
+        structure_block=src.structure_block if src.structure_block.present else dst.structure_block,
+        structure_role=src.structure_role if src.structure_role.present else dst.structure_role,
     )
-    join = join.with_execution(replace(join.execution, lowering=lowering))
-    if op.capture.present or source_segment.present:
-        join = join.with_capture(replace(
-            join.capture_replay,
-            segment=source_segment, segment_ordinal=source_capture.segment_ordinal,
-            graph_captured=source_capture.graph_captured, mode=source_capture.mode,
-            graph_replay_scope=source_capture.graph_replay_scope,
-        ))
-    return (*expanded, join)
 
 
-# These families resolve their physical implementations through the leaf registry.
+def _call_capture(
+    src_cap: PhysicalCaptureDeclaration | None, layer: int, src_seg: Slot[CaptureSegmentKey],
+    child_cap: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT, *, join: bool = False,
+) -> Slot[PhysicalCaptureDeclaration]:
+    if src_cap is None and not child_cap.present and not src_seg.present:
+        return child_cap
+    base = PhysicalCaptureDeclaration() if join or not child_cap.present else child_cap.value
+    src = src_cap or PhysicalCaptureDeclaration()
+    return Slot.of(replace(
+        base, layer=Slot.of(layer),
+        segment=src_seg if join or not base.segment.present else base.segment,
+        segment_ordinal=src.segment_ordinal if join else base.segment_ordinal,
+        graph_captured=src.graph_captured if join or not base.graph_captured.present else base.graph_captured,
+        mode=src.mode if join or not base.mode.present else base.mode,
+        graph_replay_scope=src.graph_replay_scope if join or not base.graph_replay_scope.present else base.graph_replay_scope,
+    ))
+
+
+def _remap_id(ids: Mapping[str, str], dep: str) -> str:
+    if dep in ids:
+        return ids[dep]
+    return dep
+
+
+def _remap_ports(ports: OpPortContract, ids: Mapping[str, str]) -> OpPortContract:
+    if not ports.input_bindings.present:
+        return ports
+    return replace(ports, input_bindings=Slot.of(tuple(
+        PortBindingRecord(NodeId(_remap_id(ids, b.producer.value)), b.port) for b in ports.input_bindings.value
+    )))
+
+
+def _call_meta(
+    op: LogicalOpNode, children: Sequence[LogicalOpNode],
+) -> tuple[dict[str, str], Slot[CaptureSegmentKey], PhysicalCaptureDeclaration | None, OpLoweringContract, OpLoweringContract]:
+    ids, seg, src_low = {c.op_id: f"{op.op_id}/{c.op_id}" for c in children}, capture_segment_key(op), op.execution.lowering
+    return (ids, Slot.of(seg) if seg is not None else EMPTY_SLOT, op.capture.value if op.capture.present else None, src_low,
+            OpLoweringContract(structure_block=src_low.structure_block, structure_role=src_low.structure_role))
+
+
+def expand_call_logical(
+    node: LogicalOpNode, kernels: Callable[[LogicalOpNode], Sequence[LogicalOpNode]],
+) -> tuple[LogicalOpNode, ...]:
+    """Expand one call-boundary ``LogicalOpNode`` into child kernel nodes plus join barrier."""
+    children = tuple(kernels(node))
+    ids, src_seg, src_cap, src_low, join_low = _call_meta(node, children)
+    expanded = tuple(replace(
+        c, op_id=ids[c.op_id],
+        data_deps=tuple(dict.fromkeys((*node.data_deps, *(_remap_id(ids, d) for d in c.data_deps)), False)),
+        control_deps=tuple(dict.fromkeys((*node.control_deps, *(_remap_id(ids, d) for d in c.control_deps)), False)),
+        input_producers=tuple((i, _remap_id(ids, p), port) for i, p, port in c.input_producers),
+        stage=node.stage, layer_idx=node.layer_idx, requests=node.requests, role=node.role, stream=c.stream or node.stream,
+        ports=_remap_ports(c.ports, ids), execution=replace(c.execution, lowering=_inherit_call_lowering(src_low, c.execution.lowering)),
+        capture=_call_capture(src_cap, node.layer_idx, src_seg, c.capture),
+    ) for c in children)
+    consumed = {d for c in children for d in (*c.data_deps, *c.control_deps)}
+    terminal = tuple(ids[c.op_id] for c in children if c.op_id not in consumed)
+    return (*expanded, LogicalOpNode(
+        op_id=node.op_id, semantic_kind="barrier", layer_idx=node.layer_idx, role=node.role, logical_inputs=(),
+        logical_outputs=node.logical_outputs, data_deps=terminal or node.data_deps, control_deps=() if terminal else node.control_deps,
+        quant_role="barrier", execution=OpExecutionContract(lowering=join_low),
+        capture=_call_capture(src_cap, node.layer_idx, src_seg, join=True), stage=node.stage, requests=node.requests, stream=node.stream,
+    ))
+
+
 HUB_BOUND_OPERATOR_FAMILIES = frozenset({
-    "attention", "mla", "paged_mla", "flash_mla", "compressed_attention", "indexed_attention",
-    "qf", "mla_prolog", "sparse_indexer", "indexer", "index_pool",
-    "dcp_logsumexp_attention_update", "attention_merge", "attention_residual", "attn_res_prefix",
-    "activation", "add", "add_rmsnorm", "add_rmsnorm_quant", "cache_store",
-    "candidate_blocks", "cast", "conv1d", "copy", "elementwise", "embedding",
-    "engram_apply", "engram_gather", "engram_query", "fill", "geglu", "gdn_gating",
-    "hbm_load", "histogram", "indexer_quant_cache", "kv_cache_write", "kv_cast",
-    "kv_compress", "kv_compress_epilog", "layernorm", "mhc", "mul", "pad",
-    "quantize", "relu", "rmsnorm", "rmsnorm_quant", "rotary", "routing", "sigmoid",
-    "silu", "state_gather", "state_transfer", "sampling", "acceptance", "confidence",
-    "situ", "softmax", "softplus", "swiglu", "tensor_copy", "tensor_fill",
-    "tensor_materialization", "tensor_select", "state_scatter",
-    "topk", "vector", "zero_fill", "causal_conv", "recurrent_vector",
-    "linear_attention", "recurrent_scan", "recurrent_local", "recurrent_output", "triangular_solve",
-    "gdn", "gdn_prepare", "gdn_state", "gdn_output", "kda", "moe_routing", "moe_transport", "mc2_protocol", "megamoe",
-    "sharedkv", "triton", "diffusion", "norm_rope_concat", "native_fusion", "short_convolution", "causal_conv1d_fn",
-    "moe_init_routing", "moe_group_list", "dequant_swiglu_quant",
+    "attention", "mla", "paged_mla", "flash_mla", "compressed_attention", "indexed_attention", "qf", "mla_prolog", "sparse_indexer", "indexer",
+    "index_pool", "dcp_logsumexp_attention_update", "attention_merge", "attention_residual", "attn_res_prefix", "activation", "add", "add_rmsnorm",
+    "add_rmsnorm_quant", "cache_store", "candidate_blocks", "cast", "conv1d", "copy", "elementwise", "embedding", "engram_apply", "engram_gather",
+    "engram_query", "fill", "geglu", "gdn_gating", "hbm_load", "histogram", "indexer_quant_cache", "kv_cache_write", "kv_cast", "kv_compress",
+    "kv_compress_epilog", "layernorm", "mhc", "mul", "pad", "quantize", "relu", "rmsnorm", "rmsnorm_quant", "rotary", "routing", "sigmoid", "silu",
+    "state_gather", "state_transfer", "sampling", "acceptance", "confidence", "situ", "softmax", "softplus", "swiglu", "tensor_copy", "tensor_fill",
+    "tensor_materialization", "tensor_select", "state_scatter", "topk", "vector", "zero_fill", "causal_conv", "recurrent_vector",
+    "linear_attention", "recurrent_scan", "recurrent_local", "recurrent_output", "triangular_solve", "gdn", "gdn_prepare", "gdn_state", "gdn_output",
+    "kda", "moe_routing", "moe_transport", "mc2_protocol", "megamoe", "sharedkv", "triton", "diffusion", "norm_rope_concat", "native_fusion",
+    "short_convolution", "causal_conv1d_fn", "moe_init_routing", "moe_group_list", "dequant_swiglu_quant",
 })
 
 
-def uses_leaf_program(op: OpSpec) -> bool:
-    return op.family in HUB_BOUND_OPERATOR_FAMILIES or op.recipe == "megamoe_arch35"
+def uses_leaf_program(op: _ProgramOp) -> bool:
+    if isinstance(op, LogicalOpNode) and op.semantic_kind in HUB_BOUND_OPERATOR_FAMILIES:
+        return True
+    return _op_family(op) in HUB_BOUND_OPERATOR_FAMILIES or _is_megamoe_op(op)
 
 
 class ExecutionPrograms:
     """Explicit implementation bindings; L3 operator catalogs inject defaults downward."""
 
     def __init__(
-        self,
-        recipes: Mapping[str, RecipeBinding] | None = None,
-        *,
-        families: Mapping[str, RecipeBinding] | None = None,
-        default: RecipeBinding | None = None,
+        self, recipes: Mapping[str, RecipeBinding] | None = None, *,
+        families: Mapping[str, RecipeBinding] | None = None, default: RecipeBinding | None = None,
         programs: Mapping[str, RecipeBinding] | None = None,
         default_recipes: Mapping[str, RecipeBinding] | None = None,
         default_families: Mapping[str, RecipeBinding] | None = None,
         default_programs: Mapping[str, RecipeBinding] | None = None,
     ) -> None:
-        self._explicit_recipes = frozenset(recipes or {})
-        self._caller_recipes = self._explicit_recipes
-        self._caller_programs = frozenset(programs or {})
-        self._explicit_families = frozenset(families or {})
+        self._explicit_recipes = self._caller_recipes = frozenset(recipes or {})
+        self._caller_programs, self._explicit_families = frozenset(programs or {}), frozenset(families or {})
         self.recipes: dict[str, RecipeBinding] = {**(default_recipes or {}), **(recipes or {})}
         self.families: dict[str, RecipeBinding] = {
-            "recurrent_scan": RecurrentScan(),
-            "engram_rh2d": HostStaging(),
-            **(default_families or {}),
-            **(families or {}),
+            "recurrent_scan": RecurrentScan(), "engram_rh2d": HostStaging(),
+            **(default_families or {}), **(families or {}),
         }
         self.programs: dict[str, RecipeBinding] = {**(default_programs or {}), **(programs or {})}
         self.default = default
-        self._select_id_cache: dict[int, tuple[OpSpec, RecipeBinding]] = {}
-        self._expand_id_cache: dict[int, tuple[OpSpec, tuple[OpSpec, ...]]] = {}
+        self._select_id_cache: dict[int, tuple[_ProgramOp, RecipeBinding]] = {}
+        self._expand_id_cache: dict[int, tuple[_ProgramOp, tuple[_ProgramOp, ...]]] = {}
         self._prev_expand: _RecentExpansion | None = None
 
-    def _cache_select(self, op: OpSpec, recipe: RecipeBinding) -> RecipeBinding:
+    def _lookup_recipe(self, op: _ProgramOp) -> RecipeBinding | None:
+        return next((r for k in _binding_keys(op) if k and (r := self.recipes.get(k)) is not None), None) if self.recipes else None
+
+    def select(self, op: _ProgramOp) -> RecipeBinding:
+        if (hit := self._select_id_cache.get(id(op))) is not None and hit[0] is op:
+            return hit[1]
+        recipe = self._lookup_recipe(op)
+        boundary, pk = _op_boundary_and_kind(op)
+        if boundary:
+            if not isinstance(op, LogicalOpNode) or recipe is None:
+                raise ModelingError(f"source_plan_binding_required:{_op_binding_label(op)}")
+            # Inspect the optional hooks without narrowing the cached binding to a hook protocol.
+            hooks = recipe
+            if _is_logical_expander(hooks):
+                has_k = hooks.kernels_logical is not None
+            elif _is_logical_preparer(hooks):
+                has_k = False
+            else:
+                raise ModelingError(f"source_plan_binding_required:{_op_binding_label(op)}")
+            if boundary == "call" and not has_k:
+                raise ModelingError(f"source_kernel_expansion_required:{_op_binding_label(op)}")
+        elif recipe is None:
+            fam_recipe = self.families.get(_op_family(op)) or (
+                self.families.get(op.semantic_kind) if isinstance(op, LogicalOpNode) else None
+            )
+            found = self.programs[pk] if pk in self._caller_programs else (fam_recipe or self.programs.get(pk))
+            recipe = found if found is not None else self.default
+            if recipe is None:
+                raise ModelingError(f"unmodeled_operator_mechanism:{_op_family(op)}:{_op_binding_label(op)}")
         if len(self._select_id_cache) >= _SELECT_CACHE_LIMIT:
             self._select_id_cache.clear()
         self._select_id_cache[id(op)] = (op, recipe)
         return recipe
 
-    def select(self, op: OpSpec) -> RecipeBinding:
-        hit = self._select_id_cache.get(id(op))
-        if hit is not None and hit[0] is op:
-            return hit[1]
-        from ..mechanism import PlannedRecipe
+    @overload
+    def prepare(self, op: LogicalOpNode, geometry: Geometry) -> tuple[LogicalOpNode, Recipe]: ...
+    @overload
+    def prepare(self, op: PhysicalKernelOp, geometry: Geometry) -> tuple[PhysicalKernelOp, Recipe]: ...
 
-        recipe = self.recipes.get(op.recipe)
-        if op.plan_required:
-            if not isinstance(recipe, PlannedRecipe):
-                raise ModelingError(f"source_plan_binding_required:{op.recipe}")
-            if op.source_boundary == "call" and recipe.kernels is None:
-                raise ModelingError(f"source_kernel_expansion_required:{op.recipe}")
-        elif recipe is None:
-            kind = op.execution.lowering.program_kind
-            program_kind = kind.text_or("")
-            if program_kind in self._caller_programs:
-                recipe = self.programs[program_kind]
-            else:
-                recipe = self.families.get(op.family, self.programs.get(program_kind))
-            if recipe is None:
-                recipe = self.default
-            if recipe is None:
-                raise ModelingError(f"unmodeled_operator_mechanism:{op.family}:{op.recipe}")
-        return self._cache_select(op, recipe)
-
-    def prepare(self, op: OpSpec, geometry: Geometry) -> tuple[OpSpec, Recipe]:
+    def prepare(self, op: _ProgramOp, geometry: Geometry) -> tuple[_ProgramOp, Recipe]:
         recipe = self.select(op)
+        if isinstance(op, PhysicalKernelOp):
+            return op, recipe
         if op.source_boundary == "call":
-            raise ModelingError(f"source_call_requires_kernel_expansion:{op.recipe}")
-        if TYPE_CHECKING:
-            assert isinstance(recipe, _RecipePreparer)
-        prepare_fn = None
-        with suppress(AttributeError):
-            prepare_fn = recipe.prepare
-        return prepare_fn(op, geometry) if callable(prepare_fn) else (op, recipe)
+            raise ModelingError(f"source_call_requires_kernel_expansion:{_op_binding_label(op)}")
+        return recipe.prepare_logical(op, geometry) if _is_logical_preparer(recipe) else (op, recipe)
 
-    def _expand_one(self, op: OpSpec, planned_cls: type[PlannedRecipe]) -> tuple[OpSpec, ...]:
-        if (uses_leaf_program(op) and op.source_boundary != "call"
-                and op.recipe not in self.recipes):
+    def _expand_one(self, op: _ProgramOp) -> tuple[_ProgramOp, ...]:
+        boundary = "kernel" if isinstance(op, PhysicalKernelOp) else op.source_boundary
+        if uses_leaf_program(op) and boundary != "call" and self._lookup_recipe(op) is None:
             return (op,)
-        cache = self._expand_id_cache
-        hit = cache.get(id(op))
-        if hit is not None and hit[0] is op:
+        if (hit := self._expand_id_cache.get(id(op))) is not None and hit[0] is op:
             return hit[1]
-        recipe = self.recipes.get(op.recipe)
-        if op.source_boundary == "call" and (not isinstance(recipe, planned_cls) or recipe.kernels is None):
-            raise ModelingError(f"source_kernel_expansion_required:{op.recipe}")
-        items = (
-            expand_call(op, recipe.kernels)
-            if (isinstance(recipe, planned_cls) and recipe.kernels
-                and op.source_boundary != "kernel")
-            else (op,)
-        )
-        if len(cache) >= _EXPAND_CACHE_LIMIT:
-            cache.clear()
-        cache[id(op)] = (op, items)
+        recipe = self._lookup_recipe(op)
+        if isinstance(op, LogicalOpNode):
+            lk = recipe.kernels_logical if _is_logical_expander(recipe) else None
+            if boundary == "call" and lk is None:
+                raise ModelingError(f"source_kernel_expansion_required:{_op_binding_label(op)}")
+            items: tuple[_ProgramOp, ...] = expand_call_logical(op, lk) if (lk is not None and boundary != "kernel") else (op,)
+        else:
+            items = (op,)
+        if len(self._expand_id_cache) >= _EXPAND_CACHE_LIMIT:
+            self._expand_id_cache.clear()
+        self._expand_id_cache[id(op)] = (op, items)
         return items
 
-    def expand(self, ops: Iterable[OpSpec]) -> tuple[OpSpec, ...]:
-        from ..mechanism import PlannedRecipe
+    @overload
+    def expand(self, ops: Iterable[LogicalOpNode]) -> tuple[LogicalOpNode, ...]: ...
+    @overload
+    def expand(self, ops: Iterable[PhysicalKernelOp]) -> tuple[PhysicalKernelOp, ...]: ...
 
-        is_tup = ops.__class__ is tuple
-        if is_tup and self._prev_expand is not None:
-            if TYPE_CHECKING:
-                assert isinstance(ops, tuple)
-                exact_ops: tuple[OpSpec, ...] = ops
-            else:
-                exact_ops = ops
-            p_ops, p_one_to_one, p_res = self._prev_expand
-            if exact_ops is p_ops:
+    def expand(self, ops: Iterable[_ProgramOp]) -> tuple[_ProgramOp, ...]:
+        if _is_op_tuple(ops) and self._prev_expand is not None:
+            p_ops, p_1to1, p_res = self._prev_expand
+            if ops is p_ops:
                 return p_res
-            if p_one_to_one and len(exact_ops) == len(p_ops):
-                result = None
-                still_1to1 = True
-                for idx, (op, pop) in enumerate(zip(exact_ops, p_ops, strict=True)):
+            if p_1to1 and len(ops) == len(p_ops):
+                diff: list[_ProgramOp] | None = None
+                one_to_one = True
+                for i, (op, pop) in enumerate(zip(ops, p_ops, strict=True)):
                     if op is pop:
-                        if result is not None:
-                            result.append(p_res[idx])
+                        if diff is not None:
+                            diff.append(p_res[i])
                         continue
-                    if result is None:
-                        result = list(p_res[:idx])
-                    items = self._expand_one(op, PlannedRecipe)
-                    if len(items) != 1:
-                        still_1to1 = False
-                    result.extend(items)
-                if result is None:
-                    self._prev_expand = (exact_ops, True, p_res)
-                    return p_res
-                out = tuple(result)
-                self._prev_expand = (exact_ops, still_1to1, out)
+                    diff = list(p_res[:i]) if diff is None else diff
+                    items = self._expand_one(op)
+                    one_to_one = one_to_one and len(items) == 1
+                    diff.extend(items)
+                out = p_res if diff is None else tuple(diff)
+                self._prev_expand = (ops, True if diff is None else one_to_one, out)
                 return out
-        result_list: list[OpSpec] = []
-        one_to_one = True
-        for op in ops:
-            items = self._expand_one(op, PlannedRecipe)
-            if len(items) != 1:
-                one_to_one = False
-            result_list.extend(items)
-        out = tuple(result_list)
-        if is_tup:
-            if TYPE_CHECKING:
-                assert isinstance(ops, tuple)
-                cached_ops: tuple[OpSpec, ...] = ops
-            else:
-                cached_ops = ops
-            self._prev_expand = (cached_ops, one_to_one, out)
+        chunks = [self._expand_one(op) for op in ops]
+        out = tuple(item for chunk in chunks for item in chunk)
+        if _is_op_tuple(ops):
+            self._prev_expand = (ops, all(len(c) == 1 for c in chunks), out)
         return out
 
     @staticmethod
@@ -308,49 +354,33 @@ class ExecutionPrograms:
             PairwiseCollective,
             RingCollective,
         )
-
-        # Forward wire keywords as supplied so each constructor keeps its defaults
-        # and argument validation.
-        return {
-            "transfer": partial(TransferRecipe),
-            "recurrent_scan": partial(RecurrentScan),
-            "ring_collective": partial(RingCollective),
-            "pairwise_collective": partial(PairwiseCollective),
-            "oneshot_collective": partial(OneShotCollective),
-        }
+        return {"transfer": partial(TransferRecipe), "recurrent_scan": partial(RecurrentScan),
+                "ring_collective": partial(RingCollective), "pairwise_collective": partial(PairwiseCollective),
+                "oneshot_collective": partial(OneShotCollective)}
 
     @classmethod
     def declared_entries(
         cls, raw: Mapping[str, JsonValue], *, extra_factories: Mapping[str, _RecipeFactory] | None = None,
     ) -> tuple[dict[str, RecipeBinding], dict[str, RecipeBinding], dict[str, RecipeBinding]]:
-        factories: dict[str, _RecipeFactory] = {
-            **cls._mapping_factories(), **(extra_factories or {}),
-        }
+        factories: dict[str, _RecipeFactory] = {**cls._mapping_factories(), **(extra_factories or {})}
         leaf_names = frozenset({
-            "tiled_pointwise", "aiv_tensor_copy", "staged_gqa_decode", "staged_gqa_prefill",
-            "indexed_attention_pipeline", "indexed_attention_packed_int8",
-            "batch_prefix_attention", "batch_prefix_indexer", "recurrent_vector",
+            "tiled_pointwise", "aiv_tensor_copy", "staged_gqa_decode", "staged_gqa_prefill", "indexed_attention_pipeline",
+            "indexed_attention_packed_int8", "batch_prefix_attention", "batch_prefix_indexer", "recurrent_vector",
         })
 
         def entries(section: str) -> dict[str, RecipeBinding]:
-            rows = raw.get(section, {})
-            if not isinstance(rows, Mapping):
+            if not isinstance(rows := raw.get(section, {}), Mapping):
                 raise ModelingError(f"program_section_requires_mapping:{section}")
             bindings: dict[str, RecipeBinding] = {}
-            for name in rows:
-                row = rows[name]
+            for name, row in rows.items():
                 if not isinstance(row, Mapping):
                     raise ModelingError(f"program_binding_requires_mapping:{section}:{name}")
-                kind = row.get("kind")
-                if not isinstance(kind, str):
+                if not isinstance(kind := row.get("kind"), str):
                     raise ModelingError(f"program_kind_required:{section}:{name}")
-                if kind in leaf_names:
-                    continue
-                if kind in factories:
-                    fields = {k: v for k, v in row.items() if k != "kind"}
-                    bindings[name] = factories[kind](**fields)
-                else:
-                    raise ModelingError(f"program_kind_unregistered:{section}:{name}:{kind}")
+                if kind not in leaf_names:
+                    if kind not in factories:
+                        raise ModelingError(f"program_kind_unregistered:{section}:{name}:{kind}")
+                    bindings[name] = factories[kind](**{k: v for k, v in row.items() if k != "kind"})
             return bindings
 
         return entries("recipes"), entries("families"), entries("programs")
@@ -361,28 +391,21 @@ class ExecutionPrograms:
         return cls(recipes, families=families, programs=programs)
 
 
-# Retained import name for callers that construct their own scheduler programs.
-
-
 class HostStaging:
     """CPU lookup, host-vector decode and H2D transfer over qualified work keys."""
 
     def lower(self, context: RecipeContext) -> KernelProgram:
-        names, work = context.resource_names, dict(context.work)
-        roles = ("host_memory", "host_vector", "h2d")
-        if any(role not in names for role in roles):
+        names, work, roles = context.resource_names, dict(context.work), ("host_memory", "host_vector", "h2d")
+        if any(r not in names for r in roles):
             raise ModelingError("host_staging_requires_host_memory_host_vector_h2d_rates")
-        if any(names[role] not in work for role in roles):
+        if any(names[r] not in work for r in roles):
             raise ModelingError("host_staging_requires_bound_host_and_h2d_work")
-        memory = {names["host_memory"]: work.pop(names["host_memory"])}
-        compute = {names["host_vector"]: work.pop(names["host_vector"])}
-        return KernelProgram((
-            Stage("lookup", memory), Stage("decode", compute, after=("lookup",)),
-            Stage("transfer", work, after=("decode",)),
-        ), context.minimum_ms)
+        return KernelProgram((Stage("lookup", {names["host_memory"]: work.pop(names["host_memory"])}),
+                              Stage("decode", {names["host_vector"]: work.pop(names["host_vector"])}, after=("lookup",)),
+                              Stage("transfer", work, after=("decode",))), context.minimum_ms)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ScanGeometry:
     count: int
     chunk: int
@@ -392,131 +415,94 @@ class _ScanGeometry:
     chunk_valid_counts: tuple[int, ...] = ()
 
 
+def _chunk_valid_counts(seq_lens: tuple[int, ...], chunk: int) -> tuple[int, ...]:
+    return tuple(sorted((min(chunk, q - off) for q in seq_lens for off in range(0, q, chunk)), reverse=True))
+
+
 def _scan_geometry(context: RecipeContext) -> _ScanGeometry:
-    if TYPE_CHECKING:
-        assert context.op is not None
-    execution = context.op.execution
-    recurrent, attention, token_work = execution.recurrent, execution.attention, execution.token_work
-    if not (recurrent.chunks.present and recurrent.chunk.present and token_work.tokens.present
-            and attention.heads.present):
+    if (op := context.op) is None:
         raise ModelingError("recurrent_scan_geometry_missing")
-    count = recurrent.chunks.value
-    chunk = recurrent.chunk.value
-    tokens = token_work.tokens.value
-    heads = attention.heads.value
-    has_sequences = bool(attention.sequence_tokens)
-    seq_lens = tuple(length for length in attention.sequence_tokens if length > 0)
-    vector_ops = recurrent.chunk_vector_ops.value_or(0.0)
+    if isinstance(op, PhysicalKernelOp):
+        spec = op.spec
+        if not isinstance(spec, RecurrentKernelSpec) or not (spec.gdn.present or spec.kda.present):
+            raise ModelingError("recurrent_scan_geometry_missing")
+        chunk, heads = (spec.gdn.value.chunk_size, spec.gdn.value.hv) if spec.gdn.present else (spec.kda.value.chunk_size, spec.kda.value.heads)
+        if chunk < 1 or heads < 1:
+            raise ModelingError("recurrent_scan_geometry_invalid")
+        seq_lens = tuple(n for n in spec.lengths if n > 0)
+        valid = _chunk_valid_counts(seq_lens, chunk)
+        return _ScanGeometry(len(valid), chunk, sum(seq_lens), heads, 0.0, valid)
+    rec, attn, tw = op.execution.recurrent, op.execution.attention, op.execution.token_work
+    if not (rec.chunks.present and rec.chunk.present and tw.tokens.present and attn.heads.present):
+        raise ModelingError("recurrent_scan_geometry_missing")
+    count, chunk, tokens, heads = rec.chunks.value, rec.chunk.value, tw.tokens.value, attn.heads.value
     if count < 0 or chunk < 1 or tokens < 0 or heads < 1:
         raise ModelingError("recurrent_scan_geometry_invalid")
-    if has_sequences:
-        if sum(seq_lens) != tokens:
+    if attn.sequence_tokens:
+        seq_lens = tuple(n for n in attn.sequence_tokens if n > 0)
+        valid = _chunk_valid_counts(seq_lens, chunk)
+        if sum(seq_lens) != tokens or count != len(valid):
             raise ModelingError("recurrent_scan_chunk_count_mismatch")
-        valid_counts = tuple(sorted((
-            min(chunk, q_len - off)
-            for q_len in seq_lens
-            for off in range(0, q_len, chunk)
-        ), reverse=True))
-        if count != len(valid_counts):
-            raise ModelingError("recurrent_scan_chunk_count_mismatch")
+    elif count != (((tokens + chunk - 1) // chunk) if tokens else 0):
+        raise ModelingError("recurrent_scan_chunk_count_mismatch")
     else:
-        expected = ((tokens + chunk - 1) // chunk) if tokens else 0
-        if count != expected:
-            raise ModelingError("recurrent_scan_chunk_count_mismatch")
-        valid_counts = ()
-    return _ScanGeometry(count, chunk, tokens, heads, vector_ops, valid_counts)
+        valid = ()
+    return _ScanGeometry(count, chunk, tokens, heads, rec.chunk_vector_ops.value_or(0.0), valid)
 
 
 def _scan_tile_stages(context: RecipeContext, geometry: _ScanGeometry, valid: int) -> tuple[Stage, ...]:
-    matrix = context.resource_names["cube"]
-    vector = context.resource_names["vector"]
+    matrix, vector = context.resource_names["cube"], context.resource_names["vector"]
     cap = {matrix: min(1, geometry.heads / context.core_count) * context.rates[matrix]}
-    fraction = float(valid) / float(geometry.tokens) if geometry.tokens else 0
-    work = {}
-    for key, amount in context.work.items():
-        if key == matrix:
-            work[key] = amount * fraction
-        elif key == vector and 0 < geometry.chunk_vector_ops <= amount:
-            work[key] = (
-                geometry.chunk_vector_ops * (1 / geometry.count)
-                + (amount - geometry.chunk_vector_ops) * fraction)
-        elif key == vector:
-            work[key] = amount * fraction
-        else:
-            work[key] = amount * (1 / geometry.count)
-    first = {matrix: work.get(matrix, 0) * 0.5}
-    last = dict(work)
-    last[matrix] = work.get(matrix, 0) * 0.5
-    vector_work = {vector: last.pop(vector, 0)}
-    return (
-        Stage("c1", first, caps=cap),
-        Stage("delta", vector_work, after=("c1",)),
-        Stage("c2_update", last, after=("delta",), caps=cap),
-    )
+    frac = float(valid) / float(geometry.tokens) if geometry.tokens else 0.0
+    work = {k: (a * frac if k == matrix else (
+        geometry.chunk_vector_ops / geometry.count + (a - geometry.chunk_vector_ops) * frac
+        if k == vector and 0 < geometry.chunk_vector_ops <= a else (a * frac if k == vector else a / geometry.count)
+    )) for k, a in context.work.items()}
+    half = work.get(matrix, 0) * 0.5
+    last = {**work, matrix: half}
+    return (Stage("c1", {matrix: half}, caps=cap), Stage("delta", {vector: last.pop(vector, 0)}, after=("c1",)),
+            Stage("c2_update", last, after=("delta",), caps=cap))
 
 
 def _recurrent_scan_classes(context: RecipeContext, geometry: _ScanGeometry) -> tuple[PipelinePhase, ...]:
     if geometry.count <= 0:
         return ()
     if geometry.chunk_valid_counts:
-        distinct = tuple(dict.fromkeys(geometry.chunk_valid_counts, False))
         return tuple(
-            PipelinePhase(
-                "recurrent_full" if idx == 0 else f"recurrent_tail_{val}",
-                _scan_tile_stages(context, geometry, val),
-                1,
-            )
-            for idx, val in enumerate(distinct)
+            PipelinePhase("recurrent_full" if i == 0 else f"recurrent_tail_{v}", _scan_tile_stages(context, geometry, v), 1)
+            for i, v in enumerate(dict.fromkeys(geometry.chunk_valid_counts, False))
         )
-    full_valid = min(geometry.chunk, geometry.tokens)
-    phases = [PipelinePhase(
-        "recurrent_full", _scan_tile_stages(context, geometry, full_valid), 1)]
+    full = PipelinePhase("recurrent_full", _scan_tile_stages(context, geometry, min(geometry.chunk, geometry.tokens)), 1)
     tail = geometry.tokens - (geometry.count - 1) * geometry.chunk
-    if 0 < tail < geometry.chunk:
-        phases.append(PipelinePhase(
-            "recurrent_tail", _scan_tile_stages(context, geometry, tail), 1))
-    return tuple(phases)
+    return (full, PipelinePhase("recurrent_tail", _scan_tile_stages(context, geometry, tail), 1)) if 0 < tail < geometry.chunk else (full,)
 
 
 def lower_recurrent_scan(context: RecipeContext) -> PipelineTemplateProgram:
     """Construct the indexed finite recurrent template in O(1) work."""
     geometry = _scan_geometry(context)
     phases = _recurrent_scan_classes(context, geometry)
-    total = geometry.count
+    total, full_count = geometry.count, (geometry.count - 1 if len(phases) > 1 else geometry.count)
     per_index: tuple[tuple[int, int], ...] | None = None
-    full_count = geometry.count - 1 if len(phases) > 1 else geometry.count
     if geometry.chunk_valid_counts:
-        distinct = tuple(dict.fromkeys(geometry.chunk_valid_counts, False))
-        class_by_valid = {val: idx for idx, val in enumerate(distinct)}
-        band_end_by_valid: dict[int, int] = {}
-        running = 0
-        for val in distinct:
+        ends, running = {}, 0
+        for idx, val in enumerate(dict.fromkeys(geometry.chunk_valid_counts, False)):
             running += geometry.chunk_valid_counts.count(val)
-            band_end_by_valid[val] = running
-        per_index = tuple(
-            (class_by_valid[val], band_end_by_valid[val])
-            for val in geometry.chunk_valid_counts
-        )
+            ends[val] = (idx, running)
+        per_index = tuple(ends[val] for val in geometry.chunk_valid_counts)
 
     def index_of(index: int) -> tuple[int, int, int, int, int]:
         if index < 0 or index >= total:
             raise ModelingError(f"recurrent_template_index_out_of_range:{index}")
-        if per_index is not None:
-            cls_id, band_end = per_index[index]
-        elif len(phases) > 1 and index >= full_count:
-            cls_id, band_end = _TAIL_CLASS, total
-        else:
-            cls_id, band_end = _FULL_CLASS, full_count
-        return (cls_id, band_end, _OUTPUT_ORDINAL, index, _PANEL_SLOT)
+        cls_id, end = per_index[index] if per_index is not None else (
+            (_TAIL_CLASS, total) if (len(phases) > 1 and index >= full_count) else (_FULL_CLASS, full_count)
+        )
+        return (cls_id, end, _OUTPUT_ORDINAL, index, _PANEL_SLOT)
 
-    template = PipelineTemplate(
-        owner=0, slots=_STATE_SLOTS, phases=phases,
-        setup_ms=context.setup_ms, minimum_ms=context.minimum_ms,
-        indexed_panels=total, index_of=index_of,
-        tile_factory_calls=len(phases), phase_objects=len(phases),
-        static_phase_classes=len(phases),
-    )
-    return PipelineTemplateProgram(template)
+    return PipelineTemplateProgram(PipelineTemplate(
+        owner=0, slots=_STATE_SLOTS, phases=phases, setup_ms=context.setup_ms, minimum_ms=context.minimum_ms,
+        indexed_panels=total, index_of=index_of, tile_factory_calls=len(phases),
+        phase_objects=len(phases), static_phase_classes=len(phases),
+    ))
 
 
 class RecurrentScan:
@@ -533,51 +519,24 @@ class ControlSyncRecipe:
     mechanism: str = "control_sync"
 
     def lower(self, context: RecipeContext) -> KernelProgram:
-        # A declared host/event service is the control mechanism itself and is
-        # paid exactly once.  Any *payload* resource (HBM, MTE2/3, vector,
-        # Cube, link) means the family was mis-bound to a control recipe and
-        # must raise instead of executing an empty program.
-        declared = {**dict(context.native_work or {}), **dict(context.work or {})}
-        control = {}
-        payload = {}
-        for name, value in declared.items():
-            amount = float(value)
-            if amount <= 0.0:
-                continue
-            key = str(name)
-            if key.startswith("host") or key.startswith("scheduler@"):
-                control[key] = amount
-            else:
-                payload[key] = amount
+        control: dict[str, float] = {}
+        payload: dict[str, float] = {}
+        for name, value in {**dict(context.native_work or {}), **dict(context.work or {})}.items():
+            if (amount := float(value)) > 0.0:
+                (control if str(name).startswith(("host", "scheduler@")) else payload)[str(name)] = amount
         if payload:
-            if TYPE_CHECKING:
-                assert context.op is not None
-            family = context.op.family
-            recipe = context.op.recipe if isinstance(context.op, OpSpec) else ""
-            work = sorted((name, value) for name, value in payload.items())
-            raise ModelingError(
-                f"unmodeled_operator_mechanism:{family}:{recipe}:"
-                + ",".join(f"{name}={value:.6g}" for name, value in work))
-        # A declared host resource pays the control's own event latency once.
-        # A caller that declares no host resource keeps the empty program; the
-        # bookkeeping then belongs to that caller's submission boundary.
-        # The same host service can be published under a logical role and its
-        # physical name; the control pays that service once, not per alias.
+            fam, lbl = (_op_family(context.op), _op_binding_label(context.op)) if context.op is not None else ("", "")
+            items = ",".join(f"{name}={value:.6g}" for name, value in sorted(payload.items()))
+            raise ModelingError(f"unmodeled_operator_mechanism:{fam}:{lbl}:{items}")
         latency = float(max(control.values())) if control else 0.0
-        return KernelProgram((Stage("arrive", keep_empty=True),
-                              Stage("publish", after=("arrive",), latency=latency,
-                                    keep_empty=latency <= 0.0)),
-                             minimum_ms=context.minimum_ms)
+        return KernelProgram((Stage("arrive", keep_empty=True), Stage(
+            "publish", after=("arrive",), latency=latency, keep_empty=latency <= 0.0,
+        )), minimum_ms=context.minimum_ms)
 
 
 CONTROL = ControlSyncRecipe()
-
 COLLECTIVE_FAMILIES = frozenset({
-    "allgather", "allreduce", "alltoall", "alltoallv", "dcp_allgather",
-    "reduce_scatter", "tp_allreduce", "engram_broadcast", "engram_ids", "p2p_send_recv",
+    "allgather", "allreduce", "alltoall", "alltoallv", "dcp_allgather", "reduce_scatter", "tp_allreduce", "engram_broadcast", "engram_ids", "p2p_send_recv",
 })
-CONTROL_FAMILIES = frozenset({
-    "barrier", "event", "hccl_boundary", "token_commit",
-    "state_publication", "state_publish", "tensor_view", "view",
-})
+CONTROL_FAMILIES = frozenset({"barrier", "event", "hccl_boundary", "token_commit", "state_publication", "state_publish", "tensor_view", "view"})
 TRANSFER_FAMILIES = frozenset({"cache_transfer", "kv_transfer", "offload", "pp_p2p", "transfer"})

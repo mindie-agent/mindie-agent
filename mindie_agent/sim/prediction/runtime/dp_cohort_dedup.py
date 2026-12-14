@@ -15,7 +15,7 @@
   while preserving exact cross-DP collective contention width (EP, DCP, PCP,
   Local-TP, MC2), and conserve cluster-wide work/service/timeline accounting.
 [Invariants] Fail-closed: any rank-asymmetric workload skew, differing
-  ``RequestView``/``OpSpec``/metadata (including ``peer_traffic``,
+  ``RequestView``/``LogicalOpNode``/contracts (including ``peer_traffic``,
   ``source_force_eplb``, ``source_token_mask``), heterogeneous hardware die
   signature, asymmetric external release time, active memory ledger, offload
   policy, readiness/participant observation, stream plan, or bounded event
@@ -24,7 +24,7 @@
   conserved cluster work/bytes match full multi-replica expansion to ``< 1e-9``.
 [Timeouts & Locks] Pure bounded in-memory structural checks and dict scaling;
   no threads, locks, sleeps or I/O.
-[Side-Effect Policy] Read-only over input ``IterationWork``/``OpSpec`` graphs;
+[Side-Effect Policy] Read-only over input ``LogicalIterationWork``/``LogicalOpNode`` graphs;
   mutates only the owning ``Engine`` accounting structures on
   explicit post-pass calls.
 """
@@ -33,19 +33,22 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+from collections import defaultdict
 from collections.abc import Hashable, Mapping, Sequence, Sized
-from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
+from mindie_agent.sim.ir.bindings import canonical_json_value
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_domain_contracts import NativeSelection
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.hardware_links import Link
-from mindie_agent.sim.schema.operators import IterationWork, OpSpec
-from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 if TYPE_CHECKING:
-    from ..program.stages import NativeProgram, Program
+    from ..program.stages import NativeProgram
     from .engine import Engine
     from .engine_types import Event
     from .host_submission import ScheduledIteration
@@ -54,6 +57,7 @@ _ReplicaInputs = Mapping[int, Mapping[str, "Event"]]
 _RequestAliases = Mapping[str, str]
 _ResourceSignature = tuple[float, int, str]
 _LinkClass = tuple[str | int, ...]
+_DirKey = TypeVar("_DirKey", str, _LinkClass)
 _RankSignature = tuple[
     str, int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...],
     tuple[tuple[int, float], ...], tuple[tuple[int, float], ...],
@@ -117,30 +121,25 @@ class _DedupAccounting(Protocol):
     def cost(self) -> _DedupCost: ...
 
 
-class _DedupCohort(TypedDict):
-    canonical: int
-    peers: tuple[int, ...]
-    mirror_links: bool
-
-
-class _DedupArtifacts(_CohortPlacement, Protocol):
+class _LogicalIterationWork(Protocol):
     @property
-    def _dedup_cohorts(self) -> Sequence[_DedupCohort]: ...
-
-
-class _TimelineEntry(TypedDict):
-    id: str
-    op: OpSpec
-    replica: int
-    predecessors: tuple[str, ...]
-    program: Program | NativeProgram
-    ready: Event
-    complete: Event
-    collective_algorithm: str
-
-
-class _TimelineFilter(TypedDict, total=False):
-    timeline_replicas: frozenset[int]
+    def nodes(self) -> tuple[LogicalOpNode, ...]: ...
+    @property
+    def plan(self) -> IterationPlan: ...
+    @property
+    def stage_count(self) -> int: ...
+    @property
+    def valid_tokens(self) -> int: ...
+    @property
+    def padded_tokens(self) -> int: ...
+    @property
+    def graph_bucket(self) -> Slot[int]: ...
+    @property
+    def mode(self) -> str: ...
+    @property
+    def replay_scope(self) -> str: ...
+    @property
+    def selections(self) -> tuple[NativeSelection, ...]: ...
 
 
 @runtime_checkable
@@ -224,31 +223,28 @@ def _values_symmetric(
     """Compare canonical causal fields using replica-relative names."""
     if v0 == vr:
         return True
-    match v0, vr:
-        case str() as left, str() as right:
-            return _norm_str(left, self0, req0) == _norm_str(right, self_r, req_r)
-        case (tuple() | list()) as left_items, (tuple() | list()) as right_items:
-            left_values: Sequence[JsonValue] = left_items
-            right_values: Sequence[JsonValue] = right_items
-            return len(left_items) == len(right_items) and all(
-                _values_symmetric(a, b, self0, req0, self_r, req_r)
-                for a, b in zip(left_values, right_values, strict=True)
-            )
-        case Mapping() as left_fields, Mapping() as right_fields:
-            return left_fields.keys() == right_fields.keys() and all(
-                _values_symmetric(value, right_fields[key], self0, req0, self_r, req_r)
-                for key, value in left_fields.items()
-            )
-        case _:
-            return False
+    match v0:
+        case str():
+            match vr:
+                case str():
+                    return _norm_str(v0, self0, req0) == _norm_str(vr, self_r, req_r)
+        case list():
+            match vr:
+                case list():
+                    return len(v0) == len(vr) and all(
+                        _values_symmetric(a, b, self0, req0, self_r, req_r) for a, b in zip(v0, vr, strict=True)
+                    )
+        case dict():
+            match vr:
+                case dict():
+                    return v0.keys() == vr.keys() and all(
+                        _values_symmetric(value, vr[key], self0, req0, self_r, req_r) for key, value in v0.items()
+                    )
+    return False
 
 
-def _replica_req_map(work: IterationWork) -> dict[str, str]:
-    return {
-        view.request_id: f"__req_{idx}__"
-        for idx, view in enumerate(work.plan.requests)
-        if view.request_id
-    }
+def _replica_req_map(work: _LogicalIterationWork) -> dict[str, str]:
+    return {view.request_id: f"__req_{idx}__" for idx, view in enumerate(work.plan.requests) if view.request_id}
 
 
 def _request_view_signature(view: RequestView) -> RequestView:
@@ -256,64 +252,90 @@ def _request_view_signature(view: RequestView) -> RequestView:
     return dataclasses.replace(view, request_id="")
 
 
-def _replica_relative_op(op: OpSpec) -> OpSpec:
-    sharding = op.sharding
-    relative = dataclasses.replace(
-        sharding,
-        group_ranks=tuple(range(len(sharding.group_ranks))),
-        ep_rank=Slot.of(0) if sharding.ep_rank.present else EMPTY_SLOT,
-    )
-    semantics = op.semantics.value if op.semantics.present else None
-    if isinstance(semantics, CollectiveSemantics) and semantics.ordered_group_ranks:
-        op = op.with_semantics(dataclasses.replace(
-            semantics, ordered_group_ranks=tuple(range(len(semantics.ordered_group_ranks))),
-        ))
-    return op.with_sharding(relative)
+_FieldT = TypeVar("_FieldT")
+
+
+def _field_symmetric(
+    v0: _FieldT, vr: _FieldT, self0: str, req0: _RequestAliases, self_r: str, req_r: _RequestAliases,
+) -> bool:
+    if v0 == vr:
+        return True
+    return _values_symmetric(canonical_json_value(v0), canonical_json_value(vr), self0, req0, self_r, req_r)
+
+
+def _nodes_symmetric(
+    n0: LogicalOpNode,
+    nr: LogicalOpNode,
+    self0: str,
+    req0: _RequestAliases,
+    self_r: str,
+    req_r: _RequestAliases,
+) -> bool:
+    """Direct slotted comparison of LogicalOpNode causal fields without semantic_projection()."""
+    if n0 is nr:
+        return True
+    if (
+        n0.op_id != nr.op_id or n0.semantic_kind != nr.semantic_kind or n0.layer_idx != nr.layer_idx
+        or n0.role != nr.role or n0.data_deps != nr.data_deps or n0.control_deps != nr.control_deps
+        or n0.quant_role != nr.quant_role or n0.stage != nr.stage or n0.stream != nr.stream
+        or n0.source_boundary != nr.source_boundary or n0.is_component_exit != nr.is_component_exit
+        or n0.published_call_output_port != nr.published_call_output_port or n0.native_layer_id != nr.native_layer_id
+        or n0.speculative_role != nr.speculative_role or n0.kv_pointwise_kind != nr.kv_pointwise_kind
+        or n0.input_producers != nr.input_producers or len(n0.requests) != len(nr.requests)
+        or len(n0.contraction_members) != len(nr.contraction_members)
+    ):
+        return False
+    if any(_norm_str(a, self0, req0) != _norm_str(b, self_r, req_r) for a, b in zip(n0.requests, nr.requests, strict=True)):
+        return False
+    s0, sr = n0.sharding, nr.sharding
+    if s0 != sr:
+        s0 = dataclasses.replace(s0, group_ranks=tuple(range(len(s0.group_ranks))), ep_rank=Slot.of(0) if s0.ep_rank.present else EMPTY_SLOT)
+        sr = dataclasses.replace(sr, group_ranks=tuple(range(len(sr.group_ranks))), ep_rank=Slot.of(0) if sr.ep_rank.present else EMPTY_SLOT)
+    sem0, semr = n0.semantics, nr.semantics
+    if sem0 != semr:
+        if sem0.present and isinstance(sem0.value, CollectiveSemantics) and sem0.value.ordered_group_ranks:
+            sem0 = Slot.of(dataclasses.replace(sem0.value, ordered_group_ranks=tuple(range(len(sem0.value.ordered_group_ranks)))))
+        if semr.present and isinstance(semr.value, CollectiveSemantics) and semr.value.ordered_group_ranks:
+            semr = Slot.of(dataclasses.replace(semr.value, ordered_group_ranks=tuple(range(len(semr.value.ordered_group_ranks)))))
+    for a, b in (
+        (n0.logical_inputs, nr.logical_inputs), (n0.logical_outputs, nr.logical_outputs),
+        (n0.source_bindings, nr.source_bindings), (n0.logical_attrs, nr.logical_attrs),
+        (n0.ports, nr.ports), (n0.quant, nr.quant), (s0, sr),
+        (n0.execution, nr.execution), (n0.capture, nr.capture), (sem0, semr),
+    ):
+        if not _field_symmetric(a, b, self0, req0, self_r, req_r):
+            return False
+    return all(_nodes_symmetric(m0, mr, self0, req0, self_r, req_r) for m0, mr in zip(n0.contraction_members, nr.contraction_members, strict=True))
 
 
 def _ops_symmetric(
-    op0: OpSpec,
-    op_r: OpSpec,
+    op0: LogicalOpNode,
+    op_r: LogicalOpNode,
     self0: str,
     req0: _RequestAliases,
     self_r: str,
     req_r: _RequestAliases,
 ) -> bool:
     """Compare causal declarations while allowing replica-local request and rank names."""
-    if op0 is op_r:
-        return True
-    if op0.op_id != op_r.op_id or op0.deps != op_r.deps:
-        return False
-    return _values_symmetric(
-        _replica_relative_op(op0).semantic_projection(),
-        _replica_relative_op(op_r).semantic_projection(),
-        self0, req0, self_r, req_r,
-    )
+    return _nodes_symmetric(op0, op_r, self0, req0, self_r, req_r)
 
 def _stage_hardware_signature(
     execution: _DedupEligibilityView, replica: int,
 ) -> tuple[tuple[int, tuple[tuple[Hashable, ...], ...], tuple[tuple[str, float, int, str], ...]], ...]:
     """Exact per-stage die count and Engine resource tuple for one replica."""
-    pp = max(1, int(execution.case.runtime.parallel.pp))
-    engine = execution.engine
-    stages = []
-    for stage in range(pp):
-        ranks = tuple(execution.topology.ranks(replica, stage))
-        dies = execution.stage_dies.get((replica, stage), ())
-        die_sigs = tuple(d.resource_signature for d in dies)
-        stage_names = execution.stage_names.get((replica, stage), {})
-        res_sigs = tuple(
-            (
-                role,
-                engine.resources[rname].rate,
-                engine.resources[rname].units,
-                engine.resources[rname].policy,
-            )
-            for role, rname in sorted(stage_names.items())
-            if rname in engine.resources
+    pp, engine = max(1, int(execution.case.runtime.parallel.pp)), execution.engine
+    return tuple(
+        (
+            len(tuple(execution.topology.ranks(replica, stage))),
+            tuple(d.resource_signature for d in execution.stage_dies.get((replica, stage), ())),
+            tuple(
+                (role, engine.resources[rname].rate, engine.resources[rname].units, engine.resources[rname].policy)
+                for role, rname in sorted(execution.stage_names.get((replica, stage), {}).items())
+                if rname in engine.resources
+            ),
         )
-        stages.append((len(ranks), die_sigs, res_sigs))
-    return tuple(stages)
+        for stage in range(pp)
+    )
 
 
 def _external_input_signature(
@@ -330,13 +352,7 @@ def _external_input_signature(
             task = engine._tasks.get(ev.sequence)
             if task is None:
                 out.append((key, "unresolved_promise", ev.sequence))
-            elif (
-                task.remaining
-                or task.waiting
-                or task.acquire
-                or task.callback.present
-                or task.start_callback.present
-            ):
+            elif task.remaining or task.waiting or task.acquire or task.callback.present or task.start_callback.present:
                 out.append((key, "unresolved_task", ev.sequence))
             else:
                 eff_start = float(task.event.started) if task.event.started is not None else float(task.release)
@@ -345,19 +361,13 @@ def _external_input_signature(
 
 
 def _work_symmetry_signature(
-    work: IterationWork,
-) -> tuple[str, str, str, int, int, int, Slot[int], int, int, tuple[RequestView, ...]]:
+    work: _LogicalIterationWork,
+) -> tuple[str, str, int, int, int, Slot[int], int, tuple[NativeSelection, ...], tuple[RequestView, ...]]:
+    views = tuple(_request_view_signature(v) for v in work.plan.requests)
     return (
-        work.mode,
-        work.recipe,
-        work.replay_scope,
-        work.stage_count,
-        work.valid_tokens,
-        work.padded_tokens,
-        work.graph_bucket,
-        work.local_tokens,
-        len(work.ops),
-        tuple(_request_view_signature(v) for v in work.plan.requests),
+        work.mode, work.replay_scope, work.stage_count,
+        work.valid_tokens, work.padded_tokens, work.graph_bucket,
+        len(work.nodes), work.selections, views,
     )
 
 
@@ -373,41 +383,26 @@ def _rank_topology_profile(
         touched = [rk for rk in link.members if rk in rank_set]
         if not touched:
             continue
-        tx_rates = []
-        rx_rates = []
-        for rk in touched:
-            tx_name = f"{topology.namespace}link:{link.name}:tx:port{rk}"
-            rx_name = f"{topology.namespace}link:{link.name}:rx:port{rk}"
-            tx_r = engine.resources.get(tx_name)
-            rx_r = engine.resources.get(rx_name)
-            tx_rates.append(() if tx_r is None else ((tx_r.rate, tx_r.units, tx_r.policy),))
-            rx_rates.append(() if rx_r is None else ((rx_r.rate, rx_r.units, rx_r.policy),))
-        rail_val = topology.link_rail(link.name)
+        tx_rates = [() if (r := engine.resources.get(f"{topology.namespace}link:{link.name}:tx:port{rk}")) is None else ((r.rate, r.units, r.policy),) for rk in touched]
+        rx_rates = [() if (r := engine.resources.get(f"{topology.namespace}link:{link.name}:rx:port{rk}")) is None else ((r.rate, r.units, r.policy),) for rk in touched]
         entries.append((
-            link.semantics,
-            link.channel,
-            repr(rail_val),
-            len(link.members),
-            len(touched),
-            float(link.capacity_bytes_per_ms),
-            link.latency_us,
-            tuple(sorted(tx_rates, key=repr)),
-            tuple(sorted(rx_rates, key=repr)),
+            link.semantics, link.channel, repr(topology.link_rail(link.name)), len(link.members), len(touched),
+            float(link.capacity_bytes_per_ms), link.latency_us, tuple(sorted(tx_rates, key=repr)), tuple(sorted(rx_rates, key=repr)),
         ))
     entries.sort()
     return tuple(entries)
 
 
-def _dag_reachability_masks(ops: Sequence[OpSpec]) -> tuple[list[int], list[int]]:
-    """Exact ancestor and descendant bitmasks for one replica's op DAG."""
-    n = len(ops)
-    id_to_idx = {op.op_id: idx for idx, op in enumerate(ops)}
+def _dag_reachability_masks(nodes: Sequence[LogicalOpNode]) -> tuple[list[int], list[int]]:
+    """Exact ancestor and descendant bitmasks for one replica's SSA op DAG."""
+    n = len(nodes)
+    id_to_idx = {node.op_id: idx for idx, node in enumerate(nodes)}
     preds_by_idx: list[list[int]] = [[] for _ in range(n)]
     succs_by_idx: list[list[int]] = [[] for _ in range(n)]
     indeg = [0] * n
     in_order = True
-    for idx, op in enumerate(ops):
-        for dep in op.deps:
+    for idx, node in enumerate(nodes):
+        for dep in (*node.data_deps, *node.control_deps):
             pred = id_to_idx.get(dep)
             if pred is None or pred == idx:
                 continue
@@ -592,7 +587,7 @@ def _mc2_matrices_reciprocal(
 
 def _mc2_op_can_run_canonical(
     execution: _CohortPlacement,
-    op: OpSpec,
+    node: LogicalOpNode,
     r0: int,
     source_stage: int,
     *,
@@ -600,17 +595,15 @@ def _mc2_op_can_run_canonical(
     replicas: tuple[int, ...],
 ) -> bool:
     """True only when an MC2 op is guaranteed to execute canonical r0-only."""
-    if not can_r0_only or len(replicas) < _MIN_DEDUP_REPLICAS:
+    if not can_r0_only or len(replicas) < _MIN_DEDUP_REPLICAS or not execution.topology.links:
         return False
-    if not execution.topology.links:
-        return False
-    route = op.execution.moe.moe_route
+    route = node.execution.moe.moe_route
     if not route.present:
         return False
     geometry = route.value
     r0_ranks = tuple(execution.topology.ranks(r0, source_stage))
     local_k = len(r0_ranks)
-    ep_width = geometry.world_size.value_or(op.sharding.ep.value_or(0))
+    ep_width = geometry.world_size.value_or(node.sharding.ep.value_or(0))
     if local_k <= 0 or ep_width <= 1 or ep_width % local_k != 0:
         return False
     peer_replicas = replicas
@@ -633,7 +626,7 @@ def _mc2_op_can_run_canonical(
     assignments = geometry.assignments
     if assignments and tuple(row.index for row in assignments) != tuple(range(ep_width)):
         return False
-    peer = op.sharding.peer_traffic.value if op.sharding.peer_traffic.present else None
+    peer = node.sharding.peer_traffic.value if node.sharding.peer_traffic.present else None
     route_bytes: tuple[tuple[float, ...], ...] = ()
     if peer is not None:
         if peer.cells or peer.source_bytes or tuple(row.source_rank for row in peer.rows) != tuple(range(ep_width)):
@@ -657,69 +650,59 @@ def _mc2_op_can_run_canonical(
 
 def _has_unsynced_peer_die_overlap(
     execution: _CohortPlacement,
-    w0: IterationWork,
+    nodes0: tuple[LogicalOpNode, ...],
     r0: int,
     *,
     replicas: tuple[int, ...] = (),
     requires_peer_collectives: bool = False,
 ) -> bool:
-    """True when multi-stream r0 ops can genuinely overlap synthesized peer cohorts.
-
-    A multi-stream replica can still deduplicate bit-identically whenever every
-    non-barrier op on another stream in the same PP stage is strictly ordered
-    (ancestor or descendant in the op DAG) with every non-r0-only collective,
-    or when an overlapping MC2 op is provably eligible for canonical r0-only
-    cohort execution (zero synthesized peer replicas).
-    """
-    ops0 = w0.ops
-    if len({op.stream for op in ops0}) <= 1:
+    """True when multi-stream r0 ops can genuinely overlap synthesized peer cohorts."""
+    if len({node.stream for node in nodes0}) <= 1:
         return False
     can_r0_only = can_dedup_collective_to_canonical(
-        execution.topology, execution.engine,
-        requires_peer_collectives=requires_peer_collectives,
+        execution.topology, execution.engine, requires_peer_collectives=requires_peer_collectives,
     )
-    stage_non_barrier: dict[int, int] = {}
-    stage_stream_non_barrier: dict[tuple[int, str], int] = {}
-    collectives: list[tuple[int, OpSpec, int, str, bool, bool]] = []
-    for idx, op in enumerate(ops0):
-        if op.family != "barrier":
+    stage_non_barrier: defaultdict[int, int] = defaultdict(int)
+    stage_stream_non_barrier: defaultdict[tuple[int, str], int] = defaultdict(int)
+    collectives: list[tuple[int, LogicalOpNode, int, str, bool, bool]] = []
+    for idx, node in enumerate(nodes0):
+        if node.semantic_kind != "barrier":
             bit = 1 << idx
-            stage_non_barrier[op.stage] = stage_non_barrier.get(op.stage, 0) | bit
-            ss_key = (op.stage, op.stream)
-            stage_stream_non_barrier[ss_key] = stage_stream_non_barrier.get(ss_key, 0) | bit
-        has_group_axis = op.sharding.group_axis.present or op.sharding.comm_axis.present
-        source_stage = op.sharding.source_stage.value_or(op.stage)
-        is_mc2 = op.family in _NATIVE_MC2_FAMILIES or op.execution.moe.moe_transport_kind.text_or("") == "mc2"
+            stage_non_barrier[node.stage] |= bit
+            stage_stream_non_barrier[(node.stage, node.stream)] |= bit
+        has_group_axis = node.sharding.group_axis.present or node.sharding.comm_axis.present
+        source_stage = node.sharding.source_stage.value_or(node.stage)
+        is_mc2 = node.semantic_kind in _NATIVE_MC2_FAMILIES or node.execution.moe.moe_transport_kind.text_or("") == "mc2"
         if is_mc2 or has_group_axis:
-            collectives.append((idx, op, source_stage, op.stream, is_mc2, has_group_axis))
+            collectives.append((idx, node, source_stage, node.stream, is_mc2, has_group_axis))
     if not collectives:
         return False
-    anc, desc = _dag_reachability_masks(ops0)
-    for idx, op, source_stage, stream, is_mc2, has_group_axis in collectives:
-        other_mask = (
-            stage_non_barrier.get(source_stage, 0)
-            & ~stage_stream_non_barrier.get((source_stage, stream), 0)
-        )
+    anc, desc = _dag_reachability_masks(nodes0)
+    for idx, node, source_stage, stream, is_mc2, has_group_axis in collectives:
+        other_mask = stage_non_barrier[source_stage] & ~stage_stream_non_barrier[(source_stage, stream)]
         if not (other_mask & ~(anc[idx] | desc[idx] | (1 << idx))):
             continue
         if not can_r0_only and (is_mc2 or has_group_axis):
             return True
         if is_mc2 and not _mc2_op_can_run_canonical(
-            execution, op, r0, source_stage,
-            can_r0_only=can_r0_only, replicas=replicas,
+            execution, node, r0, source_stage, can_r0_only=can_r0_only, replicas=replicas,
         ):
             return True
     return False
 
 
-def _has_megamoe_cross_dp_group(ops: Sequence[OpSpec]) -> bool:
+def _has_megamoe_cross_dp_group(nodes: Sequence[LogicalOpNode]) -> bool:
     """Fail-closed on fused MegaMoE ops whose peer RX links require full cohort."""
-    for op in ops:
+    for node in nodes:
         is_megamoe = (
-            op.execution.moe.megamoe_geometry.present
-            or op.execution.lowering.implementation.value_or("") == "megamoe"
+            node.execution.moe.megamoe_geometry.present
+            or node.execution.lowering.implementation.value_or("") == "megamoe"
         )
-        if is_megamoe and (op.sharding.group_axis.present or op.sharding.comm_axis.present or op.link_bytes > 0.0):
+        if is_megamoe and (
+            node.sharding.group_axis.present
+            or node.sharding.comm_axis.present
+            or node.sharding.wire_bytes.value_or(0.0) > 0.0
+        ):
             return True
     return False
 
@@ -738,7 +721,7 @@ class CohortDedupEligibility:
 
 def evaluate_dp_cohort_dedup(
     execution: _DedupEligibilityView,
-    works: Mapping[int, IterationWork],
+    works: Mapping[int, _LogicalIterationWork],
     *,
     external_inputs: _ReplicaInputs | None = None,
     emitted_tokens: Mapping[str, int] | Mapping[int, Mapping[str, int]] | None = None,
@@ -750,13 +733,9 @@ def evaluate_dp_cohort_dedup(
         return CohortDedupEligibility(False, reason="disabled_or_singleton")
     engine = execution.engine
     external_inputs = external_inputs or {}
-    if (execution.readiness_report or execution.participant_profile
-            or execution.stream_owners
-            or execution.stream_quota_by_res
-            or execution.stars_queues
-            or execution.offload_policy is not None
-            or execution._joint_collective_trace is not None
-            or engine.memory.present or engine._memory_grants
+    if (execution.readiness_report or execution.participant_profile or execution.stream_owners
+            or execution.stream_quota_by_res or execution.stars_queues or execution.offload_policy is not None
+            or execution._joint_collective_trace is not None or engine.memory.present or engine._memory_grants
             or engine._trace_maxlen > 0 or engine._wave_recorder.present):
         return CohortDedupEligibility(False, reason="execution_state_active")
     if emitted_tokens is not None or memory_bindings is not None or state_accesses is not None:
@@ -767,10 +746,10 @@ def evaluate_dp_cohort_dedup(
     w0 = works[r0]
     if w0.mode != "graph":
         return CohortDedupEligibility(False, reason="non_graph_mode")
-    requires_peer_collectives = _has_megamoe_cross_dp_group(w0.ops)
+    nodes0 = w0.nodes
+    requires_peer_collectives = _has_megamoe_cross_dp_group(nodes0)
     if _has_unsynced_peer_die_overlap(
-        execution, w0, r0, replicas=replicas,
-        requires_peer_collectives=requires_peer_collectives,
+        execution, nodes0, r0, replicas=replicas, requires_peer_collectives=requires_peer_collectives,
     ):
         return CohortDedupEligibility(False, reason="unsynced_peer_die_overlap")
 
@@ -778,13 +757,10 @@ def evaluate_dp_cohort_dedup(
     hw0 = _stage_hardware_signature(execution, r0)
     ext0 = _external_input_signature(engine, external_inputs.get(r0, {}))
     pp = max(1, int(execution.case.runtime.parallel.pp))
-    ranks0 = tuple(
-        rk for stg in range(pp) for rk in execution.topology.ranks(r0, stg)
-    )
+    ranks0 = tuple(rk for stg in range(pp) for rk in execution.topology.ranks(r0, stg))
     topo0 = _rank_topology_profile(execution.topology, engine, ranks0)
     self0 = f"analysis{r0}:"
     req_map0 = _replica_req_map(w0)
-    ops0 = w0.ops
 
     for rep in replicas[1:]:
         wr = works[rep]
@@ -794,25 +770,20 @@ def evaluate_dp_cohort_dedup(
             return CohortDedupEligibility(False, reason="hardware_signature_mismatch")
         if _external_input_signature(engine, external_inputs.get(rep, {})) != ext0:
             return CohortDedupEligibility(False, reason="external_input_mismatch")
-        ranks_r = tuple(
-            rk for stg in range(pp) for rk in execution.topology.ranks(rep, stg)
-        )
+        ranks_r = tuple(rk for stg in range(pp) for rk in execution.topology.ranks(rep, stg))
         if _rank_topology_profile(execution.topology, engine, ranks_r) != topo0:
             return CohortDedupEligibility(False, reason="topology_profile_mismatch")
         rep_prefix = f"analysis{rep}:"
         req_map_r = _replica_req_map(wr)
-        for op0, op_r in zip(ops0, wr.ops, strict=True):
+        for op0, op_r in zip(nodes0, wr.nodes, strict=True):
             if not _ops_symmetric(op0, op_r, self0, req_map0, rep_prefix, req_map_r):
                 return CohortDedupEligibility(False, reason="op_asymmetry")
-    return CohortDedupEligibility(
-        True,
-        requires_peer_collectives=requires_peer_collectives,
-    )
+    return CohortDedupEligibility(True, requires_peer_collectives=requires_peer_collectives)
 
 
 def is_symmetric_dp_cohort(
     execution: _DedupEligibilityView,
-    works: Mapping[int, IterationWork],
+    works: Mapping[int, _LogicalIterationWork],
     *,
     external_inputs: _ReplicaInputs | None = None,
     emitted_tokens: Mapping[str, int] | Mapping[int, Mapping[str, int]] | None = None,
@@ -945,7 +916,7 @@ def can_dedup_collective_to_canonical(
     return True
 
 
-def mirror_deduplicated_step(step0: ScheduledIteration, replica: int, work: IterationWork) -> ScheduledIteration:
+def mirror_deduplicated_step(step0: ScheduledIteration, replica: int, work: _LogicalIterationWork) -> ScheduledIteration:
     """Build a peer replica's ScheduledIteration sharing canonical events."""
     req_ids_0 = [v.request_id for v in work.plan.requests]
 
@@ -994,61 +965,41 @@ def scale_dedup_accounting(
 
 
 def _build_link_mirror_classes(
-    topology: _CohortTopology,
-    cohort_ranks: frozenset[int],
+    topology: _CohortTopology, cohort_ranks: frozenset[int],
 ) -> dict[str, tuple[str, str, str, str, int, str]]:
     """Map each topology link name to its symmetric mirror equivalence class."""
     by_partition: dict[tuple[frozenset[int], str, str, str, str], list[str]] = {}
     meta_by_name: dict[str, tuple[frozenset[int], str, str, str, str]] = {}
     for link_name, link in topology.links.items():
-        channel = link.channel
-        scope = link.scope.value_or("")
-        semantics = link.semantics
-        rail_val = topology.link_rail(link_name)
-        members = frozenset(int(m) for m in link.members)
-        part_key = (members, channel, scope, semantics, repr(rail_val))
+        part_key = (frozenset(int(m) for m in link.members), link.channel, link.scope.value_or(""), link.semantics, repr(topology.link_rail(link_name)))
         meta_by_name[link_name] = part_key
         by_partition.setdefault(part_key, []).append(link_name)
     for names in by_partition.values():
         if len(names) > 1:
             names.sort()
-    classes: dict[str, tuple[str, str, str, str, int, str]] = {}
-    for link_name, (members, channel, scope, semantics, rail_repr) in meta_by_name.items():
-        if cohort_ranks and cohort_ranks <= members:
-            # Global link covering every participating cohort rank: keep exact link identity
-            # so parallel cluster-wide links never cross-contaminate one another.
-            tag = link_name
-        else:
-            # Partitioned link (e.g. intra-package D2D or intra-node slice): match symmetric
-            # sibling partitions by (channel, scope, semantics, rail, fanout, parallel ordinal).
-            siblings = by_partition[(members, channel, scope, semantics, rail_repr)]
-            tag = f"part:{siblings.index(link_name)}"
-        classes[link_name] = (channel, scope, semantics, rail_repr, len(members), tag)
-    return classes
+    return {
+        link_name: (
+            channel, scope, semantics, rail_repr, len(members),
+            link_name if cohort_ranks and cohort_ranks <= members else f"part:{by_partition[(members, channel, scope, semantics, rail_repr)].index(link_name)}",
+        )
+        for link_name, (members, channel, scope, semantics, rail_repr) in meta_by_name.items()
+    }
 
 
-def _link_mirror_class(
-    pfx: str,
-    link_classes: Mapping[str, tuple[str, str, str, str, int, str]],
-) -> _LinkClass:
+def _link_mirror_class(pfx: str, link_classes: Mapping[str, tuple[str, str, str, str, int, str]]) -> _LinkClass:
     """Classify a link resource prefix preserving channel, scope, rail, and partition identity."""
     if "link:" not in pfx:
         return (pfx,)
     ns_part, link_name = pfx.rsplit("link:", 1)
     cls = link_classes.get(link_name)
-    if cls is None:
-        return (ns_part, link_name)
-    return (ns_part, *cls)
+    return (ns_part, link_name) if cls is None else (ns_part, *cls)
 
 
 def _mirror_replica_resources(
-    engine: Engine, topology: _CohortTopology, r0: int, peers: tuple[int, ...],
-    pp: int, *, mirror_links: bool,
+    engine: Engine, topology: _CohortTopology, r0: int, peers: tuple[int, ...], pp: int, *, mirror_links: bool,
 ) -> None:
     """Mirror canonical die-local, UB die-injection, and symmetric link counters onto peer ranks."""
-    src_tag = f"@r{r0}:"
-    serviced = engine.serviced
-    busy = engine.busy_ms
+    src_tag, serviced, busy = f"@r{r0}:", engine.serviced, engine.busy_ms
     for res_name, amt in list(serviced.items()):
         if not amt or src_tag not in res_name:
             continue
@@ -1056,78 +1007,53 @@ def _mirror_replica_resources(
         for rep in peers:
             dst_name = res_name.replace(src_tag, f"@r{rep}:", 1)
             if dst_name in serviced:
-                serviced[dst_name] = amt
-                busy[dst_name] = b_val
+                serviced[dst_name], busy[dst_name] = amt, b_val
     r0_ranks = tuple(rk for s in range(pp) for rk in topology.ranks(r0, s))
-    if not r0_ranks:
+    if not r0_ranks or (not mirror_links and len(r0_ranks) <= 1):
         return
-    if not mirror_links and len(r0_ranks) <= 1:
-        return
-    all_ranks_by_rep = {
-        rep: tuple(rk for s in range(pp) for rk in topology.ranks(rep, s))
-        for rep in (r0, *peers)
-    }
-    cohort_ranks = frozenset(rk for rk_list in all_ranks_by_rep.values() for rk in rk_list)
-    link_classes = _build_link_mirror_classes(topology, cohort_ranks)
+    all_ranks_by_rep = {rep: tuple(rk for s in range(pp) for rk in topology.ranks(rep, s)) for rep in (r0, *peers)}
+    link_classes = _build_link_mirror_classes(topology, frozenset(rk for rks in all_ranks_by_rep.values() for rk in rks))
     port_by_class: dict[tuple[_LinkClass, str, int, float], tuple[float, float]] = {}
     pair_by_class: dict[tuple[_LinkClass, float], tuple[float, float]] = {}
     intra_pair_by_pos: dict[tuple[_LinkClass, int, int, float], tuple[float, float]] = {}
     ub_inj_by_pos: dict[tuple[str, str, int, float], tuple[float, float]] = {}
     resources = engine.resources
-    rank_to_rep_pos = {
-        rk: (rep, pos)
-        for rep, rk_list in all_ranks_by_rep.items()
-        for pos, rk in enumerate(rk_list)
-    }
+    rank_to_rep_pos = {rk: (rep, pos) for rep, rks in all_ranks_by_rep.items() for pos, rk in enumerate(rks)}
     r0_pos = {rk: pos for pos, rk in enumerate(r0_ranks)}
+
+    def _record_dir(
+        table: dict[tuple[_DirKey, str, int, float], tuple[float, float]],
+        key_head: _DirKey, direction: str, rk_id: int, rate_val: float, amt: float, b_val: float,
+    ) -> None:
+        if direction == "rx" and mirror_links:
+            info = rank_to_rep_pos.get(rk_id)
+            if info is not None:
+                k = (key_head, "rx", info[1], rate_val)
+                prev = table.get(k)
+                table[k] = (amt, b_val) if prev is None else (prev[0] + amt, prev[1] + b_val)
+        elif rk_id in r0_pos:
+            table[(key_head, direction, r0_pos[rk_id], rate_val)] = (amt, b_val)
+
     for res_name, amt in list(serviced.items()):
         if not amt:
             continue
         res_obj = resources.get(res_name)
-        rate_val = float(res_obj.rate) if res_obj is not None else 0.0
-        b_val = busy.get(res_name, 0.0)
-        m_ub = _UB_INJ_RE.match(res_name)
-        if m_ub:
-            pfx = m_ub.group("pfx")
-            direction = m_ub.groupdict("")["dir"]
-            rk_id = int(m_ub.group("rk"))
-            if direction == "rx" and mirror_links:
-                info = rank_to_rep_pos.get(rk_id)
-                if info is not None:
-                    ukey = (pfx, "rx", info[1], rate_val)
-                    prev_amt, prev_busy = ub_inj_by_pos.get(ukey, (0.0, 0.0))
-                    ub_inj_by_pos[ukey] = (prev_amt + amt, prev_busy + b_val)
-            elif rk_id in r0_pos:
-                ub_inj_by_pos[(pfx, direction, r0_pos[rk_id], rate_val)] = (amt, b_val)
+        rate_val, b_val = float(res_obj.rate) if res_obj is not None else 0.0, busy.get(res_name, 0.0)
+        if m_ub := _UB_INJ_RE.match(res_name):
+            gd = m_ub.groupdict("")
+            _record_dir(ub_inj_by_pos, gd["pfx"], gd["dir"], int(gd["rk"]), rate_val, amt, b_val)
+        elif "link:" not in res_name:
             continue
-        if "link:" not in res_name:
-            continue
-        m_port = _PORT_RE.match(res_name)
-        if m_port:
-            pfx = m_port.group("pfx")
-            direction = m_port.groupdict("")["dir"]
-            rk_id = int(m_port.group("rk"))
-            lclass = _link_mirror_class(pfx, link_classes)
-            if direction == "rx" and mirror_links:
-                info = rank_to_rep_pos.get(rk_id)
-                if info is not None:
-                    pkey = (lclass, "rx", info[1], rate_val)
-                    prev_amt, prev_busy = port_by_class.get(pkey, (0.0, 0.0))
-                    port_by_class[pkey] = (prev_amt + amt, prev_busy + b_val)
-            elif rk_id in r0_pos:
-                port_by_class[(lclass, direction, r0_pos[rk_id], rate_val)] = (amt, b_val)
-            continue
-        m_pair = _PAIR_RE.match(res_name)
-        if m_pair:
-            pfx = m_pair.group("pfx")
-            src_rk = int(m_pair.group("src"))
-            dst_rk = int(m_pair.group("dst"))
+        elif m_port := _PORT_RE.match(res_name):
+            gd = m_port.groupdict("")
+            _record_dir(port_by_class, _link_mirror_class(gd["pfx"], link_classes), gd["dir"], int(gd["rk"]), rate_val, amt, b_val)
+        elif m_pair := _PAIR_RE.match(res_name):
+            gd = m_pair.groupdict("")
+            src_rk, dst_rk = int(gd["src"]), int(gd["dst"])
             if src_rk in r0_pos:
-                lclass = _link_mirror_class(pfx, link_classes)
+                lclass = _link_mirror_class(gd["pfx"], link_classes)
                 if dst_rk in r0_pos:
-                    intra_pair_by_pos[(lclass, r0_pos[src_rk], r0_pos[dst_rk], rate_val)] = (
-                        amt, b_val,
-                    )
+                    intra_pair_by_pos[(lclass, r0_pos[src_rk], r0_pos[dst_rk], rate_val)] = (amt, b_val)
                 elif mirror_links:
                     pair_by_class.setdefault((lclass, rate_val), (amt, b_val))
     if not (port_by_class or pair_by_class or intra_pair_by_pos or ub_inj_by_pos):
@@ -1135,106 +1061,33 @@ def _mirror_replica_resources(
     for res_name in list(serviced):
         res_obj = resources.get(res_name)
         rate_val = float(res_obj.rate) if res_obj is not None else 0.0
-        m_ub = _UB_INJ_RE.match(res_name)
-        if m_ub:
-            pfx = m_ub.group("pfx")
-            direction = m_ub.groupdict("")["dir"]
-            rk_id = int(m_ub.group("rk"))
-            info = rank_to_rep_pos.get(rk_id)
-            if info is None or (info[0] == r0 and not (direction == "rx" and mirror_links)):
+        if m_ub := _UB_INJ_RE.match(res_name):
+            gd = m_ub.groupdict("")
+            direction, info = gd["dir"], rank_to_rep_pos.get(int(gd["rk"]))
+            if (
+                info is not None
+                and (info[0] != r0 or (direction == "rx" and mirror_links))
+                and (val := ub_inj_by_pos.get((gd["pfx"], direction, info[1], rate_val))) is not None
+            ):
+                serviced[res_name], busy[res_name] = val
+        elif "link:" not in res_name:
+            continue
+        elif m_port := _PORT_RE.match(res_name):
+            gd = m_port.groupdict("")
+            direction, info = gd["dir"], rank_to_rep_pos.get(int(gd["rk"]))
+            if info is not None and (info[0] != r0 or (direction == "rx" and mirror_links)):
+                lclass = _link_mirror_class(gd["pfx"], link_classes)
+                if (val := port_by_class.get((lclass, direction, info[1], rate_val))) is not None:
+                    serviced[res_name], busy[res_name] = val
+        elif (m_pair := _PAIR_RE.match(res_name)) and serviced[res_name] == 0.0:
+            gd = m_pair.groupdict("")
+            src_info, dst_info = rank_to_rep_pos.get(int(gd["src"])), rank_to_rep_pos.get(int(gd["dst"]))
+            if src_info is None or dst_info is None or (src_info[0] == r0 and dst_info[0] == r0):
                 continue
-            val = ub_inj_by_pos.get((pfx, direction, info[1], rate_val))
+            lclass = _link_mirror_class(gd["pfx"], link_classes)
+            val = (
+                intra_pair_by_pos.get((lclass, src_info[1], dst_info[1], rate_val))
+                if src_info[0] == dst_info[0] else (pair_by_class.get((lclass, rate_val)) if mirror_links else None)
+            )
             if val is not None:
                 serviced[res_name], busy[res_name] = val
-            continue
-        if "link:" not in res_name:
-            continue
-        m_port = _PORT_RE.match(res_name)
-        if m_port:
-            pfx = m_port.group("pfx")
-            direction = m_port.groupdict("")["dir"]
-            rk_id = int(m_port.group("rk"))
-            info = rank_to_rep_pos.get(rk_id)
-            if info is None or (info[0] == r0 and not (direction == "rx" and mirror_links)):
-                continue
-            lclass = _link_mirror_class(pfx, link_classes)
-            val = port_by_class.get((lclass, direction, info[1], rate_val))
-            if val is not None:
-                serviced[res_name], busy[res_name] = val
-            continue
-        m_pair = _PAIR_RE.match(res_name)
-        if m_pair and serviced[res_name] == 0.0:
-            pfx = m_pair.group("pfx")
-            src_rk = int(m_pair.group("src"))
-            dst_rk = int(m_pair.group("dst"))
-            src_info = rank_to_rep_pos.get(src_rk)
-            dst_info = rank_to_rep_pos.get(dst_rk)
-            if src_info is None or dst_info is None:
-                continue
-            if src_info[0] == r0 and dst_info[0] == r0:
-                continue
-            lclass = _link_mirror_class(pfx, link_classes)
-            if src_info[0] == dst_info[0]:
-                val = intra_pair_by_pos.get((lclass, src_info[1], dst_info[1], rate_val))
-            elif mirror_links:
-                val = pair_by_class.get((lclass, rate_val))
-            else:
-                val = None
-            if val is not None:
-                serviced[res_name], busy[res_name] = val
-
-
-def expand_dedup_graph_artifacts(
-    execution: _DedupArtifacts,
-    records: list[_TimelineEntry],
-    graphs: Mapping[int, tuple[OpSpec, ...]],
-    **options: Unpack[_TimelineFilter],
-) -> int:
-    """Reconstruct peer-replica timeline records and conserved resource counters."""
-    timeline_replicas = options.get("timeline_replicas")
-    dedup_meta = execution._dedup_cohorts
-    if not dedup_meta:
-        return 0
-    engine = execution.engine
-    topology = execution.topology
-    pp = max(1, int(execution.case.runtime.parallel.pp))
-    r0_records_by_rep: dict[int, list[_TimelineEntry]] = {}
-    for rec in records:
-        r0_records_by_rep.setdefault(rec["replica"], []).append(rec)
-    new_records: list[_TimelineEntry] = []
-    skipped_occurrences = 0
-    for entry in dedup_meta:
-        r0 = entry["canonical"]
-        peers = entry["peers"]
-        mirror_links = entry["mirror_links"]
-        _mirror_replica_resources(
-            engine, topology, r0, peers, pp, mirror_links=mirror_links,
-        )
-        base_recs = r0_records_by_rep.get(r0, ())
-        if not base_recs:
-            continue
-        base_non_barrier = sum(rec["op"].family != "barrier" for rec in base_recs)
-        r0_prefix = f"r{r0}:"
-        for rep in peers:
-            if timeline_replicas is not None and rep not in timeline_replicas:
-                skipped_occurrences += base_non_barrier
-                continue
-            rep_ops = {op.op_id: op for op in graphs.get(rep, ())}
-            rep_prefix = f"r{rep}:"
-            for rec in base_recs:
-                op0 = rec["op"]
-                op_r = rep_ops.get(op0.op_id, op0)
-                preds = tuple(
-                    (rep_prefix + p[len(r0_prefix):]) if p.startswith(r0_prefix) else p
-                    for p in rec["predecessors"]
-                )
-                new_records.append({
-                    **rec,
-                    "id": f"r{rep}:{op_r.op_id}",
-                    "op": op_r,
-                    "replica": rep,
-                    "predecessors": preds,
-                })
-    if new_records:
-        records.extend(new_records)
-    return skipped_occurrences

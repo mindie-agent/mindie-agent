@@ -77,6 +77,7 @@ def run_cli(argv: Sequence[str]) -> int:
     from mindie_agent.profiler.sim_export import use_sim_export_services
 
     from .context import guard_resource_write
+    from .profile_analysis import run_analysis_cli
 
     def reconcile(args: Namespace) -> dict[str, object]:
         from .reconciliation_bridge import reconcile_case_from_cli_args
@@ -84,7 +85,9 @@ def run_cli(argv: Sequence[str]) -> int:
         return reconcile_case_from_cli_args(args)
 
     with use_sim_export_services(_sim_export_services()), use_sim_reconcile_bridge(reconcile):
-        return profiler_cli(argv, guard_write=guard_resource_write, run_remote=run_remote_fabric_probe)
+        return profiler_cli(
+            argv, guard_write=guard_resource_write, run_remote=run_remote_fabric_probe, run_analysis=run_analysis_cli,
+        )
 
 
 def run_remote_fabric_probe(
@@ -359,6 +362,8 @@ def run_http_profile_window(
     receipt_path: str | Path | None = None,
     timeout_s: float = 60.0,
     export_timeout_s: float | None = None,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
     workload_fn: Callable[[dict[str, Any]], Mapping[str, Any] | None] | None = None,
     controller_cls: type[Any] | None = None,
     reconcile_state: Literal["open", "closed", "failed"] | None = None,
@@ -405,7 +410,8 @@ def run_http_profile_window(
     if reconcile_state is not None and reconcile_evidence:
         controller.reconcile(reconcile_state, evidence=reconcile_evidence)
 
-    start_raw = controller.start()
+    limits = prof_collect.profile_iteration_options("start_profile", delay_iterations, max_iterations)
+    start_raw = controller.start(**limits)
     start_receipt = _http_receipt_from_collect_result(
         "start",
         _resolve_http_capture_endpoint(endpoint, "start"),
@@ -886,11 +892,19 @@ def _sim_export_services():
 
         parse_case(case)
 
-    def export_structure(*args, **kwargs):
+    def export_structure(case, **kwargs):
+        from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+        from mindie_agent.sim.prediction.structure import parse_case
         from mindie_agent.sim.public import api as _api  # noqa: F401 - initialize Sim SDK
         from mindie_agent.sim.public.structure import export_structure
 
-        return export_structure(*args, **kwargs)
+        # The profiler exports its declaration in the case. Regeneration must
+        # preserve an explicit structural probe without overriding a caller's mode.
+        parsed = parse_case(case)
+        probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+        if parsed.runtime.admission.stage_e_admission_mode == probe and "admission_mode" not in kwargs:
+            kwargs["admission_mode"] = probe
+        return export_structure(parsed, **kwargs)
 
     def compare_cohorts(*args, **kwargs):
         from mindie_agent.sim.cohort_accuracy import compare_cohorts
@@ -903,10 +917,117 @@ def _sim_export_services():
 
         return ExecutionEnvironment
 
-    def op_spec():
-        from mindie_agent.sim.schema.operators import OpSpec
+    def op_spec() -> type:
+        from typing import get_args
 
-        return OpSpec
+        from mindie_agent.sim.ir.bindings import ModelingError, parse_dtype_code
+        from mindie_agent.sim.ir.domain_types import OpFamilyId
+        from mindie_agent.sim.ir.leaf_program import ComputePrecision, ResourceWorkTerms
+        from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+        from mindie_agent.sim.ir.op_contracts import OpQuantContract
+        from mindie_agent.sim.ir.op_domain_contracts import (
+            EMPTY_LOGICAL_OP_ATTRIBUTES,
+            LogicalMatrixGeometry,
+            LogicalOpAttributes,
+            MatrixEpilogueContract,
+        )
+        from mindie_agent.sim.ir.op_enums import KernelFamily, parse_kernel_family
+        from mindie_agent.sim.ir.op_execution_contracts import (
+            OpExecutionContract,
+            OpLoweringContract,
+        )
+        from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
+        from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+        matrix_rank = 3
+        kernel_families = frozenset(get_args(KernelFamily))
+        roles: dict[str, LogicalRole] = {
+            "prefill": "prefill", "decode": "decode", "mixed": "mixed", "denoise": "denoise",
+            "denoise_step": "denoise", "text_encode": "text_encode", "vae_decode": "vae_decode",
+            "vision_encode": "vision_encode", "draft": "draft", "draft_prefill": "draft",
+            "verify": "verify", "primitive": "decode",
+        }
+        precisions: dict[str, ComputePrecision] = {
+            "bf16": "bf16", "fp16": "fp16", "fp32": "fp32", "hf32": "hf32",
+            "int8": "int8", "int4": "int4", "fp8_e4m3": "fp8_e4m3", "fp8_e5m2": "fp8_e5m2",
+            "hifloat8": "hifloat8", "mxfp8": "mxfp8", "mxfp4": "mxfp4", "fp4_e2m1": "fp4_e2m1",
+        }
+
+        class _LogicalOpMeta(type):
+            """Metaclass factory returning pure-SSA ``LogicalOpNode`` from ``NativeOpSpec`` fields."""
+
+            def __call__(
+                cls,
+                *,
+                op_id: str, family: str, phase: str, stage: int, layer: int,
+                requests: Sequence[object], semantic_shape: Sequence[int], local_shape: Sequence[int],
+                padded_shape: Sequence[int], launch_shape: Sequence[int], flops: float, hbm_bytes: float,
+                mte2_bytes: float, mte3_bytes: float, vector_ops: float, dtype: str,
+                matrix_flops: Sequence[tuple[str, float]], metadata: Sequence[tuple[str, object]],
+            ) -> LogicalOpNode:
+                del semantic_shape, padded_shape, launch_shape
+                semantic_family_slot: Slot[OpFamilyId] = EMPTY_SLOT
+                if family in kernel_families:
+                    semantic_kind: KernelFamily = parse_kernel_family(family)
+                else:
+                    semantic_kind, semantic_family_slot = "custom", Slot.of(OpFamilyId(family))
+                if phase not in roles:
+                    raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+                dtype_code = parse_dtype_code(dtype)
+                shape = tuple(int(dim) for dim in local_shape)
+                aic_entries = [(precisions[dt], float(fl)) for dt, fl in matrix_flops if fl > 0.0 and dt in precisions]
+                if not aic_entries and flops > 0.0 and dtype in precisions:
+                    aic_entries.append((precisions[dtype], float(flops)))
+                hbm_read = float(mte2_bytes) if (mte2_bytes > 0.0 or mte3_bytes > 0.0) else float(hbm_bytes)
+                resource_work = ResourceWorkTerms(
+                    aic_flops=tuple(aic_entries), aiv_ops=float(vector_ops),
+                    mte2_aic_bytes=float(mte2_bytes) if flops > 0.0 else 0.0,
+                    mte2_aiv_bytes=0.0 if flops > 0.0 else float(mte2_bytes),
+                    mte3_bytes=float(mte3_bytes), hbm_read_bytes=hbm_read, hbm_write_bytes=float(mte3_bytes),
+                )
+                packed_weight: Slot[int] = EMPTY_SLOT
+                matrix_groups: Slot[int] = EMPTY_SLOT
+                matrix_epilogue: Slot[MatrixEpilogueContract] = EMPTY_SLOT
+                for key, val in metadata:
+                    if key == "packed_weight_bytes" and type(val) is int:
+                        packed_weight = Slot.of(val)
+                    elif key == "matrix_groups" and type(val) is int:
+                        matrix_groups = Slot.of(val)
+                    elif key == "matrix_epilogue" and isinstance(val, Mapping):
+                        matrix_epilogue = Slot.of(MatrixEpilogueContract(
+                            row_scale_bytes=float(val["row_scale_bytes"]) if "row_scale_bytes" in val else 0.0,
+                            column_scale_bytes=float(val["column_scale_bytes"]) if "column_scale_bytes" in val else 0.0,
+                            operations_per_output=float(val["operations_per_output"]) if "operations_per_output" in val else 0.0,
+                        ))
+                is_mat = len(shape) == matrix_rank
+                return LogicalOpNode(
+                    op_id=op_id, semantic_kind=semantic_kind, layer_idx=layer, role=roles[phase],
+                    logical_inputs=(TensorSpec("input", shape, dtype_code, round(mte2_bytes)),) if mte2_bytes > 0.0 else (),
+                    logical_outputs=(TensorSpec("output", shape, dtype_code, round(mte3_bytes)),),
+                    data_deps=(), control_deps=(), quant_role=semantic_kind,
+                    logical_attrs=(
+                        LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(m=shape[0], n=shape[1], k=shape[2])))
+                        if is_mat else EMPTY_LOGICAL_OP_ATTRIBUTES
+                    ),
+                    quant=OpQuantContract(
+                        compute_dtype=Slot.of(dtype_code), output_dtype=Slot.of(dtype_code),
+                        packed_weight_bytes=packed_weight, matrix_epilogue=matrix_epilogue,
+                    ),
+                    execution=OpExecutionContract(
+                        lowering=OpLoweringContract(
+                            semantic_family=semantic_family_slot,
+                            resource_work=Slot.of(resource_work),
+                            matrix_groups=matrix_groups,
+                        ),
+                        matrix=Slot.of(MatrixExecutionDeclaration(matrix_shape=Slot.of(shape))) if is_mat else EMPTY_SLOT,
+                    ),
+                    stage=stage, requests=tuple(str(req) for req in requests),
+                )
+
+        class _LogicalOpFactory(metaclass=_LogicalOpMeta):
+            """Type handle passed via ``SimExportServices.op_spec`` to construct ``LogicalOpNode``."""
+
+        return _LogicalOpFactory
 
     def simulate_native_call(*args, **kwargs):
         from mindie_agent.sim.public import simulate_native_call

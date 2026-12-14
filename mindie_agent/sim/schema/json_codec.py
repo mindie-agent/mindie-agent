@@ -14,9 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from math import copysign, isfinite
-from typing import TypeAlias, TypeVar
-
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from typing import TypeAlias
 
 from .json_wire import JsonNull, project_json
 from .json_wire import JsonObject as JsonObject
@@ -131,14 +129,3 @@ def freeze_json_dedup(
     return _freeze_interned(
         value, intern if isinstance(intern, dict) else {}, id_memo if isinstance(id_memo, dict) else {},
     )
-
-
-_Field = TypeVar("_Field")
-
-
-def declared_field(entries: Sequence[tuple[str, _Field]], name: str) -> Slot[_Field]:
-    """Look up a declaration with the same last-wins order as the wire record."""
-    for key, value in reversed(entries):
-        if key == name:
-            return Slot.of(value)
-    return EMPTY_SLOT

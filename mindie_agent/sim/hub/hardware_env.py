@@ -25,7 +25,6 @@ from mindie_agent.contracts.calibration_custody import (
     CalibrationBundleCustody,
     CalibrationReceipt,
     assert_no_blackbox_luts,
-    check_driver_quarantine,
     verify_calibration_bundle,
 )
 from mindie_agent.contracts.cann_abi import parse_cann_version
@@ -40,7 +39,11 @@ from mindie_agent.sim.backends.ascend import (
 )
 from mindie_agent.sim.backends.ascend_channels import canonical_fabric_tier, is_ub_direct_protocol
 from mindie_agent.sim.custom_hardware import parse_hardware
-from mindie_agent.sim.hardware_derivation import derive_hardware_sku, physical_hbm_peak_bytes_per_s
+from mindie_agent.sim.hardware_derivation import (
+    derive_hardware_sku,
+    derived_l2_read_ratio,
+    physical_hbm_peak_bytes_per_s,
+)
 from mindie_agent.sim.ir import (
     AllocatorConfSemantics,
     CommFabricTopology,
@@ -65,6 +68,7 @@ from mindie_agent.sim.ir.bindings import (
     PipeRateContract,
     PipeRateEntry,
     PipeRateScopeEntry,
+    PrimitiveBandEntry,
     RateUnitScope,
     ResourceKey,
     ServiceModeRateEntry,
@@ -85,6 +89,7 @@ from mindie_agent.sim.ir.total_values import (
     scalar_present,
 )
 from mindie_agent.sim.primitives.loader import (
+    ANALYTICAL_TRANSFER_SOURCES,
     DispatchCost,
     PrimitiveMode,
     VerifiedCalibrationBundle,
@@ -93,7 +98,7 @@ from mindie_agent.sim.primitives.loader import (
     load_primitives,
     resolve_sim_rate_overlay,
 )
-from mindie_agent.sim.primitives.schema import PrimitiveTable
+from mindie_agent.sim.primitives.schema import MAX_CALIBRATED_CV_PCT, PrimitiveTable
 from mindie_agent.sim.primitives.tilelang import TILELANG_DEFAULT_ARCH_PRESET, _project_tilelang
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, _positive_float
@@ -234,7 +239,12 @@ def primitive_calibration_target(machine: Hardware) -> tuple[str, Slot[tuple[int
     """Resolve the compatible parent and its calibration core counts for a derived SKU."""
     assumptions = dict(machine.assumptions)
     parent = assumptions.get("derivation.base")
-    if not parent or assumptions.get("derivation.sku") != machine.sku:
+    analytical = machine.arch_family == "A5" and machine.sku in ANALYTICAL_TRANSFER_SOURCES
+    if analytical:
+        parent = ANALYTICAL_TRANSFER_SOURCES[machine.sku]
+    elif assumptions.get("derivation.sku") != machine.sku:
+        return machine.sku, Slot()
+    if not parent:
         return machine.sku, Slot()
     parent = _base_sku(parent)
     profile = _registered_profile(parent)
@@ -250,7 +260,7 @@ def primitive_calibration_target(machine: Hardware) -> tuple[str, Slot[tuple[int
     calibration = machine.source.get("calibration")
     parent_calibration = _profile_record(_profile_record(profile, "source"), "calibration")
     # A2/A3 derivations may inherit nominal profile provenance alongside bundled measurements.
-    if isinstance(calibration, dict) and calibration.get("calibrated") is False and (
+    if not analytical and isinstance(calibration, dict) and calibration.get("calibrated") is False and (
         calibration.get("source_sku") != parent or parent_calibration.get("calibrated") is True
     ):
         return machine.sku, Slot()
@@ -353,7 +363,10 @@ def _base_fabric(hardware: Hardware) -> CommFabricTopology:
             usable_for_override=False,
         ))
     pod_size = Slot.of(superpod) if superpod is not None else EMPTY_SLOT
-    tiers.sort(key=lambda tier: tier.tier)
+    def tier_name(item: FabricTierSpec) -> FabricTier:
+        return item.tier
+
+    tiers.sort(key=tier_name)
     return CommFabricTopology(hardware.dies_per_package, width, pod_size, tuple(tiers))
 
 
@@ -434,6 +447,81 @@ def _pipe_rate_scope(name: str) -> RateUnitScope:
     return "chip_total"
 
 
+def sku_capacity_contracts(hw: ResolvedHardwareEnv) -> tuple[PipeRateContract, ...]:
+    """Return independent die-wide ceilings for the exact installed SKU.
+
+    Read nominal declarations separately from the resolved replay table.
+    Calibration can invalidate a bound but never supplies its upper rate.
+    A mixed-mode row uses the fastest supported path, including a vector
+    fused multiply-add if a term counts FLOPs rather than lane instructions.
+    """
+    if not hw.microarch.present:
+        return ()
+    arch = hw.microarch.value
+    sku = hw.canonical_sku
+    profile = _registered_profile(sku)
+    device = _profile_record(profile, "device")
+    source = _profile_record(profile, "source")
+    declaration = _profile_record(source, "declaration")
+    if (not _profile_text(source, "revision") or _profile_text(profile, "architecture") != hw.soc_arch
+            or _profile_integer(declaration, "aic_count_per_die") != arch.aic_count
+            or _profile_integer(declaration, "aiv_count_per_die") != arch.aiv_count):
+        return ()
+    clock = _profile_number(declaration, "configured_clock_mhz") * _MHZ_TO_HZ
+    clock_valid = (0 < arch.clock_hz <= clock and arch.nominal_clock_hz == clock
+                   and (not hw.observed_clock.present or hw.observed_clock.value.ratio_vs_nominal <= 1))
+    rates = _profile_record(device, "rates")
+    fastest: dict[str, float] = {}
+    modes = _profile_record(device, "service_modes")
+    for name in modes:
+        mode = _profile_record(modes, name)
+        pipe = _profile_text(mode, "resource")
+        rate = _profile_number(mode, "rate")
+        if rate > 0 and (pipe not in fastest or rate > fastest[pipe]):
+            fastest[pipe] = rate
+    # Generic vector work can mix FP16/BF16 and FP32 instructions. A lower
+    # throughput denominator could incorrectly rule out a faster precision.
+    vector_peak = max(
+        (_profile_number(declaration, key) * _FLOPS_PER_TFLOP for key in declaration
+         if key.startswith("vector_") and key.endswith("_fma_tflops_per_die")), default=0.0,
+    )
+    if vector_peak > 0 and ("vector" not in fastest or vector_peak > fastest["vector"]):
+        fastest["vector"] = vector_peak
+    contracts: list[PipeRateContract] = []
+    for sealed in arch.pipe_rate_contracts:
+        pipe = sealed.pipe.value
+        if _pipe_is_clock_bound(pipe) and not clock_valid:
+            continue
+        nominal = _profile_number(rates, pipe)
+        if nominal <= 0 or sealed.upper_evidence_ref != f"sku:{sku}:{pipe}":
+            continue
+        selected = hw.pipe_rate_contract(pipe)
+        if (not selected.present or selected.value.upper_evidence_ref != sealed.upper_evidence_ref
+                or selected.value.physical_upper_rate != nominal
+                or arch.resolve_chip_rate(sealed.physical_upper_rate, sealed.scope) != nominal):
+            continue
+        upper = max(nominal, fastest[pipe]) if pipe in fastest else nominal
+        if pipe == "vector" and (not vector_peak or any(
+            peak * _FLOPS_PER_TFLOP > upper for _, peak in hw.vector_peaks_tflops
+        )):
+            continue
+        if pipe == "hbm" and (upper < hw.hbm_peak_gbps * _BYTES_PER_GB
+                              or nominal != _profile_number(declaration, "hbm_peak_bw_gbps") * _BYTES_PER_GB):
+            continue
+        evidence = sealed.upper_evidence_ref if upper == nominal else f"sku:{sku}:{pipe}:fastest_mode"
+        contracts.append(PipeRateContract(sealed.pipe, selected.value.replay_rate, upper, evidence))
+    if clock_valid:
+        peaks = _profile_record(device, "compute_peaks")
+        for dtype, tflops in hw.cube_peaks_tflops:
+            peak = _profile_number(peaks, dtype)
+            if 0 < tflops <= peak / _FLOPS_PER_TFLOP:
+                key = ResourceKey(f"cube.{dtype}")
+                contracts.append(PipeRateContract(
+                    key, min(tflops * _FLOPS_PER_TFLOP, peak), peak, f"sku:{sku}:compute_peaks:{dtype}",
+                ))
+    return tuple(contracts)
+
+
 def _band_at_clock(key: str, rate: float, ratio: float) -> float:
     primitive, metric = key.split(".", 1)
     if primitive.startswith(("P12_", "P13_", "P14_")) and "_ns." in metric:
@@ -506,6 +594,7 @@ def _microarch(
         ub_bytes=buffers.get("ub", 0),
         l2_bytes=hierarchy.l2_capacity_bytes,
         l2_effective_fraction=hierarchy.l2_effective_fraction,
+        write_allocate=hierarchy.write_allocate,
         l2_line_bytes=access.l2_line_bytes if access is not None else hierarchy.cache_line_bytes,
         l2_sector_bytes=access.l2_sector_bytes if access is not None else DEFAULT_L2_SECTOR_BYTES,
         hbm_read_gbps=datapath.require_hbm_read_bytes_per_s() / _BYTES_PER_GB,
@@ -570,7 +659,7 @@ def _vector_peaks(
 
 def _template_calibration(
     table: Slot[PrimitiveTable], datapath: DatapathCapabilitySpec, binding: PrimitiveTableBinding,
-    clock: Slot[ObservedClockSpec], *, hbm_rate_ratio: float,
+    clock: Slot[ObservedClockSpec], *, hbm_rate_ratio: float, l2_rate_ratio: float,
 ) -> tuple[Slot[PhysicalRateOverlay], Slot[TileLangCalibrationBinding]]:
     if not table.present or binding.mode == "disabled":
         return Slot(), Slot()
@@ -580,7 +669,7 @@ def _template_calibration(
         tilelang = Slot.of(_project_tilelang(source).to_binding())
     overlay = resolve_sim_rate_overlay(
         source, datapath, clock_ratio=clock.value.ratio_vs_calibration if clock.present else 1.0,
-        hbm_rate_ratio=hbm_rate_ratio,
+        hbm_rate_ratio=hbm_rate_ratio, l2_rate_ratio=l2_rate_ratio,
     )
     return Slot.of(overlay), tilelang
 
@@ -588,7 +677,8 @@ def _template_calibration(
 def _derived_hbm_datapath(
     machine: Hardware, parent_sku: str, datapath: DatapathCapabilitySpec,
 ) -> tuple[DatapathCapabilitySpec, float]:
-    if "derivation.hbm_rate_bytes_per_s" not in dict(machine.assumptions):
+    analytical = ANALYTICAL_TRANSFER_SOURCES.get(machine.sku) == parent_sku
+    if not analytical and "derivation.hbm_rate_bytes_per_s" not in dict(machine.assumptions):
         return datapath, 1.0
     die = machine.dies[0]
     profile = _registered_profile(parent_sku)
@@ -596,6 +686,9 @@ def _derived_hbm_datapath(
     if peak <= 0:
         raise ModelingError(f"hardware_parent_hbm_rate_missing:{parent_sku}")
     ratio = die.total_rate("hbm") / peak
+    if analytical:
+        # The target SKU already declares its own directional port ceilings.
+        return datapath, ratio
     # Derivation scales the aggregate HBM supply. Directional caps in the
     # serialized case still reflect the parent declaration.
     return replace(
@@ -607,8 +700,8 @@ def _derived_hbm_datapath(
     ), ratio
 
 
-def _scale_hbm_bands(
-    binding: PrimitiveTableBinding, datapath: DatapathCapabilitySpec, ratio: float,
+def _scale_die_bands(
+    binding: PrimitiveTableBinding, datapath: DatapathCapabilitySpec, ratio: float, l2_ratio: float,
 ) -> PrimitiveTableBinding:
     limits = {
         "P01_datacopy.hbm_read_bytes_per_s": datapath.require_hbm_read_bytes_per_s(),
@@ -622,8 +715,12 @@ def _scale_hbm_bands(
         if stat in bandwidth_stats:
             if metric in limits:
                 value = min(value * ratio, limits[metric])
-            elif metric in {"P01_datacopy.hbm_rw11_bytes_per_s", "P01_datacopy.hbm_rw21_bytes_per_s"}:
+            elif metric in {"P01_datacopy.hbm_rw11_bytes_per_s", "P01_datacopy.hbm_rw21_bytes_per_s",
+                            "P04_mte3_store.atomic_rmw_bytes_per_s"}:
                 value *= ratio
+            elif metric in {"P05_l2_residency_reuse.l2_die_bytes_per_s",
+                            "P05_l2_residency_reuse.l2_contiguous_bytes_per_s"}:
+                value *= l2_ratio
         bands.append(replace(entry, value=value))
     return replace(binding, band_entries=tuple(bands))
 
@@ -634,7 +731,7 @@ _HCCL_DEFAULT_MODE: Mapping[str, HcclOpExpansionMode] = MappingProxyType({"A2": 
 _HCCL_ALLOWED_MODES = MappingProxyType({
     "A2": frozenset({"HOST", "HOST_TS", "AI_CPU", "AIV", "SDMA"}),
     "A3": frozenset({"AI_CPU", "HOST", "AIV", "SDMA"}),
-    "A5": frozenset({"CCU_SCHED", "AI_CPU", "HOST", "AIV", "SDMA"}),
+    "A5": frozenset({"CCU_MS", "CCU_SCHED", "AI_CPU", "HOST", "AIV", "SDMA"}),
 })
 _HCCL_ALGORITHMS = MappingProxyType({
     "na": "na", "ring": "ring", "h-d_r": "halving_doubling",
@@ -646,12 +743,69 @@ _HCCL_ALGORITHMS = MappingProxyType({
 })
 
 
+_HCCL_COMM_CONFIG_ENUM_MAP = MappingProxyType({
+    1: ("HOST", False),
+    2: ("AI_CPU", False),
+    3: ("AIV", False),
+    4: ("AIV", True),
+    5: ("CCU_MS", False),
+    6: ("CCU_SCHED", False),
+    7: ("AI_CPU", False),
+})
+_HCCL_STRING_MODE_MAP = MappingProxyType({
+    "AIV": ("AIV", False),
+    "AIV_ONLY": ("AIV", True),
+    "AI_CPU": ("AI_CPU", False),
+    "AICPU": ("AI_CPU", False),
+    "AICPU_TS": ("AI_CPU", False),
+    "HOST": ("HOST", False),
+    "HOST_TS": ("HOST_TS", False),
+    "SDMA": ("SDMA", False),
+    "CCU": ("CCU_SCHED", False),
+    "CCU_SCHED": ("CCU_SCHED", False),
+    "CCU_SCHED_ONLY": ("CCU_SCHED", True),
+    "CCU_MS": ("CCU_MS", False),
+    "CCU_MS_ONLY": ("CCU_MS", True),
+})
+
+
 def _validate_hccl_expansion(mode: str, arch: str) -> HcclOpExpansionMode:
     if mode in _HCCL_ALLOWED_MODES.get(arch, _EXPANSION_MODES):
         for valid in _EXPANSION_MODES:
             if mode == valid:
                 return valid
     raise ModelingError(f"hccl_op_expansion_mode_invalid:{arch}:{mode}")
+
+
+def decode_hccl_expansion_mode(raw: str | int, arch: str) -> tuple[HcclOpExpansionMode, bool]:
+    """Decode explicit HCCL_OP_EXPANSION_MODE or HcclCommConfig.hcclOpExpansionMode enum.
+
+    Enum 4 is forced AIV (AIV_ONLY); enum 6 is CCU_SCHED (never forced AIV); enum 0 is default.
+    """
+    norm_arch = parse_soc_arch(arch)
+    if isinstance(raw, bool):
+        raise ModelingError(f"hccl_op_expansion_mode_invalid:{norm_arch}:{raw}")
+    if isinstance(raw, int):
+        enum_val: int | None = raw
+        token = str(raw)
+    else:
+        token = raw.strip().upper()
+        enum_val = int(token) if token.isascii() and token.isdecimal() else None
+    if enum_val is not None:
+        if enum_val == 0:
+            default_mode = _HCCL_DEFAULT_MODE.get(norm_arch)
+            return ("HOST" if default_mode is None else default_mode), False
+        mapped = _HCCL_COMM_CONFIG_ENUM_MAP.get(enum_val)
+        if mapped is None:
+            raise ModelingError(f"hccl_op_expansion_mode_invalid:{norm_arch}:{raw}")
+        mode_name, forced = mapped
+        if enum_val == 1 and norm_arch == "A2":
+            mode_name = "HOST_TS"
+        return _validate_hccl_expansion(mode_name, norm_arch), forced
+    mapped = _HCCL_STRING_MODE_MAP.get(token)
+    if mapped is None:
+        raise ModelingError(f"hccl_op_expansion_mode_invalid:{norm_arch}:{token}")
+    return _validate_hccl_expansion(mapped[0], norm_arch), mapped[1]
 
 
 def _parse_hccl_algo(raw: str) -> tuple[tuple[str, str], ...]:
@@ -686,23 +840,28 @@ def _parse_hccl_algo(raw: str) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(overrides.items()))
 
 
-def resolve_runtime_env_semantics(runtime: Software, arch: str) -> RuntimeEnvSemantics:
+def resolve_runtime_env_semantics(
+    runtime: Software, arch: str,
+) -> RuntimeEnvSemantics:
     """Bind the launch declaration and the stack's recommended environment."""
     declared = runtime.environment_declaration
-    expansion = declared.expansion_mode
+    expansion = declared.expansion_mode.strip()
     arch = parse_soc_arch(arch)
     origin: Literal["env_explicit", "stack_policy", "arch_default"]
-    if expansion:
+    if expansion and expansion.upper() not in {"UNSPECIFIED", "0"}:
+        mode, _forced = decode_hccl_expansion_mode(expansion, arch)
         origin = "env_explicit"
-    elif declared.stack_expansion_mode not in {"", "UNSPECIFIED"}:
-        expansion = declared.stack_expansion_mode
+    elif declared.stack_expansion_mode.strip().upper() not in {"", "UNSPECIFIED", "0"}:
+        stack_raw = declared.stack_expansion_mode.strip().upper()
         origin = "stack_policy"
         # A staged A5 policy may still declare a retired launch mode.
-        if arch == "A5" and expansion in _EXPANSION_MODES and expansion not in _HCCL_ALLOWED_MODES[arch]:
-            expansion = _HCCL_DEFAULT_MODE[arch]
+        if arch == "A5" and stack_raw in _EXPANSION_MODES and stack_raw not in _HCCL_ALLOWED_MODES[arch]:
+            mode = _HCCL_DEFAULT_MODE[arch]
+        else:
+            mode, _forced = decode_hccl_expansion_mode(stack_raw, arch)
     else:
-        expansion, origin = _HCCL_DEFAULT_MODE.get(arch, "HOST"), "arch_default"
-    mode = _validate_hccl_expansion("AI_CPU" if expansion == "AICPU" else expansion, arch)
+        mode = _HCCL_DEFAULT_MODE.get(arch, "HOST")
+        origin = "arch_default"
     queue = declared.task_queue_level
     match queue:
         case 0:
@@ -735,6 +894,88 @@ def resolve_runtime_env_semantics(runtime: Software, arch: str) -> RuntimeEnvSem
         ),
         pp_layer_partition=runtime.pp_layer_partition,
     )
+
+
+_AIV_GRID_OPS = frozenset({"allreduce", "allgather", "reduce_scatter"})
+_AIV_GRID_CAPTURE_MODES = frozenset({"aclgraph_full", "aclgraph_env", "queued_device", "eager"})
+_AIV_GRID_SCHEMA_VERSION = "p18-aiv-grid/2"
+
+
+def hccl_aiv_expansion_grid(table: PrimitiveTable) -> FrozenJsonMapping | None:
+    """Return the validated sealed P18 AIV expansion grid mapping, or None when absent/unvalidated."""
+    cell = table.cell("P18_hccl_collective_band")
+    if cell.status != "calibrated":
+        return None
+    grid = _profile_record(cell.parameters, "aiv_expansion_grid")
+    if grid.get("schema_version") != _AIV_GRID_SCHEMA_VERSION:
+        return None
+    tiers = _profile_record(grid, "tiers")
+    return grid if tiers else None
+
+
+def p19_status_sync_ns(table: PrimitiveTable) -> float | None:
+    """Return sealed P19 direct-peer status_sync_ns p50 RTT latency, or None when unmeasured."""
+    cell = table.cell("P19_direct_peer_window")
+    if cell.status != "calibrated":
+        return None
+    band = cell.metrics.get("status_sync_ns")
+    if band is None or not band.p50.present:
+        return None
+    value = band.p50.value
+    return value if isfinite(value) and value > 0.0 else None
+
+
+def _aiv_expansion_grid_bands(table: PrimitiveTable) -> tuple[PrimitiveBandEntry, ...]:
+    grid = hccl_aiv_expansion_grid(table)
+    if grid is None:
+        return ()
+    tiers = _profile_record(grid, "tiers")
+    entries: dict[str, float] = {}
+    for tier_key in tiers:
+        tier_rec = _profile_record(tiers, tier_key)
+        world_size = _profile_integer(tier_rec, "world_size")
+        ops = _profile_record(tier_rec, "ops")
+        if world_size < 2 or not ops:
+            continue
+        for op_name in ops:
+            if op_name not in _AIV_GRID_OPS:
+                continue
+            op_rec = _profile_record(ops, op_name)
+            for cap_mode in op_rec:
+                if cap_mode not in _AIV_GRID_CAPTURE_MODES:
+                    continue
+                cell_rec = _profile_record(op_rec, cap_mode)
+                cell_n = _profile_integer(cell_rec, "n_samples")
+                cell_cv = _profile_number(cell_rec, "max_cv_pct", -1.0)
+                if cell_n < 1 or not (0.0 <= cell_cv <= MAX_CALIBRATED_CV_PCT):
+                    continue
+                prefix = f"P18_hccl_collective_band.d2d_intra_node.aiv_grid.{world_size}.{op_name}.{cap_mode}"
+                startup = _profile_number(cell_rec, "startup_4kb_ns")
+                startup_cv = _profile_number(cell_rec, "startup_4kb_cv_pct", -1.0)
+                if isfinite(startup) and startup > 0.0 and 0.0 <= startup_cv <= MAX_CALIBRATED_CV_PCT:
+                    entries[f"{prefix}.startup_4kb_ns.p50"] = float(startup)
+                points = _profile_record(cell_rec, "points")
+                for byte_key in points:
+                    if not byte_key.isdecimal():
+                        continue
+                    size = int(byte_key)
+                    pt = _profile_record(points, byte_key)
+                    n_pt = _profile_integer(pt, "n")
+                    t_cv = _profile_number(pt, "time_cv_pct", -1.0)
+                    b_cv = _profile_number(pt, "bus_cv_pct", -1.0)
+                    lat_ns = _profile_number(pt, "p50_ns")
+                    bus_bps = _profile_number(pt, "bus_p50_Bps")
+                    if (
+                        size <= 0 or n_pt < 1
+                        or not (0.0 <= t_cv <= MAX_CALIBRATED_CV_PCT)
+                        or not (0.0 <= b_cv <= MAX_CALIBRATED_CV_PCT)
+                    ):
+                        continue
+                    if isfinite(lat_ns) and lat_ns > 0.0:
+                        entries[f"{prefix}.lat_ns.{size}.p50"] = float(lat_ns)
+                    if isfinite(bus_bps) and bus_bps > 0.0:
+                        entries[f"{prefix}.busbw_gbps.{size}.p50"] = float(bus_bps) / _BYTES_PER_GB
+    return tuple(PrimitiveBandEntry(ResourceKey(name), val) for name, val in sorted(entries.items()))
 
 
 def _datacopy_payload_ramp(table: PrimitiveTable) -> FrozenJsonMapping:
@@ -815,6 +1056,9 @@ def resolve_hardware_env(
             raise ModelingError(f"calibration_bundle_sku_mismatch:{record.sku_id}:{sku}")
         if record.soc_arch != arch:
             raise ModelingError(f"calibration_bundle_soc_arch_mismatch:{sku}:{record.soc_arch}")
+        if driver_version and record.driver_version and driver_version != record.driver_version:
+            raise ModelingError("CALIBRATION_ENVIRONMENT_CHANGED:driver_version")
+        driver_version = record.driver_version or driver_version
         bundle = Slot.of(VerifiedCalibrationBundle(
             Path(calibration_bundle.value).resolve().parent, record.sku_id, record.bundle_sha256,
             tuple((member.relative_path, member.sha256) for member in record.verified_members),
@@ -825,14 +1069,16 @@ def resolve_hardware_env(
             primitives_overlay_dir = Slot.of(record.primitives_overlay_dir)
         if not fabric_profile.present:
             fabric_profile = bundle.value.read_fabric_profile()
+    if fabric_profile.present and "driver_version" in fabric_profile.value:
+        observed_driver = fabric_profile.value["driver_version"]
+        if not isinstance(observed_driver, str) or not observed_driver.strip():
+            raise ModelingError("CALIBRATION_ENVIRONMENT_UNAVAILABLE:driver_version")
+        if driver_version and driver_version != observed_driver:
+            raise ModelingError("CALIBRATION_ENVIRONMENT_CHANGED:driver_version")
+        driver_version = observed_driver
     if mode == "auto":
         mode = "sealed_overlay" if primitives_overlay_dir.present else "bundled"
     link_overlays = tuple(link_overlays)
-    if mode == "sealed_overlay" or primitive_table.present or fabric_profile.present or link_overlays:
-        try:
-            check_driver_quarantine(arch, driver_version or None)
-        except ValueError as exc:
-            raise ModelingError(str(exc)) from exc
     die = machine.dies[0]
     datapath = datapath_for_die(die)
     parent_sku, parent_cores = primitive_calibration_target(machine)
@@ -870,8 +1116,12 @@ def resolve_hardware_env(
             calibration_core_counts=calibration_cores,
             capture_mode=capture_mode, task_queue_level=runtime.task_queue_level,
         )
-    if use_parent_table and hbm_rate_ratio != 1.0:
-        binding = _scale_hbm_bands(binding, datapath, hbm_rate_ratio)
+    analytical = use_parent_table and ANALYTICAL_TRANSFER_SOURCES.get(sku) == parent_sku
+    l2_rate_ratio = derived_l2_read_ratio(
+        binding, aic_count=datapath.aic_count, aiv_count=datapath.aiv_count,
+    ) if analytical else 1.0
+    if use_parent_table and (hbm_rate_ratio != 1.0 or l2_rate_ratio != 1.0):
+        binding = _scale_die_bands(binding, datapath, hbm_rate_ratio, l2_rate_ratio)
     nominal = (datapath.clock_hz.value_or(0.0)) / _MHZ_TO_HZ
     if die.observed_aicore_freq_mhz.present:
         registered = _registered_profile(parent_sku)
@@ -892,6 +1142,15 @@ def resolve_hardware_env(
         ))
     ratio = clock.value.observed_clock_mhz / materialized if clock.present else 1.0
     binding = _resolve_dispatch(binding, clock)
+    if binding.mode != "disabled" and primitive_table.present:
+        grid_entries = _aiv_expansion_grid_bands(primitive_table.value)
+        if grid_entries:
+            merged = {entry.band.value: entry.value for entry in binding.band_entries}
+            merged.update((entry.band.value, entry.value) for entry in grid_entries)
+            binding = replace(
+                binding,
+                band_entries=tuple(PrimitiveBandEntry(ResourceKey(name), val) for name, val in sorted(merged.items())),
+            )
     fabric = _resolve_fabric(machine, link_overlays, fabric_profile, runtime)
     node = tier_result.value if (tier_result := fabric.tier("d2d_intra_node")).found else None
     if arch == "A5" and (node is None or not is_ub_direct_protocol(node.protocol)):
@@ -899,8 +1158,27 @@ def resolve_hardware_env(
             entry for entry in binding.band_entries
             if not entry.band.value.startswith("P18_hccl_collective_band.d2d_intra_node.")
         ))
+    elif (
+        arch == "A5"
+        and binding.mode != "disabled"
+        and primitive_table.present
+        and node is not None
+        and is_ub_direct_protocol(node.protocol)
+    ):
+        sync_ns = p19_status_sync_ns(primitive_table.value)
+        if sync_ns is not None:
+            merged_p19 = {entry.band.value: entry.value for entry in binding.band_entries}
+            merged_p19["P19_direct_peer_window.d2d_intra_node.status_sync_ns.p50"] = sync_ns
+            binding = replace(
+                binding,
+                band_entries=tuple(
+                    PrimitiveBandEntry(ResourceKey(name), val) for name, val in sorted(merged_p19.items())
+                ),
+            )
     links = tuple(LinkCalibrationOverlay.from_fabric_tier(tier) for tier in fabric.tiers)
     warnings = custody.value.warnings if custody.present else ()
+    if analytical:
+        warnings += (f"analytical_primitive_transfer:{parent_sku}:{sku}",)
     if arch == "A5" and (runtime.hccl_intra_roce_enable or runtime.hccl_intra_pcie_enable):
         warnings += ("legacy_hccl_intra_override_ignored_on_a5",)
     elif runtime.hccl_intra_pcie_enable and not runtime.hccl_intra_roce_enable:
@@ -910,17 +1188,17 @@ def resolve_hardware_env(
         custody.present, custody.value.bundle_sha256 if custody.present else None, sealed,
         primitive_table.value.envelope_sha256 if sealed else None,
         tuple(link.fabric_tier for link in links if link.provenance == "live_hccl_fit"),
-        ((custody.value.driver_version if custody.present else "") or driver_version or None), warnings,
+        driver_version or None, warnings,
     )
     active_table = primitive_table if binding.mode != "disabled" else Slot()
     rate_overlay, tilelang = _template_calibration(
         active_table, datapath, binding, clock,
-        hbm_rate_ratio=hbm_rate_ratio if use_parent_table else 1.0,
+        hbm_rate_ratio=hbm_rate_ratio if use_parent_table else 1.0, l2_rate_ratio=l2_rate_ratio,
     )
     aicpu_count = _profile_number(_profile_record(_registered_profile(parent_sku), "device"), "aicpu_count")
     ramps = _routing_dma_ramps(active_table.value) if binding.mode == "bundled" and active_table.present else ((), ())
     return ResolvedHardwareEnv(
-        canonical_sku=parent_sku,
+        canonical_sku=sku if sku in ANALYTICAL_TRANSFER_SOURCES else parent_sku,
         arch_preset=str(datapath.arch_id), aicpu_count=aicpu_count, routing_dma_ramps=ramps,
         soc_arch=arch,
         die_count_per_node=machine.physical_ranks_per_node,

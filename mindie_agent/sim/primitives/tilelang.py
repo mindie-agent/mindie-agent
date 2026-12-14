@@ -11,9 +11,8 @@
 """Project sealed Ascend primitives into the TileLang lowering API."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -27,7 +26,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, 
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
 
-from .loader import default_primitives_dir, load_primitives
+from .loader import load_primitives
 from .schema import PrimitiveTable, compute_envelope_sha256, parse_primitive_table
 
 TILELANG_CALIBRATION_SCHEMA_VERSION = "mindie-l0-primitives/1"
@@ -43,14 +42,28 @@ TILELANG_ARCH_ALIASES: Mapping[str, str] = MappingProxyType({
     "ascend950dt_9582": "npu_arch_3510",
     "ascend950dt_9581": "npu_arch_3510",
 })
-TILELANG_SEALED_ENVELOPE_SHA256: Mapping[str, str] = MappingProxyType({
-    "npu_arch_3510": "b56ea3f40aa95d97109d512c5c50734682f9bce320c4a9dd083c666d5f1542a8",
-})
+
+
+class _TileLangEnvelopeDigests(Mapping[str, str]):
+    """Expose the currently verified manifest digests without I/O on import."""
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(TILELANG_SEALED_FILES)
+
+    def __len__(self) -> int:
+        return len(TILELANG_SEALED_FILES)
+
+    def __getitem__(self, arch: str) -> str:
+        if arch not in TILELANG_SEALED_FILES:
+            raise KeyError(arch)
+        return _tilelang_table(arch, EMPTY_SLOT).envelope_sha256
+
+
+TILELANG_SEALED_ENVELOPE_SHA256: Mapping[str, str] = _TileLangEnvelopeDigests()
 
 TILELANG_DMA_STAGE_SINGLE = 1
 TILELANG_DMA_STAGE_DOUBLE = 2
 TILELANG_DMA_STAGE_TRIPLE = 3
-TILELANG_CALIBRATION_CACHE_SIZE = 8
 TILELANG_OPS_PER_GOP = 1_000_000_000.0
 TILELANG_BYTES_PER_KIB = 1024.0
 TILELANG_ACL_UB_OVERFLOW_CODE = "ACL 107000"
@@ -419,20 +432,13 @@ def _project_tilelang(table: PrimitiveTable) -> TileLangCalibration:
     )
 
 
-_cached_calibration: Callable[
-    [Callable[[str, str, bool], TileLangCalibration]], Callable[[str, str, bool], TileLangCalibration],
-] = lru_cache(maxsize=TILELANG_CALIBRATION_CACHE_SIZE)
-
-
-@_cached_calibration
-def _load_tilelang_calibration_cached(
-    canonical_arch: str, directory_str: str, verify_pinned_sha: bool,
-) -> TileLangCalibration:
-    directory = Path(directory_str)
-    table = load_primitives(directory / TILELANG_SEALED_FILES[canonical_arch], primitives_dir=Slot.of(directory))
-    if verify_pinned_sha and table.envelope_sha256 != TILELANG_SEALED_ENVELOPE_SHA256[canonical_arch]:
-        raise ModelingError("tilelang_calibration_sha256_mismatch")
-    return _project_tilelang(table)
+def _tilelang_table(arch: str, primitives_dir: Slot[Path]) -> PrimitiveTable:
+    # The primitive loader keys its cache by both file contents. Caching by path
+    # alone here would allow a changed manifest or member to evade revalidation.
+    table = load_primitives("Ascend950DT_9582", primitives_dir=primitives_dir, require_calibrated=True)
+    if table.arch_preset != arch:
+        raise ModelingError(f"tilelang_calibration_arch_unsupported:{table.arch_preset}")
+    return table
 
 
 def load_tilelang_calibration(
@@ -440,12 +446,8 @@ def load_tilelang_calibration(
     *,
     primitives_dir: Slot[Path] = EMPTY_SLOT,
 ) -> TileLangCalibration:
-    """Load, verify, and cache the sealed TileLang calibration table for ``arch_preset``."""
-    canonical = _canonical_arch_preset(arch_preset)
-    directory = primitives_dir.value_or(default_primitives_dir())
-    return _load_tilelang_calibration_cached(
-        canonical, str(directory.resolve()), not primitives_dir.present,
-    )
+    """Project a manifest-verified calibration table for ``arch_preset``."""
+    return _project_tilelang(_tilelang_table(_canonical_arch_preset(arch_preset), primitives_dir))
 
 
 def try_load_tilelang_calibration(
@@ -457,10 +459,7 @@ def try_load_tilelang_calibration(
     canonical = _lookup_arch_preset(arch_preset)
     if not canonical.found:
         return LookupResult.miss()
-    directory = primitives_dir.value_or(default_primitives_dir())
-    return LookupResult.hit(_load_tilelang_calibration_cached(
-        canonical.value, str(directory.resolve()), not primitives_dir.present,
-    ))
+    return LookupResult.hit(_project_tilelang(_tilelang_table(canonical.value, primitives_dir)))
 
 
 __all__ = [

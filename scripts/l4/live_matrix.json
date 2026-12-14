@@ -18,10 +18,6 @@
       ],
       "jump": "a3-203-1-2",
       "sku": "Ascend910_9362",
-      "driver": {
-        "release": "26.2.rc1",
-        "build": "V100R001C12SPC001B242"
-      },
       "approved_dies": [
         0,
         1,
@@ -39,18 +35,13 @@
         13,
         14,
         15
-      ],
-      "aclgraph_task_wait_time_us_approx": 9.1
+      ]
     },
     "a3-211-5-2": {
       "family": "A3",
       "container": "vllm-ascend",
       "jump": "a3-203-1-2",
       "sku": "Ascend910_9362",
-      "driver": {
-        "release": "26.2.rc1",
-        "build": "V100R001C12SPC001B242"
-      },
       "approved_dies": [
         0,
         1,
@@ -68,18 +59,13 @@
         13,
         14,
         15
-      ],
-      "aclgraph_task_wait_time_us_approx": 9.1
+      ]
     },
     "a3-211-5-5": {
       "family": "A3",
       "jump": "a3-203-1-2",
       "sku": "Ascend910_9362",
       "priority": "reserve",
-      "driver": {
-        "release": "26.2.rc1",
-        "build": "V100R001C12SPC001B242"
-      },
       "approved_dies": [
         0,
         1,
@@ -97,16 +83,12 @@
         13,
         14,
         15
-      ],
-      "aclgraph_task_wait_time_us_approx": 9.1
+      ]
     },
     "a5-192-168-13-248": {
       "family": "A5",
       "container": "msim-s5c-a5",
       "sku": "Ascend950DT_9582",
-      "driver": {
-        "release": "25.6.rc1"
-      },
       "approved_dies": [
         0,
         1,
@@ -136,23 +118,6 @@
         "6": "80F78C03 / ACSQ_check_fail"
       }
     }
-  },
-  "a3_driver_quarantine": {
-    "driver": {
-      "release": "26.1.1",
-      "build": "V100R001C10SPC009B220"
-    },
-    "aclgraph_task_wait_time_bias_us": 284,
-    "hosts": [
-      "a3-203-1-8",
-      "a3-228-1-4",
-      "a3-211-5-3",
-      "a3-228-1-3",
-      "a3-216-5-3",
-      "a3-203-1-4",
-      "a3-203-1-6",
-      "a3-203-1-7"
-    ]
   },
   "reusable_hardware_truth": {
     "archive_root": "/Volumes/data/mindie-sim-data",

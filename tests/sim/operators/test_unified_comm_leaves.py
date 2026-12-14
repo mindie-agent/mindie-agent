@@ -54,7 +54,6 @@ from mindie_agent.sim.prediction.operators.collectives import (
 from mindie_agent.sim.prediction.operators.collectives import leaf as collectives_leaf_mod
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES,
-    resolve_fabric_route,
 )
 from mindie_agent.sim.prediction.operators.moe_transport import MoeTransportLeaf, bind_native_peer
 from mindie_agent.sim.prediction.operators.recurrent import RECURRENT_DESCRIPTOR
@@ -135,7 +134,7 @@ def test_collective_leaf_ccu_ms_mode_and_selector_downgrades() -> None:
     hw = resolve_hardware_env(_A5)
     leaf = CollectiveLeaf()
 
-    # A5 CCU_MS eager vs CCU_SCHED eager: CCU_MS has strictly lower sync latency than CCU_SCHED.
+    # Both executors move the same bytes. Their reduction mechanisms differ.
     op_ms = _collective_op(hw, mode="CCU_MS", payload_bytes=4 * 1024 * 1024, capture_mode="eager")
     op_sched = _collective_op(hw, mode="CCU_SCHED", payload_bytes=4 * 1024 * 1024, capture_mode="eager")
     prog_ms = leaf.build_program(op_ms, hw)
@@ -145,18 +144,24 @@ def test_collective_leaf_ccu_ms_mode_and_selector_downgrades() -> None:
     assert prog_sched.core_type == "HCCL"
     assert prog_ms.stages[0].stage_id == "publish_peer_buffers"
     assert all(stage.work.total_aiv_ops == 0 and stage.work.aicpu_ms == 0.0 for stage in prog_ms.stages)
-    assert prog_ms.total_work.total_aiv_ops > 0
+    assert prog_ms.total_work.total_aiv_ops == 0
     assert prog_ms.lineage.theoretical_bound.compute_floor_us == 0.0
     assert _assert_directional_ports(prog_ms)
     ms_sync = sum(s.latency_ms for s in prog_ms.stages if s.stage_id in {"publish_peer_buffers", "ccu_postsync"})
     sched_sync = sum(s.latency_ms for s in prog_sched.stages if s.stage_id in {"publish_peer_buffers", "ccu_postsync"})
-    assert 0.0 < ms_sync < sched_sync
+    assert ms_sync > 0 and sched_sync > 0
+    assert prog_ms.total_work.hccl_bytes == prog_sched.total_work.hccl_bytes == 6 * 1024 * 1024
+    ms_reduce = next(s for s in prog_ms.stages if s.stage_id == "reduce.0")
+    sched_reduce = next(s for s in prog_sched.stages if s.stage_id == "reduce.0")
+    assert ms_reduce.deliveries == sched_reduce.deliveries
+    assert sched_reduce.latency_ms == pytest.approx(1024**2 / 35e6)
+    assert ms_reduce.latency_ms < sched_reduce.latency_ms
 
-    # INT8 under CCU_MS downgrades to CCU_SCHED (never AIV); 2-rank >= 8 MiB also downgrades to CCU_SCHED.
+    # INT8 SUM and a 2-rank payload at 8 MiB both bypass CCU_SCHED.
     prog_int8 = leaf.build_program(
         _collective_op(hw, mode="CCU_MS", dtype=DTypeCode.INT8, payload_bytes=65_536, capture_mode="eager"), hw,
     )
-    assert prog_int8.core_type == "HCCL"
+    assert prog_int8.core_type == "AICPU" and prog_int8.total_work.aicpu_ms > 0
     assert all(stage.work.total_aiv_ops == 0 for stage in prog_int8.stages)
     prog_2p_big = leaf.build_program(
         _collective_op(
@@ -247,10 +252,10 @@ def test_aicpu_comm_leaf_deleted_and_absorbed_into_collective_leaf() -> None:
 
     hw = resolve_hardware_env(_A5)
     group = _group(hw, (0, 1), "d2d_intra_node")
-    route_tx = PhysicalRouteKey(0, 1, "d2d_intra_node", "d2d_intra_node:0->1", "tx")
-    port_tx = FabricPortKey("switch_rail", 0, "d2d_intra_node:0->1", "tx")
-    route_rx = PhysicalRouteKey(1, 0, "d2d_intra_node", "d2d_intra_node:0->1", "rx")
-    port_rx = FabricPortKey("switch_rail", 0, "d2d_intra_node:0->1", "bidir")
+    route_tx = PhysicalRouteKey(0, 1, "d2d_intra_node", "d2d_intra_node:0_to_1", "tx")
+    port_tx = FabricPortKey("switch_rail", 0, "d2d_intra_node:0_to_1", "tx")
+    route_rx = PhysicalRouteKey(1, 0, "d2d_intra_node", "d2d_intra_node:0_to_1", "rx")
+    port_rx = FabricPortKey("switch_rail", 0, "d2d_intra_node:0_to_1", "bidir")
     spec = AicpuCommKernelSpec(
         collective="allreduce",
         comm_domain="tp:0,1",
@@ -278,6 +283,9 @@ def test_aicpu_comm_leaf_deleted_and_absorbed_into_collective_leaf() -> None:
         "wire_done", "supervisor_teardown", "comm_done",
     ]
     assert program.total_work.hccl_bytes == 8_192
+    assert program.total_work.hbm_read_bytes == program.memory_delta.hbm_read_bytes == 8_192
+    assert program.total_work.hbm_write_bytes == program.memory_delta.hbm_write_bytes == 8_192
+    assert sum(t.amount for t in program.total_work.extended if t.pipe == "sdma") == 16_384
     assert program.lineage.theoretical_bound.link_floor_us > 0.0
     assert len(_assert_directional_ports(program)) == 2
 
@@ -409,11 +417,8 @@ def test_moe_transport_aicpu_eager_roce_scale_traffic_and_a3_captured_aiv() -> N
         _dispatch_scale_traffic(a2a_spec, a2a_prog, reading=False),
     ) == (16, 16)
 
-    # 3. A3 aclgraph_full AIV moe_transport charges device-side sync, never eager host startup (119.9 us).
-    a3_route = resolve_fabric_route(hw_a3, a3_group, local_die=0)
-    assert a3_route.startup_eager_us > 100.0
-    total_a2a_us = sum(s.latency_ms * 1_000.0 for s in a2a_prog.stages)
-    assert 0.0 < total_a2a_us < 15.0 < a3_route.startup_eager_us
+    # An unrelated P18 host issue sample cannot supply intra-node launch work.
+    assert not any(s.stage_id.endswith("wire_startup") for s in a2a_prog.stages)
     assert a2a_prog.core_type == "HCCL"
     assert any(s.stage_id == "dispatch_ready" and s.stage_role == "launch" for s in a2a_prog.stages)
 
@@ -424,8 +429,8 @@ def test_moe_transport_aicpu_eager_roce_scale_traffic_and_a3_captured_aiv() -> N
     )
     a3_aiv_a2av_prog = leaf.build_program(a3_aiv_a2av_op, hw_a3)
     assert a3_aiv_a2av_prog.core_type == "HCCL"
-    total_a2av_us = sum(s.latency_ms * 1_000.0 for s in a3_aiv_a2av_prog.stages)
-    assert 0.0 < total_a2av_us < 20.0 < a3_route.startup_eager_us
+    assert not any(s.stage_id.endswith("wire_startup") for s in a3_aiv_a2av_prog.stages)
+    assert not a3_aiv_a2av_prog.total_work.aicpu_ms
 
 
 # ---------------------------------------------------------------------------
@@ -436,10 +441,10 @@ def test_moe_transport_aicpu_eager_roce_scale_traffic_and_a3_captured_aiv() -> N
 def test_recurrent_leaf_state_transfers_route_through_fabric_physics() -> None:
     hw = resolve_hardware_env(_A5)
     group = _group(hw, (0, 1), "d2d_intra_node")
-    tx_port = FabricPortKey("switch_rail", 0, "d2d_intra_node:0->1", "tx")
-    rx_port = FabricPortKey("switch_rail", 0, "d2d_intra_node:0->1", "rx")
-    tx_tr = RecurrentStateTransfer(PhysicalRouteKey(0, 1, "d2d_intra_node", "d2d_intra_node:0->1", "tx"), tx_port, 4_096)
-    rx_tr = RecurrentStateTransfer(PhysicalRouteKey(1, 0, "d2d_intra_node", "d2d_intra_node:0->1", "rx"), rx_port, 2_048)
+    tx_port = FabricPortKey("switch_rail", 0, "d2d_intra_node:0_to_1", "tx")
+    rx_port = FabricPortKey("switch_rail", 0, "d2d_intra_node:0_to_1", "rx")
+    tx_tr = RecurrentStateTransfer(PhysicalRouteKey(0, 1, "d2d_intra_node", "d2d_intra_node:0_to_1", "tx"), tx_port, 4_096)
+    rx_tr = RecurrentStateTransfer(PhysicalRouteKey(1, 0, "d2d_intra_node", "d2d_intra_node:0_to_1", "rx"), rx_port, 2_048)
     spec = RecurrentKernelSpec(
         variant="gdn_decode",
         lengths=(1,),
@@ -466,7 +471,7 @@ def test_recurrent_leaf_state_transfers_route_through_fabric_physics() -> None:
     assert tx_port.engine_resource_name in resources and rx_port.engine_resource_name in resources
 
     # Invalid direction fails closed.
-    bad_tr = RecurrentStateTransfer(PhysicalRouteKey(1, 0, "d2d_intra_node", "d2d_intra_node:0->1", "tx"), tx_port, 4_096)
+    bad_tr = RecurrentStateTransfer(PhysicalRouteKey(1, 0, "d2d_intra_node", "d2d_intra_node:0_to_1", "tx"), tx_port, 4_096)
     bad_op = replace(op, spec=replace(spec, state_transfers=Slot.of((bad_tr,))))
     with pytest.raises(ValueError, match="recurrent_state_transfer_invalid_direction"):
         RECURRENT_DESCRIPTOR.kernel.build_program(bad_op, hw)

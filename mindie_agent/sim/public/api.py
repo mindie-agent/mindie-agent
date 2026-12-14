@@ -44,7 +44,9 @@ from mindie_agent.contracts.abi_registry.symbols import (
 from mindie_agent.sim.prediction.call_builders import CallDefinition
 from mindie_agent.sim.prediction.operator_analysis import operator_costs
 from mindie_agent.sim.public.sdk import (
+    compare_modeling,
     compose_case,
+    evaluate_modeling,
     evaluate_service,
     evaluate_step,
     evaluate_three_tiers,
@@ -456,7 +458,7 @@ def simulate_service(case: SimulationCase, *, extensions: ExtensionContext | Non
 
 
 __all__ = [
-    "compose_case", "evaluate_step", "evaluate_three_tiers",
+    "compare_modeling", "compose_case", "evaluate_modeling", "evaluate_step", "evaluate_three_tiers",
     "evaluate_service", "solve_sla", "sweep_topology", "export_structure", "reconcile_four_layer",
     "predict_call", "simulate_operator", "simulate_native_call", 'simulate_cann_call',
     "simulate_graph", "simulate_model", "simulate_service",

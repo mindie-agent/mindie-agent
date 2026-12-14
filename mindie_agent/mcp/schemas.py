@@ -75,6 +75,8 @@ _NONNEG_I: Mapping[str, Any] = MappingProxyType({"type": "integer", "minimum": 0
 _B: Mapping[str, Any] = MappingProxyType({"type": "boolean"})
 _SA: Mapping[str, Any] = MappingProxyType({"type": "array", "items": {"type": "string"}})
 _OPT: Mapping[str, Any] = MappingProxyType({})
+_LIST_REMOTE = "Known target or configured default only. Else use local tools."
+_FIND_REMOTE = "No target/default? Use local tools."
 _TARGET_WITH_FORMAT: Mapping[str, Any] = MappingProxyType(
     {"type": "string", "description": "<registered-alias> or [user@]host:port[/container][:cwd]"}
 )
@@ -93,7 +95,6 @@ _EDITS_ITEM_SCHEMA: Mapping[str, Any] = MappingProxyType(
 _EDITS_PROP: Mapping[str, Any] = MappingProxyType({"type": "array", "items": {"type": "object"}})
 _IMPLICIT_FIELD_TYPES: Mapping[str, str | tuple[str, ...]] = MappingProxyType(
     {
-        "conditions": "object",
         "target": "string",
         "path": "string",
         "SearchPath": "string",
@@ -245,7 +246,7 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_glob",
-            "Find remote files matching glob pattern.",
+            f"Match files. {_FIND_REMOTE}",
             {
                 "pattern": _S,
                 "target": _S,
@@ -260,7 +261,7 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_grep",
-            "Grep files.",
+            _FIND_REMOTE,
             {
                 "pattern": _S,
                 "target": _S,
@@ -277,9 +278,9 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_ls",
-            "List remote directory entries.",
+            _LIST_REMOTE,
             {
-                "target": _S,
+                "target": _TARGET_WITH_FORMAT,
                 "path": _S,
                 "all": _B,
                 "max_depth": _I,
@@ -353,7 +354,7 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Glob",
-            "Find remote files matching glob pattern.",
+            f"Match files. {_FIND_REMOTE}",
             {
                 "pattern": _S,
                 "target": _S,
@@ -366,7 +367,7 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Grep",
-            "Grep files.",
+            _FIND_REMOTE,
             {
                 "pattern": _S,
                 "target": _S,
@@ -383,8 +384,8 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Ls",
-            "List remote directory entries.",
-            {"target": _S, "path": _S, "all": _B, "max_depth": _I, "limit": _I},
+            _LIST_REMOTE,
+            {"target": _TARGET_WITH_FORMAT, "path": _S, "all": _B, "max_depth": _I, "limit": _I},
         ),
         _tool(
             "remote_Bash",
@@ -456,7 +457,7 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_find_by_name",
-            "Find remote files.",
+            f"Match files. {_FIND_REMOTE}",
             {
                 "Pattern": _S,
                 "target": _S,
@@ -472,7 +473,7 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_grep_search",
-            "Grep remote files.",
+            _FIND_REMOTE,
             {
                 "Query": _S,
                 "target": _OPT,
@@ -489,8 +490,8 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_list_dir",
-            "List entries in a remote directory.",
-            {"target": _S, "DirectoryPath": _S, "all": _B, "max_depth": _I, "limit": _I},
+            _LIST_REMOTE,
+            {"target": _TARGET_WITH_FORMAT, "DirectoryPath": _S, "all": _B, "max_depth": _I, "limit": _I},
         ),
         _tool(
             "remote_run_command",
@@ -565,7 +566,7 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_glob",
-            "Find remote files matching glob pattern.",
+            f"Match files. {_FIND_REMOTE}",
             {
                 "pattern": _S,
                 "target": _S,
@@ -578,7 +579,7 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_grep",
-            "Grep files.",
+            _FIND_REMOTE,
             {
                 "pattern": _S,
                 "target": _S,
@@ -595,8 +596,8 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_ls",
-            "List remote directory entries.",
-            {"target": _S, "path": _S, "all": _B, "max_depth": _I, "limit": _I},
+            _LIST_REMOTE,
+            {"target": _TARGET_WITH_FORMAT, "path": _S, "all": _B, "max_depth": _I, "limit": _I},
         ),
         _tool(
             "remote_exec_command",
@@ -673,7 +674,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Glob",
-            "Find remote files (head_limit=0 -> 1000).",
+            f"Match filenames (head_limit=0 -> 1000). {_FIND_REMOTE}",
             {
                 "pattern": _S,
                 "target": _S,
@@ -686,7 +687,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Grep",
-            "Grep files.",
+            _FIND_REMOTE,
             {
                 "pattern": _S,
                 "target": _S,
@@ -703,8 +704,8 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Ls",
-            "List remote directory entries.",
-            {"target": _S, "path": _S, "all": _B, "max_depth": _I, "limit": _I},
+            _LIST_REMOTE,
+            {"target": _TARGET_WITH_FORMAT, "path": _S, "all": _B, "max_depth": _I, "limit": _I},
         ),
         _tool(
             "remote_Bash",
@@ -741,43 +742,16 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
     )
 
 
-_KB_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
-    {
-        "kb_query": "kb",
-        "kb_explain": "KB apply(condition)/reference(@REV); split pinned refs.",
-    }
-)
-_KB_PROP_DESCRIPTIONS: Mapping[str, Mapping[str, str]] = MappingProxyType(
-    {
-        "kb_query": MappingProxyType({"conditions": "soc/cann"}),
-        "kb_explain": MappingProxyType({"refs": "id@REV"}),
-    }
-)
-_KB_TOKEN_BUDGET_MINIMUM: int = 256
-
-
 def _build_kb_tool_schemas() -> tuple[dict[str, Any], ...]:
-    """Enrich SSOT KB tool schemas with searchable keywords, property hints, token_budget min (<=954 B)."""
-    enriched: list[dict[str, Any]] = []
-    for raw in generate_mcp_tool_schemas():
-        item = _copy_schema(raw)
-        name = str(item.get("name", ""))
-        if name in _KB_DESCRIPTIONS:
-            item["description"] = _KB_DESCRIPTIONS[name]
-        props = item.get("inputSchema", {}).get("properties", {})
-        if isinstance(props, dict):
-            props["intent"].pop("type", None)
-            if isinstance(props.get("mode"), dict):
-                props["mode"].pop("type", None)
-            if name == "kb_query" and isinstance(props.get("conditions"), dict):
-                props["conditions"].pop("type", None)
-            if isinstance(props.get("token_budget"), dict):
-                props["token_budget"]["minimum"] = _KB_TOKEN_BUDGET_MINIMUM
-            for prop_key, prop_desc in _KB_PROP_DESCRIPTIONS.get(name, {}).items():
-                if isinstance(props.get(prop_key), dict):
-                    props[prop_key]["description"] = prop_desc
-        enriched.append(item)
-    return tuple(enriched)
+    """Project the KB contract without weakening its parameters for the 450-byte wire limit."""
+    query, explain = (_copy_schema(raw) for raw in generate_mcp_tool_schemas())
+    # The query name already identifies the KB. Keep type, range, enum and
+    # additionalProperties constraints even on hosts with a compact tool list.
+    query.pop("description")
+    query["inputSchema"]["properties"]["conditions"].pop("description")
+    explain["inputSchema"]["properties"]["refs"].pop("description")
+    explain["description"] = 'apply(condition)/reference. pinned refs=["id@REV"]'
+    return query, explain
 
 
 _WORKFLOW_ACTIONS: tuple[str, ...] = ("start", "status", "list", "resume", "inspect", "reconcile", "abort")
@@ -1032,8 +1006,11 @@ _FAMILY_PATH_KEY: Mapping[AdapterFamily, str] = MappingProxyType(
     }
 )
 
+_EXPLAIN_REFS_HINT = '{"refs":["id@REV"]}'
 _REPAIR_HINTS: Mapping[tuple[str, str], tuple[str, str, str]] = MappingProxyType(
     {
+        ("kb_explain", "ref"): ("invalid_argument", "refs: array", _EXPLAIN_REFS_HINT),
+        ("kb_explain", "unit_id"): ("invalid_argument", "refs: array", _EXPLAIN_REFS_HINT),
         ("read", "column_offset"): (
             "invalid_argument",
             "<omit>",
@@ -1314,9 +1291,28 @@ def _validate_value(
                 field=field_name,
                 problem="type_mismatch",
                 expected=str(expected_type),
-                suggestion=f"Pass {field_name!r} as {expected_type!r}.",
+                suggestion=(
+                    'Pass a JSON object such as {"soc":"Ascend910_93"} or omit conditions.'
+                    if field_name == "conditions" and canonical_op in {"kb_query", "kb_explain"}
+                    else _EXPLAIN_REFS_HINT
+                    if canonical_op == "kb_explain" and field_name == "refs"
+                    else f"Pass {field_name!r} as {expected_type!r}."
+                ),
             ),
         )
+    if field_name == "token_budget" and canonical_op in {"kb_query", "kb_explain"}:
+        lower, upper = prop_schema["minimum"], prop_schema["maximum"]
+        if not lower <= val <= upper:
+            raise AdapterInputError(
+                f"token_budget outside {lower}..{upper}",
+                error_code="invalid_argument",
+                input_repair=InputRepairHint(
+                    field=field_name,
+                    problem="budget_too_small" if val < lower else "budget_too_large",
+                    expected=f"{lower}..{upper}",
+                    suggestion=f"Set token_budget between {lower} and {upper}.",
+                ),
+            )
     allowed_enum = prop_schema.get("enum")
     if allowed_enum is not None and val not in allowed_enum:
         raise AdapterInputError(
@@ -1326,7 +1322,11 @@ def _validate_value(
                 field=field_name,
                 problem="invalid_enum",
                 expected="|".join(str(x) for x in allowed_enum),
-                suggestion=f"Use {allowed_enum!r}.",
+                suggestion=(
+                    "Set mode to reuse or explore and intent to apply or reference."
+                    if canonical_op == "kb_query" and field_name in {"intent", "mode"}
+                    else f"Use {allowed_enum!r}."
+                ),
             ),
         )
     min_len = prop_schema.get("minLength")
@@ -1355,11 +1355,12 @@ def _validate_value(
                 ),
             )
         item_schema = prop_schema.get("items")
-        if item_schema is None:
-            if field_name == "edits":
-                item_schema = _EDITS_ITEM_SCHEMA
-            elif field_name in ("known_refs", "Includes", "Excludes", "Extensions"):
-                item_schema = _S
+        # tools/list advertises a compact object to stay within the per-tool byte
+        # budget. Validate its actual fields before the edit adapter reads them.
+        if canonical_op == "edit" and field_name == "edits":
+            item_schema = _EDITS_ITEM_SCHEMA
+        elif item_schema is None and field_name in ("known_refs", "Includes", "Excludes", "Extensions"):
+            item_schema = _S
         if isinstance(item_schema, Mapping):
             for idx, item in enumerate(val):
                 item_name = f"{field_name}[{idx}]"
@@ -1431,11 +1432,14 @@ def validate_tool_args(
                     field=req_key,
                     problem="missing_required",
                     expected=str(props.get(req_key, {}).get("type", "value")),
-                    suggestion=f"Pass {req_key!r}.",
+                    suggestion=(
+                        _EXPLAIN_REFS_HINT if canonical_op == "kb_explain" and req_key == "refs"
+                        else f"Pass {req_key!r}."
+                    ),
                 ),
             )
     for key, val in args.items():
-        if val is None:
+        if val is None and canonical_op not in {"kb_query", "kb_explain"}:
             continue
         _validate_value(
             key,

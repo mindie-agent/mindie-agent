@@ -99,15 +99,14 @@ def test_a8_dit_config_is_structural():
     path = CONFIG_DIR / ARCHITECTURE_PRESET_CATALOG[MODEL]
     config = json.loads(path.read_text(encoding="utf-8"))
     renamed = build_model_spec("renamed_denoiser", {**config, "model_type": "renamed_denoiser"})
-    metadata = dict(renamed.metadata)
-    assert metadata["model_coverage"] == "complete"
-    dit = metadata["dit_config"]
-    assert (dit["double_stream_layers"], dit["single_stream_layers"]) == (20, 40)
+    assert renamed.coverage.status == "complete"
+    assert renamed.lowering_hints.dit_config.present
+    dit = renamed.lowering_hints.dit_config.value
+    assert (dit.double_stream_layers, dit.single_stream_layers) == (20, 40)
     assert all(plan.noncausal_attention and plan.cache_kind == "none" for plan in renamed.layer_plans)
     incomplete = build_model_spec(MODEL, {**config, "dit_config": {"infer_steps": 50}})
-    metadata = dict(incomplete.metadata)
-    assert "dit_config" not in metadata
-    assert "custom_submodule:dit_config" in metadata["unmodeled_features"]
+    assert not incomplete.lowering_hints.dit_config.present
+    assert "custom_submodule:dit_config" in incomplete.coverage.unmodeled_features
 
 
 def test_a8_dual_single_stream_geometry_and_full_attention():

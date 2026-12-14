@@ -44,7 +44,6 @@ from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.hardware_links import Link
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonObject,
@@ -188,7 +187,7 @@ def extract_model_geometry(
             "attention": str(case_or_model.attention).strip().lower(),
             "attention_types": attention_types(case_or_model),
             "layers": int(case_or_model.layers),
-            "mla_replicate": bool(declared_field(case_or_model.metadata, "mla_replicate").value_or(False)),
+            "mla_replicate": bool(case_or_model.cache_policy.mla_replicate),
         }
     if isinstance(case_or_model, Mapping):
         inner = case_or_model.get("model")

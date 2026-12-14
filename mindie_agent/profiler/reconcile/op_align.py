@@ -36,6 +36,7 @@ from mindie_agent.contracts.cann_op_taxonomy import (
     extract_cann_compound_api_stem,
     strip_cann_host_api_prefix,
 )
+from mindie_agent.contracts.ir.hardware import MAX_HBM_RW_ALPHA, hbm_service_time
 from mindie_agent.contracts.reconciliation import (
     OBSERVED_KERNEL_FAMILIES,
     AlignmentCertification,
@@ -1627,7 +1628,7 @@ def _hbm_times(
 ) -> tuple[float, float, float]:
     read = read_bytes / (read_gbps * _BYTES_PER_US_PER_GBPS)
     write = write_bytes / (write_gbps * _BYTES_PER_US_PER_GBPS)
-    return read, write, max(read + alpha * write, write + alpha * read)
+    return read, write, hbm_service_time(read, write, alpha)
 
 
 def coupled_hbm_mbu(
@@ -1647,7 +1648,7 @@ def _observed_mbu(
     read, write, alpha = hardware.hbm_read_gbps, hardware.hbm_write_gbps, hardware.hbm_rw_alpha
     if read is None or write is None or alpha is None:
         return None
-    if not (isfinite(read) and read > 0 and isfinite(write) and write > 0 and 0 <= alpha <= 1):
+    if not (isfinite(read) and read > 0 and isfinite(write) and write > 0 and 0 <= alpha <= MAX_HBM_RW_ALPHA):
         return None
     return coupled_hbm_mbu(predicted.hbm_read_bytes, predicted.hbm_write_bytes, duration_us, read, write, alpha)
 

@@ -13,7 +13,7 @@
 [Role] Derive TP MC2 compute, memory, L2 weight reuse, and directional collective wire
   work strictly from ``TensorPortContract.logical_shape`` and ``MoeDispatchKernelSpec``,
   assembling double-buffered comm-compute overlap DAGs via ``fabric_physics.py``.
-[Invariants] Zero reads of ``op.declared_work``; fail closed when required typed ports
+[Invariants] Zero reads of legacy cost scalars; fail closed when required typed ports
   are absent; strictly directional tx/rx FabricPortKeys.
 [Timeouts & Locks] Pure in-memory geometry and DAG construction; no locks.
 [Side-Effect Policy] Returns immutable LeafStageSpec tuples, SyncEdges, and floors.
@@ -394,6 +394,17 @@ def _allgather_round(
     return WireRoundTraffic(stage_prefix, tuple(outgoing), tuple(incoming), reduced_bytes=0)
 
 
+def _finalize_mc2_dag(
+    stages: tuple[LeafStageSpec, ...],
+    sync_edges: tuple[SyncEdge, ...],
+    link_floor_us: float,
+    aicpu_gate: LeafStageSpec | None,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[SyncEdge, ...], float]:
+    if aicpu_gate is None:
+        return stages, sync_edges, link_floor_us
+    return (aicpu_gate, *stages), (SyncEdge(aicpu_gate.stage_id, "comm_0", "control"), *sync_edges), link_floor_us
+
+
 def build_tp_mc2_pipeline(
     op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MoeDispatchKernelSpec, impl: str,
 ) -> tuple[tuple[LeafStageSpec, ...], tuple[SyncEdge, ...], float]:
@@ -451,20 +462,9 @@ def build_tp_mc2_pipeline(
             waves.append(Mc2WaveSpec(
                 idx, Slot.of(comm_stage) if comm_stage is not None else EMPTY_SLOT, (mm_stage,), EMPTY_SLOT,
             ))
-        config = Mc2PipelineConfig(
-            pattern="tp_comm_then_matmul",
-            ring_depth=ring_depth,
-            prologue_stages=(local_mm,),
-        )
+        config = Mc2PipelineConfig(pattern="tp_comm_then_matmul", ring_depth=ring_depth, prologue_stages=(local_mm,))
         dag = build_pipelined_mc2_dag(route, waves, config, link_floor_us=link_floor_us)
-        if aicpu_gate is not None:
-            # Gate comm_0 behind aicpu_launch without blocking local_matmul overlap.
-            return (
-                (aicpu_gate, *dag.stages),
-                (SyncEdge(aicpu_gate.stage_id, "comm_0", "control"), *dag.sync_edges),
-                dag.link_floor_us,
-            )
-        return dag.stages, dag.sync_edges, dag.link_floor_us
+        return _finalize_mc2_dag(dag.stages, dag.sync_edges, dag.link_floor_us, aicpu_gate)
 
     # MatmulAllReduce / MatmulReduceScatterV2 (tp_matmul_then_comm).
     collective: CollectiveKind = "allreduce" if geo.kind == "all_reduce" else "reduce_scatter"
@@ -499,12 +499,5 @@ def build_tp_mc2_pipeline(
         waves.append(Mc2WaveSpec(
             idx, EMPTY_SLOT, (mm_stage,), Slot.of(comm_stage) if comm_stage is not None else EMPTY_SLOT,
         ))
-    config = Mc2PipelineConfig(pattern="tp_matmul_then_comm", ring_depth=ring_depth)
-    dag = build_pipelined_mc2_dag(route, waves, config, link_floor_us=link_floor_us)
-    if aicpu_gate is not None:
-        return (
-            (aicpu_gate, *dag.stages),
-            (SyncEdge(aicpu_gate.stage_id, "comm_0", "control"), *dag.sync_edges),
-            dag.link_floor_us,
-        )
-    return dag.stages, dag.sync_edges, dag.link_floor_us
+    dag = build_pipelined_mc2_dag(route, waves, Mc2PipelineConfig(pattern="tp_matmul_then_comm", ring_depth=ring_depth), link_floor_us=link_floor_us)
+    return _finalize_mc2_dag(dag.stages, dag.sync_edges, dag.link_floor_us, aicpu_gate)

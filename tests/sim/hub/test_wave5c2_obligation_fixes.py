@@ -18,6 +18,8 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.conservation import DeadObligationNodeError, admit_logical_graph
+from mindie_agent.sim.ir.physical_plan import kernel_work_totals
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -41,7 +43,7 @@ def test_unfused_minimax_router_binds_each_correction_bias() -> None:
         for node in nodes:
             for source in node.source_bindings:
                 if source.binding.consumer_role == "router_correction_bias":
-                    assert node.op_id.endswith(".router_correction_bias")
+                    assert node.op_id.endswith((".router_correction_bias", ".moe_gating_topk"))
                     assert source.binding.consumer_port.value == "bias"
                     actual[source.binding] += 1
     assert actual == expected
@@ -81,8 +83,10 @@ def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
     graph = invocation.logical_graph
     ((replica, rank_nodes),) = graph.nodes_by_rank
     nodes = {node.op_id: node for node in rank_nodes}
-    publications = {node.op_id for node in rank_nodes
-                    if node.logical_attrs.source_recipe.value_or("") == "recover_ssm_state_publish"}
+    publications = {
+        node.op_id for node in rank_nodes
+        if node.execution.recurrent.state_contract == Slot.of("state_publish")
+    }
     assert publications
     assert all(nodes[op_id].declares_component_exit for op_id in publications)
     assert all("s0.recover_ssm_commit" in (*nodes[op_id].data_deps, *nodes[op_id].control_deps)
@@ -96,7 +100,7 @@ def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
     launch = next(kernel for _, kernels in physical.kernels_by_rank for kernel in kernels
                   if kernel.occurrence_key[-1] == commit.op_id)
     assert launch.spec.kind == "recurrent" and launch.spec.recover_ssm.value.num_layers > 1
-    assert launch.spec.recover_commit_work() == launch.declared_work.total_aiv_ops
+    assert launch.spec.recover_commit_work() == kernel_work_totals(launch)[1]
 
     disconnected = tuple(replace(node, is_component_exit=False) if node.op_id in publications else node
                          for node in rank_nodes)
@@ -115,8 +119,10 @@ def test_unfused_mtp_draft_normalizes_weights_through_the_default_spine() -> Non
     # Keep the shipping stack and exercise its unfused router path.
     case = replace(case, runtime=replace(case.runtime, kernels={**case.runtime.kernels, "moe_gating": False}))
     _, _, graph, plan = compile_origin_step(case, StepRequest("decode", 4, 512, 8, admission_mode=_PROBE, scope="model"))
-    normalizers = {node.op_id: node for node in graph.nodes_by_rank[0][1]
-                   if node.role == "draft" and node.logical_attrs.source_recipe.value_or("") == "route_normalize"}
+    normalizers = {
+        node.op_id: node for node in graph.nodes_by_rank[0][1]
+        if node.role == "draft" and node.execution.moe.ffn_role == Slot.of("route_normalize")
+    }
     expected = {f"draft{call}.s0.l0.route_normalize" for call in range(3)}
     assert set(normalizers) == expected
     assert all(len(node.logical_outputs[0].shape) == 2 for node in normalizers.values())

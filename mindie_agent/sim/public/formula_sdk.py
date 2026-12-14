@@ -24,11 +24,11 @@
     ``simulate_aclnn_call``, ``simulate_graph``, ``simulate_model``,
     ``simulate_service``) hard-locks ``allow_unbound_formula=False`` and fails
     fast with ``CapabilityGap(code="unbound_operator_implementation")`` whenever
-    an unbound ``FormulaKernelSpec`` or unbound formula ``OpSpec`` is passed
+    an unbound ``FormulaKernelSpec`` or unbound formula ``LogicalOpNode`` is passed
     without a bound Layer-2 provider.
   * Layer-1 formula projections ALWAYS stamp ``binding_state="unbound_formula_projection"``
-    and ``has_unbound_formula_ops=True``, and compute latencies purely from
-    hardware ``datapath_for_die`` SRAM/pipe limits (zero heuristic multipliers).
+    and ``has_unbound_formula_ops=True``, and expose the
+    resource limit implied by declared work and per-die service rates.
   * ``bind_kernel_implementation`` rejects empty/placeholder bindings so Layer 2
     cannot be bypassed without an executable implementation, recipe, or ABI call.
 [Timeouts & Locks] Pure bounded in-memory arithmetic; no I/O, locks, or device
@@ -48,6 +48,7 @@ from typing import (
     Final,
     Generic,
     Literal,
+    Never,
     Protocol,
     TypeAlias,
     TypeGuard,
@@ -64,15 +65,30 @@ from mindie_agent.contracts.abi_registry.symbols import (
 )
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import PrimitiveTableBinding
+from mindie_agent.sim.ir.bindings import (
+    _DOMAIN_ID_PATTERN,
+    PrimitiveTableBinding,
+    SymbolName,
+)
 from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
 from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms, RecipeBinding
-from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.rewrite.template_calibration import (
+from mindie_agent.sim.modeling.formula import (
+    FormulaKernelEvaluation,
+    FormulaKernelSpec,
+    FormulaTensorSpec,
+)
+from mindie_agent.sim.modeling.formula import (
     evaluate_formula_kernel as _canonical_evaluate_formula_kernel,
 )
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_matrix_shape,
+    node_primary_dtype,
+    node_primary_shape,
+)
+from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms, RecipeBinding
+from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
 from mindie_agent.sim.schema.hardware import Device, Hardware
@@ -82,17 +98,12 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_object,
     project_json,
 )
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import HardwareInput, ModelInput
-from mindie_agent.sim.templates.contracts import (
-    FormulaKernelEvaluation,
-    FormulaKernelSpec,
-    FormulaTensorSpec,
-)
 
 from .contracts import Extension, Provider
 from .environment import ExecutionEnvironment
 from .errors import CapabilityGap, ExtensionError
+from .operator_replay import _is_fused_megamoe_node, _node_program_label
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.evaluation import ExecutionProgramSelection
@@ -152,13 +163,19 @@ class _LowersRecipe(Protocol):
 
 @runtime_checkable
 class _PreparesRecipe(Protocol):
-    def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]: ...
+    def prepare(self, op: LogicalOpNode, geometry: Geometry, /) -> tuple[LogicalOpNode, Recipe]: ...
+
+
+@runtime_checkable
+class _HasOpId(Protocol):
+    @property
+    def op_id(self) -> str: ...
 
 
 @runtime_checkable
 class _ReplayBook(Protocol):
-    def select(self, op: OpSpec, /) -> RecipeBinding: ...
-    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]: ...
+    def select(self, op: Never, /) -> RecipeBinding: ...
+    def expand(self, ops: tuple[Never, ...], /) -> tuple[_HasOpId, ...]: ...
 
 
 @runtime_checkable
@@ -205,11 +222,15 @@ class _RuntimeType(Generic[_Attributes]):
     cls: type[_Attributes]
 
 
+_BINDING_STATES: TypeAlias = Literal[
+    "bound_measured", "bound_implementation", "unbound_formula_projection", "unqualified_observation",
+]
+_DeclaredOp: TypeAlias = LogicalOpNode
 _ReplayInput: TypeAlias = (
     _ReplayBook | _LowersRecipe | _PreparesRecipe | Mapping[str, "_ReplayInput"] | _ArgumentValue
 )
 _BindingValue: TypeAlias = (
-    OpSpec | FormulaKernelSpec | _ReplayInput | ExecutionEnvironment | Extension | Path
+    LogicalOpNode | FormulaKernelSpec | _ReplayInput | ExecutionEnvironment | Extension | Path
     | Sequence["_BindingValue"] | Mapping[str, "_BindingValue"] | _RankOps
 )
 _BindingPayload: TypeAlias = dict[str, _BindingValue]
@@ -338,7 +359,7 @@ def evaluate_formula_kernel(
     active_aic: int | None = None,
     active_aiv: int | None = None,
 ) -> FormulaKernelEvaluation:
-    """Evaluate a Layer-1 ``FormulaKernelSpec`` directly against hardware SRAM & pipes."""
+    """Evaluate a Layer-1 ``FormulaKernelSpec`` against per-die compute and memory supply."""
     if not isinstance(spec, FormulaKernelSpec):
         raise ExtensionError("formula_kernel_requires_FormulaKernelSpec")
     target = _resolve_hardware_target(hardware)
@@ -379,30 +400,50 @@ def _is_rank_mapping(ops: _BindingValue) -> TypeGuard[_RankOps]:
     )
 
 
+def _is_valid_symbol_name(value: str) -> bool:
+    return bool(value) and _DOMAIN_ID_PATTERN.fullmatch(value) is not None
+
+
+def _is_generic_grouped_node(node: LogicalOpNode) -> bool:
+    if _is_fused_megamoe_node(node):
+        return False
+    label = _node_program_label(node)
+    return not label or label in _GENERIC_GROUPED_RECIPES
+
+
+def _is_declared_op(value: _BindingValue) -> TypeGuard[_DeclaredOp]:
+    return isinstance(value, LogicalOpNode)
+
+
 def _iter_ops_items(ops: _BindingValue) -> _OpGroup:
     if ops is None:
         return ()
     if _is_rank_mapping(ops):
         # Rank-indexed graph sets (``{rank: ops}``) are inspected op by op.
         return tuple(op for group in ops.values() for op in _iter_ops_items(group))
-    if isinstance(ops, (FormulaKernelSpec, OpSpec, Mapping)):
-        return (ops,)
-    if isinstance(ops, Sequence) and not isinstance(ops, (str, bytes, bytearray)):
-        return tuple(ops)
-    return (ops,)
+    match ops:
+        case FormulaKernelSpec() | LogicalOpNode() | Mapping():
+            return (ops,)
+        case str() | bytes() | bytearray():
+            return (ops,)
+        case Sequence():
+            return tuple(ops)
+        case _:
+            return (ops,)
+
+
+def _unbound_logical_node(node: LogicalOpNode) -> str | None:
+    lowering = node.execution.lowering
+    state = lowering.binding_state.value if lowering.binding_state.present else lowering.implementation.value_or("")
+    return (node.op_id or node.semantic_kind) if state == BINDING_STATE_UNBOUND_FORMULA else None
 
 
 def _is_unbound_op_item(item: _BindingValue) -> str | None:
     """Return offending kernel/op name if ``item`` represents an unbound Layer-1 formula op."""
     if isinstance(item, FormulaKernelSpec):
         return item.name or "formula_kernel"
-    if isinstance(item, OpSpec):
-        lowering = item.execution.lowering
-        binding = lowering.binding_state
-        state = binding.value if binding.present else lowering.implementation.value_or("")
-        if state == BINDING_STATE_UNBOUND_FORMULA:
-            return item.op_id or item.family
-        return None
+    if isinstance(item, LogicalOpNode):
+        return _unbound_logical_node(item)
     if _is_declared_mapping(item):
         execution = item.get("execution")
         lowering_row = execution.get("lowering") if _is_declared_mapping(execution) else None
@@ -446,23 +487,30 @@ def _native_binding_is_bound(binding: _HasBoundFlag | _ArgumentValue) -> bool:
     return True
 
 
-def _book_selects_explicit_recipe(op: OpSpec, bindings: _ReplayFields) -> bool:
+def _book_selects_explicit_recipe(node: LogicalOpNode, bindings: _ReplayFields) -> bool:
     """Check whether replay selects an explicit concrete caller binding."""
-    caller_recipes = frozenset(bindings.caller_recipes)
-    if op.recipe and op.recipe in caller_recipes:
-        return _recipe_is_concrete(bindings.recipes.get(op.recipe))
-    prog_kind = op.execution.lowering.program_kind.text_or("")
-    caller_programs = frozenset(bindings.caller_programs)
-    if (
-        isinstance(prog_kind, str)
-        and prog_kind in caller_programs
-        and (prog_kind == op.family or prog_kind != _GENERIC_MATRIX_PROGRAM)
+    label = _node_program_label(node)
+    if label and label in frozenset(bindings.caller_recipes):
+        return _recipe_is_concrete(bindings.recipes.get(label))
+    prog_kind = node.execution.lowering.program_kind.text_or("")
+    if prog_kind in frozenset(bindings.caller_programs) and (
+        prog_kind == node.semantic_kind or prog_kind != _GENERIC_MATRIX_PROGRAM
     ):
         return _recipe_is_concrete(bindings.programs.get(prog_kind))
-    explicit_families = frozenset(bindings.explicit_families)
-    if op.family in explicit_families and (op.family != "grouped_gemm" or op.recipe in _GENERIC_GROUPED_RECIPES):
-        return _recipe_is_concrete(bindings.families.get(op.family))
+    if node.semantic_kind in frozenset(bindings.explicit_families) and (
+        node.semantic_kind != "grouped_gemm" or _is_generic_grouped_node(node)
+    ):
+        return _recipe_is_concrete(bindings.families.get(node.semantic_kind))
     return False
+
+
+def _node_is_executable_bound(node: LogicalOpNode) -> bool:
+    lowering = node.execution.lowering
+    if lowering.binding_state.present and lowering.binding_state.value in {BINDING_STATE_BOUND, "bound_measured"}:
+        return True
+    return node.quant.precision_abi_signature.present and (
+        lowering.kernel.present or lowering.aclnn_symbol.present or lowering.native_call.present
+    )
 
 
 def _item_has_verified_binding(
@@ -470,23 +518,25 @@ def _item_has_verified_binding(
     native_bindings: _NativeBindings | None = None,
 ) -> bool:
     """Return True only when ``item`` carries a verified concrete binding or recipe."""
-    if isinstance(item, FormulaKernelSpec):
+    node = item if _is_declared_op(item) else None
+    if node is not None:
+        op_id = node.op_id
+    elif _is_declared_mapping(item):
+        op_id = str(item.get("op_id") or item.get("name") or "")
+    else:
         return False
-    op_id = item.op_id if isinstance(item, OpSpec) else (
-        str(item.get("op_id") or item.get("name") or "") if _is_declared_mapping(item) else ""
-    )
     if op_id and isinstance(native_bindings, Mapping) and op_id in native_bindings:
         return _native_binding_is_bound(native_bindings[op_id])
     if op_id and _is_declared_mapping(recipes) and op_id in recipes and _recipe_is_concrete(recipes[op_id]):
         return True
-    if isinstance(item, OpSpec):
+    if node is not None:
         if (
             recipes is not None
             and not isinstance(recipes, Mapping)
-            and _book_selects_explicit_recipe(item, _ReplayFields.from_book(recipes))
+            and _book_selects_explicit_recipe(node, _ReplayFields.from_book(recipes))
         ):
             return True
-        if item.is_executable_bound:
+        if _node_is_executable_bound(node):
             return True
     return False
 
@@ -530,15 +580,18 @@ def enforce_simulation_binding_guard(
 
 
 def _mark_formula_binding(
-    op: OpSpec,
+    node: LogicalOpNode,
     *,
     implementation: str,
-    state: Literal["bound_measured", "bound_implementation", "unbound_formula_projection", "unqualified_observation"],
-) -> OpSpec:
-    execution = replace(op.execution, lowering=replace(
-        op.execution.lowering, implementation=Slot.of(implementation), binding_state=Slot.of(state),
-    ))
-    return op.with_execution(execution)
+    state: _BINDING_STATES,
+    kernel: str = "",
+) -> LogicalOpNode:
+    lowering = node.execution.lowering
+    kernel_slot = Slot.of(SymbolName(kernel)) if _is_valid_symbol_name(kernel) else lowering.kernel
+    updated_lowering = replace(
+        lowering, kernel=kernel_slot, implementation=Slot.of(implementation), binding_state=Slot.of(state),
+    )
+    return replace(node, execution=replace(node.execution, lowering=updated_lowering))
 
 
 _RECIPE_DECLARATION_KEYS = ("recipes", "families", "programs", "lowerings")
@@ -686,8 +739,8 @@ def _canonical_native_entry(symbol: _BindingValue) -> str | None:
     return NATIVE_ABI_ALIASES.get(cleaned, cleaned if cleaned in registry else None)
 
 
-def _op_cann_symbols(op: OpSpec) -> tuple[str, ...]:
-    lower = op.execution.lowering
+def _op_cann_symbols(node: LogicalOpNode) -> tuple[str, ...]:
+    lower = node.execution.lowering
     native = lower.native_call
     candidates = (
         lower.aclnn_symbol.value.value if lower.aclnn_symbol.present else "",
@@ -695,7 +748,7 @@ def _op_cann_symbols(op: OpSpec) -> tuple[str, ...]:
         native.value.abi_id.value_or("") if native.present else "",
         native.value.implementation.value_or("") if native.present else "",
         *tuple(kind.value for kind in lower.native_kinds),
-        op.kernel_binding.value.kernel_id if op.kernel_binding.present else "",
+        lower.kernel.value.value if lower.kernel.present else "",
     )
     return tuple(dict.fromkeys((symbol for symbol in candidates if symbol), False))
 
@@ -715,174 +768,126 @@ def _formula_matches_kernel(
 
 
 def _op_matches_kernel_identity(
-    op: OpSpec, *, kernel_name: str, slug: str, abi_signature_id: str,
+    node: LogicalOpNode, *, kernel_name: str, slug: str, abi_signature_id: str,
 ) -> bool:
-    if abi_signature_id and op.precision_abi.present and op.precision_abi.value.abi_signature == abi_signature_id:
+    if abi_signature_id and node.quant.precision_abi_signature.value_or("") == abi_signature_id:
         return True
-    if op.op_id in {kernel_name, slug} or op.recipe in {kernel_name, slug}:
+    label = _node_program_label(node)
+    if node.op_id in {kernel_name, slug} or label in {kernel_name, slug}:
         return True
     target_entry = _canonical_native_entry(kernel_name)
-    lowering = op.execution.lowering
-    for value in (*_op_cann_symbols(op), lowering.implementation.value_or(""),
-                  lowering.kernel.value.value if lowering.kernel.present else ""):
-        if value in {kernel_name, slug}:
-            return True
-        if target_entry is not None and _canonical_native_entry(value) == target_entry:
+    for value in (*_op_cann_symbols(node), node.execution.lowering.implementation.value_or(""), label):
+        if value in {kernel_name, slug} or (target_entry is not None and _canonical_native_entry(value) == target_entry):
             return True
     return False
 
 
 def _match_recipe_for_op(
-    op: OpSpec, book: _ReplayBook, *, kernel_name: str, slug: str, abi_signature_id: str,
+    node: LogicalOpNode, book: _ReplayBook, *, kernel_name: str, slug: str, abi_signature_id: str,
     require_explicit: bool = False,
 ) -> str | None:
-    """Return concrete recipe ID (or current recipe for family/program match), else ``None``."""
+    """Return concrete binding ID (or current label for family/program match), else ``None``."""
     bindings = _ReplayFields.from_book(book)
     caller_recipes = frozenset(bindings.caller_recipes)
-    for candidate in (op.recipe, op.op_id):
-        if candidate in caller_recipes and _recipe_is_concrete(bindings.recipes.get(candidate)):
+    label = _node_program_label(node)
+    for candidate in (label, node.op_id):
+        if candidate and candidate in caller_recipes and _recipe_is_concrete(bindings.recipes.get(candidate)):
             return candidate
-    if _book_selects_explicit_recipe(op, bindings):
-        return op.recipe
-    if _op_matches_kernel_identity(
-        op, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-    ):
+    if _book_selects_explicit_recipe(node, bindings):
+        return label
+    if _op_matches_kernel_identity(node, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id):
         for candidate in (kernel_name, slug):
             if candidate and candidate in caller_recipes and _recipe_is_concrete(bindings.recipes.get(candidate)):
                 return candidate
         if require_explicit:
             return None
-        if len(caller_recipes) == 1:
-            only = next(iter(caller_recipes))
-            if _recipe_is_concrete(bindings.recipes.get(only)):
-                return only
+        if len(caller_recipes) == 1 and _recipe_is_concrete(bindings.recipes.get(only := next(iter(caller_recipes)))):
+            return only
         if not caller_recipes and _recipe_is_concrete(bindings.default):
-            return op.recipe
+            return label
     return None
 
 
-def _bind_formula_atomics(
-    atomic_ops: Sequence[OpSpec],
-    book: _ReplayBook,
-    *,
-    kernel_name: str,
-    slug: str,
-    abi_signature_id: str,
-) -> tuple[OpSpec, ...]:
-    bound: list[OpSpec] = []
-    for atomic in atomic_ops:
-        matched = _match_recipe_for_op(
-            atomic, book,
-            kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id, require_explicit=True,
+def _bind_declared_item(
+    node: _DeclaredOp, book: _ReplayBook | None, *, kernel_name: str, slug: str, abi_signature_id: str,
+    require_explicit: bool = False, mark_unbound_on_miss: bool = False, mark_already_bound: bool = False,
+) -> _DeclaredOp:
+    if mark_already_bound and _is_unbound_op_item(node) is None:
+        recipe_key = "" if node.execution.lowering.kernel.present else node.execution.lowering.implementation.value_or("")
+        return _mark_formula_binding(
+            node, implementation=kernel_name, state=BINDING_STATE_BOUND, kernel=recipe_key,
         )
-        if matched is None:
-            bound.append(_mark_formula_binding(
-                atomic, implementation=BINDING_STATE_UNBOUND_FORMULA, state=BINDING_STATE_UNBOUND_FORMULA,
-            ))
-            continue
-        updated = replace(atomic, recipe=matched) if matched and matched != atomic.recipe else atomic
-        bound.append(_mark_formula_binding(updated, implementation=kernel_name, state=BINDING_STATE_BOUND))
-    return tuple(bound)
+    matched = (
+        _match_recipe_for_op(
+            node, book, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id, require_explicit=require_explicit,
+        ) if book is not None else None
+    )
+    if matched is None:
+        if mark_unbound_on_miss:
+            return _mark_formula_binding(node, implementation=BINDING_STATE_UNBOUND_FORMULA, state=BINDING_STATE_UNBOUND_FORMULA)
+        return node
+    return _mark_formula_binding(node, implementation=kernel_name, state=BINDING_STATE_BOUND, kernel=matched)
 
 
 def _bind_recipe_group(
-    items: _OpGroup,
-    book: _ReplayBook | None,
-    *,
-    kernel_name: str,
-    slug: str,
-    abi_signature_id: str,
+    items: _OpGroup, book: _ReplayBook | None, *, kernel_name: str, slug: str, abi_signature_id: str,
 ) -> _OpGroup:
     converted: list[_BindingValue] = []
     for item in items:
-        if isinstance(item, FormulaKernelSpec):
-            if (
-                book is not None
-                and item.atomic_ops
-                and _formula_matches_kernel(
-                    item, kernel_name=kernel_name, abi_signature_id=abi_signature_id,
-                )
-            ):
-                bound_atomics = _bind_formula_atomics(
-                    item.atomic_ops, book,
-                    kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-                )
-                converted.extend(bound_atomics)
-                continue
-            converted.append(item)
-            continue
-        if isinstance(item, OpSpec) and book is not None:
-            matched = _match_recipe_for_op(
-                item, book,
-                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+        if (
+            isinstance(item, FormulaKernelSpec) and book is not None and item.atomic_ops
+            and _formula_matches_kernel(item, kernel_name=kernel_name, abi_signature_id=abi_signature_id)
+        ):
+            converted.extend(
+                _bind_declared_item(
+                    atomic, book, kernel_name=kernel_name, slug=slug,
+                    abi_signature_id=abi_signature_id, require_explicit=True, mark_unbound_on_miss=True,
+                ) for atomic in item.atomic_ops
             )
-            if matched is not None:
-                updated = replace(item, recipe=matched) if matched and matched != item.recipe else item
-                converted.append(_mark_formula_binding(updated, implementation=kernel_name, state=BINDING_STATE_BOUND))
-                continue
-        converted.append(item)
+        elif isinstance(item, LogicalOpNode) and book is not None:
+            converted.append(_bind_declared_item(
+                item, book, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+            ))
+        else:
+            converted.append(item)
     return tuple(converted)
 
 
 def _item_matches_cann(
-    item: _BindingValue,
-    *,
-    target_symbol: str,
-    resolved_entry: str,
-    target_recipe: str,
-    kernel_name: str,
-    slug: str,
-    abi_signature_id: str,
+    item: _BindingValue, *, target_symbol: str, resolved_entry: str, target_recipe: str,
+    kernel_name: str, slug: str, abi_signature_id: str,
 ) -> bool:
-    if isinstance(item, OpSpec):
-        symbols = _op_cann_symbols(item)
-        if symbols:
-            return any(
-                sym.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX) == target_symbol.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX)
-                or _canonical_native_entry(sym) == resolved_entry
-                for sym in symbols
-            )
-        if item.recipe and item.recipe == target_recipe:
-            return True
-        return _op_matches_kernel_identity(
+    clean_target = target_symbol.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX)
+    if isinstance(item, LogicalOpNode):
+        if symbols := _op_cann_symbols(item):
+            return any(sym.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX) == clean_target or _canonical_native_entry(sym) == resolved_entry for sym in symbols)
+        return _node_program_label(item) == target_recipe or _op_matches_kernel_identity(
             item, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
         )
     if isinstance(item, FormulaKernelSpec):
-        return _formula_matches_kernel(
-            item, kernel_name=kernel_name, abi_signature_id=abi_signature_id,
-            resolved_entry=resolved_entry,
-        )
+        return _formula_matches_kernel(item, kernel_name=kernel_name, abi_signature_id=abi_signature_id, resolved_entry=resolved_entry)
     if _is_declared_mapping(item):
-        raw_sym = (
-            item.get("api") or item.get("symbol")
-            or item.get("aclnn_symbol") or item.get("entry")
-        )
+        raw_sym = item.get("api") or item.get("symbol") or item.get("aclnn_symbol") or item.get("entry")
         if isinstance(raw_sym, str) and raw_sym.strip():
-            return (
-                raw_sym.strip().removeprefix(CANN_QUALIFIED_ENTRY_PREFIX) == target_symbol.removeprefix(CANN_QUALIFIED_ENTRY_PREFIX)
-                or _canonical_native_entry(raw_sym) == resolved_entry
-            )
+            return raw_sym.strip().removeprefix(CANN_QUALIFIED_ENTRY_PREFIX) == clean_target or _canonical_native_entry(raw_sym) == resolved_entry
         name = str(item.get("op_id") or item.get("name") or "")
         return bool(name) and name in {kernel_name, slug}
     return False
 
 
-def _is_exact_cann_op(
-    op: OpSpec, *, resolved_entry: str, target_recipe: str,
-) -> bool:
-    lowering = op.execution.lowering
-    native = lowering.native_call.present or lowering.aclnn_symbol.present
-    return native and op.recipe == target_recipe and any(
-        _canonical_native_entry(symbol) == resolved_entry for symbol in _op_cann_symbols(op)
+def _is_exact_cann_op(node: LogicalOpNode, *, resolved_entry: str, target_recipe: str) -> bool:
+    lw = node.execution.lowering
+    return (lw.native_call.present or lw.aclnn_symbol.present) and _node_program_label(node) == target_recipe and any(
+        _canonical_native_entry(symbol) == resolved_entry for symbol in _op_cann_symbols(node)
     )
 
 
 def _populate_matrix_cann_args(
-    op: OpSpec, args: _BindingPayload, *, kind: str, override_keys: frozenset[str],
+    node: LogicalOpNode, args: _BindingPayload, *, kind: str, override_keys: frozenset[str],
 ) -> None:
-    lowering = op.execution.lowering
+    lowering = node.execution.lowering
     if not override_keys & _MATRIX_SHAPE_OVERRIDE_KEYS and "tensors" not in args:
-        shape = op.local_shape
+        shape = node_matrix_shape(node)
         if len(shape) == _MATRIX_SHAPE_DIMS:
             m, n, k = shape
             groups = lowering.matrix_groups.value_or(1)
@@ -896,38 +901,40 @@ def _populate_matrix_cann_args(
                         args["expert_rows"] = list(lowering.matrix_group_rows)
                     elif lowering.matrix_groups.present:
                         args["groups"] = groups
-    abi = op.precision_abi.value if op.precision_abi.present else None
-    activation = op.quant.activation_format
-    for name, value in (
-        ("activation_dtype", (abi.input_dtype if abi else "") or
-         (activation.value.value if activation.present else op.dtype)),
-        ("weight_dtype", (abi.weight_dtype if abi else "") or op.quant.weight_format.text_or("")),
-        ("output_dtype", (abi.output_dtype if abi else "") or op.quant.output_format.text_or("")),
-    ):
+    quant = node.quant
+    primary_dt = node_primary_dtype(node).value
+    act_dt = (
+        quant.input_dtype.value.value if quant.input_dtype.present
+        else quant.activation_format.value.value if quant.activation_format.present else primary_dt
+    )
+    wt_dt = quant.weight_dtype.value.value if quant.weight_dtype.present else quant.weight_format.text_or("")
+    out_dt = quant.output_dtype.value.value if quant.output_dtype.present else quant.output_format.text_or("")
+    for name, value in (("activation_dtype", act_dt), ("weight_dtype", wt_dt), ("output_dtype", out_dt)):
         if value:
             args[name] = value
 
 
 def _cann_args_from_op(
-    op: OpSpec, *, symbol: str, kind: str,
+    node: LogicalOpNode, *, symbol: str, kind: str,
     override_keys: frozenset[str] = frozenset(),
 ) -> _BindingPayload:
-    """Project an occurrence's typed contracts into public CANN call arguments."""
+    """Project an SSA node's typed contracts into public CANN call arguments."""
     args: _BindingPayload = {"api": symbol}
-    if op.phase:
-        args["phase"] = op.phase
-    if op.dtype:
-        args["dtype"] = op.dtype
-    lowering = op.execution.lowering
+    primary_dt = node_primary_dtype(node).value
+    if node.role:
+        args["phase"] = node.role
+    if primary_dt:
+        args["dtype"] = primary_dt
+    lowering = node.execution.lowering
     source = lowering.native_call.value.source if lowering.native_call.present else EMPTY_SLOT
     if not source.present:
         source = lowering.source
     if source.present:
         args["source"] = source.value.canonical_fields(project_json)
     if kind in {"matrix", "grouped"}:
-        _populate_matrix_cann_args(op, args, kind=kind, override_keys=override_keys)
+        _populate_matrix_cann_args(node, args, kind=kind, override_keys=override_keys)
     elif kind == "attention":
-        attention = op.execution.attention
+        attention = node.execution.attention
         if attention.attention_contract.present:
             geometry = attention.attention_contract.value.geometry
             args.update(
@@ -942,28 +949,29 @@ def _cann_args_from_op(
             for role, tensor in (("query", view.query), ("key", view.key), ("value", view.value)):
                 if not tensor.present or not tensor.value.shape.present:
                     continue
-                dtype = tensor.value.dtype.value.value if tensor.value.dtype.present else op.dtype
+                dtype = tensor.value.dtype.value.value if tensor.value.dtype.present else primary_dt
                 if dtype:
                     tensors[role] = {"shape": list(tensor.value.shape.value), "dtype": dtype}
                 elif not override_keys & {"dtype", "tensors"}:
-                    raise ExtensionError(CANN_ERROR_TENSOR_DTYPE_REQUIRED.format(op_id=op.op_id, role=role))
+                    raise ExtensionError(CANN_ERROR_TENSOR_DTYPE_REQUIRED.format(op_id=node.op_id, role=role))
             if tensors:
                 args["tensors"] = tensors
             if view.output.present and view.output.value.dtype.present:
                 args["output_dtype"] = view.output.value.dtype.value.value
     else:
-        if op.quant.input_format.present:
-            args["dtype"] = op.quant.input_format.value
-        if op.quant.output_format.present:
-            args["output_dtype"] = op.quant.output_format.value
-        if not override_keys & _VECTOR_SHAPE_OVERRIDE_KEYS and op.local_shape:
-            if len(op.local_shape) == 1:
-                args["elements"] = op.local_shape[0]
+        if node.quant.input_format.present:
+            args["dtype"] = node.quant.input_format.value
+        if node.quant.output_format.present:
+            args["output_dtype"] = node.quant.output_format.value
+        shape = node_primary_shape(node)
+        if not override_keys & _VECTOR_SHAPE_OVERRIDE_KEYS and shape:
+            if len(shape) == 1:
+                args["elements"] = shape[0]
             else:
-                rows, cols = math.prod(op.local_shape[:-1]), op.local_shape[-1]
-                norm_dtype = op.quant.norm_parameter_dtype
+                rows, cols = math.prod(shape[:-1]), shape[-1]
+                norm_dtype = node.quant.norm_parameter_dtype
                 gamma_dtype = norm_dtype.value.value if norm_dtype.present else ""
-                act_dtype = args.get("dtype") or op.dtype
+                act_dtype = args.get("dtype") or primary_dt
                 if gamma_dtype and act_dtype and gamma_dtype != act_dtype:
                     args["tensors"] = {
                         "x": {"shape": [rows, cols], "dtype": act_dtype},
@@ -978,7 +986,7 @@ def _cann_args_from_item(
     item: _BindingValue, *, symbol: str, kind: str, call_kwargs: Mapping[str, _BindingValue],
 ) -> _BindingPayload:
     override_keys = frozenset(k for k in call_kwargs if k not in _BUILDER_PROTOCOL_KEYS)
-    if isinstance(item, OpSpec):
+    if isinstance(item, LogicalOpNode):
         args = _cann_args_from_op(item, symbol=symbol, kind=kind, override_keys=override_keys)
     elif isinstance(item, FormulaKernelSpec):
         args = {"api": symbol}
@@ -1019,10 +1027,7 @@ def _map_ops_structure(
 ) -> _OpGroups:
     """Apply ``transform_items`` while preserving rank-indexed ``{replica: ops}`` maps."""
     if _is_rank_mapping(ops):
-        return {
-            rank: transform_items(_iter_ops_items(group))
-            for rank, group in ops.items()
-        }
+        return {rank: transform_items(_iter_ops_items(group)) for rank, group in ops.items()}
     return transform_items(_iter_ops_items(ops))
 
 
@@ -1034,79 +1039,84 @@ def _prepare_impl_sequence(
     slug: str,
     abi_signature_id: str,
 ) -> _OpGroup:
-    bound_ops: list[_BindingValue] = []
-    for item in raw_items:
-        if not isinstance(item, OpSpec):
-            bound_ops.append(item)
-            continue
-        if _is_unbound_op_item(item) is not None:
-            matched = (
-                _match_recipe_for_op(
-                    item, merged_book,
-                    kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-                )
-                if merged_book is not None else None
-            )
-            if matched is not None:
-                updated = replace(item, recipe=matched) if matched and matched != item.recipe else item
-                bound_ops.append(_mark_formula_binding(updated, implementation=kernel_name, state=BINDING_STATE_BOUND))
-            else:
-                bound_ops.append(item)
-        else:
-            bound_ops.append(_mark_formula_binding(item, implementation=kernel_name, state=BINDING_STATE_BOUND))
-    return tuple(bound_ops)
+    return tuple(
+        _bind_declared_item(
+            item, merged_book, kernel_name=kernel_name, slug=slug,
+            abi_signature_id=abi_signature_id, mark_already_bound=True,
+        )
+        if isinstance(item, LogicalOpNode) else item
+        for item in raw_items
+    )
+
+
+def _op_deps(item: _DeclaredOp) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*item.data_deps, *item.control_deps), True))
+
+
+def _update_declared_deps(
+    item: _DeclaredOp, *, op_id: str | None = None, data_deps: tuple[str, ...] | None = None,
+    remap: Mapping[str, tuple[str, ...]] | None = None, skip_id: str | None = None,
+) -> _DeclaredOp:
+    new_id = op_id if op_id is not None else item.op_id
+    if remap is None:
+        return replace(item, op_id=new_id, data_deps=data_deps if data_deps is not None else item.data_deps)
+
+    def _map_seq(seq: tuple[str, ...]) -> tuple[str, ...]:
+        out = [target for dep in seq for target in (remap[dep] if dep in remap and dep != skip_id else (dep,))]
+        return tuple(dict.fromkeys(out, True))
+
+    new_prods = tuple(
+        (idx, remap[prod][0] if (prod in remap and prod != skip_id and len(remap[prod]) == 1) else prod, port)
+        for idx, prod, port in item.input_producers
+    )
+    return replace(item, op_id=new_id, data_deps=_map_seq(item.data_deps), control_deps=_map_seq(item.control_deps), input_producers=new_prods)
 
 
 def _attach_entry_deps(replacement: _OpGroup, inherited_deps: tuple[str, ...]) -> _OpGroup:
     if not inherited_deps:
         return replacement
-    internal_ids = {op.op_id for op in replacement if isinstance(op, OpSpec) and op.op_id}
+    internal_ids = {op.op_id for op in replacement if _is_declared_op(op) and op.op_id}
     patched: list[_BindingValue] = []
     for op in replacement:
-        if isinstance(op, OpSpec) and not (set(op.deps) & internal_ids):
-            merged_deps = tuple(dict.fromkeys((*inherited_deps, *op.deps), True))
-            patched.append(replace(op, deps=merged_deps))
+        if _is_declared_op(op) and not (set(_op_deps(op)) & internal_ids):
+            merged_deps = tuple(dict.fromkeys((*inherited_deps, *op.data_deps), True))
+            patched.append(_update_declared_deps(op, data_deps=merged_deps))
         else:
             patched.append(op)
     return tuple(patched)
 
 
 def _terminal_op_ids(replacement: _OpGroup) -> tuple[str, ...]:
-    ops = [op for op in replacement if isinstance(op, OpSpec) and op.op_id]
+    ops = [op for op in replacement if isinstance(op, LogicalOpNode) and op.op_id]
     if not ops:
         return ()
     internal_ids = {op.op_id for op in ops}
-    consumed = {dep for op in ops for dep in op.deps if dep in internal_ids}
+    consumed = {dep for op in ops for dep in _op_deps(op) if dep in internal_ids}
     terminals = tuple(op.op_id for op in ops if op.op_id not in consumed)
     return terminals or (ops[-1].op_id,)
 
 
 def _namespace_replacement_ops(
-    replacement: _OpGroup,
-    prefix: str,
-    used_ids: set[str],
+    replacement: _OpGroup, prefix: str, used_ids: set[str],
 ) -> _OpGroup:
-    rename: dict[str, str] = {}
+    rename: dict[str, tuple[str, ...]] = {}
     for op in replacement:
-        if isinstance(op, OpSpec) and op.op_id:
+        if isinstance(op, LogicalOpNode) and op.op_id:
             base = f"{prefix}/{op.op_id}" if prefix else op.op_id
-            cand = base
-            seq = 1
-            while cand in used_ids or cand in rename.values():
+            cand, seq = base, 1
+            taken = {vals[0] for vals in rename.values()}
+            while cand in used_ids or cand in taken:
                 cand = f"{base}#{seq}"
                 seq += 1
-            rename[op.op_id] = cand
+            rename[op.op_id] = (cand,)
             used_ids.add(cand)
     if not rename:
         return replacement
-    patched: list[_BindingValue] = []
-    for op in replacement:
-        if isinstance(op, OpSpec) and op.op_id in rename:
-            new_deps = tuple(rename.get(dep, dep) for dep in op.deps)
-            patched.append(replace(op, op_id=rename[op.op_id], deps=new_deps))
-        else:
-            patched.append(op)
-    return tuple(patched)
+    return tuple(
+        _update_declared_deps(op, op_id=rename[op.op_id][0], remap=rename)
+        if isinstance(op, LogicalOpNode) and op.op_id in rename else op
+        for op in replacement
+    )
 
 
 def _replace_sequence_with_impl(
@@ -1117,16 +1127,14 @@ def _replace_sequence_with_impl(
     slug: str,
     abi_signature_id: str,
 ) -> _OpGroup:
-    impl_by_id = {
+    impl_by_id: dict[str, _DeclaredOp] = {
         op.op_id: op for op in bound_impl_ops
-        if isinstance(op, OpSpec) and op.op_id
+        if isinstance(op, LogicalOpNode) and op.op_id
     }
-    declared_ops = tuple(item if isinstance(item, OpSpec) else None for item in items)
+    declared_ops = tuple(item if isinstance(item, LogicalOpNode) else None for item in items)
     incoming_ids = {op.op_id for op in declared_ops if op is not None and op.op_id}
-    # Use 1:1 per-op_id mapping only for single-op replacements or when multiple
-    # distinct ops in the incoming group already match distinct implementation ops.
     use_per_id = len(bound_impl_ops) == 1 or len(set(impl_by_id) & incoming_ids) > 1
-    matches: list[tuple[_BindingValue, OpSpec | None, OpSpec | None, bool]] = []
+    matches: list[tuple[_BindingValue, _DeclaredOp | None, _DeclaredOp | None, bool]] = []
     for item, op in zip(items, declared_ops, strict=True):
         replacement = impl_by_id.get(op.op_id) if use_per_id and op is not None else None
         if op is not None:
@@ -1148,28 +1156,24 @@ def _replace_sequence_with_impl(
     occ_idx = 0
     for item, op, rep_op, is_seq_match in matches:
         if rep_op is not None and op is not None:
-            inherited = tuple(dep for dep in op.deps if dep != rep_op.op_id)
+            inherited = tuple(dep for dep in _op_deps(op) if dep != rep_op.op_id)
             if inherited:
-                merged_deps = tuple(dict.fromkeys((*inherited, *rep_op.deps), True))
-                rep_op = replace(rep_op, deps=merged_deps)
+                rep_op = _update_declared_deps(rep_op, data_deps=tuple(dict.fromkeys((*inherited, *rep_op.data_deps), True)))
             used_ids.add(rep_op.op_id)
             entries.append((rep_op, op.op_id))
             continue
         if is_seq_match:
             occ_idx += 1
-            inherited = op.deps if op is not None else ()
+            inherited = _op_deps(op) if op is not None else ()
             source_id = op.op_id if op is not None else None
             impl_ids = set(impl_by_id)
-            needs_namespace = seq_match_count > 1 or bool(impl_ids & used_ids)
-            if needs_namespace:
-                prefix = source_id or f"call{occ_idx}"
-                scoped_ops = _namespace_replacement_ops(bound_impl_ops, prefix, used_ids)
+            if seq_match_count > 1 or bool(impl_ids & used_ids):
+                scoped_ops = _namespace_replacement_ops(bound_impl_ops, source_id or f"call{occ_idx}", used_ids)
             else:
                 used_ids.update(impl_ids)
                 scoped_ops = bound_impl_ops
             seq = _attach_entry_deps(scoped_ops, inherited)
-            for elem in seq:
-                entries.append((elem, source_id))
+            entries.extend((elem, source_id) for elem in seq)
             if source_id:
                 terminals = _terminal_op_ids(seq)
                 if terminals and terminals != (source_id,):
@@ -1178,56 +1182,29 @@ def _replace_sequence_with_impl(
             entries.append((item, None))
     if not id_remap:
         return tuple(elem for elem, _ in entries)
-    rewritten: list[_BindingValue] = []
-    for elem, source_id in entries:
-        if isinstance(elem, OpSpec) and elem.deps:
-            new_deps: list[str] = []
-            changed = False
-            for dep in elem.deps:
-                if dep in id_remap and dep != source_id:
-                    new_deps.extend(id_remap[dep])
-                    changed = True
-                else:
-                    new_deps.append(dep)
-            if changed:
-                rewritten.append(replace(elem, deps=tuple(dict.fromkeys(new_deps, True))))
-                continue
-        rewritten.append(elem)
-    return tuple(rewritten)
+    return tuple(
+        _update_declared_deps(elem, remap=id_remap, skip_id=source_id)
+        if isinstance(elem, LogicalOpNode) and _op_deps(elem) else elem
+        for elem, source_id in entries
+    )
 
 
 def _bind_implementation_mapping(
-    ops: _BindingValue,
-    implementation: Mapping[str, _BindingValue],
-    *,
-    recipe_book: _ReplayBook | None,
-    caller_recipes: _BindingValue = None,
-    kernel_name: str,
-    slug: str,
-    abi_signature_id: str,
+    ops: _BindingValue, implementation: Mapping[str, _BindingValue], *,
+    recipe_book: _ReplayBook | None, caller_recipes: _BindingValue = None,
+    kernel_name: str, slug: str, abi_signature_id: str,
 ) -> _BindingPayload:
     out = dict(implementation)
-    caller_book = (
-        _normalize_replay_recipes(caller_recipes, slug=slug)
-        if caller_recipes is not None else None
-    )
-    impl_book = (
-        _normalize_replay_recipes(out.get("recipes"), slug=slug)
-        if "recipes" in out else None
-    )
+    caller_book = _normalize_replay_recipes(caller_recipes, slug=slug) if caller_recipes is not None else None
+    impl_book = _normalize_replay_recipes(out.get("recipes"), slug=slug) if "recipes" in out else None
     merged_book = _merge_replay_recipes(caller_book, recipe_book, impl_book)
     if merged_book is not None:
         out["recipes"] = merged_book
     if "ops" not in out and "operators" not in out:
-        def bind_group(group: _OpGroup) -> _OpGroup:
-            return _bind_recipe_group(
-                group, merged_book,
-                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-            )
-
-        out["ops"] = _map_ops_structure(ops, bind_group)
+        out["ops"] = _map_ops_structure(ops, lambda g: _bind_recipe_group(
+            g, merged_book, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+        ))
         return out
-
     raw_impl_ops = out.get("ops", out.get("operators"))
     out.pop("operators", None)
     if _is_rank_mapping(raw_impl_ops):
@@ -1235,59 +1212,47 @@ def _bind_implementation_mapping(
             rank: _prepare_impl_sequence(
                 _iter_ops_items(rank_ops), merged_book,
                 kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-            )
-            for rank, rank_ops in raw_impl_ops.items()
+            ) for rank, rank_ops in raw_impl_ops.items()
         }
         if not _iter_ops_items(ops):
             out["ops"] = impl_by_rank
-            return out
-        if _is_rank_mapping(ops):
+        elif _is_rank_mapping(ops):
             out["ops"] = {
                 rank: (
                     _replace_sequence_with_impl(
                         _iter_ops_items(group), impl_by_rank[rank],
                         kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-                    )
-                    if rank in impl_by_rank else _iter_ops_items(group)
-                )
-                for rank, group in ops.items()
+                    ) if rank in impl_by_rank else _iter_ops_items(group)
+                ) for rank, group in ops.items()
             }
-            return out
-        flat_impl = impl_by_rank.get(0, next(iter(impl_by_rank.values())))
-        out["ops"] = _replace_sequence_with_impl(
-            _iter_ops_items(ops), flat_impl,
-            kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-        )
+        else:
+            flat_impl = impl_by_rank.get(0, next(iter(impl_by_rank.values())))
+            out["ops"] = _replace_sequence_with_impl(
+                _iter_ops_items(ops), flat_impl, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+            )
         return out
-
     bound_impl_ops = _prepare_impl_sequence(
-        _iter_ops_items(raw_impl_ops), merged_book,
-        kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+        _iter_ops_items(raw_impl_ops), merged_book, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
     )
-    if not _iter_ops_items(ops):
-        out["ops"] = bound_impl_ops
-        return out
-    def replace_group(group: _OpGroup) -> _OpGroup:
-        return _replace_sequence_with_impl(
-            group, bound_impl_ops,
-            kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+    out["ops"] = (
+        bound_impl_ops if not _iter_ops_items(ops) else _map_ops_structure(
+            ops, lambda g: _replace_sequence_with_impl(
+                g, bound_impl_ops, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+            ),
         )
-
-    out["ops"] = _map_ops_structure(ops, replace_group)
+    )
     return out
 
 
 def _bind_cann_ops(
-    ops: _BindingValue,
-    *,
-    target_symbol: str,
-    recipe_book: _ReplayBook | None,
-    kernel_name: str,
-    slug: str,
-    abi_signature_id: str,
-    call_kwargs: Mapping[str, _BindingValue],
+    ops: _BindingValue, *, target_symbol: str, recipe_book: _ReplayBook | None,
+    kernel_name: str, slug: str, abi_signature_id: str, call_kwargs: Mapping[str, _BindingValue],
 ) -> _BindingPayload:
-    from mindie_agent.sim.prediction.call_builders import _recipes, resolve_native_abi
+    from mindie_agent.sim.prediction.call_builders import (
+        CallDefinition,
+        _recipes,
+        resolve_native_abi,
+    )
 
     from .api_support import _build_call
 
@@ -1299,73 +1264,69 @@ def _bind_cann_ops(
     default_books: list[_ReplayBook] = []
     consumed_overrides = False
 
-    def lower_call(args: _BindingPayload) -> tuple[OpSpec, ...]:
+    def lower_call(args: _BindingPayload) -> tuple[LogicalOpNode, ...]:
         built = _build_call({"builder": CANN_CALL_NAMESPACE, "arguments": args})
-        if not isinstance(built.recipes, _ReplayBook):
+        if not isinstance(built, CallDefinition) or not isinstance(built.recipes, _ReplayBook):
             raise TypeError("native call builder requires an execution program book")
         default_books.append(built.recipes)
-        return built.ops
+        return built.nodes
+
+    def _bind_built_op(node: LogicalOpNode, *, source: LogicalOpNode | None = None) -> LogicalOpNode:
+        if source is not None:
+            node = replace(
+                node, op_id=source.op_id, data_deps=source.data_deps, control_deps=source.control_deps,
+                input_producers=source.input_producers, stage=source.stage, layer_idx=source.layer_idx,
+                requests=source.requests, stream=source.stream,
+            )
+        recipe_key = (
+            "" if node.execution.lowering.kernel.present
+            else node.execution.lowering.implementation.value_or(target_recipe)
+        )
+        return _mark_formula_binding(
+            node, implementation=kernel_name, state=BINDING_STATE_BOUND, kernel=recipe_key,
+        )
 
     def _lower_group(items: _OpGroup) -> _OpGroup:
         nonlocal consumed_overrides
         lowered: list[_BindingValue] = []
         for item in items:
             if not _item_matches_cann(
-                item,
-                target_symbol=clean_symbol,
-                resolved_entry=resolved_entry,
-                target_recipe=target_recipe,
-                kernel_name=kernel_name,
-                slug=slug,
-                abi_signature_id=abi_signature_id,
+                item, target_symbol=clean_symbol, resolved_entry=resolved_entry, target_recipe=target_recipe,
+                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
             ):
                 lowered.append(item)
                 continue
             if (
                 not override_keys
-                and isinstance(item, OpSpec)
-                and _is_exact_cann_op(
-                    item, resolved_entry=resolved_entry, target_recipe=target_recipe,
-                )
+                and isinstance(item, LogicalOpNode)
+                and _is_exact_cann_op(item, resolved_entry=resolved_entry, target_recipe=target_recipe)
             ):
                 default_books.append(default_recipes(target_kind, target_recipe)[0])
-                lowered.append(_mark_formula_binding(item, implementation=kernel_name, state=BINDING_STATE_BOUND))
+                recipe_key = (
+                    "" if item.execution.lowering.kernel.present
+                    else item.execution.lowering.implementation.value_or(target_recipe)
+                )
+                lowered.append(_mark_formula_binding(
+                    item, implementation=kernel_name, state=BINDING_STATE_BOUND, kernel=recipe_key,
+                ))
                 continue
-            args = _cann_args_from_item(
-                item, symbol=clean_symbol, kind=target_kind, call_kwargs=call_kwargs,
-            )
-            if override_keys:
-                consumed_overrides = True
+            args = _cann_args_from_item(item, symbol=clean_symbol, kind=target_kind, call_kwargs=call_kwargs)
+            consumed_overrides = consumed_overrides or bool(override_keys)
             built_ops = lower_call(args)
-            if isinstance(item, OpSpec) and len(built_ops) == 1:
-                rebuilt = replace(
-                    built_ops[0],
-                    op_id=item.op_id, deps=item.deps, stage=item.stage,
-                    layer=item.layer, requests=item.requests, stream=item.stream,
-                )
-                lowered.append(_mark_formula_binding(rebuilt, implementation=kernel_name, state=BINDING_STATE_BOUND))
+            if isinstance(item, LogicalOpNode) and len(built_ops) == 1:
+                lowered.append(_bind_built_op(built_ops[0], source=item))
             else:
-                lowered.extend(
-                    _mark_formula_binding(op, implementation=kernel_name, state=BINDING_STATE_BOUND)
-                    for op in built_ops
-                )
+                lowered.extend(_bind_built_op(op) for op in built_ops)
         return tuple(lowered)
 
     if not _iter_ops_items(ops) and override_keys:
-        args = _cann_args_from_item(
-            {}, symbol=clean_symbol, kind=target_kind, call_kwargs=call_kwargs,
-        )
         consumed_overrides = True
-        result_ops: _OpGroups = tuple(
-            _mark_formula_binding(op, implementation=kernel_name, state=BINDING_STATE_BOUND)
-            for op in lower_call(args)
-        )
+        result_ops: _OpGroups = tuple(_bind_built_op(op) for op in lower_call(
+            _cann_args_from_item({}, symbol=clean_symbol, kind=target_kind, call_kwargs=call_kwargs),
+        ))
     else:
         result_ops = _map_ops_structure(ops, _lower_group)
-    caller_book = (
-        _normalize_replay_recipes(call_kwargs["recipes"], slug=slug)
-        if call_kwargs.get("recipes") is not None else None
-    )
+    caller_book = _normalize_replay_recipes(call_kwargs["recipes"], slug=slug) if call_kwargs.get("recipes") is not None else None
     merged = _merge_replay_recipes(*default_books, caller_book, recipe_book)
     payload: _BindingPayload = {"ops": result_ops}
     if merged is not None:
@@ -1430,76 +1391,51 @@ def bind_kernel_implementation(
         spec_or_name.resolved_abi_signature()
         if isinstance(spec_or_name, FormulaKernelSpec) else ""
     )
-    binding_details = _binding_details(
-        spec_or_name, kernel_name, abi_signature_id, cann_api or aclnn_symbol, metadata,
-    )
-
+    binding_meta = plain_json_object(normalize_json_object(
+        _binding_details(spec_or_name, kernel_name, abi_signature_id, cann_api or aclnn_symbol, metadata),
+    ))
     if callable(implementation):
         purpose = "report" if capability in {"operator", "native", "graph"} and recipe is None and not (cann_api or aclnn_symbol) else "builder"
 
-        def _callable_factory(
-            *, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue,
-        ) -> _BindingValue:
+        def _callable_factory(*, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue) -> _BindingValue:
             return implementation(case=case, ops=ops, **kwargs)
 
-        provider = Provider(
-            capability=capability,
-            name=prov_name,
-            factory=_callable_factory,
-            purpose=purpose,
-            version=version,
-            default=default,
-            description=f"Layer-2 bound implementation for {kernel_name}",
-            metadata=plain_json_object(normalize_json_object(binding_details)),
-        )
-        return Extension(id=ext_id, version=version, providers=(provider,), metadata=plain_json_object(normalize_json_object(binding_details)))
+        factory: _Implementation = _callable_factory
+        description = f"Layer-2 bound implementation for {kernel_name}"
+    else:
+        purpose = "builder"
+        normalized_recipe = _normalize_replay_recipes(recipe, slug=slug)
+        target_cann = str(cann_api or aclnn_symbol or "").strip()
 
-    normalized_recipe = _normalize_replay_recipes(recipe, slug=slug)
-    target_cann = str(cann_api or aclnn_symbol or "").strip()
+        def _builder_factory(
+            *, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue,
+        ) -> _BindingPayload:
+            del case
+            if isinstance(implementation, Mapping):
+                return _bind_implementation_mapping(
+                    ops, implementation, recipe_book=normalized_recipe, caller_recipes=kwargs.get("recipes"),
+                    kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+                )
+            if target_cann:
+                return _bind_cann_ops(
+                    ops, target_symbol=target_cann, recipe_book=normalized_recipe,
+                    kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id, call_kwargs=kwargs,
+                )
+            caller_book = _normalize_replay_recipes(kwargs["recipes"], slug=slug) if kwargs.get("recipes") is not None else None
+            return {
+                "ops": _map_ops_structure(ops, lambda g: _bind_recipe_group(
+                    g, normalized_recipe, kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
+                )),
+                "recipes": _merge_replay_recipes(caller_book, normalized_recipe),
+            }
 
-    def _builder_factory(
-        *, case: Case | ExecutionEnvironment, ops: _BindingValue, **kwargs: _BindingValue,
-    ) -> _BindingPayload:
-        del case
-        if isinstance(implementation, Mapping):
-            return _bind_implementation_mapping(
-                ops, implementation,
-                recipe_book=normalized_recipe,
-                caller_recipes=kwargs.get("recipes"),
-                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-            )
-        if target_cann:
-            return _bind_cann_ops(
-                ops,
-                target_symbol=target_cann,
-                recipe_book=normalized_recipe,
-                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-                call_kwargs=kwargs,
-            )
-        caller_book = (
-            _normalize_replay_recipes(kwargs["recipes"], slug=slug)
-            if kwargs.get("recipes") is not None else None
-        )
-        merged_book = _merge_replay_recipes(caller_book, normalized_recipe)
-        def bind_group(group: _OpGroup) -> _OpGroup:
-            return _bind_recipe_group(
-                group, normalized_recipe,
-                kernel_name=kernel_name, slug=slug, abi_signature_id=abi_signature_id,
-            )
-
-        return {"ops": _map_ops_structure(ops, bind_group), "recipes": merged_book}
-
+        factory = _builder_factory
+        description = f"Layer-2 recipe/ABI binding for {kernel_name}"
     provider = Provider(
-        capability=capability,
-        name=prov_name,
-        factory=_builder_factory,
-        purpose="builder",
-        version=version,
-        default=default,
-        description=f"Layer-2 recipe/ABI binding for {kernel_name}",
-        metadata=plain_json_object(normalize_json_object(binding_details)),
+        capability=capability, name=prov_name, factory=factory, purpose=purpose,
+        version=version, default=default, description=description, metadata=binding_meta,
     )
-    return Extension(id=ext_id, version=version, providers=(provider,), metadata=plain_json_object(normalize_json_object(binding_details)))
+    return Extension(id=ext_id, version=version, providers=(provider,), metadata=binding_meta)
 
 
 def model_target_ceiling(

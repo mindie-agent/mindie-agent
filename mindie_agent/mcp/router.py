@@ -26,6 +26,7 @@ from mindie_agent.core.cli_kit import to_json_compatible
 from mindie_agent.core.redact import redact_text_local
 from mindie_agent.mcp import api as mcp_api
 from mindie_agent.mcp.adapters import get_adapter
+from mindie_agent.mcp.knowledge_delivery import body_budget, finish_delivery, pending_delivery
 from mindie_agent.mcp.remote_results import finish_remote_bash, remote_result_fields, unwrap_remote
 from mindie_agent.mcp.schemas import FORBIDDEN_HOST_CONTROLS, job_stop_timeout_s, lookup_repair_hint
 
@@ -118,12 +119,14 @@ class InProcessKernelExecutor:
         if isinstance(op, mcp_api.KbQueryOp):
             from mindie_agent.knowledge.api import KbQueryRequest
             kw = dataclasses.asdict(op)
-            kw["token_budget"] = 1500 if (kw["token_budget"] is None and kw["navigation_only"]) else kw["token_budget"]
+            kw["token_budget"] = body_budget(op, ctx.op_id)
             resp = self._get_kb_engine().kb_query(KbQueryRequest(**kw))
             return mcp_api.KbResult(op_id=ctx.op_id, payload=to_json_compatible(resp), truncated=not resp.budget_met or bool(resp.budget_excluded))
         if isinstance(op, mcp_api.KbExplainOp):
             from mindie_agent.knowledge.api import KbExplainRequest
-            resp = self._get_kb_engine().kb_explain(KbExplainRequest(**dataclasses.asdict(op)))
+            kw = dataclasses.asdict(op)
+            kw["token_budget"] = body_budget(op, ctx.op_id)
+            resp = self._get_kb_engine().kb_explain(KbExplainRequest(**kw))
             return mcp_api.KbResult(op_id=ctx.op_id, payload=to_json_compatible(resp), truncated=not resp.budget_met or bool(resp.budget_excluded))
         return self._execute_remote(op, ctx)
 
@@ -233,11 +236,13 @@ class MCPRouter:
             ctx = core_api.RequestContext(op_id=eff_op_id, deadline=_compute_deadline(op, meta), surface="mcp", host_id=self._session.host_id, cwd=None, cancel_token=cancel_token)
             t_ctx, t_can = _ACTIVE_CTX.set(ctx), _ACTIVE_CANCEL.set(cancel_token)
             try:
-                res = _apply_receipt_honesty(self._executor.execute(op, ctx), op_id=ctx.op_id, on_receipt=self._on_receipt)
+                with pending_delivery(op) as pending:
+                    res = _apply_receipt_honesty(self._executor.execute(op, ctx), op_id=ctx.op_id, on_receipt=self._on_receipt)
             finally:
                 _ACTIVE_CANCEL.reset(t_can)
                 _ACTIVE_CTX.reset(t_ctx)
             response = adapter.adapt_out(op, res)
+            finish_delivery(op, pending, response)
             core_api.set_trace_outcome(core_api.OutcomeState.SUCCEEDED, effect_state=res.effect_state)
             return response
         except BaseException as exc:

@@ -42,7 +42,9 @@ from mindie_agent.contracts.abi_registry.symbols import (
     CANN_ERROR_CALL_REQUIRES_CANN_BUILDER,
 )
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.modeling.formula import FormulaKernelSpec
 from mindie_agent.sim.prediction.capacity import Memory, MemoryPolicy
 from mindie_agent.sim.prediction.evaluation import (
     ACTIVE_DEADLINE_MONO,
@@ -69,29 +71,23 @@ from mindie_agent.sim.schema.json_wire import (
     project_json,
     wire_mapping,
 )
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
-)
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 from mindie_agent.sim.schema.step import (
     CaseInput,
     FusedPipelineDescriptor,
     LoweringRequest,
-    RankOps,
     ReplayOptions,
     StepRequest,
     StructureExport,
     StructureRequest,
     Tier,
 )
-from mindie_agent.sim.templates.contracts import FormulaKernelSpec
 
 from .contracts import CORE_PROVIDER, ExtensionContext, Provider
 from .environment import ExecutionEnvironment
 from .errors import CapabilityGap, ExtensionError
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.hub.evaluator import RankExecutables
     from mindie_agent.sim.hub.spine import (
         CanonicalOriginSpine,
         ResolvedStepEnvironment,
@@ -102,6 +98,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.prediction.body_defaults import BodySelection
     from mindie_agent.sim.prediction.call_builders import CallDefinition
     from mindie_agent.sim.prediction.frontend.grouped_call_builders import GroupedCallback
+    from mindie_agent.sim.prediction.rewrite import RewrittenStep
     from mindie_agent.sim.prediction.structure_graph import _StructureOptions
     from mindie_agent.sim.public.origin import OriginStepEvaluation
 
@@ -137,7 +134,10 @@ _ReportValue: TypeAlias = (
 )
 SimulationReport: TypeAlias = dict[str, _ReportValue]
 SimulationCase: TypeAlias = Case | Hardware | ExecutionEnvironment | Mapping[str, JsonValue | PlainJsonValue]
-_DeclaredOperator: TypeAlias = OpSpec | FormulaKernelSpec | Mapping[str, JsonValue | PlainJsonValue]
+_DeclaredOperator: TypeAlias = (
+    LogicalOpNode | FormulaKernelSpec | Mapping[str, JsonValue | PlainJsonValue]
+)
+_StructureInputs: TypeAlias = tuple[Mapping[int, Sequence[LogicalOpNode]], "_StructureOptions"]
 SimulationOps: TypeAlias = (
     _DeclaredOperator | Iterable[_DeclaredOperator]
     | Mapping[int, _DeclaredOperator | Iterable[_DeclaredOperator]]
@@ -278,7 +278,7 @@ def _is_tuple(value: object) -> TypeGuard[tuple[object, ...]]:
 
 
 def _op_sequence(value: object) -> tuple[object, ...]:
-    if isinstance(value, OpSpec):
+    if isinstance(value, LogicalOpNode):
         return (value,)
     if isinstance(value, (str, bytes, bytearray)):
         raise ExtensionError("operator_requires_op_spec_or_sequence")
@@ -291,7 +291,7 @@ def _op_sequence(value: object) -> tuple[object, ...]:
 
 
 def _ops(value: object) -> tuple[object, ...] | dict[int, tuple[object, ...]]:
-    if isinstance(value, OpSpec):
+    if isinstance(value, LogicalOpNode):
         return (value,)
     if _is_replica_mapping(value):
         mapped: dict[int, tuple[object, ...]] = {}
@@ -335,6 +335,8 @@ def _machine_reference(environment: ExecutionEnvironment | None) -> dict[str, ob
 
 
 def _replay_record(value: object) -> object:
+    if isinstance(value, LogicalOpNode):
+        return {"type": "LogicalOpNode", "op_id": value.op_id, "family": value.semantic_kind}
     record: object = {"type": type(value).__name__}
     match value:
         case object(to_dict=method):
@@ -488,7 +490,7 @@ def _is_builder_pair(value: object) -> TypeGuard[Sequence[object]]:
 
 def _build_value(value: object) -> tuple[object, dict[str, object]]:
     """Parse a builder result into ops plus only the fields it actually gave."""
-    if isinstance(value, OpSpec):
+    if isinstance(value, LogicalOpNode):
         return value, {}
     if _is_builder_pair(value):
         return value[0], {"recipes": value[1]}
@@ -497,18 +499,14 @@ def _build_value(value: object) -> tuple[object, dict[str, object]]:
     ops = value.get("ops", value.get("operators"))
     if ops is None:
         raise ExtensionError("extension_builder_result_missing_ops")
-    options: dict[str, object] = {}
+    options: dict[str, object] = {k: value[k] for k in ("external_inputs", "execution", "input_ready_ms") if k in value}
     if "recipes" in value:
         recipes = value["recipes"]
         if _is_mapping(recipes):
             from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 
-            replay_recipes: object = CanonicalOriginSpine.replay_recipes
-            recipes = _call_boundary(replay_recipes, Slot.of(recipes))
+            recipes = _call_boundary(CanonicalOriginSpine.replay_recipes, Slot.of(recipes))
         options["recipes"] = recipes
-    for key in ("external_inputs", "execution", "input_ready_ms"):
-        if key in value:
-            options[key] = value[key]
     if "replica" in value:
         replica = value["replica"]
         if not isinstance(replica, int) or isinstance(replica, bool) or replica < 0:
@@ -518,26 +516,21 @@ def _build_value(value: object) -> tuple[object, dict[str, object]]:
 
 
 def _is_consumed_keys(value: object) -> TypeGuard[Iterable[str]]:
-    return (isinstance(value, (Sequence, set, frozenset))
-            and not isinstance(value, (str, bytes, bytearray)))
+    return isinstance(value, (Sequence, set, frozenset)) and not isinstance(value, (str, bytes, bytearray))
 
 
-def _merge_builder(value: object, kwargs: Mapping[str, object]
-                   ) -> tuple[object, dict[str, object]]:
+def _merge_builder(value: object, kwargs: Mapping[str, object]) -> tuple[object, dict[str, object]]:
     ops, builder = _build_value(value)
     merged = dict(kwargs)
-    if _is_mapping(value) and "consumed_kwargs" in value:
-        consumed = value["consumed_kwargs"]
-        if _is_consumed_keys(consumed):
-            for key in consumed:
-                merged.pop(key, None)
+    if _is_mapping(value) and "consumed_kwargs" in value and _is_consumed_keys(consumed := value["consumed_kwargs"]):
+        for key in consumed:
+            merged.pop(key, None)
     merged.update(builder)
     return ops, merged
 
 
 def _number(value: object) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(float(value)) and float(value) >= 0)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)) and float(value) >= 0
 
 
 def _is_provider_report(value: object) -> TypeGuard[Mapping[str, _ReportValue]]:
@@ -552,8 +545,7 @@ def _report(value: object, capability: str) -> Mapping[str, _ReportValue]:
 
 def _require_schema(report: Mapping[str, object], capability: str, schema: str) -> None:
     if report.get("schema") != schema:
-        raise ExtensionError("extension_result_schema_invalid:" + capability
-                             + ":requires:" + schema)
+        raise ExtensionError(f"extension_result_schema_invalid:{capability}:requires:{schema}")
 
 
 def _check_operator(report: object) -> Mapping[str, _ReportValue]:
@@ -564,13 +556,11 @@ def _check_operator(report: object) -> Mapping[str, _ReportValue]:
     return report
 
 
-def _check_graph(report: object, capability: str = "graph",
-                 schema: str = "mindie-sim.graph/1") -> Mapping[str, _ReportValue]:
+def _check_graph(report: object, capability: str = "graph", schema: str = "mindie-sim.graph/1") -> Mapping[str, _ReportValue]:
     report = _report(report, capability)
     _require_schema(report, capability, schema)
     if not _number(report.get("duration_ms")):
-        raise ExtensionError("extension_result_missing_metric:"
-                             + capability + ":duration_ms")
+        raise ExtensionError(f"extension_result_missing_metric:{capability}:duration_ms")
     return report
 
 
@@ -609,11 +599,10 @@ def _build_call(declaration: Mapping[str, object]) -> CallDefinition | GroupedCa
 
 
 def _cann_definition(value: object) -> CallDefinition | GroupedCallback | None:
-    """Return a built aclnn ``CallDefinition``, or ``None`` for OpSpec input."""
+    """Return a built aclnn ``CallDefinition``, or ``None`` for declared-op input."""
     from mindie_agent.sim.prediction.call_builders import CallDefinition
 
-    definition_type: type[CallDefinition] = CallDefinition
-    if isinstance(value, definition_type):
+    if isinstance(value, CallDefinition):
         return value
     if not _is_mapping(value):
         return None
@@ -621,9 +610,7 @@ def _cann_definition(value: object) -> CallDefinition | GroupedCallback | None:
         if value.get("builder") != CANN_CALL_NAMESPACE:
             raise ExtensionError(CANN_ERROR_CALL_REQUIRES_CANN_BUILDER)
         return _build_call(value)
-    if any(key in value for key in _CANN_DECLARATION_KEYS):
-        return _build_call({"builder": CANN_CALL_NAMESPACE, "arguments": dict(value)})
-    return None
+    return _build_call({"builder": CANN_CALL_NAMESPACE, "arguments": dict(value)}) if any(k in value for k in _CANN_DECLARATION_KEYS) else None
 
 
 def _request_admission(
@@ -687,39 +674,42 @@ def evaluate_origin_step(
         ACTIVE_DEADLINE_MONO.reset(token)
 
 
-def _structure_wire_op(op: OpSpec) -> OpSpec:
-    if op.phase == "denoise_step" and op.family == "mul":
-        # The legacy vocabulary represents pointwise Mul as elementwise.
-        op = replace(op, family="elementwise")
-    return op
+def _structure_wire_node(node: LogicalOpNode) -> LogicalOpNode:
+    # The legacy vocabulary represents pointwise Mul as elementwise.
+    return replace(node, semantic_kind="elementwise") if (node.role == "denoise" and node.semantic_kind == "mul") else node
 
 
 def origin_executables(
     case: Case, request: StepRequest, environment: ResolvedStepEnvironment | None = None,
-) -> tuple[Case, tuple[RankOps, ...], tuple[RankOps, ...], BodySelection]:
+) -> tuple[
+    Case,
+    tuple[tuple[int, tuple[LogicalOpNode, ...]], ...],
+    tuple[tuple[int, tuple[LogicalOpNode, ...]], ...],
+    BodySelection,
+]:
     """Prepare explicit source declarations for annotations on physical rows."""
-    from mindie_agent.sim.hub.graph_rewrite import expand_source_calls
+    from mindie_agent.sim.compose.runtime import resolve_step_contracts
+    from mindie_agent.sim.hub.graph_rewrite import expand_source_calls_logical
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
     from mindie_agent.sim.prediction.rewrite import RewrittenStep
-    from mindie_agent.sim.rewrite.step_compiler import compile_step
 
     lowering = LoweringRequest(step=Slot.of(request))
-    if environment is None:
-        prepared = compile_step(case, lowering)
-    else:
-        from mindie_agent.sim.compose.runtime import resolve_step_contracts
-
-        scenario, quant_plan, stack_plan = resolve_step_contracts(case, request)
-        prepared = CanonicalOriginSpine(case).lower(
-            case, lowering, scenario_contract=scenario,
-            runtime_quant_plan=quant_plan, stack_lowering_plan=stack_plan,
-        )
+    scenario, quant_plan, stack_plan = resolve_step_contracts(case, request, tier=lowering.tier)
+    prepared = CanonicalOriginSpine(case).lower(
+        case, lowering, scenario_contract=scenario,
+        runtime_quant_plan=quant_plan, stack_lowering_plan=stack_plan,
+    )
     graph = prepared.graph
-    executable = tuple(replace(entry, ops=expand_source_calls(entry.ops, prepared.case.runtime.kernels))
-                       for entry in graph.executable)
-    selection = (graph.target_graphs.default_selection
-                 if isinstance(graph, RewrittenStep) and graph.target_graphs is not None else {})
-    logical = graph.logical if isinstance(graph, RewrittenStep) else graph.executable
+    executable = tuple(
+        (replica, expand_source_calls_logical(nodes))
+        for replica, nodes in graph.executable_nodes
+    )
+    selection: BodySelection = (
+        graph.target_graphs.default_selection
+        if isinstance(graph, RewrittenStep) and graph.target_graphs is not None
+        else {}
+    )
+    logical = graph.logical_nodes if isinstance(graph, RewrittenStep) else graph.executable_nodes
     return prepared.case, logical, executable, selection
 
 
@@ -740,18 +730,21 @@ def case_for_sealed_plan(model_id: str, plan: PhysicalKernelPlan) -> Case:
 
 def model_structure_inputs(
     case: Case, physical: PhysicalKernelPlan, request: StructureRequest, /,
-) -> tuple[Mapping[int, Sequence[OpSpec]], _StructureOptions]:
+) -> _StructureInputs:
     """Adapt the compiled cohort to the model-structure/1 wire renderer."""
     from mindie_agent.sim.hub.evaluator import physical_request_views
-    from mindie_agent.sim.prediction.body_defaults import TargetGraphSet
+    from mindie_agent.sim.prediction.body_defaults import LogicalTargetGraphSet
     from mindie_agent.sim.prediction.structure_graph import structure_inputs_from_graphs
     from mindie_agent.sim.structure.export import project_structure
 
     step = request.step
     case, logical, executable, selection = origin_executables(case, step)
-    physical_graphs = {entry.replica: entry.ops for entry in executable}
-    graphs = TargetGraphSet(
-        {entry.replica: tuple(map(_structure_wire_op, entry.ops)) for entry in logical},
+    physical_graphs = {replica: nodes for replica, nodes in executable}
+    graphs = LogicalTargetGraphSet(
+        {
+            replica: tuple(_structure_wire_node(node) for node in nodes)
+            for replica, nodes in logical
+        },
         kernels=case.runtime.kernels, selection=selection, scope=step.scope,
     )
     graphs.request_views = physical_request_views(physical)
@@ -826,32 +819,28 @@ def project_origin_structure(
                 if request.native_evidence:
                     row["native_call"] = project_native_call_receipt(op)
                 physical_nodes.append(row)
-        plan_sha = physical.physical_plan_sha256
-        physical_sha = Slot.of(plan_sha)
-        boundary_hash = plan_sha
+        boundary_hash = physical.physical_plan_sha256
+        physical_sha = Slot.of(boundary_hash)
     else:
         for replica, logical_nodes in logical.nodes_by_rank:
-            if replica not in selected:
-                continue
-            logical_rows.extend({
-                "node_id": f"rank:{replica}/{node.op_id}", "op_id": node.op_id,
-                "replica": replica, "layer": node.layer_idx, "family": node.semantic_kind,
-                "predecessors": (*node.data_deps, *node.control_deps),
-            } for node in logical_nodes)
-        graph_sha = logical.logical_graph_sha256
-        logical_sha = Slot.of(graph_sha)
-        boundary_hash = graph_sha
+            if replica in selected:
+                logical_rows.extend({
+                    "node_id": f"rank:{replica}/{node.op_id}", "op_id": node.op_id,
+                    "replica": replica, "layer": node.layer_idx, "family": node.semantic_kind,
+                    "predecessors": (*node.data_deps, *node.control_deps),
+                } for node in logical_nodes)
+        boundary_hash = logical.logical_graph_sha256
+        logical_sha = Slot.of(boundary_hash)
     graph_id = boundary_hash if selected == available else canonical_sha256((boundary_hash, tuple(sorted(selected))))
-    subgraphs = []
-    if request.expand_calls:
-        for region in physical.semantic_regions:
-            members = set(region.op_ids)
-            ids = [node["node_id"] for node in physical_nodes if node["stage"] == region.stage and (
-                node["op_id"] in members or members.intersection(node["source_logical_ids"])
-            )]
-            if ids:
-                subgraphs.append({"subgraph_id": region.region_id, "role": region.kind,
-                                  "scope": region.scope, "layer": region.layer, "node_ids": ids})
+    subgraphs = [
+        {"subgraph_id": region.region_id, "role": region.kind, "scope": region.scope, "layer": region.layer, "node_ids": ids}
+        for region in (physical.semantic_regions if request.expand_calls else ())
+        if (members := set(region.op_ids)) and (ids := [
+            node["node_id"] for node in physical_nodes if node["stage"] == region.stage and (
+                node["op_id"] in members or bool(members.intersection(node["source_logical_ids"]))
+            )
+        ])
+    ]
     payload: dict[str, object] = {
         "schema": "mindie-sim.canonical-structure/1", "graph_id": graph_id,
         "logical_graph_sha256": logical_sha.value if logical_sha.present else logical.logical_graph_sha256,
@@ -868,25 +857,27 @@ def project_origin_structure(
 def project_origin_step(
     case: Case, request: StepRequest, environment: ResolvedStepEnvironment | None,
     plan: PhysicalKernelPlan, receipt: EvaluatedOriginReceipt, /, *,
-    rewritten: RankExecutables | PhysicalKernelPlan | tuple[RankOps, ...], primitive_table: PrimitiveTable | None,
+    rewritten: RewrittenStep | PhysicalKernelPlan | tuple[tuple[int, tuple[LogicalOpNode, ...]], ...],
+    primitive_table: PrimitiveTable | None,
     scenario_digest: str | None = None, tier: Tier = "mainline", rewrite_digest: str = "",
     pipelines: tuple[FusedPipelineDescriptor, ...] = (),
 ) -> OriginStepEvaluation:
     """Project the evaluated occurrences against the same plan used for structure."""
     from mindie_agent.sim.export.xlsx_summary import verify_surface_projection
-    from mindie_agent.sim.hub.evaluator import RankExecutables, _reject_diagnostic_input
+    from mindie_agent.sim.hub.evaluator import _reject_diagnostic_input
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+    from mindie_agent.sim.prediction.rewrite import RewrittenStep
 
     _reject_diagnostic_input(receipt, plan, request, case)
     if isinstance(rewritten, PhysicalKernelPlan):
-        _, _, executable, _ = origin_executables(case, request, environment)
+        _, _, logical_nodes, _ = origin_executables(case, request, environment)
     elif isinstance(rewritten, tuple):
-        executable = rewritten
+        logical_nodes = rewritten
     else:
-        executable = assert_type(rewritten, RankExecutables).executable
+        logical_nodes = assert_type(rewritten, RewrittenStep).executable_nodes
     projected = CanonicalOriginSpine.project_origin_step(
-        case, request, environment, plan, receipt, executable=executable, primitive_table=primitive_table,
+        case, request, environment, plan, receipt, logical_nodes=logical_nodes, primitive_table=primitive_table,
         scenario_digest=scenario_digest, tier=tier, rewrite_digest=rewrite_digest, pipelines=pipelines,
     )
     verify_surface_projection((receipt,), {"physical_plan_sha256": projected.physical_plan.physical_plan_sha256})

@@ -23,7 +23,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import _kernel_spec, _symmetric_receive_buffers
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir import DispatchEnvelopeSpec, DTypeCode
+from mindie_agent.sim.ir import DispatchEnvelopeSpec, DTypeCode, op_enums
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.feature_plan import DiffusionFeatureConfig
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
@@ -43,6 +43,7 @@ from mindie_agent.sim.ir.leaf_program import (
     MemoryFootprintDelta,
     NativePeerProtocolSpec,
     ResourceWorkTerms,
+    StageRole,
 )
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -50,14 +51,17 @@ from mindie_agent.sim.ir.leaf_specs import (
     MoeDispatchKernelSpec,
     PagedAttentionParams,
     SharedKvParams,
+    VectorNormKernelSpec,
 )
-from mindie_agent.sim.ir.logical_graph import SpeculativeContract
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, SpeculativeContract, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     FusedExpertTransportGeometry,
+    OpQuantContract,
     OpShardingContract,
     PeerTraffic,
     PeerTrafficRow,
 )
+from mindie_agent.sim.ir.op_domain_contracts import LogicalMatrixGeometry, LogicalOpAttributes
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
     OpAttentionContract,
@@ -77,7 +81,6 @@ from mindie_agent.sim.prediction.program.stages import NativeProgram
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
-from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -88,10 +91,16 @@ def _case(model="qwen3-32b", **parallel):
     return compose_case(model, "A3", admission_mode=_PROBE, layers=1, prompt_tokens=16, output_tokens=2, **parallel)
 
 
-def _projection_scope(ops):
-    allowed = {op.op_id for op in ops if (op.family == "allreduce" and op.dtype) or op.op_id in {"s0.l0.norm1", "logits"}}
-    return tuple(replace(op, deps=tuple(dep for dep in op.deps if dep in allowed))
-                 for op in ops if op.op_id in allowed)
+def _projection_scope(nodes):
+    allowed = {node.op_id for node in nodes if node.semantic_kind == "allreduce" or node.op_id in {"s0.l0.norm1", "logits"}}
+    return tuple(
+        replace(
+            node,
+            data_deps=tuple(dep for dep in node.data_deps if dep in allowed),
+            control_deps=tuple(dep for dep in node.control_deps if dep in allowed),
+        )
+        for node in nodes if node.op_id in allowed
+    )
 
 
 def _compile(case, request=None, *, project=True, **options):
@@ -101,7 +110,7 @@ def _compile(case, request=None, *, project=True, **options):
     invocation = spine.resolve_invocation(step, environment=env)
     graph = invocation.logical_graph
     if project:
-        invocation.graphs.update({replica: _projection_scope(ops) for replica, ops in invocation.graphs.items()})
+        invocation.logical_graphs.update({replica: _projection_scope(nodes) for replica, nodes in invocation.logical_graphs.items()})
     compiled = spine.compile_invocation(invocation.program, invocation)
     return spine, env, graph, compiled.physical_plan, compiled
 
@@ -114,8 +123,17 @@ def compiled():
 def _spec(compiled, family, shape, *, phase="decode", feature_plan=None, graph=None, **declarations):
     _, _, base_graph, plan, _ = compiled
     abi = plan.kernels_by_rank[0][1][0].abi_binding
-    op = OpSpec(family, family, phase, 0, 0, (), shape, shape, shape, shape, dtype="bf16", **declarations)
-    return _kernel_spec(op, graph or base_graph, abi, (), feature_plan=Slot.of(feature_plan) if feature_plan is not None else EMPTY_SLOT)
+    if "link_bytes" in declarations:
+        link_bytes = float(declarations.pop("link_bytes"))
+        sharding = declarations.get("sharding", OpShardingContract())
+        declarations["sharding"] = replace(sharding, wire_bytes=Slot.of(link_bytes))
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 2)
+    mat_geo = Slot.of(LogicalMatrixGeometry(*shape)) if (len(shape) == 3 and family in {"matrix", "grouped_moe", "mx_quant_matrix"}) else EMPTY_SLOT
+    node = LogicalOpNode(
+        family, family, 0, phase, (tensor,), (tensor,), (), (), family,
+        logical_attrs=LogicalOpAttributes(matrix_geometry=mat_geo), **declarations,
+    )
+    return _kernel_spec(node, graph or base_graph, abi, (), feature_plan=Slot.of(feature_plan) if feature_plan is not None else EMPTY_SLOT)
 
 
 def test_launch_environment_controls_collectives_and_memory():
@@ -190,9 +208,21 @@ def test_group_lists_and_int8_scale_packing_are_part_of_matrix_identity(compiled
                     for offsets in ((0, 96), (24, 96)))
     assert tuple(spec.grouped.value.group_list for spec in grouped) == ((0, 96), (24, 96))
     assert tuple(spec.grouped.value.group_rows for spec in grouped) == ((0, 96), (24, 72))
-    matrix = tuple(_spec(compiled, "matrix", (96, 64, 128), precision_abi=Slot.of(TensorPrecisionABI(
-                             "w8a8", "bf16", "int8", weight_scale_dtype="fp32", act_scale_pack=mode,
-                         ))) for mode in ("per_channel", "per_token"))
+    matrix = tuple(
+        _spec(
+            compiled, "matrix", (96, 64, 128),
+            quant=OpQuantContract(
+                linear_method=Slot.of("w8a8"),
+                input_format=Slot.of(DTypeCode.BF16),
+                input_dtype=Slot.of(DTypeCode.BF16),
+                weight_format=Slot.of(DTypeCode.INT8),
+                weight_dtype=Slot.of(DTypeCode.INT8),
+                weight_scale_format=Slot.of(DTypeCode.FP32),
+                scale_granularity=Slot.of(op_enums.parse_scale_granularity(mode)),
+            ),
+        )
+        for mode in ("per_channel", "per_token")
+    )
     assert tuple(spec.activation_scale_pack for spec in matrix) == ("per_channel", "per_token")
     assert matrix[0].weight_scale_format == matrix[1].weight_scale_format == "fp32"
     assert matrix[0] != matrix[1]
@@ -229,7 +259,10 @@ def _rewritten_graph(case, request, **options):
     env = spine.resolve_environment(request)
     source = spine.resolve_invocation(request, environment=env)
     graph = source.logical_graph
-    rewritten = spine._prediction.rewrite.rewrite_step_graphs(source.base, source.graphs, resource_fusion=False)
+    rewritten = spine._prediction.rewrite.rewrite_step_graphs_logical(
+        source.base, source.logical_graphs, resource_fusion=False,
+        request_views=source.logical_graphs.request_views, target_graphs=source.logical_graphs,
+    )
     return env, graph, rewritten
 
 
@@ -243,7 +276,7 @@ def test_diffusion_feature_config_controls_graph_and_leaf(compiled):
     assert graph.plan.computed_steps == (0, 1, 2)
     assert graph.plan.sparse_keep_blocks == 2
     abi = compiled[3].kernels_by_rank[0][1][0].abi_binding
-    op, = (op for entry in rewritten.executable for op in entry.ops if op.execution.kernels.present and op.execution.kernels.value.block_shape.present)
+    op, = (op for _, nodes in rewritten.executable_nodes for op in nodes if op.execution.kernels.present and op.execution.kernels.value.block_shape.present)
     attention = _kernel_spec(op, logical, abi, (), feature_plan=Slot.of(env.feature_plan))
     assert attention.features.value == features
     assert attention.variant == "block_sparse"
@@ -255,7 +288,7 @@ def test_deepseek_dcp_decode_lowers_indexer_geometry(sequences, compiled):
     env, graph, rewritten = _rewritten_graph(_case("deepseek-v3.2", tp=2, dcp=2),
                                             StepRequest("decode", admission_mode=_PROBE, context=4096, scope="model", sequences=sequences))
     abi = compiled[3].kernels_by_rank[0][1][0].abi_binding
-    op, = (op for entry in rewritten.executable for op in entry.ops if op.family == "indexer")
+    op, = (op for _, nodes in rewritten.executable_nodes for op in nodes if op.semantic_kind == "indexer")
     requests = next(iter(rewritten.request_views.values()))
     indexer = _kernel_spec(op, graph, abi, (), requests=requests, feature_plan=Slot.of(env.feature_plan))
     assert any(node.semantic_kind == "dcp" for _, nodes in graph.nodes_by_rank for node in nodes)
@@ -267,8 +300,8 @@ def test_deepseek_dcp_decode_lowers_indexer_geometry(sequences, compiled):
 def test_symmetric_buffer_billed_once_per_group_rank(compiled):
     spine, env, graph, base_plan, step = compiled
     kernel = next(op for _, ops in base_plan.kernels_by_rank for op in ops if op.family == "allreduce")
-    ops = next(entry.ops for entry in step.executable)
-    base = next(op for op in ops if op.op_id == kernel.occurrence_key[-1])
+    nodes = next(nodes for _, nodes in step.logical_nodes)
+    base = next(op for op in nodes if op.op_id == kernel.occurrence_key[-1])
     buffers = (
         ("mc2_protocol", "mc2_dispatch", 4096),
         ("mc2_protocol", "mc2_dispatch", 8192),
@@ -277,7 +310,7 @@ def test_symmetric_buffer_billed_once_per_group_rank(compiled):
     kernels = []
     for family, variant, buffer_bytes in buffers:
         execution = base.execution
-        op = replace(base, family=family, execution=replace(
+        op = replace(base, semantic_kind=family, execution=replace(
             execution,
             moe=OpMoeContract(megamoe_geometry=Slot.of(FusedExpertTransportGeometry()) if variant == "megamoe_fused" else EMPTY_SLOT),
             transport=Slot.of(TransportExecutionDeclaration(moe_dispatch=Slot.of(MoeDispatchKernelSpec(
@@ -339,7 +372,7 @@ def test_embedding_without_a_sealed_abi_fails_closed():
     invocation = spine.resolve_invocation(request, environment=env)
     with pytest.raises(
         UnmodeledCapabilityError,
-        match="executable_abi_unavailable:embedding:embedding:.*symbol_unavailable:aclnnIndex",
+        match="executable_abi_unavailable:embedding:embedding:.*symbol_unavailable:aclnnEmbedding",
     ):
         spine.compile_physical_plan(invocation.program, invocation)
 
@@ -406,7 +439,8 @@ def test_replay_moves_reused_versioned_port_reads_from_hbm_to_l2(compiled):
     port = TensorPortContract("x", "ND", DTypeCode.UINT8, (width,), (width,), width, width,
                               producer_op_id="analysis_input", producer_port_name="output")
     ops = tuple(replace(vector, occurrence_key=(0, 0, rank, f"reader{i}"), data_deps=(), control_deps=(),
-                        input_ports=(port,), declared_work=ResourceWorkTerms(hbm_read_bytes=width),
+                        spec=VectorNormKernelSpec(variant="tensor_move", rows=1, width=width),
+                        input_ports=(port,),
                         stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main"))) for i in range(2))
 
     def lower(op, hw):
@@ -414,7 +448,7 @@ def test_replay_moves_reused_versioned_port_reads_from_hbm_to_l2(compiled):
         access = DirectionalHbmAccess(rank, "read", width, width, 0, width, hw.microarch.value.l2_sector_bytes,
                                       width, "mte2_aiv")
         source = replace(source, total_work=ResourceWorkTerms(hbm_read_bytes=width),
-                         stages=(LeafStageSpec("read", hbm_accesses=(access,)),),
+                         stages=(LeafStageSpec("read", hbm_accesses=(access,), stage_role=StageRole.DMA_READ),),
                          memory_delta=MemoryFootprintDelta(hbm_read_bytes=width, l2_miss_bytes=width))
         return lower_leaf_program(source, hw)
 

@@ -106,29 +106,40 @@ def test_declared_hardware_guards() -> None:
         "arch35_mega_moe_dispatch_quant_mode", "require_attr", "dispatch_quant_mode",
     )
     assert evaluate_hardware_guards("A3", "mega_moe") == ()
-    assert evaluate_hardware_guards("A5", "reduce_scatter", driver_version="26.2.0") == ()
+    assert evaluate_hardware_guards("A3", "reduce_scatter") == ()
 
 
-def test_fabric_probe_enforces_a5_driver_caps() -> None:
+@pytest.mark.parametrize("driver", ["25.6.rc1", "26.2.0"])
+def test_fabric_probe_enforces_a5_hardware_caps(driver: str) -> None:
     plan = build_fabric_probe_plan(
-        world_size=2, nodes=1, sku="Ascend950DT_9582", driver_version="25.6.rc1",
+        world_size=2, nodes=1, sku="Ascend950DT_9582", driver_version=driver,
         sizes=[MIB, 2 * MIB, 4 * MIB, 8 * MIB], ops=["reduce_scatter", "all_gather"],
         warmup=0, iterations=1,
     )
 
-    assert plan["driver_version"] == "25.6.rc1"
+    assert plan["driver_version"] == driver
     for op, cap in (("reduce_scatter", 2 * MIB), ("all_gather", 4 * MIB)):
-        (guard,) = evaluate_hardware_guards("A5", op, driver_version="25.6.rc1")
+        (guard,) = evaluate_hardware_guards("A5", op)
         assert guard.action == "cap_bytes"
-        assert guard.max_bytes == plan["driver_caps_applied"][op] == cap
+        assert guard.max_bytes == plan["hardware_caps_applied"][op] == cap
         admitted_sizes = {row["bytes"] for row in plan["admitted"] if row["op"] == op}
         assert cap in admitted_sizes
         assert max(admitted_sizes) == cap
         assert any(
             row["op"] == op and row["bytes"] > cap
-            and row["reason"] == "driver_size_cap" and row["max_bytes"] == cap
+            and row["reason"] == "hardware_size_cap" and row["max_bytes"] == cap
             for row in plan["unmeasured"]
         )
+
+
+def test_driver_identity_does_not_apply_a5_limits_to_a3() -> None:
+    plan = build_fabric_probe_plan(
+        world_size=2, nodes=1, sku="Ascend910_9362", driver_version="25.6.rc1",
+        sizes=[MIB, 8 * MIB], ops=["reduce_scatter", "all_gather"], warmup=0, iterations=1,
+    )
+    assert "hardware_caps_applied" not in plan
+    for op in ("reduce_scatter", "all_gather"):
+        assert {row["bytes"] for row in plan["admitted"] if row["op"] == op} == {MIB, 8 * MIB}
 
 
 def test_p18_fit_reads_aicpu_launch_rows(tmp_path: Path) -> None:

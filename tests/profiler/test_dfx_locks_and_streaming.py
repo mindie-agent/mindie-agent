@@ -730,7 +730,7 @@ def test_bench_abi_handles_incomplete_and_unregistered_dispatcher_schemas(monkey
     target, = [row for row in operators["targets"] if row["key"] == "npu_quant_matmul"]
     assert target["available"] is True
     assert target["overloads"] == ["default"]
-    assert target["missing_arguments"] == ["per_token_scale"]
+    assert target["missing_arguments"] == ["pertoken_scale"]
     assert bench_abi.collect_abi_summary(operators=operators)["abi_error_count"] == 1
 
     # Removing the native registration leaves an already resolved packet

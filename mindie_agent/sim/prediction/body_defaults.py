@@ -25,7 +25,6 @@ from dataclasses import replace
 from math import ceil
 from types import MappingProxyType
 from typing import (
-    TYPE_CHECKING,
     Protocol,
     Self,
     SupportsIndex,
@@ -36,21 +35,20 @@ from typing import (
 )
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, RecipeBindingOriginEntry
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Device, Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import normalize_json_object, project_json
 from mindie_agent.sim.schema.model_types import LayerPlan
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 from .evaluation import ReportValue
 
-if TYPE_CHECKING:
-    _OperatorSlice: TypeAlias = "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
+_ProgramOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
 
 BodySelection = dict[str, ReportValue]
@@ -68,7 +66,7 @@ def _record(value: JsonValue | None) -> JsonObject:
 
 
 def _ub_bytes(die: Device) -> int:
-    return declared_field(die.buffers, "ub").value_or(0)
+    return next((int(v) for k, v in reversed(die.buffers) if k == "ub"), 0)
 
 
 _GDN_CALLER = "ascend_gdn_decode"
@@ -185,8 +183,10 @@ def _gdn_store_default(case: Case, kernels: JsonObject) -> JsonObject | None:
         output = _record(outputs[1])
         if "queue" in output:
             return dict(output)
-    queues = [dict(declared_field(d.store_queues, "scalar_store_issue").value_or(()))
-              for d in case.machine.dies]
+    queues = [
+        next((dict(v) for k, v in reversed(d.store_queues) if k == "scalar_store_issue"), {})
+        for d in case.machine.dies
+    ]
     if (queues and queues[0].get("element_bytes") == 2
             and all(q == queues[0] for q in queues)
             and all("scalar_store_issue" in dict(d.rates) for d in case.machine.dies)):
@@ -209,12 +209,12 @@ def _collective_defaults(case: Case) -> Case:
 DEFAULT_SCOPE = "body"
 
 
-class TargetGraphSet(dict[int, tuple[OpSpec, ...]]):
-    """A graph mapping plus one shared effective software declaration."""
+class _LogicalGraphSet(dict[int, tuple[LogicalOpNode, ...]]):
+    """Pure-SSA graph mapping plus one shared effective software declaration."""
 
     def __init__(
-        self, values: Mapping[int, tuple[OpSpec, ...]], *, kernels: JsonObject, selection: Mapping[str, ReportValue],
-        scope: str = DEFAULT_SCOPE,
+        self, values: Mapping[int, tuple[LogicalOpNode, ...]], *, kernels: JsonObject,
+        selection: Mapping[str, ReportValue], scope: str = DEFAULT_SCOPE,
     ) -> None:
         self.request_views: Mapping[int, tuple[RequestView, ...]] = {}
         self.padded_tokens: int | Mapping[int, int] = {}
@@ -222,48 +222,53 @@ class TargetGraphSet(dict[int, tuple[OpSpec, ...]]):
         self.scope = str(scope)
         self.effective_kernels = deepcopy(kernels)
         self.default_selection = deepcopy(dict(selection))
-        super().__init__((rank, TargetOperators._with_declaration(
-            ops, self.effective_kernels, self.default_selection, self.scope))
-            for rank, ops in values.items())
+        super().__init__(
+            (rank, _LogicalOperators._with_declaration(ops, self.effective_kernels, self.default_selection, self.scope))
+            for rank, ops in values.items()
+        )
 
 
-class TargetOperators(tuple[OpSpec, ...]):
-    """Tuple-compatible operator sequence with the same declaration carrier."""
+_OperatorSlice: TypeAlias = "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
+
+
+class _LogicalOperators(tuple[LogicalOpNode, ...]):
+    """Pure-SSA tuple-compatible operator sequence with the shared declaration carrier."""
 
     scope: str
     effective_kernels: JsonObject
     default_selection: BodySelection
 
-    def __new__(cls, values: Iterable[OpSpec], *, kernels: JsonObject,
+    def __new__(cls, values: Iterable[LogicalOpNode], *, kernels: JsonObject,
                 selection: Mapping[str, ReportValue], scope: str = DEFAULT_SCOPE) -> Self:
         return cls._with_declaration(values, deepcopy(kernels), deepcopy(dict(selection)), scope)
 
     @classmethod
-    def _with_declaration(cls, values: Iterable[OpSpec], kernels: JsonObject,
+    def _with_declaration(cls, values: Iterable[LogicalOpNode], kernels: JsonObject,
                           selection: BodySelection, scope: str = DEFAULT_SCOPE) -> Self:
-        """Rank extraction shares the parent declaration without per-rank copies."""
         result = super().__new__(cls, values)
-        result.scope = str(scope)
-        result.effective_kernels = kernels
-        result.default_selection = selection
+        result.scope, result.effective_kernels, result.default_selection = str(scope), kernels, selection
         return result
 
     @overload
-    def __getitem__(self, key: SupportsIndex, /) -> OpSpec: ...
-
+    def __getitem__(self, key: SupportsIndex, /) -> LogicalOpNode: ...
     @overload
     def __getitem__(self, key: _OperatorSlice, /) -> Self: ...
 
-    def __getitem__(self, key: SupportsIndex | _OperatorSlice, /) -> OpSpec | Self:
+    def __getitem__(self, key: SupportsIndex | _OperatorSlice, /) -> LogicalOpNode | Self:
         if not isinstance(key, SupportsIndex):
-            return self._with_declaration(super().__getitem__(key), self.effective_kernels,
-                                          self.default_selection, self.scope)
+            return self._with_declaration(
+                super().__getitem__(key), self.effective_kernels, self.default_selection, self.scope,
+            )
         return super().__getitem__(key)
 
-    def __getnewargs_ex__(self) -> tuple[tuple[tuple[OpSpec, ...]], _TargetOperatorArguments]:
-        return (tuple(self),), {"kernels": self.effective_kernels,
-                               "selection": self.default_selection,
-                               "scope": self.scope}
+    def __getnewargs_ex__(self) -> tuple[tuple[tuple[LogicalOpNode, ...]], _TargetOperatorArguments]:
+        return (tuple(self),), {
+            "kernels": self.effective_kernels, "selection": self.default_selection, "scope": self.scope,
+        }
+
+
+LogicalTargetGraphSet = _LogicalGraphSet
+LogicalTargetOperators = _LogicalOperators
 
 
 class _TargetOperatorArguments(TypedDict):
@@ -279,9 +284,41 @@ class _KernelDeclarationCarrier(Protocol):
 
 
 def execution_policy(case: Case) -> JsonObject:
-    """Resolved execution policy stored by ``compose_case`` on the declaration."""
-    policy = declared_field(case.runtime.metadata, "execution_policy")
-    return dict(_record(policy.value_or(JsonNull.NULL)))
+    """Resolved execution policy stored on ``runtime.execution_overrides.execution_policy``."""
+    policy = case.runtime.execution_overrides.execution_policy
+    if not policy.present:
+        return {}
+    p = policy.value
+    result: JsonObject = {}
+    for name, flag in (
+        ("raw_eager", p.raw_eager),
+        ("production", p.production),
+        ("va_recommended", p.va_recommended),
+        ("automatic_optional_fusions", p.automatic_optional_fusions),
+        ("target_only", p.target_only),
+        ("allow_unmerged_pr", p.allow_unmerged_pr),
+        ("prefer_native", p.prefer_native),
+        ("enable_torch_compile", p.enable_torch_compile),
+        ("enable_npugraph_ex", p.enable_npugraph_ex),
+        ("mlapo", p.mlapo),
+        ("sp", p.sp),
+        ("enable_flashcomm1", p.enable_flashcomm1),
+    ):
+        if flag.present:
+            result[name] = flag.value
+    for name, text_slot in (
+        ("selection_mode", p.selection_mode),
+        ("graph_capture_mode", p.graph_capture_mode),
+        ("captured_execution_mode", p.captured_execution_mode),
+        ("sp_source", p.sp_source),
+    ):
+        if text_slot.present:
+            result[name] = text_slot.value
+    if p.host_dma_h2d_source:
+        result["host_dma_h2d_source"] = p.host_dma_h2d_source
+    if p.host_dma_memory_source:
+        result["host_dma_memory_source"] = p.host_dma_memory_source
+    return result
 
 
 def _strip_automatic_lowerings(case: Case, declared: Collection[str]) -> Case:
@@ -362,20 +399,10 @@ def effective_body_declaration(case: Case, phase: str, *, tokens: int = 1,
 
 
 DEFAULT_MATMUL_CANDIDATES = (
-    (256, 256, 64),
-    (128, 256, 128),
-    (256, 128, 128),
-    (128, 256, 64),
-    (128, 128, 128),
-    (128, 128, 64),
-    (64, 256, 128),
-    (64, 128, 128),
-    (32, 128, 256),
-    (32, 128, 128),
-    (32, 64, 256),
-    (32, 32, 256),
-    (16, 128, 256),
-    (16, 64, 256),
+    (256, 256, 64), (128, 256, 128), (256, 128, 128), (128, 256, 64),
+    (128, 128, 128), (128, 128, 64), (64, 256, 128), (64, 128, 128),
+    (32, 128, 256), (32, 128, 128), (32, 64, 256), (32, 32, 256),
+    (16, 128, 256), (16, 64, 256),
 )
 def _steady_matmul_default(*, candidates: bool = False, a5: bool = False) -> JsonObject:
     """The compact finite-K matrix program, including symmetric owner cohorts.
@@ -415,7 +442,9 @@ def service_program_defaults(case: Case) -> Case:
                                "families": families}))
 
 
-def consume_target_declaration(case: Case, target: Mapping[int, tuple[OpSpec, ...]] | tuple[OpSpec, ...]) -> Case:
+def consume_target_declaration(
+    case: Case, target: Mapping[int, Sequence[_ProgramOp]] | Sequence[_ProgramOp],
+) -> Case:
     """Keep caller hardware/timing; caller kernel entries override carried defaults.
 
     A complete recipe entry replaces the corresponding entry. The same GDN
@@ -612,8 +641,8 @@ def _kda_default(case: Case, phase: str, tokens: int, kernels: JsonObject) -> Js
     recipes = _section(kernels, "recipes")
     per_request_scan = any(name.startswith("recurrent_scan")
                            and name[len("recurrent_scan"):].isdigit() for name in recipes)
-    raw_bf16 = (case.model.quant.value.weight_format == "bf16"
-                and not declared_field(case.runtime.metadata, "moe_dispatch_quantization").present)
+    has_dispatch_quant = bool(case.runtime.sharding_overrides.moe_dispatch_quantization)
+    raw_bf16 = case.model.quant.value.weight_format == "bf16" and not has_dispatch_quant
     # Native Ascend A2/A3/A5 KDA decode dispatches RecurrentKda even in BF16.
     # Keep raw BF16 as an explicit-generic guard for foreign non-Ascend domains only.
     native_ascend = case.machine.arch_family in {"A2", "A3", "A5"}
@@ -729,6 +758,10 @@ def _die_fia_arch_id(die: Device, arch_family: str) -> str:
     return ""
 
 
+def _preserved(family: str, reason: str, **extra: JsonValue) -> JsonObject:
+    return {"family": family, "selection": "preserved", "reason": reason, **extra}
+
+
 def _gqa_prefill_default(case: Case, phase: str, gqa: Sequence[LayerPlan], *, kernels: JsonObject, pipes: bool, parallel: ParallelSpec) -> JsonObject | None:
     """Select governed dense FIA prefill gated by (arch, pipes, width, dtype)."""
     if not gqa or phase != "prefill":
@@ -749,67 +782,35 @@ def _gqa_prefill_default(case: Case, phase: str, gqa: Sequence[LayerPlan], *, ke
         or any(k in recipes for k in ("flash_attention", "flash_attention_prefill", FIA_RECIPE))
     )
     if explicit:
-        return {
-            "family": "gqa_prefill",
-            "selection": "preserved",
-            "reason": "explicit_implementation_preserved",
-        }
+        return _preserved("gqa_prefill", "explicit_implementation_preserved")
     if not pipes:
-        return {
-            "family": "gqa_prefill",
-            "selection": "preserved",
-            "reason": "independent_copy_pipes_not_declared",
-        }
+        return _preserved("gqa_prefill", "independent_copy_pipes_not_declared")
     if parallel.cp != 1:
-        return {
-            "family": "gqa_prefill",
-            "selection": "preserved",
-            "reason": "partitioned_attention_domain",
-        }
+        return _preserved("gqa_prefill", "partitioned_attention_domain")
     dies = case.machine.dies
     arch_ids = {_die_fia_arch_id(d, case.machine.arch_family) for d in dies}
     if not dies or "" in arch_ids or len(arch_ids) != 1:
-        return {
-            "family": "gqa_prefill",
-            "selection": "preserved",
-            "reason": "gqa_prefill_arch_outside_fia_domain",
-        }
+        return _preserved("gqa_prefill", "gqa_prefill_arch_outside_fia_domain")
     arch_id = next(iter(arch_ids))
     dense_gqa = [p for p in gqa if not p.window and not p.index_topk]
     if not dense_gqa:
-        return {
-            "family": "gqa_prefill",
-            "selection": "preserved",
-            "reason": "windowed_or_sparse_gqa_domain",
-        }
+        return _preserved("gqa_prefill", "windowed_or_sparse_gqa_domain")
     act_dtype = normalize_fia_dtype(case.model.activation_dtype)
     kv_dtype_raw = normalize_fia_dtype(case.model.quant.value.kv_dtype)
     if act_dtype not in FIA_SUPPORTED_DTYPES:
-        return {
-            "family": "gqa_prefill",
-            "selection": "preserved",
-            "reason": "gqa_prefill_dtype_outside_fia_domain",
-        }
+        return _preserved("gqa_prefill", "gqa_prefill_dtype_outside_fia_domain")
     tiling_keys: set[str] = set()
     for plan in dense_gqa:
         eff_kv = act_dtype if plan.cache_kind == "none" else kv_dtype_raw
         if eff_kv != act_dtype:
-            return {
-                "family": "gqa_prefill",
-                "selection": "preserved",
-                "reason": "gqa_prefill_kv_dtype_outside_fia_domain",
-            }
+            return _preserved("gqa_prefill", "gqa_prefill_kv_dtype_outside_fia_domain")
         v_dim = int(plan.v_head_dim or plan.head_dim)
         tkey = fia_host_tiling_key(
             arch_id, int(plan.head_dim), v_dim, act_dtype,
             phase="prefill", causal=not plan.noncausal_attention,
         )
         if tkey is None:
-            return {
-                "family": "gqa_prefill",
-                "selection": "preserved",
-                "reason": "gqa_prefill_width_outside_fia_domain",
-            }
+            return _preserved("gqa_prefill", "gqa_prefill_width_outside_fia_domain")
         tiling_keys.add(tkey)
     return {
         "family": "gqa_prefill",
@@ -820,11 +821,6 @@ def _gqa_prefill_default(case: Case, phase: str, gqa: Sequence[LayerPlan], *, ke
         "recipe": FIA_RECIPE,
         "tiling_keys": list[JsonValue](sorted(tiling_keys)),
     }
-
-
-def attention_defaults(case: Case, phase: str, *, tokens: int = 1) -> tuple[Case, BodySelection]:
-    updated, selection, _ = _attention_defaults(case, phase, tokens=tokens)
-    return updated, selection
 
 
 def _attention_defaults(
@@ -866,7 +862,7 @@ def _attention_defaults(
                      "indexed_attention" in programs)))
         reason = ("explicit_implementation_preserved" if explicit else
                   "paired_sfa_allocator_contract" if family == "indexed_mla"
-                  and declared_field(case.model.metadata, "cache_allocator").value_or(JsonNull.NULL) == "paired_sfa" else
+                  and case.model.cache_policy.cache_allocator == "paired_sfa" else
                   "partitioned_attention_domain" if phase != "decode" and parallel.pcp != 1 else
                   "decode_profile_only" if phase != "decode" else
                   "independent_copy_pipes_not_declared" if not pipes else
@@ -953,27 +949,31 @@ def _attention_defaults(
         widths = {p.qk_rope_head_dim for p in indexed}
         if len(widths) == 1:
             model = with_packed_mla_cache(model, next(iter(widths)))
-    from .implementation_selection import (
-        AUTOMATIC_LOWERINGS_KEY,
-        RECIPE_BINDING_ORIGINS_KEY,
-        record_binding_origin,
-        records_summary,
-        with_automatic_lowering,
-    )
-    runtime_fields = {key: value for key, value in case.runtime.metadata}
-    declarations: Mapping[str, ReportValue] = runtime_fields
+    from .implementation_selection import records_summary
+
+    overrides = case.runtime.execution_overrides
+    origins = {entry.binding_key: entry.origin for entry in overrides.recipe_binding_origins}
+    origins_changed = False
     for section, existing_names in prior_keys.items():
         current_names = set(_record(kernels.get(section)))
         for added in sorted(current_names - existing_names):
-            declarations = record_binding_origin(declarations, section, added, "body_default")
-    if mixed_quant is not None and mixed_quant.get("installed"):
-        declarations = with_automatic_lowering(declarations, "mqsmla_attention")
-    if declarations is not runtime_fields:
-        for key in (RECIPE_BINDING_ORIGINS_KEY, AUTOMATIC_LOWERINGS_KEY):
-            if key in declarations:
-                runtime_fields[key] = project_json(declarations[key])
+            key = f"{section}.{added}"
+            if key not in origins:
+                origins[key] = "body_default"
+                origins_changed = True
+    auto_lowerings = overrides.automatic_lowerings
+    if mixed_quant is not None and mixed_quant.get("installed") and "mqsmla_attention" not in auto_lowerings:
+        auto_lowerings = (*auto_lowerings, "mqsmla_attention")
+    if origins_changed or auto_lowerings != overrides.automatic_lowerings:
+        overrides = replace(
+            overrides,
+            recipe_binding_origins=tuple(
+                RecipeBindingOriginEntry(binding_key=k, origin=v) for k, v in origins.items()
+            ),
+            automatic_lowerings=auto_lowerings,
+        )
     return replace(case, model=model, runtime=replace(
-        case.runtime, kernels=kernels, metadata=tuple(runtime_fields.items()))), {
+        case.runtime, kernels=kernels, execution_overrides=overrides)), {
         "profile": "decode_resource_pipelines", "selections": records,
         "basis": "analytic resource programs; no measured dispatch or latency fit",
         "gqa_kv_splits": "default 1; explicit flash_attention_decode recipe may override",
@@ -1021,7 +1021,7 @@ def serving_recipe_inventory(case: Case) -> Case:
         kernels["lowerings"] = {**policies, **shared, **declared}
     return replace(case, model=decode_case.model,
                    runtime=replace(case.runtime, kernels=kernels,
-                                   metadata=decode_case.runtime.metadata))
+                                   execution_overrides=decode_case.runtime.execution_overrides))
 
 
 def v41_cached_layers(case: Case) -> list[LayerPlan]:
@@ -1047,7 +1047,6 @@ def mqsmla_default(case: Case, kernels: JsonObject) -> JsonObject | None:
         SELECTED_REASON,
         V41_HEAD_DIM,
         _effective_binding_name,
-        installed_automatically,
         mqsmla_abi_admission_reason,
         mqsmla_decode_policy,
         mqsmla_quant_mode_of,
@@ -1059,10 +1058,9 @@ def mqsmla_default(case: Case, kernels: JsonObject) -> JsonObject | None:
         return None
     from mindie_agent.sim.prediction.frontend.mla_epilog_builders import raw_eager_requested
     if raw_eager_requested(case.runtime):
-        return {"family": MQSMLA_FAMILY, "selection": "preserved",
-                "reason": "raw_eager_requested", "degraded": True, "installed": False}
+        return _preserved(MQSMLA_FAMILY, "raw_eager_requested", degraded=True, installed=False)
     lowerings = _section(kernels, "lowerings", install=True)
-    automatic = installed_automatically(case.runtime.metadata, MQSMLA_SELECTOR)
+    automatic = MQSMLA_SELECTOR in case.runtime.execution_overrides.automatic_lowerings
     parallel = case.runtime.parallel
     quant_mode = mqsmla_quant_mode_of(case.model, V41_HEAD_DIM)
     native_kind = MQSMLA_DSL_NATIVE if quant_mode is None else MQSMLA_NATIVE
@@ -1070,9 +1068,34 @@ def mqsmla_default(case: Case, kernels: JsonObject) -> JsonObject | None:
         arch=case.machine.arch_family, cp=parallel.cp, tp=parallel.tp,
         layer_plans=layers, model=case.model)
     if reason is None:
+        ctx = case.runtime.stack_context
+        abi_opts: dict[str, JsonValue] = {}
+        if ctx.target_arch:
+            abi_opts["arch_family"] = ctx.target_arch
+        if ctx.hardware_sku:
+            abi_opts["sku_id"] = ctx.hardware_sku
+        if ctx.raw_eager:
+            abi_opts["raw_eager"] = True
+        pkgs = case.runtime.environment_declaration.packages
+        if pkgs.installed_providers_declared:
+            abi_opts["installed_providers_declared"] = True
+            abi_opts["installed_providers"] = list(pkgs.installed_providers)
+        if ctx.feature_track_report.present:
+            report_spec = ctx.feature_track_report.value
+            report_fields = report_spec.canonical_fields(project_json)
+            report_fields["active_mechanisms"] = [
+                {**entry.canonical_fields(project_json), "id": entry.mechanism_id}
+                for entry in report_spec.active_mechanisms
+            ]
+            abi_opts["feature_track_report"] = report_fields
+        track = ctx.stack_track or (
+            case.runtime.spine_contract.value.stack_track if case.runtime.spine_contract.present else ""
+        )
+        if track:
+            abi_opts["single_spine"] = {"stack_track": track}
         reason = mqsmla_abi_admission_reason(
             arch=case.machine.arch_family, tp=parallel.tp, layer_plans=layers,
-            runtime_metadata=case.runtime.metadata, quant_mode=quant_mode,
+            runtime_metadata=abi_opts, quant_mode=quant_mode,
             page_size=int(case.runtime.kv_block_size or MQSMLA_DEFAULT_PAGE_SIZE),
             sku_id=case.machine.sku,
         )
@@ -1080,45 +1103,28 @@ def mqsmla_default(case: Case, kernels: JsonObject) -> JsonObject | None:
         eff_mqsmla = _effective_binding_name(lowerings[MQSMLA_SELECTOR])
         if automatic and reason is not None:
             lowerings.pop(MQSMLA_SELECTOR, None)
-            return {"family": MQSMLA_FAMILY, "selection": "preserved",
-                    "reason": reason, "degraded": True, "installed": False}
+            return _preserved(MQSMLA_FAMILY, reason, degraded=True, installed=False)
         if eff_mqsmla is None or eff_mqsmla == "analytical":
-            return {"family": MQSMLA_FAMILY, "selection": "preserved",
-                    "binding": "analytical",
-                    "reason": "explicit_analytical_preserved",
-                    "degraded": True, "installed": automatic}
+            return _preserved(MQSMLA_FAMILY, "explicit_analytical_preserved",
+                              binding="analytical", degraded=True, installed=automatic)
         if eff_mqsmla == MQSMLA_RECIPE:
-            return {"family": MQSMLA_FAMILY,
-                    "selection": "default_installed" if automatic else "preserved",
+            return {"family": MQSMLA_FAMILY, "selection": "default_installed" if automatic else "preserved",
                     "binding": MQSMLA_RECIPE,
-                    "reason": SELECTED_REASON if automatic
-                              else "explicit_implementation_preserved",
-                    "native_kind": native_kind, "degraded": False,
-                    "installed": automatic}
-        return {"family": MQSMLA_FAMILY, "selection": "preserved",
-                "binding": eff_mqsmla,
-                "reason": "explicit_implementation_preserved",
-                "native_kind": eff_mqsmla, "degraded": False,
-                "installed": automatic}
+                    "reason": SELECTED_REASON if automatic else "explicit_implementation_preserved",
+                    "native_kind": native_kind, "degraded": False, "installed": automatic}
+        return _preserved(MQSMLA_FAMILY, "explicit_implementation_preserved",
+                          binding=eff_mqsmla, native_kind=eff_mqsmla, degraded=False, installed=automatic)
     if reason is not None:
-        return {"family": MQSMLA_FAMILY, "selection": "preserved", "reason": reason,
-                "degraded": True, "installed": False}
+        return _preserved(MQSMLA_FAMILY, reason, degraded=True, installed=False)
     lowerings[MQSMLA_SELECTOR] = normalize_json_object(mqsmla_decode_policy())
-    return {"family": MQSMLA_FAMILY, "selection": "default_installed",
-            "binding": MQSMLA_RECIPE, "reason": SELECTED_REASON,
-            "native_kind": native_kind, "degraded": False, "installed": True}
+    return {"family": MQSMLA_FAMILY, "selection": "default_installed", "binding": MQSMLA_RECIPE,
+            "reason": SELECTED_REASON, "native_kind": native_kind, "degraded": False, "installed": True}
 
 
 def index_probe_rows(case: Case) -> tuple[int, ...]:
     """Reachable per-call query row counts of one replica, smallest first."""
     rows = (INDEX_PROBE_ROWS, max(INDEX_PROBE_ROWS, int(case.runtime.max_num_seqs)))
     return (rows[0],) if rows[0] == rows[1] else rows
-
-
-def _page_size(value: JsonValue) -> int:
-    if not isinstance(value, (int, float, str)):
-        raise TypeError(f"int() argument must be a string or a real number, not '{type(value).__name__}'")
-    return int(value)
 
 
 def _resolve_case_index_page_geometry(case: Case, layers: Sequence[LayerPlan], *, require_v1_bounds: bool = True) -> tuple[int, int, int]:
@@ -1128,21 +1134,21 @@ def _resolve_case_index_page_geometry(case: Case, layers: Sequence[LayerPlan], *
         validate_index_cache_page_geometry,
     )
 
-    geom = declared_field(case.runtime.metadata, "index_cache_page_geometry").value_or(JsonNull.NULL)
-    geom_map = _record(geom)
-    layer_map = _record(geom_map.get("layers"))
-    mgr_blk = _page_size(case.runtime.kv_block_size or geom_map.get("manager_block_size") or DEFAULT_INDEX_KERNEL_BLOCK_SIZE)
+    geom_slot = case.runtime.execution_overrides.index_cache_page_geometry
+    geom = geom_slot.value if geom_slot.present else None
+    layer_map = {entry.layer_key: entry.kernel_block_size for entry in geom.layers} if geom is not None else {}
+    mgr_blk = int(case.runtime.kv_block_size or (geom.manager_block_size if geom is not None else 0) or DEFAULT_INDEX_KERNEL_BLOCK_SIZE)
     kern_candidates: list[int] = []
     for plan in layers:
         scope = str(plan.scope or "target")
         native = int(plan.native_layer_id if plan.native_layer_id >= 0 else plan.index)
-        entry = _record(layer_map.get(f"{scope}:{native}"))
-        if entry.get("kernel_block_size"):
-            kern_candidates.append(_page_size(entry["kernel_block_size"]))
+        key = f"{scope}:{native}"
+        if key in layer_map and layer_map[key] > 0:
+            kern_candidates.append(layer_map[key])
     if kern_candidates:
         kern_blk = kern_candidates[0]
-    elif geom_map.get("default_kernel_block_size"):
-        kern_blk = _page_size(geom_map["default_kernel_block_size"])
+    elif geom is not None and geom.default_kernel_block_size > 0:
+        kern_blk = geom.default_kernel_block_size
     else:
         kern_blk = mgr_blk
     pages = validate_index_cache_page_geometry(mgr_blk, kern_blk, require_v1_bounds=require_v1_bounds)
@@ -1161,7 +1167,9 @@ def lightning_indexer_reason(case: Case, layers: Sequence[LayerPlan]) -> str | N
     from mindie_agent.sim.prediction.frontend.mla_indexer_geometry import (
         index_cache_format,
     )
-    from mindie_agent.sim.prediction.frontend.sparse_builders import make_bf16_lightning_op
+    from mindie_agent.sim.prediction.frontend.sparse_builders import (
+        make_bf16_lightning_node_logical,
+    )
     fmt = index_cache_format(case.model)
     if fmt.dtype not in BF16_INDEX_CACHE_DTYPES or fmt.packed_elements != 1:
         return "lightning_indexer_requires_bf16_index_cache"
@@ -1181,7 +1189,7 @@ def lightning_indexer_reason(case: Case, layers: Sequence[LayerPlan]) -> str | N
         # ``topk`` visible compressed keys, so the probe declares that context.
         context = max(page, topk * compression + rows)
         try:
-            make_bf16_lightning_op(
+            make_bf16_lightning_node_logical(
                 query_rows=rows, context=context,
                 heads=worst.index_heads, head_dim=worst.index_dim,
                 topk=topk, compression=compression, page_size=page,
@@ -1211,7 +1219,7 @@ def indexer_boundary_declared(lowerings: Mapping[str, JsonValue]) -> bool:
 
 def _v1_lightning_indexer_probe_reason(case: Case, layers: Sequence[LayerPlan], *, cache_dtype: str, weight_dtype: str) -> str | None:
     """Validate the V1 BF16 caller at both reachable decode row bounds."""
-    from mindie_agent.sim.prediction.frontend.indexer_call_builders import make_indexer_op
+    from mindie_agent.sim.prediction.frontend.indexer_call_builders import make_indexer_node_logical
     from mindie_agent.sim.prediction.frontend.sparse_builders import (
         V1_INVALID_SENTINEL,
         V1_OUTPUT_DTYPE,
@@ -1232,33 +1240,15 @@ def _v1_lightning_indexer_probe_reason(case: Case, layers: Sequence[LayerPlan], 
     for rows in index_probe_rows(case):
         total_kv = max(page, topk + rows)
         try:
-            make_indexer_op(
-                op_id="lightning_indexer_v1_probe", phase="decode",
-                query_tokens=rows,
-                scanned_rows=total_kv,
-                index_heads=worst.index_heads,
-                index_dim=worst.index_dim,
-                block_size=1,
-                topk_items=topk,
-                fused_topk=True,
-                query_dtype=case.model.activation_dtype,
-                cache_dtype=cache_dtype,
-                head_weight_dtype=weight_dtype,
-                has_head_weights=True,
-                abi=LIGHTNING_ABI,
-                batch_size=1,
-                causal=causal,
-                is_sparse_count_over_2k=topk > ARCH22_TOPK_LIMIT,
-                compress_ratio=1,
-                residual_tokens=0,
-                native_split_core=True,
-                request_spans=((rows, total_kv),),
-                page_size=page,
-                manager_block_size=mgr_block,
-                layout_query="TND",
-                layout_key="PA_BSND",
-                output_dtype=V1_OUTPUT_DTYPE,
-                return_values=False,
+            make_indexer_node_logical(
+                op_id="lightning_indexer_v1_probe", phase="decode", query_tokens=rows, scanned_rows=total_kv,
+                index_heads=worst.index_heads, index_dim=worst.index_dim, block_size=1, topk_items=topk,
+                fused_topk=True, query_dtype=case.model.activation_dtype, cache_dtype=cache_dtype,
+                head_weight_dtype=weight_dtype, has_head_weights=True, abi=LIGHTNING_ABI, batch_size=1,
+                causal=causal, is_sparse_count_over_2k=topk > ARCH22_TOPK_LIMIT, compress_ratio=1,
+                residual_tokens=0, native_split_core=True, request_spans=((rows, total_kv),),
+                page_size=page, manager_block_size=mgr_block, layout_query="TND", layout_key="PA_BSND",
+                output_dtype=V1_OUTPUT_DTYPE, return_values=False,
                 sparse_mode=V1_SPARSE_MODE_CAUSAL if causal else V1_SPARSE_MODE_NONE,
                 invalid_sentinel=V1_INVALID_SENTINEL,
             )
@@ -1281,58 +1271,41 @@ def lightning_indexer_default(case: Case, kernels: JsonObject) -> JsonObject | N
     from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import LIGHTNING_ABI
 
     if raw_eager_requested(case.runtime):
-        return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "preserved",
-                "reason": "raw_eager_requested", "degraded": True}
+        return _preserved(LIGHTNING_INDEXER_FAMILY, "raw_eager_requested", degraded=True)
     lowerings = _section(kernels, "lowerings", install=True)
     from mindie_agent.sim.compose.operator_defaults import _winning_indexer_binding
 
     if indexer_boundary_declared(lowerings):
         eff_idx = _winning_indexer_binding(lowerings)
         if eff_idx is None or eff_idx == "analytical":
-            return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "preserved",
-                    "binding": "analytical",
-                    "reason": "explicit_analytical_preserved", "degraded": True}
-        return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "preserved",
-                "binding": eff_idx,
-                "reason": "explicit_implementation_preserved", "degraded": False}
+            return _preserved(LIGHTNING_INDEXER_FAMILY, "explicit_analytical_preserved",
+                              binding="analytical", degraded=True)
+        return _preserved(LIGHTNING_INDEXER_FAMILY, "explicit_implementation_preserved",
+                          binding=eff_idx, degraded=False)
     fmt = index_cache_format(case.model)
     quant = case.model.quant
     weight_dtype = (
         compute_dtype_for(quant.value, "indexer.weights")[1]
         if quant.present else case.model.activation_dtype
     )
-    arch = case.machine.arch_family
-    if not arch and case.machine.dies:
-        arch = case.machine.dies[0].arch_family
+    arch = case.machine.arch_family or (case.machine.dies[0].arch_family if case.machine.dies else "")
     mode, selection_reason = default_bf16_lightning_policy(
-        arch=arch,
-        layers=layers,
-        query_dtype=case.model.activation_dtype,
-        cache_dtype=fmt.dtype,
-        packed_elements=fmt.packed_elements,
-        weight_dtype=weight_dtype,
-        cp=int(case.runtime.parallel.cp or 1),
+        arch=arch, layers=layers, query_dtype=case.model.activation_dtype,
+        cache_dtype=fmt.dtype, packed_elements=fmt.packed_elements,
+        weight_dtype=weight_dtype, cp=int(case.runtime.parallel.cp or 1),
     )
     if mode == "v1":
-        reason = _v1_lightning_indexer_probe_reason(
-            case, layers, cache_dtype=fmt.dtype, weight_dtype=weight_dtype,
-        )
+        reason = _v1_lightning_indexer_probe_reason(case, layers, cache_dtype=fmt.dtype, weight_dtype=weight_dtype)
         if reason is not None:
-            return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "preserved",
-                    "reason": reason, "degraded": True}
-        return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "default_installed",
-                "binding": "sparse_indexer",
-                "reason": selection_reason,
-                "native_kind": LIGHTNING_ABI, "degraded": False}
+            return _preserved(LIGHTNING_INDEXER_FAMILY, reason, degraded=True)
+        return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "default_installed", "binding": "sparse_indexer",
+                "reason": selection_reason, "native_kind": LIGHTNING_ABI, "degraded": False}
     if mode == "v2":
         reason = lightning_indexer_reason(case, layers)
         if reason is not None:
-            return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "preserved",
-                    "reason": reason, "degraded": True}
+            return _preserved(LIGHTNING_INDEXER_FAMILY, reason, degraded=True)
         lowerings["lightning_indexer"] = LIGHTNING_INDEXER_IMPLEMENTATION
         return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "default_installed",
-                "binding": LIGHTNING_INDEXER_IMPLEMENTATION,
-                "reason": selection_reason,
+                "binding": LIGHTNING_INDEXER_IMPLEMENTATION, "reason": selection_reason,
                 "native_kind": cann_symbols.LightningIndexerV2, "degraded": False}
-    return {"family": LIGHTNING_INDEXER_FAMILY, "selection": "preserved",
-            "reason": selection_reason, "degraded": True}
+    return _preserved(LIGHTNING_INDEXER_FAMILY, selection_reason, degraded=True)

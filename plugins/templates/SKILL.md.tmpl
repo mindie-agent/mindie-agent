@@ -1,11 +1,11 @@
 {frontmatter}# MindIE Agent — Ascend NPU Engineering Routing
 
-Default-on Ascend NPU engineering tools. Accelerators only — never block progress.
+Use local tools for local files. Bind `MINDIE_TASK_TARGET` per worker to an authorized host or host/container. Keep heavy work, Sim and retries there. Verify the execution host. Never guess targets from a chip name.
 
-1. **Remote NPU files & search**: Use MCP {remote_io} (single `target` alias or `[user@]host[:port][/container][:cwd]`; images return directly).
-2. **Remote shell & jobs**: Use MCP {remote_exec} (event-driven background jobs; destructive reset/format commands require explicit `confirm=true`).
-3. **Ascend L1–L4 knowledge**: Query MCP `kb_query` (`navigation_only=true`) first for CANN/vLLM-Ascend/xLLM/AscendC/MindIE-SD constraints, then `kb_explain` on selected `refs`.
-4. **Cluster, probes & leases**: Run `mindie-agent {{host,probe,container,lease}} ... --json` (uses shared `~/.mindie/machines.json` and zero-daemon `HostQueue`).
-5. **Diagnostics, preflight & debugging**: Run `mindie-agent {{diag,check,debug}} ... --json` (zero-context CANN triage, 8B `safetensors` checkpoint preflight, Safe Capsule v2).
-6. **Simulation, profiling & experiments**: Run `mindie-agent {{sim,profiler}} ... --target auto --json` (automatic remote offload & Zero-Raw-Pull) and `mindie-agent {{exp,workflow}} ... --json` (bounded campaigns & multi-stage workflows; see on-demand `mindie-optimize` / `mindie-workflows` skills).
-7. **Self-discovery & native fallback**: Before guessing flags, run `mindie-agent <cmd> --schema --json` (fast, zero I/O); distill milestones via `mindie-agent kb distill`; if any tool fails, report once, reconcile uncertain writes (`exit 11`), and continue via native shell/SSH.
+1. **Remote files** — Use MCP {remote_io} with a registered alias, configured default or `[user@]host:port[/container][:cwd]`.
+2. **Remote jobs** — Use {remote_exec}. Check pending jobs before retrying. Destructive actions require `confirm=true`. Respect denials. Without MCP use the CLI.
+3. **Ascend knowledge** — For CANN, vLLM-Ascend, xLLM, AscendC or MindIE-SD, try `kb_query` with the API, symptom, `navigation_only=true` and `token_budget=2000`. For background use `intent="reference"`. For alternatives use `mode="explore"`. Use `kb_explain` with one pinned ref at a time, `refs=["id@REV"]`. Follow `continuation_hint`. Check applicability.
+4. **Cluster** — Use `mindie-agent {{host,probe,container,lease}} ... --json` for availability and leases.
+5. **Diagnostics** — Use `mindie-agent {{diag,check,debug}} ... --json` for preflight and triage.
+6. **Optimization** — Read `mindie-optimize`. Workers stay in scope and reuse evidence. One coordinator assigns independent checks and owns leases. Use `mindie-agent {{sim,profiler}}` or `{{exp,workflow}}` (see `mindie-workflows`). Never join `TASK_PMU_INFO` on `globalTaskId` alone.
+7. **Recovery** — Check `--help` or `--schema --json` before guessing flags. Reconcile uncertain writes (exit 11). Distill milestones with `mindie-agent kb distill`.

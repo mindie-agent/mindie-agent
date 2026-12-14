@@ -228,12 +228,13 @@ def _plan_grid(
     spec: MatrixSpec, *, layers: int | None, feature_track: str, admission_mode: SimulationAdmissionMode,
 ) -> tuple[list[_MatrixCell], dict[str, HardwareNominalSpec]]:
     from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
+    from mindie_agent.sim.compose.inputs import matrix_machine
     from mindie_agent.sim.export.bundle import resolve_hardware_alias
     from mindie_agent.sim.export.matrix_projection import (
         DEFAULT_HISPARSE_TOPK_BUFFER,
+        DEFAULT_TP,
         _default_production_arms_for_model,
         _effective_arm_model,
-        _hardware_machine_direct,
         _resolve_local_kv_abi_divisor,
         _resolve_model_label,
         _short_digest,
@@ -274,7 +275,7 @@ def _plan_grid(
                 raise ModelingError(f"matrix_unknown_sku:{raw_sku}")
             if sku not in nominal:
                 nominal[sku] = HardwareNominalSpec.from_ascend_profile(sku, profiles[sku])
-            _, device = _hardware_machine_direct(sku)
+            device = matrix_machine(sku, packages_per_node=DEFAULT_TP).dies[0]
             for arm_index, arm in enumerate(requested):
                 def cell_request(
                     conc: int | Literal["auto_max"], phase: Phase, stage: str, context: int, *,

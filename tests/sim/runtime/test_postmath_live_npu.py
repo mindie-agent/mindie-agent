@@ -31,7 +31,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MoeDispatchKernelSpec,
     SparseIndexerKernelSpec,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan, kernel_work_totals
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import SPARSE_INDEXER_LEAF
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.schema.common import ModelingError
@@ -114,7 +114,7 @@ def _check_moe(a3: str, a5: str) -> None:
             assert any(entry.required_aiv_ops > 0 for entry in ledger.demand_for(*owner, _MOE_LAYER + "expert_act"))
             for name in ("expert_up", "expert_down", "shared.gate_up", "shared.down"):
                 demand = ledger.demand_for(*owner, _MOE_LAYER + name)
-                assert sum(entry.required_aic_flops for entry in demand) == layer_ops[name].declared_work.total_aic_flops > 0
+                assert sum(entry.required_aic_flops for entry in demand) == kernel_work_totals(layer_ops[name])[0] > 0
     for model in ("qwen3.6-35b-a3b", "deepseek-v4.1-flash"):
         plan, _ = _compile(model, a5, layers=4, dp=2, ep=2, quant="fp8",
                            installed_providers=["cann_ops_transformer"])
@@ -179,7 +179,7 @@ def _check_logits(hardware: str) -> None:
         logical_by_id = {node.op_id: node for node in logical}
         assert {
             kernel.occurrence_key[-1] for kernel in kernels
-            if kernel.logical_attrs.source_recipe.value_or("") == "vocab_logits"
+            if kernel.family == "logits"
         } == {"logits", "draft0.logits"}
         for prefix in ("", "draft0."):
             tail_ids = tuple(prefix + name for name in ("logits_hidden_gather", "logits", "logits_vocab_gather"))
@@ -234,10 +234,10 @@ def _check_transpose_matmul(a5: str) -> PhysicalKernelPlan:
 def _check_invalid_supply(plan: PhysicalKernelPlan) -> None:
     first, (rank, kernels) = plan.kernels_by_rank
     matrix = next(kernel for kernel in kernels if kernel.spec.kind == "matrix"
-                  and kernel.declared_work.total_aic_flops > 0)
+                  and kernel_work_totals(kernel)[0] > 0)
     assert plan.pre_contraction_demand.value.demand_for(*matrix.occurrence_key)
     for mutated, reason in (
-        (replace(matrix, declared_work=replace(matrix.declared_work, aic_flops=())),
+        (replace(matrix, spec=replace(matrix.spec, m=0)),
          "post_lowering_work_conservation_violation:semantic_work_deficit:"),
         (replace(matrix, spec=CollectiveKernelSpec()),
          "post_lowering_work_conservation_violation:ineligible_compute_supply:"),

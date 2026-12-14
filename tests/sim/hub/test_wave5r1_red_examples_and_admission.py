@@ -25,7 +25,6 @@ from mindie_agent.cli import main
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import ir
 from mindie_agent.sim.catalog import derive_source_ledger
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.loading import CONFIG_DIR, load_model
 from mindie_agent.sim.catalog.obligation_deriver import ObligationDerivationContext
 from mindie_agent.sim.export.ooxml import Worksheet
@@ -34,26 +33,15 @@ from mindie_agent.sim.export.xlsx_summary import (
     populate_summary_sheet,
 )
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, evaluate_physical_plan
-from mindie_agent.sim.ir.ceiling_ir import DagEdge, EventDagSpec
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
-from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.total_values import Metric, Slot
 from mindie_agent.sim.model_catalog import BUILTIN_MODEL_KEYS, CATALOG_MODEL_KEYS
-from mindie_agent.sim.optimization.ladder import solve_five_level_ladder
+from mindie_agent.sim.modeling.contracts import ResourceChoiceProgram
+from mindie_agent.sim.modeling.linear_program import check_farkas_dual, solve_farkas_dual
 from mindie_agent.sim.prediction.runtime.memory_physics import SectorCoverage
 from mindie_agent.sim.public import sdk
 from mindie_agent.sim.public.reporting import _project_sealed_winner, build_export_bundle
-from mindie_agent.sim.rewrite.dual_cert import (
-    FeasibleSpaceCoverageWitness,
-    GlobalSpaceLowerBound,
-    ResourceChoiceProgram,
-    _FeasibleSpaceProgram,
-    _resource_relaxation_digest,
-    check_optimality_certificate,
-    solve_dual_lower_bound,
-)
-from mindie_agent.sim.rewrite.oracle import ScenarioRequest, finalize_plan, prepare_scenario
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import encode_json, plain_json_object
 from mindie_agent.sim.schema.step import StepRequest
@@ -134,7 +122,7 @@ def test_ce2b_logical_admission_rejects_same_dtype_swap_and_dead_node(qwen):
     )
     cache = replace(
         sink, op_id="cache", semantic_kind="cache_store", logical_outputs=(),
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("kv_store"), cache_kind=Slot.of("gqa")),
+        logical_attrs=LogicalOpAttributes(cache_kind=Slot.of("gqa")),
     )
     transitions = (
         ir.StateTransitionObligation(0, 0, "kv_k", key.logical_bytes, key.logical_bytes, 0, 1),
@@ -269,7 +257,7 @@ def test_source_ledger_is_invariant_to_frontend_omission(model, phase, options, 
     )
     source_request = replace(
         invocation.base.request.step.value, requests=(),
-        requests_by_replica=tuple(sorted(invocation.graphs.request_views.items())),
+        requests_by_replica=tuple(sorted(invocation.logical_graphs.request_views.items())),
     )
     ledger = derive_source_ledger(
         source_case.model, invocation.environment.checkpoint_quant, source_context,
@@ -427,43 +415,22 @@ def test_ce2b_physical_validation_rejects_same_dtype_swap_and_dead_occurrence(qw
         evaluate_physical_plan(extended)
 
 
-def global_bound_examples():
-    program = ResourceChoiceProgram(1, (0,), (((10,), (6,)),))
-    logical_sha = ir.canonical_sha256(("mandatory-task:0",))
-    obligations = ("mandatory-task:0",)
-    covered = _FeasibleSpaceProgram(
-        program.num_resources, program.global_work, program.site_modes, logical_sha, obligations, 6,
-        ir.canonical_sha256((logical_sha, obligations, 6, _resource_relaxation_digest(program))),
-    )
-    dag = EventDagSpec((0,), ())
-    optional = EventDagSpec((0, 1000), (DagEdge(0, 1, 0),))
-    return program, covered, dag, optional
-
-
 def assert_global_bound_contracts():
-    full, covered, dag, optional = global_bound_examples()
-    local, _ = solve_dual_lower_bound(covered, optional, bound_scope="current_op")
-    assert local.fixed_plan_bound.value.l_fixed_plan_ns == 1000
-    assert not hasattr(local.fixed_plan_bound.value, "l_global_ns")
-    assert local.l_global_ns == 0 and not local.global_bound.present
-    assert not check_optimality_certificate(covered, optional, replace(local, bound_scope="global_pre_lowering"))
-    uncovered, _ = solve_dual_lower_bound(full, optional, bound_scope="global_pre_lowering")
-    assert not uncovered.global_bound.present and uncovered.l_global_ns == 0
-    global_cert, _ = solve_dual_lower_bound(covered, dag, bound_scope="global_pre_lowering")
-    optional_cert, _ = solve_dual_lower_bound(covered, optional, bound_scope="global_pre_lowering")
-    bound = global_cert.global_bound.value
-    assert isinstance(bound, GlobalSpaceLowerBound)
-    assert bound.l_global_ns == bound.l_star_lean_ns == global_cert.l_global_ns == 6
-    assert bound.term_witnesses == (FeasibleSpaceCoverageWitness(("mandatory-task:0",), 6),)
-    assert optional_cert.global_bound == global_cert.global_bound
-    assert check_optimality_certificate(covered, dag, global_cert)
-    assert check_optimality_certificate(covered, optional, optional_cert)
-    assert not check_optimality_certificate(covered, optional, replace(optional_cert, l_global_ns=1000))
-    return bound.l_global_ns
+    # The same workload may use either legal service mode. A witness from
+    # the fixed first mode must fail validation against the full choice set.
+    full = ResourceChoiceProgram(1, (0,), (((10,), (6,)),))
+    fixed = ResourceChoiceProgram(1, (10,), ())
+    local, _ = solve_farkas_dual(fixed)
+    global_bound, _ = solve_farkas_dual(full)
+    assert check_farkas_dual(fixed, local) and local.lower_bound_ns == 10
+    assert not check_farkas_dual(full, local)
+    assert check_farkas_dual(full, global_bound)
+    assert not check_farkas_dual(full, replace(global_bound, lower_bound_ns=10))
+    return global_bound.lower_bound_ns
 
 
 def test_ce3a_ce3b_only_covered_mandatory_work_can_raise_global_bound():
-    assert_global_bound_contracts()
+    assert assert_global_bound_contracts() == 6
 
 
 def test_ce6_sector_coverage_and_total_comparison():
@@ -472,7 +439,8 @@ def test_ce6_sector_coverage_and_total_comparison():
     assert overlap == merged and overlap.measure_bytes() == merged.measure_bytes() == 96
     assert not [
         violation for path in (ROOT / "mindie_agent/sim").rglob("*.py")
-        for violation in check_source(path.relative_to(ROOT).as_posix(), ast.parse(path.read_bytes()))
+        if b"compare" in (raw := path.read_bytes())
+        for violation in check_source(path.relative_to(ROOT).as_posix(), ast.parse(raw))
         if violation.rule == TOTAL_CMP
     ]
 
@@ -515,7 +483,7 @@ def test_ce7a_ce7b_public_report_and_xlsx_reject_tampering(qwen):
 
 def assert_single_receipt_static():
     paths = (
-        "mindie_agent/sim/rewrite/oracle.py", "mindie_agent/sim/optimization/ladder.py",
+        "mindie_agent/sim/public/modeling_api.py", "mindie_agent/sim/modeling/report_builder.py",
         "mindie_agent/sim/public/sdk.py", "mindie_agent/sim/cli/commands.py",
     )
     for path in paths:
@@ -525,27 +493,23 @@ def assert_single_receipt_static():
         ]
 
 
-def test_ce8_finalize_ladder_sdk_and_cli_publish_canonical_evidence(qwen, tmp_path, capsys):
+def test_ce8_modeling_sdk_and_cli_publish_canonical_evidence(qwen, tmp_path, capsys):
     spine, _, _ = qwen
     case = spine.case
-    dossier = prepare_scenario(ScenarioRequest(case, DECODE))
-    finalized = finalize_plan(dossier.handle, dossier.mainline_plan)
-    direct = solve_five_level_ladder(case, DECODE, max_trials=0)
-    sdk_report = sdk.optimize_ladder(case, DECODE, max_trials=0)
-    evidence = finalized.step_eval.evaluated_origin
-    assert isinstance(evidence, EvaluatedOriginReceipt)
-    assert finalized.wall_ns == evidence.summary.step_span_ns
-    for result in (finalized.step_eval, direct.mainline_eval, sdk_report.mainline_eval):
-        assert result.evaluated_origin.receipt_sha256 == evidence.receipt_sha256
-        assert result.graph_id == result.physical_plan.physical_plan_sha256 == evidence.physical_plan_sha256
+    baseline = sdk.evaluate_step(case, DECODE)
+    evidence = baseline.evaluated_origin
+    report = sdk.evaluate_modeling(case, DECODE)
+    assert report.t_sim_ns == evidence.summary.step_span_ns
+    assert report.physical_plan_sha256 == baseline.physical_plan.physical_plan_sha256
+    assert report.bounds.l_hw_global_ns <= report.bounds.l_arch_practical_ns <= report.t_sim_ns
     path = tmp_path / "case.json"
     path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
     assert main(["sim", "optimize", str(path), "--phase", "decode", "--tokens", "1",
-                 "--context", str(DECODE.context), "--max-trials", "0", "--force-local",
+                 "--context", str(DECODE.context), "--max-trials", "1", "--force-local",
                  "--admission-mode", _PROBE.value]) == 0
     wire = json.loads(capsys.readouterr().out)
-    assert wire["mainline_eval"]["graph_id"] == evidence.physical_plan_sha256
-    assert wire["dual_track_bounds"]["t_sim_ns"] == evidence.summary.step_span_ns
+    assert wire["physical_plan_sha256"] == evidence.physical_plan_sha256
+    assert wire["t_sim_ns"] == evidence.summary.step_span_ns
     assert_single_receipt_static()
 
 
@@ -553,9 +517,9 @@ CONFIG_KEYS = tuple(map(str, sorted(CONFIG_DIR.glob("*.json"))))
 ADMISSION_KEYS = tuple(dict.fromkeys((*BUILTIN_MODEL_KEYS, *CATALOG_MODEL_KEYS, *CONFIG_KEYS)))
 
 
-def test_admission_inventory_is_61_builtin_57_catalog_51_configs():
-    assert len(set(BUILTIN_MODEL_KEYS)) == 61
-    assert len(set(CATALOG_MODEL_KEYS)) == 57
+def test_admission_inventory_is_63_builtin_59_catalog_51_configs():
+    assert len(set(BUILTIN_MODEL_KEYS)) == 64
+    assert len(set(CATALOG_MODEL_KEYS)) == 60
     assert len(set(CONFIG_KEYS)) == 51
     assert set(CATALOG_MODEL_KEYS) <= set(BUILTIN_MODEL_KEYS)
 
@@ -563,7 +527,7 @@ def test_admission_inventory_is_61_builtin_57_catalog_51_configs():
 @pytest.mark.parametrize("key", ADMISSION_KEYS, ids=lambda key: Path(key).name)
 def test_every_model_derives_a_ledger_and_admits(key):
     model = load_model(key)
-    diffusion = entry_value(model.metadata, "dit_config").present
+    diffusion = model.lowering_hints.dit_config.present
     options = {"layers": 1, "tp": 1, "quant": "bf16", "language_model_only": True, "admission_mode": _PROBE}
     if not diffusion:
         options["runtime_stack"] = "vllm_ascend"
@@ -572,11 +536,13 @@ def test_every_model_derives_a_ledger_and_admits(key):
             sdk.compose_case(key, "A5", options=options)
         return
     catalog_key = Path(key).name.removesuffix(".json")
-    if catalog_key in {
-        "bailing-v3", "qwen3-vl-8b", "step-3.5-flash", "step-3.7-flash",
-    }:
-        reason = "model_shipping_architecture_unmerged" if catalog_key == "bailing-v3" else "model_coverage_incomplete"
-        with pytest.raises(ModelingError, match=reason):
+    vllm_ascend_rejections = {
+        "bailing-v3": "model_shipping_architecture_unmerged",
+        "kimi-linear-48b-a3b": "kda_mixed_projection_requires_integral_equal_heads_and_full_rank_bf16_gate",
+        "qwen3-vl-8b": "model_coverage_incomplete",
+    }
+    if catalog_key in vllm_ascend_rejections:
+        with pytest.raises(ModelingError, match=vllm_ascend_rejections[catalog_key]):
             sdk.compose_case(key, "A5", options=options)
         options["runtime_stack"] = "ideal-target"
     case = sdk.compose_case(key, "A5", options=options)

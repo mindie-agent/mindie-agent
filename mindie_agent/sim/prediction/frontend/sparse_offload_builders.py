@@ -12,20 +12,35 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from mindie_agent.contracts.abi_registry.symbols import CANN_ARCH22_BINARY_SUPPORT
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
+from mindie_agent.sim.ir.op_contracts import OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import MemfabricCallDeclaration
-from mindie_agent.sim.ir.op_execution_contracts import SparseOffloadDeclaration
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    SparseOffloadDeclaration,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    SsaBridgePhase,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import project_json, wire_mapping
-from mindie_agent.sim.schema.operators import OpSpec
 
 from .sparse_offload_memory import (
     IMPLEMENTATION,
@@ -36,68 +51,24 @@ from .sparse_offload_memory import (
 from .sparse_offload_memory import prepare_case as prepare_case
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+    from mindie_agent.sim.schema.model import LayerPlan
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
 
-class _OffloadBuilder(Protocol):
-    @property
-    def model(self) -> ModelSpec: ...
-
-    @property
-    def ops(self) -> list[OpSpec]: ...
-
-    def work(
-        self, name: str, deps: tuple[str, ...], shape: tuple[int, ...], *,
-        read: float, write: float, family: str, dtype: str,
-        vector: float = 0,
-    ) -> str: ...
-
 
 DEVICE_SLOT_INDEX_BYTES = 4
-
-
-
-
 OFFLOAD_DIRECTION_COUNT = 2
-
-
 HOST_SLOT_INDEX_BYTES = 4
-
-
 KV_COPY_MIN_ENTRIES = 64
-
 _OFFLOAD_SPARSE_COPY = "OffloadSparseCopyOps"
 _OFFLOAD_KV_EXCHANGE = "OffloadKvExchangeOps"
 _OFFLOAD_ENTRY_GATHER = "OffloadEntryGatherOps"
-
-
 LIMIT_SCAN_OPS_PER_ENTRY = 6
-
-
 OFFLOAD_ADDRESS_PAIR_BYTES = 8
-
-
 OFFLOAD_COLD_FIRST_DECODE = -2
-
-
 OFFLOAD_INACTIVE_REQUEST = -3
-
-
-
-
 OFFLOAD_STEADY_LONG_DECODE = -1
-
-
 TOPK_INDEX_BYTES = 4
-
-
-
-
-
-
-
-
 
 
 def _kv_row_bytes(budget: SparseOffloadConfig, layer: int) -> int:
@@ -110,12 +81,17 @@ def _kv_row_bytes(budget: SparseOffloadConfig, layer: int) -> int:
     return budget.integer("kv_row_bytes")
 
 
-def _bind_transfer(
-    op: OpSpec, *, recipe: str, kernel: str, direction: Literal["d2h", "h2d"],
+def _logical_role(phase: SsaBridgePhase) -> LogicalRole:
+    return "draft" if phase == "draft_prefill" else "denoise" if phase == "denoise_step" else phase
+
+
+def _bind_transfer_logical(
+    node: LogicalOpNode, *, kernel: str, direction: Literal["d2h", "h2d"],
     entries: int, payload_bytes: float, budget: SparseOffloadConfig,
     pages: Slot[int] = EMPTY_SLOT, page_size: Slot[int] = EMPTY_SLOT, rows: Slot[int] = EMPTY_SLOT,
-) -> OpSpec:
-    execution = op.execution
+    stream: str = "",
+) -> LogicalOpNode:
+    execution = node.execution
     alpha_key = f"{direction}_alpha_us"
     call = MemfabricCallDeclaration(
         direction=Slot.of(direction), entries=Slot.of(entries), rows=rows,
@@ -124,39 +100,49 @@ def _bind_transfer(
         channel_alpha_us=Slot.of(budget.number(alpha_key)) if budget.entry(alpha_key).present else EMPTY_SLOT,
     )
     return replace(
-        op, recipe=recipe, hbm_bytes=payload_bytes, source_boundary="kernel",
+        node, source_boundary="kernel", stream=stream if stream else node.stream,
         execution=replace(
             execution,
-            lowering=replace(execution.lowering, kernel=Slot.of(SymbolName(kernel)),
-                             implementation=Slot.of(IMPLEMENTATION)),
+            lowering=replace(
+                execution.lowering, kernel=Slot.of(SymbolName(kernel)),
+                implementation=Slot.of(IMPLEMENTATION),
+            ),
             memory=replace(execution.memory, memfabric_call=Slot.of(call)),
         ),
     )
 
 
-def lower_prefill_offload(
-    b: _OffloadBuilder, *, plan: LayerPlan, views: tuple[RequestView, ...],
-    store_id: str, budget: SparseOffloadConfig,
-) -> str:
-    """Emit side-stream MemFabric 2-AIV kv_exchange_copy for layerwise prefill offload."""
+def lower_prefill_offload_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    kv_dtype: str, plan: LayerPlan, views: tuple[RequestView, ...], store_id: str,
+    budget: SparseOffloadConfig,
+) -> tuple[tuple[LogicalOpNode, ...], str]:
+    """Emit side-stream MemFabric 2-AIV kv_exchange_copy as a pure SSA ``LogicalOpNode``."""
     opts = budget.record("options")
     if not opts.flag("layerwise_kv_offload") or plan.index not in budget.shape("offload_layers"):
-        return store_id
+        return (), store_id
     valid_tokens = sum(v.q_len for v in views)
     page_size = budget.integer("block_size")
     pages = max(1, (valid_tokens + page_size - 1) // page_size)
     layer_kv_row_bytes = _kv_row_bytes(budget, plan.index)
     payload_bytes = float(valid_tokens * layer_kv_row_bytes)
-    op_id = b.work(
-        "memfabric_kv_exchange_d2h", (store_id,), (pages, page_size, plan.cache_row_elements),
-        read=payload_bytes, write=payload_bytes, family="kv_offload_exchange", dtype=b.model.kv_dtype,
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    b.ops[-1] = replace(_bind_transfer(
-        b.ops[-1], recipe="memfabric_kv_exchange", kernel=_OFFLOAD_KV_EXCHANGE,
-        direction="d2h", entries=pages, payload_bytes=payload_bytes, budget=budget,
-        pages=Slot.of(pages), page_size=Slot.of(page_size), rows=Slot.of(valid_tokens),
-    ), stream="offload")
-    return op_id
+    kv_code = parse_dtype_code(kv_dtype)
+    x_val = ssa.input("x", (pages, page_size, plan.cache_row_elements), kv_code, producer=NodeId(store_id))
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("kv_offload_exchange"), output_dtype=Slot.of(kv_code),
+        extra_deps=(NodeId(store_id),), name="memfabric_kv_exchange_d2h", stream="offload",
+    )
+    (node,) = ssa.emit_logical_nodes()
+    bound = _bind_transfer_logical(
+        replace(node, data_deps=(store_id,), ports=OpPortContract()),
+        kernel=_OFFLOAD_KV_EXCHANGE, direction="d2h", entries=pages, payload_bytes=payload_bytes,
+        budget=budget, pages=Slot.of(pages), page_size=Slot.of(page_size), rows=Slot.of(valid_tokens),
+        stream="offload",
+    )
+    return (bound,), bound.op_id
 
 
 def _resolve_tp_rank(
@@ -325,15 +311,25 @@ def _classify_decode_requests(
     }
 
 
-def _emit_or_fuse_lim(
-    b: _OffloadBuilder,
-    *,
-    topk_id: str,
-    long_reqs: int,
-    short_reqs: int,
-    topk_width: int,
-    fuse_with_indexer: bool,
-) -> str:
+_FLOAT_INDEXER_DTYPES = frozenset({DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32})
+
+
+def _is_quant_indexer_node(node: LogicalOpNode) -> bool:
+    if node_primary_dtype(node) == DTypeCode.INT8:
+        return True
+    if node.quant.query_dtype == Slot.of(DTypeCode.INT8) or node.quant.kv_cache_dtype == Slot.of(DTypeCode.INT8):
+        return True
+    if (node.execution.kernels.present
+            and node.execution.kernels.value.sparse_indexer.present
+            and node.execution.kernels.value.sparse_indexer.value.query_dtype not in _FLOAT_INDEXER_DTYPES):
+        return True
+    nk = node.execution.lowering.native_kind.value.value.lower() if node.execution.lowering.native_kind.present else ""
+    return "quant" in nk
+
+
+def _lim_work_terms(
+    *, long_reqs: int, short_reqs: int, topk_width: int, fuse_with_indexer: bool,
+) -> tuple[float, float, float]:
     lim_read = float(long_reqs * topk_width * (TOPK_INDEX_BYTES + DEVICE_SLOT_INDEX_BYTES + HOST_SLOT_INDEX_BYTES))
     lim_write = float(
         long_reqs * topk_width * (TOPK_INDEX_BYTES + OFFLOAD_ADDRESS_PAIR_BYTES)
@@ -343,31 +339,45 @@ def _emit_or_fuse_lim(
         long_reqs * topk_width * LIMIT_SCAN_OPS_PER_ENTRY
         + (short_reqs * topk_width if fuse_with_indexer else 0)
     )
+    return lim_read, lim_write, lim_vec
+
+
+def _emit_or_fuse_lim_logical(
+    nodes: Sequence[LogicalOpNode],
+    *,
+    prefix: str,
+    stage: int,
+    layer: int,
+    requests: tuple[str, ...],
+    phase: SsaBridgePhase,
+    topk_id: str,
+    long_reqs: int,
+    short_reqs: int,
+    topk_width: int,
+    fuse_with_indexer: bool,
+    orig_work_hints: tuple[float, float, float] | None = None,
+) -> tuple[LogicalOpNode | None, LogicalOpNode | None, str]:
+    lim_read, lim_write, lim_vec = _lim_work_terms(
+        long_reqs=long_reqs, short_reqs=short_reqs, topk_width=topk_width, fuse_with_indexer=fuse_with_indexer,
+    )
     if fuse_with_indexer:
-        orig_idx = next((idx for idx, op in enumerate(b.ops) if op.op_id == topk_id), None)
-        if orig_idx is not None:
-            orig = b.ops[orig_idx]
+        orig = next((node for node in nodes if node.op_id == topk_id), None)
+        if orig is not None:
             execution = orig.execution
             work = execution.lowering.resource_work.value_or(ResourceWorkTerms())
-            is_quant = orig.dtype == "int8" or any(
-                part.dtype.value == "int8" for part in orig.matrix_flops_typed
-            ) or "quant" in orig.recipe
+            is_quant = _is_quant_indexer_node(orig)
             lim_kernel = ("npu_fused_quant_lightning_indexer_manage" if is_quant
                           else "npu_fused_lightning_indexer_manage")
             active_reqs = long_reqs + short_reqs
-            topk_handoff = min(float(orig.mte3_bytes), float(active_reqs * topk_width * TOPK_INDEX_BYTES))
+            orig_mte2 = orig_work_hints[0] if orig_work_hints is not None else float(work.mte2_aic_bytes + work.mte2_aiv_bytes)
+            orig_mte3 = orig_work_hints[1] if orig_work_hints is not None else float(work.mte3_bytes)
+            orig_vec = orig_work_hints[2] if orig_work_hints is not None else float(work.aiv_ops)
+            topk_handoff = min(orig_mte3, float(active_reqs * topk_width * TOPK_INDEX_BYTES))
             long_handoff = min(topk_handoff, float(long_reqs * topk_width * TOPK_INDEX_BYTES))
             lim_aiv_read = max(0.0, lim_read - long_handoff)
-            fused_mte2 = float(orig.mte2_bytes) + lim_aiv_read
-            fused_mte3 = float(orig.mte3_bytes) - topk_handoff + lim_write
-            fused_hbm = float(orig.hbm_bytes) - topk_handoff + lim_aiv_read + lim_write
-            b.ops[orig_idx] = replace(
+            fused_mte3 = orig_mte3 - topk_handoff + lim_write
+            updated = replace(
                 orig,
-                recipe="fused_lightning_indexer_manage",
-                vector_ops=float(orig.vector_ops) + lim_vec,
-                mte2_bytes=fused_mte2,
-                mte3_bytes=fused_mte3,
-                hbm_bytes=fused_hbm,
                 source_boundary="kernel",
                 execution=replace(
                     execution,
@@ -377,34 +387,44 @@ def _emit_or_fuse_lim(
                     lowering=replace(
                         execution.lowering, kernel=Slot.of(SymbolName(lim_kernel)), implementation=Slot.of(IMPLEMENTATION),
                         resource_work=Slot.of(replace(
-                            work, mte2_aic_bytes=work.mte2_aic_bytes or orig.mte2_bytes,
+                            work, mte2_aic_bytes=work.mte2_aic_bytes or orig_mte2,
                             mte2_aiv_bytes=work.mte2_aiv_bytes + lim_aiv_read,
                             mte3_bytes=fused_mte3, hbm_read_bytes=work.hbm_read_bytes + lim_aiv_read,
                             hbm_write_bytes=max(0.0, work.hbm_write_bytes - topk_handoff) + lim_write,
-                            aiv_ops=orig.vector_ops + lim_vec,
+                            aiv_ops=orig_vec + lim_vec,
                         )),
                     ),
                 ),
             )
-            return topk_id
-    lim_id = b.work(
-        "fused_lightning_indexer_manage", (topk_id,), (max(1, long_reqs + short_reqs), topk_width),
-        vector=lim_vec, read=lim_read, write=lim_write, family="indexer_slot_manage", dtype="int32",
+            return updated, None, topk_id
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    lim = b.ops[-1]
-    b.ops[-1] = replace(
-        lim, source_boundary="kernel",
-        execution=replace(lim.execution, lowering=replace(
-            lim.execution.lowering, kernel=Slot.of(SymbolName("npu_fused_lightning_indexer_manage")),
+    x_val = ssa.input("x", (max(1, long_reqs + short_reqs), topk_width), DTypeCode.INT32, producer=NodeId(topk_id))
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("indexer_slot_manage"), output_dtype=Slot.of(DTypeCode.INT32),
+        extra_deps=(NodeId(topk_id),), name="fused_lightning_indexer_manage",
+    )
+    (lim_node,) = ssa.emit_logical_nodes()
+    lim_node = replace(
+        lim_node, data_deps=(topk_id,), source_boundary="kernel", ports=OpPortContract(),
+        execution=OpExecutionContract(lowering=OpLoweringContract(
+            kernel=Slot.of(SymbolName("npu_fused_lightning_indexer_manage")),
             implementation=Slot.of(IMPLEMENTATION),
         )),
     )
-    return lim_id
+    return None, lim_node, lim_node.op_id
 
 
-def lower_decode_offload(
-    b: _OffloadBuilder,
+def lower_decode_offload_logical(
+    nodes: Sequence[LogicalOpNode],
     *,
+    prefix: str,
+    stage: int,
+    layer: int,
+    requests: tuple[str, ...],
+    phase: SsaBridgePhase,
+    kv_dtype: str,
     plan: LayerPlan,
     views: tuple[RequestView, ...],
     store_id: str,
@@ -416,8 +436,9 @@ def lower_decode_offload(
     slot_ready_by_request: Mapping[str, bool] | None = None,
     slot_residency_by_request: Mapping[str, tuple[int, int]] | None = None,
     fuse_copy_sfa_attention: bool = False,
-) -> tuple[str, str | None, JsonObject]:
-    """[Cohesive-Pipeline] Lower Decode Sparse KV Offload (TP0-only D2H writeback + LIM + H2D miss copy)."""
+    orig_topk_work_hints: tuple[float, float, float] | None = None,
+) -> tuple[tuple[LogicalOpNode, ...], LogicalOpNode | None, str, str | None, JsonObject]:
+    """Emit pure SSA decode Sparse KV Offload nodes (D2H + LIM + H2D) and offload telemetry."""
     opts = budget.record("options")
     valid_tokens = sum(v.q_len for v in views)
     kv_row_bytes = _kv_row_bytes(budget, plan.index)
@@ -430,23 +451,30 @@ def lower_decode_offload(
     tp_rank = _resolve_tp_rank(
         physical_rank, tp, tp_group=tp_group, tp_groups=budget.rows("tp_groups"),
     )
-
-    # 1. New decode tokens D2H writeback to shared MemFabric Host DRAM (TP0 only per DP replica).
+    kv_dt = parse_dtype_code(kv_dtype)
+    emitted: list[LogicalOpNode] = []
     d2h_id = store_id
     d2h_bytes = 0.0
     if tp_rank == 0:
         d2h_bytes = float(valid_tokens * kv_row_bytes)
         d2h_entries = max(1, 2 * valid_tokens)
-        d2h_id = b.work(
-            "memfabric_sparse_copy_d2h", (store_id,), (valid_tokens, plan.cache_row_elements),
-            read=d2h_bytes, write=d2h_bytes, family="kv_offload_d2h", dtype=b.model.kv_dtype,
+        ssa_d2h = LogicalGraphBuilder(
+            prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
         )
-        b.ops[-1] = _bind_transfer(
-            b.ops[-1], recipe="memfabric_sparse_copy_d2h", kernel=_OFFLOAD_SPARSE_COPY, direction="d2h",
-            entries=d2h_entries, payload_bytes=d2h_bytes, budget=budget, rows=Slot.of(valid_tokens),
+        x_val = ssa_d2h.input("x", (valid_tokens, plan.cache_row_elements), kv_dt, producer=NodeId(store_id))
+        ssa_d2h.native_vector(
+            ((PortName("x"), x_val),), family=OpFamilyId("kv_offload_d2h"), output_dtype=Slot.of(kv_dt),
+            extra_deps=(NodeId(store_id),), name="memfabric_sparse_copy_d2h",
         )
+        (d2h_node,) = ssa_d2h.emit_logical_nodes()
+        d2h_node = _bind_transfer_logical(
+            replace(d2h_node, data_deps=(store_id,), ports=OpPortContract()),
+            kernel=_OFFLOAD_SPARSE_COPY, direction="d2h", entries=d2h_entries,
+            payload_bytes=d2h_bytes, budget=budget, rows=Slot.of(valid_tokens),
+        )
+        emitted.append(d2h_node)
+        d2h_id = d2h_node.op_id
 
-    # Pure prefill layerwise offload allocates 0 decode hot-buffer rows: skip decode LIM/H2D.
     has_decode_hot_buffer = budget.integer("topk_buffer_rows") > 0
     topk_width = int(plan.index_topk or topk_buffer_size)
     if has_decode_hot_buffer:
@@ -475,7 +503,6 @@ def lower_decode_offload(
     request_pool_entries = tuple(
         entry if entry is not None else JsonNull.NULL for entry in cls["request_pool_entries"]
     )
-
     is_shared_indexer_layer = (not plan.indexer and not plan.owns_topk and plan.topk_owner_layer_id >= 0)
     is_arch22_copy_sfa = bool(
         has_decode_hot_buffer
@@ -483,8 +510,7 @@ def lower_decode_offload(
         and budget.record("hardware_support").text("copy_sfa_attention") == CANN_ARCH22_BINARY_SUPPORT
     )
     lim_id = topk_id
-
-    # 3. On full Indexer layers, fuse (A2/A3 including all-short identity outputs) or emit (A5 long) LIM.
+    fused_topk_node: LogicalOpNode | None = None
     run_lim = (
         has_decode_hot_buffer
         and topk_id is not None
@@ -493,13 +519,15 @@ def lower_decode_offload(
         and (long_reqs > 0 or (is_arch22_copy_sfa and short_reqs > 0))
     )
     if run_lim and topk_id is not None:
-        lim_id = _emit_or_fuse_lim(
-            b, topk_id=topk_id, long_reqs=long_reqs, short_reqs=short_reqs,
+        fused_topk_node, standalone_lim, lim_id = _emit_or_fuse_lim_logical(
+            nodes, prefix=prefix, stage=stage, layer=layer, requests=requests, phase=phase,
+            topk_id=topk_id, long_reqs=long_reqs, short_reqs=short_reqs,
             topk_width=topk_width, fuse_with_indexer=is_arch22_copy_sfa,
+            orig_work_hints=orig_topk_work_hints,
         )
+        if standalone_lim is not None:
+            emitted.append(standalone_lim)
 
-    # 4. H2D miss / cold-resident fill gather from MemFabric Host DRAM into NPU topk_buffers.
-    #    Use the identical opt-in predicate for standalone-copy suppression and recipe publication.
     miss_h2d_bytes = total_h2d_tokens * kv_row_bytes
     fuse_copy_sfa_now = bool(is_arch22_copy_sfa and fuse_copy_sfa_attention)
     h2d_folded_into_sfa = bool(opts.flag("use_fused_overlap") or fuse_copy_sfa_now)
@@ -507,14 +535,22 @@ def lower_decode_offload(
     if has_decode_hot_buffer and total_h2d_tokens > 0 and not h2d_folded_into_sfa:
         h2d_entries = 2 * total_h2d_tokens
         deps = tuple(dict.fromkeys((dep for dep in (d2h_id, lim_id) if dep), False))
-        h2d_id = b.work(
-            "memfabric_sparse_copy_h2d", deps, (total_h2d_tokens, plan.cache_row_elements),
-            read=miss_h2d_bytes, write=miss_h2d_bytes, family="kv_offload_h2d", dtype=b.model.kv_dtype,
+        ssa_h2d = LogicalGraphBuilder(
+            prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
         )
-        b.ops[-1] = _bind_transfer(
-            b.ops[-1], recipe="memfabric_sparse_copy_h2d", kernel=_OFFLOAD_SPARSE_COPY, direction="h2d",
-            entries=h2d_entries, payload_bytes=miss_h2d_bytes, budget=budget, rows=Slot.of(total_h2d_tokens),
+        x_val = ssa_h2d.input("x", (total_h2d_tokens, plan.cache_row_elements), kv_dt, producer=NodeId(deps[0]) if deps else None)
+        ssa_h2d.native_vector(
+            ((PortName("x"), x_val),), family=OpFamilyId("kv_offload_h2d"), output_dtype=Slot.of(kv_dt),
+            extra_deps=tuple(NodeId(dep) for dep in deps), name="memfabric_sparse_copy_h2d",
         )
+        (h2d_node,) = ssa_h2d.emit_logical_nodes()
+        h2d_node = _bind_transfer_logical(
+            replace(h2d_node, data_deps=deps, ports=OpPortContract()),
+            kernel=_OFFLOAD_SPARSE_COPY, direction="h2d", entries=h2d_entries,
+            payload_bytes=float(miss_h2d_bytes), budget=budget, rows=Slot.of(total_h2d_tokens),
+        )
+        emitted.append(h2d_node)
+        h2d_id = h2d_node.op_id
 
     fused_sfa_recipe = (
         "fused_sparse_attention_overlap"
@@ -542,7 +578,7 @@ def lower_decode_offload(
     }
     if fused_sfa_recipe is None:
         del info["fused_sfa_recipe"]
-    return h2d_id, lim_id, wire_mapping(project_json(info), "sparse_kv_offload_info")
+    return tuple(emitted), fused_topk_node, h2d_id, lim_id, wire_mapping(project_json(info), "sparse_kv_offload_info")
 
 
 _OFFLOAD_CALLS = frozenset({
@@ -556,31 +592,57 @@ _OFFLOAD_TRANSFER_CALLS: Mapping[str, tuple[str, str, Literal["d2h", "h2d"]]] = 
     "memfabric_kv_exchange": ("kv_offload_exchange", _OFFLOAD_KV_EXCHANGE, "d2h"),
     "memfabric_entry_gather": ("kv_offload_h2d", _OFFLOAD_ENTRY_GATHER, "h2d"),
 }
+_FAMILY_TO_OFFLOAD_CALL: Mapping[str, str] = {
+    "kv_offload_d2h": "memfabric_sparse_copy_d2h",
+    "kv_offload_h2d": "memfabric_sparse_copy_h2d",
+    "kv_offload_exchange": "memfabric_kv_exchange",
+    "indexer_slot_manage": "fused_lightning_indexer_manage",
+}
 
 
-def lower_op(op: OpSpec, **options: JsonValue | None) -> OpSpec:
-    """Bind a standalone memory-fabric call to its declared kernel boundary."""
-    recipe = op.recipe if op.recipe in _OFFLOAD_CALLS else op.family
-    if recipe not in _OFFLOAD_CALLS:
-        raise ModelingError(f"unsupported_sparse_kv_offload_recipe:{recipe}")
-    memory = op.execution.memory
+def _resolve_offload_call_logical(node: LogicalOpNode, offload_call: str) -> str:
+    if offload_call in _OFFLOAD_CALLS:
+        return offload_call
+    kern = node.execution.lowering.kernel.value.value if node.execution.lowering.kernel.present else ""
+    if kern == _OFFLOAD_ENTRY_GATHER:
+        return "memfabric_entry_gather"
+    if kern == _OFFLOAD_KV_EXCHANGE:
+        return "memfabric_kv_exchange"
+    if node.semantic_kind in _FAMILY_TO_OFFLOAD_CALL:
+        return _FAMILY_TO_OFFLOAD_CALL[node.semantic_kind]
+    return offload_call or node.semantic_kind
+
+
+def lower_op_logical(
+    node: LogicalOpNode, *, offload_call: str = "", fallback_payload_bytes: float = 0.0,
+    **options: JsonValue | None,
+) -> tuple[LogicalOpNode, str]:
+    """Bind a standalone memory-fabric SSA ``LogicalOpNode`` to its declared kernel boundary."""
+    call_name = _resolve_offload_call_logical(node, offload_call)
+    if call_name not in _OFFLOAD_CALLS:
+        raise ModelingError(f"unsupported_sparse_kv_offload_recipe:{call_name}")
+    memory = node.execution.memory
     declared = memory.memfabric_call.value_or(MemfabricCallDeclaration())
-    rows = op.local_shape[0] if op.local_shape else 1
+    shape = node_primary_shape(node)
+    rows = shape[0] if shape else 1
     resolved = _resolve_options(options)
-    family, lowering = op.family, op.execution.lowering
+    family = node.semantic_kind
+    lowering = node.execution.lowering
     direction = declared.direction
-    if transfer := _OFFLOAD_TRANSFER_CALLS.get(recipe):
-        family, kernel, expected_direction = transfer
+    if transfer := _OFFLOAD_TRANSFER_CALLS.get(call_name):
+        fam_str, kernel, expected_direction = transfer
+        family = op_enums.parse_kernel_family(fam_str)
         if direction.present and direction.value != expected_direction:
-            raise ModelingError(f"sparse_kv_offload_direction_mismatch:{op.op_id}:{direction.value}")
+            raise ModelingError(f"sparse_kv_offload_direction_mismatch:{node.op_id}:{direction.value}")
         direction = Slot.of(expected_direction)
         lowering = replace(lowering, kernel=Slot.of(SymbolName(kernel)), implementation=Slot.of(IMPLEMENTATION))
-    execution = replace(op.execution, memory=replace(
+    node_bytes = float(sum(s.logical_bytes for s in node.logical_outputs)) or fallback_payload_bytes
+    execution = replace(node.execution, memory=replace(
         memory,
         memfabric_call=Slot.of(replace(
             declared,
             direction=direction,
-            payload_bytes=Slot.of(declared.payload_bytes.value_or(float(op.hbm_bytes))),
+            payload_bytes=Slot.of(declared.payload_bytes.value_or(node_bytes)),
             entries=Slot.of(declared.entries.value_or(max(1, rows * OFFLOAD_DIRECTION_COUNT))),
         )),
         sparse_kv_offload=Slot.of(replace(
@@ -589,4 +651,9 @@ def lower_op(op: OpSpec, **options: JsonValue | None) -> OpSpec:
             page_size=Slot.of(resolved["page_size"]),
         )),
     ), lowering=lowering)
-    return replace(op, family=family, recipe=recipe, source_boundary="kernel", execution=execution)
+    return replace(node, semantic_kind=family, source_boundary="kernel", execution=execution), call_name
+
+
+_lower_prefill_offload_logical = lower_prefill_offload_logical
+_lower_decode_offload_logical = lower_decode_offload_logical
+_lower_op_logical = lower_op_logical

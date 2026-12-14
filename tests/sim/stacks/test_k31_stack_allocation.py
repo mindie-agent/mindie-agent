@@ -21,7 +21,6 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts.ir.capability import QualificationContext, ResolvedDeploymentBinding
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.catalog.paired_sfa import minimum_block_size, paired_sfa_group_descriptors
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.domain_types import SealedStackState
@@ -296,9 +295,10 @@ def test_paired_sfa_device_slab_with_explicit_manager_blocks():
         "n_routed_experts": 64, "tp": 4, "ep": 4,
     })
     blocks = 2
-    runtime = replace(case.runtime, metadata=replace_declarations(
-        case.runtime.metadata, {"num_gpu_blocks_override": blocks},
-    ))
+    runtime = replace(
+        case.runtime,
+        execution_overrides=replace(case.runtime.execution_overrides, num_gpu_blocks_override=Slot.of(blocks)),
+    )
     env = CanonicalOriginSpine(replace(case, runtime=runtime)).resolve_environment(StepRequest(
         "decode", admission_mode=_PROBE,
     ))
@@ -340,9 +340,14 @@ def test_recoverssm_reserves_compact_overlay_and_keeps_guard(captures, entry_id)
         "prompt_tokens": 4096, "output_tokens": 24, "graph_capture_mode": "full",
     })
     case = replace(case, runtime=replace(case.runtime, stack_version=revision.value))
-    runtime = replace(case.runtime, recover_ssm=True, metadata=replace_declarations(
-        case.runtime.metadata, {"num_speculative_state_blocks": proposals},
-    ))
+    runtime = replace(
+        case.runtime,
+        recover_ssm=True,
+        speculative_input=replace(
+            case.runtime.speculative_input,
+            num_speculative_state_blocks=Slot.of(proposals),
+        ),
+    )
     block = minimum_block_size(
         case.model, proposals=proposals, runtime=Slot.of(runtime), kernel_block_size=Slot.of(_SFA_PAGE_TOKENS),
     )

@@ -683,6 +683,34 @@ def test_command_policy_performance_under_200us() -> None:
 # 4. target.py Parsing, machines.json, ~/.ssh/config Fallback & mtime Cache
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
+@pytest.mark.parametrize(
+    "raw,code,problem,message",
+    [
+        (None, "no_default_target", "missing_target", "No target or default_alias"),
+        ("unassigned", "target_port_required", "missing_port", "Missing port"),
+        ("dev@192.0.2.90", "target_port_required", "missing_port", "Missing port"),
+    ],
+)
+def test_target_repair_does_not_suggest_an_unverified_endpoint(
+    tmp_path: Path, raw: str | None, code: str, problem: str, message: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("MINDIE_SSH_CONFIG", raising=False)
+    with pytest.raises(RemoteError) as failure:
+        resolve_target(raw, machines_path=tmp_path / "machines")
+    error = failure.value
+    assert error.code == code
+    assert error.message == message
+    assert error.submission_state is SubmissionState.NOT_SENT
+    assert error.input_repair and error.input_repair["field"] == "target"
+    assert error.input_repair["problem"] == problem
+    advice = error.input_repair["suggestion"]
+    assert "host:port" in advice and "local tools" in advice and ":22" not in advice
+    assert str(raw) not in advice
+
+
+@pytest.mark.tier1
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
 def test_target_parsing_machines_json_ssh_config_and_mtime_cache(tmp_path: Path) -> None:
     clear_caches()
@@ -1298,6 +1326,9 @@ def test_container_64_id_ttl_cache_and_mismatch_forbids_silent_retry() -> None:
 
     pool = RpcConnectionPool(connector=_vanished_connector, container_inspector=_pool_inspector)
     try:
+        pinned = pool.pin_stream_target(target, deadline=Deadline.from_timeout(5.0))
+        assert pinned.container_id == cid_a and target.container_id is None
+        assert pool.pin_stream_target(pinned, deadline=Deadline.from_timeout(5.0)) == pinned
         with pytest.raises(ContainerPinnedError) as exc_pin:
             pool.acquire(target, deadline=Deadline.from_timeout(5.0))
         assert exc_pin.value.code == "container_pinned_mismatch"

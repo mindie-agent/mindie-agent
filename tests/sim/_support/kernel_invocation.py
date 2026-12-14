@@ -10,9 +10,9 @@
 
 """Shared builders for native kernel invocations, phase groups and services.
 
-[Role] One definition of the small raw-case / OpSpec / recipe builders that
+[Role] One definition of the small raw-case / LogicalOpNode / recipe builders that
   runtime pipeline, invocation-boundary and service tests share: a one-copy
-  ``OpSpec`` with its declared HBM ``ServiceCurve``, invocation-class
+  ``LogicalOpNode`` with its declared HBM ``ServiceCurve``, invocation-class
   declarations, the four-phase ``device_kernel_group`` fork, the shared-buffer
   phase group with its finite-buffer recipe, and the owner-local source
   program executor.
@@ -35,9 +35,12 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.sim.hub.lowering import seal_die_physics
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.bindings import DTypeCode, canonical_sha256
 from mindie_agent.sim.ir.domain_types import SubmissionScheduleSpec, SymbolName
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_domain_contracts import KernelGroupBuffer, KernelGroupDeclaration
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.physical_plan import (
     PhysicalKernelPlan,
     ReplayScopeSpec,
@@ -49,12 +52,12 @@ from mindie_agent.sim.ir.physical_plan import (
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.operator_replay import OperatorProgramReplay
+from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.mechanism import OperatorPlan, PlannedRecipe, Work
 from mindie_agent.sim.prediction.program import KernelProgram, Stage
 from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.operators import IterationWork, OpSpec
 from mindie_agent.sim.schema.stack import (
     AdmissionDecision,
     evaluate_five_tuple_admission,
@@ -114,21 +117,57 @@ def seal_kernel_probe(
     return replace(plan, execution_envelope=Slot.of(envelope))
 
 
-def op(name, *, flops=0, memory=0, deps=(), stream="main", stage=0):
-    """A neutral prefill OpSpec carrying only FLOPs / HBM bytes / deps."""
-    return OpSpec(name, "test", "prefill", stage, 0, (), (1,), (1,), (1,), (1,),
-                  flops=flops, hbm_bytes=memory, deps=deps, dtype="bf16", stream=stream)
+def op(name, *, flops=0, memory=0, vector_ops=0, deps=(), stream="main", stage=0, implementation=""):
+    """A neutral prefill LogicalOpNode carrying only FLOPs / HBM bytes / deps."""
+    tensor = TensorSpec("x", (1,), DTypeCode.BF16, 2)
+    rw = ResourceWorkTerms(
+        aic_flops=(("bf16", float(flops)),) if flops else (),
+        aiv_ops=float(vector_ops),
+        hbm_read_bytes=float(memory) / 2.0,
+        hbm_write_bytes=float(memory) / 2.0,
+    )
+    lowering = OpLoweringContract(
+        implementation=Slot.of(implementation) if implementation else Slot(),
+        resource_work=Slot.of(rw),
+    )
+    return LogicalOpNode(
+        op_id=name,
+        semantic_kind="elementwise",
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=tuple(deps),
+        control_deps=(),
+        quant_role="elementwise",
+        stage=stage,
+        stream=stream,
+        execution=OpExecutionContract(lowering=lowering),
+    )
 
 
 def copy_op(work=2000, **changes):
-    """One contiguous HBM copy moving ``work`` bytes through recipe ``copy``."""
-    return replace(OpSpec(
-        "copy", "copy", "prefill", 0, 0, ("r",),
-        (work // 2,), (work // 2,), (work // 2,), (work // 2,),
-        hbm_bytes=work, dtype="bf16", layout="contiguous", recipe="copy",
-    ), **changes)
-
-
+    """One contiguous HBM copy moving ``work`` bytes through implementation ``copy``."""
+    tensor = TensorSpec("x", (work // 2,), DTypeCode.BF16, work)
+    node = LogicalOpNode(
+        op_id="copy",
+        semantic_kind="tensor_copy",
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="tensor_copy",
+        requests=("r",),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                implementation=Slot.of("copy"),
+                resource_work=Slot.of(ResourceWorkTerms(hbm_read_bytes=float(work) / 2.0, hbm_write_bytes=float(work) / 2.0)),
+            ),
+        ),
+    )
+    return replace(node, **changes) if changes else node
 
 
 def declare(raw, *, startup=3, minimum=0, match=None):
@@ -142,7 +181,7 @@ def declare(raw, *, startup=3, minimum=0, match=None):
 
 def lower_copy(plan, model, runtime, machine):
     """Graph lowering that emits exactly one 4000-byte copy."""
-    return IterationWork(
+    return LogicalIterationWork(
         (copy_op(4000),), plan, 1, 1, 1, Slot(), "prefill", "invocation_control")
 
 
@@ -151,7 +190,7 @@ def phase(name, *, group="dispatch", entry=False, exit=False, **kwargs):
     operation = op(name, **kwargs)
     execution = operation.execution
     declaration = KernelGroupDeclaration(group, SymbolName("NativeDispatch"), entry, exit)
-    return operation.with_execution(replace(
+    return replace(operation, execution=replace(
         execution, lowering=replace(execution.lowering, kernel_group=Slot.of(declaration)),
     ))
 
@@ -160,12 +199,12 @@ def fork(group="dispatch", dependency=()):
     """Entry (1000 B) -> {count 2000 vec, payload 4000 B} -> exit (1000 vec)."""
     return (
         phase(group + ".entry", group=group, entry=True, memory=1000, deps=dependency),
-        replace(phase(group + ".count", group=group, deps=(group + ".entry",),
-                      stream="count"), vector_ops=2000),
+        phase(group + ".count", group=group, deps=(group + ".entry",),
+              stream="count", vector_ops=2000),
         phase(group + ".payload", group=group, memory=4000,
               deps=(group + ".entry",), stream="payload"),
-        replace(phase(group + ".exit", group=group, exit=True,
-                      deps=(group + ".count", group + ".payload")), vector_ops=1000),
+        phase(group + ".exit", group=group, exit=True,
+              deps=(group + ".count", group + ".payload"), vector_ops=1000),
     )
 
 
@@ -182,7 +221,9 @@ def raw_case(*, startup=0, minimum=0):
 def buffer_recipe(operation, geometry):
     """Vector service that holds a whole UB unit unless the group already owns it."""
     owner = operation.sharding.ep_rank.value_or(0)
-    work = Work(resources={"vector": operation.vector_ops})
+    rw = operation.execution.lowering.resource_work
+    vec_ops = rw.value.total_aiv_ops if rw.present else 0.0
+    work = Work(resources={"vector": vec_ops})
 
     def program(context):
         allocations = (() if BUFFER in context.group_buffers else
@@ -200,15 +241,15 @@ def group(name="group"):
     entry = phase(name + ".entry", group=name, entry=True)
     lowering = entry.execution.lowering
     declaration = replace(lowering.kernel_group.value, buffers=(KernelGroupBuffer(BUFFER, "ub", 1024, (0,)),))
-    entry = entry.with_execution(replace(
+    entry = replace(entry, execution=replace(
         entry.execution, lowering=replace(
             lowering, kernel_group=Slot.of(declaration), invocation_class=Slot.of("group_test"),
         ),
     ))
-    first = replace(phase(name + ".first", group=name, deps=(name + ".entry",),
-                          stream=name + ".first"), vector_ops=1000, recipe="buffered")
-    last = replace(phase(name + ".last", group=name, deps=(name + ".first",),
-                         stream=name + ".last"), vector_ops=2000, recipe="buffered")
+    first = phase(name + ".first", group=name, deps=(name + ".entry",),
+                  stream=name + ".first", vector_ops=1000, implementation="buffered")
+    last = phase(name + ".last", group=name, deps=(name + ".first",),
+                 stream=name + ".last", vector_ops=2000, implementation="buffered")
     return (entry, first, last,
             phase(name + ".exit", group=name, exit=True, deps=(name + ".last",)))
 
@@ -219,9 +260,8 @@ def recipes():
 
 def competitor(owner, *, deps=("late",)):
     """An independent 1000-op vector stream pinned to UB/vector unit ``owner``."""
-    operation = op("competitor", deps=deps, stream="independent")
-    return replace(operation, vector_ops=1000, recipe="buffered",
-                   sharding=replace(operation.sharding, ep_rank=Slot.of(owner)))
+    operation = op("competitor", deps=deps, stream="independent", vector_ops=1000, implementation="buffered")
+    return replace(operation, sharding=replace(operation.sharding, ep_rank=Slot.of(owner)))
 
 
 def source_execute(case, op):
@@ -229,7 +269,7 @@ def source_execute(case, op):
     case = parse_case(case)
     context = CanonicalOriginSpine.replay_context(case)
     execution = OperatorProgramReplay(case, context.cost, bindings=context.bindings)
-    op, recipe = execution.prepare(op, 0)
+    op, recipe = execution.prepare_logical(op, 0)
     context = execution._context(op, 0, None, recipe=recipe)
     engine = execution.engine
     engine.trace = deque(maxlen=12000)

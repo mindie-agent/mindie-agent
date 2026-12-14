@@ -29,12 +29,10 @@ from mindie_agent.sim.ir.feature_plan import (
     KvCacheExecutionPolicy,
     MicrobatchSchedulePolicy,
 )
-from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
+from mindie_agent.sim.ir.total_values import JsonValue
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.json_wire import parse_json
 from mindie_agent.sim.schema.model import RequestSpec
 from mindie_agent.sim.schema.speculative import SpeculativeSpec
 from mindie_agent.sim.schema.workload import RequestView
@@ -220,23 +218,6 @@ class Progress:
         }
 
 
-def _trace(value: JsonValue, request: str, fallback: str) -> tuple[int, ...]:
-    data = parse_json(value) if isinstance(value, str) and value else value
-    if isinstance(data, dict):
-        data = data.get(request, data.get(fallback, []))
-    if not data or data is JsonNull.NULL:
-        return ()
-    if not isinstance(data, list):
-        raise ModelingError("draft_trace_requires_list")
-    return tuple(_draft_int(item) for item in data)
-
-
-def _draft_int(value: JsonValue) -> int:
-    if not isinstance(value, (int, float, str)):
-        raise ModelingError("draft_value_requires_number")
-    return int(value)
-
-
 @dataclass(frozen=True, slots=True)
 class _DraftInputs:
     method: str
@@ -245,38 +226,29 @@ class _DraftInputs:
     proposal: int | None
     speculative: SpeculativeSpec | None
     accepted: float | None
-    accepted_trace: tuple[int, ...]
-    proposal_trace: tuple[int, ...]
-    seed: int
 
     @classmethod
-    def from_software(cls, runtime: Software, request: str) -> _DraftInputs:
-        def field_value(name: str) -> JsonValue:
-            return declared_field(runtime.metadata, name).value_or(JsonNull.NULL)
-
-        method = field_value("spec_method")
-        mode = field_value("draft_mode")
-        width = declared_field(runtime.metadata, "draft_proposal_tokens")
-        raw = field_value("speculative")
-        spec = None
-        if raw and raw is not JsonNull.NULL:
-            decoded = parse_json(raw) if isinstance(raw, str) else raw
-            if not isinstance(decoded, dict):
-                raise ModelingError("draft_speculative_requires_record")
-            spec = SpeculativeSpec.from_mapping(decoded)
-        accepted = field_value("draft_accept_tokens")
-        proposal = width.value if width.present else field_value("num_speculative_tokens")
-        seed = field_value("random_seed")
+    def from_software(cls, runtime: Software) -> _DraftInputs:
+        spec_in = runtime.speculative_input
+        declared_prop = spec_in.declared_proposal_tokens
+        spec: SpeculativeSpec | None = None
+        if spec_in.speculative_spec.present:
+            acc = spec_in.speculative_spec.value
+            spec = SpeculativeSpec(
+                draft_len=acc.draft_len,
+                acceptance=acc.acceptance.value_or(()),
+                acceptance_mode=acc.acceptance_mode,
+                accepted_distribution=acc.accepted_distribution,
+                source=acc.source,
+                label=acc.label,
+            )
         return cls(
-            (str(method or "") if method is not JsonNull.NULL else "").strip().lower(),
-            (str(mode or "") if mode is not JsonNull.NULL else "").strip().lower(),
-            declared_field(runtime.metadata, "single_spine").present,
-            None if proposal is JsonNull.NULL else _draft_int(proposal or 0),
-            spec,
-            float(accepted) if isinstance(accepted, (int, float, str)) else None,
-            _trace(field_value("draft_accept_trace"), request, "accepted"),
-            _trace(field_value("draft_proposal_trace"), request, "proposals"),
-            0 if seed is JsonNull.NULL else _draft_int(seed),
+            method=spec_in.spec_method.strip().lower(),
+            mode=spec_in.draft_mode.strip().lower(),
+            single_spine=runtime.spine_contract.present,
+            proposal=declared_prop.value if declared_prop.present else None,
+            speculative=spec,
+            accepted=spec_in.draft_accept_tokens.value if spec_in.draft_accept_tokens.present else None,
         )
 
 
@@ -341,11 +313,11 @@ class DraftPolicy:
                 survival.append(survival[-1] * probability)
             typed_distribution = tuple(left - right for left, right in pairwise((*survival, 0.0)))
             return cls(typed_mode, count, sum(survival), basis="declared_distribution", distribution=typed_distribution)
-        metadata = _DraftInputs.from_software(runtime, request.request_id)
+        inputs = _DraftInputs.from_software(runtime)
         aux = case.model.auxiliary
         mtp = aux.value.mtp.value if aux.present and aux.value.mtp.present else None
-        spec_method = metadata.method
-        mode = metadata.mode
+        spec_method = inputs.method
+        mode = inputs.mode
         if spec_method == "medusa" or mode == "medusa":
             raise ModelingError("unsupported_speculative_method_on_ascend_v2:medusa")
         if spec_method and not is_supported_speculative_method(spec_method, allow_none=True):
@@ -359,15 +331,15 @@ class DraftPolicy:
             mode = spec_method
         # Composed cases declare the runtime policy independently of the
         # catalog's auxiliary weights. An omitted width there means disabled.
-        default_prop = mtp.proposal_tokens if mtp is not None and not non_neural and not metadata.single_spine else 0
-        proposal = default_prop if metadata.proposal is None else metadata.proposal
+        default_prop = mtp.proposal_tokens if mtp is not None and not non_neural and not inputs.single_spine else 0
+        proposal = default_prop if inputs.proposal is None else inputs.proposal
         acceptance = runtime.mtp_acceptance_for_output(request.output_tokens)
         mean = acceptance.value if acceptance.present else None
         if not mode and mtp is not None and (proposal > 0 or (mean is not None and mean > 1)):
             mode = "mtp"
         basis = "declared_mean_integer_credit"
         distribution: tuple[float, ...] = tuple()
-        spec = metadata.speculative
+        spec = inputs.speculative
         allow_dspark = (
             runtime.dspark.present
             and not non_neural
@@ -385,13 +357,10 @@ class DraftPolicy:
                 mode = "mtp"
             basis = "declared_distribution"
             distribution = spec.acceptance_distribution()
-        accepted = metadata.accepted
+        accepted = inputs.accepted
         if accepted is not None:
             mean, basis = float(accepted) + 1.0, "declared_acceptance"
             distribution = ()
-        trace, proposal_trace = metadata.accepted_trace, metadata.proposal_trace
-        if trace:
-            basis = "declared_trace_then_mean"
         if not mode and mean is not None and mean > 1:
             raise ValueError("draft_structure_required_for_speculative_acceptance")
         if not mode:
@@ -400,15 +369,9 @@ class DraftPolicy:
             return cls(basis="confidence_declined_all_proposals")
         if proposal > 0:
             proposal = validate_fia_speculative_tokens(proposal)
-        if (
-            proposal <= 0
-            or (mean is not None and not 1 <= mean <= proposal + 1)
-            or any(value < 0 or value > proposal for value in trace)
-            or any(value < 0 or value > proposal for value in proposal_trace)
-        ):
+        if proposal <= 0 or (mean is not None and not 1 <= mean <= proposal + 1):
             raise ValueError("draft_acceptance_exceeds_declared_proposals")
-        return cls(mode, proposal, None if mean is None else float(mean), trace, basis, distribution,
-                   metadata.seed, proposal_trace)
+        return cls(mode, proposal, None if mean is None else float(mean), (), basis, distribution, 0, ())
 
     def committed(self, state: Progress, proposal: int) -> int:
         if state.decode_steps < len(self.trace):

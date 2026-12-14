@@ -1,7 +1,7 @@
 {
   "arch_preset": "npu_arch_2201",
   "cann_version": "9.2.1",
-  "envelope_sha256": "97eb479ea56f42deb9100c5c7a4d34da235c7b01bc0943f1cb555cfa63c6b18d",
+  "envelope_sha256": "ca43dc9172126cbba90146129141a6a7cefc21ec42137b7b07bf9aca52cf0196",
   "primitives": {
     "P01_datacopy": {
       "evidence_id": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
@@ -38,7 +38,10 @@
         },
         "hbm_rw_alpha": {
           "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "certified_upper_capacity": 0.0,
+          "observation_id": "C3-ASCENDC-9382/P01_hbm_rw_alpha",
+          "p50": 1.341709,
+          "cv_pct": 1.3729
         },
         "hbm_write_bytes_per_s": {
           "bound_kind": "rate_upper",
@@ -254,13 +257,15 @@
             "status": "calibrated"
           },
           "hbm_rw_alpha": {
-            "admissible_max": 1.0,
-            "cv_pct": 1.3729,
+            "status": "calibrated",
             "nominal_bound": 0.0,
             "observed_p05": 1.305867,
             "observed_p50": 1.341709,
             "observed_p99": 1.366579,
-            "status": "p99_exceeds_nominal_conflict"
+            "admissible_max": 2.0,
+            "capture_uri": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
+            "source_field": "P01.metric_diagnostics.hbm_rw_alpha",
+            "cv_pct": 1.3729
           },
           "hbm_write_bytes_per_s": {
             "cv_pct": 0.6978,
@@ -706,8 +711,16 @@
           "certified_upper_capacity": 0.0
         },
         "atomic_rmw_bytes_per_s": {
-          "bound_kind": "rate_upper",
-          "certified_upper_capacity": 1600000000000.0
+          "p05": 350509828000.0,
+          "p50": 355063961000.0,
+          "p95": 359105281000.0,
+          "p99": 360783301000.0,
+          "trimmed_mean": 354776454000.0,
+          "n_samples": 24,
+          "cv_pct": 0.825,
+          "trimmed_cv_pct": 0.544,
+          "certified_upper_capacity": 1600000000000.0,
+          "bound_kind": "rate_upper"
         },
         "mte3_store_bytes_per_s_per_aiv": {
           "bound_kind": "rate_upper",
@@ -723,7 +736,9 @@
         },
         "setup_ns": {
           "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "certified_upper_capacity": 0.0,
+          "observation_id": "C3-A3-9362/P04_setup_ns",
+          "p50": 132.229814
         }
       },
       "modes": {},
@@ -754,8 +769,11 @@
             "status": "unmeasured"
           },
           "atomic_rmw_bytes_per_s": {
+            "status": "calibrated",
             "nominal_bound": 1600000000000.0,
-            "status": "unmeasured"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/75ce33b98e107be7f52b49444ab886b8ec663e98e5702da96ff03a4638efe900",
+            "source_field": "P04_mte3_store.atomic_rmw_cold_256m_gbps",
+            "cv_pct": 0.825
           },
           "mte3_store_bytes_per_s_per_aiv": {
             "cv_pct": 2.0151,
@@ -763,10 +781,55 @@
             "status": "calibrated"
           },
           "setup_ns": {
+            "status": "calibrated",
             "nominal_bound": 0.0,
-            "status": "unmeasured"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/98228d000bed1e60a6dc843a3601e5298c6ed00132b68dc510d2a0f2f2c6b328",
+            "source_field": "MB-A3-05v2_mte3_atomic_setup.mte3_setup_sweep.points",
+            "source_points": {
+              "1024": {
+                "p50_ns": 194250.003,
+                "cv_pct": 2.705
+              },
+              "4096": {
+                "p50_ns": 600459.993,
+                "cv_pct": 2.006
+              }
+            }
           }
-        }
+        },
+        "atomic_rmw_warm_l2_bytes_per_s": 529061980000.0,
+        "atomic_rmw_warm_l2_evidence": {
+          "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/75ce33b98e107be7f52b49444ab886b8ec663e98e5702da96ff03a4638efe900",
+          "source_field": "P04_mte3_store.atomic_rmw_warm_l2_64m_gbps",
+          "cv_pct": 1.644
+        },
+        "atomic_rmw_accounting": "logical_payload_bytes",
+        "atomic_contention_ns_per_core_1kib": 50.493899,
+        "atomic_contention_evidence": {
+          "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/75ce33b98e107be7f52b49444ab886b8ec663e98e5702da96ff03a4638efe900",
+          "source_field": "P04_mte3_store.atomic_contention_k1_to_40",
+          "source_points": {
+            "8": {
+              "p50_ns": 468.45703,
+              "cv_pct": 2.991
+            },
+            "16": {
+              "p50_ns": 870.136719,
+              "cv_pct": 2.218
+            },
+            "32": {
+              "p50_ns": 1701.718778,
+              "cv_pct": 2.635
+            },
+            "40": {
+              "p50_ns": 2072.42195,
+              "cv_pct": 1.629
+            }
+          },
+          "r2": 0.999638
+        },
+        "supplemental_source_sku": "Ascend910_9362",
+        "supplemental_transfer": "Arch22 common controller and host topology"
       },
       "status": "calibrated",
       "units": {
@@ -778,20 +841,23 @@
       "evidence_id": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
       "metrics": {
         "l2_die_bytes_per_s": {
-          "bound_kind": "rate_upper",
+          "p05": 5229960781880.892,
+          "p50": 5233534469824.95,
+          "p95": 5240800197885.5625,
+          "p99": 5240800197885.5625,
+          "trimmed_mean": 5233846690403.652,
+          "n_samples": 12,
+          "cv_pct": 0.0673,
+          "trimmed_cv_pct": 0.0529,
           "certified_upper_capacity": 11059200000000.0,
-          "cv_pct": 0.4329,
-          "n_samples": 24,
-          "p05": 1926024978205.7327,
-          "p50": 1942035331715.72,
-          "p95": 1946696668811.1067,
-          "p99": 1946764412684.7368,
-          "trimmed_cv_pct": 0.368,
-          "trimmed_mean": 1938668603626.9563
+          "bound_kind": "rate_upper"
         },
         "l2_effective_fraction": {
           "bound_kind": "rate_upper",
-          "certified_upper_capacity": 1.0
+          "certified_upper_capacity": 1.0,
+          "observation_id": "C3-ASCENDC-9382/P05_l2_effective_fraction",
+          "p50": 1.0,
+          "cv_pct": 2.0444
         }
       },
       "modes": {},
@@ -878,17 +944,23 @@
         ],
         "metric_diagnostics": {
           "l2_die_bytes_per_s": {
-            "cv_pct": 0.4329,
+            "status": "calibrated",
             "nominal_bound": 11059200000000.0,
-            "status": "calibrated"
+            "capture_uri": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
+            "source_field": "P01_datacopy.mte2_aic_hit_bytes_per_s_per_core",
+            "active_aic": 24,
+            "aggregation": "die_saturated_warm_read",
+            "cv_pct": 0.0673
           },
           "l2_effective_fraction": {
-            "cv_pct": 2.0444,
+            "status": "calibrated",
             "nominal_bound": 1.0,
             "observed_p05": 1.005559,
             "observed_p50": 1.040641,
             "observed_p99": 1.074737,
-            "status": "p99_exceeds_nominal_conflict"
+            "capture_uri": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
+            "source_field": "P05.metric_diagnostics.l2_effective_fraction",
+            "cv_pct": 2.0444
           }
         },
         "ws_sweep_bytes_per_s": {
@@ -907,7 +979,8 @@
           "64MiB": 1666369449343.71,
           "8MiB": 633820024479.74,
           "96MiB": 1808214505273.06
-        }
+        },
+        "raw_observed_knee_ratio": 1.040641
       },
       "status": "calibrated",
       "units": {
@@ -1024,15 +1097,24 @@
         "int4": {
           "cube_k": 64,
           "cube_only_rate": {
-            "bound_kind": "rate_upper",
-            "certified_upper_capacity": 58982400000000.0
+            "p05": 54491755636363.63,
+            "p50": 55547350909090.91,
+            "p95": 56315130545454.54,
+            "p99": 56577299999999.99,
+            "trimmed_mean": 55612892727272.72,
+            "n_samples": 24,
+            "cv_pct": 3.536,
+            "trimmed_cv_pct": 1.082,
+            "certified_upper_capacity": 58982400000000.0,
+            "bound_kind": "rate_upper"
           },
           "k_0": 64,
           "m_iss": 16,
-          "status": "unmeasured",
+          "status": "calibrated",
           "tile_k": 64,
           "tile_m": 16,
-          "tile_n": 16
+          "tile_n": 16,
+          "evidence_id": "capture://a3-9362-ep/camp-202612-cann930/3800a80e6f6cb383913e242b0be8d53b3810245a3ca6c996ccdf0ef6dd1f8ccd"
         },
         "int8": {
           "cube_k": 32,
@@ -1067,13 +1149,14 @@
           }
         },
         "mode_coverage": {
-          "calibrated_count": 5,
+          "calibrated_count": 6,
           "calibrated_modes": [
             "bf16",
             "fp16",
             "fp32",
             "hf32",
-            "int8"
+            "int8",
+            "int4"
           ],
           "conflict_modes": [],
           "mode_diagnostics": {
@@ -1099,7 +1182,13 @@
             },
             "int4": {
               "nominal_bound": 58982400000000.0,
-              "status": "unmeasured"
+              "status": "calibrated",
+              "cv_pct": 3.536,
+              "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/3800a80e6f6cb383913e242b0be8d53b3810245a3ca6c996ccdf0ef6dd1f8ccd",
+              "source_field": "F3_P06_int4_l0.int4_l0_blocks=20",
+              "source_sku": "Ascend910_9362",
+              "source_clock_mhz": 1650,
+              "target_clock_mhz": 1800
             },
             "int8": {
               "cv_pct": 0.0232,
@@ -1108,9 +1197,7 @@
             }
           },
           "supported_count": 6,
-          "unmeasured_modes": [
-            "int4"
-          ],
+          "unmeasured_modes": [],
           "unsupported_modes": [
             "fp8_e4m3",
             "fp8_e5m2",
@@ -1740,7 +1827,107 @@
         "queue_depth": 64,
         "queue_scope": "die",
         "unmeasured_reason": "requires_ascendc_microkernel",
-        "execution_mode_scoped": true
+        "execution_mode_scoped": true,
+        "npugraph_slope_evidence": {
+          "aclgraph_replay_issue_ns": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/98228d000bed1e60a6dc843a3601e5298c6ed00132b68dc510d2a0f2f2c6b328",
+            "source_field": "MB-A3-03v2_stars_aclgraph.npugraph.tiny_aiv_1core.points",
+            "source_points": {
+              "384": {
+                "p50_ns": 229560.003,
+                "cv_pct": 4.199
+              },
+              "768": {
+                "p50_ns": 440099.999,
+                "cv_pct": 2.508
+              }
+            }
+          },
+          "min_kernel_floor_aiv_ns": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/98228d000bed1e60a6dc843a3601e5298c6ed00132b68dc510d2a0f2f2c6b328",
+            "source_field": "MB-A3-03v2_stars_aclgraph.npugraph.tiny_aclnn_add_aiv.points",
+            "source_points": {
+              "192": {
+                "p50_ns": 169420.004,
+                "cv_pct": 3.411
+              },
+              "384": {
+                "p50_ns": 325010.002,
+                "cv_pct": 4.616
+              },
+              "768": {
+                "p50_ns": 637409.985,
+                "cv_pct": 2.362
+              }
+            },
+            "r2": 0.999999
+          },
+          "min_kernel_floor_aic_ns": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/98228d000bed1e60a6dc843a3601e5298c6ed00132b68dc510d2a0f2f2c6b328",
+            "source_field": "MB-A3-03v2_stars_aclgraph.npugraph.tiny_aclnn_matmul_aic.points",
+            "source_points": {
+              "192": {
+                "p50_ns": 225610.003,
+                "cv_pct": 1.439
+              },
+              "384": {
+                "p50_ns": 429710.001,
+                "cv_pct": 1.704
+              },
+              "768": {
+                "p50_ns": 839790.016,
+                "cv_pct": 2.239
+              }
+            },
+            "r2": 0.999999
+          },
+          "min_kernel_floor_mix_ns": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/98228d000bed1e60a6dc843a3601e5298c6ed00132b68dc510d2a0f2f2c6b328",
+            "source_field": "MB-A3-03v2_stars_aclgraph.npugraph.tiny_triton_mix_dot.points",
+            "source_points": {
+              "192": {
+                "p50_ns": 265169.993,
+                "cv_pct": 2.431
+              },
+              "384": {
+                "p50_ns": 519699.991,
+                "cv_pct": 0.769
+              },
+              "768": {
+                "p50_ns": 1027509.987,
+                "cv_pct": 0.696
+              }
+            },
+            "r2": 1.0
+          },
+          "min_kernel_floor_allcore_ns": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/98228d000bed1e60a6dc843a3601e5298c6ed00132b68dc510d2a0f2f2c6b328",
+            "source_field": "MB-A3-03v2_stars_aclgraph.npugraph.tiny_aiv_40core.points",
+            "source_points": {
+              "192": {
+                "p50_ns": 434059.992,
+                "cv_pct": 2.773
+              },
+              "384": {
+                "p50_ns": 856560.022,
+                "cv_pct": 1.329
+              },
+              "768": {
+                "p50_ns": 1703030.05,
+                "cv_pct": 0.783
+              }
+            },
+            "r2": 1.0
+          }
+        },
+        "aclgraph_replay_issue_ns": 548.28124,
+        "min_kernel_floor_aiv_ns": 812.633894,
+        "min_kernel_floor_aic_ns": 1066.517882,
+        "min_kernel_floor_mix_ns": 1323.351924,
+        "min_kernel_floor_allcore_ns": 2203.255305,
+        "allcore_probe_aiv_count": 40,
+        "supplemental_source_sku": "Ascend910_9362",
+        "supplemental_transfer": "Arch22 common controller and host topology"
       },
       "status": "unmeasured",
       "units": {
@@ -1751,8 +1938,16 @@
       "evidence_id": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
       "metrics": {
         "set_limit_ns": {
-          "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "p05": 936.395,
+          "p50": 983.6,
+          "p95": 1066.1775,
+          "p99": 1077.703,
+          "trimmed_mean": 985.266875,
+          "n_samples": 100,
+          "cv_pct": 4.046,
+          "trimmed_cv_pct": 2.959,
+          "certified_upper_capacity": 0.0,
+          "bound_kind": "latency_lower"
         },
         "stream_event_ns": {
           "bound_kind": "latency_lower",
@@ -1771,8 +1966,11 @@
       "parameters": {
         "metric_diagnostics": {
           "set_limit_ns": {
+            "status": "calibrated",
             "nominal_bound": 0.0,
-            "status": "unmeasured"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/3800a80e6f6cb383913e242b0be8d53b3810245a3ca6c996ccdf0ef6dd1f8ccd",
+            "source_field": "F1_P16_reslimit.aclrtSetStreamResLimit_batched200_ns",
+            "cv_pct": 4.046
           },
           "stream_event_ns": {
             "cv_pct": 4.0007,
@@ -1783,7 +1981,9 @@
         "modes": [
           "disjoint",
           "shared_cap"
-        ]
+        ],
+        "supplemental_source_sku": "Ascend910_9362",
+        "supplemental_transfer": "Arch22 common controller and host topology"
       },
       "status": "calibrated",
       "units": {
@@ -1791,11 +1991,13 @@
       }
     },
     "P17_aicpu_metadata_launch": {
-      "evidence_id": "",
+      "evidence_id": "capture://a3-9362-ep/camp-202612-cann930/664fe6a85280bc1217cefbf78e0f88434279e8c48112c605ba52947ed9513c24",
       "metrics": {
         "aicpu_base_ns": {
           "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "certified_upper_capacity": 0.0,
+          "observation_id": "C3-A3-9362/P17_aicpu_base_ns",
+          "p50": 33361.37
         },
         "eager_d2h_sync_ns": {
           "bound_kind": "latency_lower",
@@ -1823,8 +2025,29 @@
         "aclgraph_cacheable": true,
         "metric_diagnostics": {
           "aicpu_base_ns": {
+            "status": "calibrated",
             "nominal_bound": 0.0,
-            "status": "unmeasured"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/664fe6a85280bc1217cefbf78e0f88434279e8c48112c605ba52947ed9513c24",
+            "source_field": "F2_P17_static_aicpu.verified_aicpu_graph_slopes.svd_4x4.per_n",
+            "source_points": {
+              "8": {
+                "p50_ns": 272770.002,
+                "cv_pct": 2.81
+              },
+              "16": {
+                "p50_ns": 539150.0,
+                "cv_pct": 3.063
+              },
+              "32": {
+                "p50_ns": 1051620.007,
+                "cv_pct": 2.533
+              },
+              "64": {
+                "p50_ns": 2142079.949,
+                "cv_pct": 2.384
+              }
+            },
+            "r2": 0.999822
           },
           "eager_d2h_sync_ns": {
             "cv_pct": 3.8386,
@@ -1840,10 +2063,11 @@
             "status": "unmeasured"
           }
         },
-        "unmeasured_reason": "requires_aicpu_metadata_select_probe",
-        "provenance": "unmeasured_bound"
+        "provenance": "profiler_verified_npugraph_ai_cpu",
+        "supplemental_source_sku": "Ascend910_9362",
+        "supplemental_transfer": "Arch22 common controller and host topology"
       },
-      "status": "unmeasured",
+      "status": "calibrated",
       "units": {
         "latency": "ns"
       }
@@ -2015,8 +2239,23 @@
             }
           },
           "driver_version": "26.2.rc1",
-          "evidence_id": "capture://a3-9382-ep/wave2-hccs/88878c00364c6fb861bf7e98aa1a565f377b94e25adf6984acad51e4ba1724b6",
-          "status": "unmeasured"
+          "evidence_id": "capture://a3-9362-ep/camp-202612-cann930/caf7884865f53368d41ff41acbfe29202784e66b0a45e78f09967069f9418c9c",
+          "status": "calibrated",
+          "metrics": {
+            "link_bytes_per_s": {
+              "p05": 96151200000.0,
+              "p50": 97193300000.0,
+              "p95": 98279600000.0,
+              "p99": 98307700000.0,
+              "trimmed_mean": 97235200000.0,
+              "n_samples": 16,
+              "cv_pct": 0.754,
+              "trimmed_cv_pct": 0.539,
+              "certified_upper_capacity": 196000000000.0,
+              "bound_kind": "rate_upper"
+            }
+          },
+          "payload_curves_evidence_id": "capture://a3-9382-ep/wave2-hccs/88878c00364c6fb861bf7e98aa1a565f377b94e25adf6984acad51e4ba1724b6"
         },
         "d2d_intra_package": {
           "evidence_id": "capture://a3-9382-ep/camp-202611-l0/b0bdcd4dcae6eeeb05aa86a1a2195f88b2472bdb785551b5b36fc0f669f859c7",
@@ -2055,7 +2294,278 @@
       },
       "parameters": {
         "bandwidth_definition": "two_rank_allreduce_busbw_equals_algbw",
-        "curves_by_topology": {},
+        "curves_by_topology": {
+          "SDMA": {
+            "d2d_intra_package": {
+              "2": {
+                "allreduce": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 102318100000.0,
+                    "cv_pct": 2.082,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "bus_128m_bytes_per_s": {
+                    "p50": 106808800000.0,
+                    "cv_pct": 0.872,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "npugraph_startup_ns": {
+                    "p50": 80940.6,
+                    "cv_pct": 1.948,
+                    "cv_basis": "event_time",
+                    "source": "graph_k32"
+                  }
+                },
+                "allgather": {
+                  "bus_128m_bytes_per_s": {
+                    "p50": 111502500000.0,
+                    "cv_pct": 3.274,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "npugraph_startup_ns": {
+                    "p50": 49142.5,
+                    "cv_pct": 2.962,
+                    "cv_basis": "event_time",
+                    "source": "graph_k32"
+                  }
+                },
+                "reduce_scatter": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 92008800000.0,
+                    "cv_pct": 1.694,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "bus_128m_bytes_per_s": {
+                    "p50": 97350600000.0,
+                    "cv_pct": 0.739,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "npugraph_startup_ns": {
+                    "p50": 51861.2,
+                    "cv_pct": 3.478,
+                    "cv_basis": "event_time",
+                    "source": "graph_k32"
+                  }
+                },
+                "alltoall": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 102830100000.0,
+                    "cv_pct": 2.57,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "bus_128m_bytes_per_s": {
+                    "p50": 107036100000.0,
+                    "cv_pct": 3.069,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "npugraph_startup_ns": {
+                    "p50": 53735.3,
+                    "cv_pct": 3.957,
+                    "cv_basis": "event_time",
+                    "source": "graph_k32"
+                  }
+                }
+              }
+            },
+            "d2d_intra_node": {
+              "2": {
+                "allreduce": {
+                  "bus_128m_bytes_per_s": {
+                    "p50": 97193300000.0,
+                    "cv_pct": 0.754,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "npugraph_startup_ns": {
+                    "p50": 83014.1,
+                    "cv_pct": 3.369,
+                    "cv_basis": "event_time",
+                    "source": "graph_k32"
+                  }
+                },
+                "allgather": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 93495800000.0,
+                    "cv_pct": 1.956,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                },
+                "reduce_scatter": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 82128000000.0,
+                    "cv_pct": 4.56,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "bus_128m_bytes_per_s": {
+                    "p50": 89023600000.0,
+                    "cv_pct": 1.166,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                },
+                "alltoall": {
+                  "bus_128m_bytes_per_s": {
+                    "p50": 98029300000.0,
+                    "cv_pct": 0.722,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                }
+              },
+              "4": {
+                "allreduce": {
+                  "bus_128m_bytes_per_s": {
+                    "p50": 117383900000.0,
+                    "cv_pct": 2.757,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                },
+                "allgather": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 114947200000.0,
+                    "cv_pct": 4.927,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "bus_128m_bytes_per_s": {
+                    "p50": 121552700000.0,
+                    "cv_pct": 2.563,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                },
+                "reduce_scatter": {
+                  "bus_128m_bytes_per_s": {
+                    "p50": 112577300000.0,
+                    "cv_pct": 0.986,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                }
+              },
+              "8": {
+                "allreduce": {
+                  "bus_64m_bytes_per_s": {
+                    "p50": 152865900000.0,
+                    "cv_pct": 2.664,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  },
+                  "unblocked_bus_128m_bytes_per_s": {
+                    "p50": 143894400000.0,
+                    "cv_pct": 4.727,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "eager"
+                  }
+                }
+              },
+              "16": {
+                "allreduce": {
+                  "bus_128m_bytes_per_s": {
+                    "p50": 166703300000.0,
+                    "cv_pct": 3.885,
+                    "cv_basis": "bus_bandwidth",
+                    "source": "sdma"
+                  }
+                }
+              }
+            }
+          },
+          "AIV": {
+            "d2d_intra_package": {
+              "2": {
+                "allreduce": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 112632000000.0,
+                    "cv_pct": 0.95,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                },
+                "allgather": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 123412000000.0,
+                    "cv_pct": 1.246,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                },
+                "reduce_scatter": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 106966000000.0,
+                    "cv_pct": 1.585,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                },
+                "alltoall": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 121916000000.0,
+                    "cv_pct": 0.828,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                }
+              }
+            },
+            "d2d_intra_node": {
+              "2": {
+                "allreduce": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 96772000000.0,
+                    "cv_pct": 0.289,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                },
+                "reduce_scatter": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 91939000000.0,
+                    "cv_pct": 0.535,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                },
+                "alltoall": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 103609000000.0,
+                    "cv_pct": 0.139,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                }
+              },
+              "4": {
+                "allreduce": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 122744000000.0,
+                    "cv_pct": 1.028,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                },
+                "reduce_scatter": {
+                  "batched_bus_128m_bytes_per_s": {
+                    "p50": 118135000000.0,
+                    "cv_pct": 1.388,
+                    "cv_basis": "event_time",
+                    "source": "aiv"
+                  }
+                }
+              }
+            }
+          }
+        },
         "group_max": 2,
         "group_min": 2,
         "measured_collective": "all_reduce",
@@ -2082,7 +2592,29 @@
         },
         "payload_bytes_per_frame": 1024,
         "short_final_frame_policy": "exact_plus_header",
-        "wire_bytes_per_frame": 1024
+        "wire_bytes_per_frame": 1024,
+        "supplemental_source_sku": "Ascend910_9362",
+        "supplemental_transfer": "Arch22 common controller and host topology",
+        "curve_evidence": {
+          "sdma": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/caf7884865f53368d41ff41acbfe29202784e66b0a45e78f09967069f9418c9c",
+            "source_field": "tiers"
+          },
+          "aiv": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/0c3e42a743622923a11dc774a9d793e476cecafffad755dc246072a56402ddf9",
+            "source_field": "tiers"
+          },
+          "graph_k32": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/61833e4532b9874221de45eb4819ae28862924863714999da2fa6b4ba9a3c911",
+            "source_field": "graph_startup_k32"
+          },
+          "eager": {
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/61833e4532b9874221de45eb4819ae28862924863714999da2fa6b4ba9a3c911",
+            "source_field": "bw"
+          }
+        },
+        "npugraph_batch_size": 32,
+        "npugraph_payload_bytes": 4096
       },
       "status": "calibrated",
       "units": {
@@ -2209,12 +2741,28 @@
           "p50": 62250000000
         },
         "host_rc_d2h_bytes_per_s": {
-          "bound_kind": "rate_upper",
-          "certified_upper_capacity": 160000000000.0
+          "p05": 158778508000.0,
+          "p50": 158969220000.0,
+          "p95": 159178782000.0,
+          "p99": 159192143000.0,
+          "trimmed_mean": 158950031000.0,
+          "n_samples": 12,
+          "cv_pct": 0.087,
+          "trimmed_cv_pct": 0.069,
+          "certified_upper_capacity": 160000000000.0,
+          "bound_kind": "rate_upper"
         },
         "host_rc_h2d_bytes_per_s": {
-          "bound_kind": "rate_upper",
-          "certified_upper_capacity": 238800000000.0
+          "p05": 229032289000.0,
+          "p50": 229374850000.0,
+          "p95": 231378107000.0,
+          "p99": 231468894000.0,
+          "trimmed_mean": 229576061000.0,
+          "n_samples": 12,
+          "cv_pct": 0.36,
+          "trimmed_cv_pct": 0.278,
+          "certified_upper_capacity": 238800000000.0,
+          "bound_kind": "rate_upper"
         },
         "pageable_d2h_startup_ns": {
           "bound_kind": "latency_lower",
@@ -2229,40 +2777,46 @@
           "trimmed_mean": 49339.030645
         },
         "pageable_dma_startup_ns": {
-          "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "p05": 121020.5,
+          "p50": 127115.0,
+          "p95": 136324.0,
+          "p99": 142814.7,
+          "trimmed_mean": 127141.375,
+          "n_samples": 100,
+          "cv_pct": 3.555,
+          "trimmed_cv_pct": 1.423,
+          "certified_upper_capacity": 0.0,
+          "bound_kind": "latency_lower"
         },
         "pageable_h2d_startup_ns": {
-          "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "p05": 121020.5,
+          "p50": 127115.0,
+          "p95": 136324.0,
+          "p99": 142814.7,
+          "trimmed_mean": 127141.375,
+          "n_samples": 100,
+          "cv_pct": 3.555,
+          "trimmed_cv_pct": 1.423,
+          "certified_upper_capacity": 0.0,
+          "bound_kind": "latency_lower"
         },
         "pinned_d2h_startup_ns": {
           "bound_kind": "latency_lower",
           "certified_upper_capacity": 0.0,
-          "cv_pct": 3.3912,
-          "n_samples": 24,
-          "p05": 34003.027628,
-          "p50": 35657.648782,
-          "p95": 37758.002312,
-          "p99": 37955.350566,
-          "trimmed_cv_pct": 2.4889,
-          "trimmed_mean": 35699.069603
+          "observation_id": "C3-A3-9362/P20_pinned_d2h_startup_ns",
+          "p50": 2843.651491
         },
         "pinned_dma_startup_ns": {
           "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "certified_upper_capacity": 0.0,
+          "observation_id": "C3-A3-9362/P20_pinned_d2h_startup_ns",
+          "p50": 2843.651491
         },
         "pinned_h2d_startup_ns": {
           "bound_kind": "latency_lower",
           "certified_upper_capacity": 0.0,
-          "cv_pct": 3.5458,
-          "n_samples": 24,
-          "p05": 33294.35108,
-          "p50": 33836.57446,
-          "p95": 37191.60636,
-          "p99": 37423.797539,
-          "trimmed_cv_pct": 2.2303,
-          "trimmed_mean": 34032.295504
+          "observation_id": "C3-A3-9362/P20_pinned_h2d_startup_ns",
+          "p50": 2683.953829
         }
       },
       "modes": {
@@ -2303,12 +2857,18 @@
             "status": "calibrated"
           },
           "host_rc_d2h_bytes_per_s": {
+            "status": "calibrated",
             "nominal_bound": 160000000000.0,
-            "status": "unmeasured"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/b46ec1120c78088700af93a050e7c352b20d52106f2dfb407c0bc3ad17e5b633",
+            "source_field": "F4_P20_startups_and_rc.root_complex.d2h.all_16_dies.aggregate_gbps",
+            "cv_pct": 0.087
           },
           "host_rc_h2d_bytes_per_s": {
+            "status": "calibrated",
             "nominal_bound": 238800000000.0,
-            "status": "unmeasured"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/b46ec1120c78088700af93a050e7c352b20d52106f2dfb407c0bc3ad17e5b633",
+            "source_field": "F4_P20_startups_and_rc.root_complex.h2d.all_16_dies.aggregate_gbps",
+            "cv_pct": 0.36
           },
           "pageable_d2h_startup_ns": {
             "cv_pct": 2.1435,
@@ -2316,32 +2876,115 @@
             "status": "calibrated"
           },
           "pageable_dma_startup_ns": {
-            "nominal_bound": 0.0,
-            "status": "unmeasured"
+            "status": "calibrated",
+            "alias_of": "pageable_h2d_startup_ns",
+            "selection": "max_directional_startup"
           },
           "pageable_h2d_startup_ns": {
-            "cv_pct": 5.6215,
+            "status": "calibrated",
             "nominal_bound": 0.0,
-            "observed_p50": 46838.263825,
-            "observed_p99": 56976.470118,
-            "status": "high_cv_unsealed"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/75ce33b98e107be7f52b49444ab886b8ec663e98e5702da96ff03a4638efe900",
+            "source_field": "P20_host_dma_sync.pageable_h2d_startup_wall_ns",
+            "cv_pct": 3.555
           },
           "pinned_d2h_startup_ns": {
-            "cv_pct": 3.3912,
+            "status": "calibrated",
             "nominal_bound": 0.0,
-            "status": "calibrated"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/87325e255453b4853d7a735b65994531378d203722cf6a974f1f2b76411bc046",
+            "source_field": "F4_P20_startups_and_rc.pinned_d2h_graph_dev_slope.by_n",
+            "source_points": {
+              "128": {
+                "p50_ns": 386609.986424,
+                "cv_pct": 4.031
+              },
+              "256": {
+                "p50_ns": 765389.978886,
+                "cv_pct": 2.802
+              },
+              "512": {
+                "p50_ns": 1517629.981041,
+                "cv_pct": 1.215
+              }
+            },
+            "r2": 0.999997,
+            "payload_bytes": 4096,
+            "payload_bytes_per_s": 40665784000.0,
+            "payload_rate_cv_pct": 1.908,
+            "payload_rate_source": "capture://a3-9362-ep/camp-202612-cann930/dde54b597a77a8e69e5c218dd69dd25bf84a8d30cdd1467da06344b5b8917a42",
+            "device_slope_ns": 2944.374989,
+            "payload_rate_sample_bytes": 67108864
           },
           "pinned_dma_startup_ns": {
-            "nominal_bound": 0.0,
-            "status": "unmeasured"
+            "status": "calibrated",
+            "alias_of": "pinned_d2h_startup_ns",
+            "selection": "max_directional_startup"
           },
           "pinned_h2d_startup_ns": {
-            "cv_pct": 3.5458,
+            "status": "calibrated",
             "nominal_bound": 0.0,
-            "status": "calibrated"
+            "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/87325e255453b4853d7a735b65994531378d203722cf6a974f1f2b76411bc046",
+            "source_field": "F4_P20_startups_and_rc.pinned_h2d_graph_dev_slope.by_n",
+            "source_points": {
+              "64": {
+                "p50_ns": 186219.997704,
+                "cv_pct": 4.81
+              },
+              "128": {
+                "p50_ns": 363840.013742,
+                "cv_pct": 4.468
+              },
+              "256": {
+                "p50_ns": 719569.981098,
+                "cv_pct": 4.128
+              },
+              "512": {
+                "p50_ns": 1420879.96006,
+                "cv_pct": 2.008
+              }
+            },
+            "r2": 0.999987,
+            "payload_bytes": 4096,
+            "payload_bytes_per_s": 57386051000.0,
+            "payload_rate_cv_pct": 1.748,
+            "payload_rate_source": "capture://a3-9362-ep/camp-202612-cann930/dde54b597a77a8e69e5c218dd69dd25bf84a8d30cdd1467da06344b5b8917a42",
+            "device_slope_ns": 2755.330059,
+            "payload_rate_sample_bytes": 67108864
           }
         },
-        "execution_mode_scoped": true
+        "execution_mode_scoped": true,
+        "supplemental_source_sku": "Ascend910_9362",
+        "supplemental_transfer": "Arch22 common controller and host topology",
+        "rc_measurement": {
+          "die_count": 16,
+          "host_memory": "balanced_cpu_numa_pinning_first_touch",
+          "device_locality": "sysfs_unreported"
+        },
+        "legacy_pinned_startup_wall_ns": {
+          "h2d": {
+            "bound_kind": "latency_lower",
+            "certified_upper_capacity": 0.0,
+            "cv_pct": 3.5458,
+            "n_samples": 24,
+            "p05": 33294.35108,
+            "p50": 33836.57446,
+            "p95": 37191.60636,
+            "p99": 37423.797539,
+            "trimmed_cv_pct": 2.2303,
+            "trimmed_mean": 34032.295504
+          },
+          "d2h": {
+            "bound_kind": "latency_lower",
+            "certified_upper_capacity": 0.0,
+            "cv_pct": 3.3912,
+            "n_samples": 24,
+            "p05": 34003.027628,
+            "p50": 35657.648782,
+            "p95": 37758.002312,
+            "p99": 37955.350566,
+            "trimmed_cv_pct": 2.4889,
+            "trimmed_mean": 35699.069603
+          }
+        }
       },
       "status": "calibrated",
       "units": {
@@ -2372,6 +3015,13 @@
       "l2_bytes": 201326592,
       "ub_bytes": 196608,
       "calibration_clock_mhz": 1800
+    },
+    "supplemental_capture": {
+      "source_sku": "Ascend910_9362",
+      "cann_version": "9.3.0.P253",
+      "method": "synthetic_microbenchmarks",
+      "campaign_id": "camp-202612-cann930",
+      "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/75ce33b98e107be7f52b49444ab886b8ec663e98e5702da96ff03a4638efe900"
     }
   },
   "schema_version": "mindie-l0-primitives/1",

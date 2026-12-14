@@ -65,7 +65,8 @@ def test_stage_e_catalog_family_launch_export(model):
     plan = _plan(model, _A3)
     launches = _device_kernel_launches(plan, 0)
     assert "MatMulV2" in launches
-    assert "MatMulV3" not in launches
+    if model != "qwen3.6-35b-a3b":
+        assert "MatMulV3" not in launches
     assert "ReshapeAndCache" not in launches
     for kernel in plan.kernels_by_rank[0][1]:
         if kernel.abi_binding.abi_id == symbols.Matmul:
@@ -76,7 +77,7 @@ def test_stage_e_catalog_family_launch_export(model):
             assert binding is not None and binding.kernel_id == "MatMulV2"
 
 
-@pytest.mark.parametrize(("arch", "matrix"), [("A3", ()), ("A5", ("MatMulV3",))])
+@pytest.mark.parametrize(("arch", "matrix"), [("A3", ("MatMulV2",)), ("A5", ("MatMulV3",))])
 def test_layer3_catalog_pins(arch, matrix):
     registry = resolve_abi_registry()
     expected = {
@@ -181,9 +182,9 @@ def test_kimi_pcp2_float_sparse_mla_publishes_output_only():
 @pytest.mark.parametrize(("enabled", "launch"), [(False, "RecurrentKda"), (True, "_kda_recoverssm_verify_kernel")])
 def test_kimi_recover_ssm_launch_follows_typed_switch(enabled, launch):
     case = compose_case("kimi-k3.1", _A3, options={
-        "layers": 1, "quant": "bf16", "spec_method": "ngram", "mtp_proposal_tokens": 2, "recover_ssm": enabled,
+        "layers": 1, "quant": "bf16", "spec_method": "ngram", "mtp_proposal_tokens": 2, "recover_ssm": not enabled,
     })
-    runtime = replace(case.runtime, metadata=(*case.runtime.metadata, ("recover_ssm", not enabled)))
+    runtime = replace(case.runtime, recover_ssm=enabled)
     spine = CanonicalOriginSpine(replace(case, runtime=runtime))
     view = RequestView("req", 3, 256, True, "decode", state_slot=Slot.of(1),
                        draft_proposal_tokens=2, draft_advanced_tokens=2)

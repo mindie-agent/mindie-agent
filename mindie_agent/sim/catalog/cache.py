@@ -39,7 +39,6 @@
 """
 from __future__ import annotations
 
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.catalog.cache_format import gqa_kv_formats
 from mindie_agent.sim.catalog.cache_index import (
     INDEX_INTERLEAVE_TOKENS,
@@ -71,6 +70,7 @@ from mindie_agent.sim.catalog.context_parallel import (
     cp_interleave,
     cp_plan_kind,
 )
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -258,7 +258,10 @@ def stage_cache_components(
         from mindie_agent.sim.catalog.draft_spec import effective_draft_context_cap
         draft = optional_draft_spec(model, draft_kind)
         draft_seq = max(0, int(sequence_tokens))
-        draft_cap = effective_draft_context_cap(draft, software.metadata if software is not None else ())
+        draft_cap_val = software.speculative_input.draft_max_model_len if software is not None else 0
+        draft_cap = effective_draft_context_cap(
+            draft, (("draft_max_model_len", draft_cap_val),) if draft_cap_val > 0 else (),
+        )
         if draft_cap > 0:
             draft_seq = min(draft_seq, draft_cap)
         if uses_inherited_draft_cache(model, draft_kind):

@@ -41,7 +41,6 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import accumulate
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, TypeAlias, TypedDict, TypeVar, runtime_checkable
@@ -54,13 +53,7 @@ from mindie_agent.contracts.abi_registry.symbols import (
 )
 from mindie_agent.contracts.ir.spine import LinearShardingRole
 from mindie_agent.contracts.ir.types import Phase as PhaseKind
-from mindie_agent.sim.backends import parse_hardware
-from mindie_agent.sim.backends.ascend import (
-    materialize as materialize_ascend,
-)
-from mindie_agent.sim.backends.ascend import (
-    profiles as ascend_profiles,
-)
+from mindie_agent.contracts.matrix import UNIT_OFFSET_RMS_NORM_BINDING
 from mindie_agent.sim.catalog import load_model as load_catalog_model
 from mindie_agent.sim.catalog.cache import DEFAULT_CACHE_BLOCK_SIZE, layer_cache_components
 from mindie_agent.sim.catalog.context_parallel import (
@@ -68,17 +61,18 @@ from mindie_agent.sim.catalog.context_parallel import (
     is_v41_replicated_cache_model,
     validate_parallel,
 )
-from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan, expert_slot_plan
-from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
 from mindie_agent.sim.catalog.serialization import parse_model_spec
 from mindie_agent.sim.catalog.specs import build_model_spec
-from mindie_agent.sim.compose.inputs import _resolve_hardware, resolve_hardware_sku
+from mindie_agent.sim.export.kernel_catalog import export_op_contract_wire
 from mindie_agent.sim.export.public_view import ExportContractError, require_step_kpis
-from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.ir.bindings import assert_non_composite_implementation_id
 from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
 from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
+from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.pipeline_schedule import KernelMicroarchTelemetry
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
@@ -126,7 +120,7 @@ from mindie_agent.sim.schema.bench_matrix import (
 from mindie_agent.sim.schema.bench_matrix import (
     resolve_fabric_collective_abi as _schema_resolve_fabric_collective_abi,
 )
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import (
     _PEAK_DTYPE_ALIASES,
     ModelingError,
@@ -135,13 +129,11 @@ from mindie_agent.sim.schema.common import (
 )
 from mindie_agent.sim.schema.export_format import ns_to_us_exact
 from mindie_agent.sim.schema.hardware import Device, Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import LayerSequence
 from mindie_agent.sim.schema.operators import (
     PCP_GDN_HUPDATE_ABIS,
     KernelBinding,
-    OpSpec,
     TensorPrecisionABI,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -186,32 +178,32 @@ def _pairs(values: _MatrixValue) -> Iterable[tuple[_MatrixValue, _MatrixValue]]:
         yield left, right
 
 
-def _copy_record(value: _MatrixValue) -> dict[str, _MatrixValue]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    record: dict[str, _MatrixValue] = {}
-    for key, entry in _pairs(value):
-        if not isinstance(key, str):
-            raise TypeError(f"matrix record key must be a string: {key!r}")
-        record[key] = entry
-    return record
-
-
-def _record(value: _MatrixValue) -> Mapping[str, _MatrixValue]:
-    if isinstance(value, Mapping):
-        return value
-    raise TypeError(f"'{type(value).__name__}' object is not a mapping")
-
-
 T = TypeVar("T")
+_MatrixOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+
+
+@runtime_checkable
+class _HasLogicalSlots(Protocol):
+    @property
+    def logical_op(self) -> Slot[LogicalOpNode]: ...
+
+
+def _row_matrix_op(op: _HasLogicalSlots) -> _MatrixOp | None:
+    if op.logical_op.present:
+        return op.logical_op.value
+    if isinstance(op, OperatorExportRow) and op.physical_kernel.present:
+        return op.physical_kernel.value
+    return None
+
+
+def _row_contract_wire(op: _HasLogicalSlots) -> Mapping[str, _MatrixValue]:
+    if (mat_op := _row_matrix_op(op)) is not None:
+        return export_op_contract_wire(mat_op)
+    return {}
 
 
 def _field(record: Mapping[str, T], key: str) -> T | None:
     return record.get(key)
-
-
-def _record_items(record: Mapping[str, T]) -> Iterable[tuple[str, T]]:
-    return record.items()
 
 
 def _unique_strings(values: Iterable[str]) -> list[str]:
@@ -252,7 +244,6 @@ TRILLION_MOE_EP = 64
 TRILLION_PARAMETER_COUNT = 1_000_000_000_000
 DEFAULT_CP_DEGREE = 2
 WIDE_MLA_DCP_DEGREE = 4
-ROUTED_EXPERT_MATRIX_FACTOR = 3
 MIB_BYTES = 1024 * 1024
 GIB_BYTES = 1024 ** 3
 S0_REPLAY_CEILING_BYTES = 8 * GIB_BYTES
@@ -368,12 +359,6 @@ HELDOUT_KV_SET: frozenset[int] = frozenset({16384, 262144, 409600})
 HELDOUT_MATRIX_ROWS: frozenset[int] = frozenset({3, 12, 96, 384, 1536, 3072})
 MISSING_LAYER = -1
 
-EXPERT_BYTES_PER_ELEMENT: Mapping[str, float] = MappingProxyType({
-    "bf16": 2.0, "fp16": 2.0, "fp32": 4.0, "fp8_e4m3": 1.0, "fp8_e5m2": 1.0,
-    "int8": 1.0, "mxfp8": 1.0, "mxfp4": 0.5, "fp4": 0.5, "fp4_e2m1": 0.5,
-    "int4": 0.5, "w4a8": 0.5, "w4a16": 0.5, "compressed_tensors_w4a16": 0.5,
-    "mxfp4_routed_only": 0.5,
-})
 ELEMENT_BYTES: Mapping[str, int] = MappingProxyType({
     "bf16": 2, "fp16": 2, "fp32": 4, "int8": 1, "int4": 1,
     "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 1, "mxfp8": 1, "mxfp4": 1,
@@ -432,28 +417,6 @@ class _DensePrefixModel(Protocol):
     def first_k_dense_replace(self) -> int: ...
 
 
-@runtime_checkable
-class _LegacyIndexerHeads(Protocol):
-    @property
-    def index_n_heads(self) -> int: ...
-
-
-@runtime_checkable
-class _LegacyIndexerWidth(Protocol):
-    @property
-    def index_head_dim(self) -> int: ...
-
-
-@runtime_checkable
-class _RuntimeWithCacheDtype(Protocol):
-    @property
-    def kv_cache_dtype(self) -> str: ...
-
-
-def _runtime_cache_dtype(runtime: Software) -> str:
-    return runtime.kv_cache_dtype if isinstance(runtime, _RuntimeWithCacheDtype) else ""
-
-
 class BenchTopologyError(ValueError):
     """Structured error raised when collective topology resolution fails."""
 
@@ -472,26 +435,10 @@ COLLECTIVE_BUILDERS: frozenset[str] = frozenset({
     "mc2_dispatch_v3", "mc2_combine_v3", "megamoe_fused_mc2", "p2p_send_recv",
 })
 
-def _resolve_unit_offset_rms_norm_binding() -> tuple[str, str]:
-    """Resolve CANN unit-offset RMSNorm ``(builder, abi_symbol)`` from ``ProbedAbiRegistry``."""
-    reg = resolve_abi_registry()
-    for arch in sorted(reg.archs):
-        for entry in reg.get_snapshot(arch).entries:
-            if (
-                entry.backend_kind == CANN_API_BACKEND
-                and entry.graph_motif.endswith("_rms_norm")
-                and "unit-offset" in entry.probe_domain_note.lower()
-            ):
-                return (str(entry.graph_motif), str(entry.symbol_or_kernel))
-    return ("rms_norm", cann_symbols.RmsNorm)
-
-
-_UNIT_OFFSET_RMS_NORM_BINDING = _resolve_unit_offset_rms_norm_binding()
-
 BUILDERS: frozenset[str] = frozenset({
     *COLLECTIVE_BUILDERS, BOUNDARY_BUILDER,
     "all_gather_matmul", "matmul_reduce_scatter",
-    "add_rms_norm_quant", "rms_norm_quant", "add_rms_norm", _UNIT_OFFSET_RMS_NORM_BINDING[0],
+    "add_rms_norm_quant", "rms_norm_quant", "add_rms_norm", UNIT_OFFSET_RMS_NORM_BINDING[0],
     "rms_norm", "layer_norm", "swiglu_oai", "swiglu", "geglu", "gelu",
     "situ_activation", "silu_mul", "sigmoid", "softmax",
     "dequant_swiglu_quant", "swiglu_dynamic_quant", "dequant_situ_quant",
@@ -571,7 +518,7 @@ BUILDER_TO_CANONICAL_FAMILY_MAP: Mapping[str, tuple[str, ...]] = MappingProxyTyp
     "add_rms_norm": ("add_rmsnorm", "add_rmsnorm_quant", "rmsnorm", "vector"),
     "rms_norm": ("rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant", "layer_norm", "vector"),
     "rmsnorm": ("rmsnorm", "add_rmsnorm", "rmsnorm_quant", "add_rmsnorm_quant", "layer_norm", "vector"),
-    _UNIT_OFFSET_RMS_NORM_BINDING[0]: ("rmsnorm", "add_rmsnorm", "rmsnorm_quant", "layer_norm", "vector"),
+    UNIT_OFFSET_RMS_NORM_BINDING[0]: ("rmsnorm", "add_rmsnorm", "rmsnorm_quant", "layer_norm", "vector"),
     "layer_norm": ("layernorm", "layer_norm", "rmsnorm", "vector"),
     "rms_norm_gated": ("rms_norm_gated", "elementwise", "rmsnorm", "layer_norm", "vector"),
     "l2_norm": ("l2_norm", "elementwise", "rmsnorm", "vector"),
@@ -758,12 +705,6 @@ _DIRECT_FAMILY_BUILDERS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "comm_overlap": ("all_gather", "hcclAllGather"),
 })
 
-LADDER_KV_FAMILIES: frozenset[str] = frozenset({
-    "attention", "compressed_attention", "indexer", "indexer_quant_cache",
-    "kv_compress_epilog", "cache_store", "key_pool", "attn_res_prefix",
-    "recurrent_scan", "recurrent_vector", "recurrent_local", "recurrent_output",
-    "kda_recurrent", "short_convolution", "rotary",
-})
 _ROCE_STRICT_MARKERS = ("roce", "rdma", "scaleout", "scale_out")
 _CROSS_NODE_LINK_MARKERS = (*_ROCE_STRICT_MARKERS, "inter_node", "inter_pod")
 _TRITON_ABI_MARKERS = ("_kernel", "triton", "recompute_w_u")
@@ -1069,7 +1010,7 @@ def _resolve_builder_family_rules(
     if fam == "norm" and (rec == "rms_norm" or imp == cann_symbols.RmsNorm):
         return ("rms_norm", cann_symbols.RmsNorm)
     if fam == "rmsnorm":
-        unit_builder, unit_abi = _UNIT_OFFSET_RMS_NORM_BINDING
+        unit_builder, unit_abi = UNIT_OFFSET_RMS_NORM_BINDING
         unit_native = unit_abi.removeprefix(CANN_ENTRY_PREFIX)
         if (
             _matrix_float(meta_dict.get("norm_weight_offset") or 0.0) != 0.0
@@ -1415,90 +1356,6 @@ def resolve_fabric_collective_abi(collective_op: str) -> tuple[str, str]:
         raise BenchTopologyError(str(exc)) from exc
 
 
-_ONBOARDING_FAMILY_DEFAULTS: Mapping[str, tuple[str, str]] = MappingProxyType({
-    "attention": ("attention", "latent_attention0"),
-    "indexer": ("indexer", "lightning_indexer"),
-    "sparse_indexer": ("indexer", "lightning_indexer"),
-    "lightning_indexer": ("indexer", "lightning_indexer"),
-    "rmsnorm": ("rmsnorm", "rmsnorm"),
-    "add_rmsnorm": ("add_rmsnorm", "add_rmsnorm"),
-    "layernorm": ("layernorm", "layernorm"),
-    "swiglu": ("swiglu", "swiglu"),
-    "rotary": ("elementwise", "rotary"),
-    "gemm": ("gemm", "linear"),
-    "matmul": ("gemm", "linear"),
-    "linear": ("gemm", "linear"),
-    "grouped_gemm": ("grouped_gemm", "grouped_matmul"),
-    "routing": ("moe_init_routing", "moe_init_routing_v3"),
-    "moe_init_routing": ("moe_init_routing", "moe_init_routing_v3"),
-    "kv_compress_epilog": ("kv_compress_epilog", "kv_store"),
-    "attention_merge": ("attention_merge", "dcp_lse_merge"),
-    "dcp_allgather": ("dcp_allgather", "dcp_allgather"),
-    "allgather": ("allgather", "allgather"),
-    "allreduce": ("allreduce", "allreduce"),
-    "alltoall": ("alltoall", "alltoall"),
-    "reduce_scatter": ("reduce_scatter", "reduce_scatter"),
-    "dcp_query_pack": ("elementwise", "dcp_query_pack"),
-    "dcp_output_pack": ("elementwise", "dcp_output_pack"),
-})
-
-_BUILDER_REGISTRY_ABI_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType({
-    "absorbed_mla": (cann_symbols.FusedInferAttentionScore,),
-    "lightning_indexer": (cann_symbols.LightningIndexer, cann_symbols.QuantLightningIndexerV2),
-    "rms_norm": ("torch_npu.npu_rms_norm",),
-    "add_rms_norm": ("torch_npu.npu_add_rms_norm", "AddRmsNormBias"),
-    "layer_norm": ("_layer_norm_fwd_1pass_kernel_npu",),
-    "swiglu": (cann_symbols.SwiGlu,),
-    "rotary_embedding": ("torch_npu.npu_rotary_mul",),
-    "matmul": (cann_symbols.Matmul,),
-    "grouped_matmul": (cann_symbols.GroupedMatmul,),
-    "moe_init_routing": ("torch_npu.npu_moe_init_routing_v2",),
-    "kv_compress_epilog": (cann_symbols.KvRmsNormRopeCacheV2,),
-    "dcp_lse_attention_merge": (cann_symbols.RingAttentionUpdateV2,),
-    "all_gather": ("hcom_allGather",),
-    "all_reduce": ("hcom_allReduce",),
-    "all_to_all": ("hcom_alltoall", "hcom_alltoallv"),
-    "all_to_all_v": ("hcom_alltoallv", "hcom_alltoall"),
-    "reduce_scatter": ("hcom_reduceScatter",),
-    "dcp_query_pack": ("_q_gather_prep_head_major_kernel",),
-    "dcp_output_pack": ("_pack_dcp_output_lse_kernel", "_pack_dcp_output_lse_batched_kernel"),
-})
-
-
-def is_onboarding_family(family: str) -> bool:
-    """Return True when ``family`` has a canonical onboarding builder/ABI mapping."""
-    return str(family or "").strip() in _ONBOARDING_FAMILY_DEFAULTS
-
-
-def resolve_onboarding_builder_and_abi(
-    arch: str,
-    family: str,
-    recipe: str = "",
-    *,
-    prefer_quant_indexer: bool = False,
-) -> tuple[str, str, str, str]:
-    """Resolve ``(pfam, prec, builder, probed_abi_symbol)`` via canonical builder + ProbedAbiRegistry."""
-    fam_key = str(family or "").strip()
-    pfam, default_rec = _ONBOARDING_FAMILY_DEFAULTS.get(fam_key, (fam_key, str(recipe or fam_key)))
-    prec = str(recipe or "").strip() or default_rec
-    resolve_rec = "all_to_all" if (fam_key == "alltoall" and prec == "alltoall") else prec
-    builder, upstream_abi = resolve_builder_strict(pfam, resolve_rec, "", ())
-    cands = _BUILDER_REGISTRY_ABI_IDS.get(builder, (upstream_abi,))
-    if builder == "lightning_indexer" and prefer_quant_indexer:
-        cands = (cann_symbols.QuantLightningIndexerV2, cann_symbols.LightningIndexer)
-    reg = resolve_abi_registry()
-    for abi_id in cands:
-        hits = reg.lookup(abi_id, arch, available_only=True)
-        if hits:
-            return pfam, default_rec, builder, str(hits[0].symbol_or_kernel)
-    raise UnmodeledCapabilityError(
-        capability="profiler_abi",
-        entry=f"{arch}:{fam_key}",
-        code="profiler_abi_unavailable",
-        message=f"profiler_abi_unavailable:arch={arch}:family={fam_key}:candidates={list(cands)}",
-    )
-
-
 def attention_shape_dims(
     raw_meta: Mapping[str, _MatrixValue],
     dims: Sequence[int],
@@ -1834,31 +1691,6 @@ def _select_fabric_route_ranks(
     return [*range(half), *range(raw_node, raw_node + rem)]
 
 
-def _operator_wire_declarations(operator: Mapping[str, _MatrixValue]) -> dict[str, _MatrixValue]:
-    fields = _copy_record(operator.get("metadata") or {})
-    execution = _record(operator.get("execution") or {})
-    for contract in (operator.get("ports"), operator.get("quant"), operator.get("sharding"), *execution.values()):
-        if isinstance(contract, Mapping):
-            fields.update((key, value) for key, value in contract.items()
-                          if value not in (None, JsonNull.NULL, []))
-    group = fields.get("group_axis")
-    if isinstance(group, Mapping):
-        fields["group_axis"] = group.get("value")
-    return fields
-
-
-def _device_kernel_group(node: Mapping[str, _MatrixValue]) -> _MatrixValue:
-    declarations = _operator_wire_declarations(_record(node.get("operator") or {}))
-    return _field(declarations, "kernel_group") or _field(declarations, "device_kernel_group")
-
-
-def is_ladder_kv_node(node: Mapping[str, _MatrixValue]) -> bool:
-    fam = str(node.get("family") or "")
-    if fam in LADDER_KV_FAMILIES:
-        return True
-    return str(_field(_operator_wire_declarations(_record(node.get("operator") or {})), "group_axis") or "") in {"cp", "pcp"}
-
-
 def resolve_collective_cosets(
     topology: MatrixTopology, metadata: Mapping[str, _MatrixValue], stage: int = 0,
 ) -> list[list[int]]:
@@ -1966,186 +1798,6 @@ def resolve_collective_group_ranks(
     return list(chosen)
 
 
-def collapse_device_kernel_groups(
-    nodes: Sequence[Mapping[str, _MatrixValue]],
-    subgraphs: Sequence[Mapping[str, _MatrixValue]],
-) -> tuple[list[dict[str, _MatrixValue]], list[dict[str, _MatrixValue]]]:
-    """Collapse multi-phase ``device_kernel_group`` records into one physical invocation."""
-    buckets: dict[tuple[int, int, int, str], list[Mapping[str, _MatrixValue]]] = {}
-    for node in nodes:
-        if str(node.get("family") or "") in CONTROL_FAMILIES:
-            continue
-        dkg = _device_kernel_group(node)
-        if isinstance(dkg, Mapping) and dkg.get("id"):
-            gkey = (_matrix_int(node.get("replica", 0)), _matrix_int(node.get("stage", 0)), _matrix_int(node.get("layer", -1)), str(dkg["id"]))
-            buckets.setdefault(gkey, []).append(node)
-    if not buckets:
-        return [dict(n) for n in nodes], [dict(s) for s in subgraphs]
-    alias: dict[str, str] = {}
-    collapsed_by_owner: dict[str, dict[str, _MatrixValue]] = {}
-    removed_ids: set[str] = set()
-    for members in buckets.values():
-        owner = next(
-            (m for m in reversed(members)
-             if _record(_device_kernel_group(m) or {}).get("exit")),
-            members[-1],
-        )
-        owner_id = str(owner["node_id"])
-        member_ids = {str(m["node_id"]) for m in members}
-        for mid in member_ids:
-            alias[mid] = owner_id
-            if mid != owner_id:
-                removed_ids.add(mid)
-        ext_deps = _unique_strings(
-            str(d) for m in members for d in _collection(m.get("deps") or ()) if str(d) not in member_ids
-        )
-        work: dict[str, _MatrixValue] = {
-            k: sum(_matrix_float(_record(m.get("physical_work") or {}).get(k, 0.0)) for m in members)
-            for k in ("flops", "hbm_bytes", "mte2_bytes", "mte3_bytes", "vector_ops", "link_bytes")
-        }
-        mflops: dict[str, float] = {}
-        rwork: dict[str, float] = {}
-        for m in members:
-            member_work = _record(m.get("physical_work") or {})
-            for dt, val in _copy_record(member_work.get("matrix_flops") or {}).items():
-                mflops[str(dt)] = mflops.get(str(dt), 0.0) + _matrix_float(val)
-            for rk, val in _copy_record(member_work.get("resource_work") or {}).items():
-                rwork[str(rk)] = rwork.get(str(rk), 0.0) + _matrix_float(val)
-        work.update(matrix_flops=mflops, resource_work=rwork, launches=1)
-        op_copy = dict(_record(owner.get("operator") or {}))
-        meta_copy = _operator_wire_declarations(op_copy)
-        meta_copy.pop("device_kernel_group", None)
-        op_copy["metadata"] = meta_copy
-        sig = (
-            owner["physical_signature"] if len(members) == 1
-            else "dkg:" + "|".join(str(m["physical_signature"]) for m in members)
-        )
-        collapsed_by_owner[owner_id] = {
-            **dict(owner), "deps": ext_deps, "operator": op_copy,
-            "physical_work": work, "physical_signature": sig,
-        }
-    out_nodes: list[dict[str, _MatrixValue]] = []
-    for node in nodes:
-        nid = str(node["node_id"])
-        if nid in removed_ids:
-            continue
-        rec = dict(collapsed_by_owner.get(nid, node))
-        rec["deps"] = _unique_strings(
-            alias.get(str(d), str(d)) for d in _collection(rec.get("deps") or ()) if alias.get(str(d), str(d)) != nid
-        )
-        out_nodes.append(rec)
-    out_subs = [
-        {**dict(sub), "node_ids": _unique_strings(alias.get(str(nid), str(nid)) for nid in _collection(sub.get("node_ids") or ()))}
-        for sub in subgraphs
-    ]
-    return out_nodes, out_subs
-
-
-def slot_plan_for(experts: int, ep: int, *, redundant: int = 0) -> ExpertSlotPlan:
-    """Resolve an ``ExpertSlotPlan`` for ``experts`` across ``ep`` ranks."""
-    if ep <= 0:
-        raise PlanError(f"expert_slot_ep_invalid:{ep}")
-    return expert_slot_plan(
-        LayerPlan(index=0, num_experts=experts),
-        ParallelSpec(ep=ep, redundant_experts_per_rank=redundant),
-    )
-
-
-def expert_bank_bytes(model: ModelSpec, parallel: Mapping[str, _MatrixValue], *, slots: ExpertSlotPlan | None = None) -> dict[str, _MatrixValue] | None:
-    """Resident routed-expert bank aligned with ``expert_slot_plan`` padded/redundant slots."""
-    experts = int(model.num_experts)
-    if experts <= 0:
-        return None
-    ep = _matrix_int(parallel["ep"])
-    redundant = _matrix_int(parallel.get("redundant_experts_per_rank") or 0)
-    resolved = slots if slots is not None else slot_plan_for(experts, ep, redundant=redundant)
-    local_base = int(resolved.base_slots_by_rank[0])
-    local_extra = int(resolved.redundant_slots_by_rank[0])
-    local_total = len(resolved.expert_ids_by_rank[0])
-    padded_slots = ep * local_base - experts
-    intermediate = int(model.moe_intermediate_size) or max(
-        (int(plan.moe_intermediate_size) for plan in model.layer_plans), default=0,
-    )
-    fmt = str(model.quant.value.expert_weight_format)
-    if fmt not in EXPERT_BYTES_PER_ELEMENT:
-        raise PlanError(f"unknown_expert_weight_format:{fmt}")
-    width = EXPERT_BYTES_PER_ELEMENT[fmt]
-    elements = local_total * ROUTED_EXPERT_MATRIX_FACTOR * int(model.hidden_size) * intermediate
-    return {
-        "local_experts": local_total,
-        "base_local_experts": local_base,
-        "redundant_local_experts": local_extra,
-        "local_weight_expert_ids": list(resolved.expert_ids_by_rank[0]),
-        "padded_expert_slots": padded_slots,
-        "expert_count": experts,
-        "ep": ep,
-        "expert_weight_format": fmt,
-        "bytes_per_element": width,
-        "matrices_per_expert": ROUTED_EXPERT_MATRIX_FACTOR,
-        "resident_expert_bank_bytes": int(elements * width),
-        "resident_expert_bank_mib": round(elements * width / MIB_BYTES, 3),
-        "scope": "three_routed_matrices_before_scales_and_workspace",
-        "basis": "expert_slot_plan_declared_format",
-    }
-
-
-def explicit_ledger(
-    expert_rows: Sequence[int],
-    topk_ids: Sequence[Sequence[int]],
-    ep: int,
-    *,
-    redundant: int = 0,
-    slots: ExpertSlotPlan | None = None,
-) -> dict[str, _MatrixValue]:
-    """Build exact per-rank integer routing ledger aligned with ``expert_slot_plan``."""
-    experts = len(expert_rows)
-    if ep <= 0 or experts <= 0:
-        raise PlanError(f"explicit_ledger_invalid_geometry:{experts}:{ep}")
-    if any(type(v) is not int or v < 0 for v in expert_rows):
-        raise PlanError("explicit_ledger_expert_rows_require_nonnegative_integers")
-    declared = [int(v) for v in expert_rows]
-    observed = [0] * experts
-    for ids in topk_ids:
-        for raw_id in ids:
-            if type(raw_id) is not int or not (0 <= raw_id < experts):
-                raise PlanError(f"explicit_ledger_topk_expert_out_of_range:{raw_id}:experts={experts}")
-            observed[raw_id] += 1
-    if observed != declared:
-        raise PlanError(f"explicit_ledger_topk_histogram_mismatch:declared={declared},observed={observed}")
-    resolved = slots if slots is not None else slot_plan_for(experts, ep, redundant=redundant)
-    if int(resolved.logical_experts) != experts or int(resolved.ranks) != ep:
-        raise PlanError(f"explicit_ledger_slot_plan_mismatch:{resolved.logical_experts}:{resolved.ranks}")
-    base = int(resolved.base_slots_by_rank[0])
-    rank_rows = [[0] * len(resolved.expert_ids_by_rank[r]) for r in range(ep)]
-    copy_index: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for rank_idx, ids in enumerate(resolved.expert_ids_by_rank):
-        for pos, eid in enumerate(ids):
-            copy_index[int(eid)].append((rank_idx, pos))
-    for expert in range(experts):
-        copies = copy_index.get(expert)
-        if not copies:
-            raise PlanError(f"explicit_ledger_expert_unplaced:{expert}")
-        for offset in range(declared[expert]):
-            owner_rank, slot_index = copies[offset % len(copies)]
-            rank_rows[owner_rank][slot_index] += 1
-    local_rows = list(rank_rows[0])
-    return {
-        "basis": "explicit_token_routing_integer",
-        "expert_rows": declared,
-        "rank_expert_rows": rank_rows,
-        "rank_assignment_rows": [sum(row) for row in rank_rows],
-        "local_expert_rows": local_rows,
-        "local_weight_expert_ids": list(resolved.expert_ids_by_rank[0]),
-        "redundant_local_experts": int(resolved.redundant_slots_by_rank[0]),
-        "padded_expert_slots": ep * base - experts,
-        "topk_ids": [list(row) for row in topk_ids],
-        "group_list": local_rows,
-        "group_list_cumulative": list(accumulate(local_rows)),
-        "group_list_type": 1,
-        "m": sum(local_rows),
-    }
-
-
 def collective_group_size(metadata: Mapping[str, _MatrixValue], parallel: Mapping[str, _MatrixValue]) -> int:
     """Resolve the physical group size of a collective from its ``group_axis``."""
     explicit = _matrix_int(_field(metadata, "group_size") or _field(metadata, "participants") or 0)
@@ -2164,26 +1816,7 @@ def collective_group_size(metadata: Mapping[str, _MatrixValue], parallel: Mappin
         else (tp if ep <= 1 else (tp // ep if ep <= tp and tp % ep == 0 else 1))
     )
     axis_sizes = {"tp": tp, "ep": ep, "pcp": pcp, "cp": dcp, "dcp": dcp, "dp": dp, "pp": pp, "etp": etp}
-    return max(1, int(axis_sizes.get(axis, tp)))
-
-
-def declared_implementation(metadata: Mapping[str, _MatrixValue]) -> str:
-    """Return an explicitly declared implementation/ABI from metadata, or empty."""
-    for key in ("native_kind", "native_implementation", "kernel", "kernel_name", "implementation", "caller_implementation"):
-        value = _field(metadata, key)
-        if isinstance(value, str) and value and value not in {"static", "declared"}:
-            return value
-    binding = _field(metadata, "implementation_binding")
-    if isinstance(binding, Mapping):
-        for key in ("implementation", "selector", "program_recipe"):
-            if binding.get(key):
-                return str(binding[key])
-    return ""
-
-
-def display_name(family: _MatrixValue, recipe: _MatrixValue, fallback: str = "") -> str:
-    """Human-readable display label (never certified as an upstream ABI)."""
-    return f"{family or 'operator'}:{recipe or fallback}"
+    return max(1, int(sz if (sz := axis_sizes.get(axis)) is not None else tp))
 
 
 def _collective_nbytes(operator: Mapping[str, _MatrixValue], metadata: Mapping[str, _MatrixValue], dtype: _MatrixValue) -> int | None:
@@ -2224,7 +1857,7 @@ def _v1_shape_dims(
             "m": dims[0] if dims else 0,
             "n": dims[1] if len(dims) > 1 else 0,
             "k": dims[2] if len(dims) > 2 else 0,
-            "e": _matrix_int(_field(metadata, "num_experts") or len(_collection(groups)) or _field(metadata, "matrix_groups") or 0),
+            "e": _matrix_int(_field(metadata, "num_experts")) or len(_collection(groups)) or _matrix_int(_field(metadata, "matrix_groups")),
         }
         return {k: _matrix_int(v) for k, v in shape.items() if v is not None}
     if builder in {
@@ -2269,120 +1902,6 @@ def _v1_shape_dims(
     return {k: _matrix_int(v) for k, v in shape.items() if v is not None}
 
 
-def build_v1_node_fields(
-    *,
-    node_id: str,
-    family: _MatrixValue,
-    recipe: _MatrixValue,
-    operator: Mapping[str, _MatrixValue],
-    metadata: Mapping[str, _MatrixValue],
-    deps: Sequence[_MatrixValue],
-    outputs: Sequence[_MatrixValue],
-    parallel: Mapping[str, _MatrixValue],
-    model_id: str = "",
-    layer_idx: int = MISSING_LAYER,
-    topology: MatrixTopology | None = None,
-    stage_idx: int = 0,
-    replica_idx: int = 0,
-    batch: int = 1,
-    kv_length: int | None = None,
-    phase: str = "decode",
-) -> dict[str, _MatrixValue]:
-    """Build one ``mindie-bench-subgraph-node/1`` record preserving ABI separation & cosets."""
-    raw_meta = _operator_wire_declarations(operator)
-    dtype = str(operator.get("dtype") or raw_meta.get("payload_dtype") or "").strip()
-    raw_layout = str(operator.get("layout") or "").strip()
-    layout = "contiguous" if raw_layout in {"", "declared"} else raw_layout
-    decl_impl = declared_implementation(raw_meta)
-    disp_name = display_name(family, recipe, str(recipe or family or "operator"))
-    dtypes = [d for d in (dtype, str(raw_meta.get("output_dtype") or ""), str(raw_meta.get("activation_format") or "")) if d]
-    builder, upstream_abi = resolve_builder_strict(
-        str(family or ""), str(recipe or ""), decl_impl, dtypes, raw_meta,
-        model_id=model_id, layer_idx=int(layer_idx), local_shape=tuple(_collection(operator.get("local_shape") or ())),
-        phase=str(phase),
-    )
-    kind = (
-        "boundary" if str(family or "") in CONTROL_FAMILIES
-        else ("collective" if builder in COLLECTIVE_BUILDERS else "operator")
-    )
-    collective = builder in COLLECTIVE_BUILDERS
-    if not dtype:
-        if kind != "boundary":
-            raise ModelingError(f"bench_node_dtype_required:{node_id}:{builder}")
-        dtype = "none"
-    topo_meta = {key: value for key, value in _record_items(metadata)}
-    for key in ("group_ranks", "physical_rank", "rank"):
-        if key in raw_meta:
-            topo_meta[key] = raw_meta[key]
-    cosets = resolve_collective_cosets(topology, topo_meta, stage_idx) if (collective and topology is not None) else None
-    granks: list[int] | None = None
-    if topology is not None and cosets is not None:
-        if any(k in topo_meta for k in ("group_ranks", "physical_rank", "rank")):
-            granks = resolve_collective_group_ranks(topology, topo_meta, stage_idx, rank=None)
-        else:
-            rep_ranks = tuple(topology.ranks(int(replica_idx), stage_idx))
-            if not rep_ranks:
-                raise BenchTopologyError(f"collective_replica_has_no_ranks:replica={replica_idx},stage={stage_idx}")
-            granks = resolve_collective_group_ranks(topology, topo_meta, stage_idx, rank=int(rep_ranks[0]))
-    gsize = len(granks) if granks else (collective_group_size(metadata, parallel) if collective else None)
-    shape = _v1_shape_dims(
-        str(family or ""), builder, operator, metadata, parallel,
-        raw_meta=raw_meta, batch=batch, kv_length=kv_length, phase=phase,
-    )
-    if collective and gsize is not None:
-        shape["group_size"] = int(gsize)
-    realization = _field(metadata, "routing_realization")
-    group = (
-        list(_collection(realization.get("local_expert_rows") or ()))
-        if isinstance(realization, Mapping) and realization.get("local_expert_rows")
-        else _field(metadata, "matrix_group_rows")
-    )
-    return {
-        "schema": SUBGRAPH_NODE_V1_SCHEMA,
-        "node_id": str(node_id),
-        "kind": kind,
-        "op": str(recipe or family or "unknown"),
-        "display_name": disp_name,
-        "builder": builder,
-        "upstream_abi": upstream_abi,
-        "phase": str(phase),
-        "dtype": dtype,
-        "layout": layout,
-        "output_dtype": str(_field(metadata, "output_dtype") or dtype),
-        "group_list_type": 1,
-        "shape": shape,
-        "inputs": [str(v) for v in deps],
-        "outputs": [str(v) for v in outputs],
-        "implementation": decl_impl or upstream_abi,
-        "implementation_source": "metadata" if decl_impl else "builder_upstream_abi",
-        "kernel": str(_field(metadata, "kernel") or _field(metadata, "native_kind") or upstream_abi),
-        "group_list": [_matrix_int(v) for v in _collection(group)] if group else None,
-        "per_token_scale": bool(_field(metadata, "per_token_scale")) if "per_token_scale" in metadata else None,
-        "format_code": FRACTAL_NZ_FORMAT_CODE if layout == "FRACTAL_NZ" else None,
-        "nbytes": _collective_nbytes(operator, metadata, dtype) if collective else None,
-        "group_size": gsize,
-        "group": str(_field(metadata, "group_axis") or _field(metadata, "collective") or "tp") if collective else None,
-        **({"group_ranks": granks, "group_cosets": cosets} if granks else {}),
-    }
-
-
-def _hardware_machine_direct(sku: str) -> tuple[Hardware, Device]:
-    """Materialize a pure ``Hardware`` machine from Ascend profiles with zero model probes (AG014)."""
-    resolved_sku = resolve_hardware_sku(sku)
-    profile = ascend_profiles().get(resolved_sku)
-    if profile is None:
-        raise ModelingError(f"unknown_ascend_sku:{sku}")
-    dies_per_pkg = max(1, _matrix_int(profile.get("dies_per_package") or 1))
-    n_devices = DEFAULT_TP * dies_per_pkg
-    raw_machine = materialize_ascend({
-        "sku": resolved_sku,
-        "num_devices": n_devices,
-        "ranks_per_node": n_devices,
-    })
-    machine = parse_hardware(raw_machine)
-    return machine, machine.dies[0]
-
-
 def _capability_tokens(die: Device) -> tuple[str, ...]:
     cap = die.capability
     return tuple(sorted({
@@ -2394,11 +1913,12 @@ def _capability_tokens(die: Device) -> tuple[str, ...]:
     }))
 
 
-def build_hardware_view(sku: str, structure_sku: str | None = None) -> dict[str, _MatrixValue]:
-    """Return a neutral hardware topology summary without probing any catalog model (AG014)."""
-    resolved_sku = resolve_hardware_sku(sku)
-    machine, die = _hardware_machine_direct(resolved_sku)
-    l2_bytes = int(declared_field(tuple(reversed(die.buffers)), "l2").value_or(0))
+def build_hardware_view(machine: Hardware, structure_sku: str = "") -> dict[str, _MatrixValue]:
+    """Project the exact topology already materialized for this execution."""
+    if not machine.dies or not machine.sku:
+        raise ModelingError("matrix_hardware_identity_required")
+    resolved_sku, die = machine.sku, machine.dies[0]
+    l2_bytes = next((int(size) for name, size in die.buffers if name == "l2"), 0)
     cold_ring = FABRIC_COLD_RING_FACTOR * l2_bytes
     node_ids = sorted({int(d.node) for d in machine.dies})
     pkg_keys = sorted({(int(d.node), int(d.package)) for d in machine.dies})
@@ -2418,7 +1938,7 @@ def build_hardware_view(sku: str, structure_sku: str | None = None) -> dict[str,
         "l2_bytes_per_die": l2_bytes,
         "hbm_bytes_per_die": int(die.memory_bytes),
         "fabric_cold_ring_bytes": cold_ring,
-        "structure_identity_sku": resolve_hardware_sku(structure_sku or resolved_sku),
+        "structure_identity_sku": structure_sku or resolved_sku,
         "nodes": len(node_ids),
         "total_dies": len(machine.dies),
         "ranks": [int(d.rank) for d in machine.dies],
@@ -3407,7 +2927,7 @@ def _resolve_op_state_dtype(
     model_spec: ModelSpec | None = None,
 ) -> str:
     """Resolve explicit state tensor dtype (e.g. ``fp32`` for GDN/KDA/SSM/KeyPool state)."""
-    meta = meta_dict or operator_contract_wire(_nullable(op.op_spec) if op is not None else None)
+    meta = meta_dict or (_row_contract_wire(op) if op is not None else {})
     for key in ("state_dtype", "state_precision", "recurrent_state_dtype"):
         val = str(_field(meta, key) or "").strip().lower()
         if val:
@@ -3479,8 +2999,7 @@ def build_canonical_kernel_key(
     dims = tuple(max(1, int(d)) for d in (op.shape or ()))
     is_kv_op = builder in _KV_OP_BUILDERS
     in_layout = "TND" if is_kv_op else "ND"
-    op_spec = _nullable(op.op_spec)
-    declarations = operator_contract_wire(op_spec)
+    declarations = _row_contract_wire(op)
     raw_op_dt = str(op.dtype or "").strip().lower()
     fallback_dt = raw_op_dt if raw_op_dt in _NON_CUBE_PRESERVED_DTYPES else str(cube_dtype).lower()
     in_dt = str(
@@ -3649,9 +3168,9 @@ def _resolve_model_label(model_input: str | Path | Mapping[str, _MatrixValue], m
         if p.suffix.lower() == ".json":
             return str(model_spec.name or p.stem)
         return model_input.strip()
-    if isinstance(model_input, Path):
-        return str(model_spec.name or model_input.stem)
-    return str(model_spec.name or "custom-model")
+    if isinstance(model_input, Mapping):
+        return str(model_spec.name or "custom-model")
+    return str(model_spec.name or model_input.stem)
 
 
 def _build_cell_dag(operators: Sequence[OperatorExportRow]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
@@ -3720,9 +3239,83 @@ def _extract_int_tuple(raw: _MatrixValue) -> tuple[int, ...] | None:
     return None
 
 
+def _op_link_scope(matrix_op: _MatrixOp | None) -> str:
+    if matrix_op is None:
+        return ""
+    sem = matrix_op.semantics
+    coll_domain = sem.value.comm_domain if sem.present and isinstance(sem.value, CollectiveSemantics) else ""
+    match matrix_op:
+        case LogicalOpNode():
+            if matrix_op.sharding.comm_axis.present:
+                return matrix_op.sharding.comm_axis.value.value
+            if matrix_op.sharding.group_axis.present:
+                return matrix_op.sharding.group_axis.value.value
+            return coll_domain
+        case PhysicalKernelOp():
+            return coll_domain
+
+
+def _op_phase(matrix_op: _MatrixOp | None) -> str:
+    match matrix_op:
+        case LogicalOpNode():
+            return matrix_op.role
+        case _:
+            return ""
+
+
+def _op_matches_kernel_binding(matrix_op: _MatrixOp | None, binding: KernelBinding) -> bool:
+    match matrix_op:
+        case None:
+            return False
+        case LogicalOpNode():
+            low = matrix_op.execution.lowering
+            if low.implementation.present and low.implementation.value == binding.kernel_id:
+                return True
+            if low.abi_id.present and low.abi_id.value == binding.kernel_id:
+                return True
+            return any(
+                slot.present and slot.value.value == binding.kernel_id
+                for slot in (low.aclnn_symbol, low.native_kind, low.kernel)
+            )
+        case PhysicalKernelOp():
+            abi = matrix_op.abi_binding
+            return (
+                binding.kernel_id in {abi.aclnn_symbol, abi.implementation_id, abi.abi_id, *abi.device_kernel_expansion}
+                or (bool(binding.recipe_id) and binding.recipe_id == abi.implementation_id)
+            )
+
+
+def _overlay_op_quant_meta(matrix_op: _MatrixOp | None, meta_dict: dict[str, _MatrixValue]) -> None:
+    match matrix_op:
+        case LogicalOpNode():
+            q = matrix_op.quant
+            pairs: tuple[tuple[str, _MatrixValue], ...] = (
+                ("linear_method", q.linear_method.text_or("")),
+                ("weight_dtype", q.weight_dtype.value.value if q.weight_dtype.present else q.weight_format.text_or("")),
+                ("activation_quant_mode", q.activation_quant_mode.text_or("")),
+                ("weight_scale_dtype", q.weight_scale_format.text_or("")),
+                ("act_scale_dtype", q.activation_scale_format.text_or("")),
+                ("weight_block", q.weight_block.value if q.weight_block.present else ()),
+            )
+            for k, v in pairs:
+                if v and k not in meta_dict:
+                    meta_dict[k] = v
+        case PhysicalKernelOp() if isinstance(matrix_op.spec, MatrixKernelSpec):
+            ms = matrix_op.spec
+            for k, v in (
+                ("weight_dtype", ms.dtype_b.value),
+                ("weight_scale_dtype", ms.weight_scale_format.value if ms.weight_scale_format else ""),
+                ("act_scale_dtype", ms.activation_scale_format.value if ms.activation_scale_format else ""),
+            ):
+                if v and k not in meta_dict:
+                    meta_dict[k] = v
+        case _:
+            pass
+
+
 def _resolve_op_link_tier(
     op: OperatorExportRow,
-    op_spec: OpSpec | None,
+    matrix_op: _MatrixOp | None,
     meta_dict: Mapping[str, _MatrixValue],
     nominal_spec: HardwareNominalSpec,
     *,
@@ -3734,7 +3327,7 @@ def _resolve_op_link_tier(
         meta_dict.get("link_tier")
         or meta_dict.get("channel")
         or meta_dict.get("route")
-        or (op_spec.link_scope if op_spec is not None else "")
+        or _op_link_scope(matrix_op)
         or op.comm_domain_tag
         or ""
     ).strip().lower()
@@ -3777,8 +3370,13 @@ def _infer_collective_axis(op: OperatorExportRow, meta_dict: Mapping[str, _Matri
         return explicit
     domain = str(meta_dict.get("comm_domain") or meta_dict.get("collective_domain") or op.comm_domain_tag or "").lower()
     fam = str(op.family or "").lower()
-    rec = str(op.recipe or "").lower()
-    if "ep" in domain or fam in {"alltoall", "alltoallv", "mc2_protocol"} or "expert" in rec:
+    rec = (op.implementation or op.recipe).lower()
+    if (
+        "ep" in domain
+        or fam in {"alltoall", "alltoallv", "mc2_protocol", "dispatch", "combine", "moe_ffn"}
+        or bool(meta_dict.get("moe_transport_kind"))
+        or "expert" in rec
+    ):
         return "ep"
     if "dcp" in domain or "dcp" in fam or "pcp" in domain or "pcp" in fam or domain == "cp":
         return "cp"
@@ -3868,7 +3466,6 @@ def _lightning_indexer_shape_dict(
         or (q_sh[1] if len(q_sh) >= 2 else 0)
         or meta_dict.get("heads")
         or meta_dict.get("index_n_heads")
-        or (lp0.index_n_heads if isinstance(lp0, _LegacyIndexerHeads) else 0)
         or (mla_cfg.index_n_heads if mla_cfg is not None else 0)
         or 1
     )
@@ -3884,7 +3481,6 @@ def _lightning_indexer_shape_dict(
         or (q_sh[-1] if len(q_sh) >= MIN_Q_VIEW_RANK_3D else 0)
         or meta_dict.get("head_dim")
         or meta_dict.get("index_head_dim")
-        or (lp0.index_head_dim if isinstance(lp0, _LegacyIndexerWidth) else 0)
         or (mla_cfg.index_head_dim if mla_cfg is not None else 0)
         or DEFAULT_LIGHTNING_INDEXER_HEAD_DIM
     )
@@ -4323,6 +3919,7 @@ _EXECUTABLE_BINDING_BACKENDS = MappingProxyType({
 
 def _evaluated_matrix_abi(
     op: OperatorExportRow, metadata: Mapping[str, _MatrixValue], soc_arch: str, arch_family: str,
+    *, matrix_op: _MatrixOp | None = None,
 ) -> tuple[str, str] | None:
     verdict = _field(metadata, "abi_verdict")
     if verdict is not None:
@@ -4339,10 +3936,17 @@ def _evaluated_matrix_abi(
     if binding.arch_family.casefold() != arch_family.casefold():
         return None
     backend = _EXECUTABLE_BINDING_BACKENDS.get(binding.backend)
-    op_spec = _nullable(op.op_spec)
-    if backend is None or (
-        not binding.source_ref.present and (op_spec is None or _nullable(op_spec.kernel_binding) != binding)
-    ):
+    matched_binding = (
+        _op_matches_kernel_binding(matrix_op, binding)
+        if matrix_op is not None
+        else (
+            (isinstance(op, OperatorExportRow) and op.physical_kernel.present
+             and _op_matches_kernel_binding(op.physical_kernel.value, binding))
+            or (isinstance(op, _HasLogicalSlots) and op.logical_op.present
+                and _op_matches_kernel_binding(op.logical_op.value, binding))
+        )
+    )
+    if backend is None or (not binding.source_ref.present and not matched_binding):
         return None
     return _executable_matrix_symbol(binding.kernel_id, backend)
 
@@ -4355,14 +3959,16 @@ def _executable_matrix_symbol(symbol: str, backend: str) -> tuple[str, str] | No
 
 def _realized_capture_mode(
     op: OperatorExportRow, metadata: Mapping[str, _MatrixValue], configured_mode: str,
+    *, matrix_op: _MatrixOp | None = None,
 ) -> CaptureMode | None:
     captured = _field(metadata, "graph_captured")
     if captured is True:
         return "aclgraph"
     if captured is False:
         return "eager"
-    # The eager frontend leaves evaluated OpSpecs unannotated when capture is disabled.
-    if "graph_captured" not in metadata and op.op_spec.present and configured_mode == "none":
+    # Eager operators leave graph capture unannotated when capture is disabled.
+    has_spec = matrix_op is not None or _row_matrix_op(op) is not None
+    if "graph_captured" not in metadata and has_spec and configured_mode == "none":
         return "eager"
     return None
 
@@ -4386,7 +3992,7 @@ def _extract_bundle_rows(
     stage: str,
     kv_block_size: int,
 ) -> tuple[list[OperatorMatrixRow], dict[str, list[ReverseIndexEntry]], dict[str, CanonicalKernelKey], StepSummary]:
-    """[Cohesive-Pipeline] Project single-spine ``ExportBundle`` + lowered ``OpSpec`` rows into nominal Roofline rows."""
+    """[Cohesive-Pipeline] Project single-spine ``ExportBundle`` + lowered SSA/physical rows into nominal Roofline rows."""
     kpis = require_step_kpis(bundle)
     step_span_us = ns_to_us_exact(kpis.step_span_ns)
     num_dies = max(1, int(arm.num_devices.value_or(arm.dp * arm.tp * arm.pp * arm.pcp)))
@@ -4409,11 +4015,9 @@ def _extract_bundle_rows(
         rec = str(op.recipe or fam)
         if fam in CONTROL_FAMILIES:
             continue
-        op_spec = _nullable(op.op_spec)
-        meta_dict: dict[str, _MatrixValue] = {**operator_contract_wire(op_spec)}
+        matrix_op: _MatrixOp | None = _row_matrix_op(op)
+        meta_dict: dict[str, _MatrixValue] = {**_row_contract_wire(op)}
         prec_abi = _nullable(op.precision_abi)
-        if prec_abi is None and op_spec is not None:
-            prec_abi = _nullable(op_spec.precision_abi)
         if prec_abi is not None:
             for abi_attr, val in (
                 ("linear_method", prec_abi.linear_method),
@@ -4425,6 +4029,8 @@ def _extract_bundle_rows(
             ):
                 if val and abi_attr not in meta_dict:
                     meta_dict[abi_attr] = val
+        else:
+            _overlay_op_quant_meta(matrix_op, meta_dict)
         raw_cube_dt = str((prec_abi.compute_dtype if prec_abi is not None else "") or op.dtype)
         flops_i = max(0, int(round(float(op.flops))))
         cube_dtype = _clean_cube_dtype(raw_cube_dt, nominal_spec, has_cube_work=op.flops > 0)
@@ -4456,7 +4062,7 @@ def _extract_bundle_rows(
                 builder, _ = resolve_builder_strict(
                     fam, rec, abi[0], builder_dtypes, meta_dict,
                     model_id=model_id, layer_idx=int(op.layer.value_or(-1)),
-                    local_shape=op.shape, phase=str((op_spec.phase if op_spec is not None else "") or phase),
+                    local_shape=op.shape, phase=str(_op_phase(matrix_op) or phase),
                 )
             except UnmodeledCapabilityError as exc:
                 reason = "unmodeled_bench_operator"
@@ -4466,7 +4072,7 @@ def _extract_bundle_rows(
             if builder in COLLECTIVE_BUILDERS else ()
         )
         op_link_tier = _resolve_op_link_tier(
-            op, op_spec, meta_dict, nominal_spec,
+            op, matrix_op, meta_dict, nominal_spec,
             group_ranks=group_ranks, ranks_per_node=ranks_per_node, dies_per_pkg=dies_per_pkg,
         )
         if link_i > 0:
@@ -4505,7 +4111,7 @@ def _extract_bundle_rows(
         per_rk = _extract_int_tuple(meta_dict.get("per_rank_token_counts") or meta_dict.get("rank_token_counts"))
         split_sz = _extract_int_tuple(meta_dict.get("split_sizes") or meta_dict.get("send_split_sizes"))
         explicit_coll_algo = str(meta_dict.get("collective_algorithm") or meta_dict.get("algorithm") or "").strip().lower() or None
-        bound_cache_dt = str(meta_dict.get("cache_dtype") or _runtime_cache_dtype(parsed_case.runtime) or "").strip()
+        bound_cache_dt = str(meta_dict.get("cache_dtype") or "").strip()
         bound_cache_layout = str(meta_dict.get("cache_layout") or "").strip()
         bound_state_dt = _resolve_op_state_dtype(op, builder, meta_dict, parsed_case.model)
         ck = build_canonical_kernel_key(
@@ -4838,8 +4444,10 @@ def _split_for_row(row: OperatorMatrixRow) -> PlanSplit:
     return "train"
 
 
-def _fabric_v2_cases_for_sku(sku: str, soc_arch: str) -> list[BenchPlanCaseV2]:
-    hw_view = build_hardware_view(sku)
+def _fabric_v2_cases_for_sku(sku: str, soc_arch: str, machine: Hardware) -> list[BenchPlanCaseV2]:
+    if (machine.sku, machine.arch_family) != (sku, soc_arch):
+        raise ModelingError(f"fabric_matrix_hardware_mismatch:{sku}:{soc_arch}")
+    hw_view = build_hardware_view(machine)
     raw_fab = build_fabric_cases(hw_view)
     out: list[BenchPlanCaseV2] = []
     for idx, fab in enumerate(raw_fab, start=1):
@@ -4895,6 +4503,7 @@ def build_bench_plans_by_sku(
     manifest: OperatorMatrixManifest,
     *,
     include_fabric: bool = True,
+    fabric_machines: Mapping[str, Hardware] = MappingProxyType({}),
 ) -> dict[str, BenchPlanV2]:
     """Compile deduplicated, SHA-256-sealed ``mindie-bench-plan/2`` plans from an evaluated manifest."""
     if not isinstance(manifest, OperatorMatrixManifest):
@@ -4976,7 +4585,9 @@ def build_bench_plans_by_sku(
                 identities={},
             )
         if include_fabric:
-            for fab_case in _fabric_v2_cases_for_sku(sku, nom_spec.soc_arch):
+            if sku not in fabric_machines:
+                raise ModelingError(f"fabric_matrix_hardware_required:{sku}")
+            for fab_case in _fabric_v2_cases_for_sku(sku, nom_spec.soc_arch, fabric_machines[sku]):
                 if fab_case.case_id not in cases_by_cid:
                     cases_by_cid[fab_case.case_id] = fab_case
                     rev_by_cid.setdefault(fab_case.case_id, [])
@@ -5008,16 +4619,16 @@ def build_bench_plan(
     sku: str | None = None,
     include_fabric: bool = True,
     compat_v1: bool = False,
+    fabric_machines: Mapping[str, Hardware] = MappingProxyType({}),
 ) -> BenchPlanV2:
     """Build one sealed ``BenchPlanV2`` from evaluated occurrences."""
     if compat_v1:
         raise ModelingError("bench_plan_v1_requires_explicit_conversion")
-    plans = build_bench_plans_by_sku(manifest, include_fabric=include_fabric)
+    plans = build_bench_plans_by_sku(manifest, include_fabric=include_fabric, fabric_machines=fabric_machines)
     if sku is not None:
-        r_sku, _, _ = _resolve_hardware(sku)
-        if r_sku not in plans:
+        if sku not in plans:
             raise ModelingError(f"bench_plan_sku_not_found:{sku}")
-        chosen = plans[r_sku]
+        chosen = plans[sku]
     else:
         if len(plans) != 1:
             raise ModelingError(f"build_bench_plan_requires_sku_for_multi_sku:{sorted(plans)}")
@@ -5186,19 +4797,11 @@ __all__ = (
     "build_fabric_cases",
     "build_hardware_view",
     "build_operator_formula",
-    "build_v1_node_fields",
-    "collapse_device_kernel_groups",
     "collective_group_size",
-    "declared_implementation",
     "derive_physical_seq_cliffs",
-    "display_name",
     "enumerate_parallel_arms",
-    "expert_bank_bytes",
-    "explicit_ledger",
     "fabric_route_ranks",
     "finalize_operator_matrix_manifest",
-    "is_ladder_kv_node",
-    "is_onboarding_family",
     "parse_parallel_arm_tokens",
     "parse_seq_range",
     "project_matrix_cell",
@@ -5209,6 +4812,4 @@ __all__ = (
     "resolve_collective_cosets",
     "resolve_collective_group_ranks",
     "resolve_fabric_collective_abi",
-    "resolve_onboarding_builder_and_abi",
-    "slot_plan_for",
 )

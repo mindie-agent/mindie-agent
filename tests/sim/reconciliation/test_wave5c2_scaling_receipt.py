@@ -124,7 +124,7 @@ def test_reconciliation_composes_capture_ffn_and_expert_geometry(
                 ("dense",) * _DENSE_PREFIX + ("moe",) * (layers - _DENSE_PREFIX)
             )
             assert case.model.num_experts == scaled_experts
-            assert dict(case.runtime.metadata)["force_eplb_mode"] == "dp_ep"
+            assert case.runtime.sharding_overrides.force_eplb_mode == "dp_ep"
             return cast(ruler.CaptureStepEvaluation, api.evaluate_step(case, request))
 
     with ruler.use_reconciliation_runtime(None):

@@ -36,7 +36,6 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.disaggregated.serving import _pd_cases
 from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonObject,
@@ -116,14 +115,17 @@ def _model_identity(case: Case) -> str:
     model = plain_json_object(case.model.to_dict())
     model.pop("name", None)
     model.pop("metadata", None)
-    if declared_field(case.model.metadata, "model_coverage").value_or(JsonNull.NULL) == "partial":
+    cov = case.model.coverage
+    if cov.status == "partial":
         model["coverage_identity"] = {
-            key: plain_json_value(declared_field(case.model.metadata, key).value_or(JsonNull.NULL))
-            for key in (
-            "model_coverage", "unmodeled_features", "degraded_submodules",
-            "unrecognized_config_fields", "unconsumed_config_fields",
-            "declared_quantization", "source_model_type",
-        )}
+            "model_coverage": cov.status,
+            "unmodeled_features": list(cov.unmodeled_features),
+            "degraded_submodules": list(cov.degraded_submodules),
+            "unrecognized_config_fields": list(cov.unrecognized_config_fields),
+            "unconsumed_config_fields": list(cov.unconsumed_config_fields),
+            "declared_quantization": case.model.lowering_hints.declared_quant_method,
+            "source_model_type": case.model.source_model_type,
+        }
     return _fingerprint(model)
 
 
@@ -679,7 +681,7 @@ def study(
                 if admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING:
                     raise ModelingError("serving_replay_requires_uncertified_structural_probe")
                 if pd_input is None or pd_prefill is None:
-                    if declared_field(case.runtime.metadata, "deployment_role").value_or(JsonNull.NULL) == "pd_disaggregated":
+                    if case.runtime.stack_context.deployment_role == "pd_disaggregated":
                         raise ModelingError("study_pd_serving_requires_pool_and_connector_declarations")
                     result = normalize_json_object(
                         evaluate_service(case, primitives=primitives, admission_mode=admission_mode).summary,

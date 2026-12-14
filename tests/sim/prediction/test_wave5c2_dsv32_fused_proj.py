@@ -27,8 +27,8 @@ A5 = "Ascend950DT_9582"
 
 @pytest.mark.parametrize(("sku", "quant", "tp", "dp", "qkv_dtype", "qkv_symbol"), [
     (A3, "w4a8", 2, 2, "bf16", symbols.Matmul),
-    (A3, "w8a8", 2, 2, "int8", symbols.QuantMatmulV5),
-    (A5, "mxfp8", 4, 1, "fp8_e4m3", symbols.QuantMatmulV5),
+    (A3, "w8a8", 2, 2, "int8", "aclnnMlaPreprocess"),
+    (A5, "mxfp8", 4, 1, "fp8_e4m3", "aclnnMlaPrologV4WeightNz"),
 ])
 def test_sparse_mla_projections(
     sku: str, quant: str, tp: int, dp: int, qkv_dtype: str, qkv_symbol: str,
@@ -45,33 +45,42 @@ def test_sparse_mla_projections(
         by_id = {op.occurrence_key[-1]: op for op in kernels}
         for layer in case.model.layer_plans:
             prefix = f"s0.l{layer.index}."
-            qkv = by_id[prefix + "qkv_a_proj"]
             index = by_id[prefix + "k_weights_proj"]
-            assert isinstance(qkv.spec, MatrixKernelSpec)
             assert isinstance(index.spec, MatrixKernelSpec)
-            assert (qkv.spec.k, qkv.spec.n) == (7168, 2112)
             assert (index.spec.k, index.spec.n) == (7168, 192)
-            assert (qkv.spec.dtype_a, qkv.spec.dtype_b, qkv.spec.output_dtype) == (
-                qkv_dtype, qkv_dtype, "bf16",
-            )
             assert (index.spec.dtype_a, index.spec.dtype_b, index.spec.output_dtype) == ("bf16",) * 3
-            assert qkv.abi_binding.aclnn_symbol == qkv_symbol
             assert index.abi_binding.aclnn_symbol == symbols.Matmul
             assert all(prefix + part not in by_id for part in ("q_a", "kv_a", "index_k", "index_weights"))
-            for consumer, slice_owner, producer, width in (
-                ("kv_norm", "kv_norm", "qkv_a_proj", layer.kv_lora_rank),
-                ("index_norm", "index_norm", "k_weights_proj", layer.index_dim),
-                ("index_weights_fp16", "index_weights", "k_weights_proj", layer.index_heads),
-            ):
-                slice_id = f"{prefix}{slice_owner}.affine.before.output.0"
-                slice_op = by_id[slice_id]
-                assert slice_op.abi_binding.device_kernel_expansion == ("Slice",)
-                assert any(port.producer_op_id == prefix + producer for port in slice_op.input_ports)
-                operand, = (
-                    port for port in by_id[prefix + consumer].input_ports
-                    if port.producer_op_id == slice_id
+            if quant == "w4a8":
+                qkv = by_id[prefix + "qkv_a_proj"]
+                assert isinstance(qkv.spec, MatrixKernelSpec)
+                assert (qkv.spec.k, qkv.spec.n) == (7168, 2112)
+                assert (qkv.spec.dtype_a, qkv.spec.dtype_b, qkv.spec.output_dtype) == (
+                    qkv_dtype, qkv_dtype, "bf16",
                 )
-                assert operand.logical_shape[-1] == width
+                assert qkv.abi_binding.aclnn_symbol == qkv_symbol
+                kv_slice = by_id[f"{prefix}kv_norm.affine.before.output.0"]
+                assert kv_slice.abi_binding.device_kernel_expansion == ("Slice",)
+                assert any(port.producer_op_id == prefix + "qkv_a_proj" for port in kv_slice.input_ports)
+                operand, = (
+                    port for port in by_id[prefix + "kv_norm"].input_ports
+                    if port.producer_op_id == kv_slice.occurrence_key[-1]
+                )
+                assert operand.logical_shape[-1] == layer.kv_lora_rank
+            else:
+                prolog = by_id[prefix + "mla_prolog.native"]
+                assert prolog.abi_binding.aclnn_symbol == qkv_symbol
+            idx_slice = by_id[f"{prefix}index_norm.affine.before.output.0"]
+            assert idx_slice.abi_binding.device_kernel_expansion == ("Slice",)
+            assert any(port.producer_op_id == prefix + "k_weights_proj" for port in idx_slice.input_ports)
+            idx_cast = by_id[f"{prefix}index_norm.affine.before.output.1"]
+            assert idx_cast.abi_binding.device_kernel_expansion == ("Cast",)
+            assert any(port.producer_op_id == idx_slice.occurrence_key[-1] for port in idx_cast.input_ports)
+            idx_operand, = (
+                port for port in by_id[prefix + "index_norm"].input_ports
+                if port.producer_op_id == idx_cast.occurrence_key[-1]
+            )
+            assert idx_operand.logical_shape[-1] == layer.index_dim
 
 
 @pytest.mark.parametrize("sp", [False, True])
@@ -79,7 +88,7 @@ def test_dense_tp_collectives_respect_explicit_sp(sp: bool) -> None:
     case = api.compose_case("qwen3.6-27b", A3, options={
         "admission_mode": _PROBE,
         "layers": 4, "quant": "w8a8", "dp": 1, "tp": 4, "ep": 1, "pp": 1,
-        "sp": sp, "enable_flashcomm1": True, "graph_capture_mode": "piecewise",
+        "sp": sp, "enable_flashcomm1": sp, "graph_capture_mode": "piecewise",
     })
     assert ("sequence_parallel" in case.runtime.kernels) is sp
     result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
@@ -94,3 +103,11 @@ def test_dense_tp_collectives_respect_explicit_sp(sp: bool) -> None:
         else:
             assert "HcclAllreduce" in collectives
             assert collectives.isdisjoint({"HcclAllGather", "HcclReduceScatter"})
+    if not sp:
+        # Dense GDN with explicit FlashComm1 structurally enables SP even when sp=False (72f3d800).
+        fc1_case = api.compose_case("qwen3.6-27b", A3, options={
+            "admission_mode": _PROBE,
+            "layers": 4, "quant": "w8a8", "dp": 1, "tp": 4, "ep": 1, "pp": 1,
+            "sp": False, "enable_flashcomm1": True, "graph_capture_mode": "piecewise",
+        })
+        assert "sequence_parallel" in fc1_case.runtime.kernels

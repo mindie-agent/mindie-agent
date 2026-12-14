@@ -20,7 +20,6 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.calibration_custody import (
     assert_no_blackbox_luts,
     canonical_bundle_sha256,
-    check_driver_quarantine,
     verify_calibration_bundle,
 )
 from mindie_agent.contracts.cann_abi import cann_version_in_window, parse_cann_version
@@ -206,9 +205,13 @@ def test_calibrated_dispatch_failure_reports_each_missing_base_metric():
 def test_dispatch_costs_are_required_when_the_plan_uses_them(field, metric):
     sku = "Ascend950DT_9582"
     table = load_primitives(sku)
-    if field == "stream_event_ms":
-        primitive = "P16_multistream_core_control"
+    calibrated = {"stream_event_ms": "P16_multistream_core_control",
+                  "aicpu_launch_floor_ms": "P17_aicpu_metadata_launch"}
+    if field in calibrated:
+        primitive = calibrated[field]
         cell = table.cell(primitive)
+        sealed = resolve_hardware_env(sku, primitive_table=Slot.of(table), required_dispatch_costs=(field,))
+        assert getattr(sealed.dispatch_envelope.value, field) == pytest.approx(cell.metrics[metric].p50.value / 1e6)
         cell = replace(cell, status="unmeasured", metrics={name: band for name, band in cell.metrics.items()
                                                            if name != metric})
         table = replace(table, primitives={**table.primitives, primitive: cell})
@@ -231,7 +234,9 @@ def test_dispatch_values_are_independent_and_aicpu_sync_needs_positive_floor():
     assert unsealed_first_issue.aiv_first_issue_ms == 0
     assert unsealed_first_issue.aiv_full_die_floor_ms == unsealed_first_issue.issue_interval_ms
     capture = CaptureEligibility(False, "eager", "aicpu_host_sync")
-    for candidate in (None, envelope, replace(envelope, aicpu_launch_floor_ms=float("inf"))):
+    expected = load_primitives("Ascend950DT_9582").cell("P17_aicpu_metadata_launch").metrics["aicpu_base_ns"]
+    assert invocation_dispatch_ms(env, capture) == pytest.approx(expected.p50.value / 1e6)
+    for candidate in (None, replace(envelope, aicpu_launch_floor_ms=0.0), replace(envelope, aicpu_launch_floor_ms=float("inf"))):
         hw = replace(env, primitive_binding=replace(env.primitive_binding, dispatch_envelope=Slot.of(candidate) if candidate is not None else Slot()))
         with pytest.raises(ModelingError, match="aicpu_host_sync_dispatch_cost_required"):
             invocation_dispatch_ms(hw, capture)
@@ -355,8 +360,13 @@ def test_calibration_custody_checks_seal_and_environment(tmp_path):
         verify_calibration_bundle(bundle)
     with pytest.raises(ValueError, match="CALIBRATION_FIREWALL_BLACKBOX_REJECTED"):
         assert_no_blackbox_luts({"nested": [[{"operator_scales": {"op": 1.2}}]]})
-    with pytest.raises(ValueError, match="CALIBRATION_DRIVER_QUARANTINED"):
-        check_driver_quarantine("A3", "V100R001C10SPC009B220")
+    fabric.update(env_fingerprint_id="probe", driver_version="26.1.1")
+    seal()
+    with pytest.raises(ValueError, match="CALIBRATION_ENVIRONMENT_CHANGED"):
+        verify_calibration_bundle(bundle)
+    doc["target_stack"]["driver_version"] = fabric["driver_version"]
+    seal()
+    assert verify_calibration_bundle(bundle).driver_version == "26.1.1"
 
 
 def test_inline_calibration_is_diagnostic_without_verified_members(tmp_path):
@@ -527,7 +537,6 @@ def test_leaf_program_derives_core_type_and_roofline_uses_stage_role():
         occ, ("probe",), "vector", gbsa_abi, (), (),
         VectorNormKernelSpec(variant="attention_metadata", rows=4, width=16),
         0, EMPTY_SLOT, 0, "eager", (), (),
-        declared_work=ResourceWorkTerms(hbm_read_bytes=128.0, hbm_write_bytes=128.0),
     )
     gbsa_program = VECTOR_DESCRIPTOR.kernel.build_program(gbsa_op, hw)
     assert gbsa_program.core_type == "AICPU"
@@ -587,9 +596,9 @@ def test_dtype_code_parsers_weight_formats_and_zero_raw_str_smuggling():
     with pytest.raises(ModelingError, match="cache_main_kv_dtype_requires_dtype_code"):
         CacheDtypeBinding("bf16", EMPTY_SLOT, EMPTY_SLOT, "", "", False, "ND", "none")
     with pytest.raises(ModelingError, match="cache_prefill_kv_handoff_dtype_requires_dtype_code"):
-        CacheDtypeBinding(DTypeCode.BF16, Slot.of("int8"), EMPTY_SLOT, "", "", False, "ND", "none")
+        CacheDtypeBinding(DTypeCode.BF16, Slot.of(DTypeCode.INT8.value), EMPTY_SLOT, "", "", False, "ND", "none")
     with pytest.raises(ModelingError, match="cache_index_cache_dtype_requires_dtype_code"):
-        CacheDtypeBinding(DTypeCode.BF16, EMPTY_SLOT, Slot.of("int8"), "", "", False, "ND", "none")
+        CacheDtypeBinding(DTypeCode.BF16, EMPTY_SLOT, Slot.of(DTypeCode.INT8.value), "", "", False, "ND", "none")
     with pytest.raises(ModelingError, match="cache_mamba_ssm_state_dtype_requires_optional_dtype_code"):
         CacheDtypeBinding(DTypeCode.BF16, EMPTY_SLOT, EMPTY_SLOT, "fp32", "", False, "ND", "none")
     with pytest.raises(ModelingError, match="cache_mamba_conv_state_dtype_requires_optional_dtype_code"):
@@ -597,7 +606,7 @@ def test_dtype_code_parsers_weight_formats_and_zero_raw_str_smuggling():
     with pytest.raises(ModelingError, match="cache_index_scale_dtype_requires_dtype_code"):
         CacheDtypeBinding(
             DTypeCode.BF16, EMPTY_SLOT, EMPTY_SLOT, "", "", False, "ND", "none",
-            index_scale_dtype=Slot.of("fp32"),
+            index_scale_dtype=Slot.of(DTypeCode.FP32.value),
         )
     with pytest.raises(ModelingError, match="invalid_post_load_source_format"):
         PostLoadWeightABI("attn.qkv", "not_a_weight", "bf16", "ND")
@@ -608,7 +617,7 @@ def test_dtype_code_parsers_weight_formats_and_zero_raw_str_smuggling():
     with pytest.raises(ModelingError, match="layer_quant_routed_activation_dtype_requires_dtype_code"):
         LayerQuantBinding(
             0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default",
-            routed_activation_dtype=Slot.of("int8"),
+            routed_activation_dtype=Slot.of(DTypeCode.INT8.value),
         )
     with pytest.raises(ModelingError, match="kv_quant_compute_dtype_requires_dtype_code"):
         KvChannelQuantization((4, 64), "bf16")
@@ -665,9 +674,11 @@ def test_b3b2_plan_and_graph_dtype_fields_reject_raw_str_smuggling():
     with pytest.raises(ModelingError, match="fused_expert_compute_dtypes_requires_optional_dtype_code"):
         PhysicalKernelOp(
             (0, 0, 0, "moe"), ("moe",), "moe_dispatch", abi, (), (),
-            VectorNormKernelSpec(variant="elementwise_generic"), 0, EMPTY_SLOT, 0, "eager", (), (),
+            VectorNormKernelSpec(variant="pointwise_alu"), 0, EMPTY_SLOT, 0, "eager", (), (),
             fused_expert_compute_dtypes=("bf16", ""),
         )
+    with pytest.raises(ModelingError, match="invalid_vector_norm_variant"):
+        VectorNormKernelSpec(variant="elementwise_generic")  # type: ignore[arg-type]
     with pytest.raises(ModelingError, match="physical_port_binding_dtype_requires_dtype_code"):
         PhysicalPortBinding("x", "prod", "out", "bf16")
     with pytest.raises(ModelingError, match="structural_alias_witness_dtype_requires_dtype_code"):

@@ -11,13 +11,10 @@
 """Recipe binding context, 3-ledger access/vector binding, and RecipeBook.
 
 [Role] Provide ``RecipeContext`` (including ``bind``, ``bind_access``, and
-  ``bind_vector``), ``Recipe``, ``ResourceEnvelope``, ``TransferRecipe``,
-  ``HostStaging``, ``RecurrentScan``, and ``RecipeBook`` dispatch.
-[Invariants] ``ResourceEnvelope.lower`` unconditionally rejects legacy envelope
-  bindings. ``bind_access`` conserves 3-ledger byte accounting; ``bind_vector``
+  ``bind_vector``), ``Recipe``, ``TransferRecipe``, and shared binding helpers.
+[Invariants] ``bind_access`` conserves 3-ledger byte accounting; ``bind_vector``
   lowers onto ``vec_issue`` and sub-pipes without a competing total vector row.
-[Timeouts & Locks] Selection/expansion caches are bounded by
-  ``_SELECT_CACHE_LIMIT`` and ``_EXPAND_CACHE_LIMIT``; no I/O or locks.
+[Timeouts & Locks] Pure in-memory resolution; no I/O or locks.
 [Side-Effect Policy] Pure recipe dispatch and binding; state mutations occur
   only on caller-supplied ``AdmissionMemoryView`` passed to ``bind_access``.
 """
@@ -25,7 +22,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
@@ -40,7 +36,15 @@ from typing import (
     runtime_checkable,
 )
 
-from mindie_agent.sim.ir.bindings import PrimitiveBandKey, PrimitiveTableBinding
+from mindie_agent.sim.ir.bindings import (
+    PrimitiveBandKey,
+    PrimitiveTableBinding,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, VectorSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, kernel_work_totals
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.primitives.schema import PrimitiveCell, PrimitiveTable
 from mindie_agent.sim.schema.common import ModelingError
@@ -49,7 +53,7 @@ from mindie_agent.sim.schema.hardware import NATIVE_WORK_UNITS
 from mindie_agent.sim.schema.hardware_links import TransportOptions
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue, freeze_json
 from mindie_agent.sim.schema.json_wire import is_wire_null, project_json
-from mindie_agent.sim.schema.operators import OpSpec, Work
+from mindie_agent.sim.schema.operators import Work
 
 from ..engine import Allocation
 from ..ownership import unit_group
@@ -163,16 +167,15 @@ def _snapshot_identity(value: _IdentityValue) -> _IdentityData:
     match value:
         case FrozenJsonMapping():
             return _IdentityMap(_snapshot_identity_fields(value), "frozen")
-        case dict():
-            return _IdentityMap(_snapshot_identity_fields(value))
         case Mapping():
-            return _IdentityMap(_snapshot_identity_fields(value), "readonly")
-        case list():
-            return _IdentitySequence(tuple(_snapshot_identity(item) for item in value), "list")
+            return _IdentityMap(_snapshot_identity_fields(value), "dict" if type(value) is dict else "readonly")
         case str():
             return value
         case Sequence():
-            return _IdentitySequence(tuple(_snapshot_identity(item) for item in value), "tuple")
+            return _IdentitySequence(
+                tuple(_snapshot_identity(item) for item in value),
+                "list" if type(value) is list else "tuple",
+            )
         case _:
             return value
 
@@ -223,25 +226,13 @@ def _burst_rule(item: BurstTurnRule | MemoryAccessBurstPenalty | Mapping[str, Js
         return item
     if not isinstance(item, Mapping):
         item = item.to_dict()
-    max_row = item.get("max_row_bytes", JsonNull.NULL)
-    max_stride = item.get("max_stride_bytes", JsonNull.NULL)
-    min_row = item.get("min_row_bytes", 0)
-    min_stride = item.get("min_stride_bytes", 0)
+    max_row, max_stride = item.get("max_row_bytes", JsonNull.NULL), item.get("max_stride_bytes", JsonNull.NULL)
+    min_row, min_stride = item.get("min_row_bytes", 0), item.get("min_stride_bytes", 0)
     if TYPE_CHECKING:
         assert isinstance(min_row, int) and isinstance(min_stride, int)
         assert isinstance(max_row, (int, JsonNull)) and isinstance(max_stride, (int, JsonNull))
-    if not is_wire_null(max_row):
-        if TYPE_CHECKING:
-            assert isinstance(max_row, int)
-        row_limit = Slot.of(max_row)
-    else:
-        row_limit = EMPTY_SLOT
-    if not is_wire_null(max_stride):
-        if TYPE_CHECKING:
-            assert isinstance(max_stride, int)
-        stride_limit = Slot.of(max_stride)
-    else:
-        stride_limit = EMPTY_SLOT
+    row_limit = EMPTY_SLOT if is_wire_null(max_row) else Slot.of(int(max_row)) if isinstance(max_row, int) else EMPTY_SLOT
+    stride_limit = EMPTY_SLOT if is_wire_null(max_stride) else Slot.of(int(max_stride)) if isinstance(max_stride, int) else EMPTY_SLOT
     penalty = item["penalty_bytes"]
     match item:
         case {"evidence_id": evidence_id}:
@@ -249,8 +240,7 @@ def _burst_rule(item: BurstTurnRule | MemoryAccessBurstPenalty | Mapping[str, Js
         case _:
             evidence_id = ""
     if TYPE_CHECKING:
-        assert isinstance(penalty, (int, float))
-        assert isinstance(evidence_id, str)
+        assert isinstance(penalty, (int, float)) and isinstance(evidence_id, str)
     return BurstTurnRule(min_row, row_limit, min_stride, stride_limit, penalty, evidence_id)
 
 
@@ -320,11 +310,14 @@ def _stable_identity(value: _IdentityValue) -> _IdentityValue:
             raise TypeError(f"service_identity_value_not_serializable:{type(value).__name__}")
 
 
+_ProgramOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+
+
 @dataclass(frozen=True, slots=True)
 class _RecipeContextFields:
     """Keep the positional field order of the public RecipeContext dataclass."""
 
-    op: OpSpec | None
+    op: _ProgramOp | None
     work: Mapping[str, float]
     resource_names: Mapping[str, str]
     rates: Mapping[str, float]
@@ -387,7 +380,7 @@ class RecipeContext(_RecipeContextFields):
 
     def __init__(
         self,
-        op: OpSpec | None,
+        op: _ProgramOp | None,
         work: Mapping[str, float],
         resource_names: Mapping[str, str],
         rates: Mapping[str, float],
@@ -414,7 +407,7 @@ class RecipeContext(_RecipeContextFields):
         group_buffers: tuple[str, ...] = (),
         joint_native_service: Mapping[str, JsonValue] | None | _RecipeInput = _RecipeInput.OMITTED,
         service_regime: Mapping[str, JsonValue] | None | _RecipeInput = _RecipeInput.OMITTED,
-        mac_caps: Mapping[str, float] = field(default_factory=dict),
+        mac_caps: Mapping[str, float] | None = None,
         mac_service: Mapping[str, JsonValue] | None | _RecipeInput = _RecipeInput.OMITTED,
         program_recipe: Recipe | None = None,
         transport_options: _IdentityValue | _RecipeInput = _RecipeInput.OMITTED,
@@ -446,24 +439,6 @@ class RecipeContext(_RecipeContextFields):
     ) -> None:
         if minimum_provenance is not None:
             minimum_fields = snapshot_json_fields(minimum_provenance)
-        if pool_names is None:
-            pool_names = {}
-        if resource_units is None:
-            resource_units = {}
-        if compute_peaks is None:
-            compute_peaks = {}
-        if pool_units is None:
-            pool_units = {}
-        if service_modes is None:
-            service_modes = {}
-        if native_work is None:
-            native_work = {}
-        if work_units is None:
-            work_units = dict(NATIVE_WORK_UNITS)
-        if transaction_frames is None:
-            transaction_frames = {}
-        if pool_capacities is None:
-            pool_capacities = {}
         if store_queues is not None:
             queue_fields = tuple(_StoreQueue(name, snapshot_json_fields(values)) for name, values in store_queues.items())
         if joint_native_service is not _RecipeInput.OMITTED:
@@ -476,29 +451,28 @@ class RecipeContext(_RecipeContextFields):
             transport_projection = _snapshot_identity(transport_identity)
         if declared_physical_rates is not _RecipeInput.OMITTED:
             physical_rate_fields = None if declared_physical_rates is None else _snapshot_identity_fields(declared_physical_rates)
-        if allocation_versions is None:
-            allocation_versions = {}
-        if service_caps is None:
-            service_caps = {}
-        if phase_link_work is None:
-            phase_link_work = {}
         identity = _project_identity_fields(identity_fields) if service_identity is None else dict(service_identity)
         declared_transport = identity.pop("transport_options", None)
         if transport_options is _RecipeInput.OMITTED:
             transport_options = _project_identity(transport_data)
         if transport_options is None:
             transport_options = declared_transport
-        identity_fields = _snapshot_identity_fields(identity)
-        transport_data = _snapshot_identity(transport_options)
         _RecipeContextFields.__init__(
-            self, op, work, resource_names, rates, core_count, minimum_ms, minimum_fields, setup_ms, pool_names,
-            resource_units, compute_peaks, pool_units, service_modes, native_work, identity_fields,
-            record_service, work_units, service_boundary, transaction_frames, collective_plan, pool_capacities,
-            record_mapping, invocation_timing, queue_fields, group_buffers, joint_service_fields, regime_fields,
-            mac_caps, mac_service_fields, program_recipe, transport_data, transport_projection,
-            physical_mechanisms, compute_arch, datapath, stream_owners, primitive_table, primitive_coverage_gaps,
-            physical_rate_fields, admission_memory_view, allocation_versions, requests, padded_tokens, layout,
-            service_caps, phase_link_work,
+            self, op, work, resource_names, rates, core_count, minimum_ms, minimum_fields, setup_ms,
+            {} if pool_names is None else pool_names, {} if resource_units is None else resource_units,
+            {} if compute_peaks is None else compute_peaks, {} if pool_units is None else pool_units,
+            {} if service_modes is None else service_modes, {} if native_work is None else native_work,
+            _snapshot_identity_fields(identity), record_service,
+            dict(NATIVE_WORK_UNITS) if work_units is None else work_units, service_boundary,
+            {} if transaction_frames is None else transaction_frames, collective_plan,
+            {} if pool_capacities is None else pool_capacities, record_mapping, invocation_timing,
+            queue_fields, group_buffers, joint_service_fields, regime_fields,
+            {} if mac_caps is None else mac_caps, mac_service_fields, program_recipe,
+            _snapshot_identity(transport_options), transport_projection, physical_mechanisms,
+            compute_arch, datapath, stream_owners, primitive_table, primitive_coverage_gaps,
+            physical_rate_fields, admission_memory_view,
+            {} if allocation_versions is None else allocation_versions, requests, padded_tokens, layout,
+            {} if service_caps is None else service_caps, {} if phase_link_work is None else phase_link_work,
         )
 
     @property
@@ -575,15 +549,34 @@ class RecipeContext(_RecipeContextFields):
         layout: str | None = None, axes: _IdentityValue = None,
     ) -> Self:
         """Bind explicitly identified phase work without repeating kernel setup."""
-        if TYPE_CHECKING:
-            assert self.op is not None
-        op = work.apply(self.op)
+        current = self.op
+        if current is None:
+            raise ModelingError("for_phase_requires_operator")
         identity = {**self.service_identity, "kernel": kernel}
+        if isinstance(current, LogicalOpNode):
+            lowering = replace(current.execution.lowering, kernel=Slot.of(SymbolName(kernel)))
+            outputs = (
+                tuple(replace(spec, dtype=parse_dtype_code(dtype)) for spec in current.logical_outputs)
+                if (dtype is not None and current.logical_outputs) else current.logical_outputs
+            )
+            attrs = (
+                replace(current.logical_attrs, view=Slot.of(True))
+                if (layout is not None and layout.strip().lower() == "strided") else current.logical_attrs
+            )
+            op: _ProgramOp = replace(
+                current, logical_outputs=outputs, logical_attrs=attrs,
+                execution=replace(current.execution, lowering=lowering),
+            )
+        else:
+            abi = replace(current.abi_binding, implementation_id=kernel)
+            phys_outputs = (
+                tuple(replace(out, dtype=parse_dtype_code(dtype)) for out in current.outputs)
+                if (dtype is not None and current.outputs) else current.outputs
+            )
+            op = replace(current, abi_binding=abi, outputs=phys_outputs)
         if dtype is not None:
-            op = replace(op, dtype=dtype)
             identity["dtype"] = dtype
         if layout is not None:
-            op = replace(op, layout=layout)
             identity["layout"] = layout
         if axes is not None:
             identity["axes"] = axes
@@ -633,46 +626,73 @@ class RecipeContext(_RecipeContextFields):
         names = self.resource_names
         if not {"mte2_aic", "mte2_aiv"}.intersection(names):
             return "mte2"
-        if TYPE_CHECKING:
-            assert self.op is not None
-        declared = self.op.execution.memory.read_pipe.text_or("")
-        if declared in {"aic", "aiv"}:
-            return read_role(names, aiv=0 if declared == "aiv" else None)
+        op = self.op
+        match op:
+            case LogicalOpNode():
+                declared = op.execution.memory.read_pipe.text_or("")
+                if declared in {"aic", "aiv"}:
+                    return read_role(names, aiv=0 if declared == "aiv" else None)
+            case _:
+                pass
         if aiv is None:
-            raw_flops = 0.0
-            with suppress(AttributeError):
-                raw_flops = self.op.flops
-            flops = float(raw_flops or 0.0)
-            raw_vector = 0.0
-            with suppress(AttributeError):
-                raw_vector = self.op.vector_ops
-            vector = float(raw_vector or 0.0)
-            aiv = flops <= 0.0 and vector > 0.0
+            cube = float(self.native_work["cube"]) if "cube" in self.native_work else 0.0
+            vec = float(self.native_work["vector"]) if "vector" in self.native_work else 0.0
+            if cube > 0.0 or vec > 0.0:
+                aiv = cube <= 0.0 and vec > 0.0
+            else:
+                match op:
+                    case PhysicalKernelOp():
+                        aic_ops, aiv_ops = kernel_work_totals(op)
+                        aiv = aic_ops <= 0 and aiv_ops > 0
+                    case LogicalOpNode():
+                        core = op.execution.lowering.execution_core.text_or("")
+                        if core in {"aic", "aiv"}:
+                            aiv = core == "aiv"
+                        elif op.execution.lowering.program_kind == Slot.of("matmul") or op.logical_attrs.matrix_geometry.present:
+                            aiv = False
+                        else:
+                            aiv = op.semantics.present and isinstance(op.semantics.value, (VectorSemantics, NormPointwiseSemantics))
+                    case None:
+                        aiv = False
         return read_role(names, aiv=0 if aiv else None)
 
     def _op_family(self) -> str:
-        op = self.op
-        if TYPE_CHECKING:
-            assert op is not None
-        with suppress(AttributeError):
-            return op.family
-        return ""
+        match self.op:
+            case LogicalOpNode() as op:
+                sem_family = op.execution.lowering.semantic_family
+                return sem_family.value.value if sem_family.present else op.semantic_kind
+            case PhysicalKernelOp() as op:
+                return op.family
+            case None:
+                return ""
 
-    def _op_recipe(self) -> str:
-        op = self.op
-        if TYPE_CHECKING:
-            assert op is not None
-        with suppress(AttributeError):
-            return op.recipe
-        return ""
+    def _op_binding_label(self) -> str:
+        match self.op:
+            case PhysicalKernelOp() as op:
+                abi = op.abi_binding
+                return abi.implementation_id or abi.abi_id or abi.aclnn_symbol
+            case LogicalOpNode() as op:
+                lowering = op.execution.lowering
+                if lowering.kernel.present:
+                    return lowering.kernel.value.value
+                if lowering.implementation.present:
+                    return lowering.implementation.value
+                if lowering.native_kind.present:
+                    return lowering.native_kind.value.value
+                if lowering.aclnn_symbol.present:
+                    return lowering.aclnn_symbol.value.value
+                return ""
+            case None:
+                return ""
 
     def _op_stream(self) -> str:
-        op = self.op
-        if TYPE_CHECKING:
-            assert op is not None
-        with suppress(AttributeError):
-            return op.stream
-        return ""
+        match self.op:
+            case LogicalOpNode() as op:
+                return op.stream
+            case PhysicalKernelOp() as op:
+                return f"s{op.stream_id}" if op.stream_id else ""
+            case None:
+                return ""
 
     def bind(self, work: Work) -> dict[str, float]:
         """Resolve typed stage work onto shared physical resources, in ms units."""
@@ -705,7 +725,7 @@ class RecipeContext(_RecipeContextFields):
                 raise ModelingError(
                     f"physical_resource_rate_missing:{role}:"
                     f"{self._op_family()}:"
-                    f"{self._op_recipe()}"
+                    f"{self._op_binding_label()}"
                 )
             name = self.resource_names[role]
             demand[name] = demand.get(name, 0) + amount
@@ -713,20 +733,10 @@ class RecipeContext(_RecipeContextFields):
 
     @property
     def effective_aic_cores(self) -> int:
-        owners = self.stream_owners
-        if owners is not None:
-            limit = None
-            with suppress(AttributeError):
-                limit = owners.aic_limit
-            if limit is not None:
-                return int(owners.aic_limit)
-        datapath = self.datapath
-        if datapath is not None:
-            count = None
-            with suppress(AttributeError):
-                count = datapath.aic_count
-            if count is not None:
-                return int(datapath.aic_count)
+        if self.stream_owners is not None:
+            return int(self.stream_owners.aic_limit)
+        if self.datapath is not None:
+            return int(self.datapath.aic_count)
         return int(self.core_count)
 
     def _units_for(self, role: str, physical: str, default: int) -> int:
@@ -740,20 +750,10 @@ class RecipeContext(_RecipeContextFields):
 
     @property
     def effective_aiv_cores(self) -> int:
-        owners = self.stream_owners
-        if owners is not None:
-            limit = None
-            with suppress(AttributeError):
-                limit = owners.aiv_limit
-            if limit is not None:
-                return int(owners.aiv_limit)
-        datapath = self.datapath
-        if datapath is not None:
-            count = None
-            with suppress(AttributeError):
-                count = datapath.aiv_count
-            if count is not None:
-                return int(datapath.aiv_count)
+        if self.stream_owners is not None:
+            return int(self.stream_owners.aiv_limit)
+        if self.datapath is not None:
+            return int(self.datapath.aiv_count)
         return self._units_for("vector", self.resource_names.get("vector", "vector"), self.core_count)
 
     def bind_coupled_stream_placement(
@@ -761,19 +761,14 @@ class RecipeContext(_RecipeContextFields):
     ) -> dict[str, tuple[int, ...]]:
         """Bind largest proportional AIC/AIV subset from active ``stream_owners``."""
         owners = self.stream_owners
-        if owners is None:
-            return {}
-        isolation = "shared_cap"
-        with suppress(AttributeError):
-            isolation = owners.isolation
-        if isolation != "disjoint":
+        if owners is None or owners.isolation != "disjoint":
             return {}
         aic_name = self.resource_names.get(aic_role, aic_role)
         aiv_name = self.resource_names.get(aiv_role, aiv_role)
-        aic_total = self._units_for(aic_role, aic_name, self.core_count)
-        aiv_total = self._units_for(aiv_role, aiv_name, self.core_count)
         aic_sub, aiv_sub = proportional_coupled_placement(
-            owners.aic, owners.aiv, aic_total, aiv_total,
+            owners.aic, owners.aiv,
+            self._units_for(aic_role, aic_name, self.core_count),
+            self._units_for(aiv_role, aiv_name, self.core_count),
         )
         return {aic_name: aic_sub, aiv_name: aiv_sub}
 
@@ -802,18 +797,11 @@ class RecipeContext(_RecipeContextFields):
         """Validate post-binding per-owner placement and private buffer units on one ``Stage``."""
         from ..streams import MAIN_STREAM, validate_stage_owners
 
-        owners = self.stream_owners if stream_owners is None else stream_owners
-        stream_id = self._op_stream() or MAIN_STREAM
         validate_stage_owners(
-            stage,
-            self.datapath,
-            resource_names=self.resource_names,
-            resource_units=self.resource_units,
-            owners=owners,
-            stream_id=stream_id,
-            pool_names=self.pool_names,
-            pool_units=self.pool_units,
-            require_placement=require_placement,
+            stage, self.datapath, resource_names=self.resource_names, resource_units=self.resource_units,
+            owners=self.stream_owners if stream_owners is None else stream_owners,
+            stream_id=self._op_stream() or MAIN_STREAM, pool_names=self.pool_names,
+            pool_units=self.pool_units, require_placement=require_placement,
         )
 
     def validate_program_placement(
@@ -822,46 +810,33 @@ class RecipeContext(_RecipeContextFields):
         """Validate post-binding per-owner placements and grant/release pairs on a ``Program``."""
         from ..streams import MAIN_STREAM, validate_program_owners
 
-        owners = self.stream_owners if stream_owners is None else stream_owners
-        stream_id = self._op_stream() or MAIN_STREAM
         validate_program_owners(
-            program,
-            self.datapath,
-            resource_names=self.resource_names,
-            resource_units=self.resource_units,
-            owners=owners,
-            stream_id=stream_id,
-            pool_names=self.pool_names,
-            pool_units=self.pool_units,
-            require_placement=require_placement,
+            program, self.datapath, resource_names=self.resource_names, resource_units=self.resource_units,
+            owners=self.stream_owners if stream_owners is None else stream_owners,
+            stream_id=self._op_stream() or MAIN_STREAM, pool_names=self.pool_names,
+            pool_units=self.pool_units, require_placement=require_placement,
         )
 
     def check_live_buffers(
-        self,
-        buffers: Sequence[LiveBufferSpec],
-        *,
-        family: str = "",
-        uses_simt: bool = False,
-        fused: bool = False,
-        kernel_abi: str = "",
-        simt_ub_carveout_bytes: int = 0,
+        self, buffers: Sequence[LiveBufferSpec], *, family: str = "", uses_simt: bool = False,
+        fused: bool = False, kernel_abi: str = "", simt_ub_carveout_bytes: int = 0,
     ) -> tuple[OwnerPoolPeak, ...]:
         """Verify live on-chip/L2 buffer peaks via ``tile_solver.check_live_buffers``."""
         from ..runtime.tile_solver import check_live_buffers
 
         return check_live_buffers(
-            buffers,
-            self,
-            family=family or str(self._op_family() or "buffers"),
-            uses_simt=uses_simt,
-            fused=fused,
-            kernel_abi=kernel_abi,
+            buffers, self, family=family or str(self._op_family() or "buffers"),
+            uses_simt=uses_simt, fused=fused, kernel_abi=kernel_abi,
             simt_ub_carveout_bytes=simt_ub_carveout_bytes,
         )
 
     @property
-    def template_op(self) -> OpSpec | None:
-        return self.op if isinstance(self.op, OpSpec) else None
+    def logical_op(self) -> LogicalOpNode | None:
+        return self.op if isinstance(self.op, LogicalOpNode) else None
+
+    @property
+    def physical_op(self) -> PhysicalKernelOp | None:
+        return self.op if isinstance(self.op, PhysicalKernelOp) else None
 
     @property
     def template_datapath(self) -> DatapathCapabilitySpec | None:
@@ -956,12 +931,10 @@ class RecipeContext(_RecipeContextFields):
         if arch != "generic":
             cache_policy_for_arch(arch, pattern.cache_policy)
         l2_row = self.resource_names.get("l2", "l2")
-        if l2_bytes_per_ms is not None:
-            l2_rate = float(l2_bytes_per_ms)
-        elif l2_row in self.rates:
-            l2_rate = float(self.rates[l2_row])
-        else:
-            l2_rate = hit_rate
+        l2_rate = (
+            float(l2_bytes_per_ms) if l2_bytes_per_ms is not None
+            else (float(self.rates[l2_row]) if l2_row in self.rates else hit_rate)
+        )
         bus = hbm_bus
         if bus is None:
             if "hbm" not in self.resource_names:
@@ -969,48 +942,28 @@ class RecipeContext(_RecipeContextFields):
             hbm_name = self.resource_names["hbm"]
             hbm_rate = float(self.rates[hbm_name])
             mechanisms = self.physical_mechanisms
-            if TYPE_CHECKING:
-                assert isinstance(mechanisms, _HbmAlpha)
-            alpha: float | None = None
-            with suppress(AttributeError):
-                alpha = mechanisms.hbm_rw_alpha
+            alpha: float | None = mechanisms.hbm_rw_alpha if isinstance(mechanisms, _HbmAlpha) else None
             if alpha is None:
                 alpha = self.datapath.hbm_rw_alpha if self.datapath is not None else 0.0
                 if not alpha and primitive is not None and primitive.supported:
                     band = primitive.metrics.get("hbm_rw_alpha")
                     alpha = band.p50.value_or(alpha) if band is not None else alpha
             bus = HbmBusSpec(
-                die=pattern.die,
-                read_bytes_per_ms=hbm_rate,
-                write_bytes_per_ms=hbm_rate,
-                alpha_rw=float(alpha or 0.0),
-                row_r=f"{hbm_name}:r",
-                row_w=f"{hbm_name}:w",
-                ctr_r=f"{hbm_name}:ctr_r",
-                ctr_w=f"{hbm_name}:ctr_w",
+                die=pattern.die, read_bytes_per_ms=hbm_rate, write_bytes_per_ms=hbm_rate,
+                alpha_rw=float(alpha or 0.0), row_r=f"{hbm_name}:r", row_w=f"{hbm_name}:w",
+                ctr_r=f"{hbm_name}:ctr_r", ctr_w=f"{hbm_name}:ctr_w",
             )
         if memory is not None and not bus.memory_access.present:
             bus = replace(bus, memory_access=Slot.of(memory))
         return bind_memory_access(
-            pattern,
-            state=Slot.of(state) if state is not None else EMPTY_SLOT,
-            hbm_bus=bus,
-            copy_hit_bytes_per_ms=hit_rate,
-            copy_miss_bytes_per_ms=miss_rate,
-            l2_bytes_per_ms=l2_rate,
-            nominal_pipe_bytes_per_ms=Slot.of(pipe_rate),
-            pipe_row_id=pipe_row,
-            l2_row_id=l2_row,
-            burst_rules=burst_rules,
-            commit=commit,
+            pattern, state=Slot.of(state) if state is not None else EMPTY_SLOT, hbm_bus=bus,
+            copy_hit_bytes_per_ms=hit_rate, copy_miss_bytes_per_ms=miss_rate, l2_bytes_per_ms=l2_rate,
+            nominal_pipe_bytes_per_ms=Slot.of(pipe_rate), pipe_row_id=pipe_row, l2_row_id=l2_row,
+            burst_rules=burst_rules, commit=commit,
         )
 
     def bind_vector(
-        self,
-        groups: Sequence[VectorInstructionGroup],
-        *,
-        clock_hz: float | None = None,
-        target_eff: float = 1.0,
+        self, groups: Sequence[VectorInstructionGroup], *, clock_hz: float | None = None, target_eff: float = 1.0,
     ) -> BoundVectorOp:
         """Lower typed AIV instruction groups onto ``vec_issue`` and sub-pipes."""
         issue_name = self.resource_names.get("vec_issue", "vec_issue")
@@ -1024,43 +977,23 @@ class RecipeContext(_RecipeContextFields):
                 pipe_rates[pipe] = float(self.rates[rname])
                 res_map[pipe] = rname
         raw_clock = clock_hz
-        if raw_clock is None and self.compute_arch is not None:
-            raw_clock = (clock_hz_entry.value if (clock_hz_entry := self.compute_arch.clock_hz).present else None)
-        if raw_clock is None and self.datapath is not None:
-            raw_clock = (clock_hz_entry.value if (clock_hz_entry := self.datapath.clock_hz).present else None)
+        if raw_clock is None and self.compute_arch is not None and self.compute_arch.clock_hz.present:
+            raw_clock = self.compute_arch.clock_hz.value
+        if raw_clock is None and self.datapath is not None and self.datapath.clock_hz.present:
+            raw_clock = self.datapath.clock_hz.value
         if raw_clock is None or isinstance(raw_clock, bool):
             raise ModelingError("bind_vector_clock_hz_missing")
         resolved_clock = float(raw_clock)
         if not math.isfinite(resolved_clock) or resolved_clock <= 0.0:
             raise ModelingError("bind_vector_clock_hz_missing")
         return bind_vector_groups(
-            groups,
-            issue_rate_per_ms=float(self.rates[issue_name]),
-            pipe_rates_per_ms=pipe_rates,
-            clock_hz=resolved_clock,
-            target_eff=target_eff,
-            resource_names=res_map,
+            groups, issue_rate_per_ms=float(self.rates[issue_name]), pipe_rates_per_ms=pipe_rates,
+            clock_hz=resolved_clock, target_eff=target_eff, resource_names=res_map,
         )
 
 
 class Recipe(Protocol):
     def lower(self, context: RecipeContext) -> Program: ...
-
-
-@runtime_checkable
-class MacServiceTilingRecipe(Protocol):
-    """Typed L2 contract for recipes that can rebind MAC-service tiling."""
-
-    def with_mac_service_tiling(
-        self, execution: Mapping[str, JsonValue],
-    ) -> tuple[Recipe, dict[str, int]] | None: ...
-
-
-class ResourceEnvelope:
-    """Removed production fallback; retained only to reject legacy bindings."""
-
-    def lower(self, context: RecipeContext) -> KernelProgram:
-        raise ModelingError("resource_envelope_banned")
 
 
 @dataclass(frozen=True)

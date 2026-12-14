@@ -851,7 +851,7 @@ _EXPLICIT_NON_PR_GATES: dict[str, str] = {
     "scripts/ci/check_l4_ownership.py": "L4 release ownership audit run during release sign-off",
     "scripts/ci/check_perf_regression.py": "benchmark perf regression suite run on dedicated runner",
     "scripts/ci/check_shard_disjointness.py": "multi-shard wave preflight orchestrator tool",
-    "scripts/ci/sim/check_template_provenance.py": "requires external local Ascend/ops-transformer repo checkout",
+    "scripts/ci/sim/check_operator_provenance.py": "requires local ops-transformer and vllm-ascend Git objects",
 }
 
 

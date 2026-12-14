@@ -275,6 +275,110 @@ def test_rpc_worker_zero_mindie_imports() -> None:
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux PR_SET_PDEATHSIG follows the spawning thread")
+@pytest.mark.parametrize("use_ssh", [False, True], ids=["worker", "ssh"])
+def test_rpc_pool_outlives_first_request_thread(
+    local_worker_pool: tuple[RpcConnectionPool, str, Path], loopback_ssh: Path, use_ssh: bool,
+) -> None:
+    injected, target, workspace = local_worker_pool
+    pool = ensure_rpc_pool() if use_ssh else injected
+    spec = resolve_target(target)
+    deadline = Deadline.from_timeout(10.0)
+
+    def request() -> RpcConnection:
+        conn = pool.acquire(spec, deadline=deadline)
+        result = conn.call("stat", {"path": str(workspace)}, deadline=deadline)
+        assert result.ok and result.result["is_dir"] and result.req_id == 1
+        return conn
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as callers:
+        first = callers.submit(request).result(timeout=deadline.remaining_s())
+
+    # Joining the caller must leave the original worker available for request 2.
+    assert first._process is not None
+    with pytest.raises(TimeoutError):
+        first._process.wait(timeout=0.15)
+    second = pool.acquire(spec, deadline=deadline)
+    assert second is first
+    result = second.call("stat", {"path": str(workspace)}, deadline=deadline)
+    assert result.ok and result.result["is_dir"] and result.req_id == 2
+
+    pool.close_all()
+    assert not first.is_alive and first.exit_code() is not None
+    assert pool.pool_size() == 0
+    assert request() is not first
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pooled child ownership")
+@pytest.mark.parametrize("interrupt", ["deadline", "close", "queued"])
+def test_rpc_pool_releases_late_worker_and_reuses_slot(
+    local_worker_pool: tuple[RpcConnectionPool, str, Path], interrupt: str,
+) -> None:
+    from mindie_agent.remote.ssh_pool import read_only, repair_allowed
+
+    injected, target, workspace = local_worker_pool
+    spec = resolve_target(target)
+    started, release = threading.Event(), threading.Event()
+    workers: list[RpcConnection] = []
+    contexts: list[bool] = []
+
+    def connect(t: TargetSpec, p: AuthProfile | None, key: str, deadline: Deadline) -> RpcConnection:
+        assert injected._connector is not None
+        contexts.append(repair_allowed())
+        conn = injected._connector(t, p, key, deadline)
+        workers.append(conn)
+        if len(workers) == 1:
+            started.set()
+            assert release.wait(timeout=8.0)
+        return conn
+
+    pool = RpcConnectionPool(max_slots=1, connector=connect)
+
+    def acquire_read_only(timeout: float) -> RpcConnection:
+        with read_only():
+            return pool.acquire(spec, deadline=Deadline.from_timeout(timeout))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as callers:
+        pending = callers.submit(acquire_read_only, 10.0 if interrupt == "close" else 1.5)
+        try:
+            assert started.wait(timeout=4.0)
+            if interrupt != "close":
+                assert isinstance(pending.exception(timeout=3.0), TimeoutError)
+            if interrupt == "queued":
+                # The expired caller released its slot but its connector still owns the only thread.
+                pending = callers.submit(acquire_read_only, 10.0)
+                budget = Deadline.from_timeout(2.0)
+                with pool._cond:
+                    while not pool._connecting_slots:
+                        assert not budget.is_expired()
+                        pool._cond.wait(timeout=0.01)
+            if interrupt != "deadline":
+                callers.submit(pool.close_all).result(timeout=2.0)
+                # The new pool can acquire its only slot before the old connector returns.
+                current = pool.acquire(spec, deadline=Deadline.from_timeout(3.0))
+                if interrupt == "close":
+                    release.set()
+                with pytest.raises(RemoteError) as failure:
+                    pending.result(timeout=2.0)
+                assert failure.value.code == "rpc_pool_closed"
+                assert failure.value.submission_state is SubmissionState.NOT_SENT
+                release.set()
+            else:
+                release.set()
+                current = pool.acquire(spec, deadline=Deadline.from_timeout(3.0))
+            assert workers[0]._process is not None
+            workers[0]._process.wait(timeout=2.0)
+            assert contexts == [False, True]
+            assert workers[0].exit_code() is not None
+            assert workers[1] is current and pool.pool_size() == 1
+            assert current.call("stat", {"path": str(workspace)}, deadline=Deadline.from_timeout(2.0)).ok
+        finally:
+            release.set()
+            pool.close_all()
+
+
+@pytest.mark.tier1
 def test_rpc_worker_dual_lane_control_never_starved_and_cancel_fast(
     local_worker_pool: tuple[RpcConnectionPool, str, Path],
 ) -> None:

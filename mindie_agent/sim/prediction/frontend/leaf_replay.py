@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Bind the attention and indexer leaves for the shared serving Engine."""
+"""Bind attention and indexer leaves for the shared serving Engine via pure SSA cores."""
 
 from __future__ import annotations
 
@@ -22,12 +22,11 @@ from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env, resolve_runtime_env_semantics
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import (
-    _communication_group,
-    _compile_rank,
-    _kernel_spec,
-    _matrix_precision,
-    _rank_inputs,
-    logical_nodes,
+    build_kernel_spec,
+    communication_group,
+    compile_rank,
+    prepare_rank_inputs,
+    project_logical_nodes,
     validate_standalone_leaf_family,
 )
 from mindie_agent.sim.hub.quant_resolver import resolve_checkpoint_quant
@@ -36,28 +35,29 @@ from mindie_agent.sim.ir.bindings import (
     LayerQuantBinding,
     ResolvedAbiCapability,
     ResolvedCheckpointQuant,
-    parse_dtype_code,
 )
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
-from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
     LeafKernelSpec,
     MoeRoutingKernelSpec,
 )
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
+    LogicalOpNode,
     ParallelTopology,
     SpeculativeContract,
 )
 from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.engine import Engine, Event
 from mindie_agent.sim.prediction.frontend.shared_expert_builders import (
-    shared_swiglu_replay_inputs,
-    swiglu_boundary,
+    shared_swiglu_replay_inputs_logical,
+    swiglu_boundary_logical,
 )
+from mindie_agent.sim.prediction.fusion_regions import node_primary_dtype
 from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan
+from mindie_agent.sim.prediction.physical_recipe_base import work_from_op
 from mindie_agent.sim.prediction.program.binding import Recipe, RecipeContext
 from mindie_agent.sim.prediction.program.recipes import (
     ExecutionPrograms,
@@ -72,10 +72,7 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
 from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec, Work, operator_choice
-from mindie_agent.sim.schema.step import RankOps
+from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.workload import RequestView, commit_tokens_for_view
 
 if TYPE_CHECKING:
@@ -84,6 +81,8 @@ if TYPE_CHECKING:
     from mindie_agent.sim.prediction.program.stages import Program
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
+
+_ROUTE_NORMALIZE_ROLE = Slot.of("route_normalize")
 
 
 class _LeafReplayEnvironment(Protocol):
@@ -122,9 +121,9 @@ class _ReplayLeafProgram:
         return bound.start(engine, name, ready, owner=owner)
 
 
-def _isolate_for_replay(op: OpSpec) -> OpSpec:
-    """Strip graph-local producer links so single-op replay lowers standalone."""
-    ports = op.ports
+def isolate_for_replay_logical(node: LogicalOpNode) -> LogicalOpNode:
+    """Strip graph-local producer links from one SSA ``LogicalOpNode`` for standalone replay."""
+    ports = node.ports
     if ports.affine_realizations:
         ports = replace(ports, affine_realizations=())
     if any(port.producer.present for port in ports.tensor_inputs):
@@ -133,7 +132,7 @@ def _isolate_for_replay(op: OpSpec) -> OpSpec:
             if port.producer.present else port
             for port in ports.tensor_inputs
         ))
-    execution = op.execution
+    execution = node.execution
     native = execution.lowering.native_implementation
     if native.present and any(port.producer.present for port in native.value.inputs):
         stripped = tuple(
@@ -144,7 +143,62 @@ def _isolate_for_replay(op: OpSpec) -> OpSpec:
         execution = replace(execution, lowering=replace(
             execution.lowering, native_implementation=Slot.of(replace(native.value, inputs=stripped)),
         ))
-    return replace(op, deps=(), ports=ports, execution=execution)
+    return replace(node, data_deps=(), control_deps=(), input_producers=(), ports=ports, execution=execution)
+
+
+def speculative_contract_logical(
+    node: LogicalOpNode, requests: tuple[RequestView, ...], *,
+    runtime: Software, feature_plan: Slot[ResolvedFeaturePlan] = EMPTY_SLOT,
+) -> SpeculativeContract:
+    """Derive ``SpeculativeContract`` purely from an SSA ``LogicalOpNode`` and runtime state."""
+    recurrent = node.execution.recurrent
+    recover = recurrent.recover_ssm.value_or(recurrent.state_contract.text_or("") in {"commit", "commit_boundary"})
+    if not recover:
+        return SpeculativeContract("none", 0, 0.0)
+    method: str
+    if feature_plan.present:
+        method = feature_plan.value.speculative.method
+    else:
+        spec_in = runtime.speculative_input
+        draft_mode = spec_in.draft_mode or "mtp"
+        method = spec_in.spec_method or draft_mode
+    match method:
+        case "none":
+            method = "mtp"
+        case "ngram_gpu":
+            method = "ngram"
+    verify = tuple(view for view in requests if view.phase == "decode" and not view.padding and view.q_len > 1)
+    widths = node.execution.attention.sequence_tokens or tuple(view.q_len for view in verify)
+    count = max(resolve_speculative_proposals(runtime), max(widths, default=1) - 1)
+    accepted = min(1 + count, float(runtime.mtp_acceptance_length.value_or(0.0)))
+    if verify and all(view.draft_acceptance_resolved or view.draft_advanced_tokens for view in verify):
+        accepted = sum(commit_tokens_for_view(view) for view in verify) / len(verify)
+    cache_mode = runtime.speculative_input.mamba_cache_mode
+    kernels = node.execution.kernels
+    if kernels.present and (spec := kernels.value.recurrent).present and spec.value.recover_ssm.present:
+        aligned = spec.value.recover_ssm.value.align_mode == "mrv2_aligned"
+    else:
+        aligned = cache_mode == "align"
+    return SpeculativeContract(
+        operator_choice(method, ("mtp", "eagle3", "dflash", "dspark", "ngram", "dflash2", "draft_model")),
+        count, accepted, mrv2_aligned_ssm_copy=aligned,
+    )
+
+
+def declared_kernel_logical(node: LogicalOpNode) -> LeafKernelSpec | None:
+    """Resolve any declared ``LeafKernelSpec`` directly from a ``LogicalOpNode``."""
+    kernels = node.execution.kernels
+    if kernels.present:
+        declarations = kernels.value
+        recurrent = EMPTY_SLOT if node.semantic_kind in {"state_gather", "state_scatter"} else declarations.recurrent
+        for entry in (recurrent, declarations.sparse_indexer, declarations.routing,
+                      declarations.hyper_connection, declarations.diffusion):
+            if entry.present:
+                return entry.value
+    transport = node.execution.transport
+    if transport.present and transport.value.moe_dispatch.present:
+        return transport.value.moe_dispatch.value
+    return None
 
 
 class LeafReplayPrograms:
@@ -198,172 +252,127 @@ class LeafReplayPrograms:
     def default(self) -> RecipeBinding | None:
         return self.programs.default
 
-    def _owns(self, op: OpSpec) -> bool:
-        return uses_leaf_program(op) and op.source_boundary != "call" and op.recipe not in self.recipes
+    def _owns_logical(self, node: LogicalOpNode) -> bool:
+        lowering = node.execution.lowering
+        key = lowering.implementation.text_or("") or (lowering.kernel.value.value if lowering.kernel.present else "") or node.semantic_kind
+        return uses_leaf_program(node) and node.source_boundary != "call" and key not in self.recipes
 
-    def select(self, op: OpSpec, /) -> RecipeBinding:
-        if self._owns(op):
+    def select(self, op: LogicalOpNode, /) -> RecipeBinding:
+        if self._owns_logical(op):
             return self
         return self.programs.select(op)
 
-    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]:
-        if not any(self._owns(op) for op in ops):
+    def expand(self, ops: tuple[LogicalOpNode, ...], /) -> tuple[LogicalOpNode, ...]:
+        if not ops:
+            return ()
+        if not any(self._owns_logical(node) for node in ops):
             return self.programs.expand(ops)
-        return tuple(item for op in ops for item in
-            ((op,) if self._owns(op) else self.programs.expand((op,)))
+        return tuple(
+            item for node in ops
+            for item in ((node,) if self._owns_logical(node) else self.programs.expand((node,)))
         )
 
-    def _speculative(
-        self, op: OpSpec, requests: tuple[RequestView, ...],
-    ) -> SpeculativeContract:
-        recurrent = op.execution.recurrent
-        recover = recurrent.recover_ssm.value_or(recurrent.state_contract.text_or("") in {"commit", "commit_boundary"})
-        if not recover:
-            return SpeculativeContract("none", 0, 0.0)
-        runtime = self.case.runtime
-        method: str
-        if self.feature_plan.present:
-            method = self.feature_plan.value.speculative.method
-        else:
-            draft_mode = declared_field(runtime.metadata, "draft_mode").value_or("mtp")
-            if draft_mode is None or draft_mode is JsonNull.NULL:
-                draft_mode = "mtp"
-            if not isinstance(draft_mode, str):
-                raise ModelingError("operator_text_expected:draft_mode")
-            declared = declared_field(runtime.metadata, "spec_method").value_or(draft_mode)
-            declared_method = draft_mode if declared is None or declared is JsonNull.NULL else declared
-            if not isinstance(declared_method, str):
-                raise ModelingError("operator_text_expected:spec_method")
-            method = declared_method
-        method = {"none": "mtp", "ngram_gpu": "ngram"}.get(method, method)
-        verify = tuple(view for view in requests if view.phase == "decode" and not view.padding and view.q_len > 1)
-        widths = op.execution.attention.sequence_tokens or tuple(
-            view.q_len for view in verify
+    def _checkpoint_for_logical(self, node: LogicalOpNode) -> ResolvedCheckpointQuant:
+        if self.model_case.present:
+            return self.quant.value
+        dtype_code = node_primary_dtype(node)
+        dtype_text = dtype_code.value
+        standalone_quant = LayerQuantBinding(
+            node.layer_idx, dtype_text, dtype_text, dtype_text, dtype_text, dtype_code, "stack_default",
         )
-        count = max(resolve_speculative_proposals(runtime), max(widths, default=1) - 1)
-        accepted = min(1 + count, float(runtime.mtp_acceptance_length.value_or(0.0)))
-        if verify and all(view.draft_acceptance_resolved or view.draft_advanced_tokens for view in verify):
-            accepted = sum(commit_tokens_for_view(view) for view in verify) / len(verify)
-        cache_mode = declared_field(runtime.metadata, "mamba_cache_mode").value_or("")
-        if cache_mode is not None and cache_mode is not JsonNull.NULL and not isinstance(cache_mode, str):
-            raise ModelingError("operator_text_expected:mamba_cache_mode")
-        kernels = op.execution.kernels
-        if kernels.present and (spec := kernels.value.recurrent).present and spec.value.recover_ssm.present:
-            aligned = spec.value.recover_ssm.value.align_mode == "mrv2_aligned"
-        else:
-            aligned = cache_mode == "align"
-        return SpeculativeContract(
-            operator_choice(method, ("mtp", "eagle3", "dflash", "dspark", "ngram", "dflash2", "draft_model")),
-            count, accepted, mrv2_aligned_ssm_copy=aligned,
-        )
+        cache = CacheDtypeBinding(dtype_code, EMPTY_SLOT, EMPTY_SLOT, "", "", False, "ND", "none")
+        return ResolvedCheckpointQuant("", EMPTY_SLOT, (standalone_quant,), cache)
 
-    def _declared_kernel(self, op: OpSpec) -> LeafKernelSpec | None:
-        kernels = op.execution.kernels
-        if kernels.present:
-            declarations = kernels.value
-            recurrent = EMPTY_SLOT if op.family in {"state_gather", "state_scatter"} else declarations.recurrent
-            for entry in (recurrent, declarations.sparse_indexer, declarations.routing,
-                          declarations.hyper_connection, declarations.diffusion):
-                if entry.present:
-                    return entry.value
-        transport = op.execution.transport
-        if transport.present and transport.value.moe_dispatch.present:
-            return transport.value.moe_dispatch.value
-        return None
-
-    def _physical(self, op: OpSpec, geometry: Geometry) -> PhysicalKernelOp:
-        phase: StepPhase = "prefill" if op.phase == "prefill" else "decode"
+    def _compile_isolated_logical(
+        self, isolated_node: LogicalOpNode, geometry: Geometry, *, requested_layout: str = "ND",
+    ) -> PhysicalKernelOp:
+        """Lower one isolated SSA ``LogicalOpNode`` to ``PhysicalKernelOp`` (pure SSA, 0 compile.py bridge)."""
+        phase: StepPhase = "prefill" if isolated_node.role == "prefill" else "decode"
         requests: tuple[RequestView, ...] = geometry.requests
         policy = StackBindingPolicy(self.case.runtime.stack_impl, phase, "colocated")
-        spec = self._declared_kernel(op)
-        if self.model_case.present:
-            checkpoint = self.quant.value
-        else:
-            dtype_code = parse_dtype_code(op.dtype)
-            dtype_text = dtype_code.value
-            standalone_quant = LayerQuantBinding(
-                op.layer, dtype_text, dtype_text, dtype_text, dtype_text, dtype_code, "stack_default",
-            )
-            cache = CacheDtypeBinding(dtype_code, EMPTY_SLOT, EMPTY_SLOT, "", "", False, "ND", "none")
-            checkpoint = ResolvedCheckpointQuant("", EMPTY_SLOT, (standalone_quant,), cache)
+        spec = declared_kernel_logical(isolated_node)
+        checkpoint = self._checkpoint_for_logical(isolated_node)
         graph = LogicalModelGraph(
-            checkpoint.model_id, checkpoint, self.parallel, phase, policy.role,
-            len(op.requests), 0, 0, self._speculative(op, requests), (),
+            checkpoint.model_id, checkpoint, self.parallel, phase, "colocated",
+            len(isolated_node.requests), 0, 0,
+            speculative_contract_logical(isolated_node, requests, runtime=self.case.runtime, feature_plan=self.feature_plan),
+            (),
         )
-        # Replay owns timing for producer events. Bind this occurrence with its
-        # declared operands and without placing its producers in the rank plan.
-        isolated = _isolate_for_replay(op)
+        is_route_norm = isolated_node.execution.moe.ffn_role == _ROUTE_NORMALIZE_ROLE
+        # A fused residual carries aliased prefix/materialized returns and
+        # an optional history write. Replay the declared ports as a group.
+        needs_chain_ports = (
+            spec is not None and spec.kind == "hyper_conn" and spec.attn_res.present
+            and spec.attn_res.value.fused_chain
+        )
         use_model_compile = (
-            spec is None
-            and self.model_case.present
-            and op.family != "sampling"
-            and op.recipe != "route_normalize"
+            (spec is None or needs_chain_ports) and self.model_case.present
+            and isolated_node.semantic_kind != "sampling" and not is_route_norm
         )
         if spec is None and not use_model_compile:
-            validate_standalone_leaf_family(op)
-        nodes = tuple(logical_nodes((isolated,), phase, checkpoint.cache_state_abi))
+            validate_standalone_leaf_family(isolated_node)
         if use_model_compile:
-            entry = RankOps(geometry.replica, (isolated,))
-            prepared = _rank_inputs(entry)
-            if swiglu_boundary(op) == Slot.of("shared_dequant"):
-                affine = replace(prepared.affine, inputs={op.op_id: shared_swiglu_replay_inputs(op)})
+            prepared = prepare_rank_inputs(geometry.replica, (isolated_node,))
+            if swiglu_boundary_logical(isolated_node) == Slot.of("shared_dequant"):
+                affine = replace(prepared.affine, inputs={isolated_node.op_id: shared_swiglu_replay_inputs_logical(isolated_node)})
                 prepared = replace(prepared, affine=affine)
-            physical, = _compile_rank(
-                entry, nodes, self.hw, policy, self.snapshot, self.resolver, graph,
+            physical, = compile_rank(
+                geometry.replica, (isolated_node,), self.hw, policy, self.snapshot, self.resolver, graph,
                 self.topology, self.feature_plan, self.model_case.value, requests,
                 prepared=prepared, prepared_replica=geometry.replica,
             )
             if geometry.rank is not None:
-                physical = replace(physical, occurrence_key=(geometry.replica, op.stage, geometry.rank, op.op_id))
+                physical = replace(physical, occurrence_key=(geometry.replica, isolated_node.stage, geometry.rank, isolated_node.op_id))
             return leaf_occurrence(physical, self.registry)
-
-        node, = nodes
-        quant = next((entry for entry in checkpoint.layer_bindings if entry.layer_idx == op.layer), None)
+        quant = next((entry for entry in checkpoint.layer_bindings if entry.layer_idx == isolated_node.layer_idx), None)
         if quant is None:
-            dtype_code = parse_dtype_code(op.dtype)
+            dtype_code = node_primary_dtype(isolated_node)
             dtype_text = dtype_code.value
             quant = LayerQuantBinding(
-                op.layer, dtype_text, dtype_text, dtype_text, dtype_text, dtype_code, "stack_default",
+                isolated_node.layer_idx, dtype_text, dtype_text, dtype_text, dtype_text, dtype_code, "stack_default",
             )
-        if op.family == "sampling" or op.recipe == "route_normalize":
-            implementation = "declared_sampling" if op.family == "sampling" else "route_normalize"
+        if isolated_node.semantic_kind == "sampling" or is_route_norm:
+            implementation = "declared_sampling" if isolated_node.semantic_kind == "sampling" else "route_normalize"
             abi = ResolvedAbiCapability(
                 implementation, implementation, True, EMPTY_SLOT,
                 "ascendc", "auto_default", EMPTY_SLOT, abi_verification_basis="caller_unverified",
             )
         else:
+            logical_node, = project_logical_nodes((isolated_node,), phase, checkpoint.cache_state_abi)
             abi = self.resolver.resolve_abi(
-                logical_op=node, hw=self.hw, cann_abi_snapshot=self.snapshot,
-                stack_policy=policy, quant_binding=quant, requested_layout=op.layout,
+                logical_op=logical_node, hw=self.hw, cann_abi_snapshot=self.snapshot,
+                stack_policy=policy, quant_binding=quant, requested_layout=requested_layout,
                 feature_plan=self.feature_plan,
             )
         if spec is None:
-            spec = _kernel_spec(isolated, graph, abi, (), requests=requests, feature_plan=self.feature_plan)
+            spec = build_kernel_spec(isolated_node, graph, abi, (), requests=requests, feature_plan=self.feature_plan)
         if isinstance(spec, MoeRoutingKernelSpec) and not spec.num_experts and self.model_case.present:
             layers = self.model_case.value.model.layer_plans
-            if 0 <= op.layer < len(layers):
-                layer = layers[op.layer]
+            if 0 <= isolated_node.layer_idx < len(layers):
+                layer = layers[isolated_node.layer_idx]
                 spec = replace(spec, num_experts=layer.num_experts, top_k=layer.top_k or spec.top_k)
         rank = geometry.rank if geometry.rank is not None else self.case.machine.dies[0].rank
-        comm_group = (_communication_group(self.topology, geometry.replica, op, self.hw, owner_rank=rank)
-                      if op.family == "mc2_protocol" or op.recipe == "megamoe_arch35" else EMPTY_SLOT)
-        matrix_work = tuple((item.dtype.value, item.flops) for item in op.matrix_flops_typed) or op.matrix_flops
-        fixpipe = op.quant.fixpipe_bytes.value_or(0.0)
+        needs_comm = isolated_node.semantic_kind == "mc2_protocol" or isolated_node.execution.moe.megamoe_geometry.present
+        comm_group = (
+            communication_group(self.topology, geometry.replica, isolated_node, self.hw, owner_rank=rank)
+            if needs_comm else EMPTY_SLOT
+        )
         return leaf_occurrence(PhysicalKernelOp(
-            (geometry.replica, op.stage, rank, op.op_id), (op.op_id,), parse_kernel_family(op.family), abi,
+            (geometry.replica, isolated_node.stage, rank, isolated_node.op_id),
+            (isolated_node.op_id,), parse_kernel_family(isolated_node.semantic_kind), abi,
             (), (), spec, 0, comm_group, 0, "eager", (), (),
-            declared_work=ResourceWorkTerms(
-                aic_flops=tuple((_matrix_precision(dtype), work) for dtype, work in matrix_work if work),
-                aiv_ops=op.vector_ops, hbm_read_bytes=op.mte2_bytes,
-                mte3_bytes=op.mte3_bytes, fixpipe_bytes=fixpipe,
-                hbm_write_bytes=op.mte3_bytes + fixpipe, hccl_bytes=op.link_bytes,
-            ),
         ), self.registry)
 
-    def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]:
-        if not self._owns(op):
-            return self.programs.prepare(op, geometry)
-        physical = self._physical(op, geometry)
+    def physical_logical(
+        self, node: LogicalOpNode, geometry: Geometry, *, requested_layout: str = "ND",
+    ) -> PhysicalKernelOp:
+        """Lower one pure SSA ``LogicalOpNode`` to an isolated Track A ``PhysicalKernelOp``."""
+        return self._compile_isolated_logical(
+            isolate_for_replay_logical(node), geometry, requested_layout=requested_layout,
+        )
+
+    def _build_plan_logical(self, node: LogicalOpNode, geometry: Geometry, *, requested_layout: str = "ND") -> OperatorPlan:
+        physical = self.physical_logical(node, geometry, requested_layout=requested_layout)
         leaf = self.registry.lookup(physical).kernel.build_program(physical, self.hw)
         service = leaf.bind_vector_service(dict(self.hw.vector_peaks_tflops))
         lowered = lower_leaf_program(service, self.hw)
@@ -373,11 +382,17 @@ class LeafReplayPrograms:
                      if name.startswith("link:") or ":link:" in name}
             return _ReplayLeafProgram(lowered, context.resource_names, context.pool_names, links)
 
-        return op, OperatorPlan(Work.from_op(op), build)
+        return OperatorPlan(work_from_op(node), build)
+
+    def prepare(self, op: LogicalOpNode, geometry: Geometry, /) -> tuple[LogicalOpNode, Recipe]:
+        if not self._owns_logical(op):
+            return self.programs.prepare(op, geometry)
+        layout = (op.ports.output_layout.value.format or "ND") if op.ports.output_layout.present else "ND"
+        return op, self._build_plan_logical(op, geometry, requested_layout=layout)
 
     def lower(self, context: RecipeContext) -> Program:
-        if not isinstance(context.op, OpSpec):
-            raise TypeError("leaf replay requires an operator declaration")
-        requests: tuple[RequestView, ...] = context.requests
-        _, plan = self.prepare(context.op, Geometry(context.core_count, requests=requests))
-        return plan.lower(context)
+        if isinstance(context.op, LogicalOpNode):
+            requests: tuple[RequestView, ...] = context.requests
+            _, plan = self.prepare(context.op, Geometry(context.core_count, requests=requests))
+            return plan.lower(context)
+        raise TypeError("leaf replay requires an operator declaration")

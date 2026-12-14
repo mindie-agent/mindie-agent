@@ -23,7 +23,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -35,19 +35,21 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.catalog.quant import parse_quant_recipe
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.public.values import DeclarationValue
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, RuntimeStartupMemoryProfile
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import plain_json_object
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,
     LaunchComparison,
+    StructuralMetricsV2,
+    aggregate_metrics_v2,
     compare_launches,
+    compare_launches_v2,
     observed_launch,
     plan_launches,
     reject_prediction_overrides,
@@ -77,6 +79,15 @@ class SiliconRow(TypedDict):
     in_dtypes: str
     out_shapes: str
     out_dtypes: str
+    acc: NotRequired[str]
+    in_formats: NotRequired[str]
+    out_formats: NotRequired[str]
+    model_id: NotRequired[str]
+    op_state: NotRequired[str]
+    block_num: NotRequired[int | None]
+    mix_block_num: NotRequired[int | None]
+    concurrent_other_stream: NotRequired[bool | None]
+    overlap_ord_span: NotRequired[list[int] | None]
 
 
 class Trace(TypedDict, total=False):
@@ -151,6 +162,7 @@ class Record(TypedDict, total=False):
     missing_symbols: dict[str, int]
     unexpected_symbols: dict[str, int]
     comparison: LaunchComparison
+    structural_v2: StructuralMetricsV2
 
 
 def _record(value: DeclarationValue) -> _OPTIONS:
@@ -321,34 +333,55 @@ def _capture_arguments(meta: _OPTIONS) -> _OPTIONS:
 def bind_capture_runtime(case: Case, meta: _OPTIONS, pin: StackReleasePin) -> Case:
     argv = _capture_arguments(meta)
     runtime = case.runtime
-    declarations: _OPTIONS = {"cann_version": STAGE_E_OFFICIAL_TRACK_PINS[pin]}
+    environment = replace(runtime.environment_declaration, cann_version=STAGE_E_OFFICIAL_TRACK_PINS[pin])
+    spine_contract = runtime.spine_contract
     captured_sizes = meta.get("cudagraph_capture_sizes") or _record(
         meta.get("effective_runtime_config"),
     ).get("cudagraph_capture_sizes")
     if captured_sizes is not None:
-        spine = _record(declared_field(runtime.metadata, "single_spine").value_or(None))
-        inputs = _record(spine["contract_inputs"])
-        options = _record(inputs["requested_options"])
-        declarations["single_spine"] = {
-            **spine, "contract_inputs": {
-                **inputs, "requested_options": {**options, "cudagraph_capture_sizes": captured_sizes},
-            },
-        }
+        if not spine_contract.present:
+            raise ValueError("single_spine contract receipt is required")
+        if not isinstance(captured_sizes, list):
+            raise ValueError("cudagraph_capture_sizes must be a JSON array")
+        sizes = tuple(_integer(size, "cudagraph_capture_sizes") for size in captured_sizes)
+        receipt = spine_contract.value
+        spine_contract = Slot.of(replace(
+            receipt,
+            requested_options=replace(receipt.requested_options, cudagraph_capture_sizes=Slot.of(sizes)),
+        ))
     utilization = argv.get("gpu-memory-utilization")
     if isinstance(utilization, str):
         runtime = replace(runtime, gpu_memory_utilization=float(utilization))
-    for flag in ("kv-cache-memory-bytes", "num-gpu-blocks-override"):
-        if flag in argv:
-            declarations[flag.replace("-", "_")] = _integer(argv[flag], flag)
+    overrides = runtime.execution_overrides
+    if "kv-cache-memory-bytes" in argv:
+        overrides = replace(
+            overrides,
+            kv_cache_memory_bytes=Slot.of(_integer(argv["kv-cache-memory-bytes"], "kv-cache-memory-bytes")),
+        )
+    if "num-gpu-blocks-override" in argv:
+        overrides = replace(
+            overrides,
+            num_gpu_blocks_override=Slot.of(_integer(argv["num-gpu-blocks-override"], "num-gpu-blocks-override")),
+        )
     transfer = _json_option(argv, "kv-transfer-config")
     if _record(transfer.get("kv_connector_extra_config")).get("backend") == "memcache":
-        declarations["kv_pool_storage"] = "flat_slab"
+        overrides = replace(overrides, kv_pool_storage="flat_slab")
     profile = _record(meta.get("memory_profile"))
     if profile:
-        fields = ("total_hbm_bytes", "peak_activation_bytes", "non_torch_bytes")
-        declarations["startup_memory_profile"] = {field: _integer(profile[field], field) for field in fields}
+        overrides = replace(
+            overrides,
+            startup_memory_profile=Slot.of(RuntimeStartupMemoryProfile(
+                total_hbm_bytes=_integer(profile["total_hbm_bytes"], "total_hbm_bytes"),
+                peak_activation_bytes=_integer(profile["peak_activation_bytes"], "peak_activation_bytes"),
+                non_torch_bytes=_integer(profile["non_torch_bytes"], "non_torch_bytes"),
+            )),
+        )
     return replace(case, runtime=replace(
-        runtime, stack_version=pin.value, metadata=replace_declarations(runtime.metadata, declarations),
+        runtime,
+        stack_version=pin.value,
+        environment=Slot.of(environment),
+        execution_overrides=overrides,
+        spine_contract=spine_contract,
     ))
 
 
@@ -451,6 +484,15 @@ def _silicon_launches(trace: Trace) -> tuple[Launch, ...]:
     return tuple(observed_launch(
         row["type"], row["stream"], row["in_shapes"], row["in_dtypes"],
         row["out_shapes"], row["out_dtypes"], row["dur_us"],
+        in_formats=row.get("in_formats"),
+        out_formats=row.get("out_formats"),
+        core_type=row.get("acc"),
+        model_id=row.get("model_id"),
+        op_state=row.get("op_state"),
+        block_num=row.get("block_num"),
+        mix_block_num=row.get("mix_block_num"),
+        concurrent_other_stream=row.get("concurrent_other_stream"),
+        overlap_ord_span=row.get("overlap_ord_span"),
     ) for row in rows)
 
 
@@ -550,8 +592,9 @@ def evaluate_entry(entry: Entry) -> Record:
         case = compose_case(model, sku, options=options)
         if tier == "NGP":
             runtime = case.runtime
+            environment = replace(runtime.environment_declaration, cann_version=cann)
             case = replace(case, runtime=replace(
-                runtime, stack_version=pin.value, metadata=(*runtime.metadata, ("cann_version", cann)),
+                runtime, stack_version=pin.value, environment=Slot.of(environment),
             ))
         else:
             case = bind_capture_runtime(case, meta, pin)
@@ -566,12 +609,14 @@ def evaluate_entry(entry: Entry) -> Record:
             _fill_timing(record["timing"], ev, rank, "spec_method" in options)
         simulated = plan_launches(ev.physical_plan, ev.evaluated_origin, rank)
         comparison = compare_launches(simulated, silicon)
+        structural_v2 = compare_launches_v2(simulated, silicon)
         sim_symbols = tuple(launch.symbol for launch in simulated)
         sil_symbols = tuple(launch.symbol for launch in silicon)
         predicted_counts, observed_counts = Counter(sim_symbols), Counter(sil_symbols)
         symbol_overlap = (predicted_counts & observed_counts).total()
         symbol_lcs = compare_launches(sim_symbols, sil_symbols)["lcs_length"]
-        record.update({"status": "PASS", "comparison": comparison, "passed": comparison["passed"],
+        record.update({"status": "PASS", "comparison": comparison, "structural_v2": structural_v2,
+                       "passed": comparison["passed"],
                        "matched_symbols": symbol_overlap, "symbol_lcs": symbol_lcs,
                        "missing_symbols": dict(observed_counts - predicted_counts),
                        "unexpected_symbols": dict(predicted_counts - observed_counts)})
@@ -673,6 +718,7 @@ def summarize(records: list[Record]) -> dict[str, object]:
         "median_lcs_ratio": statistics.median(ratios) if ratios else None,
         "symbol_ordered_lcs_ratio": symbol_lcs / launch_count if launch_count else None,
         "signature_lcs_ratio": signature_lcs / launch_count if launch_count else None,
+        "structural_v2": aggregate_metrics_v2([r["structural_v2"] for r in compared if "structural_v2" in r]),
         "symbol_counts": {"matched": matched_symbols, "ordered_lcs": symbol_lcs,
                           "signature_lcs": signature_lcs,
                           "observed": observed_symbols, "simulated": simulated_symbols},

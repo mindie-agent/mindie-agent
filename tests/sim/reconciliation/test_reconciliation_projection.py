@@ -418,10 +418,13 @@ def test_hardware_preserves_factory_nominal_and_first_positive_bandwidths(predic
 
 def test_microarch_nominal_clock_and_invalid_directional_bus(prediction: Prediction) -> None:
     hw = prediction[0].hardware_env
+    turning = replace(hw.microarch.value, hbm_rw_alpha=1.25)
+    receipt, plan = _with_hardware(prediction, replace(hw, microarch=Slot.of(turning)))
+    assert project_expected_step_plan(receipt, plan, rank=2, scope="model").hardware.hbm_rw_alpha == 1.25
     for arch in (
         replace(hw.microarch.value, hbm_read_gbps=0),
         replace(hw.microarch.value, hbm_write_gbps=-1),
-        replace(hw.microarch.value, hbm_rw_alpha=1.01),
+        replace(hw.microarch.value, hbm_rw_alpha=2.01),
     ):
         receipt, plan = _with_hardware(prediction, replace(hw, observed_clock=Slot(), microarch=Slot.of(arch)))
         projected = project_expected_step_plan(receipt, plan, rank=2, scope="model").hardware

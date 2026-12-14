@@ -68,7 +68,6 @@ from mindie_agent.sim.schema.workload import IterationPlan
 from .cache_components import layer_stage_map
 from .checkpoint_reader import CheckpointManifest as CheckpointManifest
 from .checkpoint_reader import bits_per_elem
-from .config import entry_value
 from .draft_geometry import draft_layer_plans
 from .draft_spec import draft_compatible_with_spec_method, optional_draft_spec
 from .draft_weights import draft_terms
@@ -111,7 +110,6 @@ from .subgraph_obligations import (
 )
 from .subgraph_obligations import derive_subgraph_demand_ledger as derive_subgraph_demand_ledger
 from .subgraph_obligations import select_component_exit_publication
-from .weight_layer_terms import dit_latent_width
 from .weight_terms import WeightTerm
 from .weights import engram_table_terms, stage_weight_terms, vision_weight_terms
 
@@ -178,7 +176,7 @@ class ObligationDerivationContext:
             raise ModelingError("recurrent_chunk_must_be_positive")
         return cls(
             runtime.parallel, Slot.of(runtime),
-            folded_mqsmla=entry_value(runtime.metadata, "mqsmla_dsl_544_320_active").value_or(False) is True,
+            folded_mqsmla=False,
             gdn_prefill_chunk_size=chunk,
         )
 
@@ -372,7 +370,7 @@ def _component(
     counts = ctx.runtime.value.pp_layer_partition.value_or(()) if ctx.runtime.present else ()
     stages = layer_stage_map(model, ctx.parallel, counts)
     partition = tuple(stages.count(stage) for stage in range(ctx.parallel.pp))
-    if kind == "dit_backbone" and not isinstance(entry_value(model.metadata, "dit_config").value_or(False), dict):
+    if kind == "dit_backbone" and not model.lowering_hints.dit_config.present:
         raise ModelingError("source_dit_component_missing")
     weights = tuple(_layer_groups(model, ctx, kind, partition)) if include_weights else ()
     return _Component(kind, tuple(model.layer_plans), stages, weights,
@@ -468,8 +466,10 @@ def _parameter_operands(
     include_logits = component.kind != "target" or logit_rows > 0
     routes = {r.exec_layer_idx: r for r in ctx.expert_routes if r.replica == replica}
     weights_by_layer = {site.exec_idx.value: terms for site, terms in component.weights if site.exec_idx.present}
-    explicit_placement = ctx.runtime.present and (
-        entry_value(tuple(ctx.runtime.value.routing.items()), "expert_slot_policy").value_or("") == POLICY_EXPLICIT
+    explicit_placement = (
+        ctx.runtime.present
+        and "expert_slot_policy" in ctx.runtime.value.routing
+        and ctx.runtime.value.routing["expert_slot_policy"] == POLICY_EXPLICIT
     )
     placements: dict[int, tuple[ExpertPlacement, ...]] = {}
     for plan in component.plans:
@@ -583,10 +583,10 @@ def _interface_geometry(
         )
         exit_shape = (merged_rows, vision.out_hidden_size or model.hidden_size)
     elif component.kind == "dit_backbone":
-        config = entry_value(model.metadata, "dit_config").value
-        if not isinstance(config, dict):
+        dit = model.lowering_hints.dit_config
+        width = dit.value.latent_width() if dit.present else 0
+        if not dit.present or width <= 0:
             raise ModelingError("source_dit_config_invalid")
-        width = dit_latent_width(config)
         shape = (rows, width) if first == 0 else shape
         entry_port = PortName("latents") if first == 0 else entry_port
         if selection.final:
@@ -638,7 +638,7 @@ def _add_interfaces(
 
 def _formal_boundary(model: ModelSpec, boundary: Boundary, parallel: ParallelSpec) -> StepBoundaryContract:
     if isinstance(boundary, StepBoundary):
-        component: StepComponent = "dit_backbone" if entry_value(model.metadata, "dit_config").present else "target"
+        component: StepComponent = "dit_backbone" if model.lowering_hints.dit_config.present else "target"
         return FullComponentStepBoundary(component=component, stage_end=parallel.pp)
     return boundary
 
@@ -837,8 +837,11 @@ def derive_source_ledger(
     count = request.sequences if isinstance(request.sequences, int) else sum(request.sequences)
     scope = request.scope
     geometry = StepBoundary(request.phase, request.tokens, request.context, count, scope)
+    geometry_fields = (geometry.phase, geometry.tokens, geometry.context, geometry.sequences, geometry.scope)
     for legacy in (env, boundary):
-        if isinstance(legacy, StepBoundary) and replace(legacy, commit_outputs=()) != geometry:
+        if isinstance(legacy, StepBoundary) and (
+            legacy.phase, legacy.tokens, legacy.context, legacy.sequences, legacy.scope
+        ) != geometry_fields:
             raise ModelingError("source_step_boundary_geometry_mismatch")
     if request.state_version < 0:
         raise ModelingError("source_state_version_invalid")
@@ -850,7 +853,12 @@ def derive_source_ledger(
     model = normalize_model(model)
     component = _component(model, ctx, formal.component, include_weights=True)
     if component.draft.present and not manifest.present:
-        checkpoint = entry_value(component.draft.value.source, "checkpoint_repo").value_or(checkpoint)
+        draft_repo = component.draft.value.checkpoint_repo or next(
+            (val for key, val in reversed(component.draft.value.source) if key == "checkpoint_repo"),
+            "",
+        )
+        if draft_repo:
+            checkpoint = draft_repo
     selection = _select(component, ctx, formal, request)
     runtime_block = ctx.runtime.value.kv_block_size if ctx.runtime.present else Software().kv_block_size
     block = ctx.cache_block_tokens.value_or(

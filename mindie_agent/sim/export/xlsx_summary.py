@@ -12,20 +12,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Literal, Protocol, runtime_checkable
+from dataclasses import replace
+from io import BytesIO
+from typing import Literal
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from mindie_agent.contracts.diagnostic import OnboardingGapLedger
-from mindie_agent.contracts.stage_e_admission import ProvenanceTier, StackReleasePin
-from mindie_agent.sim.catalog.hardware_family import NS_PER_US
-from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt, StepSummaryMetrics
+from mindie_agent.sim.ir.modeling_contracts import FusionOpportunity, ModelingReport
 from mindie_agent.sim.ir.total_values import Metric
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.export_format import OVERLAP_EXPOSED_EPS_MS, ns_to_ms_exact
 from mindie_agent.sim.schema.json_wire import (
     JsonValue,
     PlainJsonValue,
-    is_wire_null,
     plain_json_value,
     project_json,
 )
@@ -36,15 +34,12 @@ from mindie_agent.sim.schema.report import (
     ActionRoadmapRow,
     ExportBundle,
     MacroModuleRow,
-    ServingPlanReceipt,
-    StepKpiReceipt,
     bundle_step_int_ns,
 )
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary
-from mindie_agent.sim.schema.stack import validate_admission_commitment
-from mindie_agent.sim.schema.step import NS_PER_SECOND
 
 from .bundle import ExportBundle as SurfaceBundle
+from .modeling import intervention_label, ranked_opportunities
 from .ooxml import (
     HEADER_ROW_HEIGHT_PT,
     STYLE_CARD_HDR,
@@ -62,27 +57,38 @@ from .ooxml import (
     STYLE_TOTAL_TEXT,
     BarChartSpec,
     ChartSeries,
+    Workbook,
     Worksheet,
 )
 from .public_view import (
     DEPLOYMENT_LABELS_ZH,
-    OPTIMIZATION_LEVELS,
     PUBLIC_ATTRIBUTION_CATEGORY_ORDER,
     deployment_label,
     project_delivery_comparison,
     project_export_surface,
-    project_tiered_optimization_ladder,
-    require_step_kpis,
 )
-from .xlsx_labels import (
-    CANDIDATE_HEADERS,
-    CANDIDATE_TITLE,
-    LADDER_HEADERS,
-    OPTIMIZATION_EFFORT,
-    optimization_effort,
-    optimization_label,
-    optimization_reason,
+from .surface_validation import (
+    SurfaceMetrics as SurfaceMetrics,
 )
+from .surface_validation import (
+    TamperedSurfaceProjectionError as TamperedSurfaceProjectionError,
+)
+from .surface_validation import (
+    admission_payload as admission_payload,
+)
+from .surface_validation import (
+    project_surface_metrics as project_surface_metrics,
+)
+from .surface_validation import (
+    surface_evidence as surface_evidence,
+)
+from .surface_validation import (
+    validate_export_bundle as validate_export_bundle,
+)
+from .surface_validation import (
+    verify_surface_projection as verify_surface_projection,
+)
+from .xlsx_labels import projection_labels
 
 SHEET_SUMMARY = "Summary & Ceiling"
 SHEET_BREAKDOWN = "Kernel Breakdown & Regions"
@@ -100,35 +106,8 @@ SUM_B5_CAT_COL = 4
 SUM_B5_NOTE_START = 5
 PCT_DIVISOR = 100.0
 
-OPTIMIZATION_LEVEL_LABELS = dict(zip(OPTIMIZATION_LEVELS, (
-    "L1 · Deployment & Runtime",
-    "L2 · Graph Cleanup & Compute–Memory Tradeoffs",
-    "L3 · Local Vector Fusion",
-    "L4 · Cross-Unit CV & MC2 Fusion",
-    "L5 · Ultimate Mega-Kernel Ceiling",
-), strict=True))
-_OPTIMIZATION_LEVEL_LABELS_ZH = dict(zip(OPTIMIZATION_LEVEL_LABELS.values(), (
-    "L1 · 部署与运行时",
-    "L2 · 图级去冗余与算存权衡",
-    "L3 · 局部向量算子融合",
-    "L4 · 跨单元 CV 与 MC2 通信计算融合",
-    "L5 · 终极 Mega-Kernel 上限",
-), strict=True))
-OPTIMIZATION_LADDER_TITLE = "Composable Five-Level Optimization Ladder"
-_TIER_LEVELS = {
-    **dict(zip((
-        "l1_deployment_runtime", "l2_graph_redundancy_tradeoffs", "l3_local_vector_fusion",
-        "l4_cross_unit_cv_mc2_fusion", "l5_ultimate_mega_kernel",
-    ), OPTIMIZATION_LEVELS, strict=True)),
-    **{level: level for level in OPTIMIZATION_LEVELS},
-}
-_LEVEL_EFFORT = dict(zip(OPTIMIZATION_LEVELS, OPTIMIZATION_EFFORT, strict=True))
-_BYTES_PER_MB = 1_000_000
-
 SUMMARY_ZH = {
     **DEPLOYMENT_LABELS_ZH,
-    **_OPTIMIZATION_LEVEL_LABELS_ZH,
-    OPTIMIZATION_LADDER_TITLE: "可组合五级优化阶梯",
     "TPOT mean (ms)": "TPOT 均值 (ms)", "TTFT P50 (ms)": "TTFT 第 50 百分位 (ms)",
     "TTFT P95 (ms)": "TTFT 第 95 百分位 (ms)", "Cube MFU (%)": "Cube 利用率（MFU，%）",
     "Vector MFU (%)": "Vector 单元利用率（MFU，%）", "HBM MBU (%)": "HBM 读写利用率（MBU，%）",
@@ -393,180 +372,6 @@ def _write_sla_dimensions(ws: Worksheet, row: int, bundle: ExportBundle, marker:
     return row
 
 
-_OptimizationRecord = dict[str, PlainJsonValue]
-
-
-def _optimization_record(value: PlainJsonValue) -> _OptimizationRecord:
-    if isinstance(value, dict):
-        return value
-    raise TypeError("xlsx_optimization_expected_record")
-
-
-def _optimization_text(value: PlainJsonValue) -> str:
-    if isinstance(value, str):
-        return value
-    raise TypeError("xlsx_optimization_expected_text")
-
-
-def _optimization_number(value: PlainJsonValue) -> int | float:
-    if isinstance(value, (int, float)):
-        return value
-    raise TypeError("xlsx_optimization_expected_number")
-
-
-def _optimization_items(value: PlainJsonValue) -> list[PlainJsonValue]:
-    if isinstance(value, list):
-        return value
-    raise TypeError("xlsx_optimization_expected_array")
-
-
-def _optimization_rank(proposal: _OptimizationRecord) -> int | float:
-    return _optimization_number(proposal["roi_rank"])
-
-
-def _optimization_level(proposal: _OptimizationRecord) -> str:
-    return _TIER_LEVELS[_optimization_text(proposal["tier"])]
-
-
-def _optimization_clock_ns(item: PlainJsonValue, step_ms: PlainJsonValue) -> int | float | None:
-    if isinstance(item, dict):
-        for key in ("step_span_ns", "span_ns", "latency_ns"):
-            value = item.get(key)
-            if value is not None:
-                return _optimization_number(value)
-        step_ms = item.get("latency_ms", item.get("step_latency_ms", step_ms))
-    elif item is not None:
-        return _optimization_number(item)
-    return round(_optimization_number(step_ms) * NS_PER_MS) if step_ms is not None else None
-
-
-def _optimization_proofs(
-    proposals: Sequence[_OptimizationRecord], lang: Literal["en", "zh"],
-) -> str:
-    proofs = [_optimization_record(proof) for proposal in proposals if (proof := proposal["feasibility"]) is not None]
-    if not proofs:
-        return optimization_label("Not assessed", lang)
-    checks = (
-        ("SRAM", "pipeline_sram_fits"), ("Parallel", "parallelism_safe"), ("Varlen", "varlen_seqlen_safe"),
-    )
-    summary = " / ".join(
-        f"{optimization_label(label, lang)} {optimization_label('Pass' if all(p[key] for p in proofs) else 'Fail', lang)}"
-        for label, key in checks
-    )
-    reasons = {
-        _optimization_text(reason): None
-        for proof in proofs for reason in _optimization_items(proof["blocking_reasons"])
-    }
-    return "\n".join((summary, *(optimization_reason(reason, lang) for reason in reasons)))
-
-
-def _write_optimization_candidates(
-    ws: Worksheet, row: int, proposals: Sequence[_OptimizationRecord], lang: Literal["en", "zh"],
-) -> int:
-    write_banner(ws, row, SUMMARY_COLS, optimization_label(CANDIDATE_TITLE, lang))
-    write_headers(ws, row + 1, tuple(optimization_label(label, lang) for label in CANDIDATE_HEADERS))
-    for index, proposal in enumerate(proposals, row + 2):
-        title = _optimization_text(proposal["title"])
-        status = _optimization_text(proposal["status"])
-        if status in {"rejected", "unsupported"} and "_" in title:
-            title = optimization_reason(title, lang)
-        write_values(ws, index, (
-            proposal["roi_rank"], _optimization_level(proposal), optimization_label(title, lang),
-            optimization_label(_optimization_text(proposal["target_block"]), lang),
-            ", ".join(map(_optimization_text, _optimization_items(proposal["replaces_op_ids"]))) or optimization_label("none", lang),
-            proposal["resulting_kernel_count"], proposal["saved_kernel_launches"],
-            _optimization_number(proposal["eliminated_hbm_bytes"]) / _BYTES_PER_MB,
-            optimization_label(_optimization_text(proposal["compute_vs_memory_delta"]), lang),
-            proposal["incremental_gain_ms"], optimization_effort(_optimization_text(proposal["engineering_cost_tier"]), lang),
-            _optimization_proofs((proposal,), lang), optimization_label(status, lang),
-        ))
-    if not proposals:
-        write_values(ws, row + 2, (optimization_label("Unavailable", lang),))
-    return row + max(1, len(proposals)) + 3
-
-
-def write_optimization_ladder(
-    ws: Worksheet, row: int, bundle: ExportBundle, *, columns: int, chart: bool = False,
-    lang: Literal["en", "zh"] = "en",
-) -> int:
-    ladder = bundle.five_level_ladder.value if bundle.five_level_ladder.present else None
-    tiered_slot = bundle.tiered_optimization_ladder
-    sealed = tiered_slot.value if tiered_slot.present else None
-    raw = sealed or bundle.effective_config.get("tiered_optimization_ladder")
-    tiered: _OptimizationRecord = project_tiered_optimization_ladder(raw)
-    raw_levels = tiered.get("levels", tiered)
-    if isinstance(raw_levels, list):
-        levels: _OptimizationRecord = {}
-        for entry in raw_levels:
-            level_record = _optimization_record(entry)
-            levels[_optimization_text(level_record["level"])] = level_record
-    else:
-        levels = _optimization_record(raw_levels)
-    proposals = sorted(
-        map(_optimization_record, _optimization_items(tiered["proposals"])), key=_optimization_rank,
-    ) if "proposals" in tiered else []
-    legacy_spans = (
-        (ladder.m_mainline_ns, ladder.a_star_framework_ns, ladder.a_star_dsl_ns, ladder.l_star_hw_ns, ladder.l_global_ns)
-        if ladder else (bundle_step_int_ns(bundle), None, None, None, None)
-    )
-    spans = tuple(
-        _optimization_clock_ns(levels.get(level), tiered.get(f"{level.lower()}_step_ms"))
-        for level in OPTIMIZATION_LEVELS
-    ) if tiered else legacy_spans
-    baseline_ms = tiered.get("baseline_step_ms")
-    baseline_ns = round(_optimization_number(baseline_ms) * NS_PER_MS) if baseline_ms is not None else spans[0]
-    write_banner(ws, row, columns, OPTIMIZATION_LADDER_TITLE)
-    write_headers(ws, row + 1, tuple(optimization_label(label, lang) for label in LADDER_HEADERS))
-    write_headers(ws, row + 1, (optimization_label("Baseline (ns)", lang),), start_col=11)
-    write_values(ws, row + 1, (baseline_ns,), start_col=12)
-    start = row + 2
-    baseline_ref = f"$L${row + 1}"
-    previous_ns, previous_ref = baseline_ns, baseline_ref
-    unavailable = optimization_label("Unavailable", lang)
-    for index, ((level, title), ns) in enumerate(zip(OPTIMIZATION_LEVEL_LABELS.items(), spans, strict=True), start):
-        item = levels.get(level)
-        candidates = [proposal for proposal in proposals if _optimization_level(proposal) == level]
-        committed = [proposal for proposal in candidates if proposal["status"] == "committed"]
-        status = item.get("status") if isinstance(item, dict) else None
-        if candidates:
-            statuses = [proposal["status"] for proposal in candidates]
-            status = "committed" if committed else "retained_parent" if "retained_parent" in statuses else statuses[0]
-        if status is None:
-            status = "Unavailable" if ns is None else "Reported" if tiered else "Legacy estimate"
-        effort = candidates[0]["engineering_cost_tier"] if candidates else _LEVEL_EFFORT[level]
-        write_values(ws, index, (
-            title, ns if ns is not None else unavailable, ns / float(NS_PER_MS) if ns is not None else None,
-            optimization_label(_optimization_text(status), lang), unavailable, unavailable,
-            sum(_optimization_number(p["eliminated_hbm_bytes"]) for p in committed) / _BYTES_PER_MB if candidates else unavailable,
-            sum(_optimization_number(p["saved_kernel_launches"]) for p in committed) if candidates else unavailable,
-            optimization_effort(_optimization_text(effort), lang),
-            _optimization_proofs(committed or candidates, lang),
-        ))
-        if ns is not None and baseline_ns is not None and baseline_ns > 0:
-            ws.set_cell(index, 5, 100 * (baseline_ns - ns) / baseline_ns,
-                        formula=f"IF({baseline_ref}>0,100*({baseline_ref}-B{index})/{baseline_ref},0)", style=STYLE_FLOAT3)
-        if ns is not None and previous_ns is not None:
-            ws.set_cell(index, 6, (previous_ns - ns) / float(NS_PER_MS),
-                        formula=f"({previous_ref}-B{index})/{NS_PER_MS}", style=STYLE_FLOAT3)
-        previous_ns, previous_ref = ns, f"B{index}"
-    end = start + len(OPTIMIZATION_LEVELS) - 1
-    if chart:
-        latency = optimization_label("Latency (ms)", lang)
-        ws.add_chart(BarChartSpec(OPTIMIZATION_LADDER_TITLE, optimization_label("Level", lang), latency,
-                                 (columns, row + 1), (columns + 8, row + 14), (
-            ChartSeries(latency, f"A{start}:A{end}", f"C{start}:C{end}"),
-        )))
-        if tiered:
-            return _write_optimization_candidates(ws, end + 2, proposals, lang)
-    if chart and ladder is not None and not tiered:
-        write_values(ws, start + 5, ("Bound Scope", ladder.bound_scope, "L* Lean (ns)", ladder.l_star_lean_ns))
-        write_values(ws, start + 6, ("Shipping Delta (ns)", ladder.delta_shipping_ns,
-                                    "Framework Delta (ns)", ladder.delta_framework_ns,
-                                    "Operator DSL Delta (ns)", ladder.delta_operator_dsl_ns,
-                                    "Optimality Gap (ns)", ladder.delta_optimality_gap_ns))
-    return row + 15 if chart else end + 2
-
-
 def _write_macro_breakdown(ws: Worksheet, row: int, macro_rows: Sequence[MacroModuleRow], *, compare: bool) -> int:
     write_banner(ws, row, SUMMARY_COLS, "L1/L2 Exposed Breakdown")
     headers = ("Module", "Before Exposed (ms)", "After Exposed (ms)", "Before Masked (ms)", "After Masked (ms)") if compare else (
@@ -738,216 +543,6 @@ def _populate_summary_dual_track_block(
     return r_cur + 1
 
 
-class TamperedSurfaceProjectionError(ModelingError):
-    """A reported metric or winner disagrees with its evaluated evidence."""
-
-
-@dataclass(frozen=True, slots=True)
-class SurfaceMetrics:
-    winner_origin_sha256: str
-    physical_plan_sha256: str
-    step_span_ns: int
-    step_ms: float
-    goodput_cluster_tps: float
-    throughput_per_die_tokens_per_s: float
-
-
-def project_surface_metrics(receipts: tuple[EvaluatedOriginReceipt, ...]) -> SurfaceMetrics:
-    """Project the fastest sealed step with a physical-plan digest tie break."""
-    if not receipts:
-        raise TamperedSurfaceProjectionError("surface_projection_requires_evaluated_receipts")
-
-    def winner_key(receipt: EvaluatedOriginReceipt) -> tuple[int, str]:
-        return receipt.summary.step_span_ns, receipt.physical_plan_sha256
-
-    winner = min(receipts, key=winner_key)
-    summary = winner.summary
-    ns = summary.step_span_ns
-    cluster = summary.effective_tokens_per_step / (ns / NS_PER_SECOND) if ns else 0.0
-    per_die = cluster / summary.allocated_dies if summary.allocated_dies else 0.0
-    return SurfaceMetrics(winner.receipt_sha256, winner.physical_plan_sha256, ns, ns / NS_PER_MS, cluster, per_die)
-
-
-@runtime_checkable
-class _SurfaceEvidence(Protocol):
-    @property
-    def evaluated_origins(self) -> tuple[EvaluatedOriginReceipt, ...]: ...
-
-
-def surface_evidence(bundle: ExportBundle) -> tuple[EvaluatedOriginReceipt, ...]:
-    return bundle.evaluated_origins if isinstance(bundle, _SurfaceEvidence) else ()
-
-
-def admission_payload(receipt: EvaluatedOriginReceipt) -> dict[str, str]:
-    return {
-        "provenance_tier": receipt.provenance_tier.value,
-        "admission_mode": receipt.admission_mode.value,
-        "scope_sha256": receipt.scope_sha256,
-        "ledger_sha256": receipt.ledger_sha256,
-    }
-
-
-def validate_export_bundle(bundle: ExportBundle | OnboardingGapLedger) -> ExportBundle:
-    if isinstance(bundle, OnboardingGapLedger) or (
-        bundle.effective_config.get("provenance_tier") == ProvenanceTier.DIAGNOSTIC_UNSEALED
-    ):
-        raise ModelingError("diagnostic_unsealed_execution_forbidden")
-    evidence = surface_evidence(bundle)
-    config: dict[str, JsonValue] = dict(bundle.effective_config)
-    for receipt in evidence:
-        key = receipt.five_tuple_key
-        stack = (StackReleasePin.IDEAL_TARGET.value
-                 if key.present and key.value.stack_pin_and_cann == StackReleasePin.IDEAL_TARGET.value else "")
-        validate_admission_commitment(receipt, stack_id=stack)
-    verify_surface_projection(evidence, bundle)
-    for receipt in evidence:
-        if receipt.receipt_sha256 == bundle.origin_receipt_sha256:
-            if bundle.graph_id != receipt.physical_plan_sha256 or bundle.model_name != receipt.five_tuple_key.value.family:
-                raise ModelingError("export_receipt_plan_mismatch")
-            if bundle.workload_binding_sha256 != receipt.workload_binding_sha256:
-                raise ModelingError("export_receipt_workload_mismatch")
-            for name, expected in admission_payload(receipt).items():
-                if name in config and config[name] != expected:
-                    raise ModelingError(f"export_receipt_admission_mismatch:{name}")
-                config[name] = expected
-    return replace(bundle, effective_config=config) if config != bundle.effective_config else bundle
-
-
-def _verify_scalar(field: str, actual: JsonValue | None, expected: str | int | float) -> None:
-    if isinstance(actual, bool) or actual != expected:
-        raise TamperedSurfaceProjectionError(f"surface_projection_mismatch:{field}")
-
-
-def _require_surface_references(
-    receipts: tuple[EvaluatedOriginReceipt, ...], references: Sequence[JsonValue | None],
-) -> None:
-    verified = {receipt.receipt_sha256 for receipt in receipts}
-    if not verified or any(isinstance(ref, str) and ref and ref not in verified for ref in references):
-        raise TamperedSurfaceProjectionError("surface_projection_missing_verified_receipts")
-
-
-def _bundle_references(bundle: ExportBundle) -> tuple[str, ...]:
-    if isinstance(bundle, SurfaceBundle):
-        return bundle.origin_receipt_sha256, bundle.winner_origin_sha256, bundle.challenger_origin_sha256
-    return (bundle.origin_receipt_sha256,)
-
-
-def _verify_derived_kpis(
-    claims: Mapping[str, JsonValue | None], summary: StepSummaryMetrics, cluster: float,
-) -> None:
-    # A sealed step provides one latency sample for each phase it executed.
-    # Its latency is also the percentile when this is the only sample.
-    expected = {
-        "goodput_tps_per_used_die": cluster / summary.used_dies if summary.used_dies else 0.0,
-        "ttft_p95_ms": _metric_value(summary.ttft_ms),
-        "tpot_p95_ms": _metric_value(summary.tpot_ms),
-    }
-    for field, scalar in expected.items():
-        actual = claims.get(field)
-        if scalar is not None and actual is not None and not is_wire_null(actual):
-            _verify_scalar(field, actual, scalar)
-
-
-def _step_kpi_claims(kpis: StepKpiReceipt) -> dict[str, float | None]:
-    return {
-        "goodput_tps_per_used_die": _metric_value(kpis.goodput_tps_per_used_die),
-        "ttft_p95_ms": _metric_value(kpis.ttft_p95_ms),
-    }
-
-
-def _verify_plan_projection(
-    receipts: tuple[EvaluatedOriginReceipt, ...], plan: ServingPlanReceipt, delivery_bundle: ExportBundle | None,
-) -> SurfaceMetrics:
-    _require_surface_references(receipts, (plan.winner_origin_sha256, plan.challenger_origin_sha256))
-    metrics = project_surface_metrics(receipts)
-    _verify_scalar("winner_origin_sha256", plan.winner_origin_sha256, metrics.winner_origin_sha256)
-    winner = next(receipt for receipt in receipts if receipt.receipt_sha256 == metrics.winner_origin_sha256)
-    cluster = _bundle_cluster(winner, metrics.goodput_cluster_tps, delivery_bundle)
-    _verify_derived_kpis(_step_kpi_claims(plan.kpi_receipt), winner.summary, cluster)
-    return metrics
-
-
-def verify_surface_projection(
-    receipts: tuple[EvaluatedOriginReceipt, ...],
-    row_or_bundle: Mapping[str, JsonValue] | ExportBundle | ServingPlanReceipt,
-    *, delivery_bundle: ExportBundle | None = None,
-) -> SurfaceMetrics:
-    """Reject scalar or winner claims inconsistent with the full receipt set."""
-    if isinstance(row_or_bundle, ExportBundle):
-        _require_surface_references(receipts, _bundle_references(row_or_bundle))
-        return _verify_bundle_projection(receipts, row_or_bundle)
-    if isinstance(row_or_bundle, ServingPlanReceipt):
-        return _verify_plan_projection(receipts, row_or_bundle, delivery_bundle)
-    _require_surface_references(receipts, tuple(row_or_bundle.get(field) for field in (
-        "origin_receipt_sha256", "winner_origin_sha256", "receipt_sha256", "challenger_origin_sha256",
-    )))
-    metrics = project_surface_metrics(receipts)
-    winner = next(receipt for receipt in receipts if receipt.receipt_sha256 == metrics.winner_origin_sha256)
-    kpi_cluster = _bundle_cluster(winner, metrics.goodput_cluster_tps, delivery_bundle)
-    expected: dict[str, str | int | float] = {
-        "winner_origin_sha256": metrics.winner_origin_sha256,
-        "origin_receipt_sha256": metrics.winner_origin_sha256,
-        "receipt_sha256": metrics.winner_origin_sha256,
-        "physical_plan_sha256": metrics.physical_plan_sha256,
-        "step_span_ns": metrics.step_span_ns,
-        "step_span_us": metrics.step_span_ns / NS_PER_US,
-        "step_ms": metrics.step_ms,
-        "step_latency_ms": metrics.step_ms,
-        "goodput_cluster_tps": metrics.goodput_cluster_tps,
-        "throughput_tokens_per_s": metrics.goodput_cluster_tps,
-        "throughput_per_die_tokens_per_s": metrics.throughput_per_die_tokens_per_s,
-        "goodput_tps_per_allocated_die": metrics.throughput_per_die_tokens_per_s,
-        "serving_output_tps_per_die": metrics.throughput_per_die_tokens_per_s,
-    }
-    for field, scalar in expected.items():
-        if field in row_or_bundle:
-            _verify_scalar(field, row_or_bundle[field], scalar)
-    _verify_derived_kpis(row_or_bundle, winner.summary, kpi_cluster)
-    nested_kpis = row_or_bundle.get("kpi_receipt")
-    if isinstance(nested_kpis, dict):
-        _verify_derived_kpis(nested_kpis, winner.summary, kpi_cluster)
-    return metrics
-
-
-def _bundle_cluster(winner: EvaluatedOriginReceipt, cluster: float, bundle: ExportBundle | None) -> float:
-    if isinstance(bundle, SurfaceBundle) and bundle.delivery is not None:
-        if not winner.memory.fits_hbm:
-            return 0.0
-        if bundle.phase == "prefill":
-            completes = bundle.context_tokens + bundle.tokens_per_seq >= bundle.prompt_tokens
-            return cluster / bundle.tokens_per_seq if completes and bundle.scope == "model" and bundle.tokens_per_seq else 0.0
-    return cluster
-
-
-def _verify_bundle_projection(receipts: tuple[EvaluatedOriginReceipt, ...], bundle: ExportBundle) -> SurfaceMetrics:
-    metrics = project_surface_metrics(receipts)
-    winner = next(receipt for receipt in receipts if receipt.receipt_sha256 == metrics.winner_origin_sha256)
-    summary = winner.summary
-    cluster = _bundle_cluster(winner, metrics.goodput_cluster_tps, bundle)
-    delivery = bundle.delivery if isinstance(bundle, SurfaceBundle) else None
-    per_die = cluster / summary.allocated_dies if summary.allocated_dies else 0.0
-    _verify_scalar("origin_receipt_sha256", bundle.origin_receipt_sha256, metrics.winner_origin_sha256)
-    if isinstance(bundle, SurfaceBundle):
-        _verify_scalar("winner_origin_sha256", bundle.winner_origin_sha256, metrics.winner_origin_sha256)
-    _verify_scalar("step_span_ns", bundle.step_span_ns, metrics.step_span_ns)
-    _verify_scalar("step_span_us", bundle.step_span_us, metrics.step_span_ns / NS_PER_US)
-    _verify_scalar("throughput_tokens_per_s", bundle.throughput_tokens_per_s, cluster)
-    _verify_scalar("throughput_per_die_tokens_per_s", bundle.throughput_per_die_tokens_per_s, per_die)
-    if bundle.kpi_receipt.present:
-        kpis = require_step_kpis(bundle)
-        _verify_scalar("kpi.step_span_ns", kpis.step_span_ns, metrics.step_span_ns)
-        _verify_scalar("kpi.allocated_dies", kpis.allocated_dies, summary.allocated_dies)
-        _verify_scalar("kpi.used_dies", kpis.used_dies, summary.used_dies)
-        _verify_scalar("kpi.step_latency_ms", _metric_value(kpis.step_latency_ms), metrics.step_ms)
-        _verify_scalar("goodput_cluster_tps", _metric_value(kpis.goodput_cluster_tps), cluster)
-        _verify_derived_kpis(_step_kpi_claims(kpis), summary, cluster)
-        if summary.allocated_dies:
-            _verify_scalar("goodput_tps_per_allocated_die", _metric_value(kpis.goodput_tps_per_allocated_die), per_die)
-    if delivery is not None and summary.allocated_dies:
-        _verify_scalar("serving_output_tps_per_die", _metric_value(delivery.serving_output_tps_per_die), per_die)
-    return metrics
-
-
 def populate_summary_sheet(
     ws: Worksheet,
     bundle: ExportBundle,
@@ -983,7 +578,8 @@ def populate_summary_sheet(
     row = _write_delivery(ws, row + 1, before, "Before" if after else "Evaluated")
     if after is not None:
         row = _write_delivery(ws, row, after, "After")
-    row = write_optimization_ladder(ws, row, target, columns=SUMMARY_COLS, chart=True, lang=lang)
+    if target.modeling_report.present:
+        row = write_modeling_rows(ws, row, target.modeling_report.value, lang=lang)
     row = _write_macro_breakdown(ws, row, macro_rows, compare=compare_bundle is not None)
     row = _write_workload_details(ws, row, target)
     target_bounds = target.dual_track_bounds.value if target.dual_track_bounds.present else None
@@ -1005,3 +601,80 @@ def populate_summary_sheet(
         write_headers(ws, row + 1, ("stage_id", "span_ns", "delta_ns", "status"))
         for index, stage in enumerate(stage_waterfall, row + 2):
             write_values(ws, index, (stage.get("stage_id"), stage.get("span_ns"), stage.get("delta_ns"), stage.get("status")))
+
+
+def write_modeling_rows(ws: Worksheet, row: int, report: ModelingReport, *, lang: Literal["en", "zh"]) -> int:
+    """Project the same actual exposure and replay budget as the JSON result."""
+    text = projection_labels(lang)
+    bounds = report.bounds
+    write_banner(ws, row, SUMMARY_COLS, text["scope"])
+    write_headers(ws, row + 1, (text["clock"], text["hardware"], text["practical"]))
+    write_values(ws, row + 2, (report.t_sim_ns, bounds.l_hw_global_ns, bounds.l_arch_practical_ns))
+    write_banner(ws, row + 4, SUMMARY_COLS, text["gaps"])
+    write_headers(ws, row + 5, tuple(text[k] for k in ("capacity", "dependency", "contention", "wait")))
+    g = bounds.gaps
+    write_values(ws, row + 6, (g.capacity_ns, g.dependency_ns, g.contention_ns, g.wait_ns))
+    write_banner(ws, row + 8, SUMMARY_COLS, text["timing"])
+    write_headers(ws, row + 9, (text["resource"], text["exposed"], text["share"]))
+    row += 10
+    for kind, ns in report.attribution.by_resource_ns:
+        if ns:
+            write_values(ws, row, (kind.value, ns, 100 * ns / report.t_sim_ns))
+            row += 1
+    write_headers(ws, row + 1, tuple(text[k] for k in ("coverage", "candidates", "evaluated", "positive")))
+    write_values(ws, row + 2, (
+        text["fusion"], report.fusion_candidates, report.fusion_evaluated, len(report.fusion_opportunities),
+    ))
+    write_values(ws, row + 3, (
+        text["optimization"], report.optimization_candidates, report.optimization_evaluated, len(report.optimization_opportunities),
+    ))
+    row += 5
+    if report.fusion_candidates > report.fusion_evaluated or report.optimization_candidates > report.optimization_evaluated:
+        write_banner(ws, row, SUMMARY_COLS, text["unknown"])
+        row += 2
+    items = ranked_opportunities(report)
+    if items:
+        write_banner(ws, row, SUMMARY_COLS, text["alternatives"])
+        write_headers(ws, row + 1, tuple(text[k] for k in (
+            "kind", "before", "after", "saving", "launches", "traffic", "difficulty", "peak", "limit", "kernels",
+        )))
+        row += 2
+        for item in items:
+            fusion = item if isinstance(item, FusionOpportunity) else None
+            write_values(ws, row, (
+                text["fusion"] if isinstance(item, FusionOpportunity) else intervention_label(item),
+                item.before_ns, item.after_ns, item.before_ns - item.after_ns,
+                fusion.launches_saved if fusion else None,
+                fusion.proof.eliminated_intermediate_hbm_bytes if fusion else None,
+                fusion.difficulty if fusion else None, fusion.proof.ub_peak_bytes if fusion else None,
+                fusion.proof.ub_budget_bytes if fusion else None, ", ".join(key.value for key in item.kernel_ids),
+            ))
+            row += 1
+    return row + 1
+
+
+def render_modeling_workbook(report: ModelingReport, *, lang: Literal["en", "zh"] = "en") -> bytes:
+    """Serialize in memory so a caller can stage a complete bundle atomically."""
+    text = projection_labels(lang)
+    book = Workbook(lang=lang)
+    summary = book.create_sheet(text["summary"])
+    apply_col_widths(summary, (29, 28, 29, 26, 20, 24, 16, 20, 20, 56))
+    summary.freeze_panes(1)
+    write_modeling_rows(summary, 1, report, lang=lang)
+    rows = book.create_sheet(text["resources"])
+    apply_col_widths(rows, (55, 26, 26, 26, 26, 26))
+    rows.freeze_panes(5)
+    for index, (key, digest) in enumerate((
+        ("table", report.primitive_table_sha256), ("plan", report.physical_plan_sha256), ("origin", report.origin_receipt_sha256),
+    ), 1):
+        write_values(rows, index, (text[key], digest))
+        rows.merge_range(index, 2, index, 6)
+    write_headers(rows, 5, tuple(text[k] for k in ("resource", "basis", "hardware", "installed", "witness", "denominator")))
+    cert = report.bounds.farkas
+    for i, (row, number) in enumerate(zip(report.bounds.resources, cert.lambda_num, strict=True), 6):
+        write_values(rows, i, (row.row_name, row.capacity_source, row.hardware_ns, row.installed_ns, number, cert.scale_d))
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+        for path, xml in book.project().entries:
+            archive.writestr(ZipInfo(path), xml.encode("utf-8"), compress_type=ZIP_DEFLATED)
+    return buffer.getvalue()

@@ -41,7 +41,7 @@ from decimal import Decimal
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from mindie_agent.check.api import (
     CheckpointPreflightReport,
@@ -276,6 +276,28 @@ def _dimension(config: Mapping[str, Any], key: str) -> int | None:
     return value
 
 
+def _indexed_gate_modules(
+    config: Mapping[str, Any], tensors: list[TensorMeta], hidden: int | None,
+) -> set[str]:
+    """QSA packs a gate alongside Q. Identify it from the same layer's replicated index projection."""
+    suffix = ".indexer.index_qk_proj.weight"
+    indices = [t for t in tensors if t.name.endswith(suffix)]
+    if not indices or hidden is None:
+        return set()
+    query_heads = _dimension(config, "indexer_n_heads")
+    key_heads = _dimension(config, "indexer_kv_heads")
+    head_dim = _dimension(config, "indexer_head_dim")
+    if query_heads is None or key_heads is None or head_dim is None:
+        return set()
+    expected = ((query_heads + key_heads) * head_dim, hidden)
+    modules = set()
+    for index in indices:
+        if index.shape != expected:
+            raise ValueError(f"{index.name!r} has shape {index.shape}, expected {expected}")
+        modules.add(index.name.removesuffix(suffix))
+    return modules
+
+
 def _attention_geometry(
     config: Mapping[str, Any],
     tensors: list[TensorMeta],
@@ -293,12 +315,10 @@ def _attention_geometry(
     nope = _dimension(config, "qk_nope_head_dim")
     rope = _dimension(config, "qk_rope_head_dim")
     value_dim = _dimension(config, "v_head_dim")
-    mla = nope is not None or rope is not None
-    if mla and (nope is None or rope is None or value_dim is None):
-        raise ValueError("MLA requires qk_nope_head_dim, qk_rope_head_dim and v_head_dim")
-
     head_dim = explicit
-    if mla:
+    if nope is not None or rope is not None:
+        if nope is None or rope is None or value_dim is None:
+            raise ValueError("MLA requires qk_nope_head_dim, qk_rope_head_dim and v_head_dim")
         head_dim = nope + rope
         if explicit is not None and explicit != head_dim:
             raise ValueError("head_dim disagrees with the MLA query/key dimensions")
@@ -319,28 +339,34 @@ def _attention_geometry(
     v_dim = value_dim if value_dim is not None else head_dim
     kv_rank = _dimension(config, "kv_lora_rank")
     q_rank = _dimension(config, "q_lora_rank")
-    q_dim = head_dim * (2 if config.get("attn_output_gate") is True else 1)
+    indexed_gates = _indexed_gate_modules(config, tensors, hidden)
     projections = {
-        "q_proj": (heads, q_dim, hidden),
+        "q_proj": (heads, head_dim, hidden),
         "k_proj": (kv_heads, head_dim, hidden),
         "v_proj": (kv_heads, v_dim, hidden),
     }
-    if mla:
+    if nope is not None and rope is not None:
         projections.update({
             "q_b_proj": (heads, head_dim, q_rank),
             "kv_a_proj_with_mqa": (1, kv_rank + rope, hidden) if kv_rank is not None else (None, rope, hidden),
             "kv_b_proj": (heads, nope + v_dim, kv_rank),
         })
     elif heads is not None and kv_heads is not None:
-        projections["qkv_proj"] = (1, heads * q_dim + kv_heads * (head_dim + v_dim), hidden)
+        projections["qkv_proj"] = (1, heads * head_dim + kv_heads * (head_dim + v_dim), hidden)
         projections["query_key_value"] = projections["qkv_proj"]
 
     for tensor in tensors:
-        prefix, _, name = tensor.name.lower().rpartition(".")
-        component = prefix.rsplit(".", 1)[-1]
-        if name != "weight" or component not in projections:
+        prefix, _, name = tensor.name.rpartition(".")
+        module, _, component = prefix.rpartition(".")
+        component = component.lower()
+        if name.lower() != "weight" or component not in projections:
             continue
         count, width, input_width = projections[component]
+        if config.get("attn_output_gate") is True or module in indexed_gates:
+            if component == "q_proj":
+                width *= 2
+            elif component in ("qkv_proj", "query_key_value") and heads is not None:
+                width += heads * head_dim
         output_width = count * width if count is not None else None
         shape = tensor.shape
         if len(shape) == 2 and shape[0] > 0:
@@ -701,7 +727,11 @@ def _check_checkpoint_local(
                 language_dtype_bytes[tensor.dtype] += nbytes
             elif role == "routed_expert" and _is_routed_weight_projection(tensor):
                 routed_proj_total_bytes += nbytes
-                if tensor.dtype in _UNQUANTIZED_FLOAT_DTYPES:
+                # ModelSlim's exact FLOAT entry opts this tensor out of quantization.
+                # Its physical bytes still count toward role and per-die HBM totals.
+                if tensor.dtype in _UNQUANTIZED_FLOAT_DTYPES and (
+                    quant_desc is None or quant_desc.get(tensor.name) != "FLOAT"
+                ):
                     routed_proj_unquant_bytes += nbytes
                     routed_unquant_shards.add(shard_name)
 
@@ -829,7 +859,7 @@ def _check_checkpoint_local(
 
 # Source modules bundled for the isolated, read-only checkpoint worker.
 _CHECKPOINT_RUNTIME_MODULES = (
-    "core.outcome", "core.platform", "core.result", "core.process", "core.io",
+    "core.outcome", "core.platform", "core.io",
     "core.safetensors_header", "check.api", "check.checkpoint",
 )
 _MAX_CHECKPOINT_RUNTIME_BYTES = 272 * 1024
@@ -927,7 +957,14 @@ def build_remote_checkpoint_script() -> str:
     return _build_remote_checkpoint_runtime("preflight")
 
 
-def _resolve_default_remote_runner() -> RemoteCheckpointRunner | None:
+class _DefaultCheckpointRunner(Protocol):
+    def __call__(
+        self, target: str, script: str, payload: Mapping[str, object], /, *,
+        max_stdout_bytes: int = ...,
+    ) -> Mapping[str, object]: ...
+
+
+def _resolve_default_remote_runner() -> _DefaultCheckpointRunner | None:
     if importlib.util.find_spec("mindie_agent.remote") is None:
         return None
     remote_mod = importlib.import_module("mindie_agent.remote")

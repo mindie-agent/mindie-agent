@@ -42,6 +42,7 @@ from mindie_agent.core.io import atomic_write_text, sha256_file_with_size
 from mindie_agent.core.outcome import EffectState, ExitCode, MindieCoreError
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.result import rehydrate_worker_error, serialize_worker_error
+from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
@@ -887,6 +888,7 @@ def _resolve_sim_granted_workers(
 
 def _build_placement_metadata(target: str, force_local: bool) -> dict[str, Any]:
     """Build canonical placement metadata persisted in campaign specs for faithful resume."""
+    target = resolve_task_target(target, force_local=force_local) or target
     clean_target = str(target or "auto").strip() or "auto"
     eff_force = bool(force_local)
     if clean_target not in ("auto", "local"):
@@ -943,6 +945,7 @@ def _resolve_resume_placement(
     force_local: bool | None,
 ) -> tuple[str, bool]:
     """Restore persisted placement unless explicit resume override flags were supplied."""
+    target = resolve_task_target(target, force_local=bool(force_local))
     persisted_target, persisted_force = _restore_persisted_placement(meta)
     if target is None and force_local is None:
         return persisted_target, persisted_force

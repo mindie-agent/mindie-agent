@@ -15,13 +15,12 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.draft import BLOCK_DRAFT_METHODS
 from mindie_agent.sim.catalog.speculative_state import _declared_speculative_policy
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, LookupResult, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import DraftSpec
+from mindie_agent.sim.schema.model_types import CacheRegionFormatSpec, DraftSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 
 from .cache_components import (
@@ -37,15 +36,6 @@ ZERO_FLOAT = 0.0
 DEFAULT_INTERLEAVE = 128
 
 
-_TARGET_ONLY_KV_META_KEYS = (
-    "kv_cache_tag",
-    "kv_cache_type",
-    "cache_representations",
-    "layer_cache_representations",
-    "kv_scale_dtype",
-)
-
-
 def _effective_draft_sequence_tokens(
     model: ModelSpec, draft_kind: str, sequence_tokens: int, runtime: Slot[Software] = EMPTY_SLOT,
 ) -> int:
@@ -57,38 +47,32 @@ def _effective_draft_sequence_tokens(
     if not draft_kind or not model.auxiliary.present:
         return seq
     draft = optional_draft_spec(model, draft_kind)
-    cap = effective_draft_context_cap(draft, runtime.value.metadata if runtime.present else ())
+    cap_val = runtime.value.speculative_input.draft_max_model_len if runtime.present else 0
+    cap = effective_draft_context_cap(draft, (("draft_max_model_len", cap_val),) if cap_val > 0 else ())
     return min(seq, cap) if cap > 0 else seq
 
 
 def _resolve_runtime_arch_family(runtime: Slot[Software]) -> str:
-    fields = runtime.value.metadata if runtime.present else ()
-    raw_arch = str(entry_value(fields, "arch_family").value_or("") or entry_value(fields, "device_arch").value_or("") or "").strip().lower()
-    if raw_arch in {"a3", "a5", "a2"}:
-        return raw_arch
-    spine = entry_value(fields, "single_spine").value_or(JsonNull.NULL)
-    if isinstance(spine, dict):
-        sp_arch = str(spine.get("arch_family") or spine.get("hw_family") or "").strip().lower()
-        if sp_arch in {"a3", "a5", "a2"}:
-            return sp_arch
-    return ""
+    if not runtime.present:
+        return ""
+    raw_arch = runtime.value.stack_context.target_arch.strip().lower()
+    return raw_arch if raw_arch in {"a3", "a5", "a2"} else ""
 
 
 def _draft_c8_mla_override(
     draft: DraftSpec, draft_kind: str, runtime: Slot[Software],
-) -> Slot[tuple[str, Slot[JsonObject]]]:
+) -> Slot[tuple[str, Slot[CacheRegionFormatSpec]]]:
     if not runtime.present or draft_kind != "dspark":
         return EMPTY_SLOT
     if str(draft.attention_kind or "").strip().lower() != "mla":
         return EMPTY_SLOT
-    fields = runtime.value.metadata if runtime.present else ()
-    if not bool(entry_value(fields, "latent_moe_dspark_c8_mla").value_or(False)) or bool(entry_value(fields, "raw_eager").value_or(False)):
+    if not runtime.value.speculative_input.latent_moe_dspark_c8_mla or runtime.value.stack_context.raw_eager:
         return EMPTY_SLOT
     if draft.kv_dtype.strip():
         return EMPTY_SLOT
     arch = _resolve_runtime_arch_family(runtime)
     if arch == "a5":
-        return Slot.of(("fp8_e4m3", Slot.of({"mla_kv": {"dtype": "fp8_e4m3"}})))
+        return Slot.of(("fp8_e4m3", Slot.of(CacheRegionFormatSpec(region_key="mla_kv", dtype="fp8_e4m3"))))
     if arch == "a3":
         return Slot.of(("int8", EMPTY_SLOT))
     return EMPTY_SLOT
@@ -104,20 +88,32 @@ def _draft_cache_model(model: ModelSpec, draft_kind: str, runtime: Slot[Software
     dq = draft_quant(model, draft)
     c8_override = _draft_c8_mla_override(draft, draft_kind, runtime)
     if c8_override.present:
-        c8_dt, c8_reps = c8_override.value
+        c8_dt, c8_spec = c8_override.value
         dq = replace(dq, kv_dtype=c8_dt)
-        fields = tuple((key, value) for key, value in model.metadata if key not in _TARGET_ONLY_KV_META_KEYS)
-        if c8_reps.present:
-            fields += (("cache_representations", c8_reps.value),)
-        return replace(model, quant=Slot.of(dq), kv_dtype=dq.kv_dtype, metadata=fields)
+        new_policy = replace(
+            model.cache_policy,
+            kv_cache_tag="",
+            kv_cache_type="",
+            cache_representations=(c8_spec.value,) if c8_spec.present else (),
+            layer_cache_representations=(),
+            kv_scale_dtype="",
+        )
+        return replace(model, quant=Slot.of(dq), kv_dtype=dq.kv_dtype, cache_policy=new_policy)
     target_kv = (model.quant.value.kv_dtype if model.quant.present else "")
     differs = dq.kv_dtype != target_kv
     if not draft.independent_context and model.quant.present and dq == model.quant.value and not differs:
         return model
-    fields = model.metadata
     if draft.independent_context or differs:
-        fields = tuple((key, value) for key, value in fields if key not in _TARGET_ONLY_KV_META_KEYS)
-    return replace(model, quant=Slot.of(dq), kv_dtype=dq.kv_dtype, metadata=fields)
+        cleared_policy = replace(
+            model.cache_policy,
+            kv_cache_tag="",
+            kv_cache_type="",
+            cache_representations=(),
+            layer_cache_representations=(),
+            kv_scale_dtype="",
+        )
+        return replace(model, quant=Slot.of(dq), kv_dtype=dq.kv_dtype, cache_policy=cleared_policy)
+    return replace(model, quant=Slot.of(dq), kv_dtype=dq.kv_dtype)
 
 
 def _draft_cache_parallel(
@@ -208,24 +204,18 @@ def _active_draft_kind(model: ModelSpec, runtime: Slot[Software]) -> str:
     if not model.auxiliary.present or not runtime.present:
         return ""
     aux = model.auxiliary.value
-    fields = runtime.value.metadata
-    contract = entry_value(fields, "speculative_contract")
-    if contract.present:
+    spec_in = runtime.value.speculative_input
+    if spec_in.speculative_contract.present:
         method, k_val = _declared_speculative_policy(runtime.value)
         if method in _NON_NEURAL_DRAFT_MODES or k_val <= 0:
             return ""
         return "dspark" if method in BLOCK_DRAFT_METHODS else method
-    spine = entry_value(fields, "single_spine").value_or(JsonNull.NULL)
-    spec_method = str(entry_value(fields, "spec_method").value_or("") or "").strip().lower()
-    if not spec_method and isinstance(spine, dict):
-        scen = spine.get("scenario_contract")
-        if isinstance(scen, dict):
-            pol = scen.get("speculative_policy")
-            if isinstance(pol, dict):
-                spec_method = str(pol.get("spec_method") or "").strip().lower()
+    spec_method = spec_in.spec_method.strip().lower()
+    if not spec_method and runtime.value.spine_contract.present:
+        spec_method = runtime.value.spine_contract.value.speculative_policy_method.strip().lower()
     if spec_method in _NON_NEURAL_DRAFT_MODES:
         return ""
-    declared_mode = str(entry_value(fields, "draft_mode").value_or("") or "").strip().lower()
+    declared_mode = spec_in.draft_mode.strip().lower()
     if declared_mode in _NON_NEURAL_DRAFT_MODES:
         return ""
     if runtime.value.dspark.present and (aux.dspark.present or aux.mtp.present):
@@ -264,11 +254,18 @@ def _draft_row_bytes_int(model: ModelSpec, draft: DraftSpec, *, tp: int) -> int:
             )
         )
         target_kv = (model.quant.value.kv_dtype if model.quant.present else "")
-        fields = model.metadata
         if draft.independent_context or kv_dtype != target_kv:
-            fields = tuple((key, value) for key, value in fields
-                           if key not in (*_TARGET_ONLY_KV_META_KEYS, "mqsmla_kv_mode"))
-        draft_model = replace(model, quant=Slot.of(dq), kv_dtype=kv_dtype, metadata=fields)
+            cleared_policy = replace(
+                model.cache_policy,
+                kv_cache_tag="",
+                kv_cache_type="",
+                cache_representations=(),
+                layer_cache_representations=(),
+                kv_scale_dtype="",
+            )
+            draft_model = replace(model, quant=Slot.of(dq), kv_dtype=kv_dtype, cache_policy=cleared_policy)
+        else:
+            draft_model = replace(model, quant=Slot.of(dq), kv_dtype=kv_dtype)
         return _packed_mla_row_bytes(draft_model, plan)
     width = 2 * int(local_kv_heads(int(draft.num_kv_heads), tp)) * int(draft.head_dim)
     return exact_element_bytes(width, kv_dtype)

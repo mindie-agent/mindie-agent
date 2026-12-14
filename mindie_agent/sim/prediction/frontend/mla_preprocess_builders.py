@@ -12,11 +12,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
-from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
+from mindie_agent.sim.ir.total_values import JsonValue
 from mindie_agent.sim.prediction.frontend.mla_attention_contracts import DEFAULT_INTERLEAVE
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     _resolve_arch,
@@ -24,14 +25,11 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     validate_m10_mla_legality,
 )
 from mindie_agent.sim.prediction.frontend.mla_view_preparation import _is_unabsorbed_mla_prefill
-from mindie_agent.sim.prediction.frontend.software_bindings import select
+from mindie_agent.sim.prediction.frontend.software_bindings import _OptionField, select
 from mindie_agent.sim.prediction.implementation_selection import (
-    is_automatic_lowering,
     is_caller_pinned_binding,
 )
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json
 
 from .mla_preprocess_policy import MlaPrologAbiRegistry
 
@@ -52,22 +50,23 @@ if TYPE_CHECKING:
         ) -> str | None: ...
 
 
-def _configuration_record(value: JsonValue, name: str) -> JsonObject:
-    if is_wire_null(value):
-        return {}
-    if isinstance(value, dict):
-        return value
-    normalized = normalize_json(value)
-    if isinstance(normalized, dict):
-        return normalized
-    if isinstance(normalized, list):
-        fields: JsonObject = {}
-        for pair in normalized:
-            if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str):
-                raise ModelingError(f"operator_record_expected:{name}")
-            fields[pair[0]] = pair[1]
-        return fields
-    raise ModelingError(f"operator_record_expected:{name}")
+def _is_kv_consumer(runtime: Software | None) -> bool:
+    if runtime is None:
+        return False
+    kv_slot = runtime.execution_overrides.kv_transfer_config
+    if kv_slot.present:
+        kv_cfg = kv_slot.value
+        if kv_cfg.kv_role:
+            return kv_cfg.kv_role == "kv_consumer"
+        if kv_cfg.is_kv_consumer.present or kv_cfg.is_kv_producer.present:
+            return kv_cfg.is_kv_consumer.value_or(False) and not kv_cfg.is_kv_producer.value_or(False)
+    spine = runtime.spine_contract.value if runtime.spine_contract.present else None
+    role_val = (
+        runtime.stack_context.deployment_role
+        or (spine.deployment_mode if spine is not None else "")
+        or (spine.eff_role if spine is not None else "")
+    )
+    return role_val.strip().lower() == "pd_decode"
 
 
 def _aic_owners(machine: Hardware | None) -> int | None:
@@ -87,6 +86,13 @@ def _compressor_native_fusion_active(
         return False
     arch = _resolve_arch(runtime, machine)
     return bool(arch and shipping_available(cann_symbols.Compressor, arch))
+
+
+def _has_static_mla_quant(runtime: Software | None) -> bool:
+    return runtime is not None and all(
+        runtime.tensor_layouts.get(f"static_act_quant.{r}") == "static_per_tensor"
+        for r in ("mla.q_a_proj", "mla.kv_a_proj_with_mqa", "mla.q_b_proj")
+    )
 
 
 def _resolve_automatic_mla_preprocess_mode(
@@ -109,7 +115,6 @@ def _resolve_automatic_mla_preprocess_mode(
     )
 
     arch = _resolve_arch(runtime, machine)
-    entries = runtime.metadata if runtime is not None else ()
     phase_str = "prefill" if any(v.phase == "prefill" for v in views) else "decode"
     q_attn = quant.for_category("attention") if quant is not None else quant
     w_dt = str(
@@ -124,57 +129,22 @@ def _resolve_automatic_mla_preprocess_mode(
     ).strip().lower()
     if not w_dt:
         w_dt = act_dt
-    if (arch == "A3" and is_sparse and quant is not None
-            and all(quant.format_for(role).lower() == "w8a8" for role in ("mla.q_a", "mla.kv_a", "mla.q_b"))):
+    if (arch == "A3" and is_sparse and quant is not None and (
+            _has_static_mla_quant(runtime)
+            or all(quant.format_for(r).lower() == "w8a8" for r in ("mla.q_a", "mla.kv_a", "mla.q_b")))):
         w_dt = "w8a8"
     if not act_dt or not w_dt:
         raise ModelingError("mla_preprocess_dtype_missing")
-    stack_extra = _configuration_record(
-        declared_field(entries, "stack_extra_config").value_or(JsonNull.NULL), "stack_extra_config",
+    mlapo_enabled = (
+        runtime.execution_overrides.enable_mlapo.value_or(False)
+        if runtime is not None else False
     )
-    mlapo_enabled = declared_field(entries, "enable_mlapo").value_or(bool(stack_extra.get("enable_mlapo")))
-    raw_input_size = declared_field(entries, "fused_qkv_a_input_size").value_or(JsonNull.NULL)
-    if is_wire_null(raw_input_size):
-        raw_input_size = 0
-    elif not (isinstance(raw_input_size, int)
-              or isinstance(raw_input_size, float) and raw_input_size.is_integer()):
-        raise ModelingError("operator_integer_expected:fused_qkv_a_input_size")
-    input_size = int(raw_input_size) or (model.hidden_size if model is not None else 0) or None
+    input_size = (model.hidden_size if model is not None else 0) or None
     num_kv_heads = int((plan.num_kv_heads if plan is not None else 1) or 1)
     num_q_heads = int(plan.num_heads or (model.num_heads if model is not None else 0) or 0)
     qk_nope_dim = int((plan.qk_nope_head_dim if plan is not None else 0) or 0)
-    kv_consumer = declared_field(entries, "is_kv_consumer").value_or(JsonNull.NULL)
-    if not is_wire_null(kv_consumer):
-        is_kv_consumer = bool(kv_consumer)
-    else:
-        kv_cfg = _configuration_record(
-            declared_field(entries, "kv_transfer_config").value_or(JsonNull.NULL), "kv_transfer_config",
-        )
-        has_kv_role = not is_wire_null(kv_cfg.get("kv_role", JsonNull.NULL))
-        kv_explicit = (
-            has_kv_role
-            or "is_kv_consumer" in kv_cfg
-            or "is_kv_producer" in kv_cfg
-        )
-        if kv_explicit:
-            kv_role = kv_cfg.get("kv_role", JsonNull.NULL)
-            if has_kv_role and not isinstance(kv_role, str):
-                raise ModelingError("operator_text_expected:kv_role")
-            is_kv_consumer = (
-                kv_role == "kv_consumer"
-                if has_kv_role
-                else bool(kv_cfg.get("is_kv_consumer", False) and not kv_cfg.get("is_kv_producer", False))
-            )
-        else:
-            single_spine = _configuration_record(declared_field(entries, "single_spine").value_or(JsonNull.NULL), "single_spine")
-            role_val = (
-                declared_field(entries, "deployment_role").value_or("")
-                or declared_field(entries, "role").value_or("")
-                or single_spine.get("deployment_mode")
-                or single_spine.get("role")
-                or ""
-            )
-            is_kv_consumer = str(role_val).strip().lower() == "pd_decode"
+    is_kv_consumer = _is_kv_consumer(runtime)
+    kv_dt = str((quant.kv_dtype if quant is not None else "") or "").lower()
     return resolve_mla_preprocess_mode(
         arch=arch,
         phase=phase_str,
@@ -187,13 +157,13 @@ def _resolve_automatic_mla_preprocess_mode(
         is_kv_consumer=is_kv_consumer,
         dcp_size=int(eff_dcp),
         pcp_size=int((parallel.pcp if parallel is not None else 1) or 1),
-        enable_mlapo=native_fusion_active(runtime, machine) and bool(mlapo_enabled),
+        enable_mlapo=native_fusion_active(runtime, machine) and mlapo_enabled and kv_dt != "turboquant_4bit_nc",
         enable_mla_prolog=True,
         qkv_a_gate_fused=plan.mla_qkv_a_gate_fused,
         is_w4a8=("w4a8" in w_dt or "int4" in w_dt or "w4a16" in w_dt),
-        is_int8_kv=(str((quant.kv_dtype if quant is not None else "") or "").lower() == "int8"),
-        has_kv_scale=bool(declared_field(entries, "has_kv_scale").value_or(True)),
-        is_strided_kv_cache=bool(declared_field(entries, "is_strided_kv_cache").value_or(False)),
+        is_int8_kv=(kv_dt == "int8"),
+        has_kv_scale=True,
+        is_strided_kv_cache=runtime is not None and runtime.execution_overrides.is_strided_kv_cache,
         is_draft_model=(str(plan.scope) == "draft"),
         act_dtype=act_dt,
         weight_quant=w_dt,
@@ -217,22 +187,26 @@ def _select_mla_lowerings(
 ) -> tuple[Selection | None, Selection | None, Selection | None, Selection | None, Selection | None]:
     arch = _resolve_arch(runtime, machine)
     lowerings = runtime.kernels.get("lowerings", {}) if runtime else {}
-    entries = runtime.metadata if runtime is not None else ()
-    exec_pol = _configuration_record(declared_field(entries, "execution_policy").value_or(JsonNull.NULL), "execution_policy")
-    single_spine = _configuration_record(declared_field(entries, "single_spine").value_or(JsonNull.NULL), "single_spine")
-    stack_track = str(
-        declared_field(entries, "stack_track").value_or("") or single_spine.get("stack_track") or ""
+    ctx = runtime.stack_context if runtime is not None else None
+    spine = runtime.spine_contract.value if runtime is not None and runtime.spine_contract.present else None
+    exec_pol = (
+        runtime.execution_overrides.execution_policy.value
+        if runtime is not None and runtime.execution_overrides.execution_policy.present else None
+    )
+    stack_track = (
+        (ctx.stack_track if ctx is not None else "")
+        or (spine.stack_track if spine is not None else "")
     ).strip().lower()
     if stack_track and stack_track not in _VALID_MLA_STACK_TRACKS:
         raise ModelingError(f"mla_stack_track_invalid:{stack_track}")
     explicit_non_shipping = bool(
         stack_track in {"eager", "target"}
-        or declared_field(entries, "va_recommended").value_or(True) is False
-        or exec_pol.get("va_recommended") is False
+        or (ctx is not None and ctx.va_recommended_explicit.present and ctx.va_recommended_explicit.value is False)
+        or (exec_pol is not None and exec_pol.va_recommended.present and exec_pol.va_recommended.value is False)
     )
     shipping_kpool = bool(
         select(lowerings, "pool_key_indexer") is not None
-        or declared_field(entries, "va_profile").value_or(False)
+        or (runtime is not None and runtime.stack_context.va_profile_present)
         or (not explicit_non_shipping and stack_track in {"shipping", "proposed"})
     )
     validate_m10_mla_legality(
@@ -246,12 +220,12 @@ def _select_mla_lowerings(
     )
     prolog = (select(lowerings, "mla_prolog") if runtime else None)
     auto_prolog = not is_caller_pinned_binding(runtime, "lowerings", "mla_prolog")
-    automatic_lowering: Callable[[tuple[tuple[str, JsonValue], ...], str], bool] = is_automatic_lowering
+    auto_lowerings = runtime.execution_overrides.automatic_lowerings if runtime is not None else ()
     if (prolog is not None and auto_prolog and plan.q_lora_rank
             and _is_unabsorbed_mla_prefill(plan, views, is_sparse=is_sparse)
-            and not bool(declared_field(entries, "is_strided_kv_cache").value_or(False))):
+            and not (runtime is not None and runtime.execution_overrides.is_strided_kv_cache)):
         prolog = None
-    elif prolog is not None and automatic_lowering((runtime.metadata if runtime is not None else ()), "mla_prolog"):
+    elif prolog is not None and "mla_prolog" in auto_lowerings:
         if abi_registry is None:
             abi_registry = default_abi_registry()
         mode_resolved = _resolve_automatic_mla_preprocess_mode(
@@ -259,10 +233,16 @@ def _select_mla_lowerings(
             views=views, padded_tokens=padded_tokens, machine=machine,
             eff_dcp=eff_dcp, is_sparse=is_sparse, abi_registry=abi_registry,
         )
-        # Only ``prolog_v3`` / ``prolog_v3_learned_rope_tail`` use ``vllm_ascend_mla_prolog_v3``.
-        # ``mlapo``, ``strided_kv_adapter``, and ``native_decomposed`` MUST NOT retain prolog_v3.
-        if mode_resolved not in {"prolog_v3", "prolog_v3_learned_rope_tail"}:
+        # ``prolog_v3`` / ``prolog_v3_learned_rope_tail`` / A3 static W8A8 ``mlapo``
+        # use the ``mla_prolog`` builder; ``strided_kv_adapter`` & ``native_decomposed`` do not.
+        if mode_resolved == "mlapo" and arch == "A3":
+            prolog = replace(prolog, option_fields=(*prolog.option_fields, _OptionField("mlapo", True)))
+        elif mode_resolved not in {"prolog_v3", "prolog_v3_learned_rope_tail"}:
             prolog = None
+    elif (prolog is not None and auto_prolog and arch == "A3" and is_sparse and plan.mla_do_rope
+            and runtime is not None and native_fusion_active(runtime, machine)
+            and str(quant.kv_dtype or "").lower() in {"", "bf16", "bfloat16"} and _has_static_mla_quant(runtime)):
+        prolog = replace(prolog, option_fields=(*prolog.option_fields, _OptionField("mlapo", True)))
     if prolog:
         if TYPE_CHECKING:
             assert runtime is not None
@@ -293,7 +273,7 @@ def _select_mla_lowerings(
     if mixed_quant:
         if TYPE_CHECKING:
             assert runtime is not None
-        if not automatic_lowering(runtime.metadata, "mqsmla_attention"):
+        if "mqsmla_attention" not in auto_lowerings:
             mixed_quant.module.validate(
                 views=views, plan=plan, parallel=parallel, model=model,
                 padded_tokens=padded_tokens, cores=_aic_owners(machine),

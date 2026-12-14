@@ -36,88 +36,153 @@ from typing import (
 
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, CaptureMode
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_matrix_shape,
+    node_primary_shape,
+)
 from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.operators import OpSpec
-
-from .execution.capture_barriers import capture_eligibility
+from mindie_agent.sim.schema.json_wire import project_json
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.feature_plan import CaptureBoundaryPolicy, CoreCaptureMode
-    from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility
     from mindie_agent.sim.schema.workload import RequestView
 
 TOLERANCE = 1e-12
 SHAPE_TRAILING_DIMS = 3
 ROWS_DIM = -3
 COLS_DIM = -2
+_EMPTY_CAPTURE = PhysicalCaptureDeclaration()
+_MUTATING_ACTIONS = frozenset({"write", "read_write", "write_candidate", "commit", "rollback"})
 
 
-def annotate_geometry(
-    ops: Iterable[OpSpec], *, active_rows: int, physical_rows: int,
-) -> tuple[OpSpec, ...]:
-    """Capture dimensions describe the call, independently of kernel slicing.
+def _with_resource_work(node: LogicalOpNode, terms: ResourceWorkTerms) -> LogicalOpNode:
+    return replace(node, execution=replace(node.execution, lowering=replace(node.execution.lowering, resource_work=Slot.of(terms))))
 
-    Full capture may pad the call's local rows to a bucket.  A declared matrix
-    epilogue whose vector work still describes the active rows is scaled to the
-    physical padded rows here, so the typed epilogue identity and its declared
-    work stay consistent.  Integer work for the active call is unchanged.
-    """
-    annotated = []
-    active = Slot.of(active_rows)
-    physical = Slot.of(physical_rows)
-    for op in ops:
-        shape = tuple(op.local_shape)
-        if (len(shape) >= SHAPE_TRAILING_DIMS
-                and active_rows and physical_rows
-                and int(active_rows) != int(physical_rows)):
-            epilogue = op.quant.matrix_epilogue
-            operations = epilogue.value.operations_per_output if epilogue.present else 0.0
-            _rows, cols = int(shape[ROWS_DIM]), int(shape[COLS_DIM])
+
+def _annotate_geometry_logical(
+    nodes: Sequence[LogicalOpNode], *, active_rows: int, physical_rows: int,
+) -> tuple[LogicalOpNode, ...]:
+    """Scale capture epilogue work and stamp capture geometry on pure SSA nodes."""
+    annotated: list[LogicalOpNode] = []
+    active, physical = Slot.of(active_rows), Slot.of(physical_rows)
+    scale_epilogue = bool(active_rows and physical_rows and int(active_rows) != int(physical_rows))
+    for node in nodes:
+        shape = node_matrix_shape(node) or node_primary_shape(node)
+        if scale_epilogue and len(shape) >= SHAPE_TRAILING_DIMS:
+            operations = node.quant.matrix_epilogue.value.operations_per_output if node.quant.matrix_epilogue.present else 0.0
+            cols = int(shape[COLS_DIM])
             if operations > 0 and cols > 0:
-                active_work = operations * int(active_rows) * cols
-                physical_work = operations * int(physical_rows) * cols
-                if (math.isclose(float(op.vector_ops), active_work,
-                                 rel_tol=TOLERANCE, abs_tol=TOLERANCE)
-                        and not math.isclose(float(op.vector_ops), physical_work,
-                                             rel_tol=TOLERANCE,
-                                             abs_tol=TOLERANCE)):
-                    op = replace(op, vector_ops=physical_work)
-        capture = op.capture_replay
-        annotated.append(op.with_capture(replace(
-            capture,
-            bucket=capture.bucket if capture.bucket.present or not physical_rows else physical,
+                active_work, physical_work = operations * int(active_rows) * cols, operations * int(physical_rows) * cols
+                rw = node.execution.lowering.resource_work
+                vec_ops = float(rw.value.total_aiv_ops) if rw.present else 0.0
+                if (math.isclose(vec_ops, active_work, rel_tol=TOLERANCE, abs_tol=TOLERANCE)
+                        and not math.isclose(vec_ops, physical_work, rel_tol=TOLERANCE, abs_tol=TOLERANCE)):
+                    node = _with_resource_work(node, replace(rw.value if rw.present else ResourceWorkTerms(), aiv_ops=physical_work, aiv_ops_by_dtype=()))
+        capture = node.capture.value_or(_EMPTY_CAPTURE)
+        annotated.append(replace(node, capture=Slot.of(replace(
+            capture, bucket=capture.bucket if capture.bucket.present or not physical_rows else physical,
             graph_active_query_rows=active, graph_physical_query_rows=physical,
-        )))
+        ))))
     return tuple(annotated)
 
 
+def annotate_geometry(
+    ops: Iterable[LogicalOpNode], *, active_rows: int, physical_rows: int,
+) -> tuple[LogicalOpNode, ...]:
+    """Capture dimensions describe the call, independently of kernel slicing."""
+    items = tuple(ops)
+    if not items:
+        return ()
+    return _annotate_geometry_logical(items, active_rows=active_rows, physical_rows=physical_rows)
+
+
+def _capture_eligibility_logical(node: LogicalOpNode, scope: str, *, op_phase: str = "") -> CaptureEligibility:
+    """Resolve capture admission directly from typed SSA capture and execution contracts."""
+    capture, memory, program = node.capture.value_or(_EMPTY_CAPTURE), node.execution.memory, node.execution.lowering.program_execution
+    writes_state = program.present and any(action in _MUTATING_ACTIONS for action in program.value.state_effects)
+    blocker = capture.capture_blocker.value_or("")
+    if capture.capture_ineligible.value_or(False) or not memory.pointer_stable.value_or(True):
+        blocker = blocker or "capture_ineligible"
+    if capture.synchronizes_host:
+        blocker = blocker or "host_control_flow_sync"
+    if writes_state and scope == "piecewise":
+        blocker = blocker or "state_write"
+    view = node.execution.attention.attention_tensor_view
+    update = capture.requires_mutable_task_update.value_or(False) or (
+        node.semantic_kind == "attention" and (op_phase or node.role) == "decode" and view.present and view.value.block_table.present
+    )
+    capturable = not blocker
+    mode: CaptureMode = "aclgraph_full" if scope == "full" else "aclgraph_piecewise"
+    return CaptureEligibility(
+        graph_capturable=capturable, effective_capture_mode=mode if capturable else "eager",
+        host_launch_boundary="aclgraph_replay" if capturable else "eager_host_dispatch",
+        requires_d2h_sync=capture.requires_d2h_sync.value_or(False), blocker_reason=blocker,
+        requires_mutable_task_update=capturable and update and scope == "full",
+    )
+
+
+def _node_has_link_traffic(node: LogicalOpNode) -> bool:
+    rw = node.execution.lowering.resource_work
+    if rw.present:
+        return rw.value.hccl_bytes > 0.0
+    if node.sharding.wire_bytes.present:
+        return node.sharding.wire_bytes.value > 0.0
+    return (
+        node.semantics.present and isinstance(node.semantics.value, CollectiveSemantics)
+        and any(v > 0 for row in node.semantics.value.peer_bytes_matrix for v in row)
+    )
+
+
+def _capture_split_tokens_logical(node: LogicalOpNode, capture: PhysicalCaptureDeclaration) -> tuple[str, ...]:
+    low = node.execution.lowering
+    tokens: list[str] = [node.semantic_kind]
+    for raw in (
+        low.semantic_family.value.value if low.semantic_family.present else "",
+        low.implementation.value if low.implementation.present else "",
+        low.kernel.value.value if low.kernel.present else "",
+        low.native_kind.value.value if low.native_kind.present else "",
+        low.aclnn_symbol.value.value if low.aclnn_symbol.present else "",
+        low.caller.value if low.caller.present else "",
+    ):
+        if raw:
+            tokens.append(raw)
+    if capture.capture_split_source.present:
+        tokens.append(capture.capture_split_source.value.family.value)
+    return tuple(tokens)
+
+
 def _capture_invocation(
-    op: OpSpec, runtime: Software, scope: str, invocation_id: str,
+    node: LogicalOpNode, runtime: Software, scope: str, invocation_id: str, *, op_phase: str = "",
 ) -> str:
-    capture = op.capture_replay
+    capture = node.capture.value_or(_EMPTY_CAPTURE)
     if capture.producer_scope != "draft":
         return invocation_id
     if not capture.draft_step.present:
-        raise ModelingError(f"draft_capture_step_required:{op.op_id}")
+        raise ModelingError(f"draft_capture_step_required:{node.op_id}")
     step = capture.draft_step.value
-    method = declared_field(runtime.metadata, "spec_method").value_or("") or declared_field(runtime.metadata, "draft_mode").value_or("")
-    runner_v2 = declared_field(runtime.metadata, "model_runner_v2").value_or(True)
+    method = runtime.speculative_input.spec_method or runtime.speculative_input.draft_mode
+    runner_v2 = runtime.stack_context.model_runner_v2.value_or(True)
+    eff_phase = op_phase or node.role
     # The v2 target-dependent AR speculator captures _prefill and
     # _multi_step_decode separately. Piecewise calls its model for each step.
     if (scope == "full" and runner_v2
             and method in ("mtp", "eagle", "eagle3")
             and not capture.spec_module_idx.present and step > 0):
-        return f"{invocation_id}.{op.phase}.multi_step"
-    return f"{invocation_id}.{op.phase}.step_{step}"
+        return f"{invocation_id}.{eff_phase}.multi_step"
+    return f"{invocation_id}.{eff_phase}.step_{step}"
 
 
-def _clear_mutable_task_update(op: OpSpec) -> OpSpec:
-    if op.capture.present and op.capture.value.requires_mutable_task_update.present:
-        op = op.with_capture(replace(op.capture.value, requires_mutable_task_update=EMPTY_SLOT))
-    return op
+def _clear_mutable_task_update_logical(node: LogicalOpNode) -> LogicalOpNode:
+    if node.capture.present and node.capture.value.requires_mutable_task_update.present:
+        return replace(node, capture=Slot.of(replace(node.capture.value, requires_mutable_task_update=EMPTY_SLOT)))
+    return node
 
 
 class GraphPolicy:
@@ -138,28 +203,20 @@ class GraphPolicy:
             return "full_and_piecewise"
         return runtime.effective_capture_scope("decode")
 
-    def select_boundary(
-        self, views: Sequence[RequestView], policy: CaptureBoundaryPolicy,
-    ) -> tuple[int | None, str]:
-        modes: dict[str, CoreCaptureMode] = {}
-        modes.update(policy.mode_by_phase)
+    def select_boundary(self, views: Sequence[RequestView], policy: CaptureBoundaryPolicy) -> tuple[int | None, str]:
+        modes: dict[str, CoreCaptureMode] = dict(policy.mode_by_phase)
         phases = {view.phase for view in views}
-        selected = {modes.get(phase, policy.mode) for phase in phases}
+        selected = {modes.get(phase) or policy.mode for phase in phases}
         if not selected or selected == {"eager"} or policy.eligibility == "eager_only":
             return None, "none"
-        tokens = sum(view.q_len for view in views)
-        uniform = len({view.q_len for view in views}) == 1
-        max_query_len = max(view.q_len for view in views)
-        candidates = []
-        capacity_exceeded = False
+        tokens, uniform, max_q = sum(v.q_len for v in views), len({v.q_len for v in views}) == 1, max(v.q_len for v in views)
+        candidates, capacity_exceeded = [], False
         for buckets in policy.bucket_sets:
-            if len(phases) > 1 and not buckets.allow_mixed:
+            if (len(phases) > 1 and not buckets.allow_mixed) or (buckets.units == "requests" and not uniform and not buckets.allow_ragged) or (
+                buckets.units == "latent_tokens" and phases != {"denoise_step"}
+            ):
                 continue
-            if buckets.units == "requests" and not uniform and not buckets.allow_ragged:
-                continue
-            if buckets.units == "latent_tokens" and phases != {"denoise_step"}:
-                continue
-            stride = max_query_len if buckets.units == "requests" else 1
+            stride = max_q if buckets.units == "requests" else 1
             active = len(views) if buckets.units == "requests" else tokens
             if buckets.units == "verify_slots":
                 if phases != {"decode"}:
@@ -176,11 +233,8 @@ class GraphPolicy:
             elif buckets.padding == "pad_to_max_batch":
                 bucket = buckets.max_slots
             elif buckets.shape_signature_buckets:
-                facts = {"tokens": tokens, "requests": len(views), "latent_tokens": tokens,
-                         "query_tokens": max_query_len,
-                         "context_tokens": max(view.context for view in views)}
-                if not any(all(facts.get(dim.axis.value) == dim.extent for dim in signature.dimensions)
-                           for signature in buckets.shape_signature_buckets):
+                facts = {"tokens": tokens, "requests": len(views), "latent_tokens": tokens, "query_tokens": max_q, "context_tokens": max(v.context for v in views)}
+                if not any(all(facts.get(d.axis.value) == d.extent for d in sig.dimensions) for sig in buckets.shape_signature_buckets):
                     continue
                 bucket = active
             else:
@@ -196,9 +250,7 @@ class GraphPolicy:
         if selected_bucket is None:
             if policy.fallback_mode == "reject":
                 raise ModelingError("capture_bucket_unavailable")
-            if policy.fallback_mode == "piecewise" and not capacity_exceeded:
-                return tokens, "piecewise"
-            return None, "none"
+            return (tokens, "piecewise") if (policy.fallback_mode == "piecewise" and not capacity_exceeded) else (None, "none")
         full = selected <= {"full", "mixed"} and policy.eligibility != "piecewise_cut_at_comm_or_attn"
         return selected_bucket, "full" if full else "piecewise"
 
@@ -240,95 +292,99 @@ class GraphPolicy:
         return None, "none"
 
     def apply(
-        self, ops: tuple[OpSpec, ...], scope: str, runtime: Software, *,
-        pool_key: str = "body", invocation_id: str = "body", phase: str | None = None,
-    ) -> tuple[OpSpec, ...]:
-        ops = tuple(ops)
+        self,
+        ops: Sequence[LogicalOpNode],
+        scope: str,
+        runtime: Software,
+        *,
+        pool_key: str = "body",
+        invocation_id: str = "body",
+        phase: str | None = None,
+    ) -> tuple[LogicalOpNode, ...]:
+        nodes = tuple(ops)
+        if not nodes:
+            return ()
         if scope == "none":
-            return tuple(
-                _clear_mutable_task_update(op)
-                for op in ops
-            )
+            return tuple(_clear_mutable_task_update_logical(node) for node in nodes)
         policy = self.boundary(runtime)
         split = set(runtime.splitting_ops.value) if runtime.splitting_ops.present else {
             "attention", "attention_qk", "attention_pv", "attention_softmax", "attention_merge",
         }
-
         phase_modes: dict[str, CoreCaptureMode] = {}
         if policy:
             phase_modes.update(policy.mode_by_phase)
 
-        def admission(op: OpSpec, mode: str) -> tuple[CaptureEligibility, bool]:
-            item = capture_eligibility(op, mode)
-            capture = op.capture_replay
+        def admission(node: LogicalOpNode, mode: str) -> tuple[CaptureEligibility, bool]:
+            eff_phase = node.role
+            item = _capture_eligibility_logical(node, mode, op_phase=eff_phase)
+            capture = node.capture.value_or(_EMPTY_CAPTURE)
             reasons = policy.break_reasons if policy else ()
-            rewrite = op.execution.rewrite
-            program = op.execution.lowering.program_execution
-            op_phase = phase or op.phase
+            rewrite = node.execution.rewrite
+            program = node.execution.lowering.program_execution
+            op_phase = phase or eff_phase
+            family = node.semantic_kind
+            has_link = _node_has_link_traffic(node)
             broken = (
                 (policy is not None and phase_modes.get(op_phase, policy.mode) == "eager")
                 or (capture.producer_scope == "draft"
                     and capture.graph_captured.value_or(True) is False)
-                or ("collective_comm_boundary" in reasons and bool(op.link_bytes))
+                or ("collective_comm_boundary" in reasons and has_link)
                 or ("host_control_flow_sync" in reasons and capture.host_sync.value_or(False))
-                or ("sparse_indexer_topk" in reasons and "topk" in op.family)
+                or ("sparse_indexer_topk" in reasons and "topk" in family)
                 or ("recurrent_checkpoint_branch" in reasons and program.present and bool(program.value.state_effects))
-                or ("dynamic_ragged_attention" in reasons and op.family in split
+                or ("dynamic_ragged_attention" in reasons and family in split
                     and rewrite.present and rewrite.value.ragged.value_or(False))
                 or (policy is not None and policy.eligibility == "static_shapes_no_host_sync"
                     and (capture.host_sync.value_or(False) or (rewrite.present and rewrite.value.dynamic_shape.value_or(False))))
                 or (policy is not None and policy.eligibility == "piecewise_cut_at_comm_or_attn"
-                    and bool(op.link_bytes))
+                    and has_link)
             )
             return item, item.graph_capturable and not (broken or capture.capture_ineligible.value_or(False) or capture.capture_blocker.present)
 
-        calls: dict[tuple[int, str], list[OpSpec]] = {}
-        for op in ops:
-            invocation = _capture_invocation(op, runtime, scope, invocation_id)
-            calls.setdefault((op.stage, invocation), []).append(op)
-        admissions = {}
+        calls: dict[tuple[int, str], list[LogicalOpNode]] = {}
+        for node in nodes:
+            invocation = _capture_invocation(node, runtime, scope, invocation_id, op_phase=node.role)
+            calls.setdefault((node.stage, invocation), []).append(node)
+        admissions: dict[str, tuple[str, str, bool, CaptureEligibility, bool]] = {}
         for (_, invocation), members in calls.items():
             mode = scope
-            eligibility = tuple(admission(op, mode) for op in members)
+            eligibility = tuple(admission(node, mode) for node in members)
             blocked = mode == "full" and any(not allowed for _, allowed in eligibility)
             if blocked and policy is not None:
                 if policy.fallback_mode == "reject":
                     raise ModelingError("capture_full_region_ineligible")
                 if policy.fallback_mode == "piecewise" or any(
-                        phase_modes.get(phase or op.phase, policy.mode) == "mixed" for op in members):
+                        (phase_modes[p] if (p := phase or node.role) in phase_modes else policy.mode) == "mixed"
+                        for node in members):
                     mode = "piecewise"
                     blocked = False
-                    eligibility = tuple(admission(op, mode) for op in members)
-            for op, (item, allowed) in zip(members, eligibility, strict=True):
+                    eligibility = tuple(admission(node, mode) for node in members)
+            for node, (item, allowed) in zip(members, eligibility, strict=True):
                 selected = (invocation if mode == scope else
-                            _capture_invocation(op, runtime, mode, invocation_id))
-                admissions[op.op_id] = selected, mode, blocked, item, allowed
+                            _capture_invocation(node, runtime, mode, invocation_id, op_phase=node.role))
+                admissions[node.op_id] = selected, mode, blocked, item, allowed
         overrides = {op_id: region for region in policy.region_overrides for op_id in region.member_op_ids} if policy else {}
         segment, previous = 0, None
-        result = []
-        for op in ops:
-            invocation, mode, full_blocked, item, allowed = admissions[op.op_id]
-            capture = op.capture_replay
-            split_source = capture.capture_split_source
-            inherited_split = (split_source.value.family.value, split_source.value.recipe) if split_source.present else ()
-            captured = not full_blocked and allowed and (
-                mode == "full" or split.isdisjoint(
-                    (op.family, op.recipe, *inherited_split)
-                )
-            )
-            override = overrides.get(op.op_id)
+        result: list[LogicalOpNode] = []
+        for node in nodes:
+            invocation, mode, full_blocked, item, allowed = admissions[node.op_id]
+            capture = node.capture.value_or(_EMPTY_CAPTURE)
+            family = node.semantic_kind
+            split_tokens = _capture_split_tokens_logical(node, capture)
+            captured = not full_blocked and allowed and (mode == "full" or split.isdisjoint(split_tokens))
+            override = overrides.get(node.op_id)
             if override is not None:
                 captured = allowed and override.mode != "eager"
-            boundary = op.stage, invocation, captured
+            boundary = node.stage, invocation, captured
             if boundary != previous:
                 segment += 1
             capture_key = override.segment_key if override else CaptureSegmentKey(pool_key, invocation, segment)
             mode = override.mode if override else mode
             # FIA/MLA rebinds sequence lengths and block table for each replay
             # (vllm-ascend/vllm_ascend/attention/attention_v1.py:516-524,777-805; mla_v1.py:3222).
-            view = op.execution.attention.attention_tensor_view
+            view = node.execution.attention.attention_tensor_view
             view_kind = view.value.kind.text_or("") if view.present else ""
-            paged_decode = (mode == "full" and (phase or op.phase) == "decode" and op.family == "attention"
+            paged_decode = (mode == "full" and (phase or node.role) == "decode" and family == "attention"
                             and view_kind in ("paged_gqa", "paged_latent", "dense_paged_latent"))
             mutable = captured and (item.requires_mutable_task_update or paged_decode)
             capture = replace(
@@ -343,7 +399,7 @@ class GraphPolicy:
                     mode=Slot.of(("aclgraph_full" if mode == "full" else "aclgraph_piecewise") if captured else "eager"),
                     graph_replay_scope=Slot.of(op_enums.parse_graph_replay_scope("none" if full_blocked else mode)),
                 )
-            result.append(op.with_capture(capture))
+            result.append(replace(node, capture=Slot.of(capture)))
             previous = boundary
         return tuple(result)
 
@@ -506,62 +562,57 @@ def semantic_graph_key(
     case: Case, plan: _Value, *, scope: str, selection_signature: _Freezable = (),
 ) -> GraphKey:
     """Build the hardware-independent semantic key of one graph template."""
-    runtime = case.runtime
-    parallel = runtime.parallel
-    model = case.model
+    runtime, parallel, model = case.runtime, case.runtime.parallel, case.model
     quant = model.quant.value if model.quant.present else None
-    model_fields: dict[str, Hashable] = {
-        "name": model.name, "layers": model.layers,
-        "hidden_size": model.hidden_size, "num_heads": model.num_heads,
-        "num_kv_heads": model.num_kv_heads, "head_dim": model.head_dim,
-        "vocab_size": model.vocab_size, "num_experts": model.num_experts,
-        "top_k": model.top_k,
-        "quant": quant.name if quant is not None else "",
-        "quant_contract": (
-            quant.weight_format, quant.activation_format, quant.expert_weight_format,
-            quant.kv_dtype, quant.index_dtype, quant.engram_table_format,
-            quant.exclusions, quant.category_overrides,
-        ) if quant is not None else (),
-        "layer_plans": tuple(
-            (item.index, item.attention, item.ffn, item.scope,
-             item.cache_kind, item.window, item.compress_ratio,
-             item.num_experts, item.top_k,
-             item.residual_block_size, item.hc_mult, item.hc_lowrank,
-             item.hc_sinkhorn_iters, item.index_kpool, item.kv_owner_layer_id,
-             item.index_k_owner_layer_id, item.topk_owner_layer_id,
-             item.candidate_source_layer_id, item.index_source_layer_id,
-             item.native_layer_id, bool(item.engram), bool(item.hyper_connections))
-            for item in model.layer_plans),
-        "auxiliary": freeze_value(model.auxiliary.value if model.auxiliary.present else None),
-    }
-    parallel_fields = {
-        "dp": parallel.dp, "tp": parallel.tp, "ep": parallel.ep,
-        "pp": parallel.pp, "cp": parallel.cp, "pcp": parallel.pcp,
-        "linear_sharding": parallel.linear_sharding.to_dict(),
-        "redundant_experts_per_rank": parallel.redundant_experts_per_rank,
-        "cp_plan": parallel.cp_plan,
-        "rank_table": parallel.rank_table.value if parallel.rank_table.present else None,
-    }
-    features: dict[str, Hashable] = {
-        "collective_startup_mode": runtime.collective_startup_mode,
-        "matrix_compute_policy": runtime.matrix_compute_policy,
-        "recover_ssm": runtime.recover_ssm,
-        "prefix_cache_mode": runtime.prefix_cache_mode,
-        "prefix_read_mode": runtime.prefix_read_mode,
-        "homogeneous_graph_reuse": runtime.homogeneous_graph_reuse,
-        "routing": freeze_value(runtime.routing),
-        "metadata": freeze_value(runtime.metadata),
-        "attention_policy": freeze_value(runtime.attention_policy),
-        "lowering_passes": runtime.lowering_passes,
-    }
     fields = {
-        "schema": "mindie-sim.semantic-graph/1",
-        "scope": str(scope),
-        "model": model_fields,
-        "parallel": parallel_fields,
-        "features": features,
-        "plan": freeze_value(plan),
-        "selection": freeze_value(selection_signature),
+        "schema": "mindie-sim.semantic-graph/1", "scope": str(scope),
+        "model": {
+            "name": model.name, "layers": model.layers, "hidden_size": model.hidden_size,
+            "num_heads": model.num_heads, "num_kv_heads": model.num_kv_heads, "head_dim": model.head_dim,
+            "vocab_size": model.vocab_size, "num_experts": model.num_experts, "top_k": model.top_k,
+            "quant": quant.name if quant is not None else "",
+            "quant_contract": (
+                quant.weight_format, quant.activation_format, quant.expert_weight_format, quant.kv_dtype,
+                quant.index_dtype, quant.engram_table_format, quant.exclusions, quant.category_overrides,
+            ) if quant is not None else (),
+            "layer_plans": tuple(
+                (i.index, i.attention, i.ffn, i.scope, i.cache_kind, i.window, i.compress_ratio, i.num_experts, i.top_k,
+                 i.residual_block_size, i.hc_mult, i.hc_lowrank, i.hc_sinkhorn_iters, i.index_kpool, i.kv_owner_layer_id,
+                 i.index_k_owner_layer_id, i.topk_owner_layer_id, i.candidate_source_layer_id, i.index_source_layer_id,
+                 i.native_layer_id, bool(i.engram), bool(i.hyper_connections))
+                for i in model.layer_plans),
+            "auxiliary": freeze_value(model.auxiliary.value if model.auxiliary.present else None),
+        },
+        "parallel": {
+            "dp": parallel.dp, "tp": parallel.tp, "ep": parallel.ep, "pp": parallel.pp, "cp": parallel.cp, "pcp": parallel.pcp,
+            "linear_sharding": parallel.linear_sharding.to_dict(), "redundant_experts_per_rank": parallel.redundant_experts_per_rank,
+            "cp_plan": parallel.cp_plan, "rank_table": parallel.rank_table.value if parallel.rank_table.present else None,
+        },
+        "features": {
+            "collective_startup_mode": runtime.collective_startup_mode, "matrix_compute_policy": runtime.matrix_compute_policy,
+            "recover_ssm": runtime.recover_ssm, "prefix_cache_mode": runtime.prefix_cache_mode,
+            "prefix_read_mode": runtime.prefix_read_mode, "homogeneous_graph_reuse": runtime.homogeneous_graph_reuse,
+            "routing": freeze_value(runtime.routing),
+            "environment_declaration": freeze_value(runtime.environment_declaration.canonical_fields(project_json)),
+            "stack_context": freeze_value(runtime.stack_context.canonical_fields(project_json)),
+            "admission": freeze_value(runtime.admission.canonical_fields(project_json)),
+            "speculative_input": freeze_value(runtime.speculative_input.canonical_fields(project_json)),
+            "sharding_overrides": freeze_value(runtime.sharding_overrides.canonical_fields(project_json)),
+            "execution_overrides": freeze_value(runtime.execution_overrides.canonical_fields(project_json)),
+            "media_engram": freeze_value(runtime.media_engram.canonical_fields(project_json)),
+            "spine_contract": freeze_value(
+                runtime.spine_contract.value.canonical_fields(project_json) if runtime.spine_contract.present else None,
+            ),
+            "resolved_moe_comm": freeze_value(
+                {
+                    "enable_fused_mc2": runtime.resolved_moe_comm.value.enable_fused_mc2,
+                    "mega_moe_supported": runtime.resolved_moe_comm.value.mega_moe_supported,
+                }
+                if runtime.resolved_moe_comm.present else None,
+            ),
+            "attention_policy": freeze_value(runtime.attention_policy), "lowering_passes": runtime.lowering_passes,
+        },
+        "plan": freeze_value(plan), "selection": freeze_value(selection_signature),
     }
     return GraphKey(str(scope), freeze_value(fields), freeze_value(selection_signature))
 
@@ -650,53 +701,32 @@ def normalise(value: JsonValue | None) -> ParticipantProfile | None:
         return None
     if not _profile_mapping(value):
         raise ModelingError("collective_participant_profile_must_be_mapping")
-    doc = value.get("participant_profile", value)
+    doc = raw_doc if (raw_doc := value.get("participant_profile")) is not None else value
     if not _profile_mapping(doc):
         raise ModelingError("collective_participant_profile_must_be_mapping")
-    schema = doc.get("schema")
-    if schema not in (None, SCHEMA):
+    if (schema := doc.get("schema")) not in (None, SCHEMA):
         raise ModelingError(f"collective_participant_profile_schema_unknown:{schema}")
     calls: list[_ParticipantCall] = []
     for raw in _profile_items(doc.get("calls") or ()):
         if not _profile_mapping(raw):
             raise ModelingError("collective_participant_profile_call_must_be_mapping")
-        primitive = _primitive(raw.get("primitive") or raw.get("collective"))
-        if primitive is None:
-            raise ModelingError(
-                f"collective_participant_profile_primitive_unknown:{raw.get('primitive')}")
-        ordinal_value = raw.get("ordinal")
-        ordinal = None if ordinal_value is None else _profile_int(
-            ordinal_value, "collective_participant_profile_ordinal_invalid")
-        group_value = raw.get("group_size")
-        group_size = None if group_value is None else _profile_int(
-            group_value, "collective_participant_profile_group_invalid")
+        if (primitive := _primitive(raw.get("primitive") or raw.get("collective"))) is None:
+            raise ModelingError(f"collective_participant_profile_primitive_unknown:{raw.get('primitive')}")
+        ord_val, grp_val = raw.get("ordinal"), raw.get("group_size")
         ranks: list[_ParticipantRank] = []
         for item in _profile_items(raw.get("ranks") or raw.get("participants") or ()):
             if not _profile_mapping(item):
-                raise ModelingError(
-                    "collective_participant_profile_rank_must_be_mapping")
-            rank_id = item.get("rank_id")
-            if rank_id is None:
+                raise ModelingError("collective_participant_profile_rank_must_be_mapping")
+            if (rank_id := item.get("rank_id")) is None:
                 raise ModelingError("collective_participant_profile_rank_id_missing")
-            rank_id = _profile_int(rank_id, "collective_participant_profile_rank_id_invalid")
-            ranks.append({
-                "rank_id": rank_id,
-                "role": str(item.get("role") or ""),
-            })
+            ranks.append({"rank_id": _profile_int(rank_id, "collective_participant_profile_rank_id_invalid"), "role": str(item.get("role") or "")})
         calls.append({
-            "ordinal": ordinal,
-            "primitive": primitive,
-            "native_name": (str(raw["native_name"])
-                            if raw.get("native_name") is not None else None),
-            "group_size": group_size,
-            "dtype": _dtype(raw.get("dtype")),
-            "ranks": tuple(ranks),
+            "ordinal": None if ord_val is None else _profile_int(ord_val, "collective_participant_profile_ordinal_invalid"),
+            "primitive": primitive, "native_name": str(raw["native_name"]) if raw.get("native_name") is not None else None,
+            "group_size": None if grp_val is None else _profile_int(grp_val, "collective_participant_profile_group_invalid"),
+            "dtype": _dtype(raw.get("dtype")), "ranks": tuple(ranks),
         })
-    return {
-        "schema": SCHEMA,
-        "source": _profile_source(doc.get("source")),
-        "calls": tuple(calls),
-    }
+    return {"schema": SCHEMA, "source": _profile_source(doc.get("source")), "calls": tuple(calls)}
 
 
 def select_call(profile: ParticipantProfile | None, *, primitive: JsonValue | None,
@@ -705,38 +735,24 @@ def select_call(profile: ParticipantProfile | None, *, primitive: JsonValue | No
     """Select one genuine call by primitive and occurrence, never by time."""
     if profile is None:
         return {"resolved": False, "reason": "participant_profile_absent"}
-    family = _primitive(primitive)
-    if family is None:
+    if (family := _primitive(primitive)) is None:
         return {"resolved": False, "reason": f"primitive_unknown:{primitive}"}
-    matching = [call for call in profile.get("calls", ())
-                if call["primitive"] == family]
+    matching = [call for call in profile.get("calls", ()) if call["primitive"] == family]
     if not matching:
         return {"resolved": False, "reason": f"no_source_call_for_primitive:{family}"}
     if occurrence < 0 or occurrence >= len(matching):
-        return {"resolved": False,
-                "reason": f"source_call_occurrence_out_of_range:{occurrence}:"
-                          f"available={len(matching)}"}
+        return {"resolved": False, "reason": f"source_call_occurrence_out_of_range:{occurrence}:available={len(matching)}"}
     call = matching[occurrence]
     actual_size = call.get("group_size")
     if group_size is not None and actual_size is not None and int(actual_size) != int(group_size):
-        return {"resolved": False,
-                "reason": f"source_group_size_mismatch:{call['group_size']}!={group_size}"}
+        return {"resolved": False, "reason": f"source_group_size_mismatch:{call['group_size']}!={group_size}"}
     expected = _dtype(dtype)
-    if (expected is not None and call.get("dtype") is not None
-            and call["dtype"] != expected):
-        return {"resolved": False,
-                "reason": f"source_dtype_mismatch:{call['dtype']}!={expected}"}
+    if expected is not None and call.get("dtype") is not None and call["dtype"] != expected:
+        return {"resolved": False, "reason": f"source_dtype_mismatch:{call['dtype']}!={expected}"}
     return {
-        "resolved": True,
-        "basis": "same_primitive_occurrence",
-        "primitive": family,
-        "occurrence": occurrence,
-        "ordinal": call.get("ordinal"),
-        "native_name": call.get("native_name"),
-        "group_size": call.get("group_size"),
-        "dtype": call.get("dtype"),
-        "dtype_basis": ("declared_source" if call.get("dtype") is not None
-                        else "underdetermined_source"),
+        "resolved": True, "basis": "same_primitive_occurrence", "primitive": family, "occurrence": occurrence,
+        "ordinal": call.get("ordinal"), "native_name": call.get("native_name"), "group_size": call.get("group_size"),
+        "dtype": call.get("dtype"), "dtype_basis": "declared_source" if call.get("dtype") is not None else "underdetermined_source",
         "ranks": [{"rank_id": item["rank_id"], "role": item["role"]} for item in call.get("ranks", ())],
     }
 

@@ -58,33 +58,29 @@ from mindie_agent.sim.hardware_derivation import EfficiencyCurve
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import FirstTokenCommitBoundary
 from mindie_agent.sim.ir.bindings import ResourceKey, canonical_sha256
+from mindie_agent.sim.ir.feature_plan import StageEAdmissionModeKind
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.sla_ramp import SlaMetric, SolveCandidateReceipt
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.ir.workload_distribution import WorkloadDistributionSpec
-from mindie_agent.sim.optimization.codesign import evaluate_macro_wall_trigger
-from mindie_agent.sim.optimization.ladder import solve_target_step_receipt
 from mindie_agent.sim.prediction.runtime.engine import (
     ACTIVE_DEADLINE_MONO,
     check_active_deadline,
 )
-from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.rewrite import PreparedStep, StepCompiler, compile_step
-from mindie_agent.sim.rewrite.schema import RewritePlan, load_rewrite_plan
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import (
     ModelingError,
     SimulationDeadlineExceeded,
     UnmodeledCapabilityError,
+    UnsupportedDcpError,
     dtype_bytes,
     inclusion_probability,
 )
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.hardware_links import Link, disjoint_destination_rank_offset
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonTree,
@@ -97,18 +93,18 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.memory import ResidentMemoryReceipt
 from mindie_agent.sim.schema.model import ModelSpec, RequestSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.report import SlaDimensionReceipt, SlaVerdict, TailStatus
 from mindie_agent.sim.schema.scenario import (
     DeploymentMode,
     DeploymentOutcome,
     PoolSpec,
+    evaluate_macro_wall_trigger,
     missing_scenario_error,
     validate_deployment_mode,
 )
 from mindie_agent.sim.schema.stack import load_five_tuple_ledger
-from mindie_agent.sim.schema.step import LoweringRequest, Phase, Scope, StepRequest
+from mindie_agent.sim.schema.step import Phase, Scope, StepRequest
 from mindie_agent.sim.schema.workload import (
     IterationPlan,
     RequestView,
@@ -141,7 +137,6 @@ _T = TypeVar("_T")
 # Each caller gets a fresh dictionary whose values satisfy both wire types.
 _ReportValue = TypeVar("_ReportValue", PlainJsonValue, JsonTree)
 _WireInput = bool | int | float | str | Sequence["_WireInput"] | Mapping[str, "_WireInput"] | None
-_RewriteInput = RewritePlan | Mapping[str, _WireInput] | str | Path | None
 
 
 def _record(value: JsonTree) -> Mapping[str, JsonTree]:
@@ -211,11 +206,8 @@ BYTES_PER_GIB = float(1024 ** 3)
 BYTES_PER_MS_PER_GBPS = 1_000_000.0
 BYTES_PER_S_PER_GBPS = BYTES_PER_MS_PER_GBPS * MS_PER_S
 PARETO_EPS = 1e-12
-HALF_RATIO = 0.5
-RANK_TPS_DECIMALS = 6
 _VRAM_SOLVE_CACHE_MAX = 256
 _STEP_PROBE_CACHE_MAX = 512
-_SWEEP_TARGET_LADDER_TRIALS = 2
 _EMBED_FALLBACK_DTYPE = "fp32"
 _SINGLE_TOKEN_ACCEPTANCE = 1.0
 _PREFILL_SPECULATIVE_SEED_K = 1
@@ -663,14 +655,20 @@ class _PDReplayTask:
 
 def _deployment_admission_mode(case: CaseSpec) -> SimulationAdmissionMode:
     # The deployment ingress stamps its explicit mode into the case sent to each worker.
-    declared = declared_field(case.runtime.metadata, "stage_e_admission_mode")
-    return SimulationAdmissionMode(str(declared.value_or(SimulationAdmissionMode.CERTIFIED_SHIPPING.value)))
+    declared = case.runtime.admission.stage_e_admission_mode
+    return SimulationAdmissionMode(declared or SimulationAdmissionMode.CERTIFIED_SHIPPING.value)
 
 
 def _bind_deployment_admission(case: CaseSpec, mode: SimulationAdmissionMode) -> CaseSpec:
     mode = SimulationAdmissionMode(mode)
-    metadata = tuple((name, value) for name, value in case.runtime.metadata if name != "stage_e_admission_mode")
-    return replace(case, runtime=replace(case.runtime, metadata=(*metadata, ("stage_e_admission_mode", mode.value))))
+    admission_mode: StageEAdmissionModeKind = (
+        "uncertified_structural_probe"
+        if mode == SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+        else "certified_shipping"
+    )
+    updated_admission = replace(case.runtime.admission, stage_e_admission_mode=admission_mode)
+    updated_runtime = replace(case.runtime, admission=updated_admission)
+    return replace(case, runtime=updated_runtime)
 
 
 def _replicate_endpoint(case: CaseSpec, instances: int) -> CaseSpec:
@@ -1259,7 +1257,7 @@ def sweep_pd_disaggregation_ratios(
     pool_ssd_ratio: float = 0.0, pool_prefix_hit_ratio: float = 0.0,
     ddr_bw_gbps: float | None = None, ssd_bw_gbps: float | None = None,
     max_sequences_per_dp: int | None = None, allow_unconstrained_ttft: bool = False,
-    apply_target_envelope: bool = False, rewrite_plan: _RewriteInput = None,
+    apply_target_envelope: bool = False,
     allow_unbound_formula: bool = True,
     first_token_boundary: FirstTokenCommitBoundary = "prefill_commit",
     itl_sla_ms: float | None = None, arrival_rps: float | None = None,
@@ -1274,8 +1272,6 @@ def sweep_pd_disaggregation_ratios(
         raise ModelingError("invalid_queue_sla_quantile")
     if any(not math.isfinite(scv) or scv < 0 for scv in (arrival_scv, service_scv)):
         raise ModelingError("invalid_queue_squared_coefficient_of_variation")
-    if apply_target_envelope or rewrite_plan is not None:
-        raise ModelingError("coupled_target_replay_unavailable")
     total = check_pos_int("total_dies", total_dies, minimum=1)
     transfer_mode, kv_transfer_bw_gbps = _validate_pd_transfer_ingress(
         "pd_disaggregated", pd_transfer_mode, bandwidth_gbps=kv_transfer_bw_gbps,
@@ -1508,14 +1504,11 @@ def _provable_decode_tps_upper_bound(
     emit_est: float,
     tpot_sla_ms: float,
     prompt_tokens: int = 0,
-    rewrite_plan: _RewriteInput = None,
     allow_unbound_formula: bool = True,
 ) -> float:
     """Strictly optimistic decode throughput ceiling (tok/s/die) for sound pruning."""
     if b_limit < 1 or emit_est <= 0.0:
         return 0.0
-    if rewrite_plan is not None and allow_unbound_formula:
-        return math.inf
     par = parsed.runtime.parallel
     pp_stages = max(1, int(par.pp))
     per_dp_dies = max(1, int(par.tp) * int(par.pcp) * pp_stages)
@@ -1906,7 +1899,6 @@ def _evaluate_pd_prefill_candidate(
     ttft_sla_ms: float,
     mtp_tokens: int,
     apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None,
     allow_unbound_formula: bool = True,
 ) -> dict[str, JsonTree]:
     """Evaluate one standalone ``pd_prefill`` pool candidate (no decode timing, ``tpot_ms=None``)."""
@@ -1945,7 +1937,7 @@ def _evaluate_pd_prefill_candidate(
     )
     p_step = _prefill_step_ms(
         parsed, compute_tokens=compute_tokens, hit_tokens=hit_tokens,
-        apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
+        apply_target_envelope=apply_target_envelope,
         allow_unbound_formula=allow_unbound_formula,
     )
     feasible = bool(hbm_ok and p_step <= ttft_sla_ms + PARETO_EPS)
@@ -1970,7 +1962,6 @@ def _evaluate_colocated_candidate(
     max_sequences_per_dp: int | None = None,
     max_concurrency: int | None = None,
     apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None,
     allow_unbound_formula: bool = True,
     deployment_mode: str = "colocated",
     vram_info: tuple[_SweepMemory, tuple[float, ...], int] | None = None,
@@ -2037,7 +2028,7 @@ def _evaluate_colocated_candidate(
     if output_tokens == 1 and not is_pd_decode:
         p_step = _prefill_step_ms(
             parsed, compute_tokens=compute_tokens, hit_tokens=hit_tokens,
-            apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
+            apply_target_envelope=apply_target_envelope,
             allow_unbound_formula=allow_unbound_formula,
         )
         vram_mem, kv, b_vram = resolved_vram
@@ -2082,13 +2073,13 @@ def _evaluate_colocated_candidate(
         )
     p_step = 0.0 if is_pd_decode else _prefill_step_ms(
         parsed, compute_tokens=compute_tokens, hit_tokens=hit_tokens,
-        apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
+        apply_target_envelope=apply_target_envelope,
         allow_unbound_formula=allow_unbound_formula,
     )
     d_sla = _solve_single_pool_sla(
         parsed, sla_ms=tpot_sla_ms, context=prompt_tokens, output_budget=output_tokens,
         max_sequences_per_dp=max_sequences_per_dp, workspace_tokens=base_ws,
-        apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
+        apply_target_envelope=apply_target_envelope,
         allow_unbound_formula=allow_unbound_formula, vram_info=resolved_vram,
         colocated=not is_pd_decode, compute_tokens=compute_tokens, hit_tokens=hit_tokens,
     )
@@ -2221,69 +2212,6 @@ def _assemble_single_pool_row(
     }
 
 
-_REWRITE_PLAN_ERROR_TOKENS = (
-    "REWRITE_PLAN_",
-    "rewrite_fusion_recipe_unbound",
-    "rewrite_unresolved_op",
-    "rewrite_plan_",
-    "unbound_formula",
-    "simulation_mode_forbids_unbound",
-)
-
-
-def _is_rewrite_plan_error(exc: Exception) -> bool:
-    """Return True when ``exc`` signals an explicit rewrite-plan or strict-binding failure."""
-    msg = str(exc)
-    return any(tok in msg for tok in _REWRITE_PLAN_ERROR_TOKENS)
-
-
-def _load_canonical_rewrite_plan(rewrite_plan: _RewriteInput) -> RewritePlan | None:
-    """Load and validate a canonical ``RewritePlan`` via ``rewrite.schema.load_rewrite_plan``."""
-    if rewrite_plan is None:
-        return None
-    return load_rewrite_plan(rewrite_plan)
-
-
-def _solve_target_step_ms(
-    case: CaseSpec,
-    step: StepRequest,
-    *,
-    ext_plan: RewritePlan | None,
-    primitive_table: PrimitiveTable | None,
-    allow_unbound_formula: bool,
-    spine: StepCompiler | None = None,
-) -> float:
-    """Read the committed target step span from the optimization ladder."""
-    policy: Literal["diagnostic_unconstrained", "monotonic_optimization"] = (
-        "diagnostic_unconstrained" if ext_plan is not None else "monotonic_optimization"
-    )
-    receipt = solve_target_step_receipt(
-        case,
-        step,
-        spine=spine,
-        primitive_table=primitive_table,
-        stack_track="target",
-        comparison_policy=policy,
-        rewrite_plan=ext_plan,
-        max_trials=_SWEEP_TARGET_LADDER_TRIALS,
-        allow_unbound_formula=bool(allow_unbound_formula),
-    )
-    committed = [stage for stage in receipt.stages if stage.status == "committed"]
-    if not committed:
-        raise ModelingError("target_ladder_has_no_committed_step")
-    return float(committed[-1].span_ns) / NS_PER_MS
-
-
-def _lower_prepared_step_graphs(
-    parsed: CaseSpec, *, phase: Phase, tokens: int, context: int, sequences: int, scope: Scope,
-    spine: StepCompiler | None = None,
-) -> tuple[dict[int, tuple[OpSpec, ...]], PreparedStep]:
-    """Use the canonical executable rank graphs and their replay metadata."""
-    step = StepRequest(phase, tokens, context, sequences, scope, admission_mode=_deployment_admission_mode(parsed))
-    prepared = compile_step(parsed, LoweringRequest(step=Slot.of(step)), spine=spine)
-    return {entry.replica: entry.ops for entry in prepared.graph.executable}, prepared
-
-
 def _store_step_probe_cache(key: str, duration_ms: float) -> None:
     _STEP_PROBE_CACHE[key] = float(duration_ms)
     while len(_STEP_PROBE_CACHE) > _STEP_PROBE_CACHE_MAX:
@@ -2317,14 +2245,9 @@ def _step_probe_cache_key(
 
 def _step_span_ms(
     parsed: CaseSpec, step: StepRequest, *, apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None, allow_unbound_formula: bool = True,
+    allow_unbound_formula: bool = True,
 ) -> float:
     spine = CanonicalOriginSpine(parsed)
-    if apply_target_envelope or rewrite_plan is not None:
-        return _solve_target_step_ms(
-            parsed, step, ext_plan=load_rewrite_plan(rewrite_plan), primitive_table=_slot_value(spine.primitive_table),
-            allow_unbound_formula=allow_unbound_formula, spine=spine,
-        )
     key = _step_probe_cache_key(parsed, phase=step.phase, tokens=step.tokens,
                                 context=step.context, sequences=step.sequences, scope=step.scope, admission_mode=step.admission_mode)
     if key in _STEP_PROBE_CACHE:
@@ -2524,7 +2447,7 @@ def _headroom_gib_at_batch(
 
 def _prefill_step_ms(
     parsed: CaseSpec, *, compute_tokens: int, hit_tokens: int,
-    apply_target_envelope: bool = False, rewrite_plan: _RewriteInput = None,
+    apply_target_envelope: bool = False,
     allow_unbound_formula: bool = True,
 ) -> float:
     budget = _prefill_workspace_tokens(parsed, compute_tokens)
@@ -2532,7 +2455,7 @@ def _prefill_step_ms(
         _step_span_ms(
             parsed, StepRequest("prefill", min(budget, compute_tokens - offset),
                                 hit_tokens + offset, scope="model", admission_mode=_deployment_admission_mode(parsed)),
-            apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
+            apply_target_envelope=apply_target_envelope,
             allow_unbound_formula=allow_unbound_formula,
         ) for offset in range(0, compute_tokens, budget)
     )
@@ -2663,7 +2586,7 @@ def _mixed_step_metrics(
 def _solve_single_pool_sla(
     parsed: CaseSpec, *, sla_ms: float, context: int, output_budget: int,
     max_sequences_per_dp: int | None, workspace_tokens: int,
-    apply_target_envelope: bool, rewrite_plan: _RewriteInput, allow_unbound_formula: bool,
+    apply_target_envelope: bool, allow_unbound_formula: bool,
     vram_info: tuple[_SweepMemory, tuple[float, ...], int], colocated: bool,
     compute_tokens: int, hit_tokens: int,
 ) -> _SinglePoolSizing:
@@ -2680,8 +2603,8 @@ def _solve_single_pool_sla(
     turnover = max(1 / output_budget, emit_est / (output_budget - 1)) if output_budget > 1 else 1.0
     flow_limit = min(limit, math.floor(slots / (1 + turnover)), math.floor(
         parsed.runtime.max_num_batched_tokens / (q_tok + compute_tokens * turnover),
-    )) if (colocated and not apply_target_envelope and rewrite_plan is None) else 0
-    if colocated and not apply_target_envelope and rewrite_plan is None and flow_limit >= 1:
+    )) if (colocated) else 0
+    if colocated and flow_limit >= 1:
         evaluator = StratifiedWorkloadEvaluator(parsed, admission_mode=_deployment_admission_mode(parsed))
 
         def probe(batch: int) -> _MixedStep | None:
@@ -2832,18 +2755,24 @@ class _ComposeSpec:
     prompt: int
     max_sequences_per_dp: int | None
     mtp_acceptance_length: float | None
+    pinned_dcp_roles: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _RejectedTopology:
+    reason: str
 
 
 class _Composer(Protocol):
     def __call__(self, topo: Mapping[str, int], mtp_n: int, role: str = "colocated",
-                 *, max_num_seqs_override: int | None = None) -> dict[str, JsonTree] | None: ...
+                 *, max_num_seqs_override: int | None = None) -> dict[str, JsonTree] | _RejectedTopology: ...
 
 
-_AdmitTask = tuple[_ComposeSpec, dict[str, int], int, str, int, int, float, int | None, _RewriteInput, bool]
+_AdmitTask = tuple[_ComposeSpec, dict[str, int], int, str, int, int, float, int | None, bool]
 _AdmitResult = tuple[_AdmittedCandidate | None, dict[str, JsonTree] | None]
 _EvalTask = tuple[dict[str, JsonTree], int, int, float, float, int, int | None,
-                  bool, _RewriteInput, bool, str, int, int | None]
-_PrefillTask = tuple[dict[str, JsonTree], int, int, float, int, bool, _RewriteInput, bool]
+                  bool, bool, str, int, int | None]
+_PrefillTask = tuple[dict[str, JsonTree], int, int, float, int, bool, bool]
 
 def _static_admit_single_pool_candidate(
     raw_case: dict[str, JsonTree],
@@ -2855,7 +2784,6 @@ def _static_admit_single_pool_candidate(
     output: int,
     tpot: float,
     max_sequences_per_dp: int | None,
-    rewrite_plan: _RewriteInput,
     allow_unbound_formula: bool,
 ) -> _AdmitResult:
     """Run static HBM admission and provable throughput ceiling with zero Engine calls."""
@@ -2947,7 +2875,7 @@ def _static_admit_single_pool_candidate(
             parsed, d_mem, b_limit=b_limit, q_tok=max(1, int(q_tok)),
             emit_est=float(emit_est), tpot_sla_ms=tpot,
             prompt_tokens=prompt,
-            rewrite_plan=rewrite_plan, allow_unbound_formula=allow_unbound_formula,
+            allow_unbound_formula=allow_unbound_formula,
         )
     )
     return {
@@ -2961,20 +2889,18 @@ def _static_admit_single_pool_worker(task: _AdmitTask) -> _AdmitResult | _Worker
     """Top-level pickle-safe Map worker running compose + static HBM admission."""
     (
         compose_spec, topo, mtp_n, dep_mode, prompt, output, tpot,
-        max_sequences_per_dp, rewrite_plan, allow_unbound_formula,
+        max_sequences_per_dp, allow_unbound_formula,
     ) = task
     try:
         compose_fn = _make_solve_compose_fn(compose_spec)
         raw_c = compose_fn(topo, mtp_n, dep_mode)
-        if raw_c is None:
-            return None, _single_pool_topology_rejection(
-                topo, mtp_n, dep_mode, "topology_rejected_by_composer",
-            )
+        if isinstance(raw_c, _RejectedTopology):
+            return None, _single_pool_topology_rejection(topo, mtp_n, dep_mode, raw_c.reason)
         desc, fail_row = _static_admit_single_pool_candidate(
             raw_c, topo=topo, mtp_n=mtp_n, dep_mode=dep_mode,
             prompt=prompt, output=output, tpot=tpot,
             max_sequences_per_dp=max_sequences_per_dp,
-            rewrite_plan=rewrite_plan, allow_unbound_formula=allow_unbound_formula,
+            allow_unbound_formula=allow_unbound_formula,
         )
         return desc, fail_row
     except UnmodeledCapabilityError:
@@ -2989,7 +2915,7 @@ def _eval_single_pool_worker(task: _EvalTask) -> dict[str, JsonTree] | _WorkerEr
     """Top-level pickle-safe Map worker evaluating one single-pool candidate."""
     (
         eval_case, prompt, output, ttft, tpot, mtp_n, max_sequences_per_dp,
-        apply_target_envelope, rewrite_plan, allow_unbound_formula, dep_mode, num_devices, max_concurrency,
+        apply_target_envelope, allow_unbound_formula, dep_mode, num_devices, max_concurrency,
     ) = task
     try:
         row = _evaluate_colocated_candidate(
@@ -2997,7 +2923,7 @@ def _eval_single_pool_worker(task: _EvalTask) -> dict[str, JsonTree] | _WorkerEr
             ttft_sla_ms=ttft, tpot_sla_ms=tpot, mtp_tokens=mtp_n,
             max_sequences_per_dp=max_sequences_per_dp,
             apply_target_envelope=apply_target_envelope,
-            rewrite_plan=rewrite_plan, allow_unbound_formula=allow_unbound_formula,
+            allow_unbound_formula=allow_unbound_formula,
             deployment_mode=dep_mode, max_concurrency=max_concurrency,
         )
         if dep_mode == "colocated":
@@ -3021,13 +2947,13 @@ def _eval_pd_prefill_worker(task: _PrefillTask) -> dict[str, JsonTree] | _Worker
     """Top-level pickle-safe Map worker evaluating one standalone ``pd_prefill`` candidate."""
     (
         raw_p, prompt, output, ttft, mtp_n,
-        apply_target_envelope, rewrite_plan, allow_unbound_formula,
+        apply_target_envelope, allow_unbound_formula,
     ) = task
     try:
         row = _evaluate_pd_prefill_candidate(
             raw_p, prompt_tokens=prompt, output_tokens=output, ttft_sla_ms=ttft,
             mtp_tokens=mtp_n, apply_target_envelope=apply_target_envelope,
-            rewrite_plan=rewrite_plan, allow_unbound_formula=allow_unbound_formula,
+            allow_unbound_formula=allow_unbound_formula,
         )
         return row
     except UnmodeledCapabilityError:
@@ -3050,7 +2976,6 @@ def _collect_admitted_single_pool_candidates(
     output: int,
     tpot: float,
     max_sequences_per_dp: int | None,
-    rewrite_plan: _RewriteInput,
     allow_unbound_formula: bool,
     coverage: dict[str, int],
     budget: _SweepBudget,
@@ -3066,7 +2991,7 @@ def _collect_admitted_single_pool_candidates(
         admit_tasks = [
             (
                 compose_spec, dict(topo), int(mtp_n), dep_mode, prompt, output, tpot,
-                max_sequences_per_dp, rewrite_plan, allow_unbound_formula,
+                max_sequences_per_dp, allow_unbound_formula,
             )
             for mtp_n, topo in cand_pairs
         ]
@@ -3089,15 +3014,15 @@ def _collect_admitted_single_pool_candidates(
         if budget.expired:
             break
         raw_c = compose_for(topo, mtp_n, dep_mode)
-        if raw_c is None:
+        if isinstance(raw_c, _RejectedTopology):
             desc = None
-            fail_row = _single_pool_topology_rejection(topo, mtp_n, dep_mode, "topology_rejected_by_composer")
+            fail_row = _single_pool_topology_rejection(topo, mtp_n, dep_mode, raw_c.reason)
         else:
             try:
                 desc, fail_row = _static_admit_single_pool_candidate(
                     raw_c, topo=topo, mtp_n=mtp_n, dep_mode=dep_mode,
                     prompt=prompt, output=output, tpot=tpot,
-                    max_sequences_per_dp=max_sequences_per_dp, rewrite_plan=rewrite_plan,
+                    max_sequences_per_dp=max_sequences_per_dp,
                     allow_unbound_formula=allow_unbound_formula,
                 )
             except SimulationDeadlineExceeded:
@@ -3138,7 +3063,6 @@ def _search_single_pool_deployments(
     max_sequences_per_dp: int | None,
     max_concurrency: int | None,
     apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None,
     allow_unbound_formula: bool = True,
     granted_workers: int | None = None,
     budget: _SweepBudget,
@@ -3164,7 +3088,7 @@ def _search_single_pool_deployments(
         rows, viable = _collect_admitted_single_pool_candidates(
             pool, compose_for=compose_for, cand_pairs=cand_pairs, eff_workers=eff_workers,
             dep_mode=dep_mode, compose_spec=compose_spec, prompt=prompt, output=output, tpot=tpot,
-            max_sequences_per_dp=max_sequences_per_dp, rewrite_plan=rewrite_plan,
+            max_sequences_per_dp=max_sequences_per_dp,
             allow_unbound_formula=allow_unbound_formula, coverage=coverage, budget=budget,
         )
         if not viable:
@@ -3232,7 +3156,7 @@ def _search_single_pool_deployments(
                 wave_items.append((desc, eval_case))
                 wave_tasks.append((
                     eval_case, prompt, output, ttft, tpot, desc["mtp_n"],
-                    max_sequences_per_dp, apply_target_envelope, rewrite_plan,
+                    max_sequences_per_dp, apply_target_envelope,
                     allow_unbound_formula, dep_mode, num_devices, max_concurrency,
                 ))
             def record(
@@ -3243,8 +3167,6 @@ def _search_single_pool_deployments(
                 desc, eval_case = items[index]
                 if isinstance(result, _WorkerError):
                     exc = result.exception()
-                    if rewrite_plan is not None and _is_rewrite_plan_error(exc):
-                        raise exc
                     rows.append(_single_pool_topology_rejection(desc["topo"], desc["mtp_n"], dep_mode, str(exc)))
                     coverage["evaluation_errors"] = coverage.get("evaluation_errors", 0) + 1
                     return
@@ -3284,7 +3206,6 @@ def _search_pd_prefill_deployments(
     output: int,
     ttft: float,
     apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None,
     allow_unbound_formula: bool = True,
     granted_workers: int | None = None,
     budget: _SweepBudget,
@@ -3307,16 +3228,14 @@ def _search_pd_prefill_deployments(
             if budget.expired:
                 break
             raw_p = compose_for(topo, mtp_n, "pd_prefill")
-            if raw_p is None:
+            if isinstance(raw_p, _RejectedTopology):
                 coverage["static_rejected"] += 1
                 continue
             try:
                 parsed = parse_case(raw_p)
             except UnmodeledCapabilityError:
                 raise
-            except (ModelingError, ValueError) as exc:
-                if rewrite_plan is not None and _is_rewrite_plan_error(exc):
-                    raise
+            except (ModelingError, ValueError):
                 coverage["static_rejected"] += 1
                 continue
             par = parsed.runtime.parallel
@@ -3352,7 +3271,7 @@ def _search_pd_prefill_deployments(
     tasks: list[_PrefillTask] = [
         (
             raw_p, prompt, output, ttft, desc["mtp_n"],
-            apply_target_envelope, rewrite_plan, allow_unbound_formula,
+            apply_target_envelope, allow_unbound_formula,
         )
         for desc, raw_p in zip(viable, raw_cases, strict=True)
     ]
@@ -3363,9 +3282,8 @@ def _search_pd_prefill_deployments(
         if result is None:
             continue
         if isinstance(result, _WorkerError):
-            error = result.exception()
-            if rewrite_plan is not None and _is_rewrite_plan_error(error):
-                raise error
+            coverage["evaluation_errors"] = coverage.get("evaluation_errors", 0) + 1
+            rows.append(_single_pool_topology_rejection(topo, mtp_n, "pd_prefill", str(result.exception())))
             continue
         row = result
         coverage["exact_evaluated"] += 1
@@ -3439,7 +3357,6 @@ def _static_admit_pd_stages(
     output: int,
     tpot: float,
     max_sequences_per_dp: int | None,
-    rewrite_plan: _RewriteInput,
     allow_unbound_formula: bool,
     budget: _SweepBudget,
     on_pair: Callable[[_StageGrid, _StageGrid], None],
@@ -3461,7 +3378,7 @@ def _static_admit_pd_stages(
 
     def admit_prefill(topo: Mapping[str, int], mtp: int) -> _StageCandidate | None:
         raw = compose_for(topo, mtp, "pd_prefill")
-        if raw is None:
+        if isinstance(raw, _RejectedTopology):
             return None
         case = parse_case(raw)
         parallel = case.runtime.parallel
@@ -3481,12 +3398,12 @@ def _static_admit_pd_stages(
 
     def admit_decode(topo: Mapping[str, int], mtp: int) -> _StageCandidate | None:
         raw = compose_for(topo, mtp, "pd_decode")
-        if raw is None:
+        if isinstance(raw, _RejectedTopology):
             return None
         desc, _ = _static_admit_single_pool_candidate(
             raw, topo=topo, mtp_n=mtp, dep_mode="pd_decode",
             prompt=prompt, output=output, tpot=tpot, max_sequences_per_dp=max_sequences_per_dp,
-            rewrite_plan=rewrite_plan, allow_unbound_formula=allow_unbound_formula,
+            allow_unbound_formula=allow_unbound_formula,
         )
         if desc is None:
             return None
@@ -3583,7 +3500,6 @@ def _search_pd_deployments(
     kv_transfer_bw_gbps: float | None,
     max_sequences_per_dp: int | None,
     apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None,
     allow_unbound_formula: bool = True,
     granted_workers: int | None = None,
     budget: _SweepBudget,
@@ -3596,8 +3512,6 @@ def _search_pd_deployments(
     workload_distribution: WorkloadDistributionSpec | None,
 ) -> tuple[list[dict[str, JsonTree]], list[tuple[dict[str, JsonTree], dict[str, JsonTree], dict[str, JsonTree]]], dict[str, int]]:
     """Screen independently admitted stages, then score complete placements by replay."""
-    if apply_target_envelope or rewrite_plan is not None:
-        raise ModelingError("coupled_target_replay_unavailable")
     p_topos = _build_pd_stage_candidates(
         role="pd_prefill", max_dies=num_devices - 1, is_moe=is_moe,
         layers=layers, prompt_tokens=prompt, rec_topo=rec_topo, pinned=p_pin, model_spec=model_spec,
@@ -3678,7 +3592,7 @@ def _search_pd_deployments(
         p_by_mtp, d_by_mtp, stages = _static_admit_pd_stages(
             compose_for, p_topos=p_topos, d_topos=d_topos, mtp_grid=mtp_grid, p_mtp_by_d_mtp=p_mtp_by_d_mtp,
             prompt=prompt, output=output, tpot=tpot, max_sequences_per_dp=max_sequences_per_dp,
-            rewrite_plan=rewrite_plan, allow_unbound_formula=allow_unbound_formula, budget=budget,
+            allow_unbound_formula=allow_unbound_formula, budget=budget,
             on_pair=replay_first, min_role_dies=min_role_dies,
         )
 
@@ -3713,20 +3627,6 @@ def _search_pd_deployments(
 _ALLOWED_PINNED_AXES = frozenset({
     "dp", "tp", "ep", "pp", "pcp", "dcp", "cp",
 })
-_INGRESS_ERROR_PREFIXES = (
-    "quant_unsupported_on_hardware",
-    "ascend_topology_preset_",
-    "hardware_topology_preset_unsupported",
-    "a2_superpod_unsupported",
-    "enable_fused_mc2_level3_",
-    "invalid_enable_fused_mc2",
-    "hccl_ccu_unsupported_on_arch",
-    "unknown_hardware_sku",
-    "unknown_model",
-    "invalid_quant_override",
-    "unknown_parallel_axis",
-    "unknown_pinned_parallel_axis",
-)
 
 
 def _validate_pinned_axes(pinned: Mapping[str, int] | None, label: str) -> dict[str, int]:
@@ -3736,10 +3636,6 @@ def _validate_pinned_axes(pinned: Mapping[str, int] | None, label: str) -> dict[
     if unknown:
         raise ModelingError(f"unknown_pinned_parallel_axis:{label}:{','.join(unknown)}")
     return {str(k): int(v) for k, v in pinned.items()}
-
-
-def _is_ingress_contradiction(exc: Exception) -> bool:
-    return isinstance(exc, ModelingError) and str(exc).startswith(_INGRESS_ERROR_PREFIXES)
 
 
 def _validate_optimal_deployment_inputs(
@@ -3911,7 +3807,7 @@ def _evaluate_winner_macro_wall(
     recommended_case: Mapping[str, JsonTree] | None,
     tpot_sla_ms: float,
 ) -> dict[str, JsonTree] | None:
-    """Classify the macro deployment wall via canonical ``optimization.codesign.evaluate_macro_wall_trigger``."""
+    """Classify the winning deployment from its latency and usable HBM."""
     if winner_row is None or recommended_case is None or math.isinf(tpot_sla_ms):
         return None
     raw_tpot = winner_row.get("effective_tpot_ms")
@@ -4069,7 +3965,7 @@ def _make_solve_compose_fn(spec: _ComposeSpec) -> _Composer:
         role: str = "colocated",
         *,
         max_num_seqs_override: int | None = None,
-    ) -> dict[str, JsonTree] | None:
+    ) -> dict[str, JsonTree] | _RejectedTopology:
         if int(mtp_n) <= 0:
             accept: float | None = _SINGLE_TOKEN_ACCEPTANCE
         elif spec.mtp_acceptance_length is not None:
@@ -4130,12 +4026,17 @@ def _make_solve_compose_fn(spec: _ComposeSpec) -> _Composer:
                 while len(composed_cases) > _SOLVE_COMPOSE_CACHE_MAX:
                     composed_cases.popitem(last=False)
             return composed
+        except UnsupportedDcpError as exc:
+            # A structurally legal width may be unavailable on this serving stack.
+            if role in spec.pinned_dcp_roles:
+                raise
+            return _RejectedTopology(str(exc))
         except UnmodeledCapabilityError:
             raise
         except ModelingError as exc:
             if str(exc).partition(":")[0] not in _CANDIDATE_TOPOLOGY_REJECTION_CODES:
                 raise
-            return None
+            return _RejectedTopology(str(exc))
 
     return compose_for
 
@@ -4166,7 +4067,7 @@ def solve_optimal_deployment(
     sp: bool | None = None, graph_capture_mode: str | None = None,
     kv_cache_dtype: str | None = None, indexer_kv_dtype: str | None = None,
     allow_unconstrained_ttft: bool = False, apply_target_envelope: bool = False,
-    rewrite_plan: _RewriteInput = None, allow_unbound_formula: bool = True,
+    allow_unbound_formula: bool = True,
     compose_overrides: Mapping[str, _ComposeOption] | None = None,
     granted_workers: int | None = None,
     budget_s: float | None = None,
@@ -4251,8 +4152,6 @@ def solve_optimal_deployment(
         pinned_decode_parallel if pinned_decode_parallel is not None else coloc_pin,
         "pinned_decode_parallel",
     )
-    ext_plan = _load_canonical_rewrite_plan(rewrite_plan) if rewrite_plan is not None else None
-    use_target_env = bool(apply_target_envelope or ext_plan is not None)
 
     from mindie_agent.sim.compose.bindings import _arch_key
     from mindie_agent.sim.compose.inputs import _resolve_hardware, _resolve_model_spec
@@ -4291,13 +4190,17 @@ def solve_optimal_deployment(
         if hit_r < 0.0 or hit_r > 1.0:
             raise ModelingError(f"invalid_pool_prefix_hit_ratio:{pool_prefix_hit_ratio}")
         common_kw["prefix_tokens"] = min(int(math.floor(prompt * hit_r)), max(0, prompt - 1))
-    compose_spec = _ComposeSpec(common_kw, prompt, max_sequences_per_dp, mtp_acceptance_length)
+    pinned_dcp_roles = frozenset(
+        role for role, pins in (("colocated", coloc_pin), ("pd_prefill", p_pin), ("pd_decode", d_pin))
+        if "dcp" in pins or "cp" in pins
+    )
+    compose_spec = _ComposeSpec(common_kw, prompt, max_sequences_per_dp, mtp_acceptance_length, pinned_dcp_roles)
     compose_for = _make_solve_compose_fn(compose_spec)
     probe_role = "pd_prefill" if dep_norm == "pd_disaggregated" else dep_norm
     fleet_capacity = None
     if deadline is None or not deadline.is_expired():
         probe = compose_for({"dp": 1, "tp": 1, "ep": 1, "pp": 1, "pcp": 1, "dcp": 1}, 0, probe_role)
-        if probe is not None:
+        if not isinstance(probe, _RejectedTopology):
             fleet_capacity = Memory.fleet_weight_capacity(
                 parse_case(probe), allocated_dies=n_dev,
                 role_copies=2 if dep_norm == "pd_disaggregated" else 1,
@@ -4328,8 +4231,8 @@ def solve_optimal_deployment(
                 model_spec=model_spec, rec_topo=rec_topo, pinned=(d_pin if dep_norm == "pd_decode" else coloc_pin),
                 mtp_grid=mtp_grid, prompt=prompt, output=output, ttft=ttft, tpot=tpot,
                 max_sequences_per_dp=max_sequences_per_dp, max_concurrency=max_concurrency,
-                apply_target_envelope=use_target_env,
-                rewrite_plan=ext_plan, allow_unbound_formula=allow_unbound_formula,
+                apply_target_envelope=apply_target_envelope,
+                allow_unbound_formula=allow_unbound_formula,
                 granted_workers=eff_workers, budget=budget,
             )
             all_candidates.extend(c_rows)
@@ -4337,8 +4240,8 @@ def solve_optimal_deployment(
             pf_rows, prefill_entries, coverage = _search_pd_prefill_deployments(
                 compose_for, num_devices=n_dev, is_moe=is_moe, layers=eff_layers,
                 model_spec=model_spec, rec_topo=rec_topo, pinned=p_pin, mtp_grid=mtp_grid,
-                prompt=prompt, output=output, ttft=ttft, apply_target_envelope=use_target_env,
-                rewrite_plan=ext_plan, allow_unbound_formula=allow_unbound_formula,
+                prompt=prompt, output=output, ttft=ttft, apply_target_envelope=apply_target_envelope,
+                allow_unbound_formula=allow_unbound_formula,
                 granted_workers=eff_workers, budget=budget,
             )
             all_candidates.extend(pf_rows)
@@ -4350,8 +4253,8 @@ def solve_optimal_deployment(
                 model_spec=model_spec, rec_topo=rec_topo, p_pin=p_pin, d_pin=d_pin, mtp_grid=mtp_grid,
                 prompt=prompt, output=output, ttft=ttft, tpot=tpot, pd_transfer_mode=pd_transfer_mode,
                 kv_transfer_bw_gbps=kv_transfer_bw_gbps,
-                max_sequences_per_dp=max_sequences_per_dp, apply_target_envelope=use_target_env,
-                rewrite_plan=ext_plan, allow_unbound_formula=allow_unbound_formula,
+                max_sequences_per_dp=max_sequences_per_dp, apply_target_envelope=apply_target_envelope,
+                allow_unbound_formula=allow_unbound_formula,
                 granted_workers=eff_workers, budget=budget, arrival_rps=arrival_rps,
                 max_concurrency=max_concurrency, first_token_boundary=first_token_boundary, itl_sla_ms=itl_sla_ms,
                 min_role_dies=fleet_capacity.single_role_min_required_dies if fleet_capacity is not None else 1,

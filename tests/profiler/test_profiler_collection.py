@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from mindie_agent.profiler import ProfilerError, ProfilerUsageError, capture_decode_requests
 from mindie_agent.profiler.__main__ import main
 from mindie_agent.profiler.capture.collect import (
     ProfileController,
@@ -47,6 +48,7 @@ class _Handler(BaseHTTPRequestHandler):
             "body": body,
             "content_type": self.headers.get("Content-Type"),
         })
+        self.server.arrived.set()
         if self.server.delay:
             time.sleep(self.server.delay)
         payload = self.server.payload
@@ -76,6 +78,7 @@ def control_server():
     server = _LoopbackHTTPServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
     server.requests = []
+    server.arrived = threading.Event()
     server.payload = b'{"status":"ok"}'
     server.status = 200
     server.delay = 0.0
@@ -91,6 +94,84 @@ def control_server():
 
 def _endpoint(server: ThreadingHTTPServer) -> str:
     return f"http://127.0.0.1:{server.server_port}"
+
+
+def test_stream_driven_capture_waits_for_progress_on_every_request(control_server, tmp_path):
+    root = tmp_path / "wave"
+    with capture_decode_requests(root, expected_requests=2, endpoint=_endpoint(control_server),
+                                 profile_dir="./profile", max_iterations=8) as chunk:
+        for key in ("early", "early", "late", "late"):
+            chunk(key, 2)
+        assert not control_server.arrived.is_set()
+        chunk("early", 2)
+        assert control_server.arrived.wait(3)
+        for key in ("late", "early", "late"):
+            chunk(key, 2)
+    start, stop = control_server.requests
+    assert json.loads(start["body"]) == {"max_iterations": 8, "delay_iterations": 0}
+    assert stop["path"] == "/stop_profile" and not stop["body"]
+    assert "early" not in (root / "profile-requests.json").read_text()
+    assert sum(n for row in json.loads((root / "profile-requests.json").read_text())
+               for _, n in row["chunks"]) == 16
+    assert load_receipt(root / "control.json")["state"] == "closed"
+
+
+def test_stream_failure_closes_only_an_acknowledged_capture(control_server, tmp_path):
+    options = dict(expected_requests=1, endpoint=_endpoint(control_server), profile_dir="./profile", max_iterations=8)
+    with pytest.raises(ProfilerUsageError, match="max_iterations"), capture_decode_requests(
+        tmp_path / "unbounded", **dict(options, max_iterations=None),
+    ):
+        pytest.fail("a missing cap must never open a streaming capture")
+    with pytest.raises(ProfilerUsageError), capture_decode_requests(tmp_path / "idle", **options) as chunk:
+        chunk("first")
+    assert not control_server.requests
+    with pytest.raises(RuntimeError, match="stream aborted"), capture_decode_requests(tmp_path / "abort", **options) as chunk:
+        chunk("first")
+        chunk("first")
+        assert control_server.arrived.wait(3)
+        raise RuntimeError("stream aborted")
+    assert [item["path"] for item in control_server.requests] == ["/start_profile", "/stop_profile"]
+    assert not (tmp_path / "abort" / "profile-requests.json").exists()
+    control_server.arrived.clear()
+    control_server.status = 400
+    with pytest.raises(ProfilerError, match="start_profile failed"), capture_decode_requests(
+        tmp_path / "reject", **options,
+    ) as chunk:
+        chunk("first")
+        chunk("first")
+        assert control_server.arrived.wait(3)
+    assert [item["path"] for item in control_server.requests[2:]] == ["/start_profile"]
+
+
+@pytest.mark.parametrize("stateful", [False, True])
+def test_vllm_start_limits_reach_wire_and_receipt(control_server, tmp_path, capsys, stateful):
+    receipt = tmp_path / "control.json"
+    args = ["--endpoint", _endpoint(control_server)] + (["--receipt", str(receipt)] if stateful else [])
+    limits = {"delay_iterations": 0, "max_iterations": 12}
+    start = ["capture", "http", "start", *args, "--delay-iterations", "0", "--max-iterations", "12"]
+    assert main([*start, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["requested_iterations"] == limits
+    assert not control_server.requests and not receipt.exists()
+    assert main(start) == 0
+    assert json.loads(capsys.readouterr().out)["requested_iterations"] == limits
+    assert main(["capture", "http", "stop", *args]) == 0
+    assert "requested_iterations" not in json.loads(capsys.readouterr().out)
+    first, last = control_server.requests
+    assert first["path"] == "/start_profile" and json.loads(first["body"]) == limits
+    assert last["path"] == "/stop_profile" and last["body"] == b""
+    assert receipt.exists() is stateful
+    saved = load_receipt(receipt)["actions"][0]["requested_iterations"] if stateful else None
+    assert saved == (limits if stateful else None)
+
+
+@pytest.mark.parametrize(("action", "flag", "value"), [
+    ("start", "--delay-iterations", "-1"), ("start", "--max-iterations", "0"), ("stop", "--max-iterations", "1"),
+])
+def test_invalid_iteration_limits_never_dispatch(control_server, tmp_path, action, flag, value):
+    receipt = tmp_path / "control.json"
+    assert main(["capture", "http", action, "--endpoint", _endpoint(control_server),
+                 "--receipt", str(receipt), flag, value]) == 2
+    assert not control_server.requests and not receipt.exists()
 
 
 @pytest.mark.parametrize("declaration", [{"ok": False}, {"success": False}, {"status": " FaIlEd "}, {"status": "ERROR"}])

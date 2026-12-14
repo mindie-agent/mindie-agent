@@ -41,6 +41,7 @@ from mindie_agent.sim.ir.linear_sharding import (
     PerLinearShardingPolicy,
     WidthExpr,
 )
+from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.checkpoint import (
@@ -118,16 +119,20 @@ class _SecondStack(ManifestStackAdapter):
 
 
 def test_legacy_runtime_fields_and_scalar_recipe_normalize_at_ingress():
-    runtime = Software.from_mapping({
+    raw = {
         "all2all_backend": "deepep_low_latency",
         "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [8]},
         "metadata": [["additional_config", {"enable_dbo": False}]],
         "kernels": {"lowerings": {"mla_prolog": "vllm_ascend_mla_prolog_v3"}},
-    })
+    }
+    normalized = stack_wire_codec().normalize_wire(raw)
+    assert normalized["metadata"]["stack_extra_config"] == {"dual_batch_overlap": False}
+    runtime = Software.from_mapping({key: value for key, value in raw.items() if key != "metadata"})
 
     assert runtime.graph_capture_mode == "full"
     assert runtime.graph_capture_keys == (8,)
-    assert dict(runtime.metadata)["stack_extra_config"] == {"dual_batch_overlap": False}
+    assert runtime.sharding_overrides.all2all_backend == "ep_alltoall_low_latency"
+    assert runtime.stack_context.captured_execution_mode == "DECODE_ONLY_GRAPH_CAPTURE"
     assert runtime.kernels["lowerings"]["mla_prolog"] == "ascend_mla_prolog_v3"
 
 
@@ -159,13 +164,14 @@ def test_second_stack_registers_and_projects_its_own_capture_rule():
         _MODEL, _CHECKPOINT, _HARDWARE, _PARALLEL, options, role="colocated", phase="decode",
     )
     plan = plugin.select_lowering_plan(_MODEL, quant, _HARDWARE, _PARALLEL, options)
-    case = {"runtime": {"metadata": {"stack_id": serving.stack_id}, "enable_torch_compile": False}}
+    case = {"runtime": {"stack_context": {"stack_id": serving.stack_id}, "enable_torch_compile": False}}
     sync_case_lowerings_from_plan(case, plan)
     runtime = case["runtime"]
     assert runtime["graph_capture_mode"] == "piecewise"
     assert runtime["graph_capture_keys"] == []
     assert runtime["piecewise_capture_keys"] == list(options.capture_rule.value.piecewise_keys)
-    assert runtime["metadata"]["execution_policy"]["captured_execution_mode"] == "PIECEWISE"
+    parsed = Software.from_mapping(runtime)
+    assert parsed.execution_overrides.execution_policy.value.captured_execution_mode == Slot.of("PIECEWISE")
     assert runtime["enable_torch_compile"] is runtime["enable_npugraph_ex"] is False
     assert "compilation_config" not in runtime
     assert "additional_config" not in runtime["metadata"]
@@ -181,7 +187,7 @@ def test_decode_capture_keeps_its_buckets_when_compiler_is_disabled():
     MECHANISM_CATALOG["aclgraph_decode_capture"].apply(runtime, context)
     assert "graph_capture_mode" not in runtime
     finalize_compilation_spine(runtime, raw_eager=False)
-    assert runtime["metadata"]["captured_execution_mode"] == "DECODE_ONLY_GRAPH_CAPTURE"
+    assert Software.from_mapping(runtime).stack_context.captured_execution_mode == "DECODE_ONLY_GRAPH_CAPTURE"
     assert runtime["graph_capture_keys"] == list(capture_keys(8, 1))
     assert runtime["enable_torch_compile"] is runtime["enable_npugraph_ex"] is False
 

@@ -23,7 +23,7 @@
   * ``prefix_tokens`` and ``media_tokens`` never exceed ``prompt_tokens``;
     ``text_prompt_tokens`` plus media must equal the prompt when declared.
   * Request ids are nonempty, hashable and unique inside one workload.
-  * The returned request/metadata sequences are fresh tuples.
+  * The returned request sequences are fresh tuples.
 
 [Timeouts & Locks]
   Pure bounded in-memory validation; no I/O, locks or device work.
@@ -47,8 +47,6 @@ from mindie_agent.sim.schema.common import ModelingError
 
 T = TypeVar("T")
 _MAX_NUMBER = (1 << 1024) - (1 << 971)
-
-_METADATA_PAIR_SIZE = 2
 
 
 def _request_int(name: str, value: JsonValue, *, minimum: int = 0, reason: str = "workload") -> int:
@@ -143,9 +141,6 @@ class _WorkloadLike(Protocol[_ReqT_co]):
     @property
     def synthetic(self) -> bool: ...
 
-    @property
-    def metadata(self) -> Sequence[tuple[str, str]]: ...
-
 
 def _validate_request(value: _RequestLike) -> tuple[float, float]:
     """Validate one request before numerical use or hashing."""
@@ -177,7 +172,7 @@ def _sequence_snapshot(values: Sequence[T], reason: str) -> tuple[T, ...]:
 
 def _validate_workload(
     value: _WorkloadLike[_ReqT], request_type: type[_ReqT],
-) -> tuple[tuple[_ReqT, ...], tuple[tuple[str, str], ...]]:
+) -> tuple[_ReqT, ...]:
     """Validate before hashing ids; snapshot public sequence inputs immutably."""
     requests = _sequence_snapshot(value.requests, "workload.requests_invalid")
     if not requests or any(not isinstance(item, request_type) for item in requests):
@@ -193,13 +188,7 @@ def _validate_workload(
         raise ModelingError("workload.request_id_invalid:unhashable") from error
     if len(ids) != len(unique):
         raise ModelingError("workload.request_id_duplicate")
-    pairs: list[tuple[str, str]] = []
-    for pair in _sequence_snapshot(value.metadata, "workload.metadata_invalid"):
-        entries = _sequence_snapshot(pair, "workload.metadata_invalid")
-        if len(entries) != _METADATA_PAIR_SIZE or any(not isinstance(item, str) for item in entries):
-            raise ModelingError("workload.metadata_invalid")
-        pairs.append((entries[0], entries[1]))
-    return requests, tuple(pairs)
+    return requests
 
 
 def validate_session_turn(turn: SessionTurnTemplate) -> None:

@@ -109,7 +109,7 @@ def test_a3_glm_static_w8a8_reads_stack_mlapo_flag(model_key):
     case = compose_case(model_key, _A3, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 8, "quant": "w8a8",
     })
-    runtime = Software(metadata=(("stack_extra_config", {"enable_mlapo": True}),))
+    runtime = Software.from_mapping({"metadata": {"stack_extra_config": {"enable_mlapo": True}}})
     quant = replace(case.model.quant.value, weight_format="w8a8", activation_format="int8", kv_dtype="bf16")
     assert _resolve_automatic_mla_preprocess_mode(
         runtime=runtime, plan=case.model.layer_plans[0], parallel=case.runtime.parallel,

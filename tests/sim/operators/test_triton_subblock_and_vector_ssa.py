@@ -32,7 +32,7 @@ from mindie_agent.sim.ir.bindings import (
 )
 from mindie_agent.sim.ir.domain_types import SealedStackState
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     MoeRoutingKernelSpec,
@@ -112,7 +112,6 @@ def _vector_op(
         inputs, outputs, spec, 0, EMPTY_SLOT, 0, "eager", (), (),
         input_ports=tuple(_port(item) for item in inputs),
         output_ports=tuple(_port(item) for item in outputs),
-        declared_work=ResourceWorkTerms(),
     )
 
 
@@ -129,7 +128,8 @@ def _replay_duration_ms(op: PhysicalKernelOp, program: LeafExecutionProgram, hw:
 def test_triton_over_ub_subblocks_with_monotonic_spill_and_overhead(sku: str) -> None:
     hw = resolve_hardware_env(sku)
     arch = hw.microarch.value
-    available = arch.ub_bytes - arch.simt_ub_carveout_bytes
+    # Pure SIMD Triton programs receive full arch.ub_bytes (248 KiB on A5; no SIMT carveout).
+    available = arch.ub_bytes
     base_work = TritonProgramWork(
         reads=(TritonTransfer(1, 4096),),
         writes=(TritonTransfer(1, 4096),),
@@ -197,14 +197,17 @@ def test_triton_under_ub_has_zero_subblock_overhead_exact_parity(hw_a5: Resolved
         assert not any(token in stage_id for stage_id in stage_ids for token in ("ub_spill", "ub_reload", "ub_subblock"))
         assert program.total_work.extended == ()
         assert program.memory_delta.workspace_peak_bytes == 0
-        expected_ub = spec.work.ub_working_bytes + (spec.buffers - 1) * spec.work.buffered_bytes
+        effective_buffers = resolve_triton_buffers(spec, hw_a5)
+        expected_ub = spec.work.ub_working_bytes + (effective_buffers - 1) * spec.work.buffered_bytes
         assert program.memory_delta.ub_peak_bytes == expected_ub
-        assert all(wave.slots_depth == spec.buffers for wave in program.tile_waves)
+        # Non-persistent STARS program waves execute sequentially per core without cross-wave ping-pong.
+        assert all(wave.slots_depth == 1 for wave in program.tile_waves)
 
 
 def test_triton_buffers_compiler_policy_controls_ub_and_wave_overlap(hw_a5: ResolvedHardwareEnv) -> None:
     arch = hw_a5.microarch.value
-    available = arch.ub_bytes - arch.simt_ub_carveout_bytes
+    available = arch.ub_bytes
+    hw_a2 = resolve_hardware_env("Ascend910B4")
     grid = arch.aiv_count * 4
     work = TritonProgramWork(
         reads=(TritonTransfer(1, 32768),),
@@ -216,9 +219,12 @@ def test_triton_buffers_compiler_policy_controls_ub_and_wave_overlap(hw_a5: Reso
     spec_buf1 = TritonProgramSpec("triton_buf_policy_kernel", grid, work, buffers=1)
     spec_buf2 = TritonProgramSpec("triton_buf_policy_kernel", grid, work, buffers=2)
 
-    # 1. Default CANN 9.3 honors spec.buffers cleanly.
-    assert resolve_triton_buffers(spec_buf1, hw_a5) == 1
+    # 1. triton-ascend@v3.6.0 enables depth-2 multibuffering by default on A5 CANN >= 9.0,
+    #    while A2 honors spec.buffers unless upgraded by IDEAL_TARGET.
+    assert resolve_triton_buffers(spec_buf1, hw_a5) == 2
     assert resolve_triton_buffers(spec_buf2, hw_a5) == 2
+    assert resolve_triton_buffers(spec_buf1, hw_a2) == 1
+    assert resolve_triton_buffers(spec_buf2, hw_a2) == 2
 
     # 2. Legacy CANN 8.5 clamps double-buffering down to single-buffer.
     hw_cann85 = replace(
@@ -231,13 +237,15 @@ def test_triton_buffers_compiler_policy_controls_ub_and_wave_overlap(hw_a5: Reso
     assert prog_cann85.memory_delta.ub_peak_bytes == work.ub_working_bytes
     assert prog_cann93.memory_delta.ub_peak_bytes == work.ub_working_bytes + work.buffered_bytes
     assert prog_cann85.tile_waves[0].slots_depth == 1
-    assert prog_cann93.tile_waves[0].slots_depth == 2
+    assert prog_cann93.tile_waves[0].slots_depth == 1
 
-    # 3. SealedStackState IDEAL_TARGET upgrades buffered spec from 1 -> 2 slots.
+    # 3. SealedStackState IDEAL_TARGET upgrades buffered A2 spec from 1 -> 2 slots;
+    #    non-persistent waves remain serialized (slots_depth == 1).
     ideal_stack = SealedStackState(stack_revision=Slot.of(StackReleasePin.IDEAL_TARGET))
+    assert resolve_triton_buffers(spec_buf1, hw_a2, stack=ideal_stack) == 2
     assert resolve_triton_buffers(spec_buf1, hw_a5, stack=ideal_stack) == 2
     prog_ideal = evaluate_triton_program(spec_buf1, hw_a5, stack=ideal_stack)
-    assert prog_ideal.tile_waves[0].slots_depth == 2
+    assert prog_ideal.tile_waves[0].slots_depth == 1
     assert prog_ideal.memory_delta.ub_peak_bytes == work.ub_working_bytes + work.buffered_bytes
 
     # 4. Feature flags override explicitly and reject conflicting declarations.
@@ -260,18 +268,26 @@ def test_triton_buffers_compiler_policy_controls_ub_and_wave_overlap(hw_a5: Reso
     with pytest.raises(ModelingError, match="triton_conflicting_buffer_policy"):
         resolve_triton_buffers(spec_buf1, hw_a5, op=op_conflict)
 
-    # 5. Double-buffering overlap shortens multi-wave runtime execution vs single-buffer.
+    # 5. Intra-program multibuffering does not invent phantom cross-wave overlap on non-persistent STARS grids.
     single_ms = _replay_duration_ms(op_single, prog_cann85, hw_a5)
     double_ms = _replay_duration_ms(op_double, prog_cann93, hw_a5)
-    assert 0.0 < double_ms < single_ms
+    assert single_ms > 0.0
+    assert double_ms == pytest.approx(single_ms)
 
-    # 6. Double-buffering can tip a tight tile over UB and trigger automatic subblock spill.
+    # 6. Over-UB multibuffering degrades 2 -> 1 with zero spill before subblock spilling single-buffer overflow.
     tight_work = replace(work, ub_working_bytes=available - 4096, buffered_bytes=32768)
     tight_single = evaluate_triton_program(TritonProgramSpec("tight_buf", 2, tight_work, buffers=1), hw_a5)
     tight_double = evaluate_triton_program(TritonProgramSpec("tight_buf", 2, tight_work, buffers=2), hw_a5)
     assert tight_single.memory_delta.workspace_peak_bytes == 0
-    assert tight_double.memory_delta.workspace_peak_bytes == (32768 - 4096) * 2
-    assert tight_double.total_work.mte3_bytes > tight_single.total_work.mte3_bytes
+    assert tight_double.memory_delta.workspace_peak_bytes == 0
+    assert tight_double.memory_delta.ub_peak_bytes == tight_work.ub_working_bytes
+    assert tight_double.total_work.mte3_bytes == tight_single.total_work.mte3_bytes
+
+    over_work = replace(work, ub_working_bytes=available + 4096, buffered_bytes=32768)
+    over_double = evaluate_triton_program(TritonProgramSpec("tight_buf", 2, over_work, buffers=2), hw_a5)
+    assert over_double.memory_delta.ub_peak_bytes == available
+    assert over_double.memory_delta.workspace_peak_bytes == 4096 * 2
+    assert over_double.total_work.mte3_bytes > tight_single.total_work.mte3_bytes
 
 
 def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_a5: ResolvedHardwareEnv) -> None:
@@ -285,7 +301,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Add: binary ALU via VectorSemantics SSA with zero declared_work.
     add_op = _vector_op(
         symbols.Add, symbols.Add,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048),
         inputs=(x, y), outputs=(out,),
     )
     add_prog = leaf.build_program(add_op, hw_a5)
@@ -297,7 +313,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     scale = _tensor("scale", (4, 1), DTypeCode.BF16)
     mul_op = _vector_op(
         symbols.Mul, symbols.Mul,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048),
         inputs=(x, scale), outputs=(out,),
     )
     mul_prog = leaf.build_program(mul_op, hw_a5)
@@ -308,7 +324,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Sigmoid: unary SFU via VectorSemantics SSA (slower P08 SFU service rate than P07 ALU).
     sig_op = _vector_op(
         symbols.Sigmoid, symbols.Sigmoid,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_activation", rows=4, width=2048),
         inputs=(x,), outputs=(out,),
     )
     sig_prog = leaf.build_program(sig_op, hw_a5)
@@ -333,7 +349,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Fill / InplaceZero: write-only (zero HBM reads).
     fill_op = _vector_op(
         symbols.InplaceZero, symbols.InplaceZero,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="tensor_fill", rows=4, width=2048),
         inputs=(), outputs=(out,),
     )
     fill_prog = leaf.build_program(fill_op, hw_a5)
@@ -356,7 +372,7 @@ def test_vector_leaf_evaluates_small_aclnn_ops_via_ssa_without_declared_work(hw_
     # Copy / Slice: lowers cleanly onto coupled AffineTransfer without declared_work.
     copy_op = _vector_op(
         symbols.InplaceCopy, symbols.InplaceCopy,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="tensor_move", rows=4, width=2048),
         inputs=(x,), outputs=(out,),
     )
     copy_prog = leaf.build_program(copy_op, hw_a5)
@@ -450,7 +466,7 @@ def test_vector_small_aclnn_slices_fused_inputs_and_preserves_broadcasts(hw_a5: 
     beta_out = _tensor("output", (244, 64), DTypeCode.FP32)
     sig_op = _vector_op(
         symbols.Sigmoid, symbols.Sigmoid,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=244, width=64, output_dtype=DTypeCode.FP32),
+        VectorNormKernelSpec(variant="pointwise_activation", rows=244, width=64, output_dtype=DTypeCode.FP32),
         family="sigmoid", inputs=(fused_qkvzba,), outputs=(beta_out,),
     )
     sig_prog = leaf.build_program(sig_op, hw_a5)
@@ -465,7 +481,7 @@ def test_vector_small_aclnn_slices_fused_inputs_and_preserves_broadcasts(hw_a5: 
     mul_out = _tensor("out", (1, 21504), DTypeCode.BF16)
     mul_op = _vector_op(
         symbols.Mul, symbols.Mul,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=21504),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=1, width=21504),
         family="elementwise", inputs=(exact_half, fused_gate_up), outputs=(mul_out,),
     )
     mul_prog = leaf.build_program(mul_op, hw_a5)
@@ -478,7 +494,7 @@ def test_vector_small_aclnn_slices_fused_inputs_and_preserves_broadcasts(hw_a5: 
     bcast_out = _tensor("y", (4, 2048), DTypeCode.BF16)
     bcast_op = _vector_op(
         symbols.Mul, symbols.Mul,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048),
         family="elementwise", inputs=(full_in, bcast_in), outputs=(bcast_out,),
     )
     bcast_prog = leaf.build_program(bcast_op, hw_a5)
@@ -517,7 +533,7 @@ def test_vector_gather_dtype_mismatch_and_one_port_index_select(hw_a5: ResolvedH
     selected = _tensor("output", (1, 4096), DTypeCode.BF16)
     select_op = _vector_op(
         symbols.IndexSelect, symbols.IndexSelect,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=4096),
+        VectorNormKernelSpec(variant="tensor_select", rows=1, width=4096),
         family="tensor_select", inputs=(hidden_table,), outputs=(selected,),
     )
     select_prog = leaf.build_program(select_op, hw_a5)
@@ -536,7 +552,7 @@ def test_vector_two_port_inplace_copy_and_cat_pure_moves(hw_a5: ResolvedHardware
     out = _tensor("out", (64, 48, 128), DTypeCode.BF16)
     copy_op = _vector_op(
         symbols.InplaceCopy, symbols.InplaceCopy,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=3072, width=128),
+        VectorNormKernelSpec(variant="tensor_move", rows=3072, width=128),
         family="tensor_copy", inputs=(dst_inplace, src), outputs=(out,),
     )
     copy_prog = leaf.build_program(copy_op, hw_a5)
@@ -551,7 +567,7 @@ def test_vector_two_port_inplace_copy_and_cat_pure_moves(hw_a5: ResolvedHardware
     cat_out = _tensor("qkv", (655360,), DTypeCode.BF16)
     cat_op = _vector_op(
         symbols.Cat, symbols.Cat,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=1, width=655360),
+        VectorNormKernelSpec(variant="tensor_move", rows=1, width=655360),
         family="tensor_copy", inputs=(q_part, k_part, v_part), outputs=(cat_out,),
     )
     cat_prog = leaf.build_program(cat_op, hw_a5)
@@ -566,7 +582,7 @@ def test_vector_two_port_inplace_copy_and_cat_pure_moves(hw_a5: ResolvedHardware
     pack_op = _vector_op(
         symbols.Cat, symbols.Cat,
         VectorNormKernelSpec(
-            variant="elementwise_generic", rows=1, width=528,
+            variant="tensor_move", rows=1, width=528,
             input_dtype=DTypeCode.INT8, output_dtype=DTypeCode.INT8,
         ),
         family="tensor_materialization", inputs=(kv_x, kv_z), outputs=(kv_out,),

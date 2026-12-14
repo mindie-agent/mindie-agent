@@ -62,10 +62,12 @@ from mindie_agent.core.api import (
     try_singleflight_lock,
     which_native,
 )
+from mindie_agent.core.cli_kit import InputPayloadError
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.platform import is_pe_binary_header, resolve_data_home
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.redact import is_ip_literal
+from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.remote.api import (
     ContainerMode,
     JobLifecycleState,
@@ -116,6 +118,7 @@ __all__ = (
 )
 
 MACHINES_SCHEMA_V2 = "mindie-machines/2"
+_TARGET_HINT = "Use local tools or a known alias/host:port."
 MAX_READ_LEDGER_ENTRIES = 4096
 _HEX_LOWER = frozenset("0123456789abcdef")
 _WINDOWS_DRIVE_ROOT = r"[A-Za-z]:[/\\]"
@@ -779,6 +782,7 @@ def target_from_machine_entry(
     elif container_override is not None and container_override in containers_map:
         mapped_container_key = container_override
         container_override = None
+        force_mode = None  # An explicit /container overrides the host default, just like an unmapped name.
 
     container_cfg = (
         containers_map[mapped_container_key] if mapped_container_key is not None
@@ -934,6 +938,16 @@ def _target_from_ssh_config(
     )
 
 
+def _missing_target_port() -> RemoteError:
+    """Keep the repair bounded independently of the supplied alias or endpoint."""
+    return RemoteError(
+        "target_port_required",
+        "Missing port",
+        submission_state=SubmissionState.NOT_SENT,
+        input_repair={"field": "target", "problem": "missing_port", "suggestion": _TARGET_HINT},
+    )
+
+
 def resolve_target(
     raw_target: str | None,
     *,
@@ -945,7 +959,19 @@ def resolve_target(
     doc = load_machines_doc(machines_path=machines_path)
     machines: dict[str, Any] = doc.get("machines", {})
 
-    if raw_target is None or raw_target.strip() in ("", "default"):
+    # CLI and MCP share this path. Apply a task's container before the
+    # machine-wide default, without redirecting explicit or saved endpoints.
+    requested = raw_target.strip() if raw_target is not None else ""
+    if requested in {"", "default", "auto", "local"}:
+        try:
+            requested = resolve_task_target(requested or None) or ""
+        except InputPayloadError as exc:
+            raise RemoteError(
+                exc.error_code, str(exc),
+                input_repair={"field": "target", "problem": exc.error_code, "suggestion": exc.remediation},
+            ) from exc
+
+    if requested in ("", "default"):
         default_alias = doc.get("default_alias")
         if not isinstance(default_alias, str) or not default_alias.strip():
             raise RemoteError(
@@ -955,12 +981,12 @@ def resolve_target(
                 input_repair={
                     "field": "target",
                     "problem": "missing_target",
-                    "suggestion": "Pass target or set default_alias.",
+                    "suggestion": _TARGET_HINT,
                 },
             )
         raw_str = default_alias.strip()
     else:
-        raw_str = raw_target.strip()
+        raw_str = requested
 
     endpoint_part, cwd_override = _split_target_cwd(raw_str)
     if not endpoint_part:
@@ -1007,16 +1033,7 @@ def resolve_target(
             return configured
 
         if not allow_default_port:
-            raise RemoteError(
-                "target_port_required",
-                f"{endpoint_part!r} omits port",
-                submission_state=SubmissionState.NOT_SENT,
-                input_repair={
-                    "field": "target",
-                    "problem": "missing_port",
-                    "suggestion": "Add :port or host add",
-                },
-            )
+            raise _missing_target_port()
         user = getpass.getuser()
         _validate_host_and_user(endpoint_part, user, 22)
         return TargetSpec(
@@ -1049,16 +1066,7 @@ def resolve_target(
         return configured
     if port is None:
         if not allow_default_port:
-            raise RemoteError(
-                "target_port_required",
-                f"Explicit unregistered target {raw_str!r} omits port; refusing to guess port 22",
-                submission_state=SubmissionState.NOT_SENT,
-                input_repair={
-                    "field": "target",
-                    "problem": "Missing explicit SSH port for unregistered host",
-                    "suggestion": f"Provide explicit port (e.g. '{user + '@' if user else ''}{host}:22')",
-                },
-            )
+            raise _missing_target_port()
         port = 22
 
     return _explicit_target_spec(user, host, port, container, cwd_override)

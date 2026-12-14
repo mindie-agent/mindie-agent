@@ -33,7 +33,6 @@ from dataclasses import replace
 
 from mindie_agent.contracts.ir.types import Phase as PhaseKind
 from mindie_agent.sim.catalog.cache import DEFAULT_CACHE_BLOCK_SIZE, layer_cache_components
-from mindie_agent.sim.catalog.config import entry_value, replace_declarations, sorted_declarations
 from mindie_agent.sim.catalog.draft_weights import require_model_quant
 from mindie_agent.sim.catalog.npu_checkpoints import (
     NpuCheckpointSpec,
@@ -54,9 +53,8 @@ from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.capacity.residency import resolve_ledger_workspace_tokens
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import sparse_kv_host_capacity_bytes
 from mindie_agent.sim.schema.bench_matrix import HbmAdmissibilityReceipt
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.case import Case, VisionAccountingOverride
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import wire_integer
 from mindie_agent.sim.schema.memory import (
     _PREPARED_WEIGHT_GROUP,
     BF16_BYTES,
@@ -270,7 +268,7 @@ def _normalize_quant_preset(quant: QuantSpec | None, fallback: str = "BF16") -> 
 
 
 def _normalize_cache_dtype(model: ModelSpec) -> str:
-    tag = str(entry_value(model.metadata, "kv_cache_tag").value_or("")).strip().lower()
+    tag = model.cache_policy.kv_cache_tag.strip().lower()
     if "mxfp8" in tag:
         return "MXFP8"
     quant_dtype = model.quant.value.kv_dtype if model.quant.present else ""
@@ -370,18 +368,17 @@ def _case_with_cache_dtype(case: Case, target_dtype: str) -> Case:
     kv_dt = _CANONICAL_CACHE_TO_KV_DTYPE.get(canon, "bf16")
     base_q = require_model_quant(case.model)
     new_q = replace(base_q, kv_dtype=kv_dt)
-    removed_keys = {"kv_cache_tag"}
-    if canon != _normalize_cache_dtype(case.model):
-        # Clear pinned static row-width overrides that belong only to the original dtype.
-        removed_keys.add("cache_representations")
-    declarations = tuple((key, value) for key, value in case.model.metadata if key not in removed_keys)
-    if canon == "MXFP8":
-        declarations = replace_declarations(declarations, {"kv_cache_tag": _MXFP8_KV_TAG})
+    clear_reps = canon != _normalize_cache_dtype(case.model)
+    new_cache_policy = replace(
+        case.model.cache_policy,
+        kv_cache_tag=_MXFP8_KV_TAG if canon == "MXFP8" else "",
+        cache_representations=() if clear_reps else case.model.cache_policy.cache_representations,
+    )
     new_model = replace(
         case.model,
         quant=Slot.of(new_q),
         kv_dtype=kv_dt,
-        metadata=sorted_declarations(declarations),
+        cache_policy=new_cache_policy,
     )
     return replace(case, model=new_model)
 
@@ -747,10 +744,14 @@ def _resolve_case_overrides(
         )
     if include_vision_tower is not None:
         vis_scope = "full_checkpoint" if bool(include_vision_tower) else "text_backbone"
-        declarations = replace_declarations(resolved.runtime.metadata, {"vision_accounting": vis_scope})
+        base_rt = resolved.runtime
+        new_exec = replace(
+            base_rt.execution_overrides,
+            vision_accounting=Slot.of(VisionAccountingOverride(mode=vis_scope)),
+        )
         resolved = replace(
             resolved,
-            runtime=replace(resolved.runtime, metadata=sorted_declarations(declarations)),
+            runtime=replace(base_rt, execution_overrides=new_exec),
         )
     resolved_wq = _normalize_quant_preset(resolved.model.quant.value if resolved.model.quant.present else None)
     resolved_cd = _normalize_cache_dtype(resolved.model)
@@ -946,12 +947,12 @@ def _probe_legal_cache_projections(
     from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
 
     runtime = resolved_case.runtime
-    declared_proposals = entry_value(runtime.metadata, "num_speculative_state_blocks")
+    declared_proposals = runtime.speculative_input.num_speculative_state_blocks
     proposals = (
-        wire_integer(declared_proposals.value, "num_speculative_state_blocks")
+        declared_proposals.value
         if declared_proposals.present else resolve_speculative_proposals(runtime)
     )
-    kda_axis = str(entry_value(runtime.metadata, "kda_parallel_axis").value_or(""))
+    kda_axis = runtime.sharding_overrides.kda_parallel_axis
     alt_projections: dict[str, CacheLedgerProjection] = {}
     for cand_dt in _hw_cache_dtype_candidates(resolved_case, resolved_cd):
         if cand_dt == resolved_cd:
@@ -1271,19 +1272,3 @@ def evaluate_hbm_admissibility(
 
 
 GIB_BYTES = 1024 ** 3
-
-
-def strip_sparse_kv_offload_case(model: ModelSpec, runtime: Software) -> tuple[ModelSpec, Software]:
-    """Restore the cache-page declaration when derived sparse offload is removed."""
-    base_key = "sparse_kv_offload_base_page_groups"
-    offload_key = "sparse_kv_offload"
-    memory = dict(runtime.memory)
-    for key, value in runtime.metadata:
-        if key == base_key:
-            memory["cache_page_groups"] = value
-    return (
-        replace(model, metadata=tuple((key, val) for key, val in model.metadata if key != offload_key)),
-        replace(runtime, memory=memory, metadata=tuple(
-            (key, val) for key, val in runtime.metadata if key not in {offload_key, base_key}
-        )),
-    )

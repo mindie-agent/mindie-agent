@@ -44,8 +44,8 @@ def test_m31_is_an_alias_of_the_same_sealed_model():
 
 
 def test_minimax_text_is_admitted_before_compose_validation(text_case):
-    assert dict(text_case.model.metadata)["language_model_only"] is True
-    assert dict(text_case.model.metadata)["model_coverage"] == "complete"
+    assert text_case.model.language_model_only is True
+    assert text_case.model.coverage.status == "complete"
     assert text_case.model.auxiliary.value.include_vision_weights is False
     spine = CanonicalOriginSpine(text_case)
     spine.resolve_environment(_TEXT_STEP)
@@ -78,11 +78,20 @@ def test_unscoped_minimax_rejects_real_visual_workload(text_case):
     workload = replace(text_case.workload, requests=(
         replace(request, media_tokens=1, text_prompt_tokens=request.prompt_tokens - 1),
     ))
-    runtime = replace(text_case.runtime, metadata=tuple(
-        (key, value) for key, value in text_case.runtime.metadata if key != "language_model_only"
-    ))
+    runtime = replace(
+        text_case.runtime,
+        stack_context=replace(text_case.runtime.stack_context, language_model_only=False),
+    )
     source_model = load_model(text_case.model.name)
-    unscoped = replace(text_case, model=replace(text_case.model, metadata=source_model.metadata), runtime=runtime)
+    unscoped = replace(
+        text_case,
+        model=replace(
+            text_case.model,
+            language_model_only=source_model.language_model_only,
+            coverage=source_model.coverage,
+        ),
+        runtime=runtime,
+    )
     CanonicalOriginSpine(unscoped).resolve_environment(_TEXT_STEP)
     with pytest.raises(ModelingError, match="model_vision_unmodeled"):
         CanonicalOriginSpine(replace(unscoped, workload=workload)).resolve_environment(_TEXT_STEP)
@@ -91,7 +100,7 @@ def test_unscoped_minimax_rejects_real_visual_workload(text_case):
 @pytest.mark.parametrize("key", ["minimax-m2", "minimax-m2.5", "minimax-m2.7"])
 def test_m2_checkpoints_bind_norm_rope_router_and_target_scope(key):
     model = load_model(key)
-    assert dict(model.metadata)["model_coverage"] == "complete"
+    assert model.coverage.status == "complete"
     facts = dict(model.catalog_facts)
     assert facts["qk_norm_scope"] == "full_hidden"
     assert facts["checkpoint_mtp"] == {"enabled": True, "modules": 3, "transformer_layers_per_module": 1}

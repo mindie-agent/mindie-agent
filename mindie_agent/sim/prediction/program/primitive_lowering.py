@@ -74,10 +74,7 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
     AddressRunPlan,
     BoundAccess,
     BurstTurnRule,
-    ByteLedger,
     CachePolicy,
-    ConstraintTerm,
-    CounterTerm,
     HbmBusSpec,
     MemoryAccessPattern,
     ReuseKey,
@@ -1141,13 +1138,6 @@ def _table_memory_access(table: PrimitiveTable) -> MemoryAccessSpec | None:
     return MemoryAccessSpec.from_mapping(raw)
 
 
-class _AtomicAccessReplace(Protocol):
-    def __call__(
-        self, bound: BoundAccess, /, *, constraints: tuple[ConstraintTerm, ...],
-        deliveries: tuple[CounterTerm, ...], bind_config: None, ledger: ByteLedger,
-    ) -> BoundAccess: ...
-
-
 if TYPE_CHECKING:
     def _is_copy_pipe(pipe: str) -> TypeGuard[_CopyPipe]:
         return pipe in ("mte2_aic", "mte2_aiv", "mte3", "fixpipe")
@@ -1186,7 +1176,9 @@ def _memory(
     write = b.speed("hbm_write_bytes_per_s", pid="P01_datacopy")
     alpha = b.value("hbm_rw_alpha", 0, pid="P01_datacopy")
     if atomic_rate is not None:
-        read, write, alpha = min(read, atomic_rate), min(write, atomic_rate), 1.0
+        # P04 reports logical payload bytes per completed RMW. Its rate
+        # already includes the internal read. Expose one atomic store.
+        write, alpha = min(write, atomic_rate), 1.0
     hbm = b.row("hbm")
     mem_access = b.dp.memory_access.value if b.dp is not None and b.dp.memory_access.present else None
     if mem_access is None:
@@ -1216,17 +1208,6 @@ def _memory(
                 b.req_res[pipe_row] = (pipe_row, copy_rate * pipe_units, "bytes", pipe_units)
             if "l2" not in b.ctx.resource_names:
                 b.req_res.setdefault(l2_row, (l2_row, l2, "bytes", 1))
-    if atomic_rate is not None:
-        ledger = bound.ledger
-        service = ledger.dram_bus_transaction_bytes
-        read_terms = bus.terms_for("read", service)
-        terms = tuple(ConstraintTerm(term.row_id, term.ms_per_progress + next(
-            (extra.ms_per_progress for extra in read_terms if extra.row_id == term.row_id), 0,
-        )) for term in bound.constraints)
-        replace_atomic: _AtomicAccessReplace = replace
-        bound = replace_atomic(bound, constraints=terms, deliveries=(*bound.deliveries, CounterTerm(bus.ctr_r, float(ledger.dram_sector_bytes))),
-                        bind_config=None, ledger=replace(ledger, dram_sector_bytes=2 * ledger.dram_sector_bytes,
-                                                       dram_bus_transaction_bytes=2 * service))
     # External visibility is resolved by the caller's ready events.
     b.append(replace(bound.to_stage(name), after=after),
              max((term.ms_per_progress for term in bound.constraints), default=0.0))

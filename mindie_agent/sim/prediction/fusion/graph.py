@@ -11,7 +11,7 @@
 """Typed operator projection shared by the Day-0 graph optimizer.
 
 [Role] Carry immutable tensor/operator records as a *projection* of the
-  canonical selected ``OpSpec`` DAG (see ``fusion_bridge``), provide forward
+  canonical SSA ``LogicalOpNode`` DAG (see ``fusion_bridge``), provide forward
   navigation, boundary predicates and fail-closed state validation.
 [Invariants] One producer per value; ordered dependencies; storage bytes are
   physical and names never select policy. ``successors`` always follows the
@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TypedDict
 
+from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.common import dtype_bytes as _canonical_dtype_bytes
@@ -143,7 +145,7 @@ class ResourceWork:
 
 @dataclass(frozen=True, slots=True)
 class OpNode:
-    """A typed semantic operator projected from one selected ``OpSpec``.
+    """A typed semantic operator projected from one SSA ``LogicalOpNode``.
 
     ``work`` is the declared physical service, one entry per resource. Recipes
     must preserve every entry except a proven eliminated HBM access.
@@ -460,6 +462,65 @@ class TypedGraph:
         if ordered is None:
             raise FeasibilityError("graph_forward_dependency_cycle")
         return ordered
+
+    @classmethod
+    def from_logical_nodes(
+        cls, nodes: Sequence[LogicalOpNode], *, rows: int, public_outputs: tuple[str, ...] = (),
+    ) -> TypedGraph:
+        """Project a sequence of SSA ``LogicalOpNode``s directly into a ``TypedGraph``."""
+        if rows < 1 or not nodes:
+            raise FeasibilityError("graph_requires_rows_values_and_operators")
+        build_def_use_index(nodes)
+        node_ids, public_set = {n.op_id for n in nodes}, set(public_outputs)
+        values: dict[str, TensorValue] = {}
+        ops: dict[str, OpNode] = {}
+        external_inputs: list[str] = []
+        for node in nodes:
+            out_ids: list[str] = []
+            for spec in node.logical_outputs:
+                vid = spec.name if spec.name.startswith(f"{node.op_id}.") else f"{node.op_id}.{spec.name}"
+                is_pub = vid in public_set or node.is_component_exit
+                values[vid] = TensorValue(vid, spec.dtype.value, spec.shape or (rows,), "output" if is_pub else "activation", node.op_id, spec.logical_bytes, public=is_pub)
+                out_ids.append(vid)
+            prod_by_idx = {idx: (prod, port) for idx, prod, port in node.input_producers}
+            in_ids: list[str] = []
+            for idx, spec in enumerate(node.logical_inputs):
+                if idx in prod_by_idx:
+                    prod, port = prod_by_idx[idx]
+                    vid = port if port.startswith(f"{prod}.") else f"{prod}.{port}"
+                    if vid not in values:
+                        values[vid] = TensorValue(vid, spec.dtype.value, spec.shape or (rows,), "activation", prod if prod in node_ids else None, spec.logical_bytes)
+                else:
+                    vid = spec.name or f"{node.op_id}.in{idx}"
+                    if vid not in values:
+                        values[vid] = TensorValue(vid, spec.dtype.value, spec.shape or (rows,), "weight" if "weight" in vid else "activation", None, spec.logical_bytes)
+                in_ids.append(vid)
+            deps = tuple(dict.fromkeys((*node.data_deps, *node.control_deps), True))
+            for dep in deps:
+                if dep not in node_ids and dep not in external_inputs:
+                    external_inputs.append(dep)
+            prog = node.execution.lowering.program_kind.text_or("")
+            res = "cube" if node.semantic_kind in CUBE_KINDS or prog == "matmul" else ("host" if node.semantic_kind in {"barrier", "event"} else "vector")
+            wt_slot = node.execution.lowering.resource_work
+            if wt_slot.present:
+                wt = wt_slot.value
+                work = tuple(ResourceWork(k, float(v)) for k, v in (
+                    ("cube", sum(flops for _, flops in wt.aic_flops)),
+                    ("vector", wt.total_aiv_ops),
+                    ("hbm", wt.hbm_read_bytes + wt.hbm_write_bytes),
+                    ("mte1", wt.mte1_bytes),
+                    ("mte2", wt.mte2_aic_bytes + wt.mte2_aiv_bytes),
+                    ("mte3", wt.mte3_bytes),
+                ) if v > 0.0)
+            else:
+                work = ()
+            out_dt = node.logical_outputs[0].dtype.value if node.logical_outputs else (node.logical_inputs[0].dtype.value if node.logical_inputs else "")
+            ops[node.op_id] = OpNode(
+                node.op_id, node.semantic_kind, res, tuple(in_ids), tuple(out_ids), deps,
+                node.stream or "main", node.stage, node.role, work=work, family=node.semantic_kind,
+                source_boundary=node.source_boundary, dtype=out_dt,
+            )
+        return cls(rows, values, ops, tuple(public_outputs), "logical_ssa_projection", tuple(external_inputs))
 
 
 _INDEX_SLOT = 1

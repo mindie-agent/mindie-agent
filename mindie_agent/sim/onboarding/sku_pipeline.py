@@ -314,7 +314,7 @@ def _verify_scaffold_origin(sku: str, profile: ResolvedSkuProfile) -> _DocumentD
     case = parse_case(case_document)
     _, compiled = whitebox_runner.compile_onboarding_plan(case, StepRequest("decode", scope="body"), profile_override=profile)
     plan = compiled.physical_plan
-    ops = tuple(op for entry in compiled.executable for op in entry.ops if op.family == _SCAFFOLD_PROBE_FAMILY)
+    ops = tuple(op for _, rank_ops in compiled.logical_nodes for op in rank_ops if op.semantic_kind == _SCAFFOLD_PROBE_FAMILY)
     kernels = tuple(kernel for _, rank_kernels in plan.kernels_by_rank for kernel in rank_kernels)
     region, selected = whitebox_runner.select_physical_region(kernels, ops, region_id=f"{sku}:scaffold", hook_id="probe-soc")
     if len(selected) != 1:

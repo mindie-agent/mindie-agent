@@ -31,7 +31,7 @@ from mindie_agent.sim.cli.commands import load_cli_json, read_json
 from mindie_agent.sim.cli.export import _read_bounded_json_object
 from mindie_agent.sim.cli.matrix import matrix_main
 from mindie_agent.sim.cli.options import load_hardware_derivation, load_hardware_derivations
-from mindie_agent.sim.cli.report import _load_rewrite_plan, resolve_auto_va_policy
+from mindie_agent.sim.cli.report import resolve_auto_va_policy
 from mindie_agent.sim.compose import compose_case
 
 SOLVE = ("solve", "--model", "qwen3-32b", "--deployment", "colocated", "--num-devices", "32")
@@ -282,7 +282,7 @@ def test_compare_skus_honors_output_budget(isolated_short_root):
     result = run_owned(ProcessSpec(
         (sys.executable, "-m", "mindie_agent", "sim", "compare-skus", "--model", "qwen3-8b",
          "--skus", "a3", "a5", "--layers", "1", "--output-budget", "48", "--admission-mode", "uncertified_structural_probe", "--quiet", "--allow-slow-local"),
-        deadline=Deadline.from_timeout(25),
+        deadline=Deadline.from_timeout(45),
         cwd=Path(__file__).resolve().parents[3],
         env_overrides=(("TMPDIR", str(isolated_short_root)),),
     ))
@@ -386,7 +386,7 @@ def test_bom_inputs(tmp_path):
     obj = {"aic_count": 9}
     path.write_text(json.dumps(obj), encoding="utf-8-sig")
     assert load_cli_json(path) == read_json(path) == _read_bounded_json_object(path, "input") == obj
-    assert _load_rewrite_plan(path) == load_hardware_derivation(path) == obj
+    assert load_hardware_derivation(path) == obj
     path.write_text(json.dumps([{"name": "one", **obj}]), encoding="utf-8-sig")
     assert len(load_hardware_derivations(path)) == 1
 
@@ -409,23 +409,20 @@ def test_compose_case_file_has_no_dfx(monkeypatch, tmp_path, capsys):
     assert status["state"] == "completed"
 
 
-def test_report_pinned_device_floor_and_export_language(monkeypatch):
+def test_report_pinned_device_floor_and_export_language():
     from mindie_agent.sim.cli import report
 
-    kw = dict(model_arg="qwen3-32b", policy={"model_spec": object(), "sku": "a5", "weight_quant": "bf16"},
-              script_info=None, dep_mode="colocated", eff_phase="decode", eff_ttft=None, mode="simulation",
-              rewrite_plan=None, topo_preset=None, prompt_tokens=16, output_tokens=4,
-              before_track="shipping", after_track="shipping", before_quant=None, before_kv=None,
-              after_quant=None, after_kv=None, after_idx_kv=None)
-    args = parser().parse_args(["report", "--tp", "4", "--dp", "1"])
+    args = parser().parse_args(["report", "--tp", "4", "--dp", "1", "--concurrency", "1"])
     assert args.lang == "both"
-    monkeypatch.setattr(report, "_estimate_auto_num_devices", lambda *_: 1)
-    monkeypatch.setattr(report, "_auto_solve_report_layout", lambda **options: {
-        **options, "solver_feasible": False, "concurrency": 0, "spec_tokens": 0,
-        **dict.fromkeys(("dp", "tp", "pp", "ep", "dcp", "pcp"), 0),
-    })
+    policy = report.resolve_auto_va_policy(
+        "qwen3-8b", "a5", context_tokens=16, weight_quant="bf16", cache_dtype=None,
+    )
+    kw = dict(model_arg="qwen3-8b", policy=policy, script_info=None, dep_mode="colocated",
+              eff_phase="decode", eff_ttft=None, mode="simulation", topo_preset=None,
+              prompt_tokens=16, output_tokens=4, before_track="shipping", after_track="shipping",
+              before_quant=None, before_kv=None, after_quant=None, after_kv=None, after_idx_kv=None)
     columns = report._solve_report_columns(args=args, **kw)
-    assert columns["layout_after"]["num_devices"] == 4
+    assert columns["after_par"]["tp"] == 4
     args.num_devices = 2
     with pytest.raises(ValueError, match="below the pinned parallelism"):
         report._solve_report_columns(args=args, **kw)

@@ -39,7 +39,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 
-from mindie_agent.sim.catalog.config import _int, _required_int, entry_value
 from mindie_agent.sim.catalog.draft_weights import (
     draft_terms,
     draft_weight_summary,
@@ -91,7 +90,6 @@ from mindie_agent.sim.ir.linear_sharding import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import JsonNull
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec, VisionSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -226,19 +224,15 @@ def layer_weight_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
 def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
     by_index: set[str] = set()
     by_native: set[str] = set()
-    for name in ("prepared_mx32_matrix", "mla_head_padding",
-                 "kda_input_projection", "causal_conv_update",
-                 "layer_quant_overrides"):
-        block = entry_value(model.metadata, name).value_or(JsonNull.NULL)
-        if isinstance(block, Mapping):
-            layers = block.get("layers")
-            if isinstance(layers, Mapping):
-                by_index.update(str(k) for k in layers)
-            elif name == "layer_quant_overrides":
-                by_index.update(str(k) for k in block if k != "native_layers")
-            native_layers = block.get("native_layers")
-            if isinstance(native_layers, Mapping):
-                by_native.update(str(k) for k in native_layers)
+    hints = model.lowering_hints
+    for hint_slot in (hints.prepared_mx32_matrix, hints.kda_input_projection, hints.causal_conv_update):
+        if hint_slot.present:
+            by_index.update(str(entry.layer_index) for entry in hint_slot.value.layers)
+            by_native.update(str(entry.layer_index) for entry in hint_slot.value.native_layers)
+    if model.cache_policy.mla_head_padding.present:
+        by_index.update(str(entry.layer_index) for entry in model.cache_policy.mla_head_padding.value.layers)
+    by_index.update(str(entry.layer_index) for entry in hints.layer_quant_overrides)
+    by_native.update(str(entry.layer_index) for entry in hints.native_layer_quant_overrides)
     quant = model.quant.value if model.quant.present else None
     if quant is not None and quant.layer_quant_overrides:
         q_block = quant.layer_quant_overrides_dict()
@@ -254,7 +248,7 @@ def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
 
 
 def _iter_model_layer_terms(model: ModelSpec) -> Iterator[tuple[int, list[WeightTerm] | tuple[WeightTerm, ...]]]:
-    if entry_value(model.metadata, "dit_config").present:
+    if model.lowering_hints.dit_config.present:
         for plan in model.layer_plans:
             yield plan.index, layer_weight_terms(plan, model)
         return
@@ -323,10 +317,8 @@ def _vision_tp(
     runtime: Slot[Software] = EMPTY_SLOT,
 ) -> int:
     """Resolve effective vision encoder TP width matching ``catalog/media.py``."""
-    if runtime is not None:
-        fields = runtime.value.metadata if runtime.present else ()
-        if str(entry_value(fields, "mm_encoder_tp_mode").value_or("") or "").strip().lower() == "data":
-            return 1
+    if runtime.present and runtime.value.sharding_overrides.mm_encoder_tp_mode == "data":
+        return 1
     if not parallel.present:
         return 1
     tp = max(1, (parallel.value.tp if parallel.present else 1))
@@ -433,8 +425,7 @@ def vision_weight_terms(
     if not include_vision.present and (model.auxiliary.present and not model.auxiliary.value.include_vision_weights):
         return []
     if not parallel.present:
-        fields = runtime.value.metadata if runtime.present else ()
-        data_parallel = str(entry_value(fields, "mm_encoder_tp_mode").value_or("") or "").strip().lower() == "data"
+        data_parallel = runtime.present and runtime.value.sharding_overrides.mm_encoder_tp_mode == "data"
         attn_sharded = mlp_sharded = aligner_sharded = merger_sharded = not data_parallel
     else:
         v_tp = _vision_tp(vision, parallel, runtime)
@@ -503,12 +494,12 @@ def _output_res_quant(model: ModelSpec) -> QuantSpec:
 
 def _ngram_embedding_terms(model: ModelSpec) -> list[WeightTerm]:
     """LongCat-Flash-Lite packed N-gram embedding tables and replicated post-projection."""
-    cfg = entry_value(model.metadata, "ngram_embedding").value_or(JsonNull.NULL)
-    if not isinstance(cfg, dict):
+    cfg = model.lowering_hints.ngram_embedding
+    if not cfg.present:
         return []
-    ratio = _int(cfg, "ngram_vocab_size_ratio")
-    neighbors = _int(cfg, "emb_neighbor_num")
-    splits = _int(cfg, "emb_split_num")
+    ratio = cfg.value.ngram_vocab_size_ratio
+    neighbors = cfg.value.emb_neighbor_num
+    splits = cfg.value.emb_split_num
     if ratio <= 0 or neighbors <= 1 or splits <= 0:
         return []
     num_tables = splits * (neighbors - 1)
@@ -522,7 +513,7 @@ def _ngram_embedding_terms(model: ModelSpec) -> list[WeightTerm]:
 
 
 def body_head_terms(model: ModelSpec) -> list[WeightTerm]:
-    if entry_value(model.metadata, "dit_config").present:
+    if model.lowering_hints.dit_config.present:
         return list(dit_output_terms(model))
     h = model.hidden_size
     lowrank_hc = any(plan.hc_lowrank > 0 for plan in model.layer_plans)
@@ -725,7 +716,7 @@ def stage_weight_terms(
             )
         stage_of = _partition_stage_of(partition)
     stages: list[list[WeightTerm]] = [[] for _ in range(pp)]
-    dit_config = entry_value(model.metadata, "dit_config").value_or(JsonNull.NULL)
+    dit = model.lowering_hints.dit_config
     for layer_idx, layer_terms in _iter_model_layer_terms(model):
         terms: Sequence[WeightTerm] = layer_terms
         slots = slot_plans.value_or({}).get(layer_idx)
@@ -734,7 +725,7 @@ def stage_weight_terms(
             terms = routed_expert_weight_terms(
                 layer_terms, slots, ep_rank=ep_rank.value_or(0))
         plan = model.layer_plans[layer_idx]
-        if isinstance(dit_config, dict) and layer_idx < _required_int(dit_config, "double_stream_layers"):
+        if dit.present and layer_idx < dit.value.double_stream_layers:
             image, text = terms[:len(terms) // 2], terms[len(terms) // 2:]
             stages[stage_of(layer_idx)].extend(
                 replace(term, parameter_instance=f"l{layer_idx}.{stream}", parameter_block=stream)
@@ -748,7 +739,7 @@ def stage_weight_terms(
     for term in body_head_terms(model):
         stages[0 if term.name in _STAGE0_BODY_HEAD_TERMS else pp - 1].append(term)
     if (pp > 1 and model.tie_word_embeddings and not model.is_standalone_draft
-            and not entry_value(model.metadata, "dit_config").present):
+            and not dit.present):
         stages[pp - 1].append(
             replace(_t("lm_head", model.vocab_size, model.hidden_size, "lm_head", "out_tp"),
                     placement_role="logits")

@@ -93,7 +93,11 @@ def project_native_call_receipt(
         "execution_core": _CORE_TYPES.get(receipt.core_type) if receipt is not None else None,
         "physical": {
             "basis": "evaluated_kernel_receipt" if receipt is not None else "physical_kernel_plan",
-            "declared_work": _render_canonical_json(canonical_json_value(op.declared_work)),
+            "issued_work": (
+                _render_canonical_json(canonical_json_value(receipt.issued_work.value))
+                if receipt is not None and receipt.issued_work.present
+                else None
+            ),
             "evaluation": _render_canonical_json(canonical_json_value(receipt)),
         },
     }

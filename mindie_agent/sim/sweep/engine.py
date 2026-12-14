@@ -51,9 +51,7 @@ from mindie_agent.sim.prediction.runtime.engine import (
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
-    JsonNull,
     JsonObject,
     JsonTree,
     PlainJsonValue,
@@ -392,7 +390,7 @@ def validate_candidate_statically(
         raise ModelingError(
             f"parallel_world_size_mismatch:{cand_p.world_size}!={cand_devices}")
     model = parsed.model
-    mla_replicate = bool(declared_field(model.metadata, "mla_replicate").value_or(False))
+    mla_replicate = bool(model.cache_policy.mla_replicate)
     _local_head_validation(model, cand_p, mla_replicate)
     validate_parallel(cand_p, model, layer_partition=Slot.of(part) if part else EMPTY_SLOT)
     cand_machine.validate_placement(cand_p)
@@ -400,13 +398,12 @@ def validate_candidate_statically(
     if cand_p.linear_sharding.placements:
         validate_local_projection_tp(cand_case)
     runtime = cand_case.runtime
-    offload = declared_field(runtime.metadata, "offload").value_or(JsonNull.NULL)
+    exec_ov = runtime.execution_overrides
+    offload_spec = exec_ov.offload.value if exec_ov.offload.present else None
     has_weight_offload = (
-        isinstance(offload, dict) and any(
-            _sweep_number(offload.get(key) or 0.0) > 0.0
-            for key in ("expert_ddr_ratio", "weight_ddr_ratio")
-        )
-    ) or bool(declared_field(runtime.metadata, "offload_policy").value_or(False))
+        offload_spec is not None
+        and (offload_spec.expert_ddr_ratio > 0.0 or offload_spec.weight_ddr_ratio > 0.0)
+    ) or exec_ov.offload_policy.present
     include_draft = model.auxiliary.present
     if not has_weight_offload:
         weights = stage_weight_bytes(
@@ -414,9 +411,7 @@ def validate_candidate_statically(
             include_draft=include_draft,
             include_engram_tables=Slot.of(not runtime.engram_cpu_offload),
             layer_partition=Slot.of(part) if part else EMPTY_SLOT,
-            enable_shared_expert_dp=bool(declared_field(
-                runtime.metadata, "enable_shared_expert_dp",
-            ).value_or(False)),
+            enable_shared_expert_dp=runtime.sharding_overrides.enable_shared_expert_dp,
         )
         if weights:
             util = float(runtime.gpu_memory_utilization)

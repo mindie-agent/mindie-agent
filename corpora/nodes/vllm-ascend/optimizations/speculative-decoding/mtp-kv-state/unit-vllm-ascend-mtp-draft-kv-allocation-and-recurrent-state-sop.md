@@ -18,6 +18,11 @@ inherits_from:
 - unit-vllm-ascend-npu-runtime-and-graph-invariants
 provenance:
   evidence_refs:
+  - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/speculative.py#L1084-L1107
+  - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/speculative.py#L1393-L1400
+  - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/speculative.py#L1633-L1674
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py#L155-L164
+  - https://github.com/vllm-project/vllm-ascend/blob/d201b447391d10277bcf8427acd88d3019cb5b4e/vllm_ascend/ops/rotary_embedding.py#L220-L237
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/optimizations/experience/rules/mtp_cache_and_microbatch_prefill_bookkeeping.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/optimizations/experience/rules/mtp_draft_cache_state_correctness.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/runtime/mtp_speculative_decode_graph_mode_prereqs.md
@@ -26,7 +31,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/optimizations/experience/rules/mtp_cache_and_microbatch_prefill_bookkeeping.md
   source_type: cannbot_optimization_rule_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: MTP speculative decoding KV-cache layer accounting, recurrent state rollback,
@@ -46,12 +51,26 @@ triggers:
   - num_nextn_predict_layers
   - next_n
   - speculative_config
+  - draft_model_config
+  - RoPE position range
 ---
 # MTP speculative decoding KV-cache layer accounting, recurrent state rollback, and graph-mode isolation in vLLM-Ascend
 
 ## Applicability and symptom scope
 
 Use this SOP when enabling Multi-Token Prediction (MTP) or Eagle speculative decoding in `vllm-ascend`, particularly with multi-step draft chains (`next_n > 1`), chunked/micro-batch prefill, hybrid recurrent-attention architectures, or NPU graph mode.
+
+## Check each model's effective configuration
+
+For vLLM 0.32.0, record the method, target and draft model types, resolved HF settings and runtime limits. With an independent draft ModelConfig, callable HF overrides compose with the draft transform. Dictionary overrides belong to the target. The position-limit adjustment for Eagle/Eagle3 is method-specific. Check each installed implementation before assuming either inheritance or a shared position table.
+
+Inspect the configuration consumed by each model. On Ascend V2 at `d201b447`, the target-dependent autoregressive path selects the draft model configuration after validation. Check three quantities independently.
+
+- The scheduler bounds sequence length. The draft limit normally follows the smaller of the two resolved lengths, subject to an explicit speculative limit.
+- The rotary lookup indexes an initialized table by absolute position. Check its range and frequency parameters for each layer type.
+- Batch scratch space holds the current token rows. A short decode batch can reference a high position.
+
+Compare a short sequence and one near the intended limit, with and without speculation. Verify outputs and state reuse. Preserve each architecture's configured scaling and frequency behavior.
 
 ## Procedure
 

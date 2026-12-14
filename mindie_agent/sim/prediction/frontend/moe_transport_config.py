@@ -14,15 +14,23 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
-from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.op_contracts import OpQuantContract
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpTokenWorkContract
+from mindie_agent.sim.ir.bindings import NodeId, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import OpFamilyId
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, OpQuantContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpTokenWorkContract,
+)
 from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.prediction.fusion_regions import node_primary_dtype
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 
@@ -30,7 +38,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Case, Software
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
-    from mindie_agent.sim.schema.operators import OpSpec
 
 
 _ExchangeConfigPairs = tuple[tuple[str, str | int | float | dict[str, int]], ...]
@@ -106,8 +113,6 @@ _KIND = "separate_quantized_payload"
 _MX_SCALE_GROUP_SIZE = 32
 _MX_SCALE_PACK = 2
 _PER_TOKEN_SCALE_DTYPE = "fp32"
-_QUANT_OPS_PER_ELEMENT = 4
-_QUANT_SCALE_OPS_PER_GROUP = 3
 _NO_EP_OVERLAP = 0.0
 _CEIL_EPS = 1e-12
 
@@ -128,8 +133,6 @@ def scale_tensor_geometry(
     if groups > 1:
         return (int(rows), groups), groups
     return (int(rows),), 1
-_EXPERT_ID_DTYPE = "int32"
-_EXPERT_ID_BYTES = dtype_bytes(_EXPERT_ID_DTYPE)
 _MXFP8 = frozenset({"mxfp8", "mx_fp8", "mxfp8_e4m3"})
 _FP8 = frozenset({"fp8", "fp8_e4m3", "fp8_e5m2"})
 # Packed FP4 payloads.  ``dtype_bytes('mxfp4')`` already folds the one E8M0
@@ -219,8 +222,27 @@ def _mode(raw: Mapping[str, JsonValue]) -> str:
     return mode
 
 
-def _ranks_per_node(raw: Mapping[str, JsonValue], fields: Mapping[str, JsonValue]) -> int:
-    value = raw.get("ranks_per_node", fields.get("ep_ranks_per_node", 0))
+def _transport_sharding_overrides(runtime: Software | None) -> dict[str, JsonValue]:
+    """Project typed MoE transport overrides from ``Software.sharding_overrides``."""
+    if runtime is None:
+        return {}
+    sharding = runtime.sharding_overrides
+    overrides: dict[str, JsonValue] = {}
+    if sharding.eplb_peak_to_avg.present:
+        overrides["eplb_peak_to_avg"] = sharding.eplb_peak_to_avg.value
+    if sharding.ep_overlap_ratio.present:
+        overrides["ep_overlap_ratio"] = sharding.ep_overlap_ratio.value
+    if sharding.moe_dispatch_quantization:
+        overrides["moe_dispatch_quantization"] = sharding.moe_dispatch_quantization
+    return overrides
+
+
+def _ranks_per_node(raw: Mapping[str, JsonValue], runtime_ranks_per_node: int) -> int:
+    if "ranks_per_node" not in raw:
+        if runtime_ranks_per_node < 0:
+            raise ModelingError("moe_transport_ranks_per_node_invalid")
+        return runtime_ranks_per_node
+    value = raw["ranks_per_node"]
     if value in (None, 0, "0"):
         return 0
     try:
@@ -319,7 +341,9 @@ class Transport:
         }
 
 
-def _parse(raw: JsonValue, fields: Mapping[str, JsonValue], layer_scope: str) -> Transport | None:
+def _parse(
+    raw: JsonValue, fields: Mapping[str, JsonValue], layer_scope: str, *, runtime_ranks_per_node: int = 0,
+) -> Transport | None:
     """Return a validated transport or ``None`` for options-only declarations."""
     if not isinstance(raw, Mapping):
         raise ModelingError("moe_transport_requires_mapping")
@@ -331,7 +355,7 @@ def _parse(raw: JsonValue, fields: Mapping[str, JsonValue], layer_scope: str) ->
         return None
     _mode(raw)
     _overlap_ratio(raw, fields)
-    _ranks_per_node(raw, fields)
+    _ranks_per_node(raw, runtime_ranks_per_node)
     _eplb_ratio(raw, fields)
     representation = set(raw) & (set(_CONFIG) | {"dispatch_dtype", "scale_group", "scale_Group"})
     if not representation:
@@ -416,7 +440,7 @@ def _parse(raw: JsonValue, fields: Mapping[str, JsonValue], layer_scope: str) ->
         eplb_peak_to_avg=_eplb_ratio(raw, fields),
         ep_transport_mode=_mode(raw) == "ep_alltoall",
         ep_overlap_ratio=_overlap_ratio(raw, fields),
-        ranks_per_node=_ranks_per_node(raw, fields),
+        ranks_per_node=_ranks_per_node(raw, runtime_ranks_per_node),
     )
 
 
@@ -527,23 +551,41 @@ def allgather_input_quantization(model: ModelSpec, plan: LayerPlan) -> AllGather
     dispatch = default_dispatch_spec(model, plan=plan, width=model.hidden_size)
     if not dispatch["quantized"] or not dispatch["scale_dtype"] or not dispatch["scale_group"]:
         return None
+    # ModelSlim FP8 block quantization belongs to apply_gmm1 after routing.
+    # EP prepare gathers quantized FP8 only with MX (group-32 E8M0) scales.
+    if dispatch["dispatch_dtype"] in _FP8:
+        return None
     return AllGatherQuantization(
         dispatch["payload_dtype"], dispatch["scale_dtype"], dispatch["scale_group"], dispatch.get("scale_pack", 1),
     )
 
 
-def default_exchange_contract(
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise"
+            | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
+def default_exchange_contract_logical(
     model: ModelSpec, runtime: Software | None, plan: LayerPlan, transport: Transport | None,
     latent: int, *, ep: int = 1, prefix: str = "", stage: int = 0,
-    requests: tuple[str, ...] = (), pack: OpSpec | None = None, tokens: float = 0,
+    requests: tuple[str, ...] = (), pack: LogicalOpNode | None = None, tokens: float = 0,
     partitions: int = 1, mode: str = "decode",
-) -> tuple[float, float, _ExchangeConfigPairs, _ExchangeConfigPairs, OpSpec | None]:
-    """Resolve row widths and format declarations for the feedforward caller."""
+) -> tuple[float, float, _ExchangeConfigPairs, _ExchangeConfigPairs, LogicalOpNode | None]:
+    """Resolve row widths, format declarations, and pure SSA pack-quantize node."""
     default_row = float(latent * dtype_bytes(model.activation_dtype))
     follow = (
-        transport is None and ep > 1
-        and {key: value for key, value in (runtime.metadata if runtime is not None else ())}.get("moe_dispatch_quantization")
-        == "routed_expert"
+        transport is None and ep > 1 and runtime is not None
+        and runtime.sharding_overrides.moe_dispatch_quantization == "routed_expert"
     )
     if not follow:
         return default_row, default_row, (), (), None
@@ -552,42 +594,60 @@ def default_exchange_contract(
     if not spec["quantized"]:
         return d_row, c_row, (), (), None
     row_fmt: _ExchangeConfigPairs = (("peer_traffic_row_format", {"forward_bytes": int(round(d_row)), "reverse_bytes": int(round(c_row))}),)
+    raw_scale_pack = spec.get("scale_pack")
+    raw_pack = 1 if raw_scale_pack is None else raw_scale_pack
     d_meta: _ExchangeConfigPairs = (
         ("dispatch_dtype", spec["dispatch_dtype"]), ("payload_dtype", spec["payload_dtype"]),
         ("scale_dtype", spec["scale_dtype"]), ("scale_group", spec["scale_group"]),
-        ("scale_pack", spec.get("scale_pack", 1)),
+        ("scale_pack", raw_pack),
         ("row_bytes", d_row),
     ) + row_fmt
     c_meta: _ExchangeConfigPairs = (
         ("dispatch_dtype", spec["dispatch_dtype"]), ("combine_dtype", spec["combine_dtype"]),
         ("payload_dtype", spec["combine_dtype"]), ("row_bytes", c_row),
     ) + row_fmt
-    pack_quant = None
+    pack_quant: LogicalOpNode | None = None
     if pack is not None and tokens > 0:
         rows = transport_source_rows(tokens, plan.top_k, partitions)
         rows_int = ceil_rows(rows)
         group = spec["scale_group"] or latent
-        groups = max(1, math.ceil(latent / group))
-        scale_pack = int(spec.get("scale_pack", 1) or 1)
+        scale_pack = int(raw_pack or 1)
         scale_bytes = rows * spec["scale_bytes_per_row"]
-        scale_shape, _ = scale_tensor_geometry(
-            rows_int, latent, group=group, pack=scale_pack)
-        pack_quant = vector_op(
-            op_id=prefix + ".pack.quantize", deps=(pack.op_id,), stage=stage,
-            layer=plan.index, requests=requests, elements=rows_int * latent,
-            ops_per_element=0,
-            vector_ops_override=Slot.of(_QUANT_OPS_PER_ELEMENT * rows * latent + 2 * rows * groups),
-            dtype=pack.dtype, family="quantize", phase=mode, recipe="dynamic_quantize",
-            shape=Slot.of((rows_int, latent)),
-            read_bytes_override=Slot.of(rows * latent * dtype_bytes(pack.dtype)),
-            write_bytes_override=Slot.of(rows * d_row), returns=("activation_scales",),
-            quant_contract=OpQuantContract(
-                input_format=Slot.of(op_enums.parse_numeric_format(pack.dtype)), output_format=Slot.of(op_enums.parse_numeric_format(spec["payload_dtype"])),
-                activation_group_size=Slot.of(group), activation_scale_format=Slot.of(op_enums.parse_scale_format(spec["scale_dtype"])),
-                activation_scale_shape=Slot.of(scale_shape), activation_scale_bytes=Slot.of(scale_bytes),
+        scale_shape, _ = scale_tensor_geometry(rows_int, latent, group=group, pack=scale_pack)
+        pack_dt = node_primary_dtype(pack)
+        payload_dt = parse_dtype_code(spec["payload_dtype"])
+        scale_dt = parse_dtype_code(spec["scale_dtype"])
+        builder = LogicalGraphBuilder(
+            layer_idx=plan.index, role=_ssa_role(mode), stage=stage, requests=requests,
+        )
+        src = builder.input("x", (rows_int, latent), pack_dt, producer=NodeId(pack.op_id))
+        if scale_pack > 1 or spec["scale_dtype"] in {"fp8_e8m0", "e8m0"}:
+            builder.dynamic_mx_quant(
+                src, dtype=payload_dt, scale_dtype=scale_dt, group=group, pack=scale_pack,
+                name=prefix + ".pack.quantize",
+            )
+        else:
+            builder.dynamic_quant(
+                src, dtype=payload_dt, scale_dtype=scale_dt, group=group, pack=scale_pack,
+                name=prefix + ".pack.quantize",
+            )
+        (emitted,) = builder.emit_logical_nodes(stage=stage, requests=requests)
+        pack_quant = replace(
+            emitted,
+            ports=EMPTY_OP_PORT_CONTRACT,
+            quant=OpQuantContract(
+                input_format=Slot.of(op_enums.parse_numeric_format(pack_dt.value)),
+                output_format=Slot.of(op_enums.parse_numeric_format(spec["payload_dtype"])),
+                activation_group_size=Slot.of(group),
+                activation_scale_format=Slot.of(op_enums.parse_scale_format(spec["scale_dtype"])),
+                activation_scale_shape=Slot.of(scale_shape),
+                activation_scale_bytes=Slot.of(scale_bytes),
                 quantization_scope=Slot.of("moe_dispatch_expert_input"),
             ),
-            execution=OpExecutionContract(token_work=OpTokenWorkContract(source_rows=Slot.of(rows))),
+            execution=OpExecutionContract(
+                lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId("quantize"))),
+                token_work=OpTokenWorkContract(source_rows=Slot.of(rows)),
+            ),
         )
     return d_row, c_row, d_meta, c_meta, pack_quant
 
@@ -598,8 +658,9 @@ def select(runtime: Software | None, *, layer_scope: str = "body") -> Transport 
     raw = kernels.get(_SELECTOR)
     if raw is None:
         return None
-    fields = {key: value for key, value in (runtime.metadata if runtime is not None else ())}
-    return _parse(raw, fields, layer_scope)
+    fields = _transport_sharding_overrides(runtime)
+    rpn = runtime.sharding_overrides.ep_ranks_per_node if runtime is not None else 0
+    return _parse(raw, fields, layer_scope, runtime_ranks_per_node=rpn)
 
 
 def _transport_format(case: Case | Mapping[str, JsonValue], layer: LayerPlan, width: int) -> _TransportFormat:
@@ -620,15 +681,14 @@ def _transport_format(case: Case | Mapping[str, JsonValue], layer: LayerPlan, wi
         return selected.format(width, layer_index=layer.index)
     raw_config = runtime.kernels.get(_SELECTOR) if runtime is not None else None
     raw = raw_config if isinstance(raw_config, Mapping) else {}
-    fields = {key: value for key, value in (runtime.metadata if runtime is not None else ())}
+    fields = _transport_sharding_overrides(runtime)
     in_scope = _scopes(raw, layer_scope) if raw else True
-    ep_transport_mode = (
-        (_mode(raw) == "ep_alltoall" or bool(fields.get("enable_ep_alltoall", False)))
-        if in_scope else False
-    )
+    ep_alltoall = runtime.sharding_overrides.enable_ep_alltoall if runtime is not None else False
+    rpn = runtime.sharding_overrides.ep_ranks_per_node if runtime is not None else 0
+    ep_transport_mode = (_mode(raw) == "ep_alltoall" or ep_alltoall) if in_scope else False
     eplb = _eplb_ratio(raw, fields) if in_scope else 1.0
     overlap = _overlap_ratio(raw, fields) if in_scope else 0.0
-    ranks = _ranks_per_node(raw, fields) if in_scope else 0
+    ranks = _ranks_per_node(raw, rpn) if in_scope else 0
     ep = runtime.parallel.ep if runtime is not None else 1
     if fields.get("moe_dispatch_quantization") == "routed_expert" and ep > 1:
         spec = default_dispatch_spec(parsed.model, plan=layer, width=width)

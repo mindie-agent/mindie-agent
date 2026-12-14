@@ -337,6 +337,7 @@ def _observations_for_rank(
     limitations: list[dict],
     query_timings: list[dict],
     schema_rows: list[dict],
+    skip_db_pmu: bool = False,
     capture_structure: StructureScan | None = None,
     markers: Sequence[StepMarker] = (),
     comm_facts: Any = None,
@@ -388,6 +389,11 @@ def _observations_for_rank(
             optional_missing=db_schema.optional_missing,
         )
         db_source = DbSource(db_schema)
+        if skip_db_pmu:
+            _add(
+                limitations, "db_pmu_skipped", rank_id,
+                "TASK_PMU_INFO skipped by request. This rank cannot support PMU-based conclusions.",
+            )
         if full_range:
             span = db_source.capture_range_ns(timeout_s=query_timeout_s)
             if span is None or span[1] <= span[0]:
@@ -399,7 +405,8 @@ def _observations_for_rank(
         observations: list[Observation] = []
         for window in query_windows:
             events, stats = db_source.iter_window(
-                window if full_range else _hccl_fetch_window(window), max_rows=max_rows, timeout_s=query_timeout_s
+                window if full_range else _hccl_fetch_window(window), max_rows=max_rows,
+                timeout_s=query_timeout_s, include_pmu=not skip_db_pmu,
             )
             for event in events:
                 event.rank_id = rank_id
@@ -414,13 +421,16 @@ def _observations_for_rank(
                 events.sort(key=lambda event: (event.start_ns, event.end_ns, event.table, event.task_id))
             stats.rows_selected = len(events)
             classify_events(events)
-            detector = make_detector(window)
-            for index, event in enumerate(events):
-                if not event.is_hccl_aicpu_shadow and event.complete_in(window.start_ns, window.end_ns) and event.duration_ns:
-                    detector.add(structure_event(
-                        event, index,
-                        block="FFN" if event.in_ffn_pattern else model_block(event.block),
-                    ))
+            scan = capture_structure
+            if scan is None:
+                detector = make_detector(window)
+                for index, event in enumerate(events):
+                    if not event.is_hccl_aicpu_shadow and event.complete_in(window.start_ns, window.end_ns) and event.duration_ns:
+                        detector.add(structure_event(
+                            event, index,
+                            block="FFN" if event.in_ffn_pattern else model_block(event.block),
+                        ))
+                scan = StructureScan(detector.finish(), detector.layer_timings)
             window_accounting = account_window(events, window, request_wall_ns=request_wall_ns)
             stats.rank_id = rank_id
             stats.window_label = window.label or str(window.step)
@@ -433,7 +443,7 @@ def _observations_for_rank(
                     events=events,
                     source=source,
                     stats=stats,
-                    structure=StructureScan(detector.finish(), detector.layer_timings),
+                    structure=scan,
                 )
             )
             query_timings.append(
@@ -1071,10 +1081,12 @@ def analyze_profile(
     windows: Iterable[Window] | None = None,
     full_range: bool = False,
     auto_step: bool | None = None,
+    decode_requests: str | Path | None = None,
     jobs: int | None = None,
     source: str = "auto",
     top_n: int = 8,
     hash_sources: bool = False,
+    skip_db_pmu: bool = False,
     max_rows: int = 1_000_000,
     query_timeout_s: float = 20.0,
     csv_timeout_s: float = 30.0,
@@ -1111,6 +1123,8 @@ def analyze_profile(
 
     ``windows`` must carry explicit nanosecond bounds.  Use
     ``segment.parse_step_windows`` / ``parse_windows`` for CLI-style parsing.
+    ``decode_requests`` points to a directory of same-host streaming request
+    and clock records and selects complete single-rank primary-to-primary intervals.
     In a replica-scoped capture, ``ranks`` accepts exact discovered IDs or
     decimal rank indices. ``dp`` and ``tp`` override the corresponding scene
     metadata fields when supplied.
@@ -1164,12 +1178,15 @@ def analyze_profile(
         parallel_map,
         read_capture_markers,
         resolve_auto_step_windows,
+        resolve_decode_windows,
     )
 
     root_path = Path(root).expanduser()
     if not root_path.exists():
         raise ProfilerUsageError(f"profiling root not found: {root_path}")
     selected_windows = _normalize_windows(windows)
+    if decode_requests is not None and (selected_windows or windows_by_rank or full_range or auto_step):
+        raise ProfilerUsageError("--decode-requests supplies its own windows. Omit other window selectors.")
     if ranks is not None:
         ranks = tuple(ranks)
     default_auto_step = auto_step is None
@@ -1188,7 +1205,7 @@ def analyze_profile(
 
         if not any(find_unparsed_raw_trace_dirs(normalized_root).values()):
             raise
-        if not selected_windows and not full_range and not auto_step:
+        if not selected_windows and not full_range and not auto_step and decode_requests is None:
             raise ProfilerUsageError(format_missing_window_error(root, ranks)) from None
         export_started = time.perf_counter()
         offline_exported_dirs = export_raw_trace_dirs(
@@ -1199,6 +1216,16 @@ def analyze_profile(
     sources = resolve_ranks(discovered, ranks)
     if not sources:
         raise ProfilerUsageError("no ranks selected")
+    if skip_db_pmu and not any(item.kind == "db" for item in sources):
+        raise ProfilerUsageError("--skip-db-pmu requires a selected DB source")
+    decode = None
+    if decode_requests is not None:
+        decode = resolve_decode_windows(
+            Path(decode_requests).expanduser(), sources, timeout_s=query_timeout_s,
+            csv_timeout_s=csv_timeout_s, max_rows=max_rows,
+        )
+        selected_windows = list(decode.windows)
+        auto_step = False
     aggregate_only = all(item.kind == "aggregate" for item in sources)
     if aggregate_only:
         if selected_windows or windows_by_rank:
@@ -1320,6 +1347,7 @@ def analyze_profile(
             rank_windows,
             full_range=full_range,
             hash_sources=hash_sources,
+            skip_db_pmu=skip_db_pmu,
             max_rows=max_rows,
             query_timeout_s=max(0.1, query_timeout_s),
             csv_timeout_s=max(0.1, csv_timeout_s),
@@ -1573,7 +1601,14 @@ def analyze_profile(
             host_events=host_events,
         )
         report["enrichment"]["deployment_source"] = dict(source_identity)
-    if full_range:
+    if decode is not None:
+        from .decode import attach_decode_evidence
+
+        if simulated:
+            raise ProfilerUsageError("Cannot align streaming requests to a simulated clock")
+        attach_decode_evidence(report, observations, decode)
+        report["comparison_window_basis"] = "request_overlap"
+    elif full_range:
         report["comparison_window_basis"] = "whole_capture"
     elif not auto_step:
         report["comparison_window_basis"] = "explicit_steps"
@@ -1606,7 +1641,7 @@ def analyze_profile(
     report["aggregate_only"] = aggregate_only
     reasons = [item for item in report["limitations"] if item.get("code") in {
         "empty_source", "empty_window", "collective_readiness_failed", "capture_records_dropped", "host_events_query_timeout", "host_events_query_failed",
-        "partial_window_coverage", "unresolved_string_ids", "auto_step_unscoped_full_range",
+        "partial_window_coverage", "unresolved_string_ids", "auto_step_unscoped_full_range", "no_complete_layer",
         "aggregate_comm_normalization_incomplete",
     }]
     report["degraded"] = bool(reasons)

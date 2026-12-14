@@ -26,10 +26,10 @@ from ...contracts.ir import (
     Group,
     MeasurementProvenance,
     OpMeasurement,
-    OpSpec,
     Presence,
     RaggedGeometry,
     RealizedBinding,
+    SubgraphOpNode,
     TensorSlot,
     TimedLeaf,
 )
@@ -77,7 +77,7 @@ def _canonical_aliases(slots: tuple[TensorSlot, ...]) -> tuple[TensorSlot, ...]:
     )) if slot.tensors is not None else slot for slot in slots)
 
 
-def _validate_descriptor(op: OpSpec, observed: ObservedDescriptor) -> None:
+def _validate_descriptor(op: SubgraphOpNode, observed: ObservedDescriptor) -> None:
     require_silicon(observed.simulated)
     if any(slot.presence in (Presence.MISSING, Presence.INVALID) for slot in observed.slots):
         raise ProfilerUsageError(f"bench_unobserved_abi_slot: {op.op_id}")
@@ -87,7 +87,7 @@ def _validate_descriptor(op: OpSpec, observed: ObservedDescriptor) -> None:
         raise ProfilerUsageError(f"bench_realized_attribute_mismatch: {op.op_id}")
 
 
-def prequalify(op: OpSpec, prepared: PreparedOp, environment: MeasurementProvenance) -> ObservedDescriptor:
+def prequalify(op: SubgraphOpNode, prepared: PreparedOp, environment: MeasurementProvenance) -> ObservedDescriptor:
     observed = prepared.describe_allocated()
     _validate_descriptor(op, observed)
     owners = {tensor.storage_id: tensor.storage_bytes for slot in observed.slots for tensor in slot.tensors or ()}
@@ -97,13 +97,13 @@ def prequalify(op: OpSpec, prepared: PreparedOp, environment: MeasurementProvena
     return observed
 
 
-def observe_dispatch(op: OpSpec, prepared: PreparedOp, scope: LaunchScope) -> DispatchProof:
+def observe_dispatch(op: SubgraphOpNode, prepared: PreparedOp, scope: LaunchScope) -> DispatchProof:
     proof = scope.trace_and_synchronize(prepared.launch)
     _validate_dispatch(op, proof)
     return proof
 
 
-def _validate_dispatch(op: OpSpec, proof: DispatchProof) -> None:
+def _validate_dispatch(op: SubgraphOpNode, proof: DispatchProof) -> None:
     binding = op.binding
     if binding is None or not proof.trace_id or not proof.numerics_passed:
         raise ProfilerUsageError(f"bench_unverified_dispatch: {op.op_id}")
@@ -118,7 +118,7 @@ def _validate_dispatch(op: OpSpec, proof: DispatchProof) -> None:
 
 
 def qualify_binding(
-    op: OpSpec, descriptor: ObservedDescriptor, dispatch: DispatchProof, group: Group | None,
+    op: SubgraphOpNode, descriptor: ObservedDescriptor, dispatch: DispatchProof, group: Group | None,
 ) -> RealizedBinding:
     _validate_descriptor(op, descriptor)
     _validate_dispatch(op, dispatch)

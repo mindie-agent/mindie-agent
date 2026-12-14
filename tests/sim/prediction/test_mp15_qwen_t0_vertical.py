@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -23,14 +24,15 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.catalog.checkpoint_reader import read_modelslim_description_file
 from mindie_agent.sim.catalog.loading import CATALOG, load_model, resolve_catalog_alias
-from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.catalog.ops import _vector_logical
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, PortBindingRecord
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.attention_builders import gqa
+from mindie_agent.sim.prediction.frontend.attention_builders import gqa_logical
 from mindie_agent.sim.prediction.frontend.indexer_call_geometry import is_qsa_pooled_indexer
-from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import norm_quant
+from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import norm_quant_logical
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.stack import ResolvedStackOptions, RuntimeQuantPlan
@@ -181,40 +183,48 @@ def test_qwen4exp_prefill_accounts_for_qsa_packing_operands() -> None:
     })
     plan = next(layer for layer in case.model.layer_plans if is_qsa_pooled_indexer(layer))
     request = RequestView("request", 16, 0, True, "prefill")
-    result = gqa(
+    result = gqa_logical(
         prefix="qsa", plan=plan, views=(request,), stage=0, deps="hidden_states",
         model=case.model, parallel=case.runtime.parallel, quant=case.model.quant.value, mode="prefill",
         padded_tokens=request.q_len, runtime=case.runtime, machine=case.machine,
     )
-    pack, = (op for op in result.ops
-             if op.execution.lowering.native_kind == Slot.of(SymbolName("_pack_qsa_group_indices_kernel")))
+    pack, = (node for node in result.nodes
+             if node.execution.lowering.native_kind == Slot.of(SymbolName("_pack_qsa_group_indices_kernel")))
     ratio = plan.index_kpool
     group_width = plan.index_topk // ratio
-    visible_groups = sum(min(position // ratio, group_width) for position in range(1, request.q_len + 1))
-    per_row_metadata = dtype_bytes("int64") + 2 * dtype_bytes("int32")
-    assert pack.local_shape == (request.q_len, group_width + ratio - 1)
-    assert pack.mte2_bytes == visible_groups * dtype_bytes("int32") + request.q_len * per_row_metadata
-    assert pack.mte3_bytes == math.prod(pack.local_shape) * dtype_bytes("int32")
+    assert pack.logical_outputs[0].shape == (request.q_len, group_width + ratio - 1)
+    assert pack.logical_inputs[0].shape == (request.q_len, group_width)
+    assert pack.logical_inputs[0].logical_bytes == request.q_len * group_width * dtype_bytes("int32")
+    assert pack.logical_outputs[0].logical_bytes == math.prod(pack.logical_outputs[0].shape) * dtype_bytes("int32")
 
 
 def test_norm_quant_preserves_unquantized_output_for_typed_consumer() -> None:
     shape = (2, 64)
     node = partial(
-        vector_op, stage=0, layer=0, requests=("request",), elements=math.prod(shape),
-        ops_per_element=1, phase="decode", shape=Slot.of(shape),
+        _vector_logical, stage=0, layer=0, requests=("request",), phase="decode", shape=shape,
     )
-    hidden = node(op_id="hidden", deps=(), family="fill", dtype="bf16", recipe="fill")
-    norm = node(op_id="norm", deps=(hidden.op_id,), family="rmsnorm", dtype="bf16", recipe="rmsnorm")
-    quant = node(
-        op_id="quant", deps=(norm.op_id,), family="quantize", dtype="fp8_e4m3", recipe="dynamic_quantize",
-        quant_contract=OpQuantContract(input_format=Slot.of(DTypeCode.BF16), output_format=Slot.of(DTypeCode.FP8_E4M3)),
+    hidden = node(
+        op_id="hidden", deps=(), family="fill", dtype="bf16",
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("fill"))),
+    )
+    norm = node(
+        op_id="norm", deps=(hidden.op_id,), family="rmsnorm", dtype="bf16",
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("rmsnorm"))),
+    )
+    quant = replace(
+        node(
+            op_id="quant", deps=(norm.op_id,), family="quantize", dtype="fp8_e4m3",
+            execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("dynamic_quantize"))),
+        ),
+        quant=OpQuantContract(input_format=Slot.of(DTypeCode.BF16), output_format=Slot.of(DTypeCode.FP8_E4M3)),
     )
     consumer = node(
-        op_id="consumer", deps=(), family="copy", dtype="bf16", recipe="copy",
+        op_id="consumer", deps=(), family="copy", dtype="bf16",
         ports=OpPortContract(input_bindings=Slot.of((PortBindingRecord(NodeId(norm.op_id), PortName("output")),))),
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("copy"))),
     )
-    assert norm_quant((hidden, norm, quant), None)[-1].family == "rmsnorm_quant"
-    assert norm_quant((hidden, norm, quant, consumer), None) == [hidden, norm, quant, consumer]
+    assert norm_quant_logical((hidden, norm, quant), None)[-1].semantic_kind == "rmsnorm_quant"
+    assert norm_quant_logical((hidden, norm, quant, consumer), None) == (hidden, norm, quant, consumer)
 
 
 @pytest.mark.live_npu

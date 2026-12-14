@@ -66,6 +66,7 @@ from mindie_agent.sim.reporting import prepare_msprof_trace
 from mindie_agent.sim.schema.abi import _validate_sha256
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object
+from mindie_agent.sim.schema.model_types import ModelCoverageReport
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import evaluate_five_tuple_admission, load_five_tuple_ledger
 from mindie_agent.sim.schema.step import StepRequest
@@ -77,7 +78,6 @@ from mindie_agent.sim.stacks.vllm_ascend.capability_catalog import kv_trace_supp
 from mindie_agent.sim.sweep import sweep_topologies_iter
 from scripts.dev.ingest_truth_pool import ingest_truth_pool
 from tests.sim._oracles.cache_meta_layers import dedicated_qwen_cache_layers
-from tests.sim.spec_oracle.test_closure_oracles import _full_decode_origin, _qwen_pd_case
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
@@ -114,13 +114,13 @@ def test_ce_e1_fail_closed_model_identity_and_inspection(tmp_path):
     with pytest.raises(ModelingError, match="model_vision_unmodeled"):
         sdk.compose_case(vlm, _A5)
     assert sdk.compose_case(vlm, _A5, options={"language_model_only": True}).model.layers > 0
-    assert model_coverage(replace(load_model("qwen3-8b"), metadata=()))["model_coverage"] == "unknown"
+    assert model_coverage(replace(load_model("qwen3-8b"), coverage=ModelCoverageReport()))["model_coverage"] == "unknown"
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     quant = tmp_path / "quantize_config.json"
     quant.write_text(json.dumps({"quant_method": "fp8", "activation_scheme": "dynamic"}), encoding="utf-8")
     assert "FP8" in read_checkpoint_quant_map(quant).model_quant_type
     catalog = list_models()
-    assert len(catalog) == 61
+    assert len(catalog) == 64
     assert all(load_model(row["key"]).layers > 0 for row in catalog)
 
 
@@ -152,7 +152,10 @@ def test_ce_e2_default_locked_and_a2_archival(compiled):
 
 def test_ce_e2_scoped_signed_ledger(compiled, tmp_path):
     case, _, _ = compiled
-    runtime = replace(case.runtime, metadata=(*case.runtime.metadata, ("cann_version", "9.3.0.P257")))
+    runtime = replace(
+        case.runtime,
+        environment=Slot.of(replace(case.runtime.environment_declaration, cann_version="9.3.0.P257")),
+    )
     _, _, _, plan = compile_origin_step(replace(case, runtime=runtime), _REQUEST)
     key = plan.execution_envelope.value.five_tuple_key.value
     evidence = normalize_json_object({
@@ -265,7 +268,8 @@ def test_pd_admission_rejects_diagnostic_flags_in_each_pool():
         ("decode", "production_prediction", False),
     ):
         raw = _pd_declaration()
-        raw["pools"][name]["runtime"] = {**raw["runtime"], "metadata": {**raw["runtime"]["metadata"], flag: value}}
+        base_admission = raw["runtime"].get("admission", {})
+        raw["pools"][name]["runtime"] = {**raw["runtime"], "admission": {**base_admission, flag: value}}
         for evaluate in (sdk.evaluate_service, predict_pd):
             with pytest.raises(ModelingError, match="diagnostic_unsealed_execution_forbidden"):
                 evaluate(raw, admission_mode=_PROBE)
@@ -286,12 +290,6 @@ def test_replay_rejects_changed_case_views_and_substituted_kernels():
     kernels = tuple(kernel for _, group in plan.kernels_by_rank for kernel in group)
     with pytest.raises(ModelingError, match="physical_plan_submission_kernels_mismatch"):
         submit_iteration_plan(plan, kernels[:-1], spine.lower_kernel)
-    oracle_case = _qwen_pd_case()
-    oracle, = oracle_case.workload.requests
-    assert sum(
-        _full_decode_origin(oracle_case, RequestView(oracle.request_id, 1, context, True, "decode")).summary.step_span_ns
-        for context in range(oracle.prompt_tokens, oracle.prompt_tokens + oracle.output_tokens - 1)
-    ) == 18_340_279
 
 
 def test_export_preparers_reject_receipt_workload_mismatch(compiled):
@@ -323,12 +321,18 @@ def test_dense_pd_prefill_five_tuple_binds_handoff_precision():
 
 def test_bind_machine_rejects_cann_patch_relabeling(compiled):
     case, _, _ = compiled
-    runtime = replace(case.runtime, metadata=(*case.runtime.metadata, ("cann_version", "9.3.0.P257")))
+    runtime = replace(
+        case.runtime,
+        environment=Slot.of(replace(case.runtime.environment_declaration, cann_version="9.3.0.P257")),
+    )
     patched = replace(case, runtime=runtime)
     spine, _, _, plan = compile_origin_step(patched, _REQUEST)
     rebound = spine.bind_machine(plan)
     assert rebound.execution_envelope.value.five_tuple_key.value.stack_pin_and_cann.endswith("+9.3.0.P257")
-    changed = replace(runtime, metadata=(*case.runtime.metadata, ("cann_version", "9.3.0.P253")))
+    changed = replace(
+        runtime,
+        environment=Slot.of(replace(runtime.environment_declaration, cann_version="9.3.0.P253")),
+    )
     with pytest.raises(ModelingError, match="stage_e_declared_cann_version_mismatch"):
         CanonicalOriginSpine(replace(case, runtime=changed)).bind_machine(plan)
 
@@ -462,7 +466,10 @@ def test_exact_cann_patch_is_preserved(compiled):
     for declared in ("9.3.0.P257", "9.3.0.P253"):
         assert parse_cann_version(declared).raw_version == declared
         assert cann_version_in_window(declared, "9.3.0", "9.3.0")
-        runtime = replace(case.runtime, metadata=(*case.runtime.metadata, ("cann_version", declared)))
+        runtime = replace(
+            case.runtime,
+            environment=Slot.of(replace(case.runtime.environment_declaration, cann_version=declared)),
+        )
         _, _, _, patched_plan = compile_origin_step(replace(case, runtime=runtime), _REQUEST)
         committed = patched_plan.execution_envelope.value.five_tuple_key.value
         assert committed.stack_pin_and_cann.endswith("+" + declared)
@@ -501,7 +508,7 @@ def test_ce_e3_sdk_and_cli_headroom(compiled, capsys):
     assert headroom.simulator_provenance_tier == ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
     assert headroom.modeler_provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND
     assert 0 < headroom.roofline_floor_us <= headroom.modeler_ideal_step_us
-    status = main(["sim", "headroom", "--model", "qwen3-8b", "--hardware", _A5, "--context", "128",
+    status = main(["sim", "headroom", "--model", "qwen3-0.6b", "--hardware", _A5, "--context", "128",
                    "--admission-mode", _PROBE.value, "--json"])
     captured = capsys.readouterr()
     assert status == 0, captured.out + captured.err

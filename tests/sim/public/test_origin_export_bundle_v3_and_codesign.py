@@ -17,7 +17,6 @@ import json
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -28,7 +27,6 @@ from mindie_agent.sim import api, export
 from mindie_agent.sim.export.html_report import export_html_workbench
 from mindie_agent.sim.export.public_view import ExportContractError
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.pipeline_schedule import KernelPipelineSchedule, PipeSpan, RationalTick
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Metric, Slot
@@ -124,7 +122,7 @@ def test_mr5_publishes_the_evaluated_abi_capture_pipeline_and_host_rows(monkeypa
     evaluated = replace(evaluated, kernels=tuple(kernels))
     step = project_origin_step(case, request, environment, plan, evaluated, rewritten=plan,
                                primitive_table=spine.primitive_table.value_or(None))
-    assert step.operators[index].op_spec.value_or(None) is not None
+    assert step.operators[index].physical_kernel is not None
     assert step.operators[index].pipeline_schedule is schedule
     assert schedule in step.kernel_pipeline_schedules
     assert step.operators[index].capture_segment_id == segment.stable_id
@@ -139,21 +137,17 @@ def test_mr5_publishes_the_evaluated_abi_capture_pipeline_and_host_rows(monkeypa
     monkeypatch.setattr(CanonicalOriginSpine, "evaluate", forbidden)
     span = evaluated.summary.step_span_ns
     floor = round(evaluated.summary.l_star_step_us * 1000)
-    ladder = FiveLevelLadderMetrics(
-        floor, floor, span, span, span, span, 0, 0, 0, span - floor, 0.0,
-        floor, "current_op", floor, floor, span, span, 0,
-    )
-    receipt = finalize_evaluation(case, request=request, step_eval=step, fold_archetypes=True, five_level_ladder=ladder)
+    receipt = finalize_evaluation(case, request=request, step_eval=step, fold_archetypes=True)
     bundle = api.build_export_bundle(receipt)
     assert bundle.origin_receipt_sha256 == evaluated.receipt_sha256
     assert bundle.workload_binding_sha256 == plan.workload_binding_sha256
     assert bundle.resident_memory_ledger is evaluated.memory.ledger.value
     assert bundle.representative_detail_ref.value_or(None).origin_receipt_sha256 == evaluated.receipt_sha256
-    assert bundle.five_level_ladder.value_or(None) is ladder
+    assert not bundle.modeling_report.present
     assert api.build_export_bundle(bundle) is bundle
     by_op = {row.op_id: row for row in bundle.operators}
     row = by_op[kernel.occurrence_key[-1]]
-    assert row.op_spec.value_or(None) is step.operators[index].op_spec.value_or(None)
+    assert row.physical_kernel.value_or(None) is step.operators[index].physical_kernel
     assert row.abi_invocation.value is kernel.abi_invocation.value
     assert row.pipeline_schedule.value_or(None) is schedule
     assert row.physical_inputs is step.operators[index].physical_kernel.inputs
@@ -186,10 +180,9 @@ def test_mr5_publishes_the_evaluated_abi_capture_pipeline_and_host_rows(monkeypa
         api.export_msprof_trace(replace(bundle, schema=EXPORT_BUNDLE_SCHEMA, kpi_receipt=EMPTY_SLOT), trace)
 
     bounds = DualTrackBoundSummary(span, floor, floor, floor, span, span)
-    ladder_report = SimpleNamespace(ladder=ladder, dual_track_bounds=bounds)
-    supplied = api.build_export_bundle(case, step_eval=step, five_level_report=ladder_report,
+    supplied = api.build_export_bundle(case, step_eval=step,
                                        dual_track_bounds=bounds, t_obs_ns=span + 1)
-    assert supplied.five_level_ladder.value_or(None) is ladder
+    assert not supplied.modeling_report.present
     assert supplied.dual_track_bounds.value_or(None) == replace(bounds, t_obs_ns=Metric.unobserved() if (raw_t_obs_ns := span + 1) is None else Metric.present(raw_t_obs_ns))
     assert "active_mechanisms" in supplied.effective_config["feature_track_report"]
     with pytest.raises(ModelingError, match="export_bundle_requires_evaluated_receipt"):

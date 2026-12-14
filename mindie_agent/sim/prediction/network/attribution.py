@@ -24,22 +24,23 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TypedDict, TypeVar
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
-from mindie_agent.sim.prediction.scheduler.progress import DraftPolicy
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonTree
-from mindie_agent.sim.schema.model import RequestSpec
-from mindie_agent.sim.schema.operators import OpSpec
 
-from ..body_defaults import TargetGraphSet
-from ..operator_analysis import target_graphs
+from ..body_defaults import LogicalTargetGraphSet
+from ..operator_analysis import target_graphs_logical
 from ..structure import parse_case
 from .analysis import (
     _efficiency_number,
     _json_row,
     _lower_and_run_graph,
     _operator_rows,
+    _PureNetworkOp,
+    _ReplicaGraphs,
     analyze_network_efficiency,
     scale_case_hardware,
 )
@@ -50,6 +51,7 @@ from .capacity_window import (
     _vram_max_sequences_per_dp,
     capacity_window,
 )
+from .cost import _op_work_vector
 from .peaks import (
     _SCALE_KEYS,
     DEFAULT_CONTEXT,
@@ -84,7 +86,7 @@ class FixedPlanGeometry(TypedDict):
 
 
 class FixedPlan(TypedDict):
-    graphs: Mapping[int, Sequence[OpSpec]]
+    graphs: _ReplicaGraphs
     case: CaseSpec
     selection: str
     geometry: FixedPlanGeometry
@@ -98,31 +100,9 @@ def prepare_fixed_plan(
     parsed = parse_case(case)
     scope = resolve_efficiency_scope(parsed, scope)
     _validate_geometry(phase, tokens, context, sequences, scope)
-    graphs = target_graphs(parsed, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope)
+    graphs = target_graphs_logical(parsed, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope)
     return {"graphs": graphs, "case": parsed, "selection": "baseline_case",
             "geometry": {"phase": phase, "tokens": tokens, "context": context, "sequences": sequences, "scope": scope}}
-
-
-def decode_query_tokens(case: CaseSpec | Mapping[str, JsonTree], output_budget: int) -> int:
-    """Actual decode query tokens, including the selected draft proposal once."""
-    parsed = parse_case(case)
-    request = RequestSpec(request_id="capacity", prompt_tokens=1,
-                          output_tokens=max(1, int(output_budget)), arrival_ms=0.0)
-    policy = DraftPolicy.for_request(parsed, request)
-    return max(1, 1 + int(policy.proposal))
-
-
-def stage_hbm_bytes(case: CaseSpec) -> list[float]:
-    """Per-stage HBM supply from the actual stage/rank placement, not a global minimum."""
-    p = case.runtime.parallel
-    width, pp = p.tp * p.pcp, max(1, int(p.pp))
-    dies = case.machine.dies
-    result = []
-    for stage in range(pp):
-        stage_dies = [die for replica in range(max(1, int(p.dp)))
-                      for die in dies[(replica * pp + stage) * width:(replica * pp + stage + 1) * width]]
-        result.append(min((float(die.hbm_bytes) for die in stage_dies), default=min(float(d.hbm_bytes) for d in dies)))
-    return result
 
 
 def capacity_feedback(case: CaseSpec | Mapping[str, JsonTree], *, phase: str = "decode", tokens: int = 1, context: int = DEFAULT_CONTEXT, sequences: int = 1, scope: str | None = None, output_budget: int = DEFAULT_OUTPUT_BUDGET, emitted_tokens_per_seq: float | None = None) -> dict[str, JsonTree]:
@@ -227,12 +207,12 @@ def capacity_feedback(case: CaseSpec | Mapping[str, JsonTree], *, phase: str = "
     }
 
 
-def _plan_graphs(graphs: _PlanInput) -> Mapping[int, tuple[OpSpec, ...]]:
-    if isinstance(graphs, TargetGraphSet):
+def _plan_graphs(graphs: _PlanInput) -> Mapping[int, tuple[_PureNetworkOp, ...]]:
+    if isinstance(graphs, LogicalTargetGraphSet):
         return graphs
     if not isinstance(graphs, Mapping):
         raise ModelingError("fixed_plan_graphs_must_be_mapping")
-    parsed: dict[int, tuple[OpSpec, ...]] = {}
+    parsed: dict[int, tuple[_PureNetworkOp, ...]] = {}
     for replica, ops in graphs.items():
         match replica, ops:
             case int(replica_id), Sequence() if not isinstance(ops, (str, bytes)):
@@ -242,10 +222,12 @@ def _plan_graphs(graphs: _PlanInput) -> Mapping[int, tuple[OpSpec, ...]]:
     return parsed
 
 
-def _plan_op(value: _PlanInput) -> OpSpec:
-    if isinstance(value, OpSpec):
-        return value
-    raise ModelingError("fixed_plan_operator_invalid")
+def _plan_op(value: _PlanInput) -> _PureNetworkOp:
+    match value:
+        case LogicalOpNode() | PhysicalKernelOp():
+            return value
+        case _:
+            raise ModelingError("fixed_plan_operator_invalid")
 
 
 def _plan_geometry(
@@ -315,15 +297,15 @@ def _plan_selection(value: _PlanInput) -> str:
     return value if isinstance(value, str) else "baseline_case"
 
 
-def _declared_plan_work(graphs: Mapping[int, Sequence[OpSpec]]) -> dict[str, float]:
+def _declared_plan_work(graphs: _ReplicaGraphs) -> dict[str, float]:
     """Declared frontend work of one prepared plan, independent of rates."""
-    items = next(iter(graphs.values()), ())
-    return {
-        "total_flops": sum(op.flops for op in items),
-        "total_vector_ops": sum(op.vector_ops for op in items),
-        "total_hbm_bytes": sum(op.hbm_bytes for op in items),
-        "total_link_bytes": sum(op.link_bytes for op in items),
-    }
+    totals = {"total_flops": 0.0, "total_vector_ops": 0.0, "total_hbm_bytes": 0.0, "total_link_bytes": 0.0}
+    for op in next(iter(graphs.values()), ()):
+        work, _ = _op_work_vector(op)
+        for dst, src in (("total_flops", "cube"), ("total_vector_ops", "vector"), ("total_hbm_bytes", "hbm"), ("total_link_bytes", "link")):
+            if src in work:
+                totals[dst] += work[src]
+    return totals
 
 
 class _CounterfactualOperator(TypedDict):

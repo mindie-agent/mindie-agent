@@ -48,6 +48,7 @@ from .engine_types import (
     _Task,
     _units_to_mask,
 )
+from .execution_trace import ExecutionRecorder
 from .state import RuntimeState, _OccurrenceMetrics
 
 _GRAPH_PERIODIC_OPAQUE_TASK_LIMIT = 256
@@ -367,7 +368,10 @@ class _EngineLifecycleMixin(RuntimeState):
         elif waiters:
             self._wake_python_task_waiters(task, now, waiters)
         if task.callback.present:
-            task.callback.value(task.event)
+            if self._wave_recorder.present and isinstance(self._wave_recorder.value, ExecutionRecorder):
+                self._wave_recorder.value.invoke(task.callback.value, task.event)
+            else:
+                task.callback.value(task.event)
         if (ledger_state is not None
                 and (ledger_state._event_commits or ledger_state._causal_stack)):
             ledger_state._propagate_to_waiters(key, saved_waiters, at=now)

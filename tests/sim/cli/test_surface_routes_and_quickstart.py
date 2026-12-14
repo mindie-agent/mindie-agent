@@ -104,6 +104,18 @@ def test_multiple_profile_steps_require_selector(capsys, saved_case):
 
 
 @pytest.mark.tier0
+def test_structure_admission_schema_and_invalid_mode(capsys):
+    route = ["sim", "inspect", "structure"]
+    assert main([*route, "--schema"]) == 0
+    options = {row["name"]: row for row in json.loads(capsys.readouterr().out)["options"]}
+    assert options["--admission-mode"]["default"] == "certified_shipping"
+    assert set(options["--admission-mode"]["choices"]) == {"certified_shipping", "uncertified_structural_probe"}
+    assert main([*route, "case.json", "--phase", "decode", "--tokens", "1",
+                 "--admission-mode", "automatic", "--json"]) == 2
+    assert "--admission-mode" in json.loads(capsys.readouterr().out)["message"]
+
+
+@pytest.mark.tier0
 def test_solve_naming_and_transfer_units(capsys):
     assert main(["sim", "solve", "--schema"]) == 0
     options = {row["name"]: row for row in json.loads(capsys.readouterr().out)["options"]}
@@ -221,5 +233,9 @@ def test_quickstart_commands_run_as_printed(capsys, tmp_path, format):
         result = run_owned(ProcessSpec(("sh", "-eu", "-c", block), Deadline.from_timeout(110),
                                       cwd=tmp_path, env_overrides=env))
         assert result.exit_code == 0, (block, result.stdout, result.stderr)
-    for directory in ("", "rewrite", "strict", "launch", "config"):
-        assert len(list((tmp_path / "out" / directory).glob("*_agent_brief.json"))) == 1
+    report = json.loads((tmp_path / "modeling.json").read_bytes())
+    assert report["schema"] == "mindie-sim.modeling/1"
+    assert report["t_sim_ns"] > 0
+    for directory in ("", "strict", "launch", "config"):
+        brief, = (tmp_path / "out" / directory).glob("*_agent_brief.json")
+        assert json.loads(brief.read_bytes())["schema"]

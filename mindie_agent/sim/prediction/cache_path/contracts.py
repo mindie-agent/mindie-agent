@@ -264,12 +264,16 @@ class CachePolicy:
     # A cold path has no reusable identity. It never looks up, fills or
     # evicts; state remains untouched even when a long-lived state is passed.
     cold: bool = False
-    write_policy: str = "write_through"
+    write_policy: Literal["write_through", "write_back"] = "write_through"
     ready_ms: float = 0.0
+    read_policy: Literal["allocate", "streaming"] = "allocate"
+    write_allocate: bool = True
 
     def __post_init__(self) -> None:
         if type(self.bypass) is not bool or type(self.cold) is not bool:
             raise ModelingError("cache_policy_bypass_and_cold_must_be_boolean")
+        if self.read_policy not in {"allocate", "streaming"} or type(self.write_allocate) is not bool:
+            raise ModelingError("cache_policy_invalid_allocation")
         if self.write_policy not in {"write_through", "write_back"}:
             raise ModelingError("cache_policy_unknown_write_policy")
         if not isinstance(self.ready_ms, (int, float)) or isinstance(self.ready_ms, bool):

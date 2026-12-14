@@ -88,6 +88,7 @@ class OpShardingFields:
     sp: Slot[bool] = EMPTY_SLOT
     local_tp_applied: Slot[bool] = EMPTY_SLOT
     idle_pcp_hupdate: Slot[bool] = EMPTY_SLOT
+    pcp_restore: Slot[bool] = EMPTY_SLOT
     transpose_of_source_assignments: Slot[bool] = EMPTY_SLOT
     ep_alltoall_column_cut: Slot[IntSpan] = EMPTY_SLOT
     ep_alltoall_column_span: Slot[IntSpan] = EMPTY_SLOT
@@ -139,6 +140,8 @@ class OpAttentionFields:
     region_csa: Slot[bool] = EMPTY_SLOT
     sharded_fused_sort: Slot[bool] = EMPTY_SLOT
     unabsorbed_mla_prefill: Slot[bool] = EMPTY_SLOT
+    current_chunk_non_mla: Slot[bool] = EMPTY_SLOT
+    sequences_include_query: Slot[bool] = EMPTY_SLOT
     cache_index_dtype: Slot[DTypeCode] = EMPTY_SLOT
     attention: Slot[op_enums.AttentionKind] = EMPTY_SLOT
     basis: Slot[op_enums.CacheBasis] = EMPTY_SLOT

@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.sim.hub.evaluator import physical_request_views
+from mindie_agent.sim.ir.bindings import PortName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity import Memory
@@ -77,11 +79,17 @@ def test_live_origin_arms_precision_memory_and_dp(
         (A3, A5), evaluated, ("fp8_e4m3", "arch22"), ("native-mx/", "legacy-isa/"), strict=True,
     ):
         assert not list(fuzz.check_precision(config, step))
-        row = next(row for row in step.operators if row.op_spec.present)
-        assert isinstance(row.op_spec, Slot)
-        bad_op = replace(row.op_spec.value, layout=token)
-        bad_row = replace(row, op_spec=Slot.of(bad_op))
-        bad_step = replace(step, operators=(bad_row, replace(row, op_spec=EMPTY_SLOT)))
+        row = next(row for row in step.operators if row.logical_op.present)
+        assert isinstance(row.logical_op, Slot)
+        bad_node = replace(
+            row.logical_op.value,
+            ports=replace(
+                row.logical_op.value.ports,
+                native_tensor_view=Slot.of(TensorGeometry(port=PortName(token))),
+            ),
+        )
+        bad_row = replace(row, logical_op=Slot.of(bad_node))
+        bad_step = replace(step, operators=(bad_row, replace(row, logical_op=EMPTY_SLOT)))
         findings = list(fuzz.check_precision(config, bad_step))
         assert len(findings) == 1
         assert findings[0].root_signature.startswith(signature)

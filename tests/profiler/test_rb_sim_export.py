@@ -58,7 +58,7 @@ def _case():
 
 
 def test_explicit_case_uses_canonical_validation_before_write(tmp_path, capsys):
-    case = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
+    case = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
     case["model"]["unexpected_model_field"] = 1
     source = tmp_path / "invalid.json"
     source.write_text(json.dumps(case), encoding="utf-8")
@@ -66,8 +66,18 @@ def test_explicit_case_uses_canonical_validation_before_write(tmp_path, capsys):
 
     assert mindie(("profiler", "export-sim-case", "--input", str(source),
                    "--output", str(output))) != 0
-    assert "unexpected keyword argument" in (error := capsys.readouterr().err)
-    assert "unexpected_model_field" in error
+    error = capsys.readouterr().err
+    assert "unknown_modelspec_fields:unexpected_model_field" in error
+    assert not output.exists()
+
+
+def test_case_without_kv_block_size_cannot_be_exported(tmp_path):
+    case = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
+    output = tmp_path / "no-block.json"
+    with use_sim_export_services(_sim_export_services()), pytest.raises(
+        ProfilerUsageError, match=r"sim_case_incomplete:runtime\.kv_block_size",
+    ):
+        bridge.export_sim_case(case, output=output)
     assert not output.exists()
 
 
@@ -85,8 +95,8 @@ def test_explicit_case_reports_original_invalid_member():
         bridge.export_sim_case(case)
 
 
-def test_constructed_case_uses_same_final_validator(tmp_path, capsys):
-    capture = {
+def _declared_capture():
+    return {
         "hardware": "a3",
         "graph_mode": "eager",
         "model_name": "qwen3-32b",
@@ -97,6 +107,27 @@ def test_constructed_case_uses_same_final_validator(tmp_path, capsys):
                     "max_model_len": 128, "kv_block_size": 16,
                     "enable_chunked_prefill": False},
     }
+
+
+@pytest.mark.parametrize("name", ["run_meta", "client_cell", "capture", "benchmark_summary"])
+@pytest.mark.parametrize("section", ["metadata", "admission"])
+def test_rebuilding_capture_preserves_each_source_restriction(tmp_path, name, section):
+    capture = _declared_capture()
+    capture["runtime"][section] = {"production_prediction": False}
+    options = {"runtime_overrides": {"kv_block_size": 16}}
+    with use_sim_export_services(_sim_export_services()):
+        with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
+            bridge.export_sim_case({name: capture}, **options)
+        (tmp_path / f"{name}.json").write_text(json.dumps(capture), encoding="utf-8")
+        with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
+            bridge.export_sim_case(tmp_path, **options)
+        if name != "run_meta":
+            with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
+                bridge.export_sim_case({name: capture, "run_meta": _declared_capture()}, **options)
+
+
+def test_constructed_case_uses_same_final_validator(tmp_path, capsys):
+    capture = _declared_capture()
     source = tmp_path / "capture.json"
     output = tmp_path / "case.json"
     argv = ("profiler", "export-sim-case", "--input", str(source), "--output", str(output))
@@ -377,7 +408,7 @@ def test_host_share_uses_elapsed_time_declared_by_same_summary(tmp_path):
 
 
 def test_diagnostic_case_cannot_reenter_production():
-    source = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
+    source = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
     with use_sim_export_services(_sim_export_services()):
         case = bridge.export_sim_case(source, diagnostic=True)
         with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
@@ -385,6 +416,41 @@ def test_diagnostic_case_cannot_reenter_production():
         assert bridge.export_sim_case(case, diagnostic=True) == case
     assert case["runtime"]["metadata"]["diagnostic_mode"] is True
     assert case["runtime"]["metadata"]["production_prediction"] is False
+
+
+@pytest.mark.parametrize("overrides", [{"tp": 1}, {"runtime_overrides": {"kv_block_size": 16}}])
+def test_override_cannot_promote_diagnostic_evidence(tmp_path, overrides):
+    source = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
+    output = tmp_path / "production.json"
+    with use_sim_export_services(_sim_export_services()):
+        original = bridge.export_sim_case(source, diagnostic=True)
+        before = json.dumps(original, sort_keys=True)
+        with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
+            bridge.export_sim_case(original, **overrides, output=output)
+        assert not output.exists()
+        retained = bridge.export_sim_case(original, **overrides, diagnostic=True)
+        assert json.dumps(original, sort_keys=True) == before
+        assert parse_case(retained).runtime.admission.diagnostic_mode is True
+        assert parse_case(retained).runtime.admission.production_prediction is False
+        assert parse_case(bridge.export_sim_case(source, **overrides)).runtime.admission.production_prediction is True
+
+
+@pytest.mark.parametrize("section", ["admission", "metadata"])
+def test_diagnostic_input_checked_before_reconstruction(tmp_path, capsys, section):
+    original = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
+    original["runtime"].setdefault(section, {})["production_prediction"] = False
+    source, target = tmp_path / "input.json", tmp_path / "output.json"
+    source.write_text(json.dumps(original), encoding="utf-8")
+    assert mindie(("profiler", "export-sim-case", str(source), "--kv-block-size", "16",
+                   "--output", str(target))) == 2
+    assert "diagnostic_case_not_production" in capsys.readouterr().err
+    assert not target.exists()
+
+    original["runtime"].pop("kv_block_size", None)
+    with use_sim_export_services(_sim_export_services()), pytest.raises(
+        ProfilerUsageError, match="diagnostic_case_not_production",
+    ):
+        bridge.export_sim_case(original, runtime_overrides={"kv_block_size": 16})
 
 
 def test_canonical_environment_uses_zero_inspect_signature() -> None:

@@ -297,18 +297,21 @@ MSIM_EXPORT int32_t msim_hbm_terms(
         return MSIM_E_VALUE;
     if (!isfinite(bus->bw_w_bytes_per_ms) || bus->bw_w_bytes_per_ms <= 0.0)
         return MSIM_E_VALUE;
-    if (!isfinite(bus->alpha_rw) || bus->alpha_rw < 0.0 || bus->alpha_rw > 1.0)
+    if (!isfinite(bus->alpha_rw) || bus->alpha_rw < 0.0 || bus->alpha_rw > 2.0)
         return MSIM_E_VALUE;
+    /* Directional requests contain no reversal. Mixed work is combined by
+       HbmBusSpec.service_rows before either scheduler consumes the rows. */
+    const double linear_alpha = fmin(bus->alpha_rw, 1.0);
     if (!isfinite(dram_bytes) || dram_bytes < 0.0) return MSIM_E_VALUE;
     if (dir == MSIM_HBM_DIR_READ) {
         double base = dram_bytes / bus->bw_r_bytes_per_ms;
         *out_r = base;
-        *out_w = bus->alpha_rw * base;
+        *out_w = linear_alpha * base;
         return 0;
     }
     if (dir == MSIM_HBM_DIR_WRITE) {
         double base = dram_bytes / bus->bw_w_bytes_per_ms;
-        *out_r = bus->alpha_rw * base;
+        *out_r = linear_alpha * base;
         *out_w = base;
         return 0;
     }

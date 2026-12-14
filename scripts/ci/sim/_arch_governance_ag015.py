@@ -152,7 +152,7 @@ _REVIEWED_INIT_ALL = frozenset({
     "list_optimization_mechanisms",
     "RuntimeStackProfile", "StackMechanismBinding",
     "register_runtime_stack", "load_runtime_stack_manifest",
-    "compare_feature_tracks", "optimize_ladder",
+    "compare_feature_tracks", "compare_modeling", "evaluate_modeling", "build_modeling_report", "ModelingReport", "MegaKernelFeasibilityProof",
     "evaluate_origin",
 })
 _REVIEWED_LAZY_SUBMODULES = frozenset({"api", "cli", "cohort_accuracy", "structure"})

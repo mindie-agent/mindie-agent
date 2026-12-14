@@ -19,6 +19,7 @@ from mindie_agent.profiler.reconcile import read_kernel_details
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.total_values import Slot
+from scripts.dev.audit_stage_e_launch_parity import compare_launches, read_device_types
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 
 pytestmark = [
@@ -84,6 +85,11 @@ def test_live_layer3_matrix_and_dynamic_quant_launches(tmp_path):
     assert quantized.dtype == torch.int8
     torch.testing.assert_close(quantized.float() * scale[:, None], lhs.float())
     capture, = tmp_path.rglob("kernel_details.csv")
+    launches = read_device_types(capture)
+    assert launches and all(row.duration_us is not None and row.duration_us > 0 for row in launches)
+    omitted = compare_launches(launches[1:], launches)
+    assert omitted["absolute_work_error_us"] == launches[0].duration_us
+    assert omitted["operator_l1_pct"] is not None and omitted["operator_l1_pct"] > 0
     assert tuple(row.kernel_type for row in read_kernel_details(capture)) == (
         *matmul.device_kernel_expansion, *quant_expansion, *dynamic_quant,
     )

@@ -31,15 +31,14 @@
 """
 from __future__ import annotations
 
-from dataclasses import replace
 from collections.abc import Mapping
-
+from dataclasses import replace
 from typing import TypedDict
-from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.catalog.config import entry_value, config_mapping
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue, JsonObject, is_wire_null, wire_integer, wire_number
+
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonNull, JsonObject, JsonValue, is_wire_null
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec, RopeParametersSpec
 
 from .config import flatten_config
 
@@ -220,6 +219,50 @@ def _plan_matrix_roles(plan: LayerPlan) -> set[str]:
     return roles
 
 
+def _rope_parameters_projection(model: ModelSpec) -> tuple[JsonObject, float]:
+    """Project typed ``RopeParametersSpec`` + ``mrope_section`` into the value-format summary."""
+    rope: JsonObject = {}
+    partial = 1.0
+    if model.lowering_hints.rope_parameters.present:
+        spec: RopeParametersSpec = model.lowering_hints.rope_parameters.value
+        if spec.rope_type:
+            rope["rope_type"] = spec.rope_type
+        if spec.rope_theta.present:
+            rope["rope_theta"] = spec.rope_theta.value
+        if spec.partial_rotary_factor.present:
+            partial = spec.partial_rotary_factor.value
+            rope["partial_rotary_factor"] = partial
+        if spec.factor.present:
+            rope["factor"] = spec.factor.value
+        if spec.mrope_section.present:
+            rope["mrope_section"] = list(spec.mrope_section.value)
+        if spec.mrope_interleaved:
+            rope["mrope_interleaved"] = True
+        if spec.mla_use_nope.present:
+            rope["mla_use_nope"] = spec.mla_use_nope.value
+        if spec.original_max_position_embeddings.present:
+            rope["original_max_position_embeddings"] = spec.original_max_position_embeddings.value
+        if spec.low_freq_factor.present:
+            rope["low_freq_factor"] = spec.low_freq_factor.value
+        if spec.high_freq_factor.present:
+            rope["high_freq_factor"] = spec.high_freq_factor.value
+        if spec.beta_fast.present:
+            rope["beta_fast"] = spec.beta_fast.value
+        if spec.beta_slow.present:
+            rope["beta_slow"] = spec.beta_slow.value
+        if spec.mscale.present:
+            rope["mscale"] = spec.mscale.value
+        if spec.mscale_all_dim.present:
+            rope["mscale_all_dim"] = spec.mscale_all_dim.value
+        if spec.compress_rope_theta.present:
+            rope["compress_rope_theta"] = spec.compress_rope_theta.value
+    if "mrope_section" not in rope and model.mrope_section.present:
+        rope["mrope_section"] = list(model.mrope_section.value)
+    if not 0.0 < partial <= 1.0:
+        raise ModelingError(f"partial_rotary_factor_out_of_range:{partial!r}")
+    return rope, partial
+
+
 def model_value_formats(model: ModelSpec) -> JsonObject:
     """Project one resolved ModelSpec into per-layer/role value formats.
 
@@ -288,24 +331,7 @@ def model_value_formats(model: ModelSpec) -> JsonObject:
                 "by_layer": {str(layer): dict(records[layer])
                              for layer in sorted(records)},
             }
-    fields = model.metadata
-    rope_value = entry_value(fields, "rope_parameters").value_or(JsonNull.NULL)
-    if not isinstance(rope_value, dict):
-        unconsumed = config_mapping(entry_value(fields, "unconsumed_config_fields").value_or(JsonNull.NULL))
-        rope_value = unconsumed.get("rope_parameters", JsonNull.NULL)
-    rope = dict(config_mapping(rope_value))
-    for key in ("rope_theta", "partial_rotary_factor", "mrope_section",
-                "mrope_interleaved", "mla_use_nope"):
-        declared = entry_value(fields, key)
-        if key not in rope and declared.present:
-            rope[key] = declared.value
-    raw_partial = rope.get("partial_rotary_factor", 1.0)
-    try:
-        partial = wire_number(raw_partial, "partial_rotary_factor_invalid")
-    except (TypeError, ValueError) as exc:
-        raise ModelingError(f"partial_rotary_factor_invalid:{raw_partial!r}") from exc
-    if isinstance(raw_partial, bool) or not 0.0 < partial <= 1.0:
-        raise ModelingError(f"partial_rotary_factor_out_of_range:{raw_partial!r}")
+    rope, partial = _rope_parameters_projection(model)
     mla = model.mla.value if model.mla.present else None
     model_head_dim = int(model.head_dim or 0)
     rotary: dict[str, set[int]] = {}
@@ -349,8 +375,7 @@ def model_value_formats(model: ModelSpec) -> JsonObject:
             "rotary_dim_by_attention": {
                 key: list(sorted(values)) for key, values in sorted(rotary.items())
             },
-            "max_position_embeddings": wire_integer(entry_value(fields, "max_position_embeddings").value_or(0) or 0,
-                                                      "max_position_embeddings"),
+            "max_position_embeddings": int(model.max_position_embeddings),
         },
     }
 

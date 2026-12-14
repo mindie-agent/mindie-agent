@@ -72,8 +72,10 @@ Combine multiple surfaces with commas when needed (for example, `--surface all,w
 With `--surface workflow` or `--surface all,workflow` enabled, agents invoke the causal simulator directly through `mindie_workflow` (`action: "start"`, `workflow: "sim"`, omitting `campaign_id`). Supported `params.subcommand` values are `solve`, `report`, `export`, `reconcile`, `diff-trace`, `structure` (`params.case`, optional integer array `params.replicas`), `catalog` (optional `params.name`), and `read_artifact`. CLI options map cleanly to `snake_case` scalar keys in `params` (set boolean switches to `true`).
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"solve","model":"qwen3-8b","hardware":"a3","budget_s":60,"allow_slow_local":true}}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"solve","model":"qwen3-8b","hardware":"a3","deployment":"colocated","admission_mode":"uncertified_structural_probe","budget_s":60,"allow_slow_local":true}}}}
 ```
+
+This example explicitly requests an uncertified structural probe. The default for `solve`, `report`, `export` and `structure` is `certified_shipping`, which rejects requests without an exact CANN patch or a certified five-tuple. For structural analysis only, set `params.admission_mode` to `uncertified_structural_probe`. The CLI equivalent for structure is `mindie sim inspect structure … --admission-mode uncertified_structural_probe`. Probe results cannot serve as certified performance evidence.
 
 - **Watchdog & Execution Budgets**: `budget_s` must be a positive finite number at most **`610 s`** (hard MCP watchdog `630 s`, default `300 s`, reserving `>= 10 s` cleanup grace after child budget expiry); `allow_slow_local` must be a boolean. When pre-flight ETA admission advises offload, the tool returns `isError: true` with `status: "local_compute_insufficient"`, `decision: "offload_recommended"`, host RAM/swap telemetry, and concise `recommended_actions`.
 - **Zero-`_meta` Default + Optional Progress Streaming**: Standard calls require zero `_meta`, zero nonces, and zero prior hooks. Optionally pass standard MCP `tools/call.params._meta.progressToken` to stream `notifications/progress` frames carrying structured `mindie-sim-heartbeat/1` telemetry (`completed`, `total`, `elapsed_s`, `eta_s`, `active_workers`, `rss_mb`, `c11_active`).
@@ -105,6 +107,20 @@ Each AI coding host uses its own naming and casing conventions for native local 
 | **Job Handle Key** | `job_id` | `task_id` | `TaskId` | `session_id` | `task_id` | Dialect-native handle field returned for background jobs |
 
 > **Unified `target` Addressing**: `target` is optional on every remote tool (defaulting to your active registered host/container) and accepts either a registered alias (`a3-dev`) or an inline spec `[user@]host:port[/container][:cwd]` (for example, `root@192.0.2.10:22/vllm-dev:/workspace`).
+
+Omit `target` only when a default is configured. Otherwise supply an authorized alias or an explicit host and port. Use local tools for local files.
+
+On Linux, MCP requests can reuse the same connection. Finishing a request leaves the connection available to other requests. Check operation status before acting on a disconnect.
+
+For `kb_explain`, place one versioned reference returned by `kb_query` in the
+`refs` array. When the unit and its prerequisites exceed a single reply, read
+the complete prerequisites in `requires` first. Follow `continuation_hint`
+and retry in the same session with the same conditions and intent. Increase
+`token_budget` if requested. Wait for the target body in `units` and check
+applicability before acting.
+If a batch exceeds the budget, compare the delivered bodies with the original
+`refs` and request each missing ref separately. The `budget_excluded` list
+can be incomplete. A file pointer alone does not confirm delivery.
 
 ---
 
@@ -151,10 +167,150 @@ The package installs two identical entrypoints — `mindie-agent` and its shorth
 | --- | --- | --- | --- |
 | **Simulator** | `mindie sim` | `report \| solve \| export \| export-trace \| export-xlsx \| matrix \| quickstart \| catalog \| onboard-sku \| onboard-operator \| reconcile \| diff-trace \| obs \| calibrate \| accuracy \| validate \| sweep \| sla \| efficiency \| feature-tracks \| compare \| optimize \| compose \| predict \| graph \| operators \| inspect \| build-accel \| doctor \| remote-guide \| extensions` | Pure-CPU **Five-Layer Causal Modeling Pipeline** (56 built-in catalog models + 5 workload profiles): topology solving, bilingual exports (`--lang both\|en\|zh`), zero-spill read-only mode (`--stdout-only`), host pre-flight admission (`--budget-s` / `--allow-slow-local`), `doctor --no-compile`, and 4-layer reconciliation |
 | **Profiler** | `mindie profiler` (`prof`) | `capture \| analyze \| compare \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| export-raw \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | Controlled `msprof` / `torch_npu` steady-state capture, **Remote In-Place Streaming Analysis** (strictly read-only single-statement `sql` guard with fail-closed limit overflow), full 56-model `export-sim-case`, P15/P18 and L0 operator microbenchmarks, and headerless operator C-ABI lookup |
-| **Experiment** | `mindie exp` | `init \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | Scientific optimization ledger with source fingerprinting, simulation pre-screening, 4-stage AB/BA gates, structured `EXPERIMENT_NOT_FOUND` responses, and one-command KB promotion |
+| **Experiment** | `mindie exp` | `init \| task \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | Scientific optimization ledger with source fingerprinting, simulation pre-screening, 4-stage AB/BA gates, structured `EXPERIMENT_NOT_FOUND` responses, and one-command KB promotion |
 | **Workflow** | `mindie workflow` (`wf`) | `profile-capture \| calibrate-stack \| model-advisor \| model-ceiling` (`--budget-s`, `--allow-slow-local`, `--resume`) and `status \| list \| inspect \| resume \| reconcile \| abort` | Crash-recoverable SQLite-backed campaigns: `model-ceiling` supports budgeted sweeps with partial resume receipts, and `model-advisor` performs zero-NPU checkpoint scans to publish canonical serving plans and launch bundles |
 
 > **Canonical Nested Routes & Compatibility Aliases**: Prefer canonical nested `mindie sim` subcommands in everyday usage: `predict (service|step|tiers|call)`, `inspect (case|structure)`, `compare (skus|study|cohorts)`, `obs (inventory|index|find|rows|validate|accuracy|scoreboard|subgraph-parity|bench-packets|diff-campaigns)`, `calibrate (record|bind-profiler)`, and `doctor` / `remote-guide` (`mindie sim doctor --no-compile` checks readiness without compiling). Flat aliases (`predict-step`, `predict-service`, `predict-tiers`, `compare-skus`, `compare-cohorts`, `study`, `structure`, `observations`) remain supported for script compatibility. `mindie sim report --from-script` normalizes `vllm-ascend` `FULL_DECODE_ONLY` wire configs via `STACK_HOOKS` and resolves local user-home HuggingFace checkpoints while emitting `<redacted>` across all outputs and error paths. Both `mindie doctor` and `mindie diag status` inspect GitHub CLI `hosts.yml` purely read-only (zero `gh` subprocesses, zero disk writes).
+
+### Checks before hardware optimization
+
+- `mindie check checkpoint` reads shard headers. QSA layers with matching index projections and configured dimensions store the gate alongside Q. An expert weight is deliberately floating point only when its full tensor name has an explicit `FLOAT` entry in the quantization description. Its actual storage counts toward capacity. Allow extra space for the KV cache and workspace.
+- In containers, `mindie check env` and `mindie check comm` check the runtime mask against logical device IDs. If only physical device 2 is mounted, request the lease for device 2 and use logical device 0 in the container. A single host can use a loopback `VLLM_HOST_IP`. Multiple hosts still need a routable address.
+- For a live process, `mindie check env --pid` recognizes an executable mapping of the exact vendor's `op_api/lib/libcust_opapi.so` even when the directory is absent from `LD_LIBRARY_PATH`. This evidence applies only to that process. Restart and verify after changing the environment.
+
+### Handing optimization tasks between hosts
+
+Load `mindie-optimize` on demand. Handle one hypothesis directly. With an existing diagnosis, inspect traces and code or prepare a patch without initializing a campaign or registering tasks. When authorized, use native workers for independent hypotheses. Keep coupled changes to kernels, scheduling and settings with one worker. The parent owns priorities, device budget, leases and acceptance.
+
+**Reuse a working baseline.** Start with the trace of an existing launch that meets the target constraints. Otherwise look for measurements on the same model, then check the matching vLLM-Ascend revision under `docs/source/tutorials/models/`, `recipes/models/` or `recipes/overlays/`. Read an overlay with its base recipe and hardware variant. When borrowing from another model, choose one reference by hardware, software stack, topology, serving mode, traffic and executed paths. Preserve target weights, precision and model-specific settings. Check memory, active paths and a representative request. Reference measurements apply only to the original workload.
+
+For example, adapting a four-device MoE recipe to one device can preserve compatible graph and cache settings while dropping distributed expert and communication options. Record the source, differences and effective settings. Keep this baseline fixed unless new evidence warrants another configuration. If speculative decoding is costly, check useful tokens per step and step time before comparing MTP depths. Evaluate a change of quantized checkpoint separately for quality. When calibrated simulation covers the workload, `exp screen-import` can import a shortlist. Keep unsupported cases open and measure gains before accepting them.
+
+Before requesting devices, consider what decision the measurement could change and which conditions must hold. Options include existing traces, weights from selected layers, a subgraph replay or expert reduction with `mindie dbg slim-moe` for supported models. For expert imbalance, try a shorter replay that preserves routing distribution and communication groups. If the original behavior disappears in the smaller baseline, revisit the test. Direct calls may bypass dispatch, so check that the target workload selects the new path. Limit local claims to the measured scope. When service interactions are essential, a bounded service comparison can be the first test.
+
+Use forced balance only as a timing reference for MoE. Compare grouped matmul at fixed deployment placement and per-expert row counts under typical and tail loads. For communication also preserve source-to-destination assignments. For changes before routing, check downstream logical Top-K expert IDs and weights. Disable forced routing for service validation and use the target deployment's EPLB policy.
+
+A short message is enough. For example, “Check whether the 16-row and 64-row cases reach the new implementation using the R0 trace. Return evidence and a recommendation. If you need hardware, identify the open question and estimate card-seconds.” Verify and save each result before filling the slot. Reuse a worker for a dependent follow-up. Compare alternatives over the same boundary. Isolate writers or parallelize reads and serialize edits.
+
+**Optional task board.** Use `exp task` for handoffs across sessions, competing claims or persistent dependencies. Respect existing claims. Hardware measurements still require a budget and lease. They can run without task registration.
+
+Use `plan` to preview observations ranked by duration without `exp init` or `--campaign`. Generated briefs assume fixed launch settings and ask for a patch or evidence to stop. Use `exp task add` to hand off coupled changes, shared experiments or tasks with custom priorities.
+
+**Place computation on the task server.** Each worker runs `export MINDIE_TASK_TARGET="$data_host"` on the coordinator with its registered host alias or `alias/container`. For supported commands, an omitted or `auto` target inherits that assignment. An explicit remote target overrides it. Bound tasks reject explicit `local`. Run commands without placement support inside the server checkout. Verify the actual host on retries. Unbound commands retain their defaults and `auto` can select local execution.
+
+Set the variable before starting the host. The Codex installer registers only its name so each launch can inherit a different value. A running MCP server cannot see a later shell export. When switching servers, pass an explicit target or use the CLI in the bound shell. Avoid pinning a single value across tasks.
+
+Remote commands and file tools in both the CLI and MCP honor the task binding. For an omitted `target` or `default`, the task target takes precedence over `default_alias` in `machines.json`. Set the variable before starting the MCP server. When switching tasks, restart the server or supply the new target explicitly. Existing jobs resume at their saved endpoints.
+
+**Analyze on the data host.** Use absolute paths there for both trace and output. Remote T2 jobs run on the host CPU and stage the runtime as needed. The raw trace and full C7 report stay there. The coordinator receives bounded results and owns the task ledger.
+
+Start a small test when a hotspot and representative inputs are known. Refine boundaries only if they could change ranking, reproduction or acceptance. Use either entry point independently.
+
+**Read a whole capture in place.** For an existing DB or capture directory, the first command below is sufficient. `--phases` queries SQLite per rank without exporting CSV, a trace file or a full analysis report. `workload` identifies prefill, decode, mixed PD or unknown work. `load` describes ramp-up, stable load, drain or a transition. The reader prefers context and generation counts from one scheduler invocation. Otherwise it infers candidates from executed operators in a single primary forward and projection shapes. Inspect `basis` and `evidence`. Padded rows cannot establish request count. `steady_decode_candidate` is a diagnostic hint. Host scheduling annotations cannot establish device boundaries. Keep clocks rank-local. During a whole run, pure prefill after generation starts a fresh load trend. For long traces use `--output "$phases"` to keep the complete intervals on the data host. The receipt includes `phase_preview` with the most consecutive batches for each workload and load combination. `steady_decode_intervals` counts all candidate intervals.
+
+**Export only when starting from raw files.** If the server supports deferred parsing, let torch_npu write raw data and release the device. Run `mindie profiler export-raw --target "$cpu_host" --root "$raw" --db-only --cpu-only` on a CPU host or container that can see those files. Use an absolute path on that host. Targets can use `host-alias/container-name`. The worker needs a matching torch_npu and the CANN toolkit with devlib. Vendor tools write DBs in place and skip directories with existing DBs. Some vLLM-Ascend versions export text synchronously by default. Configure the serving adapter to select DB output and defer parsing. Client iteration limits do not change server export behavior.
+
+**Capture during active decoding.** Warm a dedicated service with profiling enabled. In this example `stream_concurrently_and_join` represents the existing client. It calls `on_chunk(response_id)` for each token-bearing chunk and joins all clients before returning. Use a fresh `timings` directory on the trace host. Once every request has started streaming, another chunk from each triggers a background start. This example requests a two-iteration delay and a 12-iteration cap. Verify actual coverage in the DB.
+
+```python
+from mindie_agent.profiler import capture_decode_requests
+
+with capture_decode_requests(
+    timings, endpoint=url, profile_dir=trace, expected_requests=len(requests),
+    delay_iterations=2, max_iterations=12,
+) as on_chunk:
+    stream_concurrently_and_join(requests, on_chunk)
+```
+
+When the client knows the exact number of new tokens in every chunk, use `on_chunk(response_id, token_count=len(new_token_ids))` throughout the wave. Never pass cumulative counts, character counts or one per chunk by assumption. Otherwise supply just the ID. Only anonymous ordinals, timestamps and optional chunk counts are saved.
+
+`request_overlap.client_overlap` in `inventory --phases` and `decode.client_overlap` in `analyze` use the same client clock. They count `delivered_tokens` after the latest first chunk through the earliest last chunk and return `overlap_ns` and `tokens_per_s`. Counts and rates are null when any stream lacks timed counts. Profiled rates are diagnostic only. Never divide `wave_output_tokens` for the entire wave by `span_ms` for complete device intervals.
+
+With existing steady traffic, run `mindie profiler capture http start --endpoint "$url" --delay-iterations 2 --max-iterations 12 --receipt "$control"` on a host that can reach the service. Close with `mindie profiler capture http stop --endpoint "$url" --receipt "$control"` after the workload. Workflows accept `capture.online_http.delay_iterations` and `capture.online_http.max_iterations`. These options require server support. An acknowledgement confirms receipt only. Some servers block streaming during synchronous export. Measure service latency in separate unprofiled trials. Reconcile unknown actions before retrying.
+
+**Measure client throughput.** For an unprofiled single-host request log use `mindie profiler inventory --target "$data_host" --root "$requests" --request-kind "$kind" --json`. Use one JSON object per line, filtered by exact `kind` and grouped by a nonnegative integer `group`. Each wave needs unique `response_id` values, `prompt_tokens`, `first_ns`, `last_ns` and ordered `chunks` of [arrival time in ns, delivered tokens]. Count output after the latest first chunk through the earliest final chunk, excluding the left boundary. A median requires identical concurrency and input/output length distributions. Check `wave_count` and use `--output` to keep all waves when the receipt is truncated. Device intervals cannot establish client throughput or SLO compliance. Check `compare_hint.missing_fields` after the first run to fix missing comparison fields early. An empty list only indicates presence. The comparison validates values and cross-run alignment.
+
+`service_metrics` uses the same common throughput, whole-wave throughput, P95 TTFT and P95 TPOT as `compare`. TPOT divides each request's first-to-last chunk duration by its output token count minus one. Missing timestamps leave the affected metrics null. With inconsistent optional clocks, the report retains valid chunk observations, omits `service_metrics` and includes `service_metrics_error`.
+
+Each wave reports `delivered_chunks`, `chunks_per_s` and `tokens_per_chunk` on the same common interval. The last two multiply to the wave's `tokens_per_s`. Compare both factors when changing speculation depth or streaming policy. Clients can coalesce chunks. Use engine records for forward counts and draft acceptance.
+
+**Compare two service runs.** Start with two unprofiled runs of the same deployment and load to check A/A variability. Then compare the baseline and candidate with the same command. Each log uses its own client clock. Stable request keys allow response order and `response_id` to change.
+
+```bash
+mindie profiler compare --target "$data_host" "$before" "$after" \
+  --request-kind mixed --guard-kind qa --guard-reference "$labels" --output "$comparison"
+```
+
+- In addition to the single-log fields, selected records need a unique `key` per workload, lowercase hexadecimal `prompt_sha256`, nonempty integer `token_ids` and a successful `finish_reason` (`stop` or `length`). If recorded, `echoed_prompt_sha256` must agree with the input. Different requests, groups, prompt hashes or input/output lengths return `not_comparable`, exit 3 and a null `observed_ratio`. Invalid records and failed requests exit 2.
+- For a matched load, `observed_ratio` divides the candidate median throughput by the baseline median. Differences in output tokens, text or termination retain that ratio and set `accuracy=review_required`. The receipt includes the number of differences and the first zero-based position. Both reports and receipts omit keys, texts and token IDs. One comparison cannot establish an end-to-end speedup.
+- The receipt and report include `baseline_metrics` and `candidate_metrics`. Each contains the median common-window rate `common_tok_s` and the whole-wave rate `e2e_tok_s`. The latter divides all output tokens by the sum of wave durations, from the earliest `start_ns` to the latest `end_ns` in each wave. Every timed request must supply both timestamps for this metric.
+- `p95_ttft_ms` uses the time from `start_ns` to `first_ns` per request. `p95_tpot_ms` uses the time from `first_ns` to `last_ns` divided by the output token count minus one. Each percentile takes the value at one-based rank `ceil(0.95 × N)` across all timed requests in milliseconds. Multi-token chunks make TPOT a streaming estimate. Missing timestamps yield `null` only for affected metrics. Inconsistent clocks fail validation. No SLO threshold is assumed.
+- Checks are optional. Use `--guard-kind qa` for untimed requests that need no common streaming interval. For separate files, add `--guard-logs "$qa_before" "$qa_after"`. Only `qa` records from that JSONL pair are scored, even if the timed logs contain the same kind. The report identifies the two inputs by `guard.baseline_log_sha256` and `guard.candidate_log_sha256`. Use absolute paths on a remote host.
+- With `--guard-reference` also specify `--guard-kind`. Provide independent JSONL labels with `key`, `prompt_sha256` and a string `answer` covering every guard request in both logs. The tool uses `text.strip() == answer` to count `guard.baseline_correct`, `guard.candidate_correct` and `guard.both_wrong`. The `guard.same_wrong` count isolates identical wrong answers. Without labels it reports output agreement only. Scores apply solely to the selected examples.
+- Even when scores tie, check `guard.lost` for previously correct answers that regressed and `guard.gained` for previous errors corrected. The lists `lost_label_lines` and `gained_label_lines` each give up to 16 line numbers in the label file, counting from one and including blank lines. The receipt omits prompts, answers and request keys.
+
+**Analyze and dispatch when useful.** Start with the first command. For one rank with device-derived phases, `variant_window` identifies the steady decode candidate with the most consecutive batches. `top_variants` groups complete device calls by kernel name, input shape, dtype and layout. It returns up to eight groups ranked by cumulative duration, with call counts. Dispatch independent small tests as soon as the inputs are representative. Callers can share input signatures and durations can overlap. This preview is omitted for scheduler markers and multiple ranks.
+
+In the same window, `repeated_sequences` lists up to four runs of short compute calls that repeat across cycles. It matches kernel names in order on one stream. Use the first time interval and stream ID to locate the caller. `total_ms` sums compute durations. Copies or synchronization can intervene. Check dependencies and critical path exposure before estimating savings. The list is empty without reliable stream IDs.
+
+With `--request-kind`, `inventory` and `compare` accept client JSONL files or run directories containing `requests.jsonl`. Pass the timing directory or either of its files, `profile-requests.json` or `clock-pairs.json`, to `--decode-requests`. Both files must be in the same directory. The data host resolves the paths without searching other runs.
+
+Use the next two commands to verify cycles, distinguish callers or prepare resumable tasks. Set `$source_digest` to the baseline source fingerprint in `sha256:<64 lowercase hex digits>` form. Keep the small `$receipt` on the coordinator and the full C7 `$report` on the data host.
+
+```bash
+export MINDIE_TASK_TARGET="$data_host"
+mindie profiler inventory --root "$trace" --phases --json
+mindie profiler analyze --root "$trace" --decode-requests "$timings" --source db --skip-db-pmu --hash --group-by kernel --top 80 --output "$report" > "$receipt"
+mindie exp task plan --from-analysis "$receipt" --baseline "$source_digest" --config-key "$key" --top 4 --json
+```
+
+Both `profiler analyze` and `profiler advisor` accept `--skip-db-pmu` to skip the DB's `TASK_PMU_INFO` table and keep timings, counts and shapes. If the PMU row budget is exceeded and only timings and shapes are needed, rerun the same window with this option. Check `db_pmu_skipped` in the result. For a hypothesis that needs counters, omit the option and select a short representative interval. `--max-rows` cannot raise the independent PMU cap.
+
+For a single rank you can also add `--decode-requests "$timings"` to the first command. This directory contains two JSON arrays. In `profile-requests.json` give each stream a unique `response_id` and the first and last token-bearing chunk times `first_ns` and `last_ns` on the monotonic clock. In `clock-pairs.json` record `lo_mono_ns`, `realtime_ns` and `hi_mono_ns` at least before and after the wave. Only anonymous IDs and timestamps are needed. `analyze` verifies complete primary and draft cycles inside the shared interval, section costs and hotspot totals. `--from-analysis` checks the host and report hash. You can also use `--profile "$report"`. A primary forward alone cannot establish a scheduler step. Without request timings, use `--auto-step` to discover native markers or complete forwards. Use `--unit ns --window "$begin_ns:$end_ns"` for measured boundaries and `--full-range` for isolated replays. `--phase` describes the scene only.
+
+For one DB interval use `profiler correlate --target "$data_host" --root "$trace" --unit ns --window "$begin_ns:$end_ns" --kernel-name "$kernel" --output "$calls"` to check device tasks against host calls. Check `selected_task_count`, `matched_task_count` and ambiguous IDs. Use `profiler sql --target "$data_host" --db "$db" --query "$query" --output "$rows"` to check a specific pattern. Both remote commands require output paths. Stacks and query rows stay on the data host. The receipt counts result rows in `row_count`. A `SELECT COUNT(*)` normally returns one row.
+
+Write a separate report and rerun the preview. `hotspot_count` counts rows retained under `--top`. The receipt's `top_kernels` previews a subset. Use `--group-by variant` for input shapes in the same window. Use `profiler kernels --target "$data_host" --root "$trace" --output-dir "$catalog"` for a capture-wide catalogue. Use `profiler advisor` for rule suggestions in the selected window. Run `profiler compare --target "$data_host" "$before" "$after" --diff-mode strict --output "$comparison"` to check comparability. Remote advice and comparison both require output paths. When the status is `not_comparable`, resolve the evidence gap in `first_reason`.
+
+Use `kernels --root` to look up capture-wide shapes. To reuse observed timings, switch to `--manifest "$manifest"`. Give absolute data-host paths in `roots`. Each entry in `contexts` matches a path `prefix` and supplies the recorded `hardware_key`, `environment_key`, `capture_group` and `split` under `context`. Preserve the `heldout` split. Review `cost_variants` and `gap_reasons`. These samples cover captured device execution only.
+
+Optionally pass the same non-secret `--config-key` as the baseline `exp propose`. It becomes part of each brief and the task and plan IDs. The same implementation still shares a writer scope. Send the matching launch record with the assignment. Omit this option if only a trace is available. To share this queue across sessions, repeat the same arguments and enqueue the batch in an existing campaign. Set `$plan` from the returned `payload.plan_id`.
+
+```bash
+mindie exp task plan --campaign decode --target "$data_host" --from-analysis "$receipt" --baseline "$source_digest" --config-key "$key" --top 4 --pick 3 --pick 1 --enqueue --json
+mindie exp task next --campaign decode --plan "$plan" --owner worker-1 --max-active 2 --ttl 900 --json
+mindie exp task list --campaign decode --plan "$plan" --json
+```
+
+- `--pick` selects one-based preview positions in dispatch order. The example selects only 3 and 1. Use the `plan_id` returned when enqueuing that selection. Omit `--pick` to keep all positions. Merge observations of one cause into a single custom task. Have the coordinator supply a hypothesis, a minimal test case and a stop condition.
+- For `--decode-requests --group-by kernel`, each previewed hotspot has a `leading_variant` with the shape, type, format, call count and original `variant_inputs` index of its costliest input by device time. Workers can start from this input. The brief includes the report location and up to two inputs with the highest device time. Divide each section's calls by its primary interval count to compare frequency. Clipped calls suppress per-call means. The report retains shapes, types, layouts, section counts and durations of every input under `variant_inputs` so workers can select a small replay.
+- Preview a replay with `mindie profiler bench run-plan --plan "$plan_file" --campaign-dir "$store" --dry-run`. For A5 FP8 × MXFP4 `grouped_matmul`, set `dtypes.input=fp8_e4m3`, `dtypes.weight=mxfp4`, `dtypes.output=bf16`, `layouts.input=ND` and `layouts.weight=FRACTAL_NZ` separately in the `mindie-bench-plan/2` case's `canonical_key`. K must be a multiple of 64. Include zeros in `per_expert_token_counts` in expert order, with sum M. To compare skew, hold M and the set of nonempty experts fixed. Forced balance can change how many experts run. Verify the actual layout and output on the device after the preview.
+- `--enqueue` registers the batch atomically. Reimporting the same report at the same location with the same baseline and dependencies preserves claims and submissions. Repeat `--depends-on` for required handoffs. Keep the report and trace. Their hashes check content consistency only.
+- `plan` sorts by observed milliseconds. It combines retained shapes for one kernel name and semantic block on the most exposed rank. Confirmed false wait hotspots are excluded. It also includes the largest individual internal gap. Nearby kernels offer leads only. This ordering cannot predict end-to-end gains. Group observations of the same delay and assign work separately by impact and cost of verification. Report measured gains for the bundle. Individual attribution requires a separate control.
+- `next` skips unmet dependencies and scope conflicts and claims work in one transaction. Only `payload.state=claimed` starts a new member. Read `task_id` and `attempt` from `payload.task`. On `resume`, check the existing member for this owner. `capacity` means all slots are held, `blocked` means no remaining item is eligible, `reconcile` requires investigation and `complete` means all items have been delivered. Use a consistent `--max-active` within each plan. Expired assignments hold slots. The coordinator manages direct claims and aggregate concurrency across plans.
+- Call `next` again after each submission and verified recovery. The CLI selects and claims work. The native host starts members. After context loss, recover the plan from `plan_ids` in `list --compact` and use `list --plan` to see the original order.
+
+| Host | Dispatch |
+| --- | --- |
+| [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | Explicitly delegate when authorized. Keep a persistent parent session for parallel CLI runs and check for a child ID after each spawn. Start a fresh subagent for each independent point. Reuse a thread only for a closely related follow-up. |
+| [DSH](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/subagent/tool-subagent/README.md) | Use the current profile's native tools. When using the ledger, associate each child ID with its task and attempt. In headless mode use bounded waits and status checks to collect results. A parent can exit successfully with tasks outstanding. |
+| [Antigravity Swarm](https://antigravity.google/docs/swarm/) | Launch from the [CLI](https://antigravity.google/docs/cli/headless/) with `agy --output-format stream-json --print "/swarm …"`. Verify expansion and member events, then assign named tasks on the board. Check access to scripts and imports. Use absolute paths in multi-directory projects. Save the parent ID. Verify each deliverable even on a successful exit. After a timeout, use `--conversation` to inspect the same board. Waiting members can resume. Removing one can delete its working copy. |
+
+Use batches when individual completions are unavailable and run serially without delegation. After a host switch or context compaction, check existing workers, files, live jobs and leases. If using a ledger, point `MINDIE_EXP_LEDGER` at the same file on the same control machine and check `exp task list` and `exp status`. This example saves a patch in an existing campaign. Use `payload.attempt` from the current claim for `--attempt`, shown here as 1.
+
+```bash
+mindie exp task add --campaign decode --task pack --scope layout --brief "Inspect the R0 layout conversion and submit a patch" --json
+mindie exp task claim --campaign decode --task pack --owner worker-1 --ttl 900 --json
+mindie exp task submit --campaign decode --task pack --owner worker-1 --attempt 1 --file candidate.patch --json
+mindie exp task list --campaign decode --compact --json
+mindie exp task list --campaign decode --task pack --json
+mindie exp task recover --campaign decode --task pack --output recovered.patch --json
+```
+
+- `--compact` groups IDs under `ready`, `blocked`, `claimed`, `reconcile` and `submitted`. Inspect a single assignment with `--task`. Readiness reflects dependencies and scopes at one instant. Claim successfully before dispatch. If `truncated=true`, verify `spill.path` against `spill.sha256` and read the full result or narrow the query. Never schedule from a preview.
+- `--scope` is an exact exclusion label within a campaign. `--depends-on pack` waits only for delivery. Check measured verdicts separately for performance dependencies. Recover the artifact to a new path outside the working copy and verify its digest and contents before removing the worker.
+- Use `renew` before expiry. Only after confirming the previous attempt and any associated jobs have stopped, use the same `--owner` and `--attempt` with `requeue --confirmed-stopped`. Expiration never redispatches automatically. Late submissions cannot overwrite a newer attempt.
+- Before acquiring devices, pass the proposal's `--exp-id`, actual `--slots` and maximum total `--duration-seconds` to `exp gate`. Proceed only on `submit`. The workload's measurement program supplies real paired results to `exp record` through inline `trials` or a separate `--pr-ab-file`. Board messages and patch digests cannot establish performance gains.
 
 ### `mindie sim` & Workflow Execution Contracts (Bilingual Export, Zero-Spill & Host Safety)
 
@@ -193,6 +349,8 @@ mindie workflow list --json
 mindie workflow resume <campaign_id>
 ```
 
+For disaggregated serving, inspect the first event from `triage`. An explicit EP window assertion preserves the required and configured bytes and rounds the minimum up to whole MiB. Check each rank’s `HCCL_BUFFSIZE_EP`, maximum dispatch batch and free device memory before resizing. An unpack error directly after a generated kernel frame calls for checking signatures and isolated cache directories. The exception alone cannot establish a cache collision.
+
 ---
 
 ## Four-Tier Graded Knowledge Retrieval & Distillation
@@ -229,6 +387,8 @@ mindie kb distill \
 # Sync public feeds/ atomically (or set MINDIE_KB_FEEDS_ROOT for direct read-only lookup)
 mindie kb sync --json
 ```
+
+Quick distillation derives an ID from the title. Submitting the same content again leaves the revision unchanged. If that ID already holds different content, the command preserves it and returns `duplicate_detected`. Pass `--update <ref>@<revision>` to revise the original or `--force-new` to keep both. The flags are mutually exclusive. Use `--dry-run` to preview either operation.
 
 > **Outbound Publishing Gate**: `mindie kb publish` requires explicit opt-in consent (`contribute-kb` or `contribute-all` for an authorized project root via `mindie sharing`) and passes every staged file through fail-closed dual-layer redaction (`redact_local` + `gitleaks >= 8.30.1`). See [Privacy & Security](./privacy-and-security.en.md).
 

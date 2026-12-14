@@ -11,20 +11,16 @@
 """Progressive CLI for the compact MindIE profiler core.
 
 [Role]
-  Expose explicit subcommands — ``inventory``, ``analyze``, ``correlate``,
-  ``compare``, ``sql``, offline ``camodel``, the ``fabric-probe`` planner and
-  the standalone ``bench`` group — plus a legacy no-subcommand ``analyze``
-  form.  Parse explicit windows, ranks, source preferences, and bounded query
-  limits, then print or atomically write JSON.
+  Parse profiler commands, ranks, windows, sources and query limits. Write
+  reports on the data host and return bounded summaries via the CLI adapter.
 
 [Invariants]
-  * No command infers a step from kernel rows; absent windows are a usage
-    error unless ``--full-range`` is explicit.
+  * Auto-selection prefers native steps. Complete primary forwards can give
+    local time intervals without asserting scheduler step IDs or steady state.
   * ``analyze`` computes content SHA256 only with ``--hash``; the default
     identity is path+size_bytes+mtime_ns+schema_version.
   * ``sql`` is read-only and bounded; a limit overflow is an error, never a
     silent truncation.
-  * ``bench`` dispatches lazily and imports no torch runtime at parse time.
   * Errors are reported with a non-zero exit code and an actionable message.
 
 [Timeouts & Locks]
@@ -60,6 +56,7 @@ from mindie_agent.core.cli_kit import (
 )
 from mindie_agent.core.io import atomic_write_text, read_text_utf8
 from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError
+from mindie_agent.core.task_target import resolve_task_target, task_target
 
 from ..capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
 from ..sources import _dfx_trace
@@ -101,6 +98,8 @@ _PRIMARY_COMMANDS = ("capture", "analyze", "compare", "reconcile", "inventory", 
 EXPLICIT_STREAM_COMMANDS = frozenset({"version", "doctor", "inventory", "analyze", "correlate", "sql"})
 _HIDDEN_SUBCOMMANDS = ("profile",)
 _INSPECT_COMMANDS = frozenset({"inspect-op", "inspect-op-abi"})
+_REMOTE_REPORTS = frozenset({"advisor", "compare", "correlate", "sql"})
+_DATA_HOST_COMMANDS = _REMOTE_REPORTS | {"analyze", "inventory", "kernels", "export-raw"}
 
 
 def _unknown_command_message(command: str, *, include_choices: bool = False) -> str:
@@ -277,6 +276,12 @@ def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--full-range", action="store_true", help="explicitly analyze each source's full captured range")
     parser.add_argument("--auto-step", action="store_true", default=None,
                         help="select post-warmup native steps or complete primary forwards per rank")
+    parser.add_argument(
+        "--decode-requests", metavar="PATH",
+        help="select complete single-rank primary and draft cycles during concurrent streaming. "
+             "Use the directory containing profile-requests.json and clock-pairs.json on the trace host, "
+             "or either of those files",
+    )
     parser.add_argument("--jobs", type=_jobs_value, default=None,
                         help="bounded rank-parallel jobs (an integer, or 'auto')")
     parser.add_argument("--unit", choices=("us", "ns", "ms"), default="us", help="unit for window bounds (default us)")
@@ -291,6 +296,10 @@ def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
         help="hotspot grouping: shape/dtype/format variant (default) or kernel name",
     )
     parser.add_argument("--max-rows", type=int, default=1_000_000, help="per-window row budget")
+    parser.add_argument(
+        "--skip-db-pmu", action="store_true",
+        help="keep task timing and shapes without loading DB PMU counters (reported as a limitation)",
+    )
     parser.add_argument("--query-timeout-s", type=float, default=20.0, help="sqlite query deadline")
     parser.add_argument("--csv-timeout-s", type=float, default=30.0, help="CSV scan deadline")
     parser.add_argument("--offline-export-timeout-s", type=float, default=DEFAULT_EXPORT_TIMEOUT_S,
@@ -359,8 +368,11 @@ def _export_raw_parser(*, out_stream: Any = None, err_stream: Any = None) -> arg
         err_stream=err_stream,
     )
     parser.add_argument("--root", required=True, help="Raw capture directory or bundle root")
+    add_analysis_target(parser)
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_EXPORT_TIMEOUT_S, help="Export deadline")
     parser.add_argument("--max-process-number", type=int, default=4, help="Maximum PyTorch parser workers")
+    parser.add_argument("--db-only", action="store_true", help="request only DB output for raw torch_npu captures")
+    parser.add_argument("--cpu-only", action="store_true", help="use the CANN toolkit offline libraries without an NPU")
     return parser
 
 
@@ -372,7 +384,18 @@ def _analyze_parser(
         allow_abbrev=False, out_stream=out_stream, err_stream=err_stream,
     )
     _add_analyze_arguments(parser)
+    if command in {"analyze", "advisor"}:
+        add_analysis_target(parser)
     return parser
+
+
+def add_analysis_target(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--target", default="local", metavar="HOST",
+        help="With mindie-agent, run on the data host (defaults to MINDIE_TASK_TARGET, otherwise local). "
+        "All paths including --output are on HOST. "
+        "Use auto only for shared paths.",
+    )
 
 
 def _inventory_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.ArgumentParser:
@@ -387,10 +410,20 @@ def _inventory_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
         "--root", "--remote-root", dest="root", required=True,
         help="profiling root, rank dir, or source file",
     )
-    parser.add_argument("--target", choices=("local",), default="local", help="inspect the local profiling root")
+    add_analysis_target(parser)
     parser.add_argument("--json", action="store_true", help="emit a mindie.result/1 envelope")
     parser.add_argument("--output", default=None, help="write JSON here (atomic); otherwise print to stdout")
     parser.add_argument("--max-dirs", type=int, default=4096, help="bounded directory walk (default 4096)")
+    parser.add_argument("--phases", action="store_true", help=(
+        "read workload and load intervals from DB, with replay inputs and repeated compute sequences "
+        "for device-inferred steady decode on a single rank"
+    ))
+    parser.add_argument("--request-kind", metavar="KIND",
+                        help="use --root FILE.jsonl or --root DIR containing requests.jsonl for per-group throughput")
+    parser.add_argument("--rank", action="append", help="--phases rank id or index (repeatable)")
+    parser.add_argument("--decode-requests", metavar="PATH",
+                        help="--phases timing directory or its profile-requests.json or clock-pairs.json")
+    parser.add_argument("--max-rows", type=int, help="--phases projection row budget per DB")
     parser.add_argument("--timeout-s", type=float, default=5.0, help="per-DB inventory deadline")
     parser.add_argument("--jobs", type=_jobs_value, default=None,
                         help="bounded rank-parallel jobs (an integer, or 'auto')")
@@ -399,7 +432,7 @@ def _inventory_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
         action="store_true",
         help=(
             "run fail-closed bundle integrity checks (non-empty kernel_details.csv, positive durations, "
-            "SHA256SUMS, npu-smi precheck, PipeUtilization/AICORE_FREQ telemetry, reject quarantined 26.1.1)"
+            "SHA256SUMS, npu-smi precheck, driver consistency, PipeUtilization/AICORE_FREQ telemetry)"
         ),
     )
     parser.add_argument(
@@ -449,7 +482,7 @@ def _correlate_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
     parser.add_argument("--steps-file", default=None, help="JSON steps file with explicit step windows")
     parser.add_argument("--full-range", action="store_true", help="use the DB's full TASK span")
     parser.add_argument("--auto-step", action="store_true",
-                        help="correlate the first post-warmup steady native step")
+                        help="correlate the first selected native step or complete primary forward")
     parser.add_argument("--unit", choices=("us", "ns", "ms"), default="us")
     parser.add_argument("--kernel-name", default=None, help="case-insensitive hotspot kernel name pattern")
     parser.add_argument("--min-gap-ms", type=float, default=None, help="only report device gaps at least this large")
@@ -457,6 +490,7 @@ def _correlate_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
     parser.add_argument("--limit", type=int, default=200, help="correlated call output cap")
     parser.add_argument("--timeout-s", type=float, default=20.0, help="sqlite deadline")
     parser.add_argument("--output", default=None, help="write JSON here (atomic); otherwise print to stdout")
+    add_analysis_target(parser)
     return parser
 
 
@@ -484,6 +518,7 @@ def _sql_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.A
     parser.add_argument("--timeout-s", type=float, default=10.0, help="query deadline")
     parser.add_argument("--no-resolve-strings", dest="resolve_strings", action="store_false", help="skip STRING_IDS companions")
     parser.add_argument("--output", default=None, help="write JSON here (atomic); otherwise print to stdout")
+    add_analysis_target(parser)
     return parser
 
 
@@ -565,6 +600,19 @@ def _analyze_failed_hard(report: Mapping[str, Any]) -> bool:
     )
 
 
+def _return_budget(ceiling: int) -> int:
+    raw = os.environ.get("MINDIE_PROFILER_MAX_RETURN_BYTES")
+    if raw is None:
+        return ceiling
+    try:
+        budget = min(ceiling, int(raw))
+    except ValueError as exc:
+        raise ProfilerUsageError("MINDIE_PROFILER_MAX_RETURN_BYTES must be a positive integer") from exc
+    if budget <= 0:
+        raise ProfilerUsageError("MINDIE_PROFILER_MAX_RETURN_BYTES must be a positive integer")
+    return budget
+
+
 def _run_analyze(
     argv: Sequence[str],
     *,
@@ -582,19 +630,14 @@ def _run_analyze(
     )
 
     args = _analyze_parser(out_stream=stdout, err_stream=stderr, command=command).parse_args(argv)
+    if command in {"analyze", "advisor"} and args.target != "local":
+        raise ProfilerUsageError(f"Use mindie-agent profiler {command} to route to a data host")
     return_budget = MAX_ANALYSIS_RETURN_BYTES
     if not args.full_report:
-        try:
-            return_budget = min(return_budget, int(os.environ.get(
-                "MINDIE_PROFILER_MAX_RETURN_BYTES", str(return_budget),
-            )))
-        except ValueError as exc:
-            raise ProfilerUsageError("MINDIE_PROFILER_MAX_RETURN_BYTES must be a positive integer") from exc
-        if return_budget <= 0:
-            raise ProfilerUsageError("MINDIE_PROFILER_MAX_RETURN_BYTES must be a positive integer")
+        return_budget = _return_budget(return_budget)
     windows = _collect_windows(args)
     if args.capture_evidence:
-        if windows or args.full_range or args.auto_step:
+        if windows or args.full_range or args.auto_step or args.decode_requests is not None:
             raise ProfilerUsageError("--capture-evidence supplies its own step windows")
         from ..capture.collector_evidence import verified_capture_windows
 
@@ -612,16 +655,20 @@ def _run_analyze(
             args.graph_task_time, operator_path=args.graph_op_summary, max_rows=args.max_rows,
             timeout_s=_remaining_budget(deadline_monotonic, float(args.csv_timeout_s)),
         )
+    from ..sources.request_timings import timing_directory
+
     report = analyze_profile(
         args.root,
         ranks=args.rank,
         windows=windows,
         full_range=args.full_range,
         auto_step=args.auto_step,
+        decode_requests=timing_directory(args.decode_requests, args.output),
         jobs=args.jobs,
         source=args.source,
         top_n=args.top,
         hash_sources=bool(args.hash),
+        skip_db_pmu=args.skip_db_pmu,
         max_rows=args.max_rows,
         query_timeout_s=_remaining_budget(deadline_monotonic, float(args.query_timeout_s)),
         csv_timeout_s=_remaining_budget(deadline_monotonic, float(args.csv_timeout_s)),
@@ -664,40 +711,71 @@ def _run_analyze(
         emit_report(report, None, stdout=stdout)
         return exit_code
     if args.output and graph is not None:
-        write_json_report(report, args.output)
+        from ..analyze.report import write_report
+
+        write_report(report, args.output)
     target = sys.stdout if stdout is None else stdout
+    profile_sha256 = None
+    if args.hash and args.output:
+        from mindie_agent.core.io import sha256_file
+
+        profile_sha256 = sha256_file(Path(args.output).expanduser())
     if args.rollup or not args.output:
         rollup = summarize_profiler_report_to_rollup(
             report, trace_dir=args.root, host="local", location="local", top_n=args.top,
         )
         rollup["ok"] = exit_code == 0
+        if profile_sha256:
+            rollup["profile_sha256"] = profile_sha256
         target.write(bounded_analysis_json(
             rollup, return_budget, preview_fields=ROLLUP_PREVIEWS,
         ))
         target.flush()
         return exit_code
-    _emit_analyze_receipt(report, args.output, args.top, return_budget, target)
+    _emit_analyze_receipt(report, args.output, args.top, return_budget, target, profile_sha256)
     return exit_code
 
 
 def _emit_analyze_receipt(
     report: Mapping[str, Any], output: str, top_n: int, return_budget: int, target: Any,
+    profile_sha256: str | None,
 ) -> None:
-    from .workflow_analysis import bounded_analysis_json, hotspot_preview, simulation_lineage
+    from dataclasses import asdict
+
+    from mindie_agent.contracts.trace_structure import ProfileWindow
+
+    from .workflow_analysis import (
+        bounded_analysis_json,
+        hotspot_preview,
+        primary_forward_preview,
+        simulation_lineage,
+    )
 
     summary = {
         "output": output,
         "schema_version": report["schema_version"],
         "ranks": list(report["step_accounting"]["rank_scope"]),
         "steady_steps": list(report["step_accounting"]["steady_steps"]),
+        "window": asdict(ProfileWindow.from_summary(report)),
+        "components": list(report["components"]),
+        "primary_forward_preview": primary_forward_preview(report),
         "query_elapsed_ms": report["source_identity"]["query_elapsed_ms"],
         "hotspot_grouping": report.get("hotspot_grouping"),
+        "hotspot_count": len(report["top_hotspot_kernels"]),
         "degraded": bool(report.get("degraded", False)),
         "limitations_count": len(report["limitations"]),
         "aggregate_only": bool(report.get("aggregate_only")),
         "top_kernels": hotspot_preview(report, top_n),
         **simulation_lineage(report),
     }
+    if report.get("unsliceable_reason"):
+        summary["unsliceable_reason"] = report["unsliceable_reason"]
+    if any(item.get("code") == "db_pmu_skipped" for item in report["limitations"]):
+        summary["db_pmu_skipped"] = True
+    if profile_sha256:
+        summary["profile_sha256"] = profile_sha256
+    if "decode" in report:
+        summary["decode"] = report["decode"]
     if "structure_mapping" in report:
         mapping = report["structure_mapping"]
         summary["structure_mapping"] = {
@@ -707,9 +785,20 @@ def _emit_analyze_receipt(
         if key in report:
             summary[key] = {"status": report[key].get("status")}
     target.write(bounded_analysis_json(
-        summary, return_budget, preview_fields=("ranks", "steady_steps", "top_kernels"),
+        summary, return_budget,
+        preview_fields=(("primary_forward_preview", "top_kernels") if "decode" in report
+                        else ("top_kernels", "primary_forward_preview")) + ("ranks", "steady_steps", "components"),
     ))
     target.flush()
+
+
+def _oversized_inventory(report: Mapping[str, Any], budget: int) -> bool:
+    # Stop at the wire limit even for a long trace with continuously changing batches.
+    for piece in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(report):
+        budget -= len(piece.encode("utf-8"))
+        if budget <= 0:
+            return True
+    return False
 
 
 def _run_inventory(
@@ -719,12 +808,40 @@ def _run_inventory(
     stderr: Any = None,
     deadline_monotonic: float | None = None,
 ) -> int:
-    from ..analyze.inventory import inventory_profile
+    from ..analyze.inventory import INVENTORY_SCHEMA, inventory_profile
 
     parser = _inventory_parser(out_stream=stdout, err_stream=stderr)
     if list(argv) == ["--schema"]:
         return _print_schema(parser, stdout)
     args = parser.parse_args(argv)
+    if args.target != "local":
+        raise ProfilerUsageError("Use mindie-agent profiler inventory to route to a data host")
+    if args.request_kind is not None:
+        from ..sources.request_timings import client_log_path, summarize_client_waves
+        from .workflow_analysis import bounded_analysis_json
+
+        if (args.phases or args.verify_bundles or args.write_index is not None or args.rank
+                or args.decode_requests is not None or args.max_rows is not None or args.require_pipe_utilization
+                or args.require_aicore_freq or args.no_require_precheck):
+            raise ProfilerUsageError("--request-kind reads a client JSONL file separately from ranks and bundles")
+        path = client_log_path(args.root)
+        if args.output and Path(args.output).expanduser().resolve() == path.resolve():
+            raise ProfilerUsageError("Use an --output distinct from the request JSONL file")
+        summary = summarize_client_waves(path, args.request_kind)
+        summary["schema_version"] = INVENTORY_SCHEMA
+        _check_deadline(deadline_monotonic)
+        if args.output:
+            write_json_report(summary, args.output)
+            summary["output"] = args.output
+        text = bounded_analysis_json(summary, _return_budget(SPILL_THRESHOLD_BYTES), preview_fields=("waves",))
+        if args.json:
+            return _emit_readonly_result(summary, stdout)
+        (stdout if stdout is not None else sys.stdout).write(text)
+        return int(ExitCode.OK)
+    if args.phases and (args.verify_bundles or args.write_index is not None):
+        raise ProfilerUsageError("--phases reads existing DBs only. Run bundle verification separately.")
+    if not args.phases and (args.rank or args.decode_requests is not None or args.max_rows is not None):
+        raise ProfilerUsageError("inventory --rank, --decode-requests and --max-rows require --phases")
     if args.verify_bundles or args.write_index is not None:
         from ..capture.bundle_verify import verify_bundles_root, write_harvest_index
 
@@ -765,8 +882,17 @@ def _run_inventory(
             emit_report(payload, None, stdout=stdout)
         return 0 if verified.total_bundles > 0 and verified.rejected_count == 0 else 1
     timeout_s = _remaining_budget(deadline_monotonic, float(args.timeout_s))
-    report = inventory_profile(args.root, max_dirs=args.max_dirs, timeout_s=timeout_s,
-                               jobs=args.jobs)
+    if args.phases:
+        from ..analyze.phases import inventory_phases
+        from ..sources.request_timings import timing_directory
+
+        report = inventory_phases(
+            args.root, ranks=args.rank, max_dirs=args.max_dirs,
+            decode_requests=timing_directory(args.decode_requests, args.output),
+            timeout_s=timeout_s, jobs=args.jobs, **({"max_rows": args.max_rows} if args.max_rows is not None else {}),
+        )
+    else:
+        report = inventory_profile(args.root, max_dirs=args.max_dirs, timeout_s=timeout_s, jobs=args.jobs)
     _check_deadline(deadline_monotonic)
     summary = {
         "output": args.output,
@@ -775,6 +901,24 @@ def _run_inventory(
         "limitations_count": len(report["limitations"]),
         "aggregate_only": bool(report.get("aggregate_only")),
     }
+    if args.phases and (args.output or "MINDIE_PROFILER_MAX_RETURN_BYTES" in os.environ):
+        from ..analyze.phases import phase_preview
+        from .workflow_analysis import bounded_analysis_json
+
+        budget = _return_budget(SPILL_THRESHOLD_BYTES)
+        if args.output or _oversized_inventory(report, budget):
+            summary.update(phase_preview(report))
+            if not args.output:
+                summary["hint"] = "Use --output on the data host for all intervals, or select a single --rank."
+            text = bounded_analysis_json(
+                summary, budget, preview_fields=("phase_preview", "top_variants", "repeated_sequences"),
+            )
+            if args.output:
+                write_json_report(report, args.output)
+            if args.json:
+                return _emit_readonly_result(summary, stdout)
+            (stdout if stdout is not None else sys.stdout).write(text)
+            return int(ExitCode.OK)
     if args.output:
         if args.json:
             write_json_report(report, args.output)
@@ -796,6 +940,8 @@ def _run_correlate(
     from ..analyze.segment import load_steps_file, parse_step_windows, parse_windows
 
     args = _correlate_parser(out_stream=stdout, err_stream=stderr).parse_args(argv)
+    if args.target != "local":
+        raise ProfilerUsageError("Use mindie-agent profiler correlate to route to a data host")
     windows = []
     if args.step_window:
         windows.extend(parse_step_windows(args.step_window, unit=args.unit))
@@ -823,6 +969,7 @@ def _run_correlate(
         "output": args.output,
         "schema_version": report["schema_version"],
         "rank_id": report["rank_id"],
+        "selected_task_count": report["host"]["selected_task_count"],
         "matched_task_count": report["host"]["matched_task_count"],
         "unmatched_ratio": report["host"]["unmatched_ratio"],
         "ambiguous_global_task_ids": report["aclgraph"]["ambiguous_count"],
@@ -859,6 +1006,8 @@ def _run_sql(
     from ..sources.sql import run_sql
 
     args = _sql_parser(out_stream=stdout, err_stream=stderr).parse_args(argv)
+    if args.target != "local":
+        raise ProfilerUsageError("Use mindie-agent profiler sql to route to a data host")
     query = args.query
     if args.query_file:
         try:
@@ -1003,9 +1152,11 @@ def _dispatch_command(
         from ..capture.offline_export import export_raw_trace_dirs
 
         args = _export_raw_parser(out_stream=stdout, err_stream=stderr).parse_args(rest)
+        if args.target != "local":
+            raise ProfilerUsageError("Use mindie-agent profiler export-raw to route to a data host")
         result = export_raw_trace_dirs(
             args.root, timeout_s=_remaining_budget(deadline_monotonic, args.timeout_s),
-            max_process_number=args.max_process_number,
+            max_process_number=args.max_process_number, db_only=args.db_only, cpu_only=args.cpu_only,
         )
         return emit_report(result, None, stdout=stdout)
     if command == "export-sim-case":
@@ -1279,10 +1430,11 @@ def _fabric_route(
     if as_json and args.dry_run:
         return _emit_fabric_dry_run(args, stdout)
     _, forwarded = _fabric_placement_parser().parse_known_args(rest)
-    if not args.dry_run and args.target not in {"local", "auto"}:
+    host = None if args.dry_run else resolve_task_target(args.target)
+    if host and host not in {"local", "auto"}:
         if run_remote is None:
             raise ProfilerUsageError("Use `mindie profiler fabric-probe` to route to a named target")
-        return run_remote(tuple(forwarded), args.target, args.outer_timeout_s, as_json=as_json, stdout=stdout)
+        return run_remote(tuple(forwarded), host, args.outer_timeout_s, as_json=as_json, stdout=stdout)
     if stdout is None:
         return fabric_main(forwarded)
     from contextlib import redirect_stdout
@@ -1302,9 +1454,47 @@ def _run_public_route(
     return _fabric_route(args, rest, as_json=as_json, stdout=stdout, guard_write=guard_write, run_remote=run_remote)
 
 
+def _route_profile_data(
+    command: str, rest: Sequence[str], *, as_json: bool, stdout: Any, stderr: Any,
+    run_analysis: Callable[..., int] | None,
+) -> int | None:
+    placement = _StreamArgumentParser(add_help=False, allow_abbrev=False, out_stream=stdout, err_stream=stderr)
+    add_analysis_target(placement)
+    placement.set_defaults(target=None)
+    target, forwarded = placement.parse_known_args(rest)
+    host = resolve_task_target(target.target)
+    if host is None or host == "local":
+        return None
+    if not host.strip():
+        raise ProfilerUsageError("Provide a nonempty data host")
+    if run_analysis is None:
+        raise ProfilerUsageError("Use mindie-agent profiler to dispatch analysis to the task host")
+    if command in {"analyze", "advisor"}:
+        parser = _analyze_parser(command=command, out_stream=stdout, err_stream=stderr)
+    elif command == "inventory":
+        parser = _inventory_parser(out_stream=stdout, err_stream=stderr)
+    elif command == "export-raw":
+        parser = _export_raw_parser(out_stream=stdout, err_stream=stderr)
+    elif command == "correlate":
+        parser = _correlate_parser(out_stream=stdout, err_stream=stderr)
+    elif command == "sql":
+        parser = _sql_parser(out_stream=stdout, err_stream=stderr)
+    else:
+        parser, _ = _subcommand_schema_parser(command, forwarded)
+    options = parser.parse_args(forwarded)
+    if command in {"analyze", "advisor"} and options.full_report:
+        raise ProfilerUsageError("Remote analysis returns a summary. Use --output on the data host.")
+    if command in _REMOTE_REPORTS and not options.output:
+        raise ProfilerUsageError(f"Remote {command} requires --output on the data host")
+    if command == "inventory" and (options.verify_bundles or options.write_index is not None):
+        raise ProfilerUsageError("Run bundle verification and indexing on the data host")
+    return run_analysis((command, *forwarded), host, options, as_json=as_json, stdout=stdout)
+
+
 def run_cli(
     argv: Sequence[str], *, stdout: Any = None, stderr: Any = None,
     guard_write: Callable[[str], Path] | None = None, run_remote: Callable[..., int] | None = None,
+    run_analysis: Callable[..., int] | None = None,
 ) -> int:
     """Unified product entry point with native parser ownership."""
     raw = list(argv)
@@ -1319,6 +1509,19 @@ def run_cli(
         parser.print_help()
         return 0
     command, *rest = args
+    if command in _DATA_HOST_COMMANDS and not {"-h", "--help"}.intersection(rest):
+        try:
+            if task_target() or any(token.partition("=")[0] == "--target" for token in rest):
+                result = _route_profile_data(
+                    command, rest, as_json=as_json, stdout=stdout, stderr=stderr, run_analysis=run_analysis,
+                )
+                if result is not None:
+                    return result
+        except InputPayloadError as exc:
+            return emit_error_result(exc, as_json=as_json, stdout=stdout, stderr=stderr)
+        except ProfilerUsageError as exc:
+            return emit_error_result(InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS"),
+                                     as_json=as_json, stdout=stdout, stderr=stderr)
     if as_json and command in _INSPECT_COMMANDS:
         return _run_inspect_json(command, rest, stdout=stdout, stderr=stderr)
     if as_json and command == "inventory":
@@ -1331,6 +1534,8 @@ def run_cli(
         return main(args, stdout=stdout, stderr=stderr)
     try:
         return _run_public_route(command, rest, as_json=as_json, stdout=stdout, stderr=stderr, guard_write=guard_write, run_remote=run_remote)
+    except InputPayloadError as exc:
+        return emit_error_result(exc, as_json=as_json, stdout=stdout, stderr=stderr)
     except ProfilerUsageError as exc:
         return emit_error_result(InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS"),
                                  as_json=as_json, stdout=stdout, stderr=stderr)
@@ -1400,6 +1605,10 @@ def main(
         command = raw[0] if raw and raw[0] in known_commands else "analyze"
         rest = raw[1:] if raw and raw[0] in known_commands else raw
         try:
+            if command in _DATA_HOST_COMMANDS and not {"-h", "--help"}.intersection(rest) and os.environ.get(
+                "MINDIE_TASK_TARGET",
+            ):
+                raise ProfilerUsageError("Use mindie-agent profiler to dispatch analysis to the task host")
             _check_deadline(deadline_monotonic)
             if max_rss_mib is not None:
                 _apply_linux_heap_rlimit(max_rss_mib)

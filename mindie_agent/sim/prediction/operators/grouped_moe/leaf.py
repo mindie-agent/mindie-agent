@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -57,6 +56,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     PipeWorkTerm,
     ResourceWorkTerms,
+    StageRole,
     SyncEdge,
 )
 from mindie_agent.sim.ir.leaf_specs import (
@@ -65,14 +65,26 @@ from mindie_agent.sim.ir.leaf_specs import (
     MxQuantEpilogueParams,
 )
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, invocation_tensor_scale_demand
+from mindie_agent.sim.ir.physical_plan import (
+    GMM_ACTIVATION_SCALE_PORTS,
+    GMM_WEIGHT_SCALE_PORTS,
+    PhysicalKernelOp,
+    estimated_group_rows,
+    invocation_tensor_scale_demand,
+)
+from mindie_agent.sim.ir.physical_plan import zipf_active_experts as zipf_active_experts
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.operators.matrix.dense_leaf import (
+    matrix_fixpipe_terms,
+    matrix_handoff_ms,
+    matrix_load_cap,
+    matrix_paired_aivs,
+)
 from mindie_agent.sim.prediction.operators.vector.leaf import (
     vector_program_ub_peak,
     vector_term_stages,
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.common import inclusion_probability as _common_inclusion_probability
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.operators import operator_choice
 
@@ -163,31 +175,6 @@ def normalize_group_rows(
     return tuple(counts)
 
 
-def zipf_active_experts(experts: int, assignments: float, tokens: int) -> float:
-    """Expected occupancy with harmonic per-token inclusion weights.
-
-    Saturate each expert's inclusion probability at one and redistribute the
-    remaining mass so a token contributes at most one row to any expert.
-    Tokens are independent; choices within a token need not be independent.
-    """
-    if not experts or assignments <= 0 or tokens <= 0:
-        return 0.0
-    mass = assignments / tokens
-    if mass >= experts:
-        return float(experts)
-    remaining = math.fsum(1 / rank for rank in range(1, experts + 1))
-    for rank in range(1, experts + 1):
-        scale = mass / remaining
-        if scale <= rank:
-            return rank - 1 + math.fsum(
-                _common_inclusion_probability(float(tokens), scale / index)
-                for index in range(rank, experts + 1)
-            )
-        mass -= 1
-        remaining -= 1 / rank
-    return float(experts)
-
-
 _FUSION = "gmm_swiglu_quant_fusion"
 _FUSED_SYMBOLS = frozenset({
     "GroupedMatmulSwigluQuant", "GroupedMatmulSwigluQuantV2",
@@ -217,15 +204,33 @@ _SUPPORTED_ABIS = MappingProxyType({
 })
 _MX_SCALE_BLOCK = 32
 _ACCUMULATOR_BYTES = 4
+_DEQUANT_CAST_OPS_PER_OUTPUT = 2  # INT32->FP32 cast on both gate and up halves.
 _GROUP_OFFSET_OPS = 3  # A, B and C offsets per live group.
 _INT4_UNPACK_OPS_PER_BYTE = 3
 _LEGACY_TILE_M = 128
 _HALF_TILE_M = 256
 _ANTIQ_TILE_M_WITH_BIAS = 240
 _A5_HALF_L0_TILE_K = 64
+# GMMTiling::FindBestSingleNPertoken and NZ MX use fixed per-owner panel sizes.
+_DECODE_MAX_GROUP_ROWS = 32
+_DECODE_SINGLE_N = 1024
+_MX_NZ_L1_SLOTS = 3
+_MX_K_PANEL_BYTES = 128
+_CUBE_FRACTAL_BITS = 256
+# CountMaxDim reserves one channel scale vector for each branch plus output.
+_DEQUANT_HOST_RESERVED_BYTES = 1024
+_DEQUANT_UB_LINE_BYTES = 32
+_DEQUANT_SCALE_COLUMNS = 3
+_DEQUANT_GUARD_ELEMENTS = _DEQUANT_UB_LINE_BYTES // _ACCUMULATOR_BYTES
+_DEQUANT_PACK_WIDTHS = (2048, 4096)
+_DEQUANT_PACK_ELEMENTS = 4096 * 4
+_DEQUANT_CAST_SCALE_NARROW_OPS = 4
+_MSD_CORRECTION_OPS = 3
+_SWIGLU_ROW_QUANT_OPS = 4
 _ANTIQ_M_RESPLIT = 4
 _L1_PANEL_K = 256
 _PING_PONG_SLOTS = 2
+_FOLDED_PANEL_MIN_BATCHES = 3  # Prologue (1) + steady (N-2) + tail (1) folds only batches > 3.
 _CUBE_TILE_N = 256
 _CUBE_FRACTAL_MN = 16
 _TILE_OFFSET_OPS = 3  # Output tile A, B and C coordinates.
@@ -235,6 +240,15 @@ _FP32_BYTES = 4
 _EPILOGUE_VECTOR_LANES = 16
 _EPILOGUE_FRAGMENT_BYTES_PER_LANE = 12  # FP32 gate, value and output.
 _MAX_PANEL_PIPELINE_BATCHES = 32  # Bound replay stages independently of bank size.
+_A8W4_K_UNIT = 64  # Arch22 INT4 packed K-alignment (32 bytes = 64 nibbles).
+_A8W4_MSD_MAX_K = 18432  # Arch22 MSD UB pre-process row ceiling.
+_A8W4_MSD_N_OVER_M_RATIO = 4  # Arch22 MSD aspect-ratio trigger N / avg_m > 4.
+_FP8_BLOCK_QUANT_K = 128  # Arch35 128x128 block-quant K group extent.
+_FP8_BLOCK_ACCUM_OPS = 2  # Scale multiply + running FP32 accumulate per K group.
+_OPS_PER_TFLOP = 1e12
+_FP8_DTYPES = frozenset({DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2})
+_BIAS_PORT_NAMES = frozenset({"bias", "biases"})
+_OFFSET_PORT_NAMES = frozenset({"antiquant_offset", "weight_zero_point", "offset"})
 _NZ_LAYOUTS = frozenset({"NZ", "FRACTAL_NZ", "FRACTAL_NZ_C0_16", "FRACTAL_NZ_C0_32"})
 
 
@@ -288,7 +302,9 @@ def _groups(op: PhysicalKernelOp, spec: MatrixKernelSpec, group: GroupedMatrixPa
         if rows and rows != counts:
             raise ValueError("grouped_matrix_group_list_routing_mismatch")
         rows = counts
-    if not rows and group.group_list_type == "none":
+    # Count/cumsum describe the on-device encoding. A runtime group_list
+    # port does not supply a host-side histogram during blind compilation.
+    if not rows and not group.group_list and group.group_list_type != "key_value":
         # The weight port carries the rounded occupancy and the full bank extent.
         banks = declared_banks = 1
         for port in op.input_ports:
@@ -300,19 +316,7 @@ def _groups(op: PhysicalKernelOp, spec: MatrixKernelSpec, group: GroupedMatrixPa
                 if shape[0] > banks or (shape[0] == banks and physical > declared_banks):
                     banks = shape[0]
                     declared_banks = physical
-        declared_banks = max(banks, declared_banks)
-        if cohort_tokens <= 0:
-            # Without cohort geometry, each assignment could come from a different token.
-            cohort_tokens = max(1, spec.m)
-        minimum = min(declared_banks, _ceildiv(spec.m, cohort_tokens))
-        if op.implicit_weight_scale_bytes or any(port.port_name == "weight" and port.scale_bytes for port in op.input_ports):
-            banks = max(minimum, banks)
-        elif declared_banks > 1 and spec.m > 0:
-            expected = zipf_active_experts(declared_banks, spec.m, cohort_tokens)
-            banks = max(minimum, round(expected))
-        per_bank, tail = divmod(spec.m, banks)
-        rows = (per_bank + 1,) * tail + (per_bank,) * (banks - tail) + (0,) * (declared_banks - banks)
-        return rows, minimum
+        return estimated_group_rows(spec.m, cohort_tokens, banks, declared_banks, group.declared_active_banks)
     if not rows and spec.m:
         raise ValueError("grouped_matrix_requires_expert_rows")
     allocated = group.allocated_rows or spec.padded_m or spec.m
@@ -382,6 +386,11 @@ class _MatrixWork:
     l0_steps_per_tile: int
     panel_k: int
     weight_tile_n: int
+    base_m: int
+    base_n: int
+    mte1_a_bytes: int
+    mte1_scale_bytes: int
+    bypass_weight: bool
     dequant_ops: int = 0
     dequant_bytes: int = 0
     dequant_ub_bytes: int = 0
@@ -467,46 +476,102 @@ def _antiquant_tile_m(rows: int, base: int) -> int:
     return base
 
 
+_Owners = tuple[tuple[tuple[int, int, int], ...], ...]
+
+
+def _tail_owners(owners: _Owners, rows: tuple[int, ...], tile: Bf16Tile, n: int) -> _Owners:
+    """Split the final ASWT round on legal M16/N128 boundaries only."""
+    used = len(owners)
+    tail = sum(map(len, owners)) % used
+    if not tail or tail > used // 2 or any(bucket[-1][0] != len(rows) - 1 for bucket in owners[:tail]):
+        # A rotated partial round would index tiles of the preceding group.
+        return owners
+    spare = used // tail
+    m_parts = min(_ceildiv((rows[-1] - 1) % tile.m + 1, _CUBE_FRACTAL_MN), spare)
+    n_parts = min(_ceildiv((n - 1) % tile.n + 1, _GROUPED_TAIL_N_GRANULE), spare)
+    while m_parts * n_parts > spare:
+        if m_parts >= n_parts:
+            m_parts -= 1
+        else:
+            n_parts -= 1
+    if m_parts * n_parts == 1:
+        return owners
+    buckets = [list(pieces[:-1] if owner < tail else pieces) for owner, pieces in enumerate(owners)]
+    for parent, pieces in enumerate(owners[:tail]):
+        expert, height, width = pieces[-1]
+        bm = _align(_ceildiv(height, m_parts), _CUBE_FRACTAL_MN)
+        bn = _align(_ceildiv(width, n_parts), _GROUPED_TAIL_N_GRANULE)
+        for m_part, m_start in enumerate(range(0, height, bm)):
+            for n_part, n_start in enumerate(range(0, width, bn)):
+                owner = (parent * m_parts + m_part) * n_parts + n_part
+                buckets[owner].append((expert, min(bm, height - m_start), min(bn, width - n_start)))
+    return tuple(tuple(bucket) for bucket in buckets)
+
+
 def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple[int, ...],
                  arch: DieMicroarchSpec, compute: str,
                  epilogue: MxQuantEpilogueParams, available_cores: int, *, has_l2: bool,
                  half_ping_pong: bool, catlass: bool, warm_weights: bool, antiquant: _Antiquant,
-                 scale_bank_bytes: Slot[int] = EMPTY_SLOT) -> _MatrixWork:
+                 scale_bank_bytes: Slot[int] = EMPTY_SLOT, paired_gate: bool = False,
+                 tensor_api: bool = False, fp8_block_k: int = 0, a5_mix: bool = False) -> _MatrixWork:
     """[Cohesive-Pipeline] Price panel traffic and issue on each Cube owner."""
     a = _dtype(spec.dtype_a)
     b = _weight_dtype(spec.dtype_b)
     a_bits, b_bits = _bits(a), _bits(b)
-    fractal_k = 256 // _bits(compute)
+    fractal_k = _CUBE_FRACTAL_BITS // _bits(compute)
     unpack_weight = b == "int4" and a in {"bf16", "fp16"}
     native_antiquant = unpack_weight and arch.has_ub_to_l1
+    a_mx = a in _MX_BITS or epilogue.act_mx_scaled
+    b_mx = b in _MX_BITS or epilogue.weight_mx_scaled
+    mx = arch.has_ub_to_l1 and a_mx and b_mx
+    mx_cast = mx and a_bits == 8 and b_bits == 4
+    # GMMTiling::FindBestSingleNPertoken assigns one owner several baseN
+    # tiles. The physical L0B panel and the INT32 workspace still use baseN.
+    decode_strip = (not arch.has_ub_to_l1 and a == b == "int8" and spec.layout_b in _NZ_LAYOUTS
+                    and spec.variant == "grouped_gemm" and spec.output_dtype != "int32"
+                    and sum(rows) <= _DECODE_MAX_GROUP_ROWS * len(rows) and spec.n >= 2 * _DECODE_SINGLE_N
+                    and _ceildiv(spec.n, _CUBE_TILE_N) * len(rows) > available_cores
+                    and not (spec.tile_n or group.base_n))
+    double_l0 = mx or paired_gate or (arch.has_l0c_to_ub and fp8_block_k > 0)
+
     # The ND basic-block controller uses smaller N tiles for narrow problems.
     # NZ uses the separate resplit family, and explicit tiling takes precedence.
     antiquant_basic = native_antiquant and spec.layout_b == "ND"
-    default_m = _HALF_TILE_M if half_ping_pong or native_antiquant else _LEGACY_TILE_M
+    default_m = _HALF_TILE_M if half_ping_pong or native_antiquant or double_l0 else _LEGACY_TILE_M
     if antiquant_basic and spec.has_bias:
         default_m = _ANTIQ_TILE_M_WITH_BIAS
-    default_n = _CUBE_TILE_N
+    default_n = _CUBE_TILE_N // 2 if tensor_api else _CUBE_TILE_N
     if antiquant_basic and spec.n < default_n * available_cores:
         default_n //= _PING_PONG_SLOTS
-    tile_m = min(_align(spec.tile_m or group.base_m or default_m, 16), _align(max(rows), 16))
-    tile_n = min(_align(spec.tile_n or group.base_n or default_n, 16), _align(spec.n, 16))
-    tile_m = min(tile_m, arch.l0c_bytes // (64 * 4) * 16)
-    tile_n = min(tile_n, arch.l0c_bytes // (tile_m * _ACCUMULATOR_BYTES * 16) * 16)
+    base_m = _align(spec.tile_m or group.base_m or default_m, _CUBE_FRACTAL_MN)
+    base_n = _align(spec.tile_n or group.base_n or default_n, _CUBE_FRACTAL_MN)
+    slices = 2 if paired_gate else 1
+    n_extent = spec.n // slices
+    tile_m = min(base_m, _align(max(rows), _CUBE_FRACTAL_MN))
+    tile_n = min(base_n, _align(n_extent, _CUBE_FRACTAL_MN))
+    l0c_slots = _PING_PONG_SLOTS if double_l0 else 1
+    # Preserve N ownership on paired gate/up. Bound M first if DB L0C
+    # cannot hold two full squares. Tail rows remain independently padded.
+    tile_m = min(tile_m, arch.l0c_bytes // (tile_n * _ACCUMULATOR_BYTES * 16 * l0c_slots) * 16)
+    if tile_m < _CUBE_FRACTAL_MN:
+        raise ValueError("grouped_matrix_tile_exceeds_l0c_capacity")
+    single_n = _DECODE_SINGLE_N if decode_strip else tile_n
     a_cube_bits = a_bits
-    b_cube_bits = _bits(compute) if unpack_weight or epilogue.dequant_before_compute else b_bits
-    l0_slots = _PING_PONG_SLOTS if half_ping_pong or native_antiquant else 1
+    b_cube_bits = _bits(compute) if unpack_weight or mx_cast or epilogue.dequant_before_compute else b_bits
+    l0_slots = _PING_PONG_SLOTS if half_ping_pong or native_antiquant or double_l0 or a5_mix else 1
+    l1_slots = _MX_NZ_L1_SLOTS if mx and spec.layout_b in _NZ_LAYOUTS else l0_slots
     k_limit = min(arch.l0a_bytes * 8 // (l0_slots * tile_m * a_cube_bits),
                   arch.l0b_bytes * 8 // (l0_slots * tile_n * b_cube_bits))
     requested_k = spec.tile_k or (_A5_HALF_L0_TILE_K if (catlass and half_ping_pong) or native_antiquant else
-                                  epilogue.l1_k_tile or _L1_PANEL_K)
+                                  fp8_block_k or epilogue.l1_k_tile or _L1_PANEL_K)
+    if mx and not spec.tile_k:
+        requested_k = _MX_K_PANEL_BYTES * 8 // max(a_bits, b_cube_bits)
     tile_k = min(_align(requested_k, fractal_k),
                  k_limit // fractal_k * fractal_k, _align(spec.k, fractal_k))
     if tile_k == 0:
         raise ValueError("grouped_matrix_tile_exceeds_l0_capacity")
     l0a = tile_m * _row_bytes(tile_k, a_cube_bits)
     l0b = tile_n * _row_bytes(tile_k, b_cube_bits)
-    a_mx = a in _MX_BITS or epilogue.act_mx_scaled
-    b_mx = b in _MX_BITS or epilogue.weight_mx_scaled
     a_paired = epilogue.act_mx_padded or (
         not epilogue.compact_scale_pack and spec.activation_scale_pack not in {"compact", "pack1"}
     )
@@ -534,82 +599,81 @@ def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple
     per_expert_m = tuple(_antiquant_tile_m(r, tile_m) if antiquant_basic and not (spec.tile_m or group.base_m)
                          else tile_m for r in active)
     m_tiles = tuple(_ceildiv(r, base) for r, base in zip(active, per_expert_m, strict=True))
-    n_tiles = _ceildiv(spec.n, tile_n)
-    issued_m = sum(
-        (count - 1) * _align(base, _CUBE_FRACTAL_MN) + _align(r - (count - 1) * base, _CUBE_FRACTAL_MN)
-        for r, base, count in zip(active, per_expert_m, m_tiles, strict=True)
-    )
-    issued_n = _align(spec.n, 16)
+    n_tiles = _ceildiv(n_extent, single_n)
+    issued_n = slices * _align(n_extent, 16)
     issued_k = _align(spec.k, fractal_k)
     if spec.split_k > 1:
         raise ValueError("grouped_matrix_split_k_requires_partial_output_contract")
-    # Assign each expert's M/N tiles to successive AIC owners. The final wave
-    # can be partial, and each expert's tail has its own fractal padding.
-    owner_flops = [0] * available_cores
-    owner_load_bytes = 0
-    if half_ping_pong:
-        tile = Bf16Tile(tile_m, tile_n, tile_k, 0)
-        owners = (catlass_owner_tiles(rows, spec.n, tile, available_cores) if catlass else
-                  owner_tiles(rows, spec.n, tile, available_cores))
-        for owner, tiles in enumerate(owners):
-            owner_flops[owner] = sum(2 * _align(m, _CUBE_FRACTAL_MN) * _align(n, _CUBE_FRACTAL_MN) * issued_k
-                                    for _, m, n in tiles)
-            owner_load_bytes = max(owner_load_bytes, sum(
-                _operand_bytes(m, spec.k, a, nz=spec.layout_a in _NZ_LAYOUTS, transpose=not spec.transpose_a)
-                + _operand_bytes(n, spec.k, b, nz=spec.layout_b in _NZ_LAYOUTS, transpose=spec.transpose_b)
-                + m * a_scale + n * (b_scale + b_offset + _FP32_BYTES * spec.has_bias)
-                for _, m, n in tiles
-            ))
+    # Assign GMM tiles over the complete histogram. A single scheduler slot
+    # owns both halves in CGMCT and consecutive baseN tiles in A3 decode.
+    tile = Bf16Tile(tile_m, single_n, tile_k, 0)
+    if catlass:
+        owners = catlass_owner_tiles(rows, n_extent, tile, available_cores)
+    elif len(set(per_expert_m)) == 1 and per_expert_m[0] == tile_m:
+        owners = owner_tiles(rows, n_extent, tile, available_cores)
+        if mx and not paired_gate and rows[-1]:
+            owners = _tail_owners(owners, rows, tile, n_extent)
     else:
-        owner = 0
-        owner_load = [0] * available_cores
-        half = a == b == compute and compute in {"bf16", "fp16"}
-        for r, base in zip(active, per_expert_m, strict=True):
+        buckets: list[list[tuple[int, int, int]]] = [[] for _ in range(available_cores)]
+        cursor = 0
+        for bank, (r, base) in enumerate(zip(active, per_expert_m, strict=True)):
             for m_start in range(0, r, base):
-                m = min(r - m_start, base)
-                m_block = _align(m, _CUBE_FRACTAL_MN)
-                a_tile = _operand_bytes(m, spec.k, a, nz=spec.layout_a in _NZ_LAYOUTS,
-                                        transpose=not spec.transpose_a) if half else 0
-                for n_start in range(0, spec.n, tile_n):
-                    n = min(spec.n - n_start, tile_n)
-                    n_block = _align(n, _CUBE_FRACTAL_MN)
-                    owner_flops[owner] += 2 * m_block * n_block * issued_k
-                    if half:
-                        owner_load[owner] += a_tile + _operand_bytes(
-                            n, spec.k, b, nz=spec.layout_b in _NZ_LAYOUTS, transpose=spec.transpose_b,
-                        ) + m * a_scale + n * (b_scale + b_offset + _FP32_BYTES * spec.has_bias)
-                    owner = (owner + 1) % available_cores
-        owner_load_bytes = max(owner_load)
-    # A panel can be shared only while the active expert's working set fits in L2.
+                for n_start in range(0, n_extent, single_n):
+                    buckets[cursor % available_cores].append((bank, min(r - m_start, base), min(n_extent - n_start, single_n)))
+                    cursor += 1
+        owners = tuple(tuple(bucket) for bucket in buckets)
+    owner_flops = []
+    owner_load_bytes = 0
+    owner_output_tiles = 0
+    extra_a = extra_b = extra_a_scale = extra_b_scale = 0
+    extra_m = extra_n = 0
+    for pieces in owners:
+        owner_flops.append(sum(2 * _align(m, 16) * _align(n, 16) * issued_k * slices for _, m, n in pieces))
+        owner_output_tiles = max(owner_output_tiles, sum(slices * _ceildiv(n, tile_n) for _, _, n in pieces))
+        owner_load_bytes = max(owner_load_bytes, sum(
+            _operand_bytes(m, spec.k, a, nz=spec.layout_a in _NZ_LAYOUTS, transpose=not spec.transpose_a)
+            + m * a_scale + slices * (_operand_bytes(n, spec.k, b, nz=spec.layout_b in _NZ_LAYOUTS,
+                                                    transpose=spec.transpose_b)
+                                     + _ceildiv(n * scale_bank, spec.n)
+                                     + n * (b_offset + _FP32_BYTES * spec.has_bias))
+            for _, m, n in pieces
+        ))
+    # Only split tail tiles re-read one operand. The other tiles reuse A
+    # across the gate/up pair, or across all baseN panels in one singleN.
+    if mx and not paired_gate:
+        extra_m = sum(m for pieces in owners for _, m, _ in pieces) - sum(active) * n_tiles
+        extra_n = sum(n for pieces in owners for _, _, n in pieces) - spec.n * sum(m_tiles)
+        extra_a_scale, extra_b_scale = extra_m * a_scale, extra_n * b_scale
+        extra_a = extra_m * _row_bytes(spec.k, a_bits) + extra_a_scale
+        extra_b = extra_n * _row_bytes(spec.k, b_bits) + extra_b_scale
+
+    # Concurrent expert working sets share a single L2. A one-strip bank
+    # has no future M wave and bypasses L2 to preserve activation reuse.
+    bypass = spec.l2_weight_cache_disable or max(m_tiles) <= 1
     a_hits = b_hits = a_scale_hits = 0
     if has_l2:
         capacity = int(arch.l2_bytes * arch.l2_effective_fraction)
-        cacheable_b = weight
-        if half_ping_pong or native_antiquant:
-            # Owners walking the same M strip reload A across N tiles. A
-            # bypassed B panel does not evict A, even if the full expert is large.
-            cacheable_b = 0 if spec.l2_weight_cache_disable else weight
-            for r, base, a_bytes in zip(active, per_expert_m, activation, strict=True):
-                strip = min(base, r)
-                strip_bytes = (_operand_bytes(strip, spec.k, a, nz=spec.layout_a in _NZ_LAYOUTS,
-                                              transpose=not spec.transpose_a) + strip * a_scale)
-                if strip_bytes + cacheable_b <= capacity:
-                    a_hits += a_bytes * (n_tiles - 1)
-                    a_scale_hits += r * a_scale * (n_tiles - 1)
-        else:
-            for r, a_bytes in zip(active, activation, strict=True):
-                if cacheable_b + a_bytes <= capacity:
-                    a_hits += a_bytes * (n_tiles - 1)
-                    a_scale_hits += r * a_scale * (n_tiles - 1)
-        b_hits = sum(weight * (tiles - 1) for tiles, a_bytes in zip(m_tiles, activation, strict=True)
-                     if not spec.l2_weight_cache_disable and weight + a_bytes <= capacity)
-        # A caller-bound warm bank can be read repeatedly without HBM when the
-        # entire touched footprint fits. Streaming larger banks still miss.
-        if warm_weights:
+        concurrent = min(len(active), _ceildiv(available_cores, n_tiles))
+        resident_weight = 0 if bypass else concurrent * weight
+        for r, base, a_bytes, count in zip(active, per_expert_m, activation, m_tiles, strict=True):
+            strip = min(base, r)
+            strip_bytes = (_operand_bytes(strip, spec.k, a, nz=spec.layout_a in _NZ_LAYOUTS,
+                                          transpose=not spec.transpose_a) + strip * a_scale)
+            if concurrent * strip_bytes + resident_weight <= capacity:
+                a_hits += a_bytes * (n_tiles - 1)
+                a_scale_hits += r * a_scale * (n_tiles - 1)
+                if not bypass:
+                    b_hits += weight * (count - 1)
+        if sum(activation) + resident_weight <= capacity:
+            a_hits += extra_a
+            a_scale_hits += extra_a_scale
+            if not bypass:
+                b_hits += extra_b
+        if warm_weights and not bypass:
             output_bytes = sum(active) * _row_bytes(spec.n, _bits(spec.output_dtype))
             footprint = len(active) * weight + sum(activation) + output_bytes
-            if footprint <= arch.l2_bytes:
-                b_hits = weight * sum(m_tiles)
+            if footprint <= capacity:
+                b_hits = weight * sum(m_tiles) + extra_b
     weight_reloads = sum(m_tiles)
     a_scale_cube = _scale_row(issued_k, 0, "", mx=a_mx)
     b_scale_cube = _scale_row(issued_k, 0, "", mx=b_mx)
@@ -617,15 +681,16 @@ def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple
     register_work: tuple[PipeWorkTerm, ...] = ()
     panel_k = tile_k
     if l0_slots > 1:
-        l1_k_limit = arch.l1_bytes * 8 // (l0_slots * (tile_m * a_cube_bits + tile_n * b_cube_bits))
-        panel_k = min(_align(epilogue.l1_k_tile or _L1_PANEL_K, fractal_k),
+        l1_k_limit = arch.l1_bytes * 8 // (l1_slots * (tile_m * a_cube_bits + tile_n * b_cube_bits))
+        panel_target_k = fp8_block_k if fp8_block_k else (epilogue.l1_k_tile or _L1_PANEL_K)
+        panel_k = min(_align(panel_target_k, fractal_k),
                       l1_k_limit // fractal_k * fractal_k, issued_k)
     # The payload-only K limit is an upper bound. Reserve the expanded,
     # paired MX scale rows for each resident panel as well.
     while panel_k:
         scale_tile_bytes = (tile_m * _scale_row(panel_k, 0, "", mx=a_mx)
                             + tile_n * _scale_row(panel_k, 0, "", mx=b_mx))
-        l1 = l0_slots * (tile_m * _row_bytes(panel_k, a_cube_bits)
+        l1 = l1_slots * (tile_m * _row_bytes(panel_k, a_cube_bits)
                          + tile_n * _row_bytes(panel_k, b_cube_bits) + scale_tile_bytes)
         if l1 <= arch.l1_bytes:
             break
@@ -660,21 +725,29 @@ def _matrix_work(spec: MatrixKernelSpec, group: GroupedMatrixParams, rows: tuple
                                                      + _row_bytes(ub_k, b_cube_bits) + ub_params)
         if dequant_ub_bytes > arch.ub_bytes - arch.simt_ub_carveout_bytes:
             raise ValueError("grouped_matrix_weight_dequant_exceeds_ub")
-    output_tiles = weight_reloads * n_tiles
-    owner_output_tiles = _ceildiv(output_tiles, available_cores)
+    if mx_cast:
+        dequant_ops = dequant_bytes = (spec.n * weight_reloads + extra_n) * spec.k
+        # Two vector owners share the packed and expanded stripe.
+        dequant_ub_bytes = _PING_PONG_SLOTS * _ceildiv(tile_n, 2) * (_row_bytes(tile_k, 4) + tile_k)
+        if dequant_ub_bytes > arch.ub_bytes - arch.simt_ub_carveout_bytes:
+            raise ValueError("grouped_matrix_mx_cast_exceeds_ub")
+    m_l0 = sum(_align(m, 16) * slices * _ceildiv(n, tile_n) for pieces in owners for _, m, n in pieces)
+    n_l0 = sum(_align(n, 16) * slices for pieces in owners for _, _, n in pieces)
+    a_l0 = m_l0 * _row_bytes(issued_k, a_cube_bits)
+    b_l0 = n_l0 * _row_bytes(issued_k, b_cube_bits)
+    scale_l0 = m_l0 * a_scale_cube + n_l0 * b_scale_cube
     panels, tail = divmod(spec.k, panel_k)
     panel_waves = owner_output_tiles * (panels + bool(tail))
     return _MatrixWork(
-        2 * issued_m * issued_n * issued_k, 2 * sum(active) * spec.n * spec.k, max(owner_flops),
-        sum(activation) * n_tiles, weight * weight_reloads, weight_params * weight_reloads, weight, a_hits, b_hits,
-        (issued_m * _row_bytes(issued_k, a_cube_bits) * n_tiles
-         + issued_n * _row_bytes(issued_k, b_cube_bits) * weight_reloads
-         + issued_m * n_tiles * a_scale_cube + issued_n * weight_reloads * b_scale_cube),
-        l1, l0_slots * l0a, l0_slots * l0b,
-        tile_m * tile_n * _ACCUMULATOR_BYTES, panel_waves, min(output_tiles, available_cores), owner_load_bytes,
+        sum(owner_flops), 2 * sum(active) * spec.n * spec.k, max(owner_flops),
+        sum(activation) * n_tiles + extra_a, weight * weight_reloads + extra_b,
+        weight_params * weight_reloads + extra_b_scale, weight, a_hits, b_hits,
+        a_l0 + b_l0, l1, l0_slots * l0a, l0_slots * l0b,
+        l0c_slots * tile_m * tile_n * _ACCUMULATOR_BYTES, panel_waves, sum(bool(p) for p in owners), owner_load_bytes,
         owner_output_tiles, panels * _ceildiv(panel_k, tile_k) + _ceildiv(tail, tile_k), panel_k, tile_n,
+        base_m, base_n, a_l0, scale_l0, bypass,
         dequant_ops, dequant_bytes, dequant_ub_bytes, register_work,
-        sum(active) * a_scale * n_tiles, a_scale_hits, scale_bank * weight_reloads,
+        sum(active) * a_scale * n_tiles + extra_a_scale, a_scale_hits, scale_bank * weight_reloads + extra_b_scale,
         spec.n * b_offset * weight_reloads, spec.n * _FP32_BYTES * spec.has_bias * weight_reloads,
     )
 
@@ -798,13 +871,17 @@ def _output(op: PhysicalKernelOp, spec: MatrixKernelSpec, epilogue: MxQuantEpilo
     return port, payload + scale_bytes
 
 
-def _epilogue_ops(live: int, width: int, *, mx_output: bool, scaled_inputs: bool, smooth_scale: bool) -> int:
+def _epilogue_ops(
+    live: int, width: int, *, mx_output: bool, scaled_inputs: bool, smooth_scale: bool,
+    dequant_cast: bool = False,
+) -> int:
     items = live * width
     # SiLU: negate, exp, add, divide, then multiply by the other half.
     # Quantization: abs, reduction, scale, normalize and convert the dtype.
     scale_groups = live * (2 * _ceildiv(width, 64) if mx_output else 1)
     reductions = items - (live * _ceildiv(width, _MX_SCALE_BLOCK) if mx_output else live)
     aiv_ops = 5 * items + 3 * items + reductions + scale_groups + 4 * items * scaled_inputs
+    aiv_ops += _DEQUANT_CAST_OPS_PER_OUTPUT * items * dequant_cast
     return aiv_ops + items * smooth_scale
 
 
@@ -841,8 +918,10 @@ def _panel_pipeline(
             stages.append(replace(pipe, stage_id=name, latency_ms=pipe.latency_ms / batches,
                                   work=ResourceWorkTerms(
                                       aic_flops=tuple((dtype, share(ops)) for dtype, ops in work.aic_flops),
+                                      aiv_ops=share(work.aiv_ops),
                                       aiv_ops_by_dtype=tuple((dtype, share(ops)) for dtype, ops in work.aiv_ops_by_dtype),
                                       mte1_bytes=share(work.mte1_bytes), mte3_bytes=share(work.mte3_bytes),
+                                      fixpipe_bytes=share(work.fixpipe_bytes),
                                       extended=tuple(replace(term, amount=share(term.amount)) for term in work.extended),
                                   ), hbm_accesses=tuple(map(access_share, pipe.hbm_accesses))))
         edges.extend(SyncEdge(src, dst) for src, dst in pairwise(ids))
@@ -853,6 +932,212 @@ def _panel_pipeline(
                 panel_ids[-_PING_PONG_SLOTS][1:], ids[:-1], strict=True))
         panel_ids.append(ids)
     return tuple(stages), tuple(edges)
+
+
+def _folded_panel_pipeline(
+    pipes: tuple[LeafStageSpec, ...], batches: int,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[SyncEdge, ...]]:
+    """Fold ``batches > 3`` panel pipelines into prologue (1) + parallel steady (N-2) + tail (1).
+
+    Conserves every resource/HBM term bit-exactly while keeping exact tandem-pipeline makespan
+    and bounding total per-core stages to ``3 * len(pipes)``.
+    """
+    if batches <= _FOLDED_PANEL_MIN_BATCHES:
+        return _panel_pipeline(pipes, batches)
+    stages: list[LeafStageSpec] = []
+    edges: list[SyncEdge] = []
+    phase_ids: list[tuple[str, ...]] = []
+    bounds = ((0, 1), (1, batches - 1), (batches - 1, batches))
+    for phase_idx, (lo, hi) in enumerate(bounds):
+        weight = hi - lo
+
+        def share(amount: float, lo: int = lo, hi: int = hi, weight: int = weight) -> float:
+            if isinstance(amount, int):
+                return amount * hi // batches - amount * lo // batches
+            return amount * weight / batches
+
+        def access_share(access: DirectionalHbmAccess, lo: int = lo, hi: int = hi) -> DirectionalHbmAccess:
+            hit = access.hit_bytes * hi // batches - access.hit_bytes * lo // batches
+            miss = access.miss_bytes * hi // batches - access.miss_bytes * lo // batches
+            return replace(
+                access, logical_bytes=hit + miss, aligned_bytes=hit + miss,
+                hit_bytes=hit, miss_bytes=miss, dram_service_bytes=miss,
+            )
+
+        if phase_idx == 0:
+            ids = tuple(pipe.stage_id for pipe in pipes[:-1]) + (f"{pipes[-1].stage_id}_0",)
+        elif phase_idx == 1:
+            ids = tuple(f"{pipe.stage_id}_steady" for pipe in pipes)
+        else:
+            ids = tuple(f"{pipe.stage_id}_tail" for pipe in pipes[:-1]) + (pipes[-1].stage_id,)
+        for name, pipe in zip(ids, pipes, strict=True):
+            work = pipe.work
+            stages.append(replace(
+                pipe, stage_id=name, latency_ms=pipe.latency_ms * weight / batches,
+                work=ResourceWorkTerms(
+                    aic_flops=tuple((dtype, share(ops)) for dtype, ops in work.aic_flops),
+                    aiv_ops=share(work.aiv_ops),
+                    aiv_ops_by_dtype=tuple((dtype, share(ops)) for dtype, ops in work.aiv_ops_by_dtype),
+                    mte1_bytes=share(work.mte1_bytes), mte3_bytes=share(work.mte3_bytes),
+                    fixpipe_bytes=share(work.fixpipe_bytes),
+                    extended=tuple(replace(term, amount=share(term.amount)) for term in work.extended),
+                ),
+                hbm_accesses=tuple(map(access_share, pipe.hbm_accesses)),
+            ))
+        if phase_idx != 1:
+            edges.extend(SyncEdge(src, dst) for src, dst in pairwise(ids))
+        if phase_ids:
+            edges.extend(SyncEdge(src, dst) for src, dst in zip(phase_ids[-1], ids, strict=True))
+        phase_ids.append(ids)
+    return tuple(stages), tuple(edges)
+
+
+_SWIGLU_WS_BYTES = 64 * 1024 * 1024
+_DEQUANT_AIV_LIMIT = 36
+_DEQUANT_FULL_WIDTH = 5120
+_DEQUANT_BARRIERS = 16
+
+
+def _sync_all(hw: ResolvedHardwareEnv, name: str, *, count: int = 1) -> LeafStageSpec:
+    barrier = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns")
+    if not barrier.found and hw.primitive_binding.mode != "disabled":
+        raise ModelingError("sync_latency_unpriced:P13_crosscore_sync:mode0_aiv_barrier_ns")
+    return LeafStageSpec(name, latency_ms=count * barrier.value_or(0.0) / 1e6, keep_empty=True, stage_role=StageRole.SYNC)
+
+
+def _dequant_owners(
+    spec: MatrixKernelSpec, arch: DieMicroarchSpec, live: int, groups: int, available: int,
+) -> tuple[int, int]:
+    """DequantSwigluQuantDskTiling::CountMaxDim packs UB rows before assigning cores."""
+    width = spec.n // 2
+    if arch.has_l0c_to_ub:
+        return min(live, available), min(width, _DEQUANT_FULL_WIDTH) * _EPILOGUE_FRAGMENT_BYTES_PER_LANE
+    indexed = spec.grouped.value.group_list_type == "key_value"
+    cut = (groups > 0 and live // groups <= 16 and (
+        groups >= 64 if indexed else groups >= 32 and spec.dtype_a == DTypeCode.INT32 and not spec.has_bias
+    ))
+    # Fixed channel scales, optional bias, and double-buffered token rows.
+    fixed = (_DEQUANT_HOST_RESERVED_BYTES + _DEQUANT_UB_LINE_BYTES
+             + (_DEQUANT_SCALE_COLUMNS + 2 * spec.has_bias) * width * _FP32_BYTES)
+    row = 2 * (spec.n + _DEQUANT_GUARD_ELEMENTS) * _FP32_BYTES + width + _FP32_BYTES + spec.n * _FP32_BYTES
+    packed = (_DEQUANT_PACK_ELEMENTS // spec.n if spec.n in _DEQUANT_PACK_WIDTHS and not spec.has_bias
+              else (arch.ub_bytes - fixed) // row)
+    if packed <= 0:
+        raise ModelingError("grouped_dequant_row_exceeds_ub")
+    # Host CountMaxDim reserves a second activation slot for general shapes.
+    # The device's xActQueue_ uses DB_BUFFER=1, including the 2048/4096 cases.
+    peak = fixed - _DEQUANT_HOST_RESERVED_BYTES + (row - (spec.n + _DEQUANT_GUARD_ELEMENTS) * _FP32_BYTES) * packed
+    if cut:
+        return min(live, available), peak
+    used = min(_DEQUANT_AIV_LIMIT, available, _ceildiv(live, packed))
+    return used, peak
+
+
+@dataclass(frozen=True, slots=True)
+class _GmmPath:
+    msd: bool
+    unpack_bank: bool
+    mx_cast: bool
+    paired_gate: bool
+    tensor_api: bool
+    mixed_output: bool
+    aligned_cast: bool
+    strips: int
+    workspace: int
+    k_groups: int = 1
+    fp8_block_k: int = 0
+    has_nonempty_bias: bool = False
+
+
+def _gmm_path(op: PhysicalKernelOp, arch: DieMicroarchSpec, spec: MatrixKernelSpec, *,
+              fused: bool, live: int, group_count: int, mx: bool, epilogue: MxQuantEpilogueParams) -> _GmmPath:
+    names = tuple(name.lower() for name in op.abi_binding.device_kernel_expansion)
+    w4a8 = spec.dtype_a == DTypeCode.INT8 and spec.dtype_b == DTypeCode.INT4
+    bias_port = next((p for p in op.input_ports if p.port_name in _BIAS_PORT_NAMES), None)
+    has_nonempty_bias = spec.has_bias or (bias_port is not None and bias_port.payload_bytes > 0)
+    with_offset = any(
+        p.port_name in _OFFSET_PORT_NAMES and p.payload_bytes > 0 for p in op.input_ports
+    )
+    # Arch22 GroupedMatmul selects MSD when bias is non-empty and
+    # (tuningConfig == 0 || avg_m == 0 || N / avg_m > 4 || withOffset).
+    tuning_config = 0
+    avg_m = tuning_config if tuning_config != 0 else (live // group_count if group_count > 0 else 0)
+    msd_tiling = (
+        group_count > 0
+        and spec.k > 0
+        and spec.k % _A8W4_K_UNIT == 0
+        and spec.k <= _A8W4_MSD_MAX_K
+        and has_nonempty_bias
+        and (
+            tuning_config == 0
+            or avg_m == 0
+            or spec.n // avg_m > _A8W4_MSD_N_OVER_M_RATIO
+            or with_offset
+        )
+    )
+    msd = w4a8 and not arch.has_ub_to_l1 and (fused or any("msd" in name for name in names) or msd_tiling)
+    mx_cast = mx and _bits(spec.dtype_a) == 8 and _bits(spec.dtype_b) == 4
+    paired_gate = fused and arch.has_l0c_to_ub
+    tensor_api = paired_gate and any("tensorapi" in name or "tensor_api" in name for name in names)
+    has_act_scale = (
+        bool(spec.activation_scale_format)
+        or any(p.port_name in GMM_ACTIVATION_SCALE_PORTS for p in op.input_ports)
+    )
+    fp8_pair = spec.dtype_a in _FP8_DTYPES and spec.dtype_b in _FP8_DTYPES
+    fp8_block_quant = (
+        not fused
+        and not mx
+        and arch.has_l0c_to_ub
+        and fp8_pair
+        and spec.output_dtype in (DTypeCode.FP16, DTypeCode.BF16)
+        and (
+            spec.activation_scale_format == DTypeCode.FP32
+            or spec.weight_scale_format == DTypeCode.FP32
+            or has_act_scale
+        )
+    )
+    k_groups = 1
+    fp8_block_k = 0
+    if fp8_block_quant and spec.k > 0:
+        act_group = epilogue.activation_scale_group_size or next(
+            (p.scale_group_size for p in op.input_ports if p.dtype in _FP8_DTYPES and p.scale_group_size > 0),
+            0,
+        )
+        wt_group = epilogue.weight_scale_group_size or next(
+            (p.scale_group_size for p in op.input_ports if p.port_name in {"weight", "weights"} and p.scale_group_size > 0),
+            0,
+        )
+        block_k = act_group or wt_group or _FP8_BLOCK_QUANT_K
+        if block_k < spec.k:
+            k_groups = _ceildiv(spec.k, block_k)
+            fp8_block_k = block_k
+    mixed = (
+        not fused
+        and spec.output_dtype in (DTypeCode.FP16, DTypeCode.BF16)
+        and (
+            (spec.dtype_a == DTypeCode.INT8 and (w4a8 or has_act_scale))
+            or fp8_block_quant
+        )
+    )
+    strips = 1
+    workspace = 0
+    if fused and not paired_gate:
+        # Both A3 host tilers reserve two alternating user workspaces.
+        row = spec.n * _ACCUMULATOR_BYTES + (spec.k if msd else 0)
+        limit = _SWIGLU_WS_BYTES // (_PING_PONG_SLOTS * row)
+        if not limit:
+            raise ModelingError("grouped_swiglu_row_exceeds_workspace")
+        workspace = min(live, _PING_PONG_SLOTS * limit) * row
+        v2 = op.abi_binding.aclnn_symbol.endswith("V2")
+        if msd or live > _PING_PONG_SLOTS * limit:
+            strips = _ceildiv(live, limit)
+        elif v2:
+            strips = _ceildiv(live, spec.tile_m or spec.grouped.value.base_m or _LEGACY_TILE_M)
+    return _GmmPath(
+        msd, w4a8 and not msd, mx_cast, paired_gate, tensor_api, mixed,
+        mx_cast and any("aligned" in name and "unaligned" not in name for name in names),
+        strips, workspace, k_groups, fp8_block_k, has_nonempty_bias,
+    )
 
 
 def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSpec,
@@ -879,7 +1164,7 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     if min(spec.m, spec.n, spec.k) < 0 or not spec.n or (not dequant and not spec.k):
         raise ValueError("grouped_moe_invalid_matrix_shape")
     epilogue = spec.mx_quant.value_or(MxQuantEpilogueParams())
-    if op.implicit_weight_scale_bytes:
+    if op.implicit_weight_scale_bytes and spec.weight_scale_format == DTypeCode.FP8_E8M0:
         epilogue = replace(epilogue, weight_mx_scaled=True, weight_mx_padded=True)
     if gated and (spec.n % 2 or epilogue.epilogue_activation not in {"none", "swiglu", "situ"}):
         raise ValueError("grouped_moe_swiglu_requires_paired_columns")
@@ -888,9 +1173,16 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     if situ and (hw.soc_arch != "A5" or situ_program is None or epilogue.epilogue_activation != "situ"
                  or not (epilogue.act_mx_scaled and epilogue.weight_mx_scaled)):
         raise ModelingError("grouped_situ_requires_bound_mx_vector_terms")
-    mx_matrix = hw.soc_arch == "A5" and epilogue.act_mx_scaled and epilogue.weight_mx_scaled
+    mx_matrix = hw.soc_arch == "A5" and (
+        epilogue.act_mx_scaled or spec.dtype_a in _MX_BITS or spec.activation_scale_format == DTypeCode.FP8_E8M0
+    ) and (
+        epilogue.weight_mx_scaled or spec.dtype_b in _MX_BITS or spec.weight_scale_format == DTypeCode.FP8_E8M0
+    )
+    if mx_matrix:
+        epilogue = replace(epilogue, act_mx_scaled=True, weight_mx_scaled=True)
     rows, minimum_active = _groups(op, spec, group)
     live = sum(rows)
+    path = _gmm_path(op, arch, spec, fused=fused, live=live, group_count=len(rows), mx=mx_matrix, epilogue=epilogue)
     width = spec.n // 2 if gated else spec.n
     port, output_bytes = _output(op, spec, epilogue, live, width, gated=gated)
     stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
@@ -921,15 +1213,17 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     useful: tuple[tuple[ComputePrecision, float], ...] = ()
     fixpipe = mte1 = ub = 0
     vector_ops: list[tuple[ComputePrecision, float]] = []
-    dequant_workspace = 0
+    dequant_workspace = path.workspace
+    output_owners: tuple[int, ...] = ()
+    schedule_start = 0
     register_work: tuple[PipeWorkTerm, ...] = ()
     cube_us = epilogue_us = 0.0
-    accumulator = live * spec.n * _ACCUMULATOR_BYTES
+    accumulator = live * spec.n * (_bits(spec.dtype_a) // 8 if dequant else _ACCUMULATOR_BYTES)
     inputs = op.input_ports
     activation_port = _operand_port(inputs, "activation", "x", "input", "x1", "payload", "expanded_x", "output")
     weight_port = _operand_port(inputs, "weight", "weights", "x2", "w")
-    activation_scale = _operand_port(inputs, "activation_scale", "activation_scales", "per_token_scale", "x_scale", "scale_x")
-    weight_scale = _operand_port(inputs, "antiquant_scale", "weight_scale", "scale", "scale_weight", "dequant_scale")
+    activation_scale = _operand_port(inputs, *GMM_ACTIVATION_SCALE_PORTS)
+    weight_scale = _operand_port(inputs, *GMM_WEIGHT_SCALE_PORTS)
     weight_offset = _operand_port(inputs, "antiquant_offset", "weight_zero_point", "offset")
     bias_port = _operand_port(inputs, "bias", "biases")
     output_port = _operand_port(op.output_ports, "output", "y", "out", "y1")
@@ -953,6 +1247,22 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
                 raise ModelingError("grouped_weight_scale_banks_not_uniform")
             scale_bank_bytes = Slot.of(bank_bytes)
             weight_scale = Slot.of(PortName("scale_b"))
+    if activation_port.present:
+        payload = next(p for p in inputs if p.port_name == activation_port.value.value)
+        if not activation_scale.present and payload.scale_bytes:
+            activation_scale = Slot.of(PortName("scale_a"))
+        # Block-scaled FP8 carries one FP32 per K group, unlike per-token INT8.
+        if (not epilogue.act_mx_scaled and payload.scale_group_size
+                and payload.scale_dtype == spec.activation_scale_format):
+            epilogue = replace(epilogue, activation_scale_group_size=payload.scale_group_size)
+    if path.fp8_block_k and not epilogue.activation_scale_group_size:
+        epilogue = replace(epilogue, activation_scale_group_size=path.fp8_block_k)
+    if path.fp8_block_k and not scale_bank_bytes.present and not epilogue.weight_scale_group_size:
+        epilogue = replace(epilogue, weight_scale_group_size=path.fp8_block_k)
+    if path.mx_cast and not weight_scale.present:
+        # Even an implicit E8M0 plane is a Cube input. Only the nibble
+        # payload passes through AIV before the UB→L1 handoff.
+        weight_scale = Slot.of(PortName("scale_b"))
     if (group.group_list_type != "none" or len(rows) > 1) and rows:
         entries = len(group.group_list) if group.group_list else len(rows)
         indexed = group.group_list_type == "key_value"
@@ -967,7 +1277,16 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         ),)))
         append(LeafStageSpec("group_tiling", latency_ms=scalar_ops * 1_000 / arch.clock_hz))
     if live and not dequant:
-        precision = operator_choice(_dtype(spec.compute_dtype), _PRECISIONS)
+        matrix_spec = replace(spec, has_bias=path.has_nonempty_bias) if path.has_nonempty_bias and not spec.has_bias else spec
+        matrix_rows = rows
+        if path.msd:
+            matrix_rows = tuple(2 * count for count in rows)
+            matrix_spec = replace(matrix_spec, dtype_a=DTypeCode.INT4, compute_dtype=DTypeCode.INT4, activation_scale_format="")
+        elif path.unpack_bank:
+            matrix_spec = replace(matrix_spec, dtype_b=DTypeCode.INT8, compute_dtype=DTypeCode.INT8)
+        elif path.mx_cast:
+            matrix_spec = replace(matrix_spec, compute_dtype=DTypeCode.MXFP8)
+        precision = operator_choice(_dtype(matrix_spec.compute_dtype), _PRECISIONS)
         peak = hw.native_cube_peak_tflops(precision)
         aics = stream.aic_core_partition or tuple(range(arch.aic_count))
         antiquant = _Antiquant(epilogue.weight_scale_group_size, epilogue.weight_scale_dtype or spec.weight_scale_format)
@@ -979,15 +1298,53 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         # Graph-bound ports instead take residency from the shared ledger.
         warm_weights = (half_ping_pong and abi.binding_origin == "caller"
                         and not op.input_ports and not spec.l2_weight_cache_disable)
-        matrix = _matrix_work(spec, group, rows, arch, precision, epilogue,
+        matrix = _matrix_work(matrix_spec, group, matrix_rows, arch, precision, epilogue,
                               len(aics), has_l2=hw.l2_service_bytes_per_s > 0,
                               half_ping_pong=half_ping_pong, catlass=abi.implementation_id == "catlass_grouped_gemm_bf16",
-                              warm_weights=warm_weights, antiquant=antiquant, scale_bank_bytes=scale_bank_bytes)
+                              warm_weights=warm_weights, antiquant=antiquant, scale_bank_bytes=scale_bank_bytes,
+                              paired_gate=path.paired_gate, tensor_api=path.tensor_api,
+                              fp8_block_k=path.fp8_block_k, a5_mix=arch.has_l0c_to_ub and (path.mixed_output or fused))
+        if path.msd:
+            matrix = replace(matrix, useful=matrix.useful // 2)
+        cube_owners = aics[:matrix.active_owners]
+        if path.mixed_output or fused:
+            output_owners = matrix_paired_aivs(
+                stream, arch, cube_owners, both=arch.has_l0c_to_ub or path.msd or fused,
+            )
+        schedule_start = len(stages)
+        if path.msd or path.unpack_bank:
+            all_vectors = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+            bank_count = max(len(rows), max((p.physical_shape[0] for p in inputs
+                             if p.port_name in {"weight", "weights"} and len(p.physical_shape) >= 3), default=0))
+            elements = live * spec.k if path.msd else bank_count * spec.n * spec.k
+            src = elements if path.msd else _ceildiv(elements, 2)
+            destination = elements
+            vector = ResourceWorkTerms(aiv_ops_by_dtype=(("int8", 2 * elements if path.msd
+                                                         else _INT4_UNPACK_OPS_PER_BYTE * src),))
+            vector_ops.extend(vector.aiv_ops_by_dtype)
+            append(LeafStageSpec("split_input" if path.msd else "unpack_bank", vector,
+                                 placement=(PipePlacement("aiv", all_vectors),), hbm_accesses=(
+                                     _read(die, arch, src, vector=True, operand_port=activation_port if path.msd else weight_port),
+                                     _write(die, arch, destination, vector=True),
+                                 )))
+            append(_sync_all(hw, "split_ready" if path.msd else "bank_ready"))
+            if not path.workspace:
+                dequant_workspace += destination
         issued, useful = ((precision, matrix.issued),), ((precision, matrix.useful),)
         cube_us = matrix.useful / (peak * 1e6)
         mte1 = matrix.mte1_bytes
         a_bytes, a_hits = matrix.activation_bytes, matrix.activation_hits
         b_bytes, b_hits = matrix.weight_bytes, matrix.weight_hits
+        # An upstream weight producer can have materialized its tensor in
+        # L2 before this one-strip GMM. The absence of another M strip only
+        # rules out intra-kernel reuse. Keep the producer's stream visible.
+        produced_weight = weight_port.present and any(
+            port.port_name == weight_port.value.value and port.producer_op_id and port.producer_port_name
+            for port in op.input_ports
+        )
+        tag_bypass = matrix.bypass_weight and not (
+            produced_weight or (spec.l2_weight_cache_disable and weight_port.present)
+        )
         params = []
         if activation_scale.present and matrix.activation_scale_bytes:
             a_bytes -= matrix.activation_scale_bytes
@@ -1000,74 +1357,211 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
                 hits = amount * matrix.weight_hits // matrix.weight_bytes
                 b_bytes -= amount
                 b_hits -= hits
-                params.append(_read(die, arch, amount, hits, vector=bool(matrix.dequant_ops),
-                                    bypass=spec.l2_weight_cache_disable, operand_port=operand))
+                params.append(_read(die, arch, amount, hits,
+                                    vector=(bool(matrix.dequant_ops) and not path.mx_cast) or path.msd,
+                                    bypass=tag_bypass, operand_port=operand))
         load = LeafStageSpec("load", hbm_accesses=(
-            _read(die, arch, a_bytes, a_hits, operand_port=activation_port),
+            _read(die, arch, a_bytes, a_hits, operand_port=EMPTY_SLOT if path.msd else activation_port),
             _read(die, arch, b_bytes, b_hits, vector=bool(matrix.dequant_ops),
-                  bypass=spec.l2_weight_cache_disable, operand_port=weight_port), *params))
+                  bypass=tag_bypass, operand_port=EMPTY_SLOT if path.unpack_bank else weight_port),
+            *params), placement=(PipePlacement("mte2_aic", cube_owners),))
+        if output_owners and not matrix.dequant_ops and any(a.copy_pipe == "mte2_aiv" for a in load.hbm_accesses):
+            load = replace(load, placement=(*load.placement, PipePlacement("mte2_aiv", output_owners)))
         copy_modes = dict(arch.service_mode_rates_per_s)
-        if half_ping_pong or (matrix.dequant_ops and arch.has_ub_to_l1):
+        if half_ping_pong or mx_matrix or (matrix.dequant_ops and arch.has_ub_to_l1):
             # The controller computes addresses once per owned output tile.
             # Keep scalar dispatch separate from the independently pipelined copies.
             append(LeafStageSpec("tile_dispatch", latency_ms=matrix.owner_tiles * _TILE_OFFSET_OPS * 1_000
-                                 / arch.clock_hz, stage_role="launch"))
-        if matrix.owner_load_bytes:
-            aic_copy_rate = arch.chip_pipe_rate("mte2_aic") / arch.aic_count
-            load = replace(load, latency_ms=matrix.owner_load_bytes * 1_000 / aic_copy_rate,
-                           latency_from_first_service=True)
-        if matrix.dequant_ops and arch.has_ub_to_l1:
+                                 / arch.clock_hz, stage_role=StageRole.LAUNCH))
+        load_caps: list[PipeCapTerm] = []
+        cold_aic = hw.cold_aic_hbm_bw(matrix.active_owners)
+        cold_aic_rate = cold_aic.value if cold_aic.found else copy_modes.get("mte2_aic_dram")
+        warm_aic = hw.warm_aic_mte2_bw(matrix.active_owners)
+        nominal_aic_mte2 = arch.chip_pipe_rate("mte2_aic", active_units=Slot.of(matrix.active_owners))
+        warm_aic_rate = min(nominal_aic_mte2, warm_aic.value) if warm_aic.found else nominal_aic_mte2
+        if warm_aic.found and warm_aic_rate < nominal_aic_mte2:
+            load_caps.append(PipeCapTerm("mte2_aic", warm_aic_rate / 1_000, rate_scope="chip_total"))
+        aic_misses = sum(a.miss_bytes for a in load.hbm_accesses if a.copy_pipe == "mte2_aic")
+        aiv_misses = sum(a.miss_bytes for a in load.hbm_accesses if a.copy_pipe == "mte2_aiv")
+        total_misses = aic_misses + aiv_misses
+        cold_chip_rate: float | None = None
+        if matrix.dequant_ops and arch.has_ub_to_l1 and not path.mx_cast:
             # Packed B uses GM-to-UB while A goes straight to L1. The cube
             # waits for both, so the cold B path adds its own service ceiling.
             aiv_rate = copy_modes.get("mte2_aiv_dram")
             if aiv_rate and matrix.weight_bytes > matrix.weight_hits:
-                load = replace(load, caps=(_cold_antiquant_cap(hw, spec, matrix, antiquant, aiv_rate),))
+                antiquant_cap = _cold_antiquant_cap(hw, spec, matrix, antiquant, aiv_rate)
+                load_caps.append(antiquant_cap)
+                cold_chip_rate = antiquant_cap.max_rate * 1_000
+        elif total_misses > 0:
+            aiv_dram = copy_modes.get("mte2_aiv_dram")
+            if aic_misses > 0 and aiv_misses > 0 and cold_aic_rate and aiv_dram:
+                cold_chip_rate = total_misses / (aic_misses / cold_aic_rate + aiv_misses / aiv_dram)
+            elif aiv_misses > 0 and aiv_dram and aic_misses == 0:
+                cold_chip_rate = aiv_dram
+            elif cold_aic_rate:
+                cold_chip_rate = cold_aic_rate
+            if cold_chip_rate:
+                load_caps.append(PipeCapTerm("hbm_r", cold_chip_rate / 1_000, rate_scope="chip_total"))
+        if load_caps:
+            load = replace(load, caps=(*load.caps, *load_caps))
+        if matrix.owner_load_bytes:
+            total_load = sum(a.aligned_bytes for a in load.hbm_accesses)
+            cold_frac = total_misses / total_load if total_load > 0 else 1.0
+            warm_per_owner = warm_aic_rate / matrix.active_owners
+            cold_per_owner = (cold_chip_rate / matrix.active_owners) if cold_chip_rate else warm_per_owner
+            owner_rate = 1.0 / (cold_frac / cold_per_owner + (1.0 - cold_frac) / warm_per_owner)
+            load = replace(load, latency_ms=matrix.owner_load_bytes * 1_000 / owner_rate,
+                           latency_from_first_service=True)
         cube_ms = matrix.owner_issued * arch.aic_count / (peak * 1e9)
+        mte1_cap = matrix_load_cap(
+            hw, arch, matrix.active_owners, a_bytes=matrix.mte1_a_bytes, b_bytes=mte1 - matrix.mte1_a_bytes,
+            scale_bytes=matrix.mte1_scale_bytes, transpose_b=spec.transpose_b,
+        )
         cube = LeafStageSpec("cube", ResourceWorkTerms(aic_flops=issued, mte1_bytes=mte1),
+                             caps=(mte1_cap,), placement=(PipePlacement("aic", cube_owners), PipePlacement("mte1", cube_owners)),
                              latency_ms=cube_ms, latency_from_first_service=True)
         pipeline: tuple[LeafStageSpec, ...] = ()
         dependencies: tuple[SyncEdge, ...] = ()
         batches = min(_MAX_PANEL_PIPELINE_BATCHES, matrix.panel_waves)
         a5_antiquant = bool(matrix.dequant_ops and arch.has_ub_to_l1)
-        if half_ping_pong or a5_antiquant:
+        fp8_block_pipelined = bool(path.k_groups > 1 and path.mixed_output and arch.has_l0c_to_ub)
+        a5_panel_feed = arch.has_ub_to_l1 and (
+            half_ping_pong or a5_antiquant or mx_matrix or fp8_block_pipelined or batches > 1
+        )
+        if a5_panel_feed:
             # Each K microtile issues separate LoadData instructions for A and B.
             setup_ns = hw.primitive_band("P02_load_data", "setup_ns").value_or(0.0)
             feed_ms = 2 * matrix.l0_steps_per_tile * matrix.owner_tiles * setup_ns / 1e6
-            feed = LeafStageSpec("operands_to_l0", ResourceWorkTerms(mte1_bytes=mte1), latency_ms=feed_ms)
-            cube_only = replace(cube, work=ResourceWorkTerms(aic_flops=issued))
+            feed = LeafStageSpec("operands_to_l0", ResourceWorkTerms(mte1_bytes=mte1), latency_ms=feed_ms,
+                                 caps=(mte1_cap,), placement=(PipePlacement("mte1", cube_owners),))
+            cube_only = replace(cube, work=ResourceWorkTerms(aic_flops=issued), caps=(),
+                                placement=(PipePlacement("aic", cube_owners),))
+        epilogue_pipelined = False
         if matrix.dequant_ops:
-            unpack_dtype = operator_choice(_dtype(spec.dtype_a), _PRECISIONS)
             available_pipes = dict(arch.pipe_rates_per_s)
             register_work = tuple(term for term in matrix.dequant_register_work if term.pipe in available_pipes)
-            vector_work = ResourceWorkTerms(aiv_ops_by_dtype=((unpack_dtype, matrix.dequant_ops),), extended=register_work)
-            vector_ops.extend(vector_work.aiv_ops_by_dtype)
-            arithmetic_us = vector_work.vector_time_us(dict(hw.vector_peaks_tflops))
-            aiv_cores = min(matrix.active_owners * _PING_PONG_SLOTS, len(stream.aiv_core_partition) or arch.aiv_count)
+            cast_owners = matrix_paired_aivs(stream, arch, cube_owners, both=not path.aligned_cast)
+            aiv_cores = len(cast_owners)
+            load = replace(load, placement=(*load.placement, PipePlacement("mte2_aiv", cast_owners)))
             register_caps = tuple(PipeCapTerm(term.pipe, arch.chip_pipe_rate(term.pipe, active_units=Slot.of(aiv_cores)) / 1_000)
                                   for term in register_work)
-            unpack = LeafStageSpec("unpack_weight", vector_work,
-                                   latency_ms=arithmetic_us * arch.aiv_count / aiv_cores / 1_000,
-                                   latency_from_first_service=True, caps=register_caps)
-            transfer_rate = copy_modes.get("mte3_ub_l1", 0.0) if arch.has_ub_to_l1 else 0.0
-            if transfer_rate:
-                # This copy uses the direct UB-to-L1 service. The general MTE3
-                # row is calibrated for GM stores and the Hub has no separate row.
-                per_aiv_rate = transfer_rate / arch.aiv_count
+            if path.mx_cast:
+                # FP4->FP8 casts use A5 256-byte/cycle P09 SIMD cast lanes, not 64-lane ALU.
+                cast_band = hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
+                alu_band = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv")
+                vec_rate_per_aiv = (
+                    alu_band.value
+                    if alu_band.found and alu_band.value > 0
+                    else dict(hw.vector_peaks_tflops)["vector"] * _OPS_PER_TFLOP / arch.aiv_count
+                )
+                cast_rate_per_aiv = (
+                    cast_band.value
+                    if cast_band.found and cast_band.value > 0
+                    else _ANTIQ_REGISTER_BYTES * arch.clock_hz
+                )
+                cast_us = matrix.dequant_bytes * 1e6 / (cast_rate_per_aiv * aiv_cores)
+                equiv_ops = matrix.dequant_bytes * (vec_rate_per_aiv / cast_rate_per_aiv)
+                cast_extended: tuple[PipeWorkTerm, ...] = (
+                    (PipeWorkTerm("ub_write_bytes", matrix.dequant_bytes, "bytes"),)
+                    if "ub_write_bytes" in available_pipes
+                    else ()
+                )
+                cast_caps: tuple[PipeCapTerm, ...] = (
+                    (PipeCapTerm("ub_write_bytes", cast_rate_per_aiv * aiv_cores / 1_000, rate_scope="chip_total"),)
+                    if cast_extended
+                    else ()
+                )
+                cast_placement: tuple[PipePlacement, ...] = (
+                    (PipePlacement("aiv", cast_owners), PipePlacement("ub_write_bytes", cast_owners))
+                    if cast_extended
+                    else (PipePlacement("aiv", cast_owners),)
+                )
+                vector_work = ResourceWorkTerms(aiv_ops=equiv_ops, extended=(*register_work, *cast_extended))
+                unpack = LeafStageSpec(
+                    "unpack_weight", vector_work, latency_ms=cast_us / 1_000,
+                    placement=cast_placement, latency_from_first_service=True,
+                    caps=(*register_caps, *cast_caps),
+                )
+            else:
+                unpack_dtype = operator_choice(_dtype(spec.dtype_a), _PRECISIONS)
+                vector_work = ResourceWorkTerms(aiv_ops_by_dtype=((unpack_dtype, matrix.dequant_ops),), extended=register_work)
+                vector_ops.extend(vector_work.aiv_ops_by_dtype)
+                arithmetic_us = vector_work.vector_time_us(dict(hw.vector_peaks_tflops))
+                unpack = LeafStageSpec("unpack_weight", vector_work,
+                                       latency_ms=arithmetic_us * arch.aiv_count / aiv_cores / 1_000,
+                                       placement=(PipePlacement("aiv", cast_owners),),
+                                       latency_from_first_service=True, caps=register_caps)
+            if arch.has_ub_to_l1:
                 flag_ns = hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0)
-                paired_ns = hw.primitive_band("P13_crosscore_sync", "mode4_intra_block_ns").value_or(0.0)
-                transfer = LeafStageSpec("weight_to_l1", latency_ms=(
-                    matrix.dequant_bytes * 1_000 / (per_aiv_rate * aiv_cores)
-                    + matrix.panel_waves * (flag_ns + paired_ns) / 1e6))
+                transfer = LeafStageSpec(
+                    "weight_to_l1", ResourceWorkTerms(extended=(PipeWorkTerm("mte3_ub_l1", matrix.dequant_bytes, "bytes"),)),
+                    latency_ms=matrix.panel_waves * (flag_ns / 1e6 + matrix_handoff_ms(hw, local=True)),
+                    placement=(PipePlacement("mte3_ub_l1", cast_owners),),
+                )
             else:
                 dequant_workspace = aiv_cores * matrix.l0b
                 transfer = LeafStageSpec("stage_weight_tile", ResourceWorkTerms(mte3_bytes=matrix.dequant_bytes))
             consume = (feed, cube_only) if a5_antiquant else (cube,)
             pipeline, dependencies = _panel_pipeline((load, unpack, transfer, *consume), batches)
             ub = matrix.dequant_ub_bytes
-        elif half_ping_pong:
+        elif fp8_block_pipelined:
+            # Arch35 FP8 128x128 block-quant overlaps Cube, 32-bit L0C->UB Fixpipe,
+            # and paired AIV scale-accumulate across K groups.
+            fixpipe = accumulator * path.k_groups
+            in_fixpipe_bytes = (
+                matrix.issued
+                // (2 * _align(spec.k, _CUBE_FRACTAL_BITS // _bits(precision)))
+                * _ACCUMULATOR_BYTES
+                * path.k_groups
+            )
+            _, setup_ms = matrix_fixpipe_terms(
+                hw, arch, matrix.active_owners, in_bytes=in_fixpipe_bytes, out_bytes=fixpipe,
+            )
+            in_band = hw.primitive_band("P03_fixpipe", "fixpipe_in_bytes_per_s_per_aic")
+            out_band = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
+            nominal_fix = arch.chip_pipe_rate("fixpipe", active_units=Slot.of(matrix.active_owners))
+            full_fix_rate = in_band.value * matrix.active_owners if in_band.found else nominal_fix
+            fix_cap = PipeCapTerm("fixpipe", full_fix_rate / 1_000, rate_scope="chip_total")
+            # Engine's fixpipe resource is calibrated to 2:1 narrowing fixpipe_out.
+            # Scale 32-bit FP32->FP32 pass-through demand by out/in so service time
+            # equals fixpipe / fixpipe_in while total_work keeps physical bytes.
+            fix_service_scale = (
+                out_band.value / in_band.value
+                if in_band.found and out_band.found and in_band.value > 0
+                else 1.0
+            )
+            fix_stage = LeafStageSpec(
+                "fixpipe_to_ub",
+                ResourceWorkTerms(fixpipe_bytes=fixpipe * fix_service_scale),
+                placement=(PipePlacement("fixpipe", cube_owners),),
+                caps=(fix_cap,),
+                latency_ms=matrix.owner_tiles * path.k_groups * setup_ms,
+            )
+            handoff_stage = LeafStageSpec(
+                "handoff_to_aiv",
+                latency_ms=matrix.owner_tiles * path.k_groups * matrix_handoff_ms(hw, local=True),
+                keep_empty=True,
+                stage_role=StageRole.SYNC,
+            )
+            dequant_work = ResourceWorkTerms(
+                aiv_ops_by_dtype=(("fp32", _FP8_BLOCK_ACCUM_OPS * live * spec.n * path.k_groups),),
+            )
+            vector_ops.extend(dequant_work.aiv_ops_by_dtype)
+            epilogue_us = dequant_work.vector_time_us(dict(hw.vector_peaks_tflops))
+            dequant_stage = LeafStageSpec(
+                "dequant_output", dequant_work, placement=(PipePlacement("aiv", output_owners),),
+            )
+            ub = max(ub, min(matrix.base_m, max(rows)) * matrix.base_n * _ACCUMULATOR_BYTES)
+            k_batches = min(_MAX_PANEL_PIPELINE_BATCHES, max(batches, path.k_groups))
+            pipeline, dependencies = _folded_panel_pipeline(
+                (load, feed, cube_only, fix_stage, handoff_stage, dequant_stage), k_batches,
+            )
+            epilogue_pipelined = True
+        elif a5_panel_feed:
             pipeline, dependencies = _panel_pipeline((load, feed, cube_only), batches)
-        elif half and not (group.group_list or group.group_rows or group.routing.present):
-            # The legacy GroupedMatmul tiler double-buffers GM-to-L1 panels.
+        elif batches > 1 and not (not arch.has_l0c_to_ub and fused):
+            # Arch22 GroupedMatmul double-buffers GM-to-L1 panels across K waves.
             pipeline, dependencies = _panel_pipeline((load, cube), batches)
         if pipeline:
             for index, stage in enumerate(pipeline):
@@ -1076,12 +1570,54 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         else:
             append(load)
             append(cube)
-        if fused:
+        if (fused or path.mixed_output) and not epilogue_pipelined:
             fixpipe = accumulator
-            if arch.has_l0c_to_ub:
-                append(LeafStageSpec("fixpipe_to_ub", ResourceWorkTerms(fixpipe_bytes=accumulator)))
+            fix_cap, setup_ms = matrix_fixpipe_terms(
+                hw, arch, matrix.active_owners,
+                in_bytes=matrix.issued // (2 * _align(spec.k, _CUBE_FRACTAL_BITS // _bits(precision))) * _ACCUMULATOR_BYTES,
+                out_bytes=accumulator,
+            )
+            local = arch.has_l0c_to_ub
+            append(LeafStageSpec(
+                "fixpipe_to_ub" if local else "fixpipe_to_gm",
+                ResourceWorkTerms(fixpipe_bytes=accumulator if local else 0),
+                placement=(PipePlacement("fixpipe", cube_owners),), caps=(fix_cap,),
+                latency_ms=matrix.owner_tiles * setup_ms,
+                hbm_accesses=() if local else (_write(die, arch, accumulator, vector=False),),
+            ))
+            if not local and path.mixed_output:
+                dequant_workspace += 4 * matrix.base_m * matrix.base_n * len(aics) * _ACCUMULATOR_BYTES
+            if not local and fused and (path.msd or not abi.aclnn_symbol.endswith("V2")):
+                append(_sync_all(hw, "accumulator_ready", count=path.strips))
             else:
-                append(LeafStageSpec("fixpipe_to_gm", hbm_accesses=(_write(die, arch, accumulator, vector=False),)))
+                append(LeafStageSpec(
+                    "handoff_to_aiv", latency_ms=matrix.owner_tiles * matrix_handoff_ms(hw, local=local),
+                    keep_empty=True, stage_role=StageRole.SYNC,
+                ))
+                if not local and fused:
+                    append(_sync_all(hw, "strip_ready", count=path.strips))
+            if path.mixed_output and not local:
+                reload_reads: list[DirectionalHbmAccess] = [_read(die, arch, accumulator, vector=True)]
+                if path.msd:
+                    assist = next((p for p in inputs if p.port_name in {"weight_assist_matrix", "weight_assist"}), None)
+                    if assist is not None:
+                        assist_bytes = assist.physical_bytes * active_groups // len(rows)
+                        reload_reads.append(_read(die, arch, assist_bytes, vector=True,
+                                                  operand_port=Slot.of(PortName(assist.port_name))))
+                    if activation_scale.present or spec.activation_scale_format:
+                        reload_reads.append(_read(die, arch, live * _FP32_BYTES, vector=True,
+                                                  operand_port=activation_scale))
+                append(LeafStageSpec("reload_partials", hbm_accesses=tuple(reload_reads),
+                                     placement=(PipePlacement("mte2_aiv", output_owners),)))
+            if path.mixed_output:
+                # Cast INT32/FP32, apply token/channel scales and narrow to output.
+                operations = _DEQUANT_CAST_SCALE_NARROW_OPS + (_MSD_CORRECTION_OPS if path.msd else 0)
+                vector_work = ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", live * spec.n * operations),))
+                vector_ops.extend(vector_work.aiv_ops_by_dtype)
+                epilogue_us = vector_work.vector_time_us(dict(hw.vector_peaks_tflops))
+                append(LeafStageSpec("dequant_output", vector_work, placement=(PipePlacement("aiv", output_owners),)))
+                ub = max(ub, min(matrix.base_m, max(rows)) * matrix.base_n * _ACCUMULATOR_BYTES
+                         // (2 if local else 1))
     if situ_program is not None and situ and live and matrix is not None:
         aivs = stream.aiv_core_partition or tuple(range(arch.aiv_count))
         aiv_owners = aivs[:min(matrix.active_owners * _PING_PONG_SLOTS, live * _ceildiv(width, _MX_SCALE_BLOCK))]
@@ -1098,13 +1634,29 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
         ub = max(ub, vector_program_ub_peak(situ_program, len(aiv_owners), arch.ub_bytes))
     elif gated and live:
         items = live * width
+        vectors = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+        if dequant:
+            count, packed_bytes = _dequant_owners(spec, arch, live, len(rows), len(vectors))
+            output_owners = vectors[:count]
+            ub = max(ub, packed_bytes)
+        elif not arch.has_l0c_to_ub:
+            # A3's global workspace breaks the Cube→Vector pairing.
+            output_owners = vectors[:min(live, len(vectors))]
         epilogue_ops = _epilogue_ops(live, width, mx_output=port.scale_plane == "e8m0_block1x32",
                                      scaled_inputs=dequant or _dtype(spec.compute_dtype) == "int8",
-                                     smooth_scale=epilogue.has_smooth_scale)
+                                     smooth_scale=epilogue.has_smooth_scale, dequant_cast=dequant)
         read = []
         if dequant or not arch.has_l0c_to_ub:
             read.append(_read(die, arch, accumulator, vector=True, operand_port=activation_port if dequant else EMPTY_SLOT))
-        if dequant:
+        if path.msd:
+            assist = next((p for p in inputs if p.port_name in {"weight_assist_matrix", "weight_assist"}), None)
+            assist_bytes = (assist.physical_bytes * active_groups // len(rows)
+                            if assist is not None else active_groups * spec.n * _FP32_BYTES)
+            read.extend((_read(die, arch, assist_bytes, vector=True, operand_port=(
+                Slot.of(PortName(assist.port_name)) if assist is not None else EMPTY_SLOT)),
+                _read(die, arch, live * _FP32_BYTES, vector=True, operand_port=activation_scale)))
+            epilogue_ops += _MSD_CORRECTION_OPS * live * spec.n
+        if dequant and spec.dtype_a == DTypeCode.INT32:
             read.extend((
                 _read(die, arch, live * _FP32_BYTES, vector=True, operand_port=activation_scale),
                 _read(die, arch, active_groups * spec.n * _FP32_BYTES, vector=True, operand_port=weight_scale),
@@ -1115,33 +1667,69 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
             read.append(_read(die, arch, active_groups * width * _FP32_BYTES, vector=True,
                               operand_port=_operand_port(inputs, "smooth_scale", "quant_scale")))
         if read:
-            append(LeafStageSpec("load_epilogue", hbm_accesses=tuple(read)))
-        vector_work = ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", epilogue_ops),))
+            append(LeafStageSpec("load_epilogue", hbm_accesses=tuple(read),
+                                 placement=(PipePlacement("mte2_aiv", output_owners),)))
+        sfu = hw.primitive_band("P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv").value_or(0.0)
+        aiv_cores = len(output_owners)
+        sfu_ms = 2 * items * 1_000 / (sfu * aiv_cores) if sfu else 0.0
+        if dequant:
+            barrier_ns = hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns").value_or(0.0)
+            sfu_ms += _DEQUANT_BARRIERS * barrier_ns / 1e6
+        # A5 CGMCT first publishes one dequantized value per gate/up pair.
+        # Reduction for per-token quantization needs a complete row. MX
+        # reduces locally in 32-element groups and has no such workspace.
+        scratch = 0
+        if path.paired_gate and not path.tensor_api and not mx_matrix and port.scale_plane == "per_token_fp32":
+            scratch = items * _FP32_BYTES
+        if dequant and arch.has_l0c_to_ub and width > _DEQUANT_FULL_WIDTH:
+            scratch = items * _FP32_BYTES
+        tail_ops = _SWIGLU_ROW_QUANT_OPS * items if scratch else 0
+        vector_work = ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", epilogue_ops - tail_ops),))
         vector_ops.extend(vector_work.aiv_ops_by_dtype)
         epilogue_us = vector_work.vector_time_us(dict(hw.vector_peaks_tflops))
-        sfu = hw.primitive_band("P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv").value_or(0.0)
-        aiv_cores = min(live, len(stream.aiv_core_partition) or arch.aiv_count)
-        sfu_ms = items * 1_000 / (sfu * aiv_cores) if sfu else 0.0
-        append(LeafStageSpec("swiglu_quant", vector_work, latency_ms=max(
-            sfu_ms, epilogue_us * arch.aiv_count / aiv_cores / 1_000), latency_from_first_service=True))
+        append(LeafStageSpec("swiglu_quant", vector_work, latency_ms=sfu_ms, latency_from_first_service=True,
+                             placement=(PipePlacement("aiv", output_owners),)))
+        if scratch:
+            dequant_workspace = max(dequant_workspace, scratch)
+            append(LeafStageSpec("store_swiglu", hbm_accesses=(_write(die, arch, scratch, vector=True),),
+                                 placement=(PipePlacement("mte3", output_owners),)))
+            if not dequant:
+                append(_sync_all(hw, "row_reduce_ready"))
+            append(LeafStageSpec("reload_swiglu", hbm_accesses=(_read(die, arch, scratch, vector=True),),
+                                 placement=(PipePlacement("mte2_aiv", output_owners),)))
+            reduction = ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", tail_ops),))
+            vector_ops.extend(reduction.aiv_ops_by_dtype)
+            epilogue_us += reduction.vector_time_us(dict(hw.vector_peaks_tflops))
+            append(LeafStageSpec("row_quant", reduction, placement=(PipePlacement("aiv", output_owners),)))
         ub = max(ub, min(width, _EPILOGUE_VECTOR_LANES) * _EPILOGUE_FRAGMENT_BYTES_PER_LANE)
     if output_bytes:
         separate_scale = output_bytes - port.payload_bytes if output_scale.present else 0
-        writes: tuple[DirectionalHbmAccess, ...] = (_write(die, arch, output_bytes - separate_scale, vector=gated, operand_port=output_port),)
+        writes: tuple[DirectionalHbmAccess, ...] = (_write(die, arch, output_bytes - separate_scale, vector=gated or path.mixed_output, operand_port=output_port),)
         if separate_scale:
-            writes += (_write(die, arch, separate_scale, vector=gated, operand_port=output_scale),)
+            writes += (_write(die, arch, separate_scale, vector=gated or path.mixed_output, operand_port=output_scale),)
         store = LeafStageSpec("store", hbm_accesses=writes)
-        if matrix and not gated and (mx_matrix or half_ping_pong or (matrix.dequant_ops and arch.has_ub_to_l1)):
-            rate = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic").value_or(0.0)
-            setup_ns = hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0.0)
-            chipside = arch.chip_pipe_rate("fixpipe")
-            cap = min(chipside, rate * arch.aic_count) if rate else chipside
-            store = replace(store, caps=(PipeCapTerm("fixpipe", cap / 1_000),),
-                            placement=(PipePlacement("fixpipe", aics[:matrix.active_owners]),),
-                            latency_ms=matrix.owner_tiles * setup_ns / 1e6)
-        append(store)
-        if not gated:
+        if output_owners:
+            store = replace(store, placement=(PipePlacement("mte3", output_owners),))
+        if matrix and not gated and not path.mixed_output:
             fixpipe = output_bytes
+            fix_cap, setup_ms = matrix_fixpipe_terms(
+                hw, arch, matrix.active_owners, in_bytes=live * spec.n * _ACCUMULATOR_BYTES, out_bytes=output_bytes,
+            )
+            store = replace(store, caps=(fix_cap,), placement=(PipePlacement("fixpipe", cube_owners),),
+                            latency_ms=matrix.owner_tiles * setup_ms)
+        append(store)
+    if path.strips > 1 and matrix is not None and not arch.has_l0c_to_ub:
+        # The A3 split-workspace kernel alternates two slots across strips.
+        # Its single-strip path retains the complete producer→consumer DAG.
+        strip_stages = tuple(stages[schedule_start:])
+        prefix = stages[:schedule_start]
+        prefix_names = {stage.stage_id for stage in prefix}
+        pipeline, dependencies = _panel_pipeline(strip_stages, min(path.strips, _MAX_PANEL_PIPELINE_BATCHES))
+        stages = [*prefix, *pipeline]
+        edges = [edge for edge in edges if edge.dst_stage in prefix_names]
+        if prefix:
+            edges.append(SyncEdge(prefix[-1].stage_id, pipeline[0].stage_id))
+        edges.extend(dependencies)
     hbm_read = sum(access.miss_bytes for access in stages_access if access.direction == "read")
     hbm_write = sum(access.miss_bytes for access in stages_access if access.direction == "write")
     hits = sum(access.hit_bytes for access in stages_access)
@@ -1154,27 +1742,31 @@ def _program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, spec: MatrixKernelSp
     compute_us = max(cube_us, epilogue_us)
     lineage = CaptureAndCalibrationLineage(
         op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
-        "MIX" if (gated and not dequant) or (matrix and matrix.dequant_ops) else "AIV" if dequant else "AIC", capture,
+        "MIX" if fused or path.mixed_output or path.unpack_bank or path.msd or (matrix and matrix.dequant_ops) else "AIV" if dequant else "AIC", capture,
         TheoreticalLowerBound(compute_us, hbm_us, 0.0, l_star_us=max(compute_us, hbm_us)),
         primitive_manifest_sha256=hw.primitive_binding.manifest_sha256, upstream_source_ref=abi.upstream_source_ref,
     )
     work = ResourceWorkTerms(
-        aic_flops=issued, aiv_ops_by_dtype=tuple(vector_ops), mte1_bytes=mte1,
+        aic_flops=issued, aiv_ops=sum(stage.work.aiv_ops for stage in stages),
+        aiv_ops_by_dtype=tuple(vector_ops), mte1_bytes=mte1,
         mte2_aic_bytes=sum(a.aligned_bytes for a in stages_access if a.copy_pipe == "mte2_aic"),
         mte2_aiv_bytes=sum(a.aligned_bytes for a in stages_access if a.copy_pipe == "mte2_aiv"),
         mte3_bytes=(sum(stage.work.mte3_bytes for stage in stages)
                     + sum(a.aligned_bytes for a in stages_access if a.copy_pipe == "mte3")),
         fixpipe_bytes=fixpipe, hbm_read_bytes=hbm_read,
-        hbm_write_bytes=hbm_write, l2_bytes=hits, extended=register_work,
+        hbm_write_bytes=hbm_write, l2_bytes=hits,
+        extended=tuple(term for stage in stages for term in stage.work.extended),
     )
-    minimum = next((value for role, value in arch.invocation_floors_ms if role == "cube"), 0.0) if mx_matrix and stages else 0.0
+    floor_role = "vector" if dequant else "mix" if gated or path.mixed_output else "cube"
+    minimum = next((value for role, value in arch.invocation_floors_ms if role == floor_role), 0.0) if (
+        stages and (mx_matrix or dequant or path.mixed_output or fused)
+    ) else 0.0
     return LeafExecutionProgram(
         op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, stream,
         emitted_ports=(port,), stages=tuple(stages), sync_edges=tuple(edges), useful_flops=Metric.present(useful),
         floor=LowerBoundFloor(minimum_ms=minimum, provenance="hardware_invocation" if minimum else "none"),
         memory_delta=MemoryFootprintDelta(
-            workspace_peak_bytes=max(op.workspace_bytes, dequant_workspace,
-                                     accumulator if fused and not arch.has_l0c_to_ub else 0),
+            workspace_peak_bytes=max(op.workspace_bytes, dequant_workspace),
             l1_peak_bytes=matrix.l1 if matrix else 0, l0a_peak_bytes=matrix.l0a if matrix else 0,
             l0b_peak_bytes=matrix.l0b if matrix else 0, l0c_peak_bytes=matrix.l0c if matrix else 0,
             ub_peak_bytes=ub, l2_hit_bytes=hits, l2_miss_bytes=hbm_read + hbm_write,

@@ -22,13 +22,13 @@ from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, StoragePoolId, domain_id_text
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_semantics import AttentionSemantics
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import JsonNull
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.structure_native import WireValue
 
 from .policy import OffloadPolicy
@@ -76,10 +76,17 @@ def _span_rows(value: WireValue | None) -> tuple[tuple[int, ...], ...]:
 
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.operators import IterationWork
-    from mindie_agent.sim.schema.workload import RequestView
+    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
+    from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+
+
+class _PlanWork(Protocol):
+    @property
+    def plan(self) -> IterationPlan: ...
+
 
 _AccessField: TypeAlias = str | float | bool | tuple[tuple[int, ...], ...] | None
+_SpanRun: TypeAlias = tuple[int, int, int, int]
 AccessRows: TypeAlias = Iterable["StateAccess | Mapping[str, WireValue | None]"]
 
 _BYTE_PAGE_SIZE = 4096
@@ -122,80 +129,58 @@ def _canonical_span_format(normalized: tuple[tuple[int, ...], ...], fmt: str) ->
 def _normalize_span(
     value: Iterable[Iterable[int | float | str]] | None, *, span_format: str = "half_open",
 ) -> tuple[tuple[int, ...], ...]:
-    """Stable hashable span identity across half_open, start_count, and strided forms.
-
-    - ``"half_open"``: ``(start, end)`` pairs with ``0 <= start <= end``.
-    - ``"start_count"``: ``(start, count)`` pairs with ``start >= 0, count >= 0``,
-      converted once at the boundary to canonical half-open ``(start, start + count)``.
-    - ``"start_width_stride_count"``: symbolic ``(start, width, stride, count)``
-      descriptors with ``start >= 0, width > 0, count > 0, stride >= width``;
-      when every descriptor is contiguous (``count == 1`` or ``stride == width``),
-      canonicalizes directly to ``half_open`` ``(start, start + width * count)``.
-    """
+    """Stable hashable span identity across half_open, start_count, and strided forms."""
     fmt = str(span_format or "half_open")
     if fmt not in _SPAN_FORMATS:
         raise ValueError(f"state_access_span_format_invalid:{fmt}")
     if not value:
         return ()
-    if fmt == "start_width_stride_count":
-        quads: list[tuple[int, int, int, int]] = []
-        for item in value:
-            if isinstance(item, (str, bytes)):
-                raise ValueError("state_access_span_range_invalid")
-            raw = tuple(item)
-            if any(isinstance(part, bool) for part in raw):
-                raise ValueError("state_access_span_range_invalid")
-            if len(raw) != _STRIDED_SPAN_ARITY:
-                raise ValueError("state_access_span_strided_requires_quad")
-            start, width, stride, count = (
-                int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]),
-            )
-            if start < 0 or width <= 0 or count <= 0 or stride < width:
-                raise ValueError("state_access_span_range_invalid")
-            quads.append((start, width, width if count == 1 else stride, count))
-        if all(count == 1 or stride == width for _, width, stride, count in quads):
-            return tuple((start, start + width * count) for start, width, _, count in quads)
-        return tuple(quads)
-    normalized: list[tuple[int, ...]] = []
+    rows: list[tuple[int, ...]] = []
     for item in value:
         if isinstance(item, (str, bytes)):
             raise ValueError("state_access_span_range_invalid")
         raw = tuple(item)
         if any(isinstance(part, bool) for part in raw):
             raise ValueError("state_access_span_range_invalid")
-        if len(raw) != 2:
-            raise ValueError("state_access_span_range_requires_pair")
-        first, second = int(raw[0]), int(raw[1])
-        if fmt == "start_count":
-            if first < 0 or second < 0:
+        if fmt == "start_width_stride_count":
+            if len(raw) != _STRIDED_SPAN_ARITY:
+                raise ValueError("state_access_span_strided_requires_quad")
+            start, width, stride, count = (int(raw[i]) for i in range(_STRIDED_SPAN_ARITY))
+            if start < 0 or width <= 0 or count <= 0 or stride < width:
                 raise ValueError("state_access_span_range_invalid")
-            normalized.append((first, first + second))
+            rows.append((start, width, width if count == 1 else stride, count))
         else:
-            if first < 0 or second < first:
-                raise ValueError("state_access_span_range_invalid")
-            normalized.append((first, second))
-    return tuple(normalized)
+            if len(raw) != 2:
+                raise ValueError("state_access_span_range_requires_pair")
+            first, second = int(raw[0]), int(raw[1])
+            if fmt == "start_count":
+                if first < 0 or second < 0:
+                    raise ValueError("state_access_span_range_invalid")
+                rows.append((first, first + second))
+            else:
+                if first < 0 or second < first:
+                    raise ValueError("state_access_span_range_invalid")
+                rows.append((first, second))
+    if fmt == "start_width_stride_count" and all(r[3] == 1 or r[2] == r[1] for r in rows):
+        return tuple((r[0], r[0] + r[1] * r[3]) for r in rows)
+    return tuple(rows)
 
 
-def _run_end(run: tuple[int, int, int, int]) -> int:
+def _run_end(run: _SpanRun) -> int:
     start, width, stride, count = run
     return start + (count - 1) * stride + width
 
 
-def _pop_first_interval(
-    run: tuple[int, int, int, int],
-) -> tuple[int, int, int, int] | None:
+def _pop_first_interval(run: _SpanRun) -> _SpanRun | None:
     start, width, stride, count = run
     if count <= 1:
         return None
-    rem_count = count - 1
-    return (start + stride, width, width if rem_count == 1 else stride, rem_count)
+    rem = count - 1
+    return (start + stride, width, width if rem == 1 else stride, rem)
 
 
-def _merge_boundary_touching(
-    cluster: list[tuple[int, int, int, int]],
-) -> list[tuple[int, int, int, int]]:
-    merged: list[tuple[int, int, int, int]] = []
+def _merge_boundary_touching(cluster: list[_SpanRun]) -> list[_SpanRun]:
+    merged: list[_SpanRun] = []
     for run in cluster:
         start, width, stride, count = run
         if merged and _run_end(merged[-1]) == start:
@@ -206,8 +191,8 @@ def _merge_boundary_touching(
                 tail_start = ps + prefix_count * pd
             else:
                 tail_start = ps
-            combined_width = pw + width
-            merged.append((tail_start, combined_width, combined_width, 1))
+            combined = pw + width
+            merged.append((tail_start, combined, combined, 1))
             rest = _pop_first_interval((start, width, stride, count))
             if rest is not None:
                 merged.append(rest)
@@ -232,15 +217,11 @@ def _coalesce_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int
     return coalesced
 
 
-def _intervals_to_runs(
-    intervals: list[tuple[int, int]],
-) -> list[tuple[int, int, int, int]]:
+def _intervals_to_runs(intervals: list[tuple[int, int]]) -> list[_SpanRun]:
     return [(start, end - start, end - start, 1) for start, end in intervals]
 
 
-def _zone_intervals(
-    runs: list[tuple[int, int, int, int]], lo: int, hi: int,
-) -> list[tuple[int, int]]:
+def _zone_intervals(runs: list[_SpanRun], lo: int, hi: int) -> list[tuple[int, int]]:
     raw: list[tuple[int, int]] = []
     for start, width, stride, count in runs:
         if start >= hi or _run_end((start, width, stride, count)) <= lo:
@@ -476,7 +457,7 @@ class _StateAccessFields:
 class StateAccess(_StateAccessFields):
     """Instance binding of one real state read/write/alias to an occurrence.
 
-    This is a private projection over existing OpSpec/TensorValue/StateEffect
+    This is a private projection over existing LogicalOpNode/TensorValue/StateEffect
     data, not a new public IR.  ``bytes`` is the actual issued transfer volume
     for this direction/span; ``read_bytes``/``write_bytes`` are retained for
     callers that carry one record per direction.
@@ -510,48 +491,23 @@ class StateAccess(_StateAccessFields):
     @property
     def key(
         self,
-    ) -> tuple[
-        str,
-        str,
-        int,
-        str,
-        str,
-        int | None,
-        tuple[tuple[int, int, int, int], ...],
-        tuple[tuple[int, int, int, int], ...],
-        str,
-        str,
-        int | None,
-        str,
-        str,
-    ]:
-        # One outer occurrence can carry several physical writers.  The
-        # producer, stage, and exact byte coverage are part of the physical
-        # access identity so disjoint slices within one cache line are never
-        # collapsed while equivalent span encodings deduplicate identically.
-        return (self.occurrence, self.producer, self.stage, self.output,
-                self.storage, self.state_version,
-                _canonical_span_key(self.span),
-                _canonical_span_key(self.byte_span),
-                self.span_unit, self.direction, self.rank, self.request,
-                self.scope)
+    ) -> tuple[str, str, int, str, str, int | None, tuple[_SpanRun, ...], tuple[_SpanRun, ...], str, str, int | None, str, str]:
+        return (
+            self.occurrence, self.producer, self.stage, self.output, self.storage, self.state_version,
+            _canonical_span_key(self.span), _canonical_span_key(self.byte_span),
+            self.span_unit, self.direction, self.rank, self.request, self.scope,
+        )
 
     def to_dict(self) -> dict[str, _AccessField]:
         return {
-            "occurrence": self.occurrence, "producer": self.producer,
-            "request": self.request, "stage": self.stage, "layer": self.layer,
-            "direction": self.direction, "position": self.position,
-            "output": self.output, "storage": self.storage,
-            "state_version": self.state_version, "span": self.span,
-            "span_format": self.span_format,
-            "byte_span": self.byte_span,
-            "byte_span_format": self.byte_span_format,
-            "span_unit": self.span_unit,
-            "persistent": self.persistent,
-            "temporary": self.temporary,
-            "rank": self.rank, "scope": self.scope, "bytes": self.bytes,
-            "source": self.source, "reader": self.reader, "grant": self.grant,
-            "decision": self.decision, "last_use": self.last_use,
+            "occurrence": self.occurrence, "producer": self.producer, "request": self.request,
+            "stage": self.stage, "layer": self.layer, "direction": self.direction, "position": self.position,
+            "output": self.output, "storage": self.storage, "state_version": self.state_version,
+            "span": self.span, "span_format": self.span_format, "byte_span": self.byte_span,
+            "byte_span_format": self.byte_span_format, "span_unit": self.span_unit,
+            "persistent": self.persistent, "temporary": self.temporary, "rank": self.rank,
+            "scope": self.scope, "bytes": self.bytes, "source": self.source, "reader": self.reader,
+            "grant": self.grant, "decision": self.decision, "last_use": self.last_use,
         }
 
 
@@ -627,80 +583,99 @@ def _access_bytes(accesses: Iterable[StateAccess], direction: str) -> float:
                      if access.direction == direction))
 
 
-def _physical_producer_output(op: OpSpec, default_output: str) -> tuple[str, str]:
+def _node_scope(node: LogicalOpNode) -> str:
+    return "draft" if node.capture.present and node.capture.value.producer_scope == "draft" else "target"
+
+
+def _node_write_bytes(node: LogicalOpNode, *, allow_half_hbm: bool) -> float:
+    rw = node.execution.lowering.resource_work
+    if rw.present:
+        terms = rw.value
+        return (terms.mte3_bytes if terms.mte3_bytes > 0.0 else terms.total_hbm_bytes / 2.0) if allow_half_hbm else terms.mte3_bytes
+    out_bytes = sum(spec.logical_bytes for spec in node.logical_outputs)
+    return float(out_bytes) if out_bytes > 0 else float(sum(port.storage_bytes.value_or(0) for port in node.ports.tensor_outputs))
+
+
+def _physical_producer_output(node: LogicalOpNode, default_output: str) -> tuple[str, str]:
     """Read the producer-owned output identity carried by this occurrence."""
-    link = op.ports.producer_link
+    link = node.ports.producer_link
     if link.present:
         return link.value.producer.value, link.value.port.value
-    primary = op.ports.primary_output
-    return (domain_id_text(op.execution.attention.cache_producer, op.op_id),
+    primary = node.ports.primary_output
+    return (domain_id_text(node.execution.attention.cache_producer, node.op_id),
             primary.value.value if primary.present else default_output)
 
 
-def _declared_memory_accesses(work: IterationWork, op: OpSpec) -> tuple[StateAccess, ...]:
+def _declared_memory_accesses_logical(work: _PlanWork, node: LogicalOpNode) -> tuple[StateAccess, ...]:
     """Attach an occurrence and a request owner to typed physical memory traffic."""
     valid = tuple(view.request_id for view in work.plan.requests if not view.padding)
-    requests = op.requests
+    requests = node.requests
     request = valid[0] if len(valid) == 1 else next(
         (item for item in requests if item in valid), requests[0] if requests else "*",
     )
-    scope = "draft" if op.capture_replay.producer_scope == "draft" else "target"
+    scope = _node_scope(node)
     return tuple(
         StateAccess(
-            occurrence=op.op_id, producer=op.op_id, request=request, stage=op.stage, layer=op.layer,
+            occurrence=node.op_id, producer=node.op_id, request=request, stage=node.stage, layer=node.layer_idx,
             direction=direction, position=access.residency.value_or("local"), output=access.buffer,
             storage=access.buffer, bytes=access.bytes, scope=scope,
         )
-        for access in op.execution.memory.memory_accesses
+        for access in node.execution.memory.memory_accesses
         for direction in (("read", "write") if access.direction == "readwrite" else (access.direction,))
     )
 
 
+def _declared_memory_accesses(work: _PlanWork, op: LogicalOpNode) -> tuple[StateAccess, ...]:
+    return _declared_memory_accesses_logical(work, op)
+
+
 def _accesses_from_ops(
-    work: IterationWork, physical_ops: Iterable[OpSpec] | None = None
+    work: LogicalIterationWork, physical_ops: Iterable[LogicalOpNode] | None = None
 ) -> tuple[StateAccess, ...]:
     """Bind persistent accesses from selected typed operator declarations."""
-    ops = tuple(physical_ops) if physical_ops is not None else work.ops
+    nodes = tuple(physical_ops) if physical_ops is not None else work.nodes
     views_by_id = {view.request_id: view for view in work.plan.requests}
     padding_ids = {key for key, view in views_by_id.items() if view.padding}
     result: list[StateAccess] = []
-    for op in ops:
-        raw_requests = op.requests or ("*",)
+    for node in nodes:
+        raw_requests = node.requests or ("*",)
         requests = tuple(request for request in raw_requests if request not in padding_ids)
-        if not requests or op.execution.moe.shared_owner.value_or(False):
+        if not requests or node.execution.moe.shared_owner.value_or(False):
             continue
-        scope = "draft" if op.capture_replay.producer_scope == "draft" else "target"
-        kind = op.execution.attention.cache_kind.text_or("")
-        producer, bound_output = _physical_producer_output(op, kind)
-        if op.execution.memory.memory_accesses:
-            result.extend(_declared_memory_accesses(work, op))
+        scope = _node_scope(node)
+        kind = node.execution.attention.cache_kind.text_or("")
+        producer, bound_output = _physical_producer_output(node, kind)
+        if node.execution.memory.memory_accesses:
+            result.extend(_declared_memory_accesses_logical(work, node))
         elif kind == "index_pool_tail":
-            rows = op.execution.attention.tail_rows.value_or(0)
-            if op.mte3_bytes > 0:
+            rows = node.execution.attention.tail_rows.value_or(0)
+            tail_bytes = _node_write_bytes(node, allow_half_hbm=False)
+            if tail_bytes > 0.0:
                 result.append(StateAccess(
-                    occurrence=op.op_id, producer=producer, request=requests[0], stage=op.stage,
-                    layer=op.layer, direction="write", position="tail", output=bound_output,
-                    storage=kind, bytes=op.mte3_bytes, span=((0, rows),) if rows else (),
+                    occurrence=node.op_id, producer=producer, request=requests[0], stage=node.stage,
+                    layer=node.layer_idx, direction="write", position="tail", output=bound_output,
+                    storage=kind, bytes=tail_bytes, span=((0, rows),) if rows else (),
                     scope=scope, source=producer,
                 ))
-        elif kind and op.family == "cache_store":
+        elif kind and node.semantic_kind == "cache_store":
             _append_cache_store_accesses(
-                result, op, raw_requests, requests, views_by_id,
-                bound_output, kind, op.op_id, producer, op.stage, op.layer, scope,
+                result, node, raw_requests, requests, views_by_id,
+                bound_output, kind, node.op_id, producer, node.stage, node.layer_idx, scope,
             )
-        elif op.semantics.present and isinstance(op.semantics.value, AttentionSemantics):
-            _append_gqa_history_accesses(result, op, raw_requests, padding_ids, bound_output, producer, scope)
+        elif node.semantics.present and isinstance(node.semantics.value, AttentionSemantics):
+            _append_gqa_history_accesses(result, node, raw_requests, padding_ids, bound_output, producer, scope)
         else:
-            recurrent = op.execution.recurrent
+            recurrent = node.execution.recurrent
             write = recurrent.state_write_bytes.value_or(0.0)
-            if write <= 0:
+            if write <= 0.0:
                 continue
+            storage = recurrent.state_layout.text_or("state")
+            share = write / len(requests)
             for request in requests:
                 result.append(StateAccess(
-                    occurrence=op.op_id, producer=producer, request=request, stage=op.stage,
-                    layer=op.layer, direction="write", position="state", output=bound_output,
-                    storage=recurrent.state_layout.text_or("state"), bytes=write / len(requests),
-                    scope=scope, source=producer,
+                    occurrence=node.op_id, producer=producer, request=request, stage=node.stage,
+                    layer=node.layer_idx, direction="write", position="state", output=bound_output,
+                    storage=storage, bytes=share, scope=scope, source=producer,
                 ))
     return tuple(result)
 
@@ -713,140 +688,84 @@ def _request_cache_store_rows(view: RequestView, *, scope: str) -> int:
     if scope == "target" and view.draft_verify:
         proposal = view.draft_proposal_tokens
         if proposal > 0:
-            if view.phase == "decode":
-                return max(logical, 1 + proposal)
-            return logical + proposal
+            return max(logical, 1 + proposal) if view.phase == "decode" else logical + proposal
     return max(0, logical)
 
 
 def _append_cache_store_accesses(
-    result: list[StateAccess],
-    op: OpSpec,
-    raw_requests: tuple[str, ...],
-    requests: tuple[str, ...],
-    views_by_id: Mapping[str, RequestView],
-    bound_output: str,
-    kind: str,
-    occurrence: str,
-    producer: str,
-    stage: int,
-    layer: int,
-    scope: str,
+    result: list[StateAccess], node: LogicalOpNode, raw_requests: tuple[str, ...],
+    requests: tuple[str, ...], views_by_id: Mapping[str, RequestView],
+    bound_output: str, kind: str, occurrence: str, producer: str, stage: int, layer: int, scope: str,
 ) -> None:
-    write = op.mte3_bytes if op.mte3_bytes > 0 else op.hbm_bytes / 2.0
-    row_bytes = op.execution.memory.cache_row_bytes.value_or(
-        float(sum(plane.row_bytes.value_or(0) for plane in op.ports.kv_ports)),
+    output = bound_output or kind
+
+    def _emit(req: str, amount: float) -> None:
+        if amount > 0.0:
+            result.append(StateAccess(
+                occurrence=occurrence, producer=producer, request=req, stage=stage, layer=layer,
+                direction="write", position="cache", output=output, storage=kind,
+                bytes=amount, scope=scope, source=producer,
+            ))
+
+    write = _node_write_bytes(node, allow_half_hbm=True)
+    row_bytes = node.execution.memory.cache_row_bytes.value_or(
+        float(sum(plane.row_bytes.value_or(0) for plane in node.ports.kv_ports)),
     )
     if scope == "draft":
-        draft_rows = {row.request_id: row.tokens for row in op.execution.token_work.selected_tokens_by_request}
+        draft_rows = {row.request_id: row.tokens for row in node.execution.token_work.selected_tokens_by_request}
         if draft_rows:
             if row_bytes > 0.0:
                 for req in requests:
-                    req_bytes = float(draft_rows.get(str(req), 0)) * row_bytes
-                    if req_bytes > 0.0:
-                        result.append(StateAccess(
-                            occurrence=occurrence, producer=producer,
-                            request=req, stage=stage, layer=layer,
-                            direction="write", position="cache",
-                            output=bound_output or kind, storage=kind,
-                            bytes=req_bytes, scope=scope, source=producer,
-                        ))
+                    _emit(req, float(draft_rows.get(str(req), 0)) * row_bytes)
                 return
             if write > 0.0:
-                total_draft = 0
-                for req in raw_requests:
-                    key = str(req)
-                    if key in draft_rows:
-                        total_draft += draft_rows[key]
-                    elif key in views_by_id and views_by_id[key].padding:
-                        total_draft += max(0, views_by_id[key].q_len)
+                total_draft = sum(
+                    draft_rows[str(req)] if str(req) in draft_rows
+                    else (max(0, views_by_id[str(req)].q_len) if str(req) in views_by_id and views_by_id[str(req)].padding else 0)
+                    for req in raw_requests
+                )
                 if total_draft > 0:
                     for req in requests:
-                        req_bytes = write * (float(draft_rows.get(str(req), 0)) / float(total_draft))
-                        if req_bytes > 0.0:
-                            result.append(StateAccess(
-                                occurrence=occurrence, producer=producer,
-                                request=req, stage=stage, layer=layer,
-                                direction="write", position="cache",
-                                output=bound_output or kind, storage=kind,
-                                bytes=req_bytes, scope=scope, source=producer,
-                            ))
+                        _emit(req, write * (float(draft_rows.get(str(req), 0)) / float(total_draft)))
                     return
 
     all_active_known = all(str(req) in views_by_id for req in requests)
-    all_raw_known = all(str(req) in views_by_id for req in raw_requests)
-
     if row_bytes > 0.0 and scope == "target" and all_active_known:
         for req in requests:
-            rows = _request_cache_store_rows(views_by_id[str(req)], scope=scope)
-            req_bytes = float(rows) * row_bytes
-            if req_bytes <= 0.0:
-                continue
-            result.append(StateAccess(
-                occurrence=occurrence, producer=producer,
-                request=req, stage=stage, layer=layer,
-                direction="write", position="cache",
-                output=bound_output or kind, storage=kind,
-                bytes=req_bytes, scope=scope, source=producer,
-            ))
+            _emit(req, float(_request_cache_store_rows(views_by_id[str(req)], scope=scope)) * row_bytes)
         return
 
-    if all_raw_known and write > 0.0:
-        total_phys = 0
-        for req in raw_requests:
-            view = views_by_id[str(req)]
-            if view.padding:
-                total_phys += max(0, view.q_len)
-            else:
-                total_phys += _request_cache_store_rows(view, scope=scope)
+    if all(str(req) in views_by_id for req in raw_requests) and write > 0.0:
+        total_phys = sum(
+            max(0, views_by_id[str(req)].q_len) if views_by_id[str(req)].padding
+            else _request_cache_store_rows(views_by_id[str(req)], scope=scope)
+            for req in raw_requests
+        )
         if total_phys > 0:
             for req in requests:
-                rows = _request_cache_store_rows(views_by_id[str(req)], scope=scope)
-                req_bytes = write * (float(rows) / float(total_phys))
-                if req_bytes <= 0.0:
-                    continue
-                result.append(StateAccess(
-                    occurrence=occurrence, producer=producer,
-                    request=req, stage=stage, layer=layer,
-                    direction="write", position="cache",
-                    output=bound_output or kind, storage=kind,
-                    bytes=req_bytes, scope=scope, source=producer,
-                ))
+                _emit(req, write * (float(_request_cache_store_rows(views_by_id[str(req)], scope=scope)) / float(total_phys)))
             return
 
-    if write <= 0.0:
-        return
-    for req in requests:
-        result.append(StateAccess(
-            occurrence=occurrence, producer=producer,
-            request=req, stage=stage, layer=layer,
-            direction="write", position="cache",
-            output=bound_output or kind, storage=kind,
-            bytes=write / max(1, len(requests)), scope=scope,
-            source=producer,
-        ))
+    if write > 0.0:
+        share = write / max(1, len(requests))
+        for req in requests:
+            _emit(req, share)
 
 
 def _append_gqa_history_accesses(
-    result: list[StateAccess],
-    op: OpSpec,
-    raw_requests: tuple[str, ...],
-    padding_ids: set[str],
-    bound_output: str,
-    producer: str,
-    scope: str,
+    result: list[StateAccess], node: LogicalOpNode, raw_requests: tuple[str, ...],
+    padding_ids: set[str], bound_output: str, producer: str, scope: str,
 ) -> None:
     """Bind dense, unquantized GQA history from its local sequence geometry."""
-    semantics = op.semantics.value
-    attention = op.execution.attention
+    semantics = node.semantics.value
+    attention = node.execution.attention
     if (not isinstance(semantics, AttentionSemantics) or semantics.variant != "mha_gqa"
             or semantics.sliding_window.value_or(0) > 0 or semantics.cp_semantics.present
-            or op.sharding.cp.value_or(1) > 1 or op.sharding.dcp_degree.value_or(1) > 1
+            or node.sharding.cp.value_or(1) > 1 or node.sharding.dcp_degree.value_or(1) > 1
             or semantics.mask_kind == "prefix_lm"):
         return
     key, value = semantics.k_cache_plane, semantics.v_cache_plane
-    if any(plane.scheme != "unquantized" or plane.storage_dtype.value == "fp4_e2m1"
-           for plane in (key, value)):
+    if any(plane.scheme != "unquantized" or plane.storage_dtype.value == "fp4_e2m1" for plane in (key, value)):
         return
     row_bytes = semantics.kv_heads_local * (
         (semantics.qk_nope_dim + semantics.qk_rope_dim) * dtype_bytes(key.storage_dtype.value)
@@ -856,17 +775,15 @@ def _append_gqa_history_accesses(
     if not sequences and attention.attention_traffic_plan.present:
         sequences = attention.attention_traffic_plan.value.sequences
     external = attention.cert_kv_hbm_read_bytes
-    if external.present and external.value < sum(shape.context for shape in sequences) * row_bytes:
-        return
-    if not sequences:
+    if not sequences or (external.present and external.value < sum(shape.context for shape in sequences) * row_bytes):
         return
     if len(raw_requests) != len(sequences):
-        raise ModelingError(f"gqa_history_sequence_count_mismatch:{op.op_id}")
+        raise ModelingError(f"gqa_history_sequence_count_mismatch:{node.op_id}")
     for request, shape in zip(raw_requests, sequences, strict=True):
         if request in padding_ids or shape.context <= 0 or row_bytes <= 0:
             continue
         result.append(StateAccess(
-            occurrence=op.op_id, producer=producer, request=request, stage=op.stage, layer=op.layer,
+            occurrence=node.op_id, producer=producer, request=request, stage=node.stage, layer=node.layer_idx,
             direction="read", position="cache", output=bound_output or "gqa_kv", storage="gqa_kv",
             span=((0, shape.context),), scope=scope, bytes=float(shape.context) * row_bytes, source=producer,
         ))

@@ -86,11 +86,26 @@ def test_logical_graph_keeps_its_own_workload_binding(qwen_step) -> None:
     assert first_state_reads
     assert {binding.read_version for binding in first_state_reads} == {first.state_version}
     rebound = tuple((rank, tuple(
-        replace(node, source_bindings=tuple(
-            replace(source, binding=replace(source.binding, read_version=second.state_version))
-            if source.binding.source_kind == "state_plane" else source
-            for source in node.source_bindings
-        )) for node in nodes
+        replace(
+            node,
+            requests=tuple(
+                second.requests[0].request_id if req == first.requests[0].request_id else req
+                for req in node.requests
+            ),
+            ports=replace(
+                node.ports,
+                request_shapes=tuple(
+                    replace(shape, request_id=second.requests[0].request_id)
+                    if shape.request_id == first.requests[0].request_id else shape
+                    for shape in node.ports.request_shapes
+                ),
+            ),
+            source_bindings=tuple(
+                replace(source, binding=replace(source.binding, read_version=second.state_version))
+                if source.binding.source_kind == "state_plane" else source
+                for source in node.source_bindings
+            ),
+        ) for node in nodes
     )) for rank, nodes in first_graph.nodes_by_rank)
     assert rebound == second_graph.nodes_by_rank
     assert first_graph.logical_graph_sha256 != second_graph.logical_graph_sha256
@@ -133,7 +148,7 @@ def test_plan_rejects_a_dangling_input_before_replay(qwen_step) -> None:
     embedding = next(op for op in kernels if op.family == "embedding")
     cache = next(op for op in kernels if op.family == "cache_store")
     norm = next(op for op in kernels if op.family == "rmsnorm")
-    assert tuple(port.port_name for port in embedding.input_ports) == ("token_ids", "weight")
+    assert tuple(port.port_name for port in embedding.input_ports) == ("weight", "token_ids")
     assert tuple(port.port_name for port in cache.input_ports) == ("key", "value", "key_cache", "value_cache", "slot_mapping")
 
     gamma = next(port for port in norm.input_ports if port.port_name == "gamma")

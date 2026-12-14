@@ -15,7 +15,6 @@ from fractions import Fraction
 
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_wire import is_wire_null
 
 MX_GROUP_SIZE = 32
 
@@ -109,7 +108,4 @@ def exact_element_bytes(elements: int, dtype: str) -> int:
 
 def gbsa_cache_layout(runtime: Software) -> str:
     """Declared GQA/GBSA cache layout (``int8_fa3`` selects the C8 rows)."""
-    for key, value in reversed(runtime.metadata):
-        if key == "gbsa_cache_layout":
-            return str(value) if value and not is_wire_null(value) else ""
-    return ""
+    return runtime.execution_overrides.gbsa_cache_layout

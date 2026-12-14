@@ -211,7 +211,6 @@ class HardwareCapabilityGuard:
     required_attr: str | None = None
     required_value: int | str | None = None
     max_bytes: int | None = None
-    driver_version: str | None = None
 
 
 HARDWARE_CAPABILITY_GUARDS: tuple[HardwareCapabilityGuard, ...] = (
@@ -232,21 +231,19 @@ HARDWARE_CAPABILITY_GUARDS: tuple[HardwareCapabilityGuard, ...] = (
         "A5 mega_moe requires explicit dispatch_quant_mode", required_attr="dispatch_quant_mode",
     ),
     HardwareCapabilityGuard(
-        "arch35_25_6_rc1_hccl_rs_cap", "A5", "reduce_scatter", "cap_bytes",
-        "A5 driver 25.6.rc1 hangs on reduce_scatter >= 4 MiB",
-        max_bytes=2 * 1024 * 1024, driver_version="25.6.rc1",
+        "arch35_hccl_rs_cap", "A5", "reduce_scatter", "cap_bytes",
+        "A5 reduce_scatter probe size limit",
+        max_bytes=2 * 1024 * 1024,
     ),
     HardwareCapabilityGuard(
-        "arch35_25_6_rc1_hccl_ag_cap", "A5", "all_gather", "cap_bytes",
-        "A5 driver 25.6.rc1 hangs on all_gather >= 8 MiB",
-        max_bytes=4 * 1024 * 1024, driver_version="25.6.rc1",
+        "arch35_hccl_ag_cap", "A5", "all_gather", "cap_bytes",
+        "A5 all_gather probe size limit",
+        max_bytes=4 * 1024 * 1024,
     ),
 )
 
 
-def evaluate_hardware_guards(
-    arch: str, op_name: str, *, driver_version: str | None = None,
-) -> tuple[HardwareCapabilityGuard, ...]:
+def evaluate_hardware_guards(arch: str, op_name: str) -> tuple[HardwareCapabilityGuard, ...]:
     normalized = arch.strip().upper()
     if normalized in {"DAV_2201", "ARCH2201"}:
         normalized = "A3"
@@ -255,8 +252,6 @@ def evaluate_hardware_guards(
     return tuple(
         guard for guard in HARDWARE_CAPABILITY_GUARDS
         if guard.arch == normalized and guard.op_name == op_name
-        and (guard.driver_version is None
-             or (driver_version is not None and guard.driver_version in driver_version))
     )
 
 
@@ -361,7 +356,7 @@ def build_bench_suite_plan(
     for spec in _suite_specs(suite, arch):
         attrs = dict(spec.attrs)
         op_name = "w4a8_quant_matmul" if spec.dtype == "w4a8" else spec.op
-        guards = evaluate_hardware_guards(arch, op_name, driver_version=driver_version)
+        guards = evaluate_hardware_guards(arch, op_name)
         applied.update((guard.guard_id, guard) for guard in guards)
         blockers = [guard.reason for guard in guards if guard.action == "skip"]
         if spec.op == "transpose_batchmatmul" and arch != "A5":

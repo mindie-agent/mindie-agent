@@ -20,6 +20,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, St
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.physical_plan import abi_cube_work
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.hyper_connections.leaf import (
     HYPER_CONNECTIONS_DESCRIPTOR,
@@ -84,7 +85,7 @@ def test_key_pool_owner_handoff(glm):
     assert stages["projection_ready"].latency_ms == hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value / 1e6
     assert proj.work.fixpipe_bytes == 2 * op.spec.query_tokens * op.spec.index_dim * 4
     assert stages["advance_token_ring"].work.total_aiv_ops > 0
-    assert program.useful_flops.value == op.declared_work.aic_flops
+    assert program.useful_flops.value == abi_cube_work(op)
 
 
 def test_pooled_score_radix_and_gather(glm):
@@ -115,17 +116,26 @@ def test_megamoe3_projection_reads(fused_a5):
     hw, _ = fused_a5
     op, program = _program(fused_a5, symbols.MegaMoe)
     assert op.abi_binding.fused_mc2_mode == 3
-    rate = dict(hw.microarch.value.service_mode_rates_per_s)["mte2_aic_dram"]
+    inputs = {port.port_name: port.physical_bytes + port.scale_bytes for port in op.input_ports}
     for prefix, weight in (("gmm1", "weight1"), ("gmm2", "weight2")):
         stages = [s for s in program.stages if s.stage_id.startswith(f"{prefix}_") or s.stage_id == f"shared_{prefix}"]
         assert stages, f"expected wave-split {prefix} stages in {[s.stage_id for s in program.stages]}"
-        count = sum(p.physical_bytes + p.scale_bytes for p in op.input_ports if p.port_name in {weight, "shared_" + weight})
-        assert sum(s.work.mte2_aic_bytes for s in stages) == sum(s.work.hbm_read_bytes for s in stages) == count
-        weight_stages = [st for st in stages if st.work.hbm_read_bytes]
-        assert weight_stages and all(
-            next(c.max_rate for c in st.caps if c.pipe == "hbm_r") == rate / 1000
-            for st in weight_stages
+        activation = (("dispatch_received", "shared_activation") if prefix == "gmm1" else
+                      ("down_activation", "shared_down_activation"))
+        weights = (weight, "shared_" + weight)
+        distinct = sum(inputs[key] for key in (*weights, *activation))
+        # Arch35 L1 N=256. The activation and its E8M0 plane stream once
+        # per N tile, with all subsequent reads served by the shared L2.
+        columns = next(port.logical_shape[0] for port in op.input_ports if port.port_name == "shared_" + weight)
+        tiles = (columns + 255) // 256
+        assert sum(s.work.hbm_read_bytes for s in stages) == distinct
+        assert sum(s.work.mte2_aic_bytes for s in stages) == distinct + (tiles - 1) * sum(
+            inputs[key] for key in activation
         )
+        for stage in stages:
+            active = next(len(pl.units) for pl in stage.placement if pl.pipe == "aic")
+            assert next(c.max_rate for c in stage.caps if c.pipe == "hbm_r") == hw.cold_aic_hbm_bw(active).value / 1000
+
     act_stages = [s for s in program.stages if s.stage_id.startswith("act_") or s.stage_id == "shared_act"]
     assert act_stages and sum(s.work.total_aiv_ops for s in act_stages) > 0
 
@@ -146,9 +156,10 @@ def _check_update(plan):
     assert op.spec.causal_conv.value.mode == "incremental"
     assert program.floor.minimum_ms > 0
     stages = {s.stage_id: s for s, _ in program.stage_runs()}
-    assert stages["update_issue"].latency_ms == hw.dispatch_envelope.value.aiv_first_issue_ms
+    assert "update_issue" not in stages
+    assert 0 < len(stages["convolution"].placement[0].units) <= hw.microarch.value.aiv_count
     assert stages["read_sequence_metadata"].latency_ms > 0
-    assert stages["convolution"].latency_ms > 0
+    assert stages["convolution"].work.total_aiv_ops > 0
     assert stages["state_writeback"].latency_ms > 0
 
 

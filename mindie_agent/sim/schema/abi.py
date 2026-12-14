@@ -37,7 +37,11 @@ from mindie_agent.contracts.abi_invocation import L1_BACKEND_KINDS, L1BackendKin
 from mindie_agent.contracts.abi_registry.symbols import CANN_API_BACKEND
 from mindie_agent.contracts.cann_abi import CannVersionSpec, cann_version_in_window
 from mindie_agent.contracts.stage_e_admission import is_valid_nonzero_sha256
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, SocArchId
+from mindie_agent.sim.ir.bindings import (
+    CanonicalValueEncoder,
+    DeclaredLaunchPortContract,
+    SocArchId,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.json_wire import encode_json, slot_wire_value
 
@@ -237,6 +241,10 @@ MLA_VARIANT_KINDS: frozenset[str] = frozenset({"none", "latent_mla", "latent_mqa
 ManifestEntryTrack: TypeAlias = Literal["merged", "unmerged_pr"]
 MANIFEST_ENTRY_TRACKS: frozenset[ManifestEntryTrack] = frozenset({"merged", "unmerged_pr"})
 
+DeclaredCoreType: TypeAlias = Literal["AIC", "AIV", "MIX", "HCCL", "AICPU"]
+TupleCoreType: TypeAlias = Literal["", "AIC", "AIV", "MIX", "HCCL", "AICPU"]
+TUPLE_CORE_TYPES: frozenset[TupleCoreType] = frozenset({"", "AIC", "AIV", "MIX", "HCCL", "AICPU"})
+
 
 def _req_str(value: JsonValue, code: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -304,7 +312,7 @@ def _validate_bounds_pair(pair: Sequence[int], code: str) -> tuple[int, int]:
 
 @dataclass(frozen=True, slots=True)
 class OperandPortSig:
-    """Exact per-port tensor contract derived from resolved OpSpec bindings."""
+    """Exact per-port tensor contract derived from resolved LogicalOpNode / PhysicalKernelOp bindings."""
 
     role: str
     dtype: str
@@ -571,7 +579,7 @@ class AbiShapeConstraints:
 
 @dataclass(frozen=True, slots=True)
 class AbiQueryKey:
-    """Zero-default composite invocation signature derived strictly from OpSpecs."""
+    """Zero-default composite invocation signature derived strictly from LogicalOpNode / PhysicalKernelOp."""
 
     soc_arch: SocArch
     sku_id: str
@@ -807,6 +815,9 @@ class ProbedAbiEntry:
     max_cann_version: Slot[CannVersionSpec] = EMPTY_SLOT
     verified_cann_versions: tuple[CannVersionSpec, ...] = ()
     optional_provider_pkg: Slot[str] = EMPTY_SLOT
+    tuple_core_types: tuple[TupleCoreType, ...] = ()
+    launch_ports: Slot[DeclaredLaunchPortContract] = EMPTY_SLOT
+    tuple_launch_ports: tuple[Slot[DeclaredLaunchPortContract], ...] = ()
 
     @classmethod
     def create(
@@ -844,6 +855,9 @@ class ProbedAbiEntry:
         max_cann_version: Slot[CannVersionSpec] = EMPTY_SLOT,
         verified_cann_versions: tuple[CannVersionSpec, ...] = (),
         optional_provider_pkg: Slot[str] = EMPTY_SLOT,
+        tuple_core_types: Sequence[TupleCoreType] = (),
+        launch_ports: Slot[DeclaredLaunchPortContract] = EMPTY_SLOT,
+        tuple_launch_ports: Sequence[Slot[DeclaredLaunchPortContract]] = (),
     ) -> ProbedAbiEntry:
         entry_id = _req_str(entry_id, "abi_entry_id_required")
         abi_id = _req_str(abi_id, "abi_entry_abi_id_required")
@@ -890,6 +904,12 @@ class ProbedAbiEntry:
         if not scopes or any(s not in MODEL_SCOPES for s in scopes):
             raise ModelingError(f"abi_entry_model_scopes_invalid:{entry_id}")
         expansion = tuple(_req_str(k, "abi_entry_kernel_expansion_invalid") for k in device_kernel_expansion)
+        core_types = tuple(tuple_core_types)
+        if core_types and (len(core_types) != len(dtypes) or any(ct not in TUPLE_CORE_TYPES for ct in core_types)):
+            raise ModelingError(f"abi_entry_tuple_core_types_invalid:{entry_id}")
+        launch_tuple = tuple(tuple_launch_ports)
+        if launch_tuple and len(launch_tuple) != len(dtypes):
+            raise ModelingError(f"abi_entry_tuple_launch_ports_invalid:{entry_id}")
         dtype_tuple = dtypes
         allowed_output_tuples = outputs
         allowed_rank_placements = placements
@@ -931,6 +951,9 @@ class ProbedAbiEntry:
             max_cann_version=max_cann_version,
             verified_cann_versions=verified_cann_versions,
             optional_provider_pkg=optional_provider_pkg,
+            tuple_core_types=core_types,
+            launch_ports=launch_ports,
+            tuple_launch_ports=launch_tuple,
         )
         return result
 
@@ -1025,6 +1048,12 @@ class ProbedAbiEntry:
         }
         if self.require_bias:
             out["require_bias"] = self.require_bias
+        if self.tuple_core_types:
+            out["tuple_core_types"] = list(self.tuple_core_types)
+        if self.launch_ports.present:
+            out["launch_ports"] = self.launch_ports.value.to_dict()
+        if self.tuple_launch_ports:
+            out["tuple_launch_ports"] = [item.value.to_dict() if item.present else JsonNull.NULL for item in self.tuple_launch_ports]
         if self.min_cann_version.present:
             out.update(
                 min_cann_version=self.min_cann_version.value.raw_version,
@@ -1068,6 +1097,9 @@ class ProbedAbiEntry:
             "source_ref": encode(self.source_ref),
             "stack_or_cann_version": encode(self.stack_or_cann_version),
             "symbol_or_kernel": encode(self.symbol_or_kernel),
+            "tuple_core_types": encode(self.tuple_core_types),
+            "launch_ports": encode(self.launch_ports),
+            "tuple_launch_ports": encode(self.tuple_launch_ports),
             "upstream_ref": encode(self.upstream_ref),
             "upstream_track": encode(self.upstream_track),
             "verified_cann_versions": encode(self.verified_cann_versions),

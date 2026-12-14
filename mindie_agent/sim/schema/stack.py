@@ -81,7 +81,7 @@ from .checkpoint import (
 from .common import ModelingError, _text, dtype_bytes
 from .datapath import SourceRef
 from .hardware import Hardware
-from .json_codec import FrozenJsonValue, declared_field, freeze_json_pairs
+from .json_codec import FrozenJsonValue, freeze_json_pairs
 from .json_wire import (
     WireEncoder,
     decode_json_object,
@@ -593,12 +593,15 @@ def _checkpoint_layer_sha256(plans: IdentityKey[LayerSequence[LayerPlan]]) -> st
 def compute_model_checkpoint_fingerprint(model: ModelSpec) -> str:
     """Hash model dimensions and native layer structure independently of the stack pin."""
     schedule = _checkpoint_layer_sha256(IdentityKey(model.layer_plans))
-    architecture = declared_field(model.catalog_facts, "model_type")
-    if not architecture.present:
-        architecture = declared_field(model.metadata, "source_model_type")
+    if model.fact_model_type:
+        architecture = model.fact_model_type
+    elif model.source_model_type:
+        architecture = model.source_model_type
+    else:
+        architecture = model.attention
     return _sha256_payload({
         "schema": "mindie-sim.model-checkpoint-fingerprint/1",
-        "architecture": architecture.value_or(model.attention),
+        "architecture": architecture,
         "attention": model.attention,
         "ffn": model.ffn,
         "num_layers": model.layers,

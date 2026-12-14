@@ -2564,7 +2564,7 @@ def classify_tensor_categories(
     if "experts" in parts:
         return ("routed_expert",)
     if not parts.isdisjoint(_SHARED_EXPERT_PARTS):
-        return ("shared_expert",)
+        return _classify_ffn_projection(last, "shared_expert") or ("shared_expert",)
     if "moe" in parts and last in _MOE_EXPERT_LAST_PARTS:
         return ("routed_expert",)
     if "linear_attn" in parts:
@@ -2582,6 +2582,16 @@ def classify_tensor_categories(
             return ("indexer_fp8", "indexer.wq")
         return ("indexer",)
     return _classify_attn_mlp_component(raw_parts, parts, last, has_mla=has_mla, has_kda=has_kda)
+
+
+def _classify_ffn_projection(last: str, parent: str) -> tuple[str, ...]:
+    if last in _MLP_GATE_LAST:
+        return (f"{parent}.gate",)
+    if last in _MLP_UP_LAST:
+        return (f"{parent}.up",)
+    if last in _MLP_DOWN_LAST:
+        return (f"{parent}.down",)
+    return (f"{parent}.gate", f"{parent}.up") if last == "gate_up_proj" else ()
 
 
 def _classify_attn_mlp_component(
@@ -2612,16 +2622,7 @@ def _classify_attn_mlp_component(
                 return ("kda.q", "kda.k", "kda.v")
             return ("kda.q",) if last == "q_proj" else (("kda.k",) if last == "k_proj" else ("kda.v",))
         return ("attn.qkv",)
-    if not parts.isdisjoint(_MLP_PARENT_PARTS):
-        if last in _MLP_GATE_LAST:
-            return ("dense_mlp.gate",)
-        if last in _MLP_UP_LAST:
-            return ("dense_mlp.up",)
-        if last in _MLP_DOWN_LAST:
-            return ("dense_mlp.down",)
-        if last == "gate_up_proj":
-            return ("dense_mlp.gate", "dense_mlp.up")
-    return ()
+    return _classify_ffn_projection(last, "dense_mlp") if not parts.isdisjoint(_MLP_PARENT_PARTS) else ()
 
 
 def _cache_dtypes_from_rule(cache_rule: CacheQuantRule) -> tuple[str, str, str]:
@@ -2726,8 +2727,10 @@ def _override_fields_for_hf_rule(rule: TensorQuantRule, native: str) -> dict[str
     }
 
 
-_DENSE_MLP_SUB_CATS: tuple[str, ...] = (
-    "dense_mlp.gate", "dense_mlp.up", "dense_mlp.down",
+_DENSE_MLP_SUB_CATS: tuple[str, ...] = ("dense_mlp.gate", "dense_mlp.up", "dense_mlp.down")
+_SHARED_EXPERT_SUB_CATS: tuple[str, ...] = ("shared_expert.gate", "shared_expert.up", "shared_expert.down")
+_FFN_SUB_CAT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dense_mlp", _DENSE_MLP_SUB_CATS), ("shared_expert", _SHARED_EXPERT_SUB_CATS),
 )
 
 
@@ -2744,22 +2747,23 @@ def _expand_simple_regex_variants(text: str) -> tuple[str, ...]:
 
 
 def _coalesce_dense_mlp_layer_overrides(
-    native_layers: dict[str, dict[str, JsonValue]],
-    *,
-    keep_children: bool = False,
+    native_layers: dict[str, dict[str, JsonValue]], *, keep_children: bool | frozenset[str] = False,
 ) -> None:
-    """Coalesce identical ``dense_mlp.{gate,up,down}`` layer overrides onto ``dense_mlp``."""
-    sub_set = set(_DENSE_MLP_SUB_CATS)
+    """Coalesce identical ``{dense_mlp,shared_expert}.{gate,up,down}`` layer overrides onto parent."""
     for entry in native_layers.values():
         cat_map = entry.get("category_overrides")
-        if not isinstance(cat_map, dict) or not sub_set.issubset(cat_map):
+        if not isinstance(cat_map, dict):
             continue
-        first = cat_map[_DENSE_MLP_SUB_CATS[0]]
-        if all(cat_map[sub] == first for sub in _DENSE_MLP_SUB_CATS[1:]):
-            if not keep_children:
-                for sub in _DENSE_MLP_SUB_CATS:
-                    cat_map.pop(sub, None)
-            cat_map["dense_mlp"] = dict(_optional_record(first))
+        for parent, sub_cats in _FFN_SUB_CAT_GROUPS:
+            if not set(sub_cats).issubset(cat_map):
+                continue
+            first = cat_map[sub_cats[0]]
+            if all(cat_map[sub] == first for sub in sub_cats[1:]):
+                keep = (parent in keep_children) if isinstance(keep_children, frozenset) else keep_children
+                if not keep:
+                    for sub in sub_cats:
+                        cat_map.pop(sub, None)
+                cat_map[parent] = dict(_optional_record(first))
 
 
 def _classify_hf_target_categories(
@@ -2804,12 +2808,13 @@ def _classify_hf_target_categories(
             )
         for category in v_cats:
             collected[category] = None
-    if all(category in collected for category in _DENSE_MLP_SUB_CATS):
-        collapsed = [c for c in collected if c not in _DENSE_MLP_SUB_CATS]
-        if "dense_mlp" not in collapsed:
-            collapsed.append("dense_mlp")
-        return tuple(collapsed)
-    return tuple(collected)
+    collapsed = list(collected)
+    for parent, sub_cats in _FFN_SUB_CAT_GROUPS:
+        if all(category in collapsed for category in sub_cats):
+            collapsed = [c for c in collapsed if c not in sub_cats]
+            if parent not in collapsed:
+                collapsed.append(parent)
+    return tuple(collapsed)
 
 
 def _extract_expert_count_hint(base_config: Mapping[str, JsonValue]) -> int:
@@ -2957,7 +2962,9 @@ def _hf_layer_and_category_overrides(
     _attach_partial_expert_overrides(native_layers, partial_by_layer_cat, expert_count_by_layer_cat)
     _coalesce_dense_mlp_layer_overrides(
         native_layers,
-        keep_children=any(sub in cat_overrides for sub in _DENSE_MLP_SUB_CATS),
+        keep_children=frozenset(
+            parent for parent, subs in _FFN_SUB_CAT_GROUPS if any(sub in cat_overrides for sub in subs)
+        ),
     )
     layer_ov: JsonObject = {"native_layers": {key: value for key, value in native_layers.items()}} if native_layers else {}
     return cat_overrides, layer_ov, extra_exclusions
@@ -3127,15 +3134,10 @@ def _attach_partial_expert_overrides(
 
 
 def _layer_quant_overrides_from_exceptions(
-    qmap: CheckpointQuantMap,
-    *,
-    has_mla: bool,
-    has_kda: bool,
-    native: str,
-    mla_layers: frozenset[int] = frozenset(),
-    kda_layers: frozenset[int] = frozenset(),
+    qmap: CheckpointQuantMap, *, has_mla: bool, has_kda: bool, native: str,
+    mla_layers: frozenset[int] = frozenset(), kda_layers: frozenset[int] = frozenset(),
     category_defaults: Mapping[str, str] = MappingProxyType({}),
-    keep_dense_mlp_children: bool = False,
+    keep_dense_mlp_children: bool | frozenset[str] = False,
 ) -> dict[str, JsonValue]:
     """Project target-scope per-layer and partial-expert exceptions onto ``native_layers``."""
     per_layer_arch = bool(mla_layers or kda_layers)
@@ -3332,14 +3334,10 @@ def _project_checkpoint_quant_spec(
     )
 
     linear_pool = [
-        t
-        for c in (
-            "attn.qkv", "attn.o", "mla.q_a", "mla.q_b", "mla.kv_a", "mla.o",
-            "kda.q", "kda.k", "kda.v",
-            "dense_mlp", *_DENSE_MLP_SUB_CATS,
-            "shared_expert", "latent_moe", "indexer_fp8",
-        )
-        for t in cat_tags.get(c, ())
+        t for c in (
+            "attn.qkv", "attn.o", "mla.q_a", "mla.q_b", "mla.kv_a", "mla.o", "kda.q", "kda.k", "kda.v",
+            "dense_mlp", *_DENSE_MLP_SUB_CATS, "shared_expert", *_SHARED_EXPERT_SUB_CATS, "latent_moe", "indexer_fp8",
+        ) if c in cat_tags for t in cat_tags[c]
     ]
     expert_pool = cat_tags.get("routed_expert", [])
     linear_tag = _pick_dominant_tag(linear_pool, _pick_dominant_tag(expert_pool, "FLOAT"))
@@ -3357,33 +3355,33 @@ def _project_checkpoint_quant_spec(
         if (opt not in exclusions and cat_tags.get(opt)
                 and all(normalize_quant_tag_strict(t) == "FLOAT" for t in cat_tags[opt])):
             exclusions.append(opt)
-    dense_all_tags = [t for c in _DENSE_MLP_SUB_CATS for t in cat_tags.get(c, ())] + cat_tags.get("dense_mlp", [])
-    if ("dense_mlp" not in exclusions and dense_all_tags
-            and all(normalize_quant_tag_strict(t) == "FLOAT" for t in dense_all_tags)):
-        exclusions.append("dense_mlp")
+    for parent, sub_cats in _FFN_SUB_CAT_GROUPS:
+        all_tags = [t for c in (*sub_cats, parent) if c in cat_tags for t in cat_tags[c]]
+        if parent not in exclusions and all_tags and all(normalize_quant_tag_strict(t) == "FLOAT" for t in all_tags):
+            exclusions.append(parent)
     attn_tags = cat_tags.get("attn.qkv", []) + cat_tags.get("attn.o", [])
     if attn_tags and all(normalize_quant_tag_strict(t) == "FLOAT" for t in attn_tags) and "attn" not in exclusions:
         exclusions.append("attn")
 
     overrides: dict[str, dict[str, JsonValue]] = {}
     category_defaults: dict[str, str] = {}
-    dense_sub_targets = {
-        sub: _pick_category_majority_tag(cat_tags[sub])
-        for sub in _DENSE_MLP_SUB_CATS
-        if cat_tags.get(sub)
-    }
-    if dense_sub_targets and "dense_mlp" not in exclusions:
-        parent_dense_tag = _pick_category_majority_tag(list(dense_sub_targets.values()))
-        category_defaults["dense_mlp"] = parent_dense_tag
-        if parent_dense_tag != linear_tag:
-            overrides["dense_mlp"] = _override_fields_for_tag(parent_dense_tag, native)
-        for sub, sub_tag in dense_sub_targets.items():
+    handled_ffn_subs: set[str] = set()
+    for parent, sub_cats in _FFN_SUB_CAT_GROUPS:
+        sub_targets = {sub: _pick_category_majority_tag(cat_tags[sub]) for sub in sub_cats if cat_tags.get(sub)}
+        handled_ffn_subs.update(sub_targets)
+        if not sub_targets or parent in exclusions:
+            continue
+        parent_tag = _pick_category_majority_tag(list(sub_targets.values()))
+        category_defaults[parent] = parent_tag
+        if parent_tag != linear_tag:
+            overrides[parent] = _override_fields_for_tag(parent_tag, native)
+        for sub, sub_tag in sub_targets.items():
             category_defaults[sub] = sub_tag
             if all(normalize_quant_tag_strict(t) == "FLOAT" for t in cat_tags[sub]) and sub not in exclusions:
                 exclusions.append(sub)
-            if sub_tag != parent_dense_tag:
+            if sub_tag != parent_tag:
                 overrides[sub] = _override_fields_for_tag(sub_tag, native)
-    skip = set(exclusions) | (set(_SKIP_OVERRIDE_CATS) - {"lm_head"}) | set(dense_sub_targets)
+    skip = set(exclusions) | (set(_SKIP_OVERRIDE_CATS) - {"lm_head"}) | handled_ffn_subs
     for cat, tags_here in sorted(cat_tags.items()):
         if cat in skip:
             continue
@@ -3438,7 +3436,9 @@ def _project_checkpoint_quant_spec(
         qmap, has_mla=has_mla, has_kda=has_kda, native=native,
         mla_layers=mla_layers, kda_layers=kda_layers,
         category_defaults=category_defaults,
-        keep_dense_mlp_children=any(sub in overrides for sub in _DENSE_MLP_SUB_CATS),
+        keep_dense_mlp_children=frozenset(
+            parent for parent, subs in _FFN_SUB_CAT_GROUPS if any(sub in overrides for sub in subs)
+        ),
     )
     if qmap.ignored_modules:
         ign_native = {key: _optional_record(value) for key, value

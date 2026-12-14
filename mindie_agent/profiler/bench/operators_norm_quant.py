@@ -36,6 +36,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from mindie_agent.contracts.matrix import UNIT_OFFSET_RMS_NORM_BINDING
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 
 from .operators_common import (
@@ -844,8 +845,8 @@ NORM_QUANT_BUILDERS: dict[str, Callable[..., Callable[[], Any]]] = {
         builder="add_rms_norm", upstream_abi="aclnnAddRmsNorm",
         candidates=("npu_add_rms_norm",), add=True,
     ),
-    "gemma_rms_norm": _norm_builder(
-        builder="gemma_rms_norm", upstream_abi="aclnnGemmaRmsNorm",
+    UNIT_OFFSET_RMS_NORM_BINDING[0]: _norm_builder(
+        builder=UNIT_OFFSET_RMS_NORM_BINDING[0], upstream_abi=UNIT_OFFSET_RMS_NORM_BINDING[1],
         candidates=("npu_gemma_rms_norm", "gemma_rms_norm"),
     ),
     "layer_norm": build_layer_norm,

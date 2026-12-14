@@ -28,24 +28,26 @@ from mindie_agent.sim.catalog.config import (
     _required_int,
     config_mapping,
     config_sequence,
-    entry_value,
-    replace_declarations,
 )
 from mindie_agent.sim.ir.bindings import CachePoolRegion
 from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE as PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.cache_abi import CacheStateABI
+from mindie_agent.sim.ir.feature_plan import KdaParallelAxisKind
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.case import Case, RuntimeShardingOverrides, Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonObject,
     JsonValue,
-    is_wire_null,
     wire_integer,
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import DraftSpec
+from mindie_agent.sim.schema.model_types import (
+    CacheRegionFormatSpec,
+    DraftSpec,
+    LayerCacheRegionEntry,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
     DEFAULT_INDEX_KERNEL_BLOCK_SIZE,
@@ -127,15 +129,26 @@ def sparse_plans(config: Mapping[str, JsonValue], plans: list[LayerPlan]) -> lis
 
 def execution(model: ModelSpec) -> JsonObject:
     """Read the model's published paired-SFA execution declaration."""
-    declared = entry_value(model.metadata, "attention_execution")
-    return dict(config_mapping(declared.value)) if declared.present else {}
+    hint = model.cache_policy.attention_execution
+    if not hint.present:
+        return {}
+    item = hint.value
+    out: JsonObject = {
+        "dcp_indexer_sharded": item.dcp_indexer_sharded,
+        "recurrent_context_sharded": item.recurrent_context_sharded,
+    }
+    if item.dcp_output_merge:
+        out["dcp_output_merge"] = item.dcp_output_merge
+    if item.index_rope_dim:
+        out["index_rope_dim"] = item.index_rope_dim
+    return out
 
 
 def validate_dcp_cache(model: ModelSpec, dcp: int, kv_dtype: str) -> None:
     """Require native SFA KV for the mixed MX checkpoint."""
     mixed_mx = (model.quant.present and model.quant.value.weight_format in NOPE_FP8_DTYPES
                 and model.quant.value.expert_weight_format == "mxfp4")
-    if (dcp > 1 and entry_value(model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+    if (dcp > 1 and model.cache_policy.cache_allocator == "paired_sfa"
             and any(plan.indexer for plan in model.layer_plans)
             and any(plan.attention == "kda" for plan in model.layer_plans)
             and mixed_mx
@@ -145,7 +158,7 @@ def validate_dcp_cache(model: ModelSpec, dcp: int, kv_dtype: str) -> None:
 
 def validate_dspark_cache(model: ModelSpec, dcp: int, draft: DraftSpec) -> bool:
     """Require the draft's own block table for a paired-SFA sliding window."""
-    sw = (entry_value(model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+    sw = (model.cache_policy.cache_allocator == "paired_sfa"
           and draft.attention_kind == "gqa" and draft.sliding_window > 0)
     if sw and (dcp == 1 or draft.dcp_sharded):
         raise ModelingError("paired_sfa_draft_swa_requires_separate_unsharded_cache:dcp>1")
@@ -155,73 +168,104 @@ def validate_dspark_cache(model: ModelSpec, dcp: int, draft: DraftSpec) -> bool:
 
 
 def normalize_formats(model: ModelSpec) -> ModelSpec:
-    if entry_value(model.metadata, "cache_allocator").value_or("") != "paired_sfa":
+    policy = model.cache_policy
+    if policy.cache_allocator != "paired_sfa":
         return model
-    regions = dict(config_mapping(entry_value(model.metadata, "cache_representations").value_or(JsonNull.NULL)))
-    per_layer = {
-        key: dict(config_mapping(value))
-        for key, value in config_mapping(
-            entry_value(model.metadata, "layer_cache_representations").value_or(JsonNull.NULL),
-        ).items()
+    regions_map: dict[str, CacheRegionFormatSpec] = {
+        spec.region_key: spec for spec in policy.cache_representations
+    }
+    per_layer_map: dict[int, dict[str, CacheRegionFormatSpec]] = {
+        entry.layer_index: {spec.region_key: spec for spec in entry.regions}
+        for entry in policy.layer_cache_representations
     }
     mla_plans = [plan for plan in model.layer_plans if plan.attention == "mla"]
-    sparse_plans = [
+    sparse_layers = [
         plan for plan in model.layer_plans if plan.indexer or plan.owns_index_k
     ]
     if not mla_plans:
         # A truncated slice (for example Kimi-K3.1 ``layers=2``) may contain
         # only KDA layers: the paired MLA/indexer regions do not exist, so the
         # ordinary per-component allocator owns this model.
-        return replace(model, metadata=replace_declarations(model.metadata, {
-            "declared_cache_allocator": "paired_sfa",
-            "cache_allocator": "component",
-            "cache_allocator_selection": "selected_layers_have_no_paired_mla_regions",
-        }))
+        fallback_policy = replace(
+            policy,
+            declared_cache_allocator="paired_sfa",
+            cache_allocator="component",
+            cache_allocator_selection="selected_layers_have_no_paired_mla_regions",
+        )
+        return replace(model, cache_policy=fallback_policy)
+    def _layer_regions(layer_idx: int) -> dict[str, CacheRegionFormatSpec]:
+        if layer_idx in per_layer_map:
+            return per_layer_map[layer_idx]
+        return {}
+
+    def _existing_or(layer_idx: int, region_key: str, default_spec: CacheRegionFormatSpec) -> CacheRegionFormatSpec:
+        current = _layer_regions(layer_idx)
+        if region_key in current:
+            return current[region_key]
+        return default_spec
+
     kv_dtype = str(model.quant.value.kv_dtype).strip().lower()
-    scale_override = str(entry_value(model.metadata, "kv_scale_dtype").value_or("") or "").strip().lower()
-    mla_decls: list[tuple[int, JsonObject]] = []
+    scale_override = policy.kv_scale_dtype.strip().lower()
+    mla_decls: list[tuple[int, CacheRegionFormatSpec]] = []
     if dtype_bytes(kv_dtype) == 1:
         for plan in mla_plans:
             rope = int(plan.qk_rope_head_dim or 0)
             default_scale = NOPE_BLOCK_SCALE_DTYPE if rope == 0 and kv_dtype in NOPE_FP8_DTYPES else C8_MLA_SCALE_DTYPE
-            decl: JsonObject = {
-                "dtype": kv_dtype,
-                "group_size": QUANT_GROUP,
-                "scale_dtype": scale_override or default_scale,
-                "suffix_elements": rope,
-                "suffix_dtype": "bf16",
-            }
-            existing = per_layer.get(str(plan.index), {}).get("mla_kv")
-            mla_decls.append((plan.index, existing if isinstance(existing, dict) else decl))
+            decl = CacheRegionFormatSpec(
+                region_key="mla_kv",
+                dtype=kv_dtype,
+                group_size=QUANT_GROUP,
+                scale_dtype=scale_override or default_scale,
+                suffix_elements=rope,
+                suffix_dtype="bf16",
+            )
+            mla_decls.append((plan.index, _existing_or(plan.index, "mla_kv", decl)))
         if mla_decls and all(d == mla_decls[0][1] for _, d in mla_decls):
-            regions.setdefault("mla_kv", mla_decls[0][1])
+            if "mla_kv" not in regions_map:
+                regions_map["mla_kv"] = mla_decls[0][1]
         else:
             for layer_idx, decl in mla_decls:
-                per_layer.setdefault(str(layer_idx), {}).setdefault("mla_kv", decl)
+                layer_regions = _layer_regions(layer_idx)
+                if "mla_kv" not in layer_regions:
+                    per_layer_map[layer_idx] = {**layer_regions, "mla_kv": decl}
     idx_dtype = str(model.quant.value.index_dtype).strip().lower()
-    idx_decls: list[tuple[int, JsonObject]] = []
-    if sparse_plans and dtype_bytes(idx_dtype) == 1:
+    idx_decls: list[tuple[int, CacheRegionFormatSpec]] = []
+    if sparse_layers and dtype_bytes(idx_dtype) == 1:
         idx_scale = (
             model.quant.value.index_scale_dtype
             if model.quant.value.index_scale_dtype not in {"", "none"} else "fp16"
         )
-        for plan in sparse_plans:
-            idx_decl: JsonObject = {
-                "dtype": idx_dtype,
-                "group_size": int(plan.index_dim),
-                "scale_dtype": idx_scale,
-            }
-            existing = per_layer.get(str(plan.index), {}).get("index_k")
-            idx_decls.append((plan.index, existing if isinstance(existing, dict) else idx_decl))
+        for plan in sparse_layers:
+            idx_decl = CacheRegionFormatSpec(
+                region_key="index_k",
+                dtype=idx_dtype,
+                group_size=int(plan.index_dim),
+                scale_dtype=idx_scale,
+            )
+            idx_decls.append((plan.index, _existing_or(plan.index, "index_k", idx_decl)))
         if idx_decls and all(d == idx_decls[0][1] for _, d in idx_decls):
-            regions.setdefault("index_k", idx_decls[0][1])
+            if "index_k" not in regions_map:
+                regions_map["index_k"] = idx_decls[0][1]
         else:
             for layer_idx, decl in idx_decls:
-                per_layer.setdefault(str(layer_idx), {}).setdefault("index_k", decl)
-    updates: JsonObject = {"cache_representations": regions}
-    if per_layer:
-        updates["layer_cache_representations"] = {key: value for key, value in per_layer.items()}
-    return replace(model, metadata=replace_declarations(model.metadata, updates))
+                layer_regions = _layer_regions(layer_idx)
+                if "index_k" not in layer_regions:
+                    per_layer_map[layer_idx] = {**layer_regions, "index_k": decl}
+    new_regions = tuple(regions_map[key] for key in sorted(regions_map))
+    new_layers = tuple(
+        LayerCacheRegionEntry(
+            layer_index=idx,
+            regions=tuple(per_layer_map[idx][key] for key in sorted(per_layer_map[idx])),
+        )
+        for idx in sorted(per_layer_map)
+        if per_layer_map[idx]
+    )
+    new_policy = replace(
+        policy,
+        cache_representations=new_regions,
+        layer_cache_representations=new_layers,
+    )
+    return replace(model, cache_policy=new_policy)
 
 
 def draft_row(model: ModelSpec, draft: DraftSpec, *, tp: int=1) -> int:
@@ -245,14 +289,8 @@ def _paired_sfa_phases(runtime: Software, explicit_phase: str) -> tuple[str, ...
     """Resolve active cache-representation phases for paired-SFA page sizing."""
     if explicit_phase and explicit_phase.strip():
         return (explicit_phase.strip().lower(),)
-    fields = runtime.metadata
-    spine = config_mapping(entry_value(fields, "single_spine").value_or(JsonNull.NULL))
-    raw_mode = str(
-        entry_value(fields, "deployment_role").value_or("")
-        or entry_value(fields, "deployment_mode").value_or("")
-        or spine.get("deployment_mode", "")
-        or entry_value(fields, "pd_role").value_or("")
-    ).strip().lower()
+    spine_mode = runtime.spine_contract.value.deployment_mode if runtime.spine_contract.present else ""
+    raw_mode = (runtime.stack_context.deployment_role or spine_mode).strip().lower()
     if raw_mode in {"pd_prefill", "prefill", "prefill_only"}:
         return ("prefill",)
     if raw_mode in {"pd_decode", "decode", "decode_only"}:
@@ -441,21 +479,21 @@ def _paired_sfa_stage_entries(
 ) -> tuple[tuple[JsonObject, ...], tuple[PairedSfaGroupDescriptor, ...]]:
     """Build global paired-SFA membership once and project onto PP stages."""
     model, runtime = case.model, case.runtime
-    if entry_value(model.metadata, "cache_allocator").value_or("") != "paired_sfa":
+    if model.cache_policy.cache_allocator != "paired_sfa":
         return (), ()
     from .draft import optional_draft_spec
 
     p, block = runtime.parallel, int(runtime.kv_block_size)
-    mode = entry_value(runtime.metadata, "mamba_cache_mode").value_or("align")
+    spec_in = runtime.speculative_input
+    mode = spec_in.mamba_cache_mode or "align"
     if mode not in {"align", "none"}:
         raise ModelingError("paired_sfa_state_cache_mode_not_supported")
-    declared_slots = entry_value(runtime.metadata, "num_speculative_state_blocks").value_or(JsonNull.NULL)
     proposals = (
-        resolve_speculative_proposals(runtime) if is_wire_null(declared_slots)
-        else wire_integer(declared_slots, "num_speculative_state_blocks")
+        spec_in.num_speculative_state_blocks.value
+        if spec_in.num_speculative_state_blocks.present
+        else resolve_speculative_proposals(runtime)
     )
-    extra = wire_integer(entry_value(runtime.metadata, "num_prefill_checkpoint_blocks").value_or(0),
-                         "num_prefill_checkpoint_blocks")
+    extra = spec_in.num_prefill_checkpoint_blocks
     if min(proposals, extra) < 0:
         raise ModelingError("paired_sfa_negative_state_slots")
     spec_slots = 0 if runtime.recover_ssm else proposals
@@ -497,14 +535,20 @@ def _paired_sfa_stage_entries(
     if block < required:
         raise ModelingError("paired_sfa_block_too_small_for_recurrent_page")
 
-    raw_draft_mode = str(entry_value(runtime.metadata, "draft_mode").value_or("") or "").strip().lower()
-    raw_spec_method = str(entry_value(runtime.metadata, "spec_method").value_or("") or "").strip().lower()
+    raw_draft_mode = spec_in.draft_mode.strip().lower()
+    raw_spec_method = spec_in.spec_method.strip().lower()
     if raw_draft_mode in NON_NEURAL_SPEC_METHODS or raw_spec_method in NON_NEURAL_SPEC_METHODS:
         draft_kind = ""
     else:
         draft_kind = raw_draft_mode or ("dspark" if runtime.dspark.present else "")
     draft = Slot.of(optional_draft_spec(model, draft_kind)) if draft_kind else EMPTY_SLOT
-    draft_cap = effective_draft_context_cap(draft.value, runtime.metadata) if draft.present else 0
+    draft_cap_val = spec_in.draft_max_model_len
+    draft_cap = (
+        effective_draft_context_cap(
+            draft.value, (("draft_max_model_len", draft_cap_val),) if draft_cap_val > 0 else (),
+        )
+        if draft.present else 0
+    )
     if draft.present and validate_dspark_cache(model, p.cp, draft.value):
         draft_cap = min(draft_cap or draft.value.sliding_window, draft.value.sliding_window)
 
@@ -601,19 +645,19 @@ def resolve_paired_sfa_index_page_geometry(
 ) -> tuple[int, int, int]:
     """Resolve ``(manager_block_size, kernel_block_size, pages_per_manager_block)`` for paired SFA."""
     del model
-    fields = runtime.value.metadata if runtime.present else ()
-    geom = entry_value(fields, "index_cache_page_geometry").value_or(JsonNull.NULL)
-    geom_map = geom if isinstance(geom, dict) else {}
+    geom = runtime.value.execution_overrides.index_cache_page_geometry if runtime.present else EMPTY_SLOT
+    raw_eager = runtime.value.stack_context.raw_eager if runtime.present else False
     mgr = int(
         manager_block_size.value if manager_block_size.present
-        else ((runtime.value.kv_block_size if runtime.present else 0) or _int(geom_map, "manager_block_size"))
+        else ((runtime.value.kv_block_size if runtime.present else 0)
+              or (geom.value.manager_block_size if geom.present else 0))
     )
     if kernel_block_size.present:
         kern = kernel_block_size.value
         require_v1 = True
-    elif geom_map.get("default_kernel_block_size"):
-        kern = _required_int(geom_map, "default_kernel_block_size")
-        require_v1 = not bool(entry_value(fields, "raw_eager").value_or(False))
+    elif geom.present and geom.value.default_kernel_block_size:
+        kern = geom.value.default_kernel_block_size
+        require_v1 = not raw_eager
     elif mgr > 0 and mgr % DEFAULT_INDEX_KERNEL_BLOCK_SIZE == 0:
         kern = DEFAULT_INDEX_KERNEL_BLOCK_SIZE
         require_v1 = True
@@ -622,7 +666,7 @@ def resolve_paired_sfa_index_page_geometry(
         require_v1 = True
     else:
         kern = DEFAULT_INDEX_KERNEL_BLOCK_SIZE
-        require_v1 = not bool(entry_value(fields, "raw_eager").value_or(False))
+        require_v1 = not raw_eager
     pages = validate_index_cache_page_geometry(mgr, kern, require_v1_bounds=require_v1)
     return mgr, kern, pages
 
@@ -661,7 +705,7 @@ def minimum_block_size(
     divisibility by ``kernel_block_size``.
     """
     del extra
-    if entry_value(model.metadata, "cache_allocator").value_or("") != "paired_sfa":
+    if model.cache_policy.cache_allocator != "paired_sfa":
         return 0
     normalized = normalize_formats(model)
     main = [plan for plan in normalized.layer_plans if plan.attention == "mla"]
@@ -671,9 +715,18 @@ def minimum_block_size(
     row_bytes = min(_mla_row_bytes_for_phases(normalized, plan, phases) for plan in main)
     if row_bytes <= 0:
         return 0
+    axis_raw = kda_parallel_axis.strip().lower()
+    axis: KdaParallelAxisKind = (
+        "head" if axis_raw == "head"
+        else "sequence" if axis_raw == "sequence"
+        else "tp" if axis_raw == "tp"
+        else "cp" if axis_raw == "cp"
+        else "tp_x_pcp" if axis_raw == "tp_x_pcp"
+        else ""
+    )
     settings = runtime.value_or(Software(
         parallel=ParallelSpec(tp=max(1, tp), pcp=max(1, pcp)),
-        metadata=(("kda_parallel_axis", kda_parallel_axis),),
+        sharding_overrides=RuntimeShardingOverrides(kda_parallel_axis=axis),
     ))
     spec_slots = 0 if settings.recover_ssm else max(0, proposals)
     required = max(

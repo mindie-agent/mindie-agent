@@ -20,7 +20,14 @@ from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.ir.types import MeshAxisName
 
-from .bindings import BitAffineIndexMap, CanonicalValueEncoder, DTypeCode, ModelingError, PortName
+from .bindings import (
+    BitAffineIndexMap,
+    CanonicalBytesEncoder,
+    CanonicalValueEncoder,
+    DTypeCode,
+    ModelingError,
+    PortName,
+)
 from .leaf_linkage import TensorPortContract
 from .total_values import EMPTY_SLOT, JsonObject, Slot
 from .window_lag import (
@@ -98,11 +105,9 @@ class ReductionTreeSpec:
     saturation_mode: SaturationMode
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "axes": encode(self.axes), "order_kind": encode(self.order_kind),
-            "tile_extent": encode(self.tile_extent), "accum_dtype": encode(self.accum_dtype),
-            "rounding_mode": encode(self.rounding_mode), "saturation_mode": encode(self.saturation_mode),
-        }
+        return {"axes": encode(self.axes), "order_kind": encode(self.order_kind), "tile_extent": encode(self.tile_extent), "accum_dtype": encode(self.accum_dtype), "rounding_mode": encode(self.rounding_mode), "saturation_mode": encode(self.saturation_mode)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.axes), wire(self.order_kind), wire(self.tile_extent), wire(self.accum_dtype), wire(self.rounding_mode), wire(self.saturation_mode))
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,16 +122,9 @@ class QuantPlaneSpec:
     storage_format: Literal["nd", "nz", "fractal_z", "nc1hwc0", "packed_int4x2"] = "nd"
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "scheme": encode(self.scheme),
-            "storage_dtype": encode(self.storage_dtype),
-            "scale_dtype": encode(self.scale_dtype),
-            "zero_point_dtype": encode(self.zero_point_dtype),
-            "group_axis": encode(self.group_axis),
-            "group_origin": encode(self.group_origin),
-            "group_size": encode(self.group_size),
-            "storage_format": encode(self.storage_format),
-        }
+        return {"scheme": encode(self.scheme), "storage_dtype": encode(self.storage_dtype), "scale_dtype": encode(self.scale_dtype), "zero_point_dtype": encode(self.zero_point_dtype), "group_axis": encode(self.group_axis), "group_origin": encode(self.group_origin), "group_size": encode(self.group_size), "storage_format": encode(self.storage_format)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.scheme), wire(self.storage_dtype), wire(self.scale_dtype), wire(self.zero_point_dtype), wire(self.group_axis), wire(self.group_origin), wire(self.group_size), wire(self.storage_format))
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,24 +178,9 @@ class LinearSemantics:
     packed_subregions: tuple[PackedSubregionSpec, ...] = ()
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "family_tag": encode(self.family_tag),
-            "transpose_a": encode(self.transpose_a),
-            "transpose_b": encode(self.transpose_b),
-            "has_bias": encode(self.has_bias),
-            "accum_dtype": encode(self.accum_dtype),
-            "rounding_mode": encode(self.rounding_mode),
-            "saturation_mode": encode(self.saturation_mode),
-            "reduction": encode(self.reduction),
-            "epilogue_order": encode(self.epilogue_order),
-            "group_mode": encode(self.group_mode),
-            "group_list_encoding": encode(self.group_list_encoding),
-            "act_quant": encode(self.act_quant),
-            "weight_quant": encode(self.weight_quant),
-            "bias_quant": encode(self.bias_quant),
-            "output_quant": encode(self.output_quant),
-            "packed_subregions": encode(self.packed_subregions),
-        }
+        return {"family_tag": encode(self.family_tag), "transpose_a": encode(self.transpose_a), "transpose_b": encode(self.transpose_b), "has_bias": encode(self.has_bias), "accum_dtype": encode(self.accum_dtype), "rounding_mode": encode(self.rounding_mode), "saturation_mode": encode(self.saturation_mode), "reduction": encode(self.reduction), "epilogue_order": encode(self.epilogue_order), "group_mode": encode(self.group_mode), "group_list_encoding": encode(self.group_list_encoding), "act_quant": encode(self.act_quant), "weight_quant": encode(self.weight_quant), "bias_quant": encode(self.bias_quant), "output_quant": encode(self.output_quant), "packed_subregions": encode(self.packed_subregions)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.family_tag), wire(self.transpose_a), wire(self.transpose_b), wire(self.has_bias), wire(self.accum_dtype), wire(self.rounding_mode), wire(self.saturation_mode), wire(self.reduction), wire(self.epilogue_order), wire(self.group_mode), wire(self.group_list_encoding), wire(self.act_quant), wire(self.weight_quant), wire(self.bias_quant), wire(self.output_quant), wire(self.packed_subregions))
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,19 +345,9 @@ class NormPointwiseSemantics:
     family_tag: Literal["norm_pointwise"] = "norm_pointwise"
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "op_kind": encode(self.op_kind),
-            "eps": encode(self.eps),
-            "gamma_offset": encode(self.gamma_offset),
-            "has_weight": encode(self.has_weight),
-            "has_norm_bias": encode(self.has_norm_bias),
-            "residual_order": encode(self.residual_order),
-            "gated_norm_order": encode(self.gated_norm_order),
-            "variance_reduction": encode(self.variance_reduction),
-            "activation": encode(self.activation),
-            "cast_spec": encode(self.cast_spec),
-            "family_tag": encode(self.family_tag),
-        }
+        return {"op_kind": encode(self.op_kind), "eps": encode(self.eps), "gamma_offset": encode(self.gamma_offset), "has_weight": encode(self.has_weight), "has_norm_bias": encode(self.has_norm_bias), "residual_order": encode(self.residual_order), "gated_norm_order": encode(self.gated_norm_order), "variance_reduction": encode(self.variance_reduction), "activation": encode(self.activation), "cast_spec": encode(self.cast_spec), "family_tag": encode(self.family_tag)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.op_kind), wire(self.eps), wire(self.gamma_offset), wire(self.has_weight), wire(self.has_norm_bias), wire(self.residual_order), wire(self.gated_norm_order), wire(self.variance_reduction), wire(self.activation), wire(self.cast_spec), wire(self.family_tag))
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,14 +741,9 @@ class VectorTermBinding:
         return 0 if self.pipe_work == "move" else elements
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "result": encode(self.result), "kind": encode(self.kind), "operation": encode(self.operation),
-            "operands": encode(self.operands), "iteration_shape": encode(self.iteration_shape),
-            "dtype": encode(self.dtype), "result_dtype": encode(self.result_dtype),
-            "result_shape": encode(self.result_shape), "conversion": encode(self.conversion),
-            "reduction": encode(self.reduction), "source_index": encode(self.source_index),
-            "destination_index": encode(self.destination_index), "selected": encode(self.selected),
-        }
+        return {"result": encode(self.result), "kind": encode(self.kind), "operation": encode(self.operation), "operands": encode(self.operands), "iteration_shape": encode(self.iteration_shape), "dtype": encode(self.dtype), "result_dtype": encode(self.result_dtype), "result_shape": encode(self.result_shape), "conversion": encode(self.conversion), "reduction": encode(self.reduction), "source_index": encode(self.source_index), "destination_index": encode(self.destination_index), "selected": encode(self.selected)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.result), wire(self.kind), wire(self.operation), wire(self.operands), wire(self.iteration_shape), wire(self.dtype), wire(self.result_dtype), wire(self.result_shape), wire(self.conversion), wire(self.reduction), wire(self.source_index), wire(self.destination_index), wire(self.selected))
 
 
 @dataclass(frozen=True, slots=True)

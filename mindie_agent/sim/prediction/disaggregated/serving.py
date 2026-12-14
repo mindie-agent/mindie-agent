@@ -47,7 +47,6 @@ from mindie_agent.sim.schema.case import Case, Software, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import PlainJsonValue, project_json, wire_mapping
 from mindie_agent.sim.schema.model import RequestSpec, SloSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import PdKvTransferSpec
 from mindie_agent.sim.schema.step import NS_PER_MS
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
@@ -83,6 +82,8 @@ _Cases = Mapping[str, Case]
 _Memory = Mapping[str, Memory]
 _Schedulers = Mapping[str, Sequence[Scheduler]]
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
     from ..body_evaluation import _BodyReport, _PdBodyReport
 
 
@@ -112,22 +113,22 @@ class _DeclaredBatchReplay:
     """Expose the eager replay surface used by shared batch submission."""
 
     lazy_frontier = False
-    _prev_add_topology: Sequence[OpSpec] | None = None
+    _prev_add_topology: Sequence[LogicalOpNode] | None = None
 
     @property
     def legacy_diagnostics(self) -> bool:
         return False
 
     def __init__(self, replay: DeclaredGraphReplay) -> None:
-        self.engine = replay.engine
-        self.namespace = replay.namespace
-        self.offload_policy = replay.offload_policy
+        self.engine, self.namespace, self.offload_policy = replay.engine, replay.namespace, replay.offload_policy
         self.readiness_report: JsonValue = replay.readiness_report or {}
-        self.on_operator = replay.on_operator
+        self.on_operator: Callable[[LogicalOpNode, int, str, Event, Event], None] | None = (
+            replay.on_logical_operator if replay.on_logical_operator is not None
+            else (None if replay.on_operator is None else replay._notify_operator_logical)
+        )
         self.serving_io: _DeliveryPolicy = replay.serving_io
-        self.add = replay.add
-        self.add_group = replay.add_group
-        self.prepare_next = replay.prepare_next
+        self.add, self.add_group, self.prepare_next = replay.add, replay.add_group, replay.prepare_next
+        self.add_logical, self.add_group_logical = replay.add_logical, replay.add_group_logical
 
 
 def _isolated_submission_supported(case: Case, execution: DeclaredGraphReplay) -> bool:
@@ -178,20 +179,16 @@ def _endpoint_execution(execution: DeclaredGraphReplay, memory: Memory | None, p
 
 def _memory_binding_report(engine: Engine, memory: _Memory, execution: _PdExecution) -> _Report:
     """Expose the real per-endpoint ledgers without a name router or default."""
-    grant_counts = {name: len(ledger.grant_records) for name, ledger in memory.items()}
     return {
         "engine": id(engine),
         "same_engine": all(pool.engine is engine for pool in execution.values()),
         "pools": {name: id(ledger) for name, ledger in memory.items()},
-        "executions": {name: id(pool.memory)
-                       for name, pool in execution.items()},
-        "bound": {name: execution[name].memory is memory[name]
-                  for name in memory},
+        "executions": {name: id(pool.memory) for name, pool in execution.items()},
+        "bound": {name: execution[name].memory is memory[name] for name in memory},
         "name_router": False,
         "default_ledger": id(engine.memory.value) if engine.memory.present else None,
-        "budget_versions": {name: ledger.budget_version
-                            for name, ledger in memory.items()},
-        "grant_records": grant_counts,
+        "budget_versions": {name: ledger.budget_version for name, ledger in memory.items()},
+        "grant_records": {name: len(ledger.grant_records) for name, ledger in memory.items()},
     }
 
 
@@ -202,11 +199,9 @@ def _pd_cases(raw: Mapping[str, ReplayValue], *, apply_defaults: bool) -> dict[s
              for name in ("prefill", "decode")}
     for name, case in cases.items():
         reject_diagnostic_case(case)
-        entries = tuple((key, value) for key, value in case.runtime.metadata if key != "deployment_role") + (
-            ("deployment_role", f"pd_{name}"),
-        )
+        updated_ctx = replace(case.runtime.stack_context, deployment_role=f"pd_{name}")
         cases[name] = normalize_moe_route_for_lowering(
-            replace(case, runtime=replace(case.runtime, metadata=entries))
+            replace(case, runtime=replace(case.runtime, stack_context=updated_ctx))
         )
     if apply_defaults:
         from ..body_defaults import service_program_defaults, serving_recipe_inventory
@@ -357,7 +352,7 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
             cases[name], evaluation.cost, ledger=evaluation.cost.ledger,
             bindings=evaluation.bindings, evaluation=evaluation,
             recipes=(LeafReplayPrograms(evaluation.programs_for(cases[name]), cases[name])
-                     if recipes is None else evaluation.bindings.recipes),
+                     if recipes is None else evaluation.programs_for(cases[name])),
             submission=submission, engine=engine, namespace=name + ":",
             include_serving_io=True, client_tails=client_tails,
             memory_policy=memory[name].policy,
@@ -440,8 +435,7 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
     if isolated_decode and evaluate_isolated_decode is not None:
         isolated_steps["decode"] = evaluate_isolated_decode
     peak_batch = dict.fromkeys(cases, 0)
-    isolated_counts = dict.fromkeys(cases, 0)
-    shared_counts = dict.fromkeys(cases, 0)
+    isolated_counts, shared_counts = dict(peak_batch), dict(peak_batch)
     serving_end, iterations, handoffs, handoff_bytes, handoff_records, traces, stop_reason, peak_active = _run_pd_loop(
         cases, engine, connector, memory, execution, lowerers, schedulers,
         states, shared, placement, client_tails, published, trace_limit,
@@ -1186,21 +1180,18 @@ def _schedule_pd_final_releases(
     for rank, release in releases.items():
         if release.done:
             continue
-        suffix = ("" if len(releases) == 1 and rank == 1
-                  else f":r{rank}")
+        suffix = "" if len(releases) == 1 and rank == 1 else f":r{rank}"
         cancel = consumer_callbacks.get((request, rank))
-        def finish(
-            _event: Event, target: Event = release, cancel_callback: Callable[[], None] | None = cancel,
-        ) -> None:
+        def finish(_event: Event, target: Event = release, cancel_callback: Callable[[], None] | None = cancel) -> None:
             if not target.done:
                 engine.resolve(target)
             if cancel_callback is not None:
                 cancel_callback()
         final_releases.append(engine.submit(
             f"pd:{request}:final_release{suffix}",
-            metadata=TaskSubmissionFields({"boundary": "pd_unconsumed_final_release",
-                      "request_id": request, "rank": rank}),
-            on_complete=finish))
+            metadata=TaskSubmissionFields({"boundary": "pd_unconsumed_final_release", "request_id": request, "rank": rank}),
+            on_complete=finish,
+        ))
 
 
 def _drain_pd_tails(
@@ -1209,20 +1200,17 @@ def _drain_pd_tails(
     source_releases: _SourceReleases,
 ) -> float:
     serving_end = engine.now
-    # Complete only this service's causal tail.  An unrelated long timer is
-    # not a target and stays pending; same-time service descendants (receive
-    # release decisions, consumer cancellation) settle at serving_end.
-    device_tail = (tuple(final_releases)
-                   + tuple(event for releases in consumer_release.values() for event in releases.values())
-                   + tuple(transfers.values()))
+    device_tail = (
+        tuple(final_releases)
+        + tuple(event for releases in consumer_release.values() for event in releases.values())
+        + tuple(transfers.values())
+    )
     if device_tail:
         engine.advance(until=device_tail, first=False, horizon=serving_end)
     engine.advance(horizon=serving_end)
-    source_tail = tuple(event for event in source_releases.values() if not event.done)
-    if source_tail:
+    if source_tail := tuple(event for event in source_releases.values() if not event.done):
         engine.advance(until=source_tail, first=False)
-    delivery_tail = tuple(event for event in client_tails.values() if event is not None)
-    if delivery_tail:
+    if delivery_tail := tuple(event for event in client_tails.values() if event is not None):
         engine.advance(until=delivery_tail, first=False)
         engine.advance(horizon=engine.now)
     for ledger in memory.values():

@@ -25,7 +25,7 @@ from mindie_agent.sim.ir.bindings import (
     parse_dtype_code,
 )
 from mindie_agent.sim.ir.leaf_linkage import SpeculativeStepContract, TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     CacheCommitKernelSpec,
     CausalConvParams,
@@ -132,21 +132,30 @@ def test_causal_conv_binds_activation_weight_bias_and_state(
         outputs=(_tensor("conv_state", (2, 2, channels)), _tensor("y", (4, channels))),
     )
     program = CAUSAL_CONV_DESCRIPTOR.kernel.build_program(op, hw)
-    assert _port_bytes(program) == {
-        ("read", Slot.of(PortName(activation))): 4 * channels * 2,
-        ("read", Slot.of(PortName("weight"))): width * channels * 2,
-        ("read", Slot.of(PortName("bias"))): channels * 2,
-        ("read", Slot.of(PortName("conv_states"))): 2 * channels * 2,
-        ("write", Slot.of(PortName("y"))): 4 * channels * 2,
-        ("write", Slot.of(PortName("conv_state"))): 4 * channels * 2,
+    row = channels * 2
+    # Each of four token blocks loads its own filter. Fn additionally
+    # snapshots the warm history and restarts the ring at token 1 and 2.
+    fn = mode == "varlen"
+    expected = {
+        ("read", Slot.of(PortName(activation))): (7 if fn else 4) * row,
+        ("read", Slot.of(PortName("weight"))): 4 * width * row,
+        ("read", Slot.of(PortName("bias"))): 4 * row,
+        ("read", Slot.of(PortName("conv_states"))): (2 if fn else 4) * row,
+        ("write", Slot.of(PortName("y"))): 4 * row,
+        ("write", Slot.of(PortName("conv_state"))): 4 * row,
     }
+    if fn:
+        expected["read", EMPTY_SLOT] = 3 * row
+        expected["write", EMPTY_SLOT] = 2 * row
+    assert _port_bytes(program) == expected
+    assert program.total_work.l2_bytes == 3 * (width + 1) * row
     assert program.emitted_ports == op.output_ports
     missing_state_output = replace(op, output_ports=(op.output_ports[-1],))
     program = CAUSAL_CONV_DESCRIPTOR.kernel.build_program(missing_state_output, hw)
-    assert _port_bytes(program)["write", EMPTY_SLOT] == 4 * channels * 2
+    assert _port_bytes(program)["write", EMPTY_SLOT] == (6 if fn else 4) * row
 
 
-def test_causal_conv_verify_reloads_input_state_and_publishes_output_state(hw: ResolvedHardwareEnv) -> None:
+def test_causal_conv_verify_preserves_ring_and_publishes_output_state(hw: ResolvedHardwareEnv) -> None:
     step = SpeculativeStepContract("mtp", "target_verify", 2, 3, 2, 2, 1)
     spec = RecurrentKernelSpec(
         variant="causal_conv_update", lengths=(3, 3), state_dtype=DTypeCode.BF16,
@@ -158,12 +167,12 @@ def test_causal_conv_verify_reloads_input_state_and_publishes_output_state(hw: R
         inputs=(_tensor("conv_states", (2, 4, 192)),), outputs=(_tensor("conv_state", (2, 4, 192)),),
     )
     program = CAUSAL_CONV_DESCRIPTOR.kernel.build_program(op, hw)
-    reload = next(stage for stage in program.stages if stage.stage_id == "state_reload")
-    (access,) = reload.hbm_accesses
-    assert access.operand_port == Slot.of(PortName("conv_states"))
-    assert access.logical_bytes == 4 * 192 * 2
+    # Arch35 consumes only the two history entries. Three verify tokens
+    # replace the dead ring slots directly, with four entries retained.
+    assert all(s.stage_id != "state_reload" for s, _ in program.stage_runs())
     traffic = _port_bytes(program)
-    assert traffic["write", Slot.of(PortName("conv_state"))] == access.logical_bytes
+    assert traffic["read", Slot.of(PortName("conv_states"))] == 2 * 192 * 2
+    assert traffic["write", Slot.of(PortName("conv_state"))] == 4 * 192 * 2
 
 
 @pytest.mark.parametrize(("source", "dest"), [("cache", "packed"), ("packed", "cache")])
@@ -239,14 +248,15 @@ def test_linear_attention_schedules_native_gdn(
     assert program.memory_delta.hbm_write_bytes > 0
 
 
-def test_linear_attention_preserves_generic_vector_work(hw: ResolvedHardwareEnv) -> None:
+def test_linear_attention_derives_state_transfer_from_typed_spec_and_ignores_declared_work(hw: ResolvedHardwareEnv) -> None:
     kernel = "_gather_ssm_states_kernel"
-    op = _physical("linear_attention", kernel, kernel, VectorNormKernelSpec(), launch="triton")
-    op = replace(op, declared_work=ResourceWorkTerms(aiv_ops=2048, hbm_read_bytes=512, hbm_write_bytes=512))
-    program = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
-    assert program.total_work.total_aiv_ops == 2048
-    assert program.total_work.mte2_aiv_bytes == 512
-    assert program.lineage.theoretical_bound.compute_floor_us > 0
+    spec = VectorNormKernelSpec(rows=8, width=16, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32)
+    op = _physical("linear_attention", kernel, kernel, spec, launch="triton")
+    clean = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
+    assert not hasattr(op, "declared_work")
+    assert clean.total_work.mte2_aiv_bytes == 512.0
+    assert clean.total_work.mte3_bytes == 512.0
+    assert clean.lineage.theoretical_bound.hbm_floor_us > 0
 
 
 def test_recurrent_prefill_keeps_wy_and_score_scratch_unbound(hw: ResolvedHardwareEnv) -> None:

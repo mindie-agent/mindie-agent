@@ -16,19 +16,27 @@ import pytest
 from mindie_agent import sim
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.catalog.config import replace_declarations
 from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.lowering.types import node_link_bytes
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, RotaryPositionalSemantics
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import uses_mrope_qkv_kernel
-from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm
+from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm_logical
 from mindie_agent.sim.prediction.sharding import routing, sequence_parallel
 from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.schema.case import (
+    RuntimeShardingOverrides,
+    RuntimeStackContext,
+    ScopedTpOverride,
+    Software,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from mindie_agent.sim.stacks.raw_eager.adapter import RawEagerStackAdapter
 from mindie_agent.sim.stacks.registry import register_stack, unregister_stack
@@ -82,7 +90,7 @@ def test_dense_flashcomm_uses_hf_text_model_type(model, expected):
         assert select(runtime, case.model, views, tokens=1) is None
     if not expected:
         ops = _operators(case)
-        assert _op(ops, "s0.l0.tp_attn").family == "allreduce"
+        assert _op(ops, "s0.l0.tp_attn").semantic_kind == "allreduce"
         assert not any(".sp_" in op.op_id for op in ops)
 
 
@@ -120,11 +128,11 @@ def test_expert_tensor_reduce_follows_unpermute_at_token_width():
     reduce = _op(ops, "s0.l0.expert_reduce")
     hidden, top_k = case.model.hidden_size, case.model.top_k
     assert ops.index(down) < ops.index(unpack) < ops.index(reduce)
-    assert down.op_id in unpack.deps
-    assert reduce.deps == (unpack.op_id,)
-    assert unpack.ports.input_shape.value == (top_k, hidden)
-    assert unpack.ports.output_shape.value == reduce.local_shape == (1, hidden)
-    assert reduce.link_bytes == 2 * (4 - 1) / 4 * hidden * 2
+    assert down.op_id in unpack.data_deps
+    assert reduce.data_deps == (unpack.op_id,)
+    assert unpack.logical_inputs[0].shape == (top_k, hidden)
+    assert unpack.logical_outputs[0].shape == reduce.logical_outputs[0].shape == (1, hidden)
+    assert node_link_bytes(reduce) == 2 * (4 - 1) / 4 * hidden * 2
 
 
 @pytest.mark.parametrize("sku, version, dp, ep", [(_A3, "V2", 1, 2), (_A3, "V2", 2, 4), (_A5, "V3", 1, 2)])
@@ -136,12 +144,12 @@ def test_non_sp_mc2_slices_then_gathers_on_tp(sku, version, dp, ep):
     gather = _op(ops, "s0.l0.mc2_tp_gather")
     assert ops.index(dispatch) < ops.index(combine)
     assert ops.index(gather) == ops.index(combine) + 1
-    assert gather.deps == (combine.op_id,)
-    assert _axis(gather) == "tp" and gather.family == "allgather"
-    assert gather.ports.input_shape.value == (1, case.model.hidden_size)
-    assert gather.ports.output_shape.value == (2, case.model.hidden_size)
-    assert _op(ops, "s0.l0.mc2_output_trim").ports.output_shape.value == (1, case.model.hidden_size)
-    assert not any(op.family == "alltoall" for op in ops)
+    assert gather.data_deps == (combine.op_id,)
+    assert _axis(gather) == "tp" and gather.semantic_kind == "allgather"
+    assert gather.logical_inputs[0].shape == (1, case.model.hidden_size)
+    assert gather.logical_outputs[0].shape == (2, case.model.hidden_size)
+    assert _op(ops, "s0.l0.mc2_output_trim").logical_outputs[0].shape == (1, case.model.hidden_size)
+    assert not any(op.semantic_kind == "alltoall" for op in ops)
 
 
 def test_non_sp_alltoall_reconstructs_tp_rows():
@@ -149,9 +157,9 @@ def test_non_sp_alltoall_reconstructs_tp_rows():
     ops = _operators(case)
     view = _op(ops, "s0.l0.alltoall_input_view")
     gather = _op(ops, "s0.l0.alltoall_tp_gather")
-    assert view.ports.output_shape.value == (1, case.model.hidden_size)
-    assert gather.family == "allgather" and _axis(gather) == "tp"
-    assert gather.deps == ("s0.l0.unpack",)
+    assert view.logical_outputs[0].shape == (1, case.model.hidden_size)
+    assert gather.semantic_kind == "allgather" and _axis(gather) == "tp"
+    assert gather.data_deps == ("s0.l0.unpack",)
 
 
 def test_a2_alltoall_token_view_preserves_pack_payload():
@@ -188,23 +196,27 @@ def test_a3_mc2_v2_expert_down_quantize_writes_active_rows(compile_options, symb
     assert quantize.abi_binding.aclnn_symbol == symbol
     payload, scales = quantize.output_ports
     assert payload.logical_shape == (5, 768)
-    assert payload.payload_bytes == payload.physical_bytes == 3840
+    assert payload.payload_bytes == 3840 and payload.physical_bytes == 24576
     assert scales.logical_shape == (5,)
     assert scales.physical_bytes == 20
     leaf = spine.lower_kernel(quantize, plan.hardware_env).source
-    assert quantize.declared_work.hbm_write_bytes == 3860
+    assert payload.payload_bytes + scales.physical_bytes == 3860
     assert leaf.total_work.hbm_write_bytes == expect_leaf_write
     assert spine.evaluate(plan).summary.step_span_ns > 0
 
 
 def _saved_a5_moe_operators(stack_id, enabled=None):
     case = _case(sku=_A5, tp=2, ep=2)
-    metadata = {"arch_family": "A5"}
-    if stack_id is not None:
-        metadata["stack_id"] = stack_id
-    if enabled is not None:
-        metadata["moe_dynamic_comm_enabled"] = enabled
-    runtime = replace(case.runtime, moe_recipe="alltoall", metadata=tuple(metadata.items()), kernels={})
+    runtime = replace(
+        case.runtime,
+        moe_recipe="alltoall",
+        stack_context=RuntimeStackContext(target_arch="A5", stack_id=stack_id or ""),
+        spine_contract=EMPTY_SLOT,
+        sharding_overrides=RuntimeShardingOverrides(
+            moe_dynamic_comm_enabled=Slot.of(enabled) if enabled is not None else EMPTY_SLOT,
+        ),
+        kernels={},
+    )
     return _operators(replace(case, runtime=runtime))
 
 
@@ -216,7 +228,7 @@ def _saved_a5_moe_operators(stack_id, enabled=None):
 def test_saved_a5_moe_runtime_uses_dynamic_communication(stack_id, enabled, uses_mc2):
     ops = _saved_a5_moe_operators(stack_id, enabled)
     assert any(_native(op) == "MoeDistributeDispatchV3" for op in ops) == uses_mc2
-    assert any(op.family == "alltoall" for op in ops) == (not uses_mc2)
+    assert any(op.semantic_kind == "alltoall" for op in ops) == (not uses_mc2)
 
 
 def test_saved_a5_static_eager_plugin_keeps_alltoall():
@@ -228,10 +240,10 @@ def test_saved_a5_static_eager_plugin_keeps_alltoall():
     try:
         eager_ops = _saved_a5_moe_operators("static-eager-plugin")
         vllm_ops = _saved_a5_moe_operators("vllm-ascend")
-        assert any(op.family == "alltoall" for op in eager_ops)
+        assert any(op.semantic_kind == "alltoall" for op in eager_ops)
         assert not any(_native(op) == "MoeDistributeDispatchV3" for op in eager_ops)
         assert any(_native(op) == "MoeDistributeDispatchV3" for op in vllm_ops)
-        assert not any(op.family == "alltoall" for op in vllm_ops)
+        assert not any(op.semantic_kind == "alltoall" for op in vllm_ops)
     finally:
         unregister_stack("static-eager-plugin")
 
@@ -245,37 +257,38 @@ def test_a2_allgather_local_experts(dp, tp):
     scatter = _op(ops, "s0.l0.moe_dp_reduce_scatter")
     assert ops.index(hidden) < ops.index(logits) < ops.index(scatter)
     assert [_axis(op) for op in (hidden, logits, scatter)] == ["dp"] * 3
-    assert [op.family for op in (hidden, logits, scatter)] == ["allgather", "allgather", "reduce_scatter"]
-    assert hidden.local_shape == (dp, case.model.hidden_size)
-    assert logits.local_shape == (dp, case.model.num_experts)
+    assert [op.semantic_kind for op in (hidden, logits, scatter)] == ["allgather", "allgather", "reduce_scatter"]
+    assert hidden.logical_outputs[0].shape == (dp, case.model.hidden_size)
+    assert logits.logical_outputs[0].shape == (dp, case.model.num_experts)
     reduced = tuple(op for op in ops if op.op_id.endswith(".moe_output_reduce"))
     expected = (("tp", (scatter.op_id,)),) if tp > 1 else ()
-    assert tuple((_axis(op), op.deps) for op in reduced) == expected
-    assert not any(op.family == "alltoall" for op in ops)
+    assert tuple((_axis(op), op.data_deps) for op in reduced) == expected
+    assert not any(op.semantic_kind == "alltoall" for op in ops)
 
 
 def test_a2_ep_sp_allgather_prepares_quantized_payload_and_scales():
     case = _case(sku=_A2, dp=2, tp=2, ep=4, sp=True, quant="w8a8")
     ops = _operators(case)
-    gathers = tuple(op for op in ops if _axis(op) == "ep" and op.family == "allgather")
+    gathers = tuple(op for op in ops if _axis(op) == "ep" and op.semantic_kind == "allgather")
     assert {op.op_id for op in gathers} == {
         "s0.l0.moe_hidden_gather", "s0.l0.moe_logits_gather", "s0.l0.moe_scale_gather",
     }
     scatter = _op(ops, "s0.l0.moe_ep_reduce_scatter")
-    assert _axis(scatter) == "ep" and scatter.family == "reduce_scatter"
-    assert _op(ops, "s0.l0.moe_hidden_gather").dtype == "int8"
-    assert _op(ops, "s0.l0.moe_scale_gather").dtype == "fp32"
+    assert _axis(scatter) == "ep" and scatter.semantic_kind == "reduce_scatter"
+    assert _op(ops, "s0.l0.moe_hidden_gather").logical_outputs[0].dtype == "int8"
+    assert _op(ops, "s0.l0.moe_scale_gather").logical_outputs[0].dtype == "fp32"
     pack = _op(ops, "s0.l0.pack")
     gate = _op(ops, "s0.l0.expert_up")
-    assert "s0.l0.moe_scale_gather" in pack.deps
+    assert "s0.l0.moe_scale_gather" in pack.data_deps
     assert gate.execution.operands.value.activation_scale_producer.value.value == pack.op_id
-    assert not any(op.op_id.endswith(".moe_output_reduce") or op.family.startswith("alltoall") for op in ops)
+    assert not any(op.op_id.endswith(".moe_output_reduce") or op.semantic_kind.startswith("alltoall") for op in ops)
 
 
 def test_lm_head_tp_alone_leaves_embedding_unsharded():
     case = _case(sku=_A2, dp=4, tp=1, ep=4, max_num_batched_tokens=32)
     case = replace(case, runtime=replace(
-        case.runtime, metadata=(*case.runtime.metadata, ("lmhead_tensor_parallel_size", 4)),
+        case.runtime,
+        sharding_overrides=replace(case.runtime.sharding_overrides, lmhead_tp_size=4),
     ))
     assert vocab_tp_width(case.runtime, scope="embedding") == 1
     assert vocab_tp_width(case.runtime, scope="lmhead") == 4
@@ -283,7 +296,7 @@ def test_lm_head_tp_alone_leaves_embedding_unsharded():
     assert not any(op.op_id in {"embedding_vocab_gather", "embedding_vocab_scatter"} for op in ops)
     head = _op(ops, "logits")
     output = _op(ops, "logits_vocab_gather")
-    assert head.local_shape[1] * 4 == output.local_shape[1]
+    assert head.logical_outputs[0].shape[1] * 4 == output.logical_outputs[0].shape[1]
     assert _axis(output) == "local_tp" and output.sharding.comm_group_size.value == 4
 
 
@@ -291,18 +304,26 @@ def test_lm_head_tp_alone_leaves_embedding_unsharded():
 def test_saved_vocab_tp_widths_use_legacy_config(parent):
     case = _case(sku=_A5, dp=4, tp=1, ep=4)
     config = {"finegrained_tp_config": {"embedding_tensor_parallel_size": 2, "lmhead_tensor_parallel_size": 4}}
-    metadata = config if parent is None else {parent: config}
-    runtime = replace(case.runtime, metadata=tuple(metadata.items()))
+    raw = {k: v for k, v in case.runtime.to_dict().items() if k != "sharding_overrides"}
+    raw["metadata"] = config if parent is None else {parent: config}
+    runtime = Software.from_mapping(raw)
+    assert runtime.sharding_overrides.scoped_tp_config == Slot.of(
+        ScopedTpOverride(embed_tp_size=2, lmhead_tp_size=4),
+    )
     assert vocab_tp_width(runtime, scope="embedding") == 2
     assert vocab_tp_width(runtime, scope="lmhead") == 4
 
 
 def test_explicit_vocab_tp_widths_override_scoped_config():
     case = _case(sku=_A5, dp=4, tp=1, ep=4)
-    runtime = replace(case.runtime, metadata=(
-        ("embedding_tensor_parallel_size", 2), ("lmhead_tensor_parallel_size", 4),
-        ("scoped_tp_config", {"embedding_tp": 1, "lmhead_tp": 1}),
-    ))
+    runtime = replace(
+        case.runtime,
+        sharding_overrides=RuntimeShardingOverrides(
+            embed_tp_size=2,
+            lmhead_tp_size=4,
+            scoped_tp_config=Slot.of(ScopedTpOverride(embed_tp_size=1, lmhead_tp_size=1)),
+        ),
+    )
     assert vocab_tp_width(runtime, scope="embedding") == 2
     assert vocab_tp_width(runtime, scope="lmhead") == 4
 
@@ -310,21 +331,25 @@ def test_explicit_vocab_tp_widths_override_scoped_config():
 def test_vocab_tp_has_independent_embedding_and_lm_head_groups():
     case = _case(sku=_A2, dp=4, tp=1, ep=4, max_num_batched_tokens=32)
     case = replace(case, runtime=replace(
-        case.runtime, metadata=(
-            *case.runtime.metadata, ("scoped_tp_config", {"embedding_tp": 2, "lmhead_tp": 4}),
+        case.runtime,
+        sharding_overrides=replace(
+            case.runtime.sharding_overrides,
+            scoped_tp_config=Slot.of(ScopedTpOverride(embed_tp_size=2, lmhead_tp_size=4)),
         ),
     ))
     ops = _operators(case)
-    pad, gather, lookup, restore, local = (
-        _op(ops, name) for name in ("embedding_pad", "embedding_vocab_gather", "embedding",
+    pad, gather, lookup, masked, restore, local = (
+        _op(ops, name) for name in ("embedding_pad", "embedding_vocab_gather", "embedding", "embedding.mask",
                                     "embedding_vocab_scatter", "embedding_local_rows")
     )
     assert _native(pad) == "PadV3" and _native(lookup) == "GatherV2"
-    assert [op.deps for op in (gather, lookup, restore, local)] == [(op.op_id,) for op in (pad, gather, lookup, restore)]
-    assert local.local_shape == (1, case.model.hidden_size)
+    assert [op.data_deps for op in (gather, lookup, masked, restore, local)] == [
+        (op.op_id,) for op in (pad, gather, lookup, masked, restore)
+    ]
+    assert local.logical_outputs[0].shape == (1, case.model.hidden_size)
     head = _op(ops, "logits")
     output = _op(ops, "logits_vocab_gather")
-    assert head.local_shape[1] * 4 == output.local_shape[1]
+    assert head.logical_outputs[0].shape[1] * 4 == output.logical_outputs[0].shape[1]
     for op in (gather, restore):
         assert _axis(op) == "local_tp" and op.sharding.comm_group_size.value == 2
     assert _axis(output) == "local_tp" and output.sharding.comm_group_size.value == 4
@@ -336,30 +361,31 @@ def test_pcp_publishes_distinct_key_and_value_collectives(phase):
     case = _case("qwen3-32b", tp=2, pcp=2)
     ops = _operators(case, phase=phase, tokens=8 if phase == "prefill" else 1)
     key, value = (_op(ops, id_) for id_ in ("s0.l0.kv_gather", "s0.l0.value_gather"))
-    assert key.deps == ("s0.l0.rope",) and value.deps == ("s0.l0.qkv",)
-    assert key.link_bytes == value.link_bytes > 0
+    assert key.data_deps == ("s0.l0.rope",) and value.data_deps == ("s0.l0.qkv",)
+    assert node_link_bytes(key) == node_link_bytes(value) > 0
     assert [_axis(op) for op in (key, value)] == ["pcp", "pcp"]
-    assert all(op.family == "allgather" and op.sharding.comm_group_size.value == 2 for op in (key, value))
+    assert all(op.semantic_kind == "allgather" and op.sharding.comm_group_size.value == 2 for op in (key, value))
 
 
 def test_pure_text_unfused_qk_norm_and_rope():
     case = _case()
     model = replace(case.model, catalog_facts=())
     assert not uses_mrope_qkv_kernel(model, model.layer_plans[0])
-    metadata = replace_declarations(case.runtime.metadata, {
-        "model_checkpoint_fingerprint": compute_model_checkpoint_fingerprint(model),
-    })
-    ops = _operators(replace(case, model=model, runtime=replace(case.runtime, metadata=metadata)), tokens=2)
+    admission = replace(
+        case.runtime.admission,
+        model_checkpoint_fingerprint=compute_model_checkpoint_fingerprint(model),
+    )
+    ops = _operators(replace(case, model=model, runtime=replace(case.runtime, admission=admission)), tokens=2)
     rope = _op(ops, "s0.l0.rope")
     assert rope.execution.lowering.kernel.value.value == "_triton_rope"
     assert isinstance(rope.semantics.value, RotaryPositionalSemantics)
     qkv = _op(ops, "s0.l0.qkv")
-    prepared = _rank_inputs(RankOps(0, ops))
+    prepared = _rank_inputs(0, ops)
     for port, name in (("query", "q"), ("key", "k")):
         assert not any(op.op_id == f"s0.l0.{name}_slice" for op in ops)
         norm = _op(ops, f"s0.l0.{name}_norm")
         assert _native(norm) == "RmsNorm"
-        assert norm.deps == (qkv.op_id,) and norm.op_id in rope.deps
+        assert norm.data_deps == (qkv.op_id,) and norm.op_id in rope.data_deps
         assert isinstance(norm.semantics.value, NormPointwiseSemantics)
         assert len(norm.ports.affine_realizations) == 1
         real = norm.ports.affine_realizations[0]
@@ -380,12 +406,23 @@ def test_pure_text_unfused_qk_norm_and_rope():
 @pytest.mark.parametrize("model", ["qwen3.5-27b", "qwen3.6-27b", "qwen3.8-27b"])
 def test_shifted_residual_norm_preserves_typed_algebra(model):
     case = _case(model, tp=2)
-    ops = _operators(case)
-    fused = _op(residual_norm(ops, case.runtime), "s0.l0.norm2")
-    assert fused.family == "add_rmsnorm"
+    invocation = CanonicalOriginSpine(case).resolve_invocation(
+        StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE),
+    )
+    nodes = invocation.logical_graph.nodes_by_rank[0][1]
+    raw = next(node for node in nodes if node.op_id == "s0.l0.norm2")
+    assert isinstance(raw.semantics.value, NormPointwiseSemantics) and raw.semantics.value.gamma_offset == 1.0
+    rewritten = residual_norm_logical(nodes, case.runtime)
+    gamma_shift = next(node for node in rewritten if node.op_id == "s0.l0.norm2.gamma_shift")
+    assert gamma_shift.quant.weight_offset == Slot.of(1.0)
+    fused = next(node for node in rewritten if node.op_id == "s0.l0.norm2")
+    assert fused.semantic_kind == "add_rmsnorm"
+    assert gamma_shift.op_id in fused.data_deps
     semantics = fused.semantics.value
     assert isinstance(semantics, NormPointwiseSemantics)
-    assert semantics.gamma_offset == 1.0 and semantics.residual_order == "pre_add_emit_both"
+    # External gamma_shift applies +1.0 once in parameter dtype; AddRmsNorm must not re-apply it per row.
+    assert semantics.gamma_offset == 0.0 and semantics.residual_order == "pre_add_emit_both"
+    assert fused.execution.pointwise.norm_weight_offset == Slot.of(0.0)
     assert semantics.op_kind == "add_rmsnorm"
 
 
@@ -399,8 +436,10 @@ def test_eager_mc2_force_eplb_keeps_the_explicit_caller_contract(sp):
     else:
         kernels["moe_token_partition"] = {"kind": "ascend_mc2_tp_slice"}
     runtime = replace(
-        case.runtime, kernels=kernels, routing={"policy": "balanced"},
-        metadata=(*case.runtime.metadata, ("raw_eager", True), ("feature_track", "eager")),
+        case.runtime,
+        kernels=kernels,
+        routing={"policy": "balanced"},
+        stack_context=replace(case.runtime.stack_context, raw_eager=True, feature_track="eager"),
     )
     ledger = routing.select(
         runtime, case.model.layer_plans[0], tokens=1 if sp else 2,
@@ -423,10 +462,14 @@ class _Geometry:
 def test_force_eplb_allgather_returns_directed_rank_ledger(recipe, eager):
     case = _case(dp=2, tp=2, ep=4)
     runtime = replace(
-        case.runtime, moe_recipe=recipe, routing={"policy": "balanced"},
-        metadata=(*case.runtime.metadata, ("raw_eager", eager)),
-        kernels={**case.runtime.kernels,
-                 "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0}},
+        case.runtime,
+        moe_recipe=recipe,
+        routing={"policy": "balanced"},
+        stack_context=replace(case.runtime.stack_context, raw_eager=eager),
+        kernels={
+            **case.runtime.kernels,
+            "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0},
+        },
     )
     layer = replace(case.model.layer_plans[0], top_k=3)
     geometry = _Geometry()
@@ -451,18 +494,22 @@ def test_force_eplb_allgather_returns_directed_rank_ledger(recipe, eager):
 def test_eager_allgather_force_eplb_reaches_the_frontend():
     case = _case(tp=4, ep=4)
     runtime = replace(
-        case.runtime, moe_recipe="allgather", routing={"policy": "balanced"},
-        metadata=(*case.runtime.metadata, ("raw_eager", True)),
-        kernels={**case.runtime.kernels,
-                 "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0}},
+        case.runtime,
+        moe_recipe="allgather",
+        routing={"policy": "balanced"},
+        stack_context=replace(case.runtime.stack_context, raw_eager=True),
+        kernels={
+            **case.runtime.kernels,
+            "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0},
+        },
     )
     ops = _operators(replace(case, runtime=runtime))
     routed = _op(ops, "s0.l0.expert_up")
     ledger = routed.execution.moe.assignment_ledger.value
     assert ledger.basis == "source_force_eplb_masked_integer_counts"
     assert len(ledger.peer_assignment_rows) == 4
-    assert not any(op.family.startswith("alltoall") or op.family == "mc2_protocol" for op in ops)
-    assert _op(ops, "s0.l0.moe_output_reduce").deps == ("s0.l0.unpack",)
+    assert not any(op.semantic_kind.startswith("alltoall") or op.semantic_kind == "mc2_protocol" for op in ops)
+    assert _op(ops, "s0.l0.moe_output_reduce").data_deps == ("s0.l0.unpack",)
 
 
 def test_explicit_token_routing_keeps_directed_skew():

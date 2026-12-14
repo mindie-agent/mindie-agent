@@ -17,7 +17,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.catalog.ops import _vector_logical
 from mindie_agent.sim.catalog.paired_sfa import paired_sfa_group_descriptors
 from mindie_agent.sim.catalog.parameter_obligations import native_layer_id
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, resolve_abi_registry
@@ -40,13 +40,13 @@ from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
 from mindie_agent.sim.prediction.frontend.features import FeatureConfig
 from mindie_agent.sim.prediction.frontend.mla_cache_builders import _paired_mla_cache_layouts
 from mindie_agent.sim.prediction.frontend.moe_caller_plan import configure_moe_caller
-from mindie_agent.sim.prediction.fusion_regions import resolve_subgraph_groups
+from mindie_agent.sim.prediction.fusion_regions import resolve_subgraph_groups_logical
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout
 from mindie_agent.sim.stacks.vllm_ascend.adapter import VllmAscendStackAdapter
 from mindie_agent.sim.stacks.vllm_ascend.speculative import attach_default_speculative_companion
@@ -93,12 +93,12 @@ def _compile_subset(spine, invocation, ops):
     environment = invocation.environment
     bound = invocation.base.case
     graph = invocation.logical_graph
-    entry = RankOps(0, tuple(ops))
+    items = tuple(ops)
     return tuple(_compile_rank(
-        entry, graph.nodes_by_rank[0][1], environment.hardware, environment.stack_policy,
+        0, graph.nodes_by_rank[0][1], environment.hardware, environment.stack_policy,
         environment.abi_snapshot, DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry), graph,
         Topology(bound.machine, bound.runtime.parallel), Slot.of(environment.feature_plan), bound,
-        invocation.graphs.request_views[0], prepared=_rank_inputs(entry), prepared_replica=0,
+        invocation.logical_graphs.request_views[0], prepared=_rank_inputs(0, items), prepared_replica=0,
     ))
 
 
@@ -141,13 +141,13 @@ def test_swa_draft_dcp4_separate_admission_and_native_fia():
         feature_plan = environment.feature_plan
         assert not feature_plan.speculative.recover_ssm_enabled
         assert not any(feature.feature_id == "kda_recoverssm_shipping" for feature in feature_plan.rejected_features)
-        ops = spine.expand_source_calls(invocation.graphs[0], invocation.base.case.runtime.kernels)
+        ops = spine.expand_source_calls_logical(invocation.logical_graphs[0])
         kernels = _compile_subset(spine, invocation, (op for op in ops if op.op_id.startswith("draft0.")))
         calls = [kernel for kernel in kernels if kernel.spec.kind == "attention"]
         assert len(calls) == draft.layers
         assert all(call.abi_binding.device_kernel_expansion == ("FusedInferAttentionScore",) for call in calls)
         assert all(call.spec.window_size == _WINDOW for call in calls)
-        contracts.append(tuple((call.spec.sequences, call.declared_work) for call in calls))
+        contracts.append(tuple((call.spec.sequences, call.spec) for call in calls))
     assert contracts[0] == contracts[1] == contracts[2]
     replay = CanonicalOriginSpine(replace(case, runtime=replace(case.runtime, recover_ssm=True)))
     with pytest.raises(ModelingError, match="kda_recoverssm_shipping:MX-10"):
@@ -158,7 +158,7 @@ def test_dcp2_c8_recurrent_scan_publishes_value_geometry():
     case = _draft_case(_SWA, layers=4, dcp=2, kv_cache_dtype="int8")
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(StepRequest("decode", context=4096, scope="model", admission_mode=_PROBE))
-    ops = spine.expand_source_calls(invocation.graphs[0], invocation.base.case.runtime.kernels)
+    ops = spine.expand_source_calls_logical(invocation.logical_graphs[0])
     first_scan = next(index for index, op in enumerate(ops) if op.op_id == "s0.l0.recurrent_scan0")
     kernels = _compile_subset(spine, invocation, ops[:first_scan + 1])
     scan, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "s0.l0.recurrent_scan0")
@@ -203,13 +203,19 @@ def test_kimi_mx_checkpoint_declares_probed_grouped_situ_contract(model):
     case = _case(model)
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(StepRequest("decode", context=4096, admission_mode=_PROBE))
-    groups = [(group, members) for group, members in resolve_subgraph_groups(invocation.graphs[0])
-              if group["role"] == "grouped_gate_up_situ_quant"]
-    assert groups and all(group["fusion_reason"] == "probed_abi_shipping:a5_csrc_grouped_matmul_situ_quant"
-                          for group, _ in groups)
+    groups = [
+        (group, members)
+        for group, _anchor, members in resolve_subgraph_groups_logical(invocation.logical_graph.nodes_by_rank[0][1])
+        if group.role.value_or("") == "grouped_gate_up_situ_quant"
+    ]
+    assert groups and all(
+        group.selection.present
+        and group.selection.value.reason == "probed_abi_shipping:a5_csrc_grouped_matmul_situ_quant"
+        for group, _ in groups
+    )
     for _, members in groups:
-        gate = next(member for member in members if member.family == "grouped_gemm")
-        situ = next(member.semantics.value for member in members if member.family == "situ")
+        gate = next(member for member in members if member.semantic_kind == "grouped_gemm")
+        situ = next(member.semantics.value for member in members if member.semantic_kind == "situ")
         assert isinstance(situ, VectorSemantics) and situ.situ.present
         assert (situ.situ.value.beta, situ.situ.value.linear_beta.value) == (4, 25)
         assert gate.quant.activation_group_size.value == 32
@@ -241,18 +247,18 @@ def test_kimi_tp8_split_kda_projections_bind_checkpoint_weights():
 
 
 def test_k31_a3_situ_physical_launch_order_and_precision():
-    from mindie_agent.sim.prediction.frontend.gated_activation import situ_eager_chain
+    from mindie_agent.sim.prediction.frontend.gated_activation import situ_eager_chain_logical
 
     case = compose_case("kimi-k3.1", "Ascend910_9382", options={
         "admission_mode": _PROBE, "layers": 4, "quant": "bf16", "tp": 4, "ep": 4,
     })
     spine = CanonicalOriginSpine(case)
     invocation = spine.resolve_invocation(StepRequest("decode", context=4096, admission_mode=_PROBE))
-    packed = vector_op(
-        op_id="packed_situ", deps=(), stage=0, layer=0, requests=(), shape=Slot.of((2, 33792)),
-        elements=67584, ops_per_element=0, dtype="bf16", family="view", phase="decode", recipe="packed",
+    packed = _vector_logical(
+        op_id="packed_situ", deps=(), stage=0, layer=0, requests=(), shape=(2, 33792),
+        dtype="bf16", family="view", phase="decode",
     )
-    ops = situ_eager_chain(
+    ops = situ_eager_chain_logical(
         plan=case.model.layer_plans[0], op_id="situ", deps=(packed.op_id,), rows=2, width=16896,
         dtype="bf16", stage=0, requests=(), phase="decode",
     )

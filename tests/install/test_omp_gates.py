@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,7 @@ def test_omp_gate_g2_mcp_json_timeout_and_enterprise_tls_utf8() -> None:
     assert env["GCM_INTERACTIVE"] == "never"
 
     env_vars = set(srv["envVars"])
+    assert "MINDIE_TASK_TARGET" in env_vars and "MINDIE_TASK_TARGET" not in env
     for key in (
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -172,6 +174,23 @@ def test_omp_gate_g2_mcp_json_timeout_and_enterprise_tls_utf8() -> None:
         "UV_NATIVE_TLS",
     ):
         assert key in env_vars, f"OMP .mcp.json missing enterprise passthrough var {key}"
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("platform_kind", [PlatformKind.LINUX, PlatformKind.WIN32, PlatformKind.WSL2])
+def test_codex_target_selected_at_launch_after_install(platform_kind: PlatformKind) -> None:
+    path = GENERATED_ROOT / "codex/plugins/mindie-agent/.mcp.json"
+    entry = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["mindie_agent"]
+    empty = hosts._render_codex_mcp_toml_block(entry, platform_kind=platform_kind, environ={})
+    bound = hosts._render_codex_mcp_toml_block(
+        entry, platform_kind=platform_kind, environ={"MINDIE_TASK_TARGET": "worker.example/job"}
+    )
+    assert empty == bound
+    server = tomllib.loads(empty)["mcp_servers"]["mindie_agent"]
+    assert "MINDIE_TASK_TARGET" in server["env_vars"]
+    assert "MINDIE_TASK_TARGET" not in server.get("env", {})
+    assert "worker.example/job" not in empty
+    assert "SSH_AUTH_SOCK" not in server["env_vars"]
 
 
 @pytest.mark.tier0
@@ -412,8 +431,9 @@ def test_zero_hook_7_hosts_codex_1_hook_skill_purity_and_zero_drift(tmp_path: Pa
             codex_mcp = json.loads((host_dir / "plugins/mindie-agent/.mcp.json").read_text(encoding="utf-8"))
             srv = codex_mcp["mcpServers"]["mindie_agent"]
             assert srv["timeout"] == 660
-            assert len(srv["env_vars"]) == 52
-            assert len(set(srv["env_vars"])) == 52
+            assert len(srv["env_vars"]) == 53
+            assert len(set(srv["env_vars"])) == 53
+            assert "MINDIE_TASK_TARGET" in srv["env_vars"]
             openai_cfg = yaml.safe_load(
                 (host_dir / "plugins/mindie-agent/skills/mindie-agent/agents/openai.yaml").read_text(
                     encoding="utf-8"

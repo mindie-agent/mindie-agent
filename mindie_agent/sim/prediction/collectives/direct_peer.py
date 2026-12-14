@@ -38,15 +38,18 @@ from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionField
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
 
-from ..communication import CommunicationWork, RoutedHop, RoutedMessage
+from ..communication import CommunicationWork, RoutedMessage
 from ..engine import Allocation
 from .peer_traffic import PeerTraffic
 from .ring_pairwise import (
     CollectivePlanOptions,
     PairwiseGroup,
+    _accumulate_hop_resources,
+    _CollectiveOp,
     _joint_complete,
     _ready_by_rank,
     _RecipeValue,
+    _start_plan_groups,
 )
 from .ring_pairwise import (
     plan_options as collective_plan_options,
@@ -62,8 +65,6 @@ from .transport import (
 )
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.operators import OpSpec
-
     from ..engine import Engine, Event
     from ..runtime.stage import ProgramRuntime
 
@@ -102,7 +103,7 @@ def _plan_options_to_wire(raw: CollectivePlanOptions) -> dict[str, JsonValue]:
     return out
 
 
-def resolve_transport_options(recipe: _RecipeValue, op: OpSpec) -> TransportOptions:
+def resolve_transport_options(recipe: _RecipeValue, op: _CollectiveOp) -> TransportOptions:
     """Resolve the selected recipe's transport options once for all consumers."""
     raw = collective_plan_options(recipe, op)
     if "transport" in raw:
@@ -750,43 +751,10 @@ class DirectMeshPlan:
     def start_participants(
         self, engine: ProgramRuntime, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        _ready_by_rank(self.ranks, ready_by_rank)
-        events: dict[int, Event] = {}
-        for index, group in enumerate(self.groups):
-            part = group.start_participants(
-                engine, f"{name}:group{index}",
-                {rank: ready_by_rank[rank] for rank in group.ranks},
-                owner=owner)
-            overlap = set(events) & set(part)
-            if overlap:
-                raise ModelingError(
-                    "direct_mesh_collective_rank_accounted_twice:"
-                    + ",".join(map(str, sorted(overlap))))
-            events.update(part)
-        if set(events) != set(self.ranks):
-            raise ModelingError("direct_mesh_collective_group_completion_missing")
-        return events
+        return _start_plan_groups(self.groups, self.ranks, engine, name, ready_by_rank, owner=owner, error_prefix="direct_mesh_collective")
 
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         return _start_joint_ranks(self, engine, name, ready, owner)
-
-    @staticmethod
-    def _accumulate_hop_resources(
-        hop: RoutedHop, useful: dict[str, float], wire: dict[str, float],
-        transactions: dict[str, int | None], frames: dict[str, tuple[int, int] | None],
-    ) -> None:
-        for resource in hop.demand:
-            useful[resource] = useful.get(resource, 0.0) + hop.useful_bytes
-            wire[resource] = wire.get(resource, 0.0) + hop.wire_bytes
-            previous_tx = transactions.get(resource, 0)
-            if hop.transactions is None or previous_tx is None:
-                transactions[resource] = None
-            else:
-                transactions[resource] = previous_tx + hop.transactions
-            if resource not in frames:
-                frames[resource] = hop.transaction_frame
-            elif frames[resource] != hop.transaction_frame:
-                frames[resource] = None
 
     def accounting(self) -> CommunicationWork:
         """Physical wire of the selected phases, with no aggregate setup term."""
@@ -807,9 +775,7 @@ class DirectMeshPlan:
                     for hop in route.hops:
                         routed_useful += hop.useful_bytes
                         physical_wire += hop.wire_bytes
-                        self._accumulate_hop_resources(
-                            hop, useful, wire, transactions, frames
-                        )
+                        _accumulate_hop_resources(hop, useful, wire, transactions, frames)
                         path_latency += hop.latency_ms
                     max_path_latency = max(max_path_latency, path_latency)
         uniform_frames = {

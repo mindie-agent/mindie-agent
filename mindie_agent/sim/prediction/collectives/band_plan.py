@@ -37,13 +37,12 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeVar
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec, api_bytes_from_link_volume
-from mindie_agent.sim.schema.operators import OpSpec, Work
+from mindie_agent.sim.schema.operators import Work
 from mindie_agent.sim.schema.parallel import ReshardAction
 
 from ..communication import CommunicationWork
@@ -58,13 +57,22 @@ from .protocol import (
     _CollectiveTopology,
     _EvaluatedReceipt,
     _json_safe_rail,
+    _merge_source_die,
+    _merge_source_transfer,
+    _ResourceKey,
     _ResourceRow,
     _unique,
     lower_collective,
     publish_evaluated_transport_receipt,
     submit_lowered_collective,
 )
-from .ring_pairwise import _joint_complete, _ready_by_rank
+from .ring_pairwise import (
+    _canonical_collective_family,
+    _collective_declared_hbm_bytes,
+    _CollectiveOp,
+    _joint_complete,
+    _start_plan_groups,
+)
 from .transport import CollectiveTopologySpec, TopologySource
 
 if TYPE_CHECKING:
@@ -87,7 +95,7 @@ _ObligationKey = TypeVar("_ObligationKey")
 
 class _LocalWorkContext(Protocol):
     @property
-    def op(self) -> OpSpec | None: ...
+    def op(self) -> _CollectiveOp | None: ...
 
     @property
     def resource_names(self) -> Mapping[str, str]: ...
@@ -114,18 +122,55 @@ TWO_PHASES = 2
 _POST_NETWORK_STAGE_NAMES = frozenset({
     "reduce_scatter", "all_gather", "peer_exchange", "unpack_store",
 })
-_BAND_FAMILY_ALIASES = MappingProxyType({
-    "all_reduce": "allreduce",
-    "hcclallreduce": "allreduce",
-    "all_gather": "allgather",
-    "hcclallgather": "allgather",
-    "reducescatter": "reduce_scatter",
-    "hcclreducescatter": "reduce_scatter",
-    "all_to_all": "alltoall",
-    "hcclalltoall": "alltoall",
-    "all_to_all_v": "alltoallv",
-    "hcclalltoallv": "alltoallv",
-})
+
+
+def _filter_stage_chain(
+    stages: Sequence[Stage],
+    out: list[Stage],
+    link_names: frozenset[str],
+    *,
+    valid: set[str],
+    inherited: dict[str, tuple[str, ...]],
+    root_deps: tuple[str, ...] = (),
+    exclude_band_plan: bool = False,
+) -> tuple[str, ...]:
+    consumed: set[str] = set()
+    added: list[str] = []
+    for stg in stages:
+        internal = _remap_stage_after(stg.after, inherited, valid)
+        eff_after = internal if internal else root_deps
+        kept = _strip_stage_links(stg, eff_after, link_names, exclude_band_plan=exclude_band_plan)
+        if kept is None:
+            inherited[stg.name] = eff_after
+            continue
+        out.append(kept)
+        valid.add(kept.name)
+        consumed.update(eff_after)
+        added.append(kept.name)
+    terminals = tuple(name for name in added if name not in consumed)
+    return terminals if terminals else root_deps
+
+
+def _append_unpack_stages(
+    unpack_stages: Sequence[Stage],
+    out: list[Stage],
+    link_names: frozenset[str],
+    *,
+    valid: set[str],
+    inherited: dict[str, tuple[str, ...]],
+    hbm_roots: tuple[str, ...],
+    exclude_band_plan: bool = False,
+) -> None:
+    valid.update(hbm_roots)
+    for stg in unpack_stages:
+        internal = _remap_stage_after(stg.after, inherited, valid)
+        eff_after = _unique((*hbm_roots, *internal))
+        kept = _strip_stage_links(stg, eff_after, link_names, exclude_band_plan=exclude_band_plan)
+        if kept is None:
+            inherited[stg.name] = eff_after
+            continue
+        out.append(kept)
+        valid.add(kept.name)
 
 
 def _unwrap_collective_stages(stages_in: tuple[Stage, ...]) -> tuple[Stage, ...]:
@@ -275,6 +320,25 @@ def _integer_peer_row(raw_row: Sequence[float], row_idx: int) -> tuple[int, ...]
     return tuple(result)
 
 
+def _merge_resource_row(
+    target: dict[_ResourceKey, _ResourceRow],
+    key: _ResourceKey,
+    item: Mapping[str, float | int | str],
+    *,
+    extra: Mapping[str, float | int | str] | None = None,
+) -> None:
+    cap = float(item["capacity_bytes_per_ms"])
+    svc_cap = float(item["service_capacity_bytes_per_ms"]) if "service_capacity_bytes_per_ms" in item else cap
+    svc_ms = float(item["service_ms"]) if ("service_ms" in item and item["service_ms"]) else 0.0
+    matched_ms = float(item["matched_service_ms"]) if ("matched_service_ms" in item and item["matched_service_ms"]) else svc_ms
+    _accumulate_resource_demand(
+        target, key, payload_bytes=float(item["payload_bytes"]), wire_bytes=float(item["wire_bytes"]),
+        frames=int(item["frames"]), capacity_bytes_per_ms=cap, service_capacity_bytes_per_ms=svc_cap,
+        scope=str(item["scope"]), rail=_json_safe_rail(item["rail"]), channel=str(item["channel"]),
+        kind=str(item["kind"]), service_ms=svc_ms, matched_service_ms=matched_ms, extra=extra,
+    )
+
+
 def _merge_demands(target: dict[_ObligationKey, float], values: Mapping[_ObligationKey, float]) -> None:
     for key, amount in values.items():
         target[key] = target.get(key, 0.0) + amount
@@ -360,6 +424,45 @@ class BandCollectivePlan(_BandCollectivePlanFields):
         )
         if sources is not None and set(self.ranks) <= sources:
             sources = None
+        # A single physical group already owns canonical per-source demand
+        # rows. Re-summing all P(P-1) pairs and sorting the same keys again
+        # changes neither service capacity nor source attribution.
+        if len(self.groups) == 1:
+            group = self.groups[0]
+            obs = group.lowered.directed_obligations(source_ranks=sources)
+            return {
+                "collective": self.family,
+                "algorithm": obs["algorithm"],
+                "communicator_id": obs["communicator_id"],
+                "coset_id": obs["coset_id"],
+                "group_axis": self.group_axis or obs["group_axis"],
+                "group_size": self.resolved_group_size,
+                "groups": (group.ranks,),
+                "participants": self.ranks,
+                "ranks": self.ranks,
+                "source_ranks": obs["source_ranks"],
+                "scopes": obs["scopes"],
+                "rails": obs["rails"],
+                "pair_bytes": obs["pair_bytes"],
+                "pair_payload_bytes": obs["pair_payload_bytes"],
+                "port_bytes": obs["port_bytes"],
+                "port_payload_bytes": obs["port_payload_bytes"],
+                "die_bytes": obs["die_bytes"],
+                "die_payload_bytes": obs["die_payload_bytes"],
+                "die_rail_bytes": obs["die_rail_bytes"],
+                "die_rail_payload_bytes": obs["die_rail_payload_bytes"],
+                "switch_bytes": obs["switch_bytes"],
+                "switch_payload_bytes": obs["switch_payload_bytes"],
+                "resources": obs["resources"],
+                "source_resource_demands": obs["source_resource_demands"],
+                "source_transfer_totals": obs["source_transfer_totals"],
+                "source_die_totals": obs["source_die_totals"],
+                "max_resource_service_ms": obs["max_resource_service_ms"],
+                "max_matched_service_ms": obs["max_matched_service_ms"],
+                "total_payload_bytes": obs["total_payload_bytes"],
+                "total_wire_bytes": obs["total_wire_bytes"],
+                "self_copy_bytes_by_rank": obs["self_copy_bytes_by_rank"],
+            }
         pair_wire: dict[PairKey, float] = {}
         pair_payload: dict[PairKey, float] = {}
         port_wire: dict[PortKey, float] = {}
@@ -390,33 +493,15 @@ class BandCollectivePlan(_BandCollectivePlanFields):
             total_payload += float(obs["total_payload_bytes"])
             total_wire += float(obs["total_wire_bytes"])
             for st in obs.get("source_transfer_totals") or ():
-                src_rk = int(st["source_rank"])
-                row = source_transfers.get(src_rk)
-                if row is None:
-                    source_transfers[src_rk] = {
-                        "source_rank": src_rk,
-                        "payload_bytes": float(st["payload_bytes"]),
-                        "wire_bytes": float(st["wire_bytes"]),
-                        "transfers": int(st.get("transfers", 1) or 0),
-                    }
-                else:
-                    row["payload_bytes"] = float(row["payload_bytes"]) + float(st["payload_bytes"])
-                    row["wire_bytes"] = float(row["wire_bytes"]) + float(st["wire_bytes"])
-                    row["transfers"] = int(row["transfers"]) + int(st.get("transfers", 1) or 0)
+                _merge_source_transfer(
+                    source_transfers, int(st["source_rank"]), float(st["payload_bytes"]),
+                    float(st["wire_bytes"]), int(st["transfers"]) if ("transfers" in st and st["transfers"]) else 1,
+                )
             for sd in obs.get("source_die_totals") or ():
-                sd_key = (int(sd["source_rank"]), int(sd["rank"]), str(sd["direction"]))
-                sd_row = source_dies.get(sd_key)
-                if sd_row is None:
-                    source_dies[sd_key] = {
-                        "source_rank": sd_key[0],
-                        "rank": sd_key[1],
-                        "direction": sd_key[2],
-                        "wire_bytes": float(sd["wire_bytes"]),
-                        "payload_bytes": float(sd["payload_bytes"]),
-                    }
-                else:
-                    sd_row["wire_bytes"] = float(sd_row["wire_bytes"]) + float(sd["wire_bytes"])
-                    sd_row["payload_bytes"] = float(sd_row["payload_bytes"]) + float(sd["payload_bytes"])
+                _merge_source_die(
+                    source_dies, int(sd["source_rank"]), int(sd["rank"]), str(sd["direction"]),
+                    float(sd["wire_bytes"]), float(sd["payload_bytes"]),
+                )
             for scope in obs["scopes"]:
                 if scope not in scopes_seen:
                     scopes_seen.append(scope)
@@ -435,48 +520,10 @@ class BandCollectivePlan(_BandCollectivePlanFields):
             _merge_demands(switch_payload, obs["switch_payload_bytes"])
             _merge_demands(self_copies, obs["self_copy_bytes_by_rank"])
             for res_name, item in obs["resources"].items():
-                _accumulate_resource_demand(
-                    resources,
-                    res_name,
-                    payload_bytes=float(item["payload_bytes"]),
-                    wire_bytes=float(item["wire_bytes"]),
-                    frames=int(item["frames"]),
-                    capacity_bytes_per_ms=float(item["capacity_bytes_per_ms"]),
-                    service_capacity_bytes_per_ms=float(
-                        item.get("service_capacity_bytes_per_ms", item["capacity_bytes_per_ms"])
-                    ),
-                    scope=str(item["scope"]),
-                    rail=_json_safe_rail(item["rail"]),
-                    channel=str(item["channel"]),
-                    kind=str(item["kind"]),
-                    service_ms=float(item.get("service_ms", 0.0) or 0.0),
-                    matched_service_ms=float(
-                        item.get("matched_service_ms", item.get("service_ms", 0.0)) or 0.0
-                    ),
-                )
+                _merge_resource_row(resources, res_name, item)
             for entry in obs.get("source_resource_demands") or ():
-                src_rk = int(entry["source_rank"])
-                res_name = str(entry["resource"])
-                _accumulate_resource_demand(
-                    src_resources,
-                    (src_rk, res_name),
-                    payload_bytes=float(entry["payload_bytes"]),
-                    wire_bytes=float(entry["wire_bytes"]),
-                    frames=int(entry["frames"]),
-                    capacity_bytes_per_ms=float(entry["capacity_bytes_per_ms"]),
-                    service_capacity_bytes_per_ms=float(
-                        entry.get("service_capacity_bytes_per_ms", entry["capacity_bytes_per_ms"])
-                    ),
-                    scope=str(entry["scope"]),
-                    rail=_json_safe_rail(entry["rail"]),
-                    channel=str(entry["channel"]),
-                    kind=str(entry["kind"]),
-                    service_ms=float(entry.get("service_ms", 0.0) or 0.0),
-                    matched_service_ms=float(
-                        entry.get("matched_service_ms", entry.get("service_ms", 0.0)) or 0.0
-                    ),
-                    extra={"source_rank": src_rk, "resource": res_name},
-                )
+                src_rk, res_name = int(entry["source_rank"]), str(entry["resource"])
+                _merge_resource_row(src_resources, (src_rk, res_name), entry, extra={"source_rank": src_rk, "resource": res_name})
 
         max_svc = max((float(item["service_ms"]) for item in resources.values()), default=0.0)
         max_matched_svc = max(
@@ -564,25 +611,7 @@ class BandCollectivePlan(_BandCollectivePlanFields):
     def start_participants(
         self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        _ready_by_rank(self.ranks, ready_by_rank)
-        events: dict[int, Event] = {}
-        for index, group in enumerate(self.groups):
-            part = group.start_participants(
-                engine,
-                f"{name}:group{index}",
-                {rank: ready_by_rank[rank] for rank in group.ranks},
-                owner=owner,
-            )
-            overlap = set(events) & set(part)
-            if overlap:
-                raise ModelingError(
-                    "band_collective_rank_accounted_twice:"
-                    + ",".join(map(str, sorted(overlap)))
-                )
-            events.update(part)
-        if set(events) != set(self.ranks):
-            raise ModelingError("band_collective_group_completion_missing")
-        return events
+        return _start_plan_groups(self.groups, self.ranks, engine, name, ready_by_rank, owner=owner, error_prefix="band_collective")
 
     def validate_path_model(self, path_model: str) -> None:
         if path_model not in {"direct", "store_forward"}:
@@ -810,7 +839,7 @@ class BandCollectivePlan(_BandCollectivePlanFields):
             (float(g.lowered.local_hbm_bytes_per_rank) for g in self.groups),
             default=0.0,
         )
-        op_hbm = context.op.hbm_bytes if context.op is not None else 0.0
+        op_hbm = _collective_declared_hbm_bytes(context.op) if context.op is not None else 0.0
         if local_hbm > 0.0 and op_hbm <= 0.0 and "hbm" in context.resource_names:
             hbm_stage_name = "band_collective:local_hbm"
             out.append(Stage(
@@ -857,82 +886,29 @@ class BandCollectivePlan(_BandCollectivePlanFields):
         out: list[Stage] = []
         valid: set[str] = set()
         inherited: dict[str, tuple[str, ...]] = {}
-        consumed_by_downstream: set[str] = set()
-        for stg in pre_stages:
-            eff_after = _remap_stage_after(stg.after, inherited, valid)
-            kept = _strip_stage_links(stg, eff_after, link_names)
-            if kept is None:
-                inherited[stg.name] = eff_after
-                continue
-            out.append(kept)
-            valid.add(kept.name)
-            consumed_by_downstream.update(eff_after)
-
-        pre_terminals = tuple(s.name for s in out if s.name not in consumed_by_downstream)
+        pre_terminals = _filter_stage_chain(pre_stages, out, link_names, valid=valid, inherited=inherited)
         reserved = valid | {s.name for s in post_stages}
         if self._can_interleave_two_phase_ar(mid_stages, link_names):
-            rs_net = "band_collective:rs_net"
-            ag_net = "band_collective:ag_net"
+            rs_net, ag_net = "band_collective:rs_net", "band_collective:ag_net"
             rs_idx = next(i for i, s in enumerate(mid_stages) if s.name == "reduce_scatter")
-            out.append(Stage(
-                rs_net, after=pre_terminals, program=Slot.of(_phase_slice_plan(self, 0)), keep_empty=True,
-            ))
-            rs_valid: set[str] = {rs_net}
-            rs_inherited: dict[str, tuple[str, ...]] = {}
-            rs_consumed: set[str] = set()
-            rs_added: list[str] = []
-            for stg in mid_stages[:rs_idx + 1]:
-                internal = _remap_stage_after(stg.after, rs_inherited, rs_valid)
-                eff_after = internal or (rs_net,)
-                kept = _strip_stage_links(stg, eff_after, link_names)
-                if kept is None:
-                    rs_inherited[stg.name] = eff_after
-                    continue
-                out.append(kept)
-                rs_valid.add(kept.name)
-                rs_consumed.update(eff_after)
-                rs_added.append(kept.name)
-            rs_terminals = tuple(name for name in rs_added if name not in rs_consumed) or (rs_net,)
-            out.append(Stage(
-                ag_net, after=rs_terminals, program=Slot.of(_phase_slice_plan(self, 1)), keep_empty=True,
-            ))
-            net_root = ag_net
-            remaining_mid = mid_stages[rs_idx + 1:]
+            out.append(Stage(rs_net, after=pre_terminals, program=Slot.of(_phase_slice_plan(self, 0)), keep_empty=True))
+            rs_terminals = _filter_stage_chain(
+                mid_stages[:rs_idx + 1], out, link_names, valid={rs_net}, inherited={}, root_deps=(rs_net,),
+            )
+            out.append(Stage(ag_net, after=rs_terminals, program=Slot.of(_phase_slice_plan(self, 1)), keep_empty=True))
+            net_root, remaining_mid = ag_net, mid_stages[rs_idx + 1:]
         else:
             plan_name = "band_collective" if "band_collective" not in reserved else "band_collective:plan"
             out.append(Stage(plan_name, after=pre_terminals, program=Slot.of(self), keep_empty=True))
-            net_root = plan_name
-            remaining_mid = mid_stages
+            net_root, remaining_mid = plan_name, mid_stages
 
         post_valid: set[str] = {net_root}
         post_inherited: dict[str, tuple[str, ...]] = {}
-        post_consumed: set[str] = set()
-        mid_added: list[str] = []
-        for stg in remaining_mid:
-            internal = _remap_stage_after(stg.after, post_inherited, post_valid)
-            eff_after = internal or (net_root,)
-            kept = _strip_stage_links(stg, eff_after, link_names)
-            if kept is None:
-                post_inherited[stg.name] = eff_after
-                continue
-            out.append(kept)
-            post_valid.add(kept.name)
-            post_consumed.update(eff_after)
-            mid_added.append(kept.name)
-
-        mid_terminals = tuple(name for name in mid_added if name not in post_consumed) or (net_root,)
+        mid_terminals = _filter_stage_chain(
+            remaining_mid, out, link_names, valid=post_valid, inherited=post_inherited, root_deps=(net_root,),
+        )
         hbm_roots = self._append_local_hbm(context, out, mid_terminals)
-        post_valid.update(hbm_roots)
-        for stg in unpack_stages:
-            internal = _remap_stage_after(stg.after, post_inherited, post_valid)
-            eff_after = _unique((*hbm_roots, *internal))
-            kept = _strip_stage_links(stg, eff_after, link_names)
-            if kept is None:
-                post_inherited[stg.name] = eff_after
-                continue
-            out.append(kept)
-            post_valid.add(kept.name)
-
+        _append_unpack_stages(unpack_stages, out, link_names, valid=post_valid, inherited=post_inherited, hbm_roots=hbm_roots)
         return KernelProgram(tuple(out), minimum_ms=context.minimum_ms)
 
     def split_local_programs(
@@ -952,47 +928,20 @@ class BandCollectivePlan(_BandCollectivePlanFields):
         mid_stages = [s for s in post_stages if s.name != "unpack_store"]
         unpack_stages = [s for s in post_stages if s.name == "unpack_store"]
 
-        pre_out = []
-        pre_valid: set[str] = set()
-        pre_inherited: dict[str, tuple[str, ...]] = {}
-        for stg in pre_stages:
-            eff_after = _remap_stage_after(stg.after, pre_inherited, pre_valid)
-            kept = _strip_stage_links(stg, eff_after, link_names, exclude_band_plan=True)
-            if kept is None:
-                pre_inherited[stg.name] = eff_after
-                continue
-            pre_out.append(kept)
-            pre_valid.add(kept.name)
+        pre_out: list[Stage] = []
+        _filter_stage_chain(pre_stages, pre_out, link_names, valid=set(), inherited={}, exclude_band_plan=True)
 
-        post_out = []
+        post_out: list[Stage] = []
         post_valid: set[str] = set()
         post_inherited: dict[str, tuple[str, ...]] = {}
-        post_consumed: set[str] = set()
-        mid_added: list[str] = []
-        for stg in mid_stages:
-            eff_after = _remap_stage_after(stg.after, post_inherited, post_valid)
-            kept = _strip_stage_links(stg, eff_after, link_names, exclude_band_plan=True)
-            if kept is None:
-                post_inherited[stg.name] = eff_after
-                continue
-            post_out.append(kept)
-            post_valid.add(kept.name)
-            post_consumed.update(eff_after)
-            mid_added.append(kept.name)
-
-        mid_terminals = tuple(name for name in mid_added if name not in post_consumed)
+        mid_terminals = _filter_stage_chain(
+            mid_stages, post_out, link_names, valid=post_valid, inherited=post_inherited, exclude_band_plan=True,
+        )
         hbm_roots = self._append_local_hbm(context, post_out, mid_terminals)
-        post_valid.update(hbm_roots)
-        for stg in unpack_stages:
-            internal = _remap_stage_after(stg.after, post_inherited, post_valid)
-            eff_after = _unique((*hbm_roots, *internal))
-            kept = _strip_stage_links(stg, eff_after, link_names, exclude_band_plan=True)
-            if kept is None:
-                post_inherited[stg.name] = eff_after
-                continue
-            post_out.append(kept)
-            post_valid.add(kept.name)
-
+        _append_unpack_stages(
+            unpack_stages, post_out, link_names, valid=post_valid, inherited=post_inherited,
+            hbm_roots=hbm_roots, exclude_band_plan=True,
+        )
         pre_prog = KernelProgram(tuple(pre_out), minimum_ms=0.0) if pre_out else None
         post_prog = KernelProgram(tuple(post_out), minimum_ms=0.0) if post_out else None
         return pre_prog, post_prog
@@ -1017,8 +966,7 @@ def build_band_collective_plan(
     local_copy_by_rank: Slot[tuple[int, ...]] = EMPTY_SLOT,
 ) -> BandCollectivePlan:
     """Lower all groups in a cohort through ``lower_collective`` into one plan."""
-    raw_family = family.strip().lower()
-    norm_family = _BAND_FAMILY_ALIASES.get(raw_family, raw_family)
+    norm_family = _canonical_collective_family(family)
     resolved_algo = collective_algorithm.strip() if collective_algorithm else None
     if local_copy_bytes.present:
         local = local_copy_bytes.value
@@ -1031,29 +979,16 @@ def build_band_collective_plan(
     groups: list[BandCollectiveGroup] = []
     for idx, ranks in enumerate(unique_groups):
         n_ranks = len(ranks)
-        group_peer = peer
-        if norm_family == "alltoallv" or group_peer is not None:
-            if group_peer is None:
+        matrix: tuple[tuple[int, ...], ...] | None = None
+        if norm_family == "alltoallv" or peer is not None:
+            if peer is None:
                 raise ModelingError("pairwise_collective_alltoallv_requires_explicit_peer_matrix")
-            if group_peer.direction == "transpose":
-                fwd_peer = group_peer.transposed()
-                fwd_matrix = tuple(
-                    _integer_peer_row(
-                        tuple(fwd_peer.payload(r, c) for c in range(n_ranks)), r
-                    )
-                    for r in range(n_ranks)
-                )
-                matrix = tuple(
-                    tuple(fwd_matrix[c][r] for c in range(n_ranks))
-                    for r in range(n_ranks)
-                )
+            if peer.direction == "transpose":
+                fwd = peer.transposed()
+                fwd_matrix = tuple(_integer_peer_row(tuple(fwd.payload(r, c) for c in range(n_ranks)), r) for r in range(n_ranks))
+                matrix = tuple(tuple(fwd_matrix[c][r] for c in range(n_ranks)) for r in range(n_ranks))
             else:
-                matrix = tuple(
-                    _integer_peer_row(
-                        tuple(group_peer.payload(r, c) for c in range(n_ranks)), r
-                    )
-                    for r in range(n_ranks)
-                )
+                matrix = tuple(_integer_peer_row(tuple(peer.payload(r, c) for c in range(n_ranks)), r) for r in range(n_ranks))
             local_diag = (
                 local_copy_by_rank.value if local_copy_by_rank.present
                 else (local_copy,) * n_ranks if local_copy is not None else None
@@ -1064,29 +999,9 @@ def build_band_collective_plan(
                 if any(type(amount) is not int or amount < 0 for amount in local_diag):
                     raise ModelingError("alltoallv_local_copy_bytes_invalid")
                 matrix = tuple(
-                    tuple(
-                        local_diag[r] if r == c else matrix[r][c]
-                        for c in range(n_ranks)
-                    )
+                    tuple(local_diag[r] if r == c else matrix[r][c] for c in range(n_ranks))
                     for r in range(n_ranks)
                 )
-            send_splits = tuple(sum(row) for row in matrix)
-            recv_splits = tuple(
-                sum(matrix[r][c] for r in range(n_ranks))
-                for c in range(n_ranks)
-            )
-            api_bytes = float(max(send_splits)) if send_splits else 0.0
-            lowered = lower_collective(
-                "alltoallv", ranks, topology, api_bytes,
-                stack=stack, expansion_mode=expansion_mode,
-                peer_matrix=matrix, send_splits=send_splits, recv_splits=recv_splits,
-                communicator_id=communicator_id,
-                coset_id=f"g{idx}",
-                dtype=dtype,
-                group_axis=group_axis,
-                rail_id=rail_id,
-                collective_algorithm=resolved_algo,
-            )
         else:
             volumes = {rank: volume_by_rank[rank] for rank in ranks}
             if len(set(volumes.values())) > 1:
@@ -1094,44 +1009,29 @@ def build_band_collective_plan(
                     raise ModelingError("ring_collective_requires_equal_per_rank_volume")
                 matrix = tuple(
                     _integer_peer_row(
-                        tuple(
-                            0.0 if r_i == c_i else volumes[ranks[r_i]] / float(n_ranks - 1)
-                            for c_i in range(n_ranks)
-                        ),
+                        tuple(0.0 if r_i == c_i else volumes[ranks[r_i]] / float(n_ranks - 1) for c_i in range(n_ranks)),
                         r_i,
                     )
                     for r_i in range(n_ranks)
                 )
-                send_splits = tuple(sum(row) for row in matrix)
-                recv_splits = tuple(
-                    sum(matrix[r_i][c_i] for r_i in range(n_ranks))
-                    for c_i in range(n_ranks)
-                )
-                api_bytes = float(max(send_splits)) if send_splits else 0.0
-                lowered = lower_collective(
-                    "alltoallv", ranks, topology, api_bytes,
-                    stack=stack, expansion_mode=expansion_mode,
-                    peer_matrix=matrix, send_splits=send_splits, recv_splits=recv_splits,
-                    communicator_id=communicator_id,
-                    coset_id=f"g{idx}",
-                    dtype=dtype,
-                    group_axis=group_axis,
-                    rail_id=rail_id,
-                    collective_algorithm=resolved_algo,
-                )
-            else:
-                vol = next(iter(volumes.values()), 0.0)
-                api_bytes = api_bytes_from_link_volume(norm_family, n_ranks, vol, api_override)
-                lowered = lower_collective(
-                    norm_family, ranks, topology, api_bytes,
-                    stack=stack, expansion_mode=expansion_mode,
-                    communicator_id=communicator_id,
-                    coset_id=f"g{idx}",
-                    dtype=dtype,
-                    group_axis=group_axis,
-                    rail_id=rail_id,
-                    collective_algorithm=resolved_algo,
-                )
+        if matrix is not None:
+            send_splits = tuple(sum(row) for row in matrix)
+            recv_splits = tuple(sum(matrix[r][c] for r in range(n_ranks)) for c in range(n_ranks))
+            api_bytes = float(max(send_splits)) if send_splits else 0.0
+            lowered = lower_collective(
+                "alltoallv", ranks, topology, api_bytes, stack=stack, expansion_mode=expansion_mode,
+                peer_matrix=matrix, send_splits=send_splits, recv_splits=recv_splits,
+                communicator_id=communicator_id, coset_id=f"g{idx}", dtype=dtype,
+                group_axis=group_axis, rail_id=rail_id, collective_algorithm=resolved_algo,
+            )
+        else:
+            vol = next((volume_by_rank[rank] for rank in ranks), 0.0)
+            api_bytes = api_bytes_from_link_volume(norm_family, n_ranks, vol, api_override)
+            lowered = lower_collective(
+                norm_family, ranks, topology, api_bytes, stack=stack, expansion_mode=expansion_mode,
+                communicator_id=communicator_id, coset_id=f"g{idx}", dtype=dtype,
+                group_axis=group_axis, rail_id=rail_id, collective_algorithm=resolved_algo,
+            )
         groups.append(BandCollectiveGroup(ranks=ranks, lowered=lowered))
     return BandCollectivePlan(
         family=norm_family,

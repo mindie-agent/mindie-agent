@@ -101,10 +101,18 @@ def _physical_expected_plan(
         if realized != requested:
             raise ValueError("ragged_row_physical_request_mismatch")
         # Bind the extent at the backbone entry, before later sharding or draft launches change it.
-        launch_rows = next((
-            op.inputs[0].physical_shape[0] for op in rank_ops
-            if op.family in {"embedding", "rmsnorm", "add_rmsnorm"} and op.inputs and op.inputs[0].physical_shape
-        ), None)
+        entry_op = next((op for op in rank_ops if op.family in {"embedding", "rmsnorm", "add_rmsnorm"}), None)
+        launch_rows: int | None = None
+        if entry_op is not None:
+            if entry_op.family == "embedding":
+                if len(entry_op.input_ports) == len(entry_op.inputs):
+                    launch_rows = next((
+                        tensor.physical_shape[0]
+                        for port, tensor in zip(entry_op.input_ports, entry_op.inputs, strict=True)
+                        if port.port_name == "token_ids" and tensor.physical_shape
+                    ), None)
+            elif entry_op.inputs and entry_op.inputs[0].physical_shape:
+                launch_rows = entry_op.inputs[0].physical_shape[0]
         if launch_rows != len(geometry.valid_mask):
             raise ValueError("ragged_row_physical_padding_mismatch")
     return replace(expected, ragged_row_geometry=geometry, kernels=tuple(
@@ -809,7 +817,12 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                     if padded_decode_batch is not None else case.runtime.decode_cudagraph_capture_request_sizes,
                 )
                 if metadata.spec_method in {"dflash", "dflash2", "dspark"}:
-                    runtime = replace(runtime, metadata=(*runtime.metadata, ("draft_capture_bucket", queries)))
+                    runtime = replace(
+                        runtime,
+                        speculative_input=replace(
+                            runtime.speculative_input, draft_capture_bucket=Slot.of(queries),
+                        ),
+                    )
                 case = replace(case, runtime=runtime)
             elif capture_mode == "aclgraph_piecewise" and (geometry is not None or padded_decode_batch is not None):
                 case = replace(case, runtime=replace(case.runtime, piecewise_capture_keys=(queries,)))

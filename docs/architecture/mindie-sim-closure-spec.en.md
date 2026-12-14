@@ -98,11 +98,11 @@ Every `INV-*` primary key must stay synchronized across all four ends:
 
 ### INV-CERT-PUBLISHED-FIELD
 
-- **Inputs and Units**: Certified lower bound `l_star_lean_ns`, published `l_global_ns`, and warm L2-resident read bytes.
-- **Mathematical Rule**: Certificate verification succeeds iff the Farkas proof holds and `l_global_ns == l_star_lean_ns`; fully L2-resident warm reads contribute `0 B` to compulsory HBM cold-read lower bounds.
+The inputs are an integer resource certificate, a dependency path, the published `l_star_lean_ns` and warm L2 read bytes.
+The certificate must cover each legal resource choice. The published bound equals the maximum of the checked path and the certified resource bound. Reads fully served by L2 contribute zero compulsory HBM bytes.
 - **Lean Theorems**: `published_field_sound`.
-- **Production Owner and Test**: `mindie_agent.sim.rewrite.dual_cert:check_optimality_certificate` · `oracle_certificate_published_field` · `tests/sim/spec_oracle/test_closure_oracles.py::test_inv_cert_published_field`.
-- **Measured Baseline and Closure Wave**: Tampered `l_global_ns = 1000` (`l_star_lean_ns = 10`) passes verification, and a warm `1,024 B` L2 hit is billed as `1,024 B` compulsory HBM read; closes in `5C1`.
+- **Production Owner and Test**: `mindie_agent.sim.modeling.linear_program:check_bound_certificate` · `oracle_certificate_published_field` · `tests/sim/spec_oracle/test_closure_oracles.py::test_inv_cert_published_field`.
+The regression rejects a published value of 1,000 ns for a 10 ns proof and checks a fully resident 1,024-byte read.
 
 ### INV-ROOFLINE-UPPER-SUPPLY
 
@@ -268,7 +268,7 @@ Representative Lean theorems · `seam_embedding`, `physical_refinement`, `model_
 
 Convex fusion preserves reachable checkpoint values, ordered effects, and each live edge operand. A fold or alias binds the reaching definition for each output, including its port and version. Transaction elimination requires residence and lifetime evidence, and replacement spill work is billed.
 
-Verify a witnessed fold with eight bytes of retained writes and four bytes of spills. Omitting elimination evidence or changing the fold constant is rejected.
+The executable case keeps a versioned 16-byte intermediate in L2, retains an 8-byte write, charges a 4-byte spill and one DCCI, and rejects a stale producer version.
 
 Representative Lean theorems · `convex_dag`, `fusion_zero_budget_exact`, `fusion_trace_and_elimination`, `wrong_fold_literal_rejected`. [Lean module](../../formal/MindIESimSpec/Wave5C2Invariants.lean) · [Closure test `test_inv_fusion_equiv`](../../tests/sim/spec_oracle/test_closure_oracles.py)
 

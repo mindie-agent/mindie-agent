@@ -24,11 +24,11 @@ provenance:
   source_locator: cann/ops-transformer@4891cf6a210bf08a4a9bb26f7c1e2277ed43c860:attention/fused_infer_attention_score/docs/aclnnFusedInferAttentionScoreV3.md
   source_type: code
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 summary: Software contract and parameter constraints for `aclnnFusedInferAttentionScoreV3`
   (`FIA V3`) and `aclnnMlaPrologV2WeightNz` / `aclnnMlaPrologV3WeightNz` in `cann/ops-transformer` across
-  Prefill, Decode, PagedAttention, and MLA.
+  Prefill, Decode, PagedAttention, and MLA. Distinguish packed query ends from per-request paged KV lengths.
 tier: L2
 title: 'cann/ops-transformer Contract: aclnnFusedInferAttentionScoreV3 and aclnnMlaPrologV2WeightNz/V3WeightNz'
 triggers:
@@ -48,34 +48,31 @@ triggers:
   - tnd-layout
   - weight-nz
 ---
-## 1. `aclnnFusedInferAttentionScoreV3` (`FIA V3`) Execution Contract
+## 1. `aclnnFusedInferAttentionScoreV3` (FIA V3)
 
-`aclnnFusedInferAttentionScoreV3` is the unified two-phase CANN attention operator (`GetWorkspaceSize` + `Execute`) covering FlashAttention Prefill, PagedAttention Decode, MLA Absorbed Attention, and `INT8`/`FP8` KV Cache Quantization (`C8`):
-1. **Supported Input Layouts (`inputLayout`)**:
-   - Contiguous KV: `BSH`, `BSND`, `BNSD`, `TND` (variable-length packed sequences), `NTD`.
-   - Paged Attention (`blockTable != nullptr`): `PA_BSND`, `PA_BNSD`, `PA_BSH`, `TND`.
-2. **`actualSeqLengths` vs. `actualSeqLengthsKv` Invariant**:
-   - In `BSH`, `BSND`, `BNSD`: each entry is the **per-batch sequence length** $S_b$.
-   - In `TND`: each entry MUST be the **cumulative prefix sum** $\sum_{i=0}^b S_i$ (`int64` array), with the final element equal to $T_{\text{total}}$.
-3. **`sparseMode` Masking Semantics**:
-   - `sparseMode=0`: Default mask (uses `pseShift` / `attenMask` over `[preTokens, nextTokens]`).
-   - `sparseMode=2`: Left-Up aligned causal mask (`2048 x 2048` compressed lower-triangular boolean/uint8 mask).
-   - `sparseMode=3`: Right-Down aligned causal mask (required for **chunked prefill** and **MTP speculative verification** where $S_q < S_{kv}$ and the last query token aligns with the last key token).
-   - `sparseMode=4`: Band mask within `[preTokens, nextTokens]`.
-4. **MLA Absorbed Mode (`queryRope` & `keyRope`)**:
-   - Accepts separate `query` (`nope`, `D=512`) + `queryRope` (`D=64`) and `key` (`kv_c` cache, `D=512`) + `keyRope` (`k_pe` cache, `D=64`) tensors so $Q_{\text{nope}} K_{\text{nope}}^\top + Q_{\text{rope}} K_{\text{rope}}^\top$ is accumulated on-chip in L0C without concatenating 576-dim tensors in HBM.
+The pinned V3 support table lists Atlas A2 and A3. Check the installed operator revision and SoC before transferring layouts, masks or quantization settings. In particular, support for MLA Prolog on Ascend 950 does not imply support for this FIA entry point.
 
-## 2. `aclnnMlaPrologV2WeightNz` / `aclnnMlaPrologV3WeightNz` Fused Pre-Attention Contract
+### Sequence lengths
 
-`aclnnMlaPrologV2WeightNz` / `aclnnMlaPrologV3WeightNz` (and their corresponding `*GetWorkspaceSize` functions; upstream recommends `aclnnMlaPrologV3WeightNz` for new integrations) fuse the DeepSeek MLA pre-attention subgraph (`10+` small ops) into a single kernel:
-- **Fused Pipeline**:
-  1. Down-projects hidden state $x$ into $q_c = x W^{DQ}$ and $(kv_c, k_{\text{pe}}^{\text{raw}}) = x W^{DKV}$.
-  2. Applies `RMSNorm` (and optional dynamic quantization) to $q_c$ and $kv_c$.
-  3. Up-projects $q_c$ via $W^{UQ}$ and absorbs $W^{UK}$ into $q_{\text{nope}}$ (`[B, S, N, 512]`).
-  4. Applies RoPE (`cos`, `sin`) to $q_{\text{rope}}$ (`[B, S, N, 64]`) and $k_{\text{pe}}$ (`[B, S, 1, 64]`).
-  5. Writes $kv_c$ and $k_{\text{pe}}$ directly into Paged KV Cache slots (`slotMapping`).
-- **`WeightNz` Acceleration**: Pre-converting `W_dq`, `W_uq_uk`, and `W_dkv_kr` weights to `FRACTAL_NZ` layout (`torch_npu.npu_format_cast(..., 29)`) eliminates MTE1 format conversion overhead on AICore.
+Choose the representation for each input independently. A packed query can attend to a paged KV cache.
 
-## Verification Checklist
+| Storage | Length array | Meaning |
+| --- | --- | --- |
+| Packed TND query | `actualSeqLengths` | One cumulative end per request, ending at the total query token count |
+| Packed, non-paged TND key/value | `actualSeqLengthsKv` | Cumulative KV ends, ending at the total packed KV token count |
+| Paged key/value | `actualSeqLengthsKv` | Required valid KV length for each request, even with a TND query. Entries may decrease |
+| Padded BSH, BSND or BNSD | Corresponding length array | Valid lengths along the sequence axis of that input |
 
-- Always pass `sparseMode=3` with the shared `2048 x 2048` compressed causal mask during chunked prefill and MTP multi-token verification.
+For two requests with query lengths 2 and 1 and KV lengths 17 and 8, the TND query ends are `[2, 3]`. Use `[17, 8]` for paged KV and `[17, 25]` for packed KV. Check the `int64` arrays against their own buffers. Keep the paged `blockTable` two-dimensional with one row per request and enough columns for the longest KV sequence. Validate cache layout and block size against the selected kernel.
+
+### Mask and MLA checks
+
+- Select `sparseMode` from the supported combinations for the layout, head dimensions and sequence lengths. Mode 0 uses the default window, 1 a full mask, 2 upper-left causal alignment, 3 lower-right causal alignment and 4 a band.
+- When each query ends at the current KV tail, use lower-right alignment for a supported multi-token causal path. Modes 2, 3 and 4 require a compressed mask with trailing dimensions `2048 x 2048`. Check the single-token decode path separately. For example, the documented 512-wide MLA path with one query token uses mode 0 without a mask.
+- In the split MLA path with content width 512 and rotary width 64, check the content and rotary inputs separately (`query`, `key`, `queryRope`, `keyRope`). Verify the legal KV layout for the actual device and head grouping.
+
+## 2. `aclnnMlaPrologV2WeightNz` and `aclnnMlaPrologV3WeightNz`
+
+MLA Prolog prepares the content and rotary tensors ahead of attention. Check the low-rank projections, RMS normalization, rotary positions and the two cache destinations. V3 adds query and key scale corrections and options for quantization and normalized query output. Verify the selected precision path and the required weight formats before converting weights to `FRACTAL_NZ`.
+
+For paged writes, check the cache indices supplied to the selected interface. The V3 C API calls the parameter `cacheIndexOptional`. The torch API requires `cache_index` for its paged cache modes. Ensure that the subsequent attention read addresses the same cache rows.

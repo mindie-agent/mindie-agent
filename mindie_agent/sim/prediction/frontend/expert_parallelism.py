@@ -15,26 +15,29 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from functools import partial
 from itertools import groupby
 from typing import TYPE_CHECKING, SupportsFloat, SupportsIndex
 
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import CommunicatorId
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTraffic, PeerTrafficRow
 from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    lookup_or,
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
     from typing import NotRequired, Protocol, TypedDict
 
     from mindie_agent.sim.ir.leaf_linkage import TokenRouteWitness
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.case import Software
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.stack import StackValue
 
     class _Transport(Protocol):
@@ -240,14 +243,21 @@ def resolve_exchange_options(
             raise ModelingError("moe_transport_layer_scopes_require_declared_model_scopes")
         if layer_scope not in scopes:
             return {"eplb": 1.0, "ep_alltoall": False, "overlap": 0.0, "ranks_per_node": 0}
-    fields = {key: value for key, value in runtime.metadata} if runtime is not None else {}
-    eplb = (transport.eplb_peak_to_avg if transport is not None else
-            transport_config.get("eplb_peak_to_avg", transport_config.get("ep_ratio",
-                    fields.get("eplb_peak_to_avg", 1.0))))
-    overlap = transport_config.get("ep_overlap_ratio",
-                      fields.get("ep_overlap_ratio", _NO_EP_OVERLAP))
-    ranks = transport_config.get("ranks_per_node",
-                    fields.get("ep_ranks_per_node", 0))
+    sharding = runtime.sharding_overrides if runtime is not None else None
+    eplb_default: JsonValue | tuple[str, ...] = (
+        sharding.eplb_peak_to_avg.value
+        if sharding is not None and sharding.eplb_peak_to_avg.present else 1.0
+    )
+    overlap_default: JsonValue | tuple[str, ...] = (
+        sharding.ep_overlap_ratio.value
+        if sharding is not None and sharding.ep_overlap_ratio.present else _NO_EP_OVERLAP
+    )
+    eplb_raw: JsonValue | tuple[str, ...] = lookup_or(
+        transport_config, "eplb_peak_to_avg", lookup_or(transport_config, "ep_ratio", eplb_default),
+    )
+    eplb: JsonValue | tuple[str, ...] = transport.eplb_peak_to_avg if transport is not None else eplb_raw
+    overlap = lookup_or(transport_config, "ep_overlap_ratio", overlap_default)
+    ranks = lookup_or(transport_config, "ranks_per_node", sharding.ep_ranks_per_node if sharding is not None else 0)
     try:
         rank_value = ranks or 0
         if not isinstance(rank_value, (str, int, float)):
@@ -260,7 +270,7 @@ def resolve_exchange_options(
     ep = runtime.parallel.ep if runtime is not None else 0
     options: _ExchangeOptions = {
         "eplb": _validate_eplb(eplb),
-        "ep_alltoall": transport_config.get("mode") == "ep_alltoall" or bool(fields.get("enable_ep_alltoall", False)),
+        "ep_alltoall": transport_config.get("mode") == "ep_alltoall" or (sharding.enable_ep_alltoall if sharding is not None else False),
         "overlap": _validate_overlap(overlap),
         "ranks_per_node": ranks,
     }
@@ -355,16 +365,6 @@ def _matrix_traffic(matrix: _PeerMatrix, traffic: PeerTraffic = _EMPTY_PEER_TRAF
         rows=tuple(PeerTrafficRow(rank, row) for rank, row in enumerate(matrix)),
     )
 
-def _matrix_link_bytes(matrix: _PeerMatrix, *, peer_volume_basis: str, rank: int) -> float:
-    """Derive scalar link_bytes matching peer_volume_basis from a peer matrix."""
-    size = len(matrix)
-    if size == 0:
-        return 0.0
-    if peer_volume_basis == "group_mean":
-        return math.fsum(float(cell) for row in matrix for cell in row) / float(size)
-    idx = rank if 0 <= rank < size else 0
-    return math.fsum(float(cell) for cell in matrix[idx])
-
 
 def _transpose_matrix(cells: list[list[float]]) -> tuple[tuple[float, ...], ...]:
     size = len(cells)
@@ -419,47 +419,61 @@ def _ep_alltoall_exact_stage_matrices(
     return tuple(tuple(row) for row in inter), tuple(tuple(row) for row in intra)
 
 
-def _resolve_exact_row_bytes(op: OpSpec, source: Mapping[str, StackValue] | None = None) -> float | None:
-    memory = op.execution.memory
+def _resolve_exact_row_bytes_logical(
+    node: LogicalOpNode, source: Mapping[str, StackValue] | None = None,
+) -> float | None:
+    memory = node.execution.memory
     row_bytes = memory.row_bytes if memory.row_bytes.present else memory.payload_row_bytes
     if row_bytes.present:
         return row_bytes.value
     if source is not None:
-        value = source.get("row_bytes", source.get("payload_row_bytes"))
+        value = lookup_or(source, "row_bytes", lookup_or(source, "payload_row_bytes", None))
         if isinstance(value, (int, float)):
             return float(value)
-    if op.local_shape and op.dtype:
-        return float(op.local_shape[-1] * dtype_bytes(op.dtype))
+    shape = node_primary_shape(node)
+    if shape:
+        return float(shape[-1] * dtype_bytes(node_primary_dtype(node).value))
     return None
 
 
-def _exchange_sharding(op: OpSpec, options: _ExchangeOptions) -> OpShardingContract:
+def _exchange_sharding_logical(node: LogicalOpNode, options: _ExchangeOptions) -> OpShardingContract:
     if not options["ep_alltoall"]:
-        return op.sharding
-    return replace(op.sharding, ep_transport_mode=Slot.of(True), ep_overlap_ratio=Slot.of(options["overlap"]))
+        return node.sharding
+    return replace(node.sharding, ep_transport_mode=Slot.of(True), ep_overlap_ratio=Slot.of(options["overlap"]))
 
 
-def _exact_stage_op(
-    op: OpSpec, matrix: _PeerMatrix, *, traffic: PeerTraffic, options: _ExchangeOptions,
+def _exact_stage_node_logical(
+    node: LogicalOpNode, matrix: _PeerMatrix, *, traffic: PeerTraffic, options: _ExchangeOptions,
     suffix: str = "", deps: tuple[str, ...] | None = None, stage_role: str = "",
-) -> OpSpec:
-    sharding = _exchange_sharding(op, options)
-    moe = op.execution.moe
-    transport = op.execution.transport.value_or(EMPTY_TRANSPORT)
-    basis = transport.peer_volume_basis.text_or(moe.peer_basis.text_or(""))
-    rank = moe.peer_rank.value_or(0)
+) -> LogicalOpNode:
+    sharding = _exchange_sharding_logical(node, options)
+    moe = node.execution.moe
     collective_id = sharding.collective_id
     if suffix and collective_id.present:
         collective_id = Slot.of(CommunicatorId(collective_id.value.value + suffix))
     return replace(
-        op, op_id=op.op_id + suffix, deps=op.deps if deps is None else deps,
-        link_bytes=_matrix_link_bytes(matrix, peer_volume_basis=basis, rank=rank),
+        node, op_id=node.op_id + suffix, data_deps=node.data_deps if deps is None else deps,
         sharding=replace(
             sharding, peer_traffic=Slot.of(_matrix_traffic(matrix, traffic)), collective_id=collective_id,
             ep_alltoall_relay_stage=Slot.of(op_enums.parse_comm_stage(stage_role)) if stage_role else sharding.ep_alltoall_relay_stage,
         ),
-        execution=replace(op.execution, moe=replace(moe, eplb_peak_to_avg=Slot.of(options["eplb"]))),
+        execution=replace(node.execution, moe=replace(moe, eplb_peak_to_avg=Slot.of(options["eplb"]))),
     )
+
+
+def _node_uniform_exchange_bytes(node: LogicalOpNode, *, ep: int) -> float:
+    if ep <= 1:
+        return 0.0
+    source_rows = node.execution.token_work.source_rows.value_or(0.0)
+    row_bytes = _resolve_exact_row_bytes_logical(node) or 0.0
+    if source_rows > 0.0 and row_bytes > 0.0:
+        partitions = max(1, node.sharding.local_tp_degree.value_or(1))
+        if node.execution.moe.ffn_role == Slot.of("expert_dispatch"):
+            return source_rows * row_bytes * (ep - 1) / ep / partitions
+        return source_rows * row_bytes * (ep - 1) / ep
+    if node.logical_inputs:
+        return float(node.logical_inputs[0].logical_bytes) * (ep - 1) / ep
+    return 0.0
 
 
 def _scale_peer_traffic(traffic: PeerTraffic, factor: float) -> PeerTraffic:
@@ -489,10 +503,12 @@ def _scale_matrix(value: _TrafficValue, factor: float) -> _TrafficValue:
                 key: (item if key in _UNSCALED_MATRIX_KEYS else _scale_matrix(item, factor))
                 for key, item in record.items()
             }
-        case tuple() | list():
-            items: Sequence[_TrafficValue] = value
-            rebuild: Callable[[Iterable[_TrafficValue]], Sequence[_TrafficValue]] = partial(type(value))
-            return rebuild(_scale_matrix(item, factor) for item in items)
+        case tuple():
+            tuple_items: Sequence[_TrafficValue] = value
+            return tuple(_scale_matrix(item, factor) for item in tuple_items)
+        case list():
+            list_items: Sequence[_TrafficValue] = value
+            return [_scale_matrix(item, factor) for item in list_items]
         case bool():
             return value
         case int() | float():
@@ -599,27 +615,36 @@ def _ep_alltoall_matrix_stage_matrices(
     return tuple(tuple(row) for row in inter), tuple(tuple(row) for row in intra)
 
 
-def scale_exchange_stages(
-    op: OpSpec, factor: float, options: _ExchangeOptions, *, ep: int = 1, top_k: int = 1,
-    is_combine: bool = False, num_experts: int | None = None,
-) -> tuple[OpSpec, ...]:
-    """Scale exchange traffic and split causal two-stage ep_alltoall relays when needed."""
-    if factor == 1.0 and not options["ep_alltoall"] and options["eplb"] == 1.0:
-        return (op,)
-    moe = op.execution.moe
-    sharding = _exchange_sharding(op, options)
-    traffic = sharding.peer_traffic.value_or(PeerTraffic())
+def _is_matrix_stage_path(
+    node: LogicalOpNode, options: _ExchangeOptions, *, ep: int,
+) -> tuple[bool, bool, PeerTraffic, int]:
+    moe = node.execution.moe
+    traffic = node.sharding.peer_traffic.value_or(PeerTraffic())
     has_peer_matrix = traffic.model == Slot.of("matrix")
     is_exact_matrix = has_peer_matrix and (
         moe.routing_basis.text_or("") in _EXPLICIT_ROUTING_BASES
-        or sharding.traffic_model.text_or("") in _EXPLICIT_ROUTING_BASES
+        or node.sharding.traffic_model.text_or("") in _EXPLICIT_ROUTING_BASES
     )
-    rpn = int(options.get("ranks_per_node", 0) or 0)
-    if is_exact_matrix or (has_peer_matrix and options["ep_alltoall"] and 0 < rpn < ep):
+    raw_rpn = lookup_or(options, "ranks_per_node", 0)
+    rpn = raw_rpn if isinstance(raw_rpn, int) else 0
+    return is_exact_matrix or (has_peer_matrix and options["ep_alltoall"] and 0 < rpn < ep), is_exact_matrix, traffic, rpn
+
+
+def scale_exchange_stages_logical(
+    node: LogicalOpNode, factor: float, options: _ExchangeOptions, *, ep: int = 1, top_k: int = 1,
+    is_combine: bool = False, num_experts: int | None = None, uniform_exchange_bytes: float | None = None,
+) -> tuple[LogicalOpNode, ...]:
+    """Scale SSA exchange traffic and split causal two-stage ep_alltoall relays when needed."""
+    if factor == 1.0 and not options["ep_alltoall"] and options["eplb"] == 1.0:
+        return (node,)
+    moe = node.execution.moe
+    sharding = _exchange_sharding_logical(node, options)
+    use_matrix_path, is_exact_matrix, traffic, rpn = _is_matrix_stage_path(node, options, ep=ep)
+    if use_matrix_path:
         stage1 = tuple(row.payload_bytes for row in traffic.rows)
         stage2 = None
         if options["ep_alltoall"] and 0 < rpn < ep:
-            row_bytes = _resolve_exact_row_bytes(op)
+            row_bytes = _resolve_exact_row_bytes_logical(node)
             realization = moe.routing_realization.value if moe.routing_realization.present else None
             exact_route = realization.ordered_routes if realization is not None and is_exact_matrix else ()
             if exact_route and row_bytes is not None:
@@ -628,7 +653,7 @@ def scale_exchange_stages(
                     row_bytes=row_bytes, is_combine=is_combine,
                 )
             elif not is_exact_matrix:
-                transport = op.execution.transport.value_or(EMPTY_TRANSPORT)
+                transport = node.execution.transport.value_or(EMPTY_TRANSPORT)
                 mc2_phase = transport.mc2_phase.value if transport.mc2_phase.present else None
                 valid_rows_by_rank = mc2_phase.source_token_mask.value_or(()) if mc2_phase is not None else ()
                 stage1, stage2 = _ep_alltoall_matrix_stage_matrices(
@@ -641,34 +666,37 @@ def scale_exchange_stages(
             first_suffix = ".intra" if is_combine else ".inter"
             first_role = "intra_gather" if is_combine else "inter_relay"
             second_role = "inter_return" if is_combine else "intra_fanout"
-            first_op = _exact_stage_op(
-                op, stage1, traffic=traffic, options=options,
+            first_node = _exact_stage_node_logical(
+                node, stage1, traffic=traffic, options=options,
                 suffix=first_suffix, stage_role=first_role,
             )
-            second_op = _exact_stage_op(
-                op, stage2, traffic=traffic, options=options,
-                deps=tuple({dep: None for dep in (*op.deps, first_op.op_id)}),
+            second_node = _exact_stage_node_logical(
+                node, stage2, traffic=traffic, options=options,
+                deps=tuple({dep: None for dep in (*node.data_deps, first_node.op_id)}),
                 stage_role=second_role,
             )
-            return (first_op, second_op)
-        single = _exact_stage_op(
-            op, stage1, traffic=traffic, options=options,
-        )
-        return (single,)
-    scaled_bytes = op.link_bytes * factor
+            return (first_node, second_node)
+        return (_exact_stage_node_logical(node, stage1, traffic=traffic, options=options),)
     peer_traffic = sharding.peer_traffic
-    transport_slot = op.execution.transport
+    transport_slot = node.execution.transport
     if peer_traffic.present:
         peer_traffic = Slot.of(_scale_peer_traffic(peer_traffic.value, factor))
     elif options["ep_alltoall"] and not is_combine and 0 < rpn < ep and ep % rpn == 0:
+        base_bytes = (
+            uniform_exchange_bytes if uniform_exchange_bytes is not None
+            else _node_uniform_exchange_bytes(node, ep=ep)
+        )
         peer_traffic = Slot.of(_ep_alltoall_peer_traffic_matrix(
-            scaled_bytes, ep=ep, ranks_per_node=rpn, top_k=top_k, num_experts=num_experts,
+            base_bytes * factor, ep=ep, ranks_per_node=rpn, top_k=top_k, num_experts=num_experts,
         ))
         transport = transport_slot.value_or(EMPTY_TRANSPORT)
         if not transport.peer_volume_basis.present:
             transport_slot = Slot.of(replace(transport, peer_volume_basis=Slot.of("group_mean")))
     return (replace(
-        op, link_bytes=scaled_bytes, sharding=replace(sharding, peer_traffic=peer_traffic),
-        execution=replace(op.execution, moe=replace(moe, eplb_peak_to_avg=Slot.of(options["eplb"])),
-                          transport=transport_slot),
+        node,
+        sharding=replace(sharding, peer_traffic=peer_traffic),
+        execution=replace(
+            node.execution, moe=replace(moe, eplb_peak_to_avg=Slot.of(options["eplb"])),
+            transport=transport_slot,
+        ),
     ),)

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import chain
-from math import ceil, inf, isfinite
+from math import ceil, inf, isfinite, prod
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar
 
@@ -68,6 +68,7 @@ from mindie_agent.sim.ir.abi_derivation import ModeledAbiInvocationMemo
 from mindie_agent.sim.ir.bindings import (
     DieMicroarchSpec,
     DispatchEnvelopeSpec,
+    DTypeCode,
     DTypePeakEntry,
     FabricTierSpec,
     OccurrenceKey,
@@ -75,6 +76,7 @@ from mindie_agent.sim.ir.bindings import (
     ResolvedAbiCapability,
     ResolvedHardwareEnv,
     ResourceKey,
+    parse_dtype_code,
 )
 from mindie_agent.sim.ir.feature_plan import (
     CaptureSegmentKey,
@@ -97,6 +99,7 @@ from mindie_agent.sim.ir.leaf_program import (
     MemoryFootprintDelta,
     PipeCapTerm,
     ResourceWorkTerms,
+    StageRole,
     TileWaveSpec,
     WavePhaseSpec,
     fabric_pipe_work,
@@ -106,9 +109,16 @@ from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
     MoeDispatchKernelSpec,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.modeling_contracts import FusedLeafProgram
 from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
 from mindie_agent.sim.ir.op_enums import parse_kernel_family
-from mindie_agent.sim.ir.op_execution_contracts import OpMemoryContract, OpMoeContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpMemoryContract,
+    OpMoeContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
 from mindie_agent.sim.ir.origin_receipt import (
     EvaluatedKernelReceipt,
@@ -121,6 +131,8 @@ from mindie_agent.sim.ir.origin_receipt import (
     StepSummaryMetrics,
 )
 from mindie_agent.sim.ir.physical_plan import (
+    GMM_ACTIVATION_SCALE_PORTS,
+    GMM_WEIGHT_SCALE_PORTS,
     HcclCommGroup,
     PhysicalCaptureDeclaration,
     PhysicalKernelOp,
@@ -133,12 +145,14 @@ from mindie_agent.sim.ir.physical_plan import (
     SealedRegionProgram,
     SealedRunnerTransfers,
     implicit_weight_scale_demand,
+    kernel_work_totals,
 )
 from mindie_agent.sim.ir.subgraph_conservation import (
     SubgraphConservationReceipt,
     verify_declared_work_and_scale_conservation,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, scalar_present
+from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.capacity.ledger import (
     ScheduledLeafMemory,
     project_memory_capacity,
@@ -150,7 +164,7 @@ from mindie_agent.sim.prediction.execution.cohort_launch import (
     launch_native_cohort,
 )
 from mindie_agent.sim.prediction.network.peaks import DirectedTransportService
-from mindie_agent.sim.prediction.operators.collectives.leaf import _port_key
+from mindie_agent.sim.prediction.operators.collectives.fabric_physics import tier_port_key
 from mindie_agent.sim.prediction.operators.moe_transport import (
     bind_native_peer as bind_moe_native_peer,
 )
@@ -158,12 +172,14 @@ from mindie_agent.sim.prediction.program.catalog import submit_pipeline_catalog
 from mindie_agent.sim.prediction.program.pipeline import SerialRegionProgram
 from mindie_agent.sim.prediction.program.stages import native_program_binding
 from mindie_agent.sim.prediction.runtime.engine import (
+    Allocation,
     Engine,
     Event,
     Resource,
     SubmissionState,
     check_active_deadline,
 )
+from mindie_agent.sim.prediction.runtime.execution_trace import RecordedLeaf
 from mindie_agent.sim.prediction.runtime.host_submission import (
     NS_PER_MS,
     DispatchInterval,
@@ -173,6 +189,7 @@ from mindie_agent.sim.prediction.runtime.host_submission import (
     _stars_is_noop_placeholder,
     clock_ns,
     framework_dispatch_proxy_ms,
+    kernel_minimum_ms,
     net_stars_pacing,
     settle_obs_wall,
 )
@@ -202,9 +219,11 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
     MemoryAccessPattern,
     ReuseKey,
     SectorCoverage,
+    StageLimit,
     VisibilityContract,
 )
 from mindie_agent.sim.prediction.runtime.primitive_program import primitive_work
+from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.primitives.schema import PrimitiveTable, parse_primitive_table
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
@@ -216,12 +235,8 @@ from mindie_agent.sim.schema.device_input import (
 from mindie_agent.sim.schema.export_format import EXPOSED_BUCKET_MAP
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import decode_json_object
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
-)
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.stack import validate_admission_commitment
-from mindie_agent.sim.schema.step import RankOps
 from mindie_agent.sim.schema.workload import PrefixIdentity, RecoverSsmBoundary, RequestView
 
 if TYPE_CHECKING:
@@ -294,7 +309,7 @@ class PeriodicLeafLowering:
         # These leaves use producer identities only for lineage and emitted
         # ports. The engine's live residency still reads the original ports.
         objects = (op.abi_binding, op.spec, op.capture_eligibility.value if op.capture_eligibility.present else None,
-                   op.stream_overlap.value if op.stream_overlap.present else None, op.declared_work,
+                   op.stream_overlap.value if op.stream_overlap.present else None,
                    op.hccl_group.value if op.hccl_group.present else None, op.input_ports, op.output_ports)
         scalars = op.family, op.workspace_bytes, op.stream_id, op.capture_mode, bool(op.inputs)
         identity = (*scalars, *map(id, objects))
@@ -306,7 +321,7 @@ class PeriodicLeafLowering:
             # provenance and remains on the physical occurrence.
             routing = replace(spec.routing.value, contract_id="")
             spec = replace(spec, routing=Slot.of(routing))
-        shape = (*scalars, op.abi_binding, spec, op.capture_eligibility, op.stream_overlap, op.declared_work,
+        shape = (*scalars, op.abi_binding, spec, op.capture_eligibility, op.stream_overlap,
                  op.hccl_group, self._port_geometry(op.input_ports), self._port_geometry(op.output_ports))
         geometry = self._geometries.setdefault(shape, len(self._geometries))
         self._geometry_ids[identity] = geometry, objects
@@ -338,8 +353,7 @@ class PeriodicLeafLowering:
             # Local builders put the die only in their HBM addresses. The
             # shadow's service template is used only for proof and projection.
             objects = (physical.abi_binding, spec, physical.input_ports, physical.output_ports,
-                       physical.capture_eligibility.value if physical.capture_eligibility.present else None, physical.stream_overlap.value if physical.stream_overlap.present else None,
-                       physical.declared_work)
+                       physical.capture_eligibility.value if physical.capture_eligibility.present else None, physical.stream_overlap.value if physical.stream_overlap.present else None)
             template_key = op_id, key[1], tuple(map(id, objects))
             if (template := self._local_templates.get(template_key)) is not None:
                 return physical, template
@@ -396,9 +410,7 @@ _LaunchGroup = ReplayKey | tuple[tuple[int, ...], str, str, int, int]
 _PortSignature = tuple[int, float, str, str, int]
 
 
-class RankExecutables(Protocol):
-    @property
-    def executable(self) -> tuple[RankOps, ...]: ...
+_RankSource: TypeAlias = Sequence[tuple[int, Sequence[LogicalOpNode]]]
 
 
 def _restore_ssm_boundary(boundary: ReplaySsmBoundary) -> RecoverSsmBoundary:
@@ -453,12 +465,12 @@ def physical_request_views(plan: PhysicalKernelPlan) -> Mapping[int, tuple[Reque
     return {replica: tuple(map(_restore_request_view, views)) for replica, views in plan.requests_by_replica}
 
 
-def _op_capture_declarations(executable: tuple[RankOps, ...]) -> dict[ReplayKey, PhysicalCaptureDeclaration]:
+def _op_capture_declarations(executable: _RankSource) -> dict[ReplayKey, PhysicalCaptureDeclaration]:
     rows: dict[ReplayKey, PhysicalCaptureDeclaration] = {}
     projected: dict[PhysicalCaptureDeclaration, PhysicalCaptureDeclaration] = {}
-    for entry in executable:
-        for op in entry.ops:
-            source = op.capture_replay
+    for replica, nodes in executable:
+        for node in nodes:
+            source = fr.node_capture(node)
             capture = projected.get(source)
             if capture is None:
                 capture = PhysicalCaptureDeclaration(
@@ -467,7 +479,7 @@ def _op_capture_declarations(executable: tuple[RankOps, ...]) -> dict[ReplayKey,
                     source.host_sync, source.producer_scope,
                 )
                 projected[source] = capture
-            rows[entry.replica, op.op_id] = capture
+            rows[replica, node.op_id] = capture
     return rows
 
 
@@ -585,18 +597,21 @@ def _path_floor(
 
 
 _TransportResult = TypeVar("_TransportResult")
+
+
 @dataclass(frozen=True, slots=True)
 class _TransportShape:
     coordinate: int
     stage: int
-    phase: str
+    role: str
     family: str
-    recipe: str
+    implementation: str
     dtype: str
-    local_shape: tuple[int, ...]
-    semantic_shape: tuple[int, ...]
-    link_bytes: float
-    link_scope: str
+    input_shapes: tuple[tuple[int, ...], ...]
+    output_shapes: tuple[tuple[int, ...], ...]
+    logical_output_shapes: tuple[tuple[int, ...], ...]
+    output_shape: Slot[tuple[int, ...]]
+    wire_bytes: float
     sharding: OpShardingContract
     quant: OpQuantContract
     moe: OpMoeContract
@@ -606,65 +621,110 @@ class _TransportShape:
     producer_scope: str
 
 
+def _node_wire_bytes(node: LogicalOpNode) -> float:
+    if node.sharding.wire_bytes.present:
+        return float(node.sharding.wire_bytes.value)
+    if node.execution.lowering.resource_work.present and node.execution.lowering.resource_work.value.hccl_bytes > 0.0:
+        return float(node.execution.lowering.resource_work.value.hccl_bytes)
+    return derive_node_link_bytes(node)
+
+
 class TransportShapeMemo(Generic[_TransportResult]):
     """Memoize directed transport work within one topology and projection mode."""
 
-    def __init__(self, build: Callable[[OpSpec, int], _TransportResult]) -> None:
+    def __init__(self, build: Callable[[LogicalOpNode, int], _TransportResult]) -> None:
         self._build = build
         self._entries: dict[_TransportShape, tuple[_TransportResult, str]] = {}
 
-    def resolve(self, op: OpSpec, coordinate: int) -> tuple[_TransportResult, str]:
+    def resolve(self, node: LogicalOpNode, coordinate: int) -> tuple[_TransportResult, str]:
         # MegaMoE names its dispatch and combine communicators independently.
-        if op.execution.moe.megamoe_geometry.present:
-            return self._build(op, coordinate), op.op_id
+        if node.execution.moe.megamoe_geometry.present:
+            return self._build(node, coordinate), node.op_id
         sharding = (
             replace(
-                op.sharding, collective_id=EMPTY_SLOT,
+                node.sharding, collective_id=EMPTY_SLOT,
                 reverse_of_collective=EMPTY_SLOT, reverse_of_collective_parts=(),
             )
             if (
-                op.sharding.collective_id.present
-                or op.sharding.reverse_of_collective.present
-                or op.sharding.reverse_of_collective_parts
+                node.sharding.collective_id.present
+                or node.sharding.reverse_of_collective.present
+                or node.sharding.reverse_of_collective_parts
             )
-            else op.sharding
+            else node.sharding
         )
         moe = (
-            replace(op.execution.moe, moe_init_routing=EMPTY_SLOT)
-            if op.execution.moe.moe_init_routing.present
-            else op.execution.moe
+            replace(node.execution.moe, moe_init_routing=EMPTY_SLOT)
+            if node.execution.moe.moe_init_routing.present
+            else node.execution.moe
+        )
+        low = node.execution.lowering
+        family = low.semantic_family.value.value if low.semantic_family.present else node.semantic_kind
+        impl = (
+            low.implementation.value if low.implementation.present
+            else low.kernel.value.value if low.kernel.present else ""
+        )
+        in_shapes = (
+            tuple(port.shape.value_or(()) for port in node.ports.tensor_inputs)
+            if node.ports.tensor_inputs else tuple(spec.shape for spec in node.logical_inputs)
+        )
+        out_shapes = (
+            tuple(port.shape.value_or(()) for port in node.ports.tensor_outputs)
+            if node.ports.tensor_outputs else tuple(spec.shape for spec in node.logical_outputs)
         )
         key = _TransportShape(
-            coordinate, op.stage, op.phase, op.family, op.recipe, op.dtype, op.local_shape, op.semantic_shape,
-            op.link_bytes, op.link_scope, sharding, op.quant, moe, op.execution.memory,
-            op.execution.transport, op.execution.lowering.execution_core.text_or(""),
-            op.capture.value.producer_scope if op.capture.present else "",
+            coordinate, node.stage, node.role, family, impl, fr.node_primary_dtype(node).value,
+            in_shapes, out_shapes, tuple(spec.shape for spec in node.logical_outputs),
+            node.ports.output_shape, _node_wire_bytes(node),
+            sharding, node.quant, moe, node.execution.memory, node.execution.transport,
+            low.execution_core.text_or(""), node.capture.value.producer_scope if node.capture.present else "",
         )
         if key not in self._entries:
-            self._entries[key] = self._build(op, coordinate), op.op_id
+            self._entries[key] = self._build(node, coordinate), node.op_id
         return self._entries[key]
 
 
-def _directed_cut_us(service: DirectedTransportService, op: OpSpec, replica: int) -> Slot[float]:
-    bound = service.bound_ms(op, replica)
+def _directed_cut_us(service: DirectedTransportService, node: LogicalOpNode, replica: int) -> Slot[float]:
+    bound = service.bound_ms(node, replica)
     return Slot.of(bound.value * US_PER_MS) if bound.present else EMPTY_SLOT
 
 
+def _companion_logical_node(
+    op: PhysicalKernelOp, op_id: str, stage: int, phase: str, shape: tuple[int, ...], dtype: str, impl: str,
+) -> LogicalOpNode:
+    role: LogicalRole = "prefill" if phase == "prefill" else "mixed" if phase == "mixed" else "decode"
+    dt = parse_dtype_code(dtype) if dtype else DTypeCode.BF16
+    nbytes = int(round(prod(shape) * dtype_bytes(dt.value))) if shape else 0
+    outs = (TensorSpec("output", shape, dt, nbytes),)
+    fam = parse_kernel_family(op.family)
+    return LogicalOpNode(
+        op_id=op_id, semantic_kind=fam, layer_idx=-1, role=role,
+        logical_inputs=(), logical_outputs=outs, data_deps=(), control_deps=(),
+        quant_role=fam, stage=stage,
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of(impl))),
+    )
+
+
+def _iter_rank_logical_nodes(executable: _RankSource) -> Iterator[tuple[int, tuple[LogicalOpNode, ...]]]:
+    for replica, nodes in executable:
+        yield replica, tuple(nodes)
+
+
 def _directed_cuts(
-    topology: Slot[Topology], executable: tuple[RankOps, ...], typed: Collection[ReplayKey],
+    topology: Slot[Topology], executable: _RankSource, typed: Collection[ReplayKey],
 ) -> dict[ReplayKey, float]:
     cuts: dict[ReplayKey, float] = {}
     memo: Slot[TransportShapeMemo[Slot[float]]] = EMPTY_SLOT
-    for entry in executable:
-        for op in entry.ops:
-            key = entry.replica, op.op_id
-            if key in typed and op.link_bytes:
-                if not memo.present:
-                    service = DirectedTransportService(topology)
-                    memo = Slot.of(TransportShapeMemo(partial(_directed_cut_us, service)))
-                result, _ = memo.value.resolve(op, entry.replica)
-                if result.present:
-                    cuts[key] = result.value
+    for replica, nodes in _iter_rank_logical_nodes(executable):
+        for node in nodes:
+            key = replica, node.op_id
+            if key not in typed or _node_wire_bytes(node) <= 0.0:
+                continue
+            if not memo.present:
+                service = DirectedTransportService(topology)
+                memo = Slot.of(TransportShapeMemo(partial(_directed_cut_us, service)))
+            result, _ = memo.value.resolve(node, replica)
+            if result.present:
+                cuts[key] = result.value
     return cuts
 
 
@@ -695,6 +755,14 @@ def _typed_engine_spec(hw: ResolvedHardwareEnv, kernels: tuple[PhysicalKernelOp,
     rates["cube"] = 1.0  # Cube demand is normalized to milliseconds at the selected precision.
     rates.setdefault("vector", dict(hw.vector_peaks_tflops)["vector"] * 1e9)
     rates.setdefault("hbm", hw.hbm_peak_gbps * 1e6)
+    if hw.fabric.present:
+        # Shared per-die SDMA injection is bounded by the fastest reachable
+        # D2D endpoint. Each transfer also carries its own route-specific cap.
+        fabric = hw.fabric.value
+        peak = max((tier.aggregate_physical_peak_gbps(tier.domain_max_ranks)
+                    for tier in fabric.tiers if tier.scope != "host"), default=0.0)
+        if peak > 0:
+            rates.setdefault("sdma", min(peak * 1e6, rates["hbm"]))
     if hw.aicpu_count:
         rates["aicpu"] = hw.aicpu_count
     if (l2_rate := l2_service_rate(hw)) > 0 and isfinite(l2_rate):
@@ -778,7 +846,7 @@ def _fabric_group(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, source: LeafExe
     if fabric is None:
         raise ModelingError(f"link_fabric_tier_missing:{op.occurrence_key}")
     if group is None:
-        # The leaf may publish wire work even when the original OpSpec declared zero bytes.
+        # The leaf may publish wire work even when the logical node declared zero bytes.
         tiers = {term.fabric.value.port.port_or_rail_id.partition(":")[0]
                  for stage, _ in source.stage_runs() for term in stage.work.extended
                  if term.fabric.present}
@@ -838,8 +906,8 @@ def _bind_fabric(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, leaf: LoweredLea
                 port = FabricPortKey("pcie_rc", die // fabric.ranks_per_node, default_tier.tier, direction)
                 terms.append(fabric_pipe_work("hccl_tx", work.hccl_bytes, port))
             else:
-                tx = _port_key(default_tier, die, peer, fabric.ranks_per_node, "tx")
-                rx = _port_key(default_tier, peer, die, fabric.ranks_per_node, "rx")
+                tx = tier_port_key(default_tier, die, peer, fabric.ranks_per_node, "tx")
+                rx = tier_port_key(default_tier, peer, die, fabric.ranks_per_node, "rx")
                 terms.extend((fabric_pipe_work("hccl_tx", work.hccl_bytes, tx),
                               fabric_pipe_work("hccl_rx", work.hccl_bytes, rx)))
         rows: set[str] = set()
@@ -885,7 +953,7 @@ def _bind_fabric(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, leaf: LoweredLea
 class _CohortQueue(Protocol):
     def submit_ready(
         self, engine: Engine, name: str, ready: Event, completed: Event, *,
-        interval_ms: float, first_ms: float,
+        interval_ms: float, first_ms: float, declared_pacing: bool = False,
     ) -> tuple[Event, Event]: ...
 
 
@@ -1096,16 +1164,30 @@ def _admission_view(
 ) -> Slot[AdmissionMemoryView]:
     if engine.admission_memory_view.present or not hw.microarch.present:
         return engine.admission_memory_view
-    arch = hw.microarch.value
-    capacity = int(arch.l2_bytes * arch.l2_effective_fraction)
-    default_access = Slot.of(_default_memory_access(arch))
     engine_dies = (int(parts[1]) for row in engine.resources
                    if len(parts := row.split(":")) == 3 and parts[0] == "die"
                    and parts[1].isascii() and parts[1].isdecimal() and parts[2] == "hbm")
-    capacities = dict.fromkeys(chain(dies, devices, engine_dies), capacity)
+    view = _l2_residency_view(hw, chain(dies, engine_dies), primitive_table, devices=devices)
+    engine.attach_admission_memory_view(view)
+    return Slot.of(view)
+
+
+def _l2_residency_view(
+    hw: ResolvedHardwareEnv, dies: Iterable[int], primitive_table: Slot[PrimitiveTable], *,
+    devices: Mapping[int, SealedDiePhysics] = MappingProxyType({}),
+) -> AdmissionMemoryView:
+    """Use identical physical cache budgets and allocation policy for live and serial replay."""
+    arch = hw.microarch.value
+    capacity = int(arch.l2_bytes * min(1.0, arch.l2_effective_fraction))
+    default_access = Slot.of(_default_memory_access(arch))
+    capacities = dict.fromkeys(chain(dies, devices), capacity)
+    raw = dict.fromkeys(capacities, arch.l2_bytes)
+    write_allocate = dict.fromkeys(capacities, arch.write_allocate)
     by_die = dict.fromkeys(capacities, default_access)
     for die, device in devices.items():
         capacities[die] = device.l2_capacity_bytes
+        raw[die] = device.raw_l2_bytes
+        write_allocate[die] = device.write_allocate
         if device.memory_access.present:
             access = device.memory_access.value
             by_die[die] = Slot.of(MemoryAccessSpec(
@@ -1124,14 +1206,13 @@ def _admission_view(
     arch_id = next((device.arch_preset for device in devices.values()), "")
     if not arch_id:
         arch_id = primitive_table.value.arch_preset if primitive_table.present else hw.arch_preset
-    view = AdmissionMemoryView(
+    return AdmissionMemoryView(
         capacities, memory_access=default_access, memory_access_by_die=by_die,
+        raw_l2_bytes_by_die=raw, write_allocate_by_die=write_allocate,
         granule_bytes=Slot.of(arch.l2_sector_bytes) if not devices else EMPTY_SLOT,
         ws_sweep=primitive_working_set_sweep(primitive_table),
         arch_id=Slot.of(arch_id) if arch_id else EMPTY_SLOT,
     )
-    engine.attach_admission_memory_view(view)
-    return Slot.of(view)
 
 
 @dataclass(slots=True)
@@ -1144,33 +1225,34 @@ class _SettledTraffic:
     miss_delta: int = 0
     writeback_bytes: float = 0.0
     accesses: dict[LeafAccessKey, SettledAccessService] = field(default_factory=dict)
+    footprints: list[_L2Footprint] = field(default_factory=list)
 
     def writeback(self, _payload: int, service: float) -> None:
         self.writeback_bytes += service
 
     def record(
         self, identity: LeafAccessKey, access: DirectionalHbmAccess, ledger: ByteLedger, *,
-        allocate_output: bool = False,
+        allocate_output: bool = False, count: int = 1,
     ) -> None:
         service = self.accesses.get(identity)
         if service is None:
             service = self.accesses[identity] = SettledAccessService()
-        service.executions += 1
-        service.dram_bytes += ledger.dram_bus_transaction_bytes
-        service.l2_hit_bytes += ledger.l2_hit_bytes
-        service.miss_copy_bytes += ledger.dram_miss_copy_bytes
-        delta = ledger.dram_bus_transaction_bytes - access.dram_service_bytes
+        service.executions += count
+        service.dram_bytes += ledger.dram_bus_transaction_bytes * count
+        service.l2_hit_bytes += ledger.l2_hit_bytes * count
+        service.miss_copy_bytes += ledger.dram_miss_copy_bytes * count
+        delta = (ledger.dram_bus_transaction_bytes - access.dram_service_bytes) * count
         if access.direction == "read":
             self.read_delta += delta
         else:
             self.write_delta += delta
             if allocate_output:
                 self.allocated_write_bytes += ledger.l2_hit_bytes
-        hits = ledger.l2_hit_bytes - access.hit_bytes
+        hits = (ledger.l2_hit_bytes - access.hit_bytes) * count
         self.hit_delta += hits
         if access.l2_hits_on_copy_pipe:
             self.copy_hit_delta += hits
-        self.miss_delta += ledger.dram_miss_copy_bytes - access.miss_bytes
+        self.miss_delta += (ledger.dram_miss_copy_bytes - access.miss_bytes) * count
 
     def settle(self, source: LeafExecutionProgram) -> tuple[LeafExecutionProgram, DramService]:
         service = dram_service(
@@ -1207,7 +1289,7 @@ class _LiveTransfer:
     residency: AdmissionMemoryView
     traffic: _SettledTraffic
     cold_read_ms: float
-    persistent: bool
+    streaming: bool
     label: str
     geometry: MemoryAccessSpec
     private_write: bool = False
@@ -1217,6 +1299,7 @@ class _LiveTransfer:
     def __call__(
         self, engine: Engine, name: str, ready: Event, owner: str, *,
         row: str, units: tuple[int, ...], cap: float, hbm_caps: tuple[float, float], scale: float, priority: int,
+        stage_limits: tuple[StageLimit, ...],
     ) -> Event:
         access, view = self.access, self.residency
         match access.copy_pipe:
@@ -1258,7 +1341,7 @@ class _LiveTransfer:
             hbm_burst_granule_bytes=geometry.hbm_burst_granule_bytes,
         )
         arch_id = view.arch_id.value_or("")
-        persistent = self.persistent and arch_id.lower().removeprefix("npu_arch_").removeprefix("dav_") == "3510"
+
         def observe_admission(ledger: ByteLedger) -> None:
             if access.direction == "read" and ledger.dram_bus_transaction_bytes > 0:
                 self.cursor.rtt_charged = True
@@ -1270,7 +1353,7 @@ class _LiveTransfer:
             access.logical_bytes, runs, reuse_key=Slot.of(self.key),
             reuse_distance_bytes=Slot.of(self.working_set),
             visibility=VisibilityContract(private_workspace=self.private_write),
-            cache_policy=cache_policy_for_arch(arch_id, "persistent" if persistent else "normal"),
+            cache_policy=cache_policy_for_arch(arch_id, "streaming" if self.streaming else "normal"),
             l2_hits_on_copy_pipe=access.l2_hits_on_copy_pipe,
             on_bind=Slot.of(observe_admission) if admission is not None else EMPTY_SLOT,
         )
@@ -1293,7 +1376,7 @@ class _LiveTransfer:
         bus_caps = {row_id: cap for row_id, cap in zip((read_row, write_row), hbm_caps, strict=True) if isfinite(cap)}
         if isfinite(cap):
             bus_caps[row] = cap
-        bound = replace(bound, copy_units=owners, caps=bus_caps)
+        bound = replace(bound, copy_units=owners, caps=bus_caps, stage_limits=stage_limits)
         return engine.submit_bound_access(
             name, bound, after=after, owner=owner, priority=priority,
             memory_state=view, pattern=resolve_pattern, on_delivery=delivered,
@@ -1336,10 +1419,11 @@ def _access_stream(
     matches = tuple(port for port in ports if port.port_name == name)
     if not matches and not access.operand_port.present:
         # The generic transfer stage declares its copy route through placement.
-        placed_transfer = stage.stage_id == "transfer" and any(
+        placed_transfer = stage.stage_role is StageRole.TRANSFER and any(
             term.pipe == access.copy_pipe for term in stage.placement
         )
-        if stage.stage_id == access.direction or placed_transfer:
+        directional_dma = stage.stage_role is (StageRole.DMA_WRITE if output else StageRole.DMA_READ)
+        if directional_dma or placed_transfer:
             matches = tuple(port for port in ports if not port.onchip_ub_resident)
             if len(matches) == 1 and access.logical_bytes > matches[0].physical_bytes:
                 return None
@@ -1347,13 +1431,31 @@ def _access_stream(
         return None
     port = matches[0]
     name = port.port_name
-    if output or (port.producer_op_id and port.producer_port_name):
+    if not output and name in {"key_cache", "value_cache", "kv_cache"} and access.logical_bytes > port.physical_bytes:
+        # A paged read can cover history in addition to the just-published
+        # append. An anonymous history range cannot alias the append at byte 0.
+        die, alloc = _port_backing(op, port, output=True)
+        backing = die, f"history:{alloc}"
+    elif output or (port.producer_op_id and port.producer_port_name):
         backing = _port_backing(op, port, output=output)
     else:
         die, alloc = _port_backing(op, port, output=True)
         kind = "weight" if name in {"weight", "weights"} else "input"
         backing = die, f"{kind}:{alloc}"
-    return access.direction, name, ReuseKey(*backing, versions.get(backing, 0))
+    return access.direction, name, ReuseKey(*backing, _backing_version(versions, backing))
+
+
+def _backing_version(versions: Mapping[_PortKey, int], backing: _PortKey) -> int:
+    """Version zero denotes an allocation before its first graph write."""
+    version = versions.get(backing)
+    return 0 if version is None else version
+
+
+_WEIGHT_INPUTS = frozenset(("weight", "weights", "w", "b", "x2", "weight_offset", "antiquant_offset", *GMM_WEIGHT_SCALE_PORTS))
+
+
+def _streams_weight(op: PhysicalKernelOp, port_name: str) -> bool:
+    return isinstance(op.spec, MatrixKernelSpec) and op.spec.l2_weight_cache_disable and port_name in _WEIGHT_INPUTS
 
 
 def _access_range(access: DirectionalHbmAccess, cursor: _AccessCursor) -> tuple[int, int]:
@@ -1363,6 +1465,142 @@ def _access_range(access: DirectionalHbmAccess, cursor: _AccessCursor) -> tuple[
     offset = cursor.offset
     cursor.offset += access.aligned_bytes
     return offset, access.aligned_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _L2Footprint:
+    """One unique addressed range set, independent of the leaf's charged copy traffic."""
+
+    key: ReuseKey
+    pattern: MemoryAccessPattern
+    runs: tuple[_AccessRun, ...]
+    can_credit: bool
+
+
+def _footprint(
+    op: PhysicalKernelOp, stream: _PortStream, runs: list[_AccessRun], geometry: MemoryAccessSpec,
+) -> _L2Footprint:
+    direction, port_name, key = stream
+    first = runs[0][1]
+    match first.copy_pipe:
+        case "mte2_aic" | "mte2_aiv" | "mte3" | "fixpipe" as pipe:
+            pass
+        case other:
+            raise ModelingError(f"l2_footprint_unsupported_copy_pipe:{other}")
+    ranges: list[tuple[int, int]] = []
+    total = 0
+    anonymous = 0
+    for _, access, count in runs:
+        total += access.aligned_bytes * count
+        if access.access_identity.present:
+            identity = access.access_identity.value
+            ranges.append((identity.range_lo, identity.range_lo + identity.byte_span))
+        else:
+            anonymous += access.aligned_bytes * count
+    if anonymous:
+        ports = op.input_ports if direction == "read" else op.output_ports
+        width = next((port.physical_bytes for port in ports if port.port_name == port_name), 0)
+        if width and not key.backing_allocation.startswith("history:"):
+            anonymous = min(anonymous, align_up(width, first.sector_bytes))
+        ranges.append((0, anonymous))
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = merged[-1][0], max(hi, merged[-1][1])
+        else:
+            merged.append((lo, hi))
+    unique = sum(hi - lo for lo, hi in merged)
+    plan = AddressRunPlan(
+        tuple(AddressRun(lo, 1, hi - lo, hi - lo) for lo, hi in merged),
+        sector_bytes=Slot.of(first.sector_bytes), l2_line_bytes=Slot.of(geometry.l2_line_bytes),
+        l2_sector_bytes=Slot.of(geometry.l2_sector_bytes),
+        hbm_burst_granule_bytes=geometry.hbm_burst_granule_bytes,
+    )
+    pattern = MemoryAccessPattern(
+        key.backing_allocation, key.tensor_version, key.die, 0, first.direction, pipe,
+        unique, plan, reuse_key=Slot.of(key),
+        cache_policy="streaming" if direction == "read" and _streams_weight(op, port_name) else "normal",
+    )
+    # Overlapping panels and intra-op reuse are already in the leaf. Only
+    # disjoint, entirely cold accesses can receive additional cross-op credit.
+    can_credit = (direction == "read" and total == unique and all(
+        not access.hit_bytes and access.miss_bytes == access.aligned_bytes for _, access, _ in runs
+    ))
+    return _L2Footprint(key, pattern, tuple(runs), can_credit)
+
+
+def _apply_resident_reads(
+    source: LeafExecutionProgram, view: AdmissionMemoryView, stats: _SettledTraffic,
+    transfers: dict[LeafAccessKey, _LiveTransfer],
+) -> LeafExecutionProgram:
+    """Keep coupled rows on a single Engine stage while substituting proven L2 hits."""
+    updated: dict[LeafAccessKey, DirectionalHbmAccess] = {}
+    for touch in stats.footprints:
+        if not touch.can_credit or not view.is_resident(touch.key):
+            continue
+        pattern = touch.pattern
+        hit, miss = view.preview_access(pattern)
+        if not hit:
+            continue
+        # A compressed phase may repeat one expression for several cores.
+        # A partial range is only individually addressable for a single copy.
+        if miss and (len(touch.runs) != 1 or touch.runs[0][2] != 1):
+            continue
+        for stage, access, count in touch.runs:
+            identity = id(stage), id(access)
+            if miss:
+                ledger, _, _ = admit_memory_ledger(pattern, Slot.of(view))
+                if ledger.aligned_transfer_bytes != access.aligned_bytes:
+                    continue
+                ledger = replace(ledger, dram_bus_transaction_bytes=min(
+                    access.dram_service_bytes, ledger.dram_bus_transaction_bytes,
+                ))
+            else:
+                ledger = ByteLedger(access.logical_bytes, access.aligned_bytes, 0.0, access.aligned_bytes, 0, 0)
+            stats.record(identity, access, ledger, count=count)
+            updated[identity] = replace(access, hit_bytes=ledger.l2_hit_bytes, miss_bytes=ledger.dram_miss_copy_bytes,
+                                        dram_service_bytes=ledger.dram_bus_transaction_bytes)
+    if not updated:
+        return source
+
+    def bind(stage: LeafStageSpec) -> LeafStageSpec:
+        if not any((id(stage), id(item)) in updated for item in stage.hbm_accesses):
+            return stage
+        bound = replace(stage, hbm_accesses=tuple(
+            updated[key] if (key := (id(stage), id(item))) in updated else item
+            for item in stage.hbm_accesses
+        ))
+        for item in stage.hbm_accesses:
+            if (transfer := transfers.get((id(stage), id(item)))) is not None:
+                transfers[id(bound), id(item)] = transfer
+        return bound
+
+    return map_leaf_stages(source, bind)
+
+
+def _publish_l2_footprints(
+    engine: Engine, name: str, die: int, completion: Event, view: AdmissionMemoryView, stats: _SettledTraffic,
+) -> Event:
+    """Publish delivered lines at completion, respecting pending dirty evictions."""
+    settled = engine.future(f"{name}:l2_settled")
+
+    def publish(delivered: Event) -> None:
+        for touch in stats.footprints:
+            view.admit_footprint(touch.pattern)
+        writebacks = view.drain_writebacks(die)
+        if not writebacks:
+            engine.resolve(settled)
+            return
+        bus, _ = engine._declared_hbm_buses[f"die:{die}:hbm_read", f"die:{die}:hbm_write"]
+        entries = tuple((wb.die, wb.key.backing_allocation, wb.key.tensor_version, wb.coverage, wb.bytes)
+                        for wb in writebacks)
+        engine._launch_access_writebacks(
+            f"{name}:dirty_writeback", entries, (delivered,), view, bus, name, 0,
+            writeback_observer=Slot.of(stats.writeback), on_done=Slot.of(lambda: engine.resolve(settled)),
+        )
+
+    engine.on_complete(completion, publish, native_hook=True)
+    return settled
 
 
 def _bind_l2_transfers(
@@ -1379,59 +1617,48 @@ def _bind_l2_transfers(
     burst = geometry.hbm_burst_granule_bytes
     multi_owner = {id(stage) for wave in chain(source.tile_waves, *(branch.tile_waves for branch in source.branches))
                    if len(wave.owner_cores) != 1 for stage, _ in wave.stage_runs()}
-    cache_port = next((port for port in op.input_ports if port.port_name == "kv_cache"), None)
     groups: dict[_PortStream, list[_AccessRun]] = defaultdict(list)
     for stage, count in source.stage_runs():
         for access in stage.hbm_accesses:
+            if (not access.aligned_bytes or access.l2_bypass or access.die != die
+                    or access.copy_pipe not in ("mte2_aic", "mte2_aiv", "mte3", "fixpipe")):
+                continue
             stream = _access_stream(op, stage, access, versions)
-            if stream is not None and access.aligned_bytes:
-                # MX panel traffic already accounts for weight reuse within the kernel.
-                if (source.family == "mx_quant_matrix" and stage.stage_id == "gm_read"
-                        and not access.access_identity.present
-                        and stream[2].backing_allocation.startswith("weight:")):
-                    continue
-                # A cache-store output covers the append, while the paged
-                # itinerary reads history with its own modeled residency.
-                if (source.family == "attention" and cache_port is not None and stream[1] == cache_port.port_name
-                        and access.direction == "read" and not access.access_identity.present
-                        and access.logical_bytes > cache_port.physical_bytes):
-                    continue
+            if stream is not None:
                 groups[stream].append((stage, access, count))
     transfers: dict[LeafAccessKey, _LiveTransfer] = {}
-    for (direction, port_name, reuse), runs in groups.items():
+    for stream, runs in groups.items():
+        direction, port_name, reuse = stream
         backing = reuse.die, reuse.backing_allocation
         graph_write = direction == "write" and versions.get(backing) == reuse.tensor_version
-        if direction == "write" and not graph_write and not any(
+        if ((direction == "write" and not graph_write and not any(
             access.access_identity.present for _, access, _ in runs
-        ):
-            continue
-        if any(
-            access.die != die or access.l2_bypass
+        )) or any(
+            access.hit_bytes or access.miss_bytes != access.aligned_bytes
             or (not access.access_identity.present and (
-                access.hit_bytes or access.miss_bytes != access.aligned_bytes
-                or access.dram_service_bytes != access.aligned_bytes or access.aligned_bytes % burst
+                access.dram_service_bytes != access.aligned_bytes or access.aligned_bytes % burst
             ))
-            or access.copy_pipe not in ("mte2_aic", "mte2_aiv", "mte3", "fixpipe")
             or id(stage) in multi_owner or stage.cohort.present
             or (stage.coupled and (len(stage.hbm_accesses) != 1 or stage.work.extended
                                   or any(row != access.copy_pipe for row in primitive_work(stage.work, hw))))
             for stage, access, _ in runs
-        ):
+        )):
+            traffic.footprints.append(_footprint(op, stream, runs, geometry))
             continue
         working_set = sum(access.aligned_bytes * count for _, access, count in runs
                           if not access.access_identity.present)
         cursor = _AccessCursor()
-        persistent = direction == "read" and reuse.backing_allocation.startswith("weight:")
+        streaming = direction == "read" and _streams_weight(op, port_name)
         for stage, access, _ in runs:
             identity = id(stage), id(access)
             size = access.access_identity.value.byte_span if access.access_identity.present else working_set
             transfers[identity] = _LiveTransfer(
                 identity, access, reuse, cursor, size, residency, traffic, cold_read_ms,
-                persistent, str(op.occurrence_key), geometry,
+                streaming, str(op.occurrence_key), geometry,
                 # The residual branch materializes a tensor for a later block.
-                private_write=graph_write and port_name != "residual" and stage.stage_id != "residual_store",
+                private_write=graph_write and port_name != "residual" and stage.stage_role is not StageRole.RESIDUAL_STORE,
                 # Generic transfers historically report private stores as L2 service.
-                report_allocation_as_hit=(stage.stage_id == "transfer" and not (
+                report_allocation_as_hit=(stage.stage_role is StageRole.TRANSFER and not (
                     access.operand_port.present or access.access_identity.present
                 )),
             )
@@ -1464,9 +1691,13 @@ def _uses_serial_prefill_residency(
     )
 
 
-def _residency_access(residency: AdmissionMemoryView, die: int, backing: str, byte_count: int, *, sector_bytes: int, pipe: Literal["mte2_aic", "mte2_aiv", "mte3", "fixpipe"], policy: Literal["normal", "persistent"]="normal") -> tuple[int, int]:
+def _residency_access(
+    residency: AdmissionMemoryView, die: int, backing: str, byte_count: int, *, sector_bytes: int,
+    pipe: Literal["mte2_aic", "mte2_aiv", "mte3", "fixpipe"], direction: Literal["read", "write"] = "read",
+    policy: Literal["normal", "streaming"] = "normal",
+) -> tuple[int, int]:
     runs = AddressRunPlan((AddressRun(0, 1, byte_count, byte_count),), sector_bytes=Slot.of(sector_bytes))
-    pattern = MemoryAccessPattern(backing, 0, die, 0, "read", pipe, byte_count, runs,
+    pattern = MemoryAccessPattern(backing, 0, die, 0, direction, pipe, byte_count, runs,
                                   reuse_key=Slot.of(ReuseKey(die, backing, 0)), cache_policy=policy)
     return residency.admit_access(pattern, Slot.of(byte_count))
 
@@ -1483,16 +1714,16 @@ def _admit_output_ports(
         cursors: dict[_PortStream, _AccessCursor] = {}
         for stage, count in source.stage_runs():
             for access in stage.hbm_accesses:
-                if access.direction != "write" or not access.aligned_bytes or access.l2_bypass:
+                if access.direction != "write" or not access.aligned_bytes:
                     continue
                 stream = _access_stream(op, stage, access, versions or {})
                 if stream is None:
                     continue
                 _, name, key = stream
                 backing = key.die, key.backing_allocation
-                if not residency.has_die(key.die) or (not access.access_identity.present and input_users[backing] <= 0):
-                    continue
                 filled_ports.add(name)
+                if access.l2_bypass or not residency.has_die(key.die):
+                    continue
                 repeats = count
                 if access.access_identity.present:
                     if versions is not None and outputs.get(name) == backing:
@@ -1501,19 +1732,19 @@ def _admit_output_ports(
                 cursor = cursors.setdefault(stream, _AccessCursor())
                 offset, size = _access_range(access, cursor)
                 cursor.offset += (repeats - 1) * size
-                _admit_read_slice(residency, key, arch, access, offset, size * repeats)
+                _admit_slice(residency, key, arch, access, offset, size * repeats)
     for port in op.output_ports:
         backing = _port_backing(op, port, output=True)
         if (input_users[backing] > 0 and port.physical_bytes and not port.onchip_ub_resident
                 and port.port_name not in filled_ports):
             # The leaf already billed the producer's DRAM write. Keep a clean copy of that backing.
             size = ceil(port.physical_bytes / arch.l2_sector_bytes) * arch.l2_sector_bytes
-            _residency_access(residency, *backing, size, sector_bytes=arch.l2_sector_bytes, pipe="mte2_aiv")
+            _residency_access(residency, *backing, size, sector_bytes=arch.l2_sector_bytes, pipe="mte3", direction="write")
 
 
-def _admit_read_slice(
+def _admit_slice(
     view: AdmissionMemoryView, key: ReuseKey, arch: DieMicroarchSpec,
-    access: DirectionalHbmAccess, offset: int, size: int,
+    access: DirectionalHbmAccess, offset: int, size: int, *, streaming: bool = False,
 ) -> ByteLedger:
     memory = view.memory_access_for(key.die)
     geometry = memory.value if memory.present else _default_memory_access(arch)
@@ -1528,9 +1759,9 @@ def _admit_read_slice(
         case other:
             raise ModelingError(f"serial_transfer_unsupported_copy_pipe:{other}")
     pattern = MemoryAccessPattern(
-        key.backing_allocation, key.tensor_version, key.die, 0, "read", pipe,
+        key.backing_allocation, key.tensor_version, key.die, 0, access.direction, pipe,
         access.logical_bytes, runs, reuse_key=Slot.of(key),
-        cache_policy="persistent" if key.backing_allocation.startswith("weight:") else "normal",
+        cache_policy="streaming" if streaming else "normal",
     )
     return admit_memory_ledger(pattern, Slot.of(view), bus_memory_access=Slot.of(geometry), commit=True)[0]
 
@@ -1560,15 +1791,27 @@ def _bind_l2_reads(
     signature: list[tuple[int, int, int, float]] = []
     run_index = 0
 
-    for stage, _ in source.stage_runs():
+    groups: dict[_PortStream, list[_AccessRun]] = defaultdict(list)
+    for stage, count in source.stage_runs():
         for access in stage.hbm_accesses:
             if (access.direction == "read" and access.aligned_bytes and not access.l2_bypass
-                    and (not access.hit_bytes or access.access_identity.present)
                     and view.has_die(access.die) and access.copy_pipe in ("mte2_aic", "mte2_aiv", "mte3", "fixpipe")):
                 stream = _access_stream(op, stage, access, versions or {})
                 if stream is not None:
-                    streams[id(stage), id(access)] = stream
-    if not streams:
+                    groups[stream].append((stage, access, count))
+    footprints: list[_L2Footprint] = []
+    for stream, runs in groups.items():
+        key = stream[2]
+        if any(item.hit_bytes or item.miss_bytes != item.aligned_bytes for _, item, _ in runs):
+            geometry = view.memory_access_for(key.die).value_or(_default_memory_access(arch))
+            footprints.append(_footprint(op, stream, runs, geometry))
+            backing = key.die, key.backing_allocation
+            if input_users[backing] > 0 and _backing_version(versions or {}, backing) == key.tensor_version:
+                users.add((stream[1], key))
+        else:
+            for stage, access, _ in runs:
+                streams[id(stage), id(access)] = stream
+    if not groups:
         return source
 
     def bind(stage: LeafStageSpec) -> LeafStageSpec:
@@ -1581,12 +1824,12 @@ def _bind_l2_reads(
             run_index += 1
             key = stream[2]
             backing = key.die, key.backing_allocation
-            if input_users[backing] > 0 and (versions or {}).get(backing, 0) == key.tensor_version:
+            if input_users[backing] > 0 and _backing_version(versions or {}, backing) == key.tensor_version:
                 users.add((stream[1], key))
             offset, size = _access_range(access, cursors.setdefault(stream, _AccessCursor()))
             if not size:
                 continue
-            ledger = _admit_read_slice(view, key, arch, access, offset, size)
+            ledger = _admit_slice(view, key, arch, access, offset, size, streaming=_streams_weight(op, stream[1]))
             hit = min(access.aligned_bytes, ledger.l2_hit_bytes)
             miss = access.aligned_bytes - hit
             dram = ledger.dram_bus_transaction_bytes
@@ -1606,6 +1849,10 @@ def _bind_l2_reads(
         if not any((id(stage), id(access)) in streams for stage, _ in item.stage_runs()
                    for access in stage.hbm_accesses):
             return item
+        if len(item.owner_cores) > 1 or (item.drain_phase.present and item.wave_repeats > 1):
+            # Distinct owners and repeated drains require the live per-wave
+            # ledger if the admitted range changes the priced stage.
+            raise _SerialL2WaveLimit(f"serial_l2_parallel_wave:{op.occurrence_key}:{item.wave_signature_id}")
         bound: list[WavePhaseSpec] = []
 
         def admit_phase(phase: WavePhaseSpec, result: list[WavePhaseSpec]) -> None:
@@ -1640,6 +1887,8 @@ def _bind_l2_reads(
     waves = tuple(map(wave, source.tile_waves))
     branches = tuple(replace(branch, stages=tuple(map(bind, branch.stages)), tile_waves=tuple(map(wave, branch.tile_waves)))
                      for branch in source.branches)
+    for touch in footprints:
+        view.admit_footprint(touch.pattern)
     for _, key in users:
         backing = key.die, key.backing_allocation
         input_users[backing] -= 1
@@ -1679,13 +1928,14 @@ def _has_launch_floor(source: LeafExecutionProgram, service: DramService) -> boo
 
 
 def _with_launch_floor(source: LeafExecutionProgram, envelope: Slot[DispatchEnvelopeSpec],
-                       cold_read_ms: float, *, service: DramService | None = None) -> LeafExecutionProgram:
+                       cold_read_ms: float, *, service: DramService | None = None,
+                       primitive_table: Slot[PrimitiveTable] = EMPTY_SLOT) -> LeafExecutionProgram:
     """Apply the invocation minimum to scheduled completion."""
     minimum = source.floor.minimum_ms
     if service is None:
         service = dram_service(source)
     if _has_launch_floor(source, service):
-        minimum = max(minimum, envelope.value.min_kernel_floor_ms if envelope.present else 0.0,
+        minimum = max(minimum, kernel_minimum_ms(envelope, primitive_table, source.core_type.lower()),
                       cold_read_ms if service.read_bytes else 0.0)
     return replace(source, floor=replace(source.floor, minimum_ms=minimum)) if minimum != source.floor.minimum_ms else source
 
@@ -1823,14 +2073,20 @@ def _dispatch_terms(op: PhysicalKernelOp, source: LeafExecutionProgram, envelope
     work = source.total_work
     if work.aicpu_ms:
         return framework, host, 0.0, 0.0
-    owner = "aic" if work.total_aic_flops else "aiv"
+    billed = _has_launch_floor(source, source_dram(source)) or any(
+        stage.latency_ms > 0.0 for stage, _ in source.stage_runs()
+    )
     pacing: tuple[float, float] = net_stars_pacing(
-        envelope, primitive_table, owner_kind=owner, minimum_already_billed=_has_launch_floor(source, source_dram(source)),
+        envelope, primitive_table, owner_kind=source.core_type.lower(), minimum_already_billed=billed,
     )
     return framework, host, *pacing
 
 
-_RANK_READY_SKEW_STAGE = "wait_rank_ready_skew"
+_COLLECTIVE_ARRIVAL_ROLES = frozenset({
+    StageRole.RANK_BARRIER,
+    StageRole.CCU_PRESYNC,
+    StageRole.WIRE_EXCHANGE,
+})
 
 
 def _release_rank_arrivals(
@@ -1860,17 +2116,16 @@ def _rank_arrival_waits(engine: Engine, groups: tuple[tuple[ReplayKey, ...], ...
             group = op.hccl_group.value if op.hccl_group.present else None
             if group is None or len(group.ranks) <= 1 or source.execution_kind != "dag":
                 continue
-            stage_ids = {stage.stage_id for stage in source.stages}
             if (source.family == "collectives"
                     and op.abi_binding.implementation_id in {"allreduce", "reduce_scatter", "allgather"}):
                 stage = next((item.stage_id for item in source.stages
-                              if item.stage_id in {"wait_rank_flags", "publish_peer_buffers", "aiv_rank_barrier"}
-                              or item.stage_id.startswith("exchange.")), "")
+                              if item.stage_role in _COLLECTIVE_ARRIVAL_ROLES), "")
             elif source.family == "mc2":
-                stage = "peer_arrival"
+                stage = next((item.stage_id for item in source.stages
+                              if item.stage_role is StageRole.PEER_ARRIVAL), "")
             else:
                 continue
-            if stage not in stage_ids:
+            if not stage:
                 continue
             _, pipeline_stage, rank, _ = op.occurrence_key
             identity = group.group_id, group.ranks, pipeline_stage
@@ -1878,8 +2133,10 @@ def _rank_arrival_waits(engine: Engine, groups: tuple[tuple[ReplayKey, ...], ...
             ordinals[identity, rank] += 1
             cohorts[identity, ordinal][rank] = key
             stages[key] = stage
-            if "publish_operand" in stage_ids:
-                signal_stages[key] = "publish_operand"
+            publish_stage = next((item.stage_id for item in source.stages
+                                  if item.stage_role is StageRole.PUBLISH_OPERAND), "")
+            if publish_stage:
+                signal_stages[key] = publish_stage
     arrivals, waits = {}, {}
     for (identity, _), ranks in cohorts.items():
         if ranks.keys() != set(identity[1]):
@@ -1901,7 +2158,7 @@ def _rank_arrival_waits(engine: Engine, groups: tuple[tuple[ReplayKey, ...], ...
         event_id = f"{names[members[0]]}:participants_arrived"
         after = tuple(dependencies)
         declared_ms = max((stage.latency_ms for key in members for stage in lowered[key].source.stages
-                           if stage.stage_id == _RANK_READY_SKEW_STAGE), default=0.0)
+                           if stage.stage_role is StageRole.RANK_READY_SKEW), default=0.0)
         if declared_ms:
             skew_ready = engine.future(f"{event_id}:skew_ready")
             engine.submit(f"{event_id}:observed", after=after, native_hook=True,
@@ -2007,6 +2264,9 @@ def _normalized_replica_ports(ports: tuple[TensorPortContract, ...], die: int) -
     )
 
 
+_HCCL_WIRE_DELIVERIES = frozenset({"hccl_tx_bytes", "hccl_rx_bytes"})
+
+
 def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowered: Mapping[ReplayKey, LoweredLeafProgram], declarations: Mapping[ReplayKey, PhysicalCaptureDeclaration], cuts: Mapping[ReplayKey, float], fabric_resources: Mapping[str, Resource]) -> dict[int, int]:
     """Find ranks with isomorphic schedules on mutually disjoint resources."""
     reference = []
@@ -2014,10 +2274,16 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
     first = next(iter(by_key.values())).occurrence_key[2]
     port_owners: dict[str, int] = {}
     port_views: dict[int, dict[str, _PortSignature]] = defaultdict(dict)
+    active_ranks = {kernel.occurrence_key[2] for kernel in by_key.values()}
     local_stages: dict[int, tuple[Hashable, ...]] = {}
     checked_stages = set()
     for key, op in by_key.items():
         replica, stage, die, op_id = op.occurrence_key
+        # A rendezvous depends on every active participant, even when the
+        # local service programs on two disjoint dies are isomorphic.
+        if (op.hccl_group.present and lowered[key].source.family in {"collectives", "mc2"}
+                and len(active_ranks.intersection(op.hccl_group.value.ranks)) > 1):
+            return {}
         for io_ports in (op.input_ports, op.output_ports):
             for port in io_ports:
                 head, sep, _ = port.producer_op_id.partition(":")
@@ -2041,7 +2307,11 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
             stage_key = service_die, id(stage_spec)
             if stage_key in checked_stages:
                 continue
-            if (stage_spec.deliveries or any(access.die != service_die for access in stage_spec.hbm_accesses)
+            unreplayable_deliveries = bool(stage_spec.deliveries) and not (
+                source.family == "moe_transport"
+                and all(delivery.counter_id in _HCCL_WIRE_DELIVERIES for delivery in stage_spec.deliveries)
+            )
+            if (unreplayable_deliveries or any(access.die != service_die for access in stage_spec.hbm_accesses)
                     or any(":" in term.pipe for term in stage_spec.work.extended)
                     or any(":" in placement.pipe for placement in stage_spec.placement)
                     or any(":" in alloc.pool for alloc in stage_spec.allocations)
@@ -2114,6 +2384,71 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
 _DEFAULT_SUBMISSION = SubmissionPolicy()
 
 
+def _superkernel_grouped_inputs(
+    op: PhysicalKernelOp, region: SealedSuperKernelProgram,
+) -> dict[int, tuple[PhysicalKernelOp, TensorPortContract, LeafExecutionProgram]]:
+    """Recover each external GMM operand and its own sealed traffic phase.
+
+    Fusion emits external input ports in member order. Duplicate names are
+    renamed at the boundary, while the member stages retain native names.
+    """
+    members = {member.occurrence_key[-1] for member in op.region_members}
+    phases = {phase.occurrence_key[-1]: phase for phase in region.phases}
+    result = {}
+    index = 0
+    for member in op.region_members:
+        external = tuple(port for port in member.input_ports if port.producer_op_id not in members)
+        if isinstance(member.spec, MatrixKernelSpec) and member.spec.grouped.present:
+            phase = phases.get(member.occurrence_key[-1])
+            if phase is None:
+                raise ModelingError(f"subgraph_conservation_violation:missing_grouped_phase:{member.occurrence_key}")
+            remap = {port.port_name: op.input_ports[index + i].port_name for i, port in enumerate(external)}
+            for i, port in enumerate(external, index):
+                fused = op.input_ports[i]
+                bound = port.scales.bound_port
+                if (fused.dtype != port.dtype or fused.logical_shape != port.logical_shape
+                        or (bound and remap.get(bound) != fused.scales.bound_port)):
+                    raise ModelingError(f"subgraph_conservation_violation:grouped_scale_binding:{member.occurrence_key}:{i}")
+                result[i] = member, port, phase
+        index += len(external)
+    if index != len(op.input_ports):
+        raise ModelingError(f"subgraph_conservation_violation:grouped_member_inputs:{op.occurrence_key}")
+    return result
+
+
+def _claim_grouped_input_scales(
+    key: OccurrenceKey, port: TensorPortContract, required: int, declared: int,
+    accesses: Counter[tuple[str, str]], used: Counter[str],
+) -> int:
+    """Debit only the operand's scale reads, once across all of its expert slices."""
+    weight = port.port_name == "weight" or port.port_name.startswith("weight_slice")
+    role = "weight" if weight else "activation"
+    tags = GMM_WEIGHT_SCALE_PORTS if weight else GMM_ACTIVATION_SCALE_PORTS
+    bound = port.scales.bound_port
+    if bound and bound not in tags:
+        raise ModelingError(f"subgraph_conservation_violation:grouped_scale_binding:{key}:{port.port_name}:{bound}")
+    total = sum(accesses["read", name] for name in tags)
+    consumed = used[role]
+    supplied = min(declared, total - consumed)
+    if supplied < required:
+        raise ModelingError(f"subgraph_conservation_violation:insufficient_leaf_scale_traffic:{key}:{port.port_name}")
+    used[role] = consumed + supplied
+    return supplied
+
+
+def _claim_dispatch_output_scales(
+    key: OccurrenceKey, port: TensorPortContract, required: int, accesses: Counter[tuple[str, str]],
+) -> int:
+    """A bound MC2 scale output must supply its own live rows."""
+    actual = accesses["write", port.scales.bound_port]
+    if actual < required:
+        raise ModelingError(
+            f"subgraph_conservation_violation:insufficient_leaf_scale_traffic:{key}:{port.port_name}:"
+            f"{actual}<{required}"
+        )
+    return min(actual, port.scale_bytes)
+
+
 def _dispatch_scale_traffic(
     spec: MoeDispatchKernelSpec, source: LeafExecutionProgram, *, reading: bool,
 ) -> int:
@@ -2124,9 +2459,9 @@ def _dispatch_scale_traffic(
     total = 0
     for stage, repeats in source.stage_runs():
         transferred = round(stage.work.hbm_read_bytes if reading else stage.work.hbm_write_bytes)
-        if stage.stage_id == "scales_alltoallv":
+        if stage.stage_role is StageRole.DISPATCH_SCALES:
             total += repeats * transferred
-        elif stage.stage_id == "dispatch":
+        elif stage.stage_role is StageRole.DISPATCH_PAYLOAD:
             total += repeats * (transferred // row_bytes) * row_scale
     return total
 
@@ -2140,7 +2475,8 @@ def submit_iteration_plan(
     external_events: Mapping[str, float | Event] = MappingProxyType({}),
     engine: Slot[Engine] = EMPTY_SLOT, die_map: Slot[Mapping[int, int]] = EMPTY_SLOT,
     predecessor_events: tuple[Event, ...] = (), namespace: str = "",
-    reuse_replay: bool = False, runner_step: bool | None = None,
+    reuse_replay: bool = False, runner_step: bool | None = None, record_execution: bool = False,
+    resident_phases: tuple[FusedLeafProgram, ...] = (),
 ) -> _SubmittedIteration:
     """[Cohesive-Pipeline] Submit typed occurrences and native peer cohorts onto a shared clock."""
     _reject_diagnostic_input(plan)
@@ -2207,7 +2543,7 @@ def submit_iteration_plan(
         return _bind_fabric(hardware, op, lower(op, hardware), resources)
     validated_sources = set()
     baseline_dram: dict[int, tuple[LeafExecutionProgram, DramService]] = {}
-    scale_accesses: dict[int, tuple[LeafExecutionProgram, dict[tuple[str, str], int], dict[str, int]]] = {}
+    scale_accesses: dict[int, tuple[LeafExecutionProgram, Counter[tuple[str, str]], dict[str, int]]] = {}
 
     def source_dram(source: LeafExecutionProgram) -> DramService:
         # A leaf template's traffic is unchanged by occurrence lineage and
@@ -2216,6 +2552,11 @@ def submit_iteration_plan(
         if (entry := baseline_dram.get(identity)) is None:
             entry = baseline_dram[identity] = source, dram_service(source)
         return entry[1]
+
+    sealed_groups = {
+        (key[0], key[3]): region for key, region in plan.sealed_region_programs
+        if isinstance(region, SealedSuperKernelProgram)
+    }
 
     def subgraph_supply(key: ReplayKey, op: PhysicalKernelOp, source: LeafExecutionProgram) -> tuple[int, int, int]:
         source_key = source_keys[key]
@@ -2226,17 +2567,23 @@ def submit_iteration_plan(
         )
         aic = source.total_work.total_aic_flops
         aiv = source.total_work.total_aiv_ops
-        if op.declared_work.total_aic_flops > 0 and not aic > 0:
+        kernel_aic, kernel_aiv = kernel_work_totals(op)
+        if kernel_aic > 0 and not aic > 0:
             raise ModelingError(f"subgraph_conservation_violation:zero_leaf_aic_flops:{op.occurrence_key}")
         if ((work_demand is not None and work_demand.required_aiv_ops > 0)
-                or (op.declared_work.total_aiv_ops > 0 and op.spec.kind in {"vector_norm", "diffusion"})) and not aiv > 0:
+                or (kernel_aiv > 0 and op.spec.kind in {"vector_norm", "diffusion"})) and not aiv > 0:
             raise ModelingError(f"subgraph_conservation_violation:zero_leaf_aiv_ops:{op.occurrence_key}")
         scale_traffic = 0
+        region = sealed_groups.get(key)
+        by_input = _superkernel_grouped_inputs(op, region) if region is not None else {}
+        grouped_reads: defaultdict[OccurrenceKey, Counter[str]] = defaultdict(Counter)
         for direction, ports in (("input", op.input_ports), ("output", op.output_ports)):
             for index, port in enumerate(ports):
                 entry = required.get((*source_key, f"{key[-1]}:{direction}:{index}:{port.port_name}"))
-                implicit = direction == "input" and implicit_weight_scale_demand(op, port).present
-                count = op.implicit_weight_scale_bytes if implicit else port.scale_bytes
+                member_input = by_input.get(index) if direction == "input" else None
+                owner, original, traffic = member_input or (op, port, source)
+                implicit = direction == "input" and implicit_weight_scale_demand(owner, original).present
+                count = owner.implicit_weight_scale_bytes if implicit else port.scale_bytes
                 scale_demand = entry.required_scale_bytes if entry is not None else 0
                 if count < scale_demand:
                     raise ModelingError(
@@ -2245,18 +2592,28 @@ def submit_iteration_plan(
                     )
                 if not (implicit or (port.scale_dtype.strip().lower() not in {"", "none"} and count)):
                     continue
-                if id(source) not in scale_accesses:
-                    accesses: defaultdict[tuple[str, str], int] = defaultdict(int)
+                if id(traffic) not in scale_accesses:
+                    accesses: Counter[tuple[str, str]] = Counter()
                     untagged: defaultdict[str, int] = defaultdict(int)
-                    for stage, repeats in source.stage_runs():
+                    for stage, repeats in traffic.stage_runs():
                         for access in stage.hbm_accesses:
                             amount = repeats * access.logical_bytes
                             if access.operand_port.present:
                                 accesses[access.direction, access.operand_port.value.value] += amount
                             else:
                                 untagged[access.direction] += amount
-                    scale_accesses[id(source)] = source, dict(accesses), dict(untagged)
-                _, access_map, untagged_map = scale_accesses[id(source)]
+                    scale_accesses[id(traffic)] = traffic, accesses, dict(untagged)
+                _, access_map, untagged_map = scale_accesses[id(traffic)]
+                if (direction == "output" and source.family == "mc2" and port.scales.bound_port
+                        and isinstance(op.spec, MoeDispatchKernelSpec) and op.spec.stage == "dispatch"):
+                    scale_traffic += _claim_dispatch_output_scales(op.occurrence_key, port, scale_demand, access_map)
+                    continue
+                if direction == "input" and (member_input is not None or (
+                        region is None and isinstance(owner.spec, MatrixKernelSpec) and owner.spec.grouped.present)):
+                    scale_traffic += _claim_grouped_input_scales(
+                        owner.occurrence_key, original, scale_demand, count, access_map, grouped_reads[owner.occurrence_key],
+                    )
+                    continue
                 transfer = "read" if direction == "input" else "write"
                 explicit = tuple(
                     side.port_name for side in ports
@@ -2264,7 +2621,6 @@ def submit_iteration_plan(
                     and (not port.producer_op_id or side.producer_op_id == port.producer_op_id)
                     and ("scale" in side.port_name or "scale" in side.producer_port_name)
                 )
-                packed = isinstance(op.spec, MatrixKernelSpec) and op.spec.grouped.present
                 names: tuple[str, ...]
                 if implicit:
                     names = ("scale_b", "weight_scale", "weight_scales", "x2_scale", "scale")
@@ -2274,14 +2630,9 @@ def submit_iteration_plan(
                     names = ()
                 directional = {name: size for (access_direction, name), size in access_map.items()
                                if access_direction == transfer}
-                if packed and port.port_name == "weight" and (implicit or count):
-                    weight_tags = (*names, "scale_b", "weight_scale", "weight_scales", "antiquant_scale",
-                                   "scale_weight", "dequant_scale", "x2_scale")
-                    directional = {name: size for name, size in directional.items()
-                                   if name in weight_tags or name == port.port_name}
                 scale_tagged = any("scale" in name or name in names for name in directional)
                 actual = sum(size for name, size in directional.items() if "scale" in name or name in names)
-                if not implicit or packed:
+                if not implicit:
                     payload = directional.get(port.port_name)
                     if payload is not None:
                         actual += max(0, payload - port.physical_bytes)
@@ -2326,7 +2677,84 @@ def submit_iteration_plan(
     unbound = by_key.copy() if share_local else {}
     _capture_occurrences(by_key, lowered, declarations)
     kernels = tuple(by_key.values())
+    # A resident pair has one invocation and two ordered compute phases. Keep
+    # the original dependency graph and reserve the intermediate across both.
     cuts = dict(plan.directed_wire_cuts_us)
+    starts: dict[ReplayKey, tuple[ReplayKey, tuple[Allocation, ...]]] = {}
+    ends: dict[ReplayKey, tuple[Allocation, ...]] = {}
+    resident_base_lower = _plan_lowering(plan)[1] if resident_phases else None
+    resident_serial_prefill = (
+        bool(resident_phases) and owns_engine
+        and not (schedule is not None and schedule.runner_io and runner_step is not False)
+        and not external_events and not predecessor_events
+        and _uses_serial_prefill_residency(plan, kernels, dependencies, hw, set(ranks.values()))
+    )
+    for pair in resident_phases:
+        first, second = pair.producer.occurrence_key, pair.consumer.occurrence_key
+        writer, reader = (first[0], first[3]), (second[0], second[3])
+        if (writer not in by_key or reader not in by_key or (first[0], first[1], first[2]) != (second[0], second[1], second[2])
+                or by_key[writer].occurrence_key != first or by_key[reader].occurrence_key != second
+                or writer not in dependencies[reader] or writer in starts or reader in ends
+                or writer in ends or reader in starts or writer == reader or reuse_replay or not owns_engine
+                or by_key[writer].stream_id != by_key[reader].stream_id
+                or by_key[writer].capture_mode != by_key[reader].capture_mode
+                or by_key[writer].hccl_group.present or by_key[reader].hccl_group.present
+                or any(lowered[k].source.native_peer.present or k in cuts for k in (writer, reader))):
+            raise ModelingError("modeling_invalid_resident_pair")
+        port_name = pair.producer_port.value
+        writer_ports = by_key[writer].output_ports
+        reader_ports = by_key[reader].input_ports
+        matched_out = tuple(item for item in writer_ports if item.port_name == port_name)
+        matched_in = tuple(
+            item for item in reader_ports
+            if item.producer_op_id == first[3] and item.producer_port_name == port_name
+        )
+        consumers = sum(
+            item.producer_op_id == first[3] and item.producer_port_name == port_name
+            for key, op in by_key.items() if key[0] == first[0]
+            for item in op.input_ports
+        )
+        if len(matched_out) != 1 or len(matched_in) != 1 or consumers != 1:
+            raise ModelingError("modeling_invalid_resident_port")
+        out_port, in_port = matched_out[0], matched_in[0]
+        if (out_port.onchip_ub_resident or in_port.onchip_ub_resident
+                or sum(item.port_name == in_port.port_name for item in reader_ports) != 1
+                or out_port.storage_format != in_port.storage_format
+                or out_port.dtype != in_port.dtype
+                or out_port.physical_bytes != in_port.physical_bytes
+                or out_port.logical_shape != in_port.logical_shape
+                or out_port.physical_shape != in_port.physical_shape
+                or out_port.scale_bytes or in_port.scale_bytes):
+            raise ModelingError("modeling_invalid_resident_port")
+        _validate_resident_sram(pair, hw)
+        if resident_base_lower is not None:
+            base_writer = _occurrence_source(
+                by_key[writer], resident_base_lower.bind(by_key[writer], hw, fabric_resources)[1].source,
+            )
+            base_reader = _occurrence_source(
+                by_key[reader], resident_base_lower.bind(by_key[reader], hw, fabric_resources)[1].source,
+            )
+            _validate_resident_phase_conservation(
+                base_writer, pair.producer, "write", out_port.port_name,
+                allow_bridge=bool(pair.l1_units), serial_prefill=resident_serial_prefill,
+            )
+            _validate_resident_phase_conservation(
+                base_reader, pair.consumer, "read", in_port.port_name,
+                allow_bridge=False, serial_prefill=resident_serial_prefill,
+            )
+        by_key[writer] = replace(by_key[writer], output_ports=tuple(
+            replace(port, onchip_ub_resident=True) if port.port_name == port_name else port for port in writer_ports
+        ))
+        by_key[reader] = replace(by_key[reader], input_ports=tuple(
+            replace(port, onchip_ub_resident=True)
+            if port.producer_op_id == first[3] and port.producer_port_name == port_name else port for port in reader_ports
+        ))
+        token = Allocation(f"resident:{writer}", f"die:{first[2]}:ub", pair.resident_bytes, pair.units)
+        reservations: tuple[Allocation, ...] = (token,)
+        if pair.l1_units:
+            reservations += (Allocation(f"handoff:{writer}", f"die:{first[2]}:l1", pair.resident_bytes, pair.l1_units),)
+        starts[writer] = reader, reservations
+        ends[reader] = reservations
     replay_dies = {}
     runner_io = schedule is not None and schedule.runner_io and runner_step is not False
     active_dies = set(ranks.values())
@@ -2361,10 +2789,16 @@ def submit_iteration_plan(
     conservation = _subgraph_supply_receipt(plan, supplied_aic, supplied_aiv, supplied_scales)
     clock, queues, views = _cohort_engine(hw, lowered, ranks, fabric_resources, engine_slot=engine,
                                          stars_by_die=stars_by_die)
+    if record_execution:
+        if not primitive_table.present:
+            raise ModelingError("recorded_plan_requires_primitive_table")
+        clock.enable_execution_recording(primitive_table_sha256=primitive_table.value.envelope_sha256)
     start_ns = _ns(clock.now)
     scoped_queues = _scoped_stars_queues(clock, kernels, devices, stars_by_die, namespace)
     names = {key: f"{namespace}r{key[0]}:{key[1]}" for key in by_key
              if not replay_dies or ranks[key] == replay_dies[ranks[key]]}
+    if record_execution:
+        clock.bind_execution_owners((owner, by_key[key].occurrence_key) for key, owner in names.items())
     stream_events = {event_id: clock.future(f"{namespace}{event_id}") for event_id in producers}
     for event_id, release in external_events.items():
         stream_events[event_id] = (clock.submit(f"{namespace}{event_id}", release=release)
@@ -2376,17 +2810,17 @@ def submit_iteration_plan(
     groups = _launch_groups(by_key, lowered, launch_dependencies, producers)
     rank_arrivals, rank_waits = (
         _rank_arrival_waits(clock, groups, names, by_key, lowered, stream_events)
-        if not replay_dies and len(set(ranks.values())) > 1 else ({}, {})
+        if len(active_dies) > 1 else ({}, {})
     )
     # The communicator barrier accounts for declared skew once at entry.
-    skew_stage = _RANK_READY_SKEW_STAGE
     for key in rank_waits:
         leaf = lowered[key]
         source = leaf.source
-        if any(stage.stage_id == skew_stage for stage in source.stages):
+        skew_ids = {stage.stage_id for stage in source.stages if stage.stage_role is StageRole.RANK_READY_SKEW}
+        if skew_ids:
             source = replace(
-                source, stages=tuple(stage for stage in source.stages if stage.stage_id != skew_stage),
-                sync_edges=tuple(edge for edge in source.sync_edges if edge.src_stage != skew_stage),
+                source, stages=tuple(stage for stage in source.stages if stage.stage_role is not StageRole.RANK_READY_SKEW),
+                sync_edges=tuple(edge for edge in source.sync_edges if edge.src_stage not in skew_ids),
             )
             lowered[key] = replace(lower_leaf_program(source, hw), dispatch_ms=leaf.dispatch_ms)
     completion = {key: clock.future(f"{name}:complete") for key, name in names.items()}
@@ -2402,10 +2836,7 @@ def submit_iteration_plan(
         and _uses_serial_prefill_residency(plan, kernels, dependencies, hw, active_dies)
     )
     if serial_prefill:
-        arch = hw.microarch.value
-        serial_residency = AdmissionMemoryView(
-            dict.fromkeys(active_dies, int(arch.l2_bytes * arch.l2_effective_fraction)),
-        )
+        serial_residency = _l2_residency_view(hw, active_dies, primitive_table, devices=devices)
         serial_users = Counter(
             _port_backing(op, port) for op in kernels for port in op.input_ports
             if port.producer_op_id and port.producer_port_name and not port.onchip_ub_resident
@@ -2427,10 +2858,11 @@ def submit_iteration_plan(
             serial_prefill = False
         else:
             lowered.update(serial_leaves)
-    unpaced_dies = {
+    declared_stars = {
         die for die, device in devices.items()
-        if serial_prefill and device.stars.present and _stars_is_noop_placeholder(_restore_stars(device.stars.value))
+        if device.stars.present and not _stars_is_noop_placeholder(_restore_stars(device.stars.value))
     }
+    replay_issue_ms = StarsDescriptorQueue.replay_issue_ms(hw.dispatch_envelope, primitive_table)
     attached = EMPTY_SLOT if serial_prefill else _admission_view(clock, hw, views, devices, primitive_table)
     residency = attached.value if attached.present else None
     input_users = Counter(
@@ -2468,6 +2900,7 @@ def submit_iteration_plan(
     dram_by_occurrence: dict[ReplayKey, DramService] = {}
     admitted: dict[ReplayKey, tuple[str, Event]] = {}
     traffic: dict[ReplayKey, _SettledTraffic] = {}
+    active_l2: dict[ReplayKey, str] = {}
     native_status: dict[ReplayKey, LeafNativeStatus] = {key: LeafNativeStatus() for key in names}
     launch_programs: dict[tuple[int, int], LoweredLeafProgram] = {}
     inputs: dict[int, Event] = {}
@@ -2478,7 +2911,8 @@ def submit_iteration_plan(
 
     def submit_dma(die: int, name: str, direction: Literal["h2d", "d2h"], size: int, after: tuple[Event, ...]) -> Event:
         names = dma_paths[die][0 if direction == "h2d" else 1]
-        ready = (clock.submit(f"{name}:startup", after=after, latency=dma_startup_ms),) if dma_startup_ms else after
+        ready = (clock.submit(f"{name}:startup", after=after, latency=dma_startup_ms,
+                              execution_origin=StageRole.TRANSFER),) if dma_startup_ms else after
         copied = clock.submit(name, dict.fromkeys(names, float(size)), after=ready)
         if direction == "d2h":
             dispatch_intervals.append(DispatchInterval("d2h", copied, Slot.of(after)))
@@ -2518,6 +2952,9 @@ def submit_iteration_plan(
             deps.extend(waits)
         name = names[key]
         data_ready = clock.submit(f"{name}:data_ready", after=tuple(dict.fromkeys(deps, True)))
+        if key in ends:
+            admitted[key] = name, data_ready
+            return name, data_ready
         raw = declarations.get(key, _EMPTY_CAPTURE)
         group = _capture_group(op, raw) if op.capture_mode != "eager" else None
         issued = graph_launches.get(group) if group is not None else None
@@ -2545,11 +2982,11 @@ def submit_iteration_plan(
                 dispatch_intervals.append(DispatchInterval("sync", data_ready, Slot.of(after)))
                 after = (*after, data_ready)
             if framework:
-                dispatched = views[die].submit(f"{name}:framework_dispatch", {"framework_dispatch": framework}, after=after)
-                submitted = (views[die].submit(f"{name}:host_submit", {"host_dispatch": host}, after=(dispatched,))
+                dispatched = views[die].submit(f"{name}:framework_dispatch", {"framework_dispatch": framework}, after=after, owner=name)
+                submitted = (views[die].submit(f"{name}:host_submit", {"host_dispatch": host}, after=(dispatched,), owner=name)
                              if host else dispatched)
             elif host:
-                dispatched = submitted = views[die].submit(f"{name}:host_submit", {"host_dispatch": host}, after=after)
+                dispatched = submitted = views[die].submit(f"{name}:host_submit", {"host_dispatch": host}, after=after, owner=name)
             else:
                 dispatched = submitted = clock.submit(f"{name}:host_ready", after=after)
             if framework:
@@ -2568,17 +3005,19 @@ def submit_iteration_plan(
                         clock.submit(f"{name}:descriptor_ready", after=(submitted, data_ready)))
             queue = queues[die] if scoped is None else scoped
             floor = leaf.source.floor
-            if (scoped is not None and die not in unpaced_dies and op.capture_mode == "eager" and not leaf.source.total_work.aicpu_ms
-                    and not floor.dispatch_floor_ms and floor.provenance != "p15_dispatch_envelope"):
-                interval = scoped.spec.issue_interval_us / US_PER_MS
-                first = interval + scoped.spec.first_issue_us / US_PER_MS
-            credit_until = completion[key]
+            declared_pacing = (
+                die in declared_stars and group is None and not leaf.source.total_work.aicpu_ms
+                and not floor.dispatch_floor_ms and floor.provenance != "p15_dispatch_envelope"
+                and companion_parent_id(op) == op.occurrence_key[-1]
+            )
+            credit_until = completion[starts[key][0]] if key in starts else completion[key]
             if group is not None:
                 credit_until = clock.submit(f"{name}:graph_complete", after=tuple(capture_members[group]))
             descriptor_start, issued = queue.submit_ready(
                 clock, name, eligible, credit_until, interval_ms=interval, first_ms=first,
+                declared_pacing=declared_pacing,
             )
-            if interval or first:
+            if declared_pacing or interval or first:
                 dispatch_intervals.append(DispatchInterval("stars", issued))
             dispatch[key] = dispatched, submitted, descriptor_start, issued
             if group is not None:
@@ -2596,12 +3035,12 @@ def submit_iteration_plan(
         if update := task_updates.get(key):
             after = (*after, update)
         ready = clock.submit(f"{name}:ready", after=after)
-        if group is not None and envelope is not None and envelope.graph_task_issue_ms:
-            ready = clock.submit(f"{name}:graph_task_issue", after=(ready,), latency=envelope.graph_task_issue_ms)
+        if group is not None and replay_issue_ms:
+            ready = StarsDescriptorQueue.submit_replay_task(clock, die, name, ready, replay_issue_ms)
             dispatch_intervals.append(DispatchInterval("stars", ready))
         _, launch_ms, _ = _l1_backend_overheads(op, hw.dispatch_envelope)
         if launch_ms:
-            ready = clock.submit(f"{name}:backend_launch", after=(ready,), latency=launch_ms)
+            ready = clock.submit(f"{name}:backend_launch", after=(ready,), latency=launch_ms, execution_origin=StageRole.LAUNCH, owner=name)
         if key in rank_arrivals:
             event, signal = rank_arrivals[key]
             if not signal.present:
@@ -2611,6 +3050,8 @@ def submit_iteration_plan(
                 # Local launch service is modeled separately from rank readiness.
                 arrival_ready = data_ready if leaf.source.family == "collectives" else ready
                 clock.on_complete(arrival_ready, publish_arrival, native_hook=True)
+        if key in starts:
+            ready = clock.submit(f"{name}:resident_acquire", after=(ready,), acquire=starts[key][1])
         dispatch_waits.append((data_ready, ready))
         admitted[key] = name, ready
         return name, ready
@@ -2622,10 +3063,13 @@ def submit_iteration_plan(
         return count
 
     def publish(key: ReplayKey, ready: Event, done: Event, source: LeafExecutionProgram, service: DramService) -> None:
+        if key in ends:
+            done = clock.submit(f"{names[key]}:resident_release", after=(done,), free=ends[key])
         forward_ends[key] = done
         _, _, dcci_ms = _l1_backend_overheads(by_key[key], hw.dispatch_envelope)
         if dcci_ms:
-            done = clock.submit(f"{names[key]}:backend_completion_sync", after=(done,), latency=dcci_ms)
+            done = clock.submit(f"{names[key]}:backend_completion_sync", after=(done,), latency=dcci_ms,
+                                execution_origin=StageRole.SYNC)
             dispatch_intervals.append(DispatchInterval("sync", done))
         events[key] = ready, done, source
         dram_by_occurrence[key] = service
@@ -2643,6 +3087,8 @@ def submit_iteration_plan(
             status.used = status.wave_used or (event_time(done) > event_time(ready) and native_steps() > start_steps)
             status.disabled_reason = "" if status.used else status.wave_reason or native_disabled_reason(clock)
             if residency is not None:
+                if key in active_l2:
+                    residency.exit_stream(ranks[key], active_l2.pop(key))
                 for port in by_key[key].input_ports:
                     if not port.producer_op_id or not port.producer_port_name or port.onchip_ub_resident:
                         continue
@@ -2663,11 +3109,12 @@ def submit_iteration_plan(
         for key in names:
             stats = _SettledTraffic()
             live_transfers = _bind_l2_transfers(by_key[key], lowered[key].source, hw, residency, versions, stats, cold_read_ms)
-            if live_transfers:
+            if live_transfers or stats.footprints:
                 accesses[key] = live_transfers
                 traffic[key] = stats
                 read_keys = {transfer.key
                              for transfer in live_transfers.values() if transfer.access.direction == "read"}
+                read_keys.update(touch.key for touch in stats.footprints if touch.can_credit)
                 managed_reads.update(read_keys)
         # A store becomes private only if all of its consumers use the live L2
         # ledger and the backing has no readers on other dies.
@@ -2676,14 +3123,15 @@ def submit_iteration_plan(
             for identity, access_transfer in live_transfers.items():
                 backing = access_transfer.key.die, access_transfer.key.backing_allocation
                 if access_transfer.access.direction == "read" or (
-                    access_transfer.private_write and managed_reads[access_transfer.key] == input_users[backing]
+                    access_transfer.private_write and residency.write_allocate_for(backing[0])
+                    and managed_reads[access_transfer.key] == input_users[backing]
                     and len(reader_dies[backing[1]]) == 1
                 ):
                     selected[identity] = access_transfer
-                elif access_transfer.access.access_identity.present:
+                elif access_transfer.access.access_identity.present or residency.write_allocate_for(backing[0]):
                     selected[identity] = replace(access_transfer, private_write=False)
             accesses[key] = selected
-            if not accesses[key]:
+            if not accesses[key] and not traffic[key].footprints:
                 del traffic[key]
 
     def start_leaf(key: ReplayKey, name: str, ready: Event) -> None:
@@ -2691,28 +3139,38 @@ def submit_iteration_plan(
         leaf = lowered[key]
         op = by_key[key]
         source = leaf.source
-        transfers = accesses.get(key)
+        transfers = accesses.get(key) or {}
+        stats = traffic.get(key)
+        priced = source
+        if residency is not None and stats is not None:
+            stream = f"{namespace}r{key[0]}:s{op.stream_id}"
+            residency.enter_stream(die, stream)
+            active_l2[key] = stream
+            if stats.footprints:
+                priced = _apply_resident_reads(source, residency, stats, transfers)
         launch_key = id(leaf), die
-        bound = launch_programs.get(launch_key) if not transfers else None
+        reusable = not transfers and priced is source
+        bound = launch_programs.get(launch_key) if reusable else None
         if bound is None:
             bound = leaf
-            if transfers:
-                bound = lower_leaf_program(source, hw, live_accesses=transfers)
+            if not reusable:
+                bound = lower_leaf_program(priced, hw, live_accesses=transfers)
                 bound = replace(bound, dispatch_ms=leaf.dispatch_ms)
             view = views[die]
             bound = bound.bind_rank(LeafResourceBinding(view.resources, view.resource_names, view.pool_names))
-            if not transfers:
+            if reusable:
                 launch_programs[launch_key] = bound
         launch_cold_read_ms = cold_read_ms
-        if transfers and cold_read_ms and not any(
+        if not reusable and cold_read_ms and not any(
             any(access.direction == "read" and access.dram_service_bytes > 0
                 and (id(stage), id(access)) not in transfers for access in stage.hbm_accesses)
             if stage.hbm_accesses else stage.work.hbm_read_bytes > 0
-            for stage, _ in source.stage_runs()
+            for stage, _ in priced.stage_runs()
         ):
             launch_cold_read_ms = 0.0
         service = source_dram(source)
-        source = _with_launch_floor(_occurrence_source(op, source), envelope_slot, launch_cold_read_ms, service=service)
+        source = _with_launch_floor(_occurrence_source(op, source), envelope_slot, launch_cold_read_ms,
+                                    service=service, primitive_table=primitive_table)
         leaf = replace(bound, source=source)
         if key in rank_waits:
             overlap = source.stream_overlap
@@ -2723,8 +3181,11 @@ def submit_iteration_plan(
                            stream_event_ms=leaf.stream_event_ms if overlap.wait_events else 0.0)
         done = leaf.start(clock, name, ready, owner=name, stream_events=stream_events,
                           native_status=native_status[key])
+        if stats is not None and stats.footprints and residency is not None:
+            done = _publish_l2_footprints(clock, name, die, done, residency, stats)
         if cut_us := cuts.get(key):
-            floor = clock.submit(f"{name}:link_floor", after=(ready,), latency=cut_us / US_PER_MS)
+            floor = clock.submit(f"{name}:link_floor", after=(ready,), latency=cut_us / US_PER_MS,
+                                 execution_origin=StageRole.WIRE_EXCHANGE)
             done = clock.submit(f"{name}:transport_done", after=(done, floor))
         publish(key, ready, done, source, service)
 
@@ -2736,13 +3197,15 @@ def submit_iteration_plan(
             for key in members:
                 leaf = lowered[key]
                 service = source_dram(leaf.source)
-                source = _with_launch_floor(leaf.source, envelope_slot, cold_read_ms, service=service)
+                source = _with_launch_floor(leaf.source, envelope_slot, cold_read_ms, service=service,
+                                            primitive_table=primitive_table)
                 lowered[key] = replace(leaf, source=source)
                 dram_by_occurrence[key] = service
             for key, done in _launch_cohort_group(clock, members, admitted, lowered, ranks, views, cohort_idx, namespace):
                 _, ready = admitted[key]
                 if cut_us := cuts.get(key):
-                    floor = clock.submit(f"{names[key]}:link_floor", after=(ready,), latency=cut_us / US_PER_MS)
+                    floor = clock.submit(f"{names[key]}:link_floor", after=(ready,), latency=cut_us / US_PER_MS,
+                                         execution_origin=StageRole.WIRE_EXCHANGE)
                     done = clock.submit(f"{names[key]}:transport_done", after=(done, floor))
                 publish(key, ready, done, lowered[key].source, dram_by_occurrence[key])
         else:
@@ -2843,12 +3306,19 @@ def _subgraph_supply_receipt(
     ))
 
 
+class _StepObserver(Protocol):
+    """Receive the Engine that actually evaluated this plan, before its owner closes it."""
+
+    def __call__(self, engine: Engine, table: PrimitiveTable, /) -> None: ...
+
+
 def build_typed_replay(
     plan: PhysicalKernelPlan, kernels: tuple[PhysicalKernelOp, ...],
     lower: _LowerLeaf | PeriodicLeafLowering, *,
     machine: Slot[Hardware] = EMPTY_SLOT, submission: SubmissionPolicy = _DEFAULT_SUBMISSION,
     primitive_table: Slot[PrimitiveTable] = EMPTY_SLOT,
     external_events: Mapping[str, float | Event] = MappingProxyType({}), reuse_replay: bool = False,
+    step_observer: Slot[_StepObserver] = EMPTY_SLOT,
 ) -> _Replay:
     """[Cohesive-Pipeline] Replay scheduled occurrences and collect their timing and resource receipts."""
     if not kernels:
@@ -2857,7 +3327,7 @@ def build_typed_replay(
     submitted = submit_iteration_plan(plan, kernels, lower, machine=machine, submission=submission,
                                       primitive_table=primitive_table, external_events=external_events,
                                       reuse_replay=reuse_replay,
-                                      runner_step=None)
+                                      runner_step=None, record_execution=step_observer.present)
     engine = submitted.engine
     engine.advance()
     if unresolved := tuple(key for key, event in submitted.completion.items() if event.time is None):
@@ -2990,6 +3460,16 @@ def build_typed_replay(
             scalars.add(die)
     max_time = max(map(event_time, (*submitted.completion.values(), *submitted.result_ready)))
     step_span_ns = max(_ns(max_time), max((receipt.end_ns for receipt in receipts), default=0))
+    if step_observer.present:
+        engine.set_execution_terminals(
+            (*submitted.completion.values(), *submitted.result_ready), physical_plan_sha256=plan.physical_plan_sha256,
+            leaves=tuple(RecordedLeaf(
+                _occurrence_source(op, submitted.leaves[key].source),
+                dram_by_template[key].read_bytes, dram_by_template[key].write_bytes,
+                _ns(event_time(submitted.events[key][0])), _ns(event_time(submitted.events[key][1])),
+            ) for key, op in submitted.occurrences.items()),
+        )
+        step_observer.value(engine, primitive_table.value)
     obs_wall = settle_obs_wall(
         submitted.start_ns,
         min(_ns(event_time(ready)) for ready, _, _ in submitted.events.values()),
@@ -3122,6 +3602,7 @@ def _evaluate_admitted_plan(
     plan: PhysicalKernelPlan, scope: ReceiptScope, *,
     registry: LeafFamilyRegistry, lower: _LowerLeaf | PeriodicLeafLowering,
     primitive_table: Slot[PrimitiveTable], reuse_replay: bool,
+    step_observer: Slot[_StepObserver] = EMPTY_SLOT,
 ) -> EvaluatedOriginReceipt:
     kernels = tuple(kernel for _, planned in plan.kernels_by_rank for kernel in planned)
     context = plan.replay_context.value
@@ -3136,8 +3617,8 @@ def _evaluate_admitted_plan(
             continue
         registry.lookup(leaf_occurrence(kernel, registry))
         admitted.add(key)
-    replay = build_typed_replay(plan, kernels, lower,
-                                primitive_table=primitive_table, reuse_replay=reuse_replay)
+    replay = build_typed_replay(plan, kernels, lower, primitive_table=primitive_table,
+                                reuse_replay=reuse_replay, step_observer=step_observer)
     duration = replay.duration_us
     prefill = sum(view.logical_q_len for requests in requests_by_replica.values()
                   for view in requests if view.phase == "prefill" and not view.padding)
@@ -3251,8 +3732,11 @@ class _SealedRegionKernel:
                     write_bytes += count * stage.work.hbm_write_bytes
         work = ResourceWorkTerms(
             aic_flops=tuple(sorted(matrix.items())),
-            aiv_ops_by_dtype=tuple(sorted(vector.items())),
-            aiv_ops=sum(terms.aiv_ops for terms in works),
+            # A partially typed breakdown would hide every untyped phase
+            # from total_aiv_ops. Keep per-precision terms on the sealed
+            # phases and publish an aggregate only when it is complete.
+            aiv_ops_by_dtype=() if any(w.aiv_ops and not w.aiv_ops_by_dtype for w in works) else tuple(sorted(vector.items())),
+            aiv_ops=sum(terms.total_aiv_ops for terms in works),
             mte1_bytes=sum(terms.mte1_bytes for terms in works),
             mte2_aic_bytes=sum(terms.mte2_aic_bytes for terms in works),
             mte2_aiv_bytes=sum(terms.mte2_aiv_bytes for terms in works),
@@ -3319,10 +3803,9 @@ def _bind_matrix_result_port(program: LeafExecutionProgram, op: PhysicalKernelOp
     # These stages publish the matrix result. Partial Fixpipe spills have
     # their own stage and do not belong to the result allocation.
     port = Slot.of(PortName(op.output_ports[0].port_name))
-    store_stage = "fixpipe" if program.family == "mx_quant_matrix" else "store"
 
     def bind(stage: LeafStageSpec) -> LeafStageSpec:
-        if stage.stage_id != store_stage or len(stage.hbm_accesses) != 1:
+        if stage.stage_role is not StageRole.RESULT_STORE or len(stage.hbm_accesses) != 1:
             return stage
         access, = stage.hbm_accesses
         if access.direction != "write" or access.operand_port.present or access.access_identity.present:
@@ -3338,7 +3821,7 @@ def _align_kv_scatter_read(program: LeafExecutionProgram, arch: DieMicroarchSpec
     if len(program.stages) != 2:
         return program
     load, store = program.stages
-    if load.stage_id != "load_index_cache_source" or store.stage_id != "store_index_cache":
+    if load.stage_role is not StageRole.CACHE_LOAD or store.stage_role is not StageRole.CACHE_STORE:
         return program
     if len(load.hbm_accesses) != 1:
         return program
@@ -3366,7 +3849,7 @@ def _ideal_leaf_occurrence(op: PhysicalKernelOp) -> PhysicalKernelOp:
     return _IdealLeafOccurrence(
         op.occurrence_key, op.source_logical_ids, op.family, op.abi_binding, op.inputs, op.outputs, op.spec,
         op.workspace_bytes, op.hccl_group, op.stream_id, op.capture_mode, op.data_deps, op.control_deps,
-        op.input_ports, op.output_ports, op.stream_overlap, op.declared_work, op.feature_lineage_ids,
+        op.input_ports, op.output_ports, op.stream_overlap, op.feature_lineage_ids,
         op.capture_eligibility, op.semantics, op.logical_attrs,
     )
 
@@ -3388,8 +3871,6 @@ def lower_physical_kernel(
     if sealed_region.present and isinstance(sealed_region.value, SealedSuperKernelProgram):
         raise ModelingError(f"superkernel_sealed_abi_mismatch:{op.occurrence_key}")
     op = leaf_occurrence(op, families)
-    if op.declared_work.fixpipe_bytes:
-        fixpipe_rate(hw, op.occurrence_key)
     descriptor = families.lookup(op)
     abi = op.abi_binding
     if (descriptor.family_name != op.family or op.spec.kind not in descriptor.supported_spec_kinds
@@ -3419,6 +3900,8 @@ def lower_physical_kernel(
         leaf_hw = replace(hw, primitive_binding=replace(hw.primitive_binding, dispatch_envelope=Slot.of(envelope)))
     leaf_op = _ideal_leaf_occurrence(op) if allow_ideal else op
     program = sealed_leaf.value if sealed_leaf.present else descriptor.kernel.build_program(leaf_op, leaf_hw)
+    if program.total_work.fixpipe_bytes:
+        fixpipe_rate(hw, op.occurrence_key)
     if not sealed_leaf.present:
         if program.family in {"matrix", "mx_quant_matrix"} and len(op.output_ports) == 1:
             program = _bind_matrix_result_port(program, op)
@@ -3472,13 +3955,60 @@ def evaluate_physical_plan(
     return _evaluate_physical_plan(plan, scope=scope, reuse_replay=reuse_replay)
 
 
+def evaluate_recorded_plan(
+    plan: PhysicalKernelPlan, *, scope: ReceiptScope | None = None,
+) -> tuple[EvaluatedOriginReceipt, Engine, PrimitiveTable]:
+    """Replay once with full causal evidence and return the Engine used for that receipt."""
+    envelope = _validate_plan_admission(plan)
+    if not plan.replay_context.present:
+        raise ModelingError("physical_plan_replay_context_required")
+    if not envelope.primitive_supply.table_envelope:
+        raise ModelingError("recorded_plan_requires_primitive_table")
+    recorded: list[tuple[Engine, PrimitiveTable]] = []
+
+    def collect(engine: Engine, table: PrimitiveTable) -> None:
+        if table.envelope_sha256 != envelope.primitive_supply.primitive_table_sha256:
+            raise ModelingError("recorded_plan_primitive_table_mismatch")
+        recorded.append((engine, table))
+
+    receipt = _evaluate_physical_plan(plan, scope=scope, reuse_replay=False, step_observer=Slot.of(collect))
+    if len(recorded) != 1:
+        raise ModelingError("recorded_plan_requires_one_execution")
+    engine, table = recorded[0]
+    try:
+        _validate_receipt_plan(receipt, plan, scope if scope is not None else envelope.replay_scope.step_scope)
+    except ModelingError:
+        engine.close()
+        raise
+    engine.bind_recorded_origin(receipt.physical_plan_sha256, receipt.receipt_sha256, hardware_env=Slot.of(plan.hardware_env))
+    return receipt, engine, table
+
+
 @memoized_operation
 def _evaluate_physical_plan(
     plan: PhysicalKernelPlan, *, scope: ReceiptScope | None, reuse_replay: bool,
+    step_observer: Slot[_StepObserver] = EMPTY_SLOT,
 ) -> EvaluatedOriginReceipt:
     check_active_deadline()
+    registry, lower = _plan_lowering(plan)
+    return _evaluate_admitted_plan(
+        plan, scope if scope is not None else plan.execution_envelope.value.replay_scope.step_scope,
+        registry=registry, lower=lower, primitive_table=replay_primitive_table(plan),
+        reuse_replay=reuse_replay and not (plan.sealed_leaf_programs or plan.sealed_region_programs),
+        step_observer=step_observer,
+    )
+
+
+def _plan_lowering(
+    plan: PhysicalKernelPlan, phases: tuple[FusedLeafProgram, ...] = (),
+) -> tuple[DefaultLeafFamilyRegistry, PeriodicLeafLowering]:
     sealed_leaves = dict(plan.sealed_leaf_programs)
     sealed_regions = dict(plan.sealed_region_programs)
+    for pair in phases:
+        for phase in (pair.producer, pair.consumer):
+            if phase.occurrence_key in sealed_regions:
+                raise ModelingError("modeling_nested_resident_region")
+            sealed_leaves[phase.occurrence_key] = phase
     sealed_keys = frozenset(sealed_leaves.keys() | sealed_regions.keys())
     registry = DefaultLeafFamilyRegistry()
     if sealed_regions:
@@ -3506,8 +4036,236 @@ def _evaluate_physical_plan(
             allow_ideal=plan.stack_id == StackReleasePin.IDEAL_TARGET.value,
         )
 
-    return _evaluate_admitted_plan(
-        plan, scope if scope is not None else plan.execution_envelope.value.replay_scope.step_scope,
-        registry=registry, lower=PeriodicLeafLowering(lower, registry, occurrence_bound=sealed_keys),
-        primitive_table=replay_primitive_table(plan), reuse_replay=reuse_replay and not sealed_keys,
+    return registry, PeriodicLeafLowering(lower, registry, occurrence_bound=sealed_keys)
+
+
+def _access_port_name(access: DirectionalHbmAccess) -> str:
+    if access.access_identity.present:
+        return access.access_identity.value.port_name.value
+    return access.operand_port.value.value if access.operand_port.present else ""
+
+
+def _matches_resident_edge(
+    access: DirectionalHbmAccess, direction: Literal["read", "write"], port_name: str,
+) -> bool:
+    return access.direction == direction and _access_port_name(access) == port_name
+
+
+def _validate_resident_sram(pair: FusedLeafProgram, hw: ResolvedHardwareEnv) -> None:
+    if not hw.microarch.present:
+        raise ModelingError("modeling_resident_microarch_required")
+    arch = hw.microarch.value
+    ub_peak = max(pair.producer.memory_delta.ub_peak_bytes, pair.consumer.memory_delta.ub_peak_bytes)
+    l1_peak = max(pair.producer.memory_delta.l1_peak_bytes, pair.consumer.memory_delta.l1_peak_bytes)
+    simt = False
+    for phase in (pair.producer, pair.consumer):
+        acquisitions: Counter[tuple[str, int]] = Counter()
+        for stage, count in phase.stage_runs():
+            simt |= any(term.pipe == "simt_ops" and term.amount > 0 for term in stage.work.extended)
+            for alloc in stage.allocations:
+                if alloc.action == "acquire" and alloc.pool in ("ub", "l1"):
+                    for unit in alloc.units:
+                        acquisitions[alloc.pool, unit] += count * alloc.size_bytes
+        for (pool, _), size in acquisitions.items():
+            if pool == "ub":
+                ub_peak = max(ub_peak, size)
+            else:
+                l1_peak = max(l1_peak, size)
+    ub_limit = arch.ub_bytes
+    if simt:
+        if not arch.simt_supported or arch.simt_ub_carveout_bytes < 0:
+            raise ModelingError("modeling_resident_sram_overflow")
+        ub_limit -= arch.simt_ub_carveout_bytes
+    if pair.resident_bytes <= arch.ub_bytes and ub_peak + pair.resident_bytes > ub_limit:
+        raise ModelingError("modeling_resident_sram_overflow")
+    if pair.l1_units and pair.resident_bytes <= arch.l1_bytes and l1_peak + pair.resident_bytes > arch.l1_bytes:
+        raise ModelingError("modeling_resident_sram_overflow")
+
+
+def _same_non_edge_work(
+    base: ResourceWorkTerms, fused: ResourceWorkTerms, *, allow_bridge: bool,
+) -> bool:
+    if (fused.aic_flops != base.aic_flops or fused.aiv_ops != base.aiv_ops
+            or fused.aiv_ops_by_dtype != base.aiv_ops_by_dtype
+            or fused.mte1_bytes != base.mte1_bytes
+            or fused.hccl_bytes != base.hccl_bytes
+            or fused.aicpu_ms != base.aicpu_ms
+            or fused.fabric_work != base.fabric_work):
+        return False
+    prefix = len(base.extended)
+    if fused.extended[:prefix] != base.extended:
+        return False
+    extra = fused.extended[prefix:]
+    return not extra or (allow_bridge and all(term.pipe == "mte3_ub_l1" for term in extra))
+
+
+def _same_non_edge_access(
+    base: DirectionalHbmAccess, fused: DirectionalHbmAccess, *, allow_serial_read_hit: bool,
+) -> bool:
+    if fused == base:
+        return True
+    if not (allow_serial_read_hit and base.direction == "read" and not base.l2_bypass):
+        return False
+    if replace(
+        fused, hit_bytes=base.hit_bytes, miss_bytes=base.miss_bytes, dram_service_bytes=base.dram_service_bytes,
+    ) != base:
+        return False
+    return (0 <= fused.hit_bytes <= fused.aligned_bytes
+            and fused.hit_bytes + fused.miss_bytes == fused.aligned_bytes
+            and fused.dram_service_bytes <= base.dram_service_bytes)
+
+
+def _validate_resident_phase_conservation(
+    base_leaf: LeafExecutionProgram, fused_leaf: LeafExecutionProgram,
+    edge_dir: Literal["read", "write"], edge_port: str, *, allow_bridge: bool, serial_prefill: bool,
+) -> None:
+    if (fused_leaf.occurrence_key != base_leaf.occurrence_key
+            or fused_leaf.family != base_leaf.family
+            or fused_leaf.implementation_id != base_leaf.implementation_id
+            or fused_leaf.execution_kind != base_leaf.execution_kind
+            or fused_leaf.emitted_ports != base_leaf.emitted_ports
+            or fused_leaf.useful_flops != base_leaf.useful_flops
+            or fused_leaf.hbm_bus_policy != base_leaf.hbm_bus_policy
+            or fused_leaf.sync_edges != base_leaf.sync_edges
+            or fused_leaf.native_peer != base_leaf.native_peer
+            or not _same_non_edge_work(base_leaf.total_work, fused_leaf.total_work, allow_bridge=allow_bridge)):
+        raise ModelingError("modeling_invalid_resident_phase_mutation")
+    base_runs = tuple(base_leaf.service_runs())
+    fused_runs = tuple(fused_leaf.service_runs())
+    if len(base_runs) != len(fused_runs):
+        raise ModelingError("modeling_invalid_resident_phase_mutation")
+    allow_serial_read = serial_prefill and base_leaf.hbm_bus_policy != "l2_bypass"
+    total_removed_dram = 0.0
+    serial_read_saved = 0.0
+    for (b_stage, b_rep, b_own), (f_stage, f_rep, f_own) in zip(base_runs, fused_runs, strict=True):
+        if ((b_stage.stage_id, b_stage.stage_role, b_rep, b_own)
+                != (f_stage.stage_id, f_stage.stage_role, f_rep, f_own)
+                or f_stage.allocations != b_stage.allocations
+                or f_stage.deliveries != b_stage.deliveries
+                or f_stage.caps != b_stage.caps
+                or f_stage.placement != b_stage.placement
+                or f_stage.latency_ms != b_stage.latency_ms
+                or not _same_non_edge_work(b_stage.work, f_stage.work, allow_bridge=allow_bridge)):
+            raise ModelingError("modeling_invalid_resident_phase_mutation")
+        b_edge = tuple(a for a in b_stage.hbm_accesses if _matches_resident_edge(a, edge_dir, edge_port))
+        f_edge = tuple(a for a in f_stage.hbm_accesses if _matches_resident_edge(a, edge_dir, edge_port))
+        b_other = tuple(a for a in b_stage.hbm_accesses if not _matches_resident_edge(a, edge_dir, edge_port))
+        f_other = tuple(a for a in f_stage.hbm_accesses if not _matches_resident_edge(a, edge_dir, edge_port))
+        if len(b_other) != len(f_other):
+            raise ModelingError("modeling_invalid_resident_phase_mutation")
+        if f_edge and (
+            len(f_edge) != len(b_edge)
+            or not all(_same_non_edge_access(ba, fa, allow_serial_read_hit=allow_serial_read)
+                       for ba, fa in zip(b_edge, f_edge, strict=True))
+        ):
+            raise ModelingError("modeling_invalid_resident_phase_mutation")
+        count = b_rep * b_own
+        for ba, fa in zip(b_other, f_other, strict=True):
+            if not _same_non_edge_access(ba, fa, allow_serial_read_hit=allow_serial_read):
+                raise ModelingError("modeling_invalid_resident_phase_mutation")
+            if ba.direction == "read" and fa.dram_service_bytes < ba.dram_service_bytes:
+                serial_read_saved += (ba.dram_service_bytes - fa.dram_service_bytes) * count
+        stage_removed = sum(a.dram_service_bytes for a in b_edge) - sum(a.dram_service_bytes for a in f_edge)
+        total_removed_dram += stage_removed * count
+        if edge_dir == "write":
+            if (f_stage.work.hbm_read_bytes != b_stage.work.hbm_read_bytes
+                    or f_stage.work.hbm_write_bytes + round(stage_removed) + 1e-6 < b_stage.work.hbm_write_bytes):
+                raise ModelingError("modeling_invalid_resident_phase_mutation")
+        else:
+            if (f_stage.work.hbm_write_bytes != b_stage.work.hbm_write_bytes
+                    or f_stage.work.hbm_read_bytes + round(stage_removed) + 1e-6 < b_stage.work.hbm_read_bytes):
+                raise ModelingError("modeling_invalid_resident_phase_mutation")
+    bw, fw = base_leaf.total_work, fused_leaf.total_work
+    if edge_dir == "write":
+        if (fw.hbm_write_bytes + round(total_removed_dram) + 1e-6 < bw.hbm_write_bytes
+                or fw.hbm_read_bytes + serial_read_saved + 1e-6 < bw.hbm_read_bytes):
+            raise ModelingError("modeling_invalid_resident_phase_mutation")
+    else:
+        if (fw.hbm_write_bytes != bw.hbm_write_bytes
+                or fw.hbm_read_bytes + round(total_removed_dram) + serial_read_saved + 1e-6 < bw.hbm_read_bytes):
+            raise ModelingError("modeling_invalid_resident_phase_mutation")
+
+
+def settled_port_dram(
+    plan: PhysicalKernelPlan,
+) -> dict[tuple[OccurrenceKey, Literal["read", "write"], str], int]:
+    """Return settled per-(occurrence, direction, port) DRAM bytes for one baseline replay."""
+    _validate_plan_admission(plan)
+    _, lower = _plan_lowering(plan)
+    kernels = tuple(op for _, group in plan.kernels_by_rank for op in group)
+    submitted = submit_iteration_plan(
+        plan, kernels, lower, primitive_table=replay_primitive_table(plan), record_execution=False,
     )
+    clock = submitted.engine
+    try:
+        clock.advance()
+        frontier = (*submitted.completion.values(), *submitted.result_ready)
+        if any(not event.done for event in frontier):
+            raise ModelingError("modeling_resident_execution_unsettled")
+        totals: defaultdict[tuple[OccurrenceKey, Literal["read", "write"], str], float] = defaultdict(float)
+        for key, op in submitted.occurrences.items():
+            die = op.occurrence_key[2]
+            replay_die = submitted.replay_dies[die] if die in submitted.replay_dies else key[0]
+            template_key = (replay_die, key[1])
+            source = submitted.events[template_key][2]
+            stats = submitted.traffic.get(template_key)
+            access_stats = stats.accesses if stats is not None else None
+            for stage, count in source.stage_runs():
+                for access in stage.hbm_accesses:
+                    port = _access_port_name(access)
+                    if not port:
+                        continue
+                    settled = access_stats.get((id(stage), id(access))) if access_stats is not None else None
+                    dram = settled.dram_bytes if settled is not None else access.dram_service_bytes * count
+                    totals[op.occurrence_key, access.direction, port] += dram
+        return {entry: round(amount) for entry, amount in totals.items()}
+    finally:
+        clock.close()
+
+
+class _SettledPortDramObserver(Protocol):
+    """Receive baseline settled per-(occurrence, direction, port) DRAM totals."""
+
+    def __call__(
+        self, settled: Mapping[tuple[OccurrenceKey, Literal["read", "write"], str], int], /,
+    ) -> None: ...
+
+
+def replay_resident_phases(
+    plan: PhysicalKernelPlan, phases: tuple[FusedLeafProgram, ...], *,
+    settled_ports_observer: Slot[_SettledPortDramObserver] = EMPTY_SLOT,
+) -> tuple[int, tuple[RecordedLeaf, ...]]:
+    """Run a modeling hypothesis without producing an admitted execution receipt."""
+    if settled_ports_observer.present:
+        if phases:
+            raise ModelingError("modeling_invalid_settled_port_query")
+        settled_ports_observer.value(settled_port_dram(plan))
+        return 0, ()
+    _validate_plan_admission(plan)
+    if not phases:
+        raise ModelingError("modeling_empty_resident_replay")
+    _, lower = _plan_lowering(plan, phases)
+    kernels = tuple(op for _, group in plan.kernels_by_rank for op in group)
+    submitted = submit_iteration_plan(
+        plan, kernels, lower, primitive_table=replay_primitive_table(plan), record_execution=True,
+        resident_phases=phases,
+    )
+    clock = submitted.engine
+    try:
+        clock.advance()
+        frontier = (*submitted.completion.values(), *submitted.result_ready)
+        if any(not event.done for event in frontier):
+            raise ModelingError("modeling_resident_execution_unsettled")
+        leaves: list[RecordedLeaf] = []
+        for key, op in submitted.occurrences.items():
+            source = submitted.events[key][2]
+            stats = submitted.traffic.get(key)
+            service = stats.settle(source)[1] if stats is not None else submitted.dram_by_occurrence[key]
+            leaves.append(RecordedLeaf(
+                _occurrence_source(op, source), service.read_bytes, service.write_bytes,
+                _ns(event_time(submitted.events[key][0])), _ns(event_time(submitted.events[key][1])),
+            ))
+        clock.set_execution_terminals(frontier)
+        return clock.execution_trace().span_ns, tuple(leaves)
+    finally:
+        clock.close()

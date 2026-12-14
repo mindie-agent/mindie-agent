@@ -21,28 +21,27 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import PeriodicLeafLowering, evaluate_plan, map_leaf_stages
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import BufferName, PortName, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import BufferName, PortName, ResolvedHardwareEnv, canonical_sha256
 from mindie_agent.sim.ir.leaf_program import LeafStageSpec
+from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.op_extended_contracts import (
     RegionAddressRun,
     RegionTensorObligation,
     WeightByteRange,
 )
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
+from mindie_agent.sim.ir.physical_plan import (
+    PhysicalKernelOp,
+    PhysicalKernelPlan,
+    kernel_work_totals,
+)
 from mindie_agent.sim.ir.subgraph_conservation import verify_declared_work_and_scale_conservation
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
-from mindie_agent.sim.optimization.fusion_witness import (
-    validate_linear_attn_wy_and_state_equivalence,
-)
 from mindie_agent.sim.prediction.runtime.leaf_lowering import LoweredLeafProgram
-from mindie_agent.sim.prediction.runtime.memory_physics import AddressRun
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.public import sdk
-from mindie_agent.sim.rewrite.dual_cert import _region_obligation
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.stacks.vllm_ascend.profiles import sync_moe_route_on_runtime
 
@@ -94,11 +93,14 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
         "layers": 24, "quant": "bf16", "tp": 2, "dp": 1, "ep": 2,
         _MSO: False, "admission_mode": _PROBE,
     })
-    case = parse_case(compose_case(
+    raw = compose_case(
         "kimi-k3", _A3, layers=24, quant="bf16", tp=2, dp=1, ep=2,
         multistream_overlap_shared_expert=False, admission_mode=_PROBE,
-    ))
-    wire = case.runtime.to_dict()
+    )
+    case = parse_case(raw)
+    assert case.runtime.to_dict()[_MSO] is False
+    wire = raw["runtime"]
+    assert isinstance(wire, dict)
     assert wire[_MSO] is False
     metadata = wire["metadata"]
     assert isinstance(metadata, dict)
@@ -123,7 +125,7 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
     synced_metadata = wire["metadata"]
     assert isinstance(synced_metadata, dict)
     assert synced_metadata[_MSO] is False
-    poisoned = replace(case, runtime=replace(case.runtime, metadata=tuple({**synced_metadata, **aliases}.items())))
+    poisoned = parse_case({**raw, "runtime": {**wire, "metadata": {**synced_metadata, **aliases}}})
 
     def evaluate(case: Case) -> EvaluatedOriginReceipt:
         assert case.model.layers == 24
@@ -131,7 +133,7 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
         invocation = evaluator.resolve_invocation(_DECODE)
         plan = evaluator.compile_physical_plan(invocation.program, invocation)
         assert not plan.feature_plan.value.moe.multistream_overlap_shared_expert
-        assert all(op.stream not in _SHARED_STREAMS for ops in invocation.graphs.values() for op in ops)
+        assert all(op.stream not in _SHARED_STREAMS for ops in invocation.logical_graphs.values() for op in ops)
         assert all(
             not kernel.stream_overlap.present or kernel.stream_overlap.value.stream_domain not in _SHARED_STREAMS
             for kernel in _kernels(plan)
@@ -202,7 +204,11 @@ def test_w8a8_fixpipe_epilogue_and_required_vector_work() -> None:
     qkv = next(kernel for kernel in _kernels(plan) if kernel.family == "qkv_projection")
     norm = next(kernel for kernel in _kernels(plan) if kernel.family == "rmsnorm")
     work = spine.lower_kernel(qkv, plan.hardware_env).source.total_work
-    assert qkv.declared_work.total_aiv_ops > 0 and work.total_aiv_ops == 0 and work.fixpipe_bytes > 0
+    # INT8 to BF16 uses a Fixpipe INT32 handoff and a separate vector
+    # epilogue. The subgraph's vector obligation is a lower bound.
+    assert isinstance(qkv.spec, MatrixKernelSpec)
+    assert work.fixpipe_bytes == qkv.spec.m * qkv.spec.n * 4
+    assert work.total_aiv_ops >= kernel_work_totals(qkv)[1] > 0
     assert _evaluate(spine, plan).subgraph_conservation.value.is_clean
 
     def lower(kernel: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
@@ -240,7 +246,8 @@ def test_leaf_scale_supply_excludes_unrelated_payload_traffic() -> None:
     plan = _compile(spine, replace(_DECODE, sequences=(1, 1)))
     projection = next(kernel for kernel in _kernels(plan)
                       if kernel.occurrence_key[0] == 1 and kernel.family == "gate_up_projection")
-    assert projection.implicit_weight_scale_bytes > 0
+    weight = next(port for port in projection.input_ports if port.port_name == "weight")
+    assert weight.scale_bytes > 0 and projection.implicit_weight_scale_bytes == 0
     assert _evaluate(spine, plan).subgraph_conservation.value.is_clean
 
     def erase_scales(stage: LeafStageSpec) -> LeafStageSpec:
@@ -271,11 +278,11 @@ def test_ce_e6b_direct_abi_validation_intercepts_erased_work_and_scale(
     }
     kernel = next(
         kernel for kernel in _kernels(plan)
-        if kernel.declared_work.total_aic_flops > 0
+        if kernel.spec.kind == "matrix" and kernel_work_totals(kernel)[0] > 0
         and (entry := demands.get((*kernel.subgraph_source_key, f"{kernel.occurrence_key[-1]}:compute"))) is not None
         and entry.required_aic_flops > 0
     )
-    zero_work = replace(kernel, declared_work=replace(kernel.declared_work, aic_flops=()))
+    zero_work = replace(kernel, spec=replace(kernel.spec, m=0))
     with pytest.raises(ModelingError, match="^subgraph_conservation_violation:zero_declared_aic_flops:"):
         _with_kernel(plan, zero_work).validate_executable_abis()
 
@@ -338,7 +345,7 @@ def test_evaluator_checks_nonfirst_replica_leaf_supply_with_shared_abi(
     assert {kernel.occurrence_key[0] for kernel in _kernels(plan)} == {0, 1}
     second = next(
         kernel for kernel in _kernels(plan)
-        if kernel.occurrence_key[0] == 1 and kernel.declared_work.total_aic_flops > 0
+        if kernel.occurrence_key[0] == 1 and kernel_work_totals(kernel)[0] > 0
         and kernel.occurrence_key[-1] in first and kernel.abi_binding is first[kernel.occurrence_key[-1]].abi_binding
     )
     first_key = first[second.occurrence_key[-1]].occurrence_key
@@ -361,34 +368,23 @@ def test_evaluator_checks_nonfirst_replica_leaf_supply_with_shared_abi(
         evaluate_plan(plan, "model", registry=spine.leaf_registry, lower=lower)
 
 
-def test_wy_fusion_rejects_missing_or_short_transform_work(
-    bf16_replicas: tuple[Case, CanonicalOriginSpine, StepRequest, PhysicalKernelPlan],
-) -> None:
-    case, _, _, _ = bf16_replicas
-    datapath = datapath_for_die(case.machine.dies[0])
-    for accounted in (0, 1):
-        result = validate_linear_attn_wy_and_state_equivalence(
-            operation="gdn_prefill", lengths=(4,), hq=1, hk=1, hv=1, dk=64, dv=64, chunk_tokens=4,
-            datapath=datapath, wy_transform_flops_accounted=accounted,
-        )
-        assert result.strict_lower_pairs == 6
-        assert result.passed is False
-        assert result.reason == "linear_attn_wy_transform_omitted"
 
 
-def test_dual_cert_preserves_l0_obligation_ranges_and_strides() -> None:
+def test_l0_obligation_seals_ranges_strides_and_visibility() -> None:
     obligation = RegionTensorObligation(
         die=1, allocation_id=BufferName("layer_boundary"), tensor_version=2,
         ranges=(WeightByteRange(0, 128),),
         address_runs=(RegionAddressRun(base_byte=256, stride_bytes=128, rows=3, row_bytes=64),),
         initial_residency=Slot.of("l2_warm"), required_final_visibility=Slot.of("host"),
     )
-    normalized = _region_obligation(obligation)
-    assert (normalized.die, normalized.allocation_id, normalized.tensor_version) == (1, "layer_boundary", 2)
-    assert normalized.ranges == ((0, 128),)
-    assert normalized.address_runs == (AddressRun(base_byte=256, stride_bytes=128, rows=3, row_bytes=64),)
-    assert normalized.initial_residency == "l2_warm"
-    assert normalized.required_final_visibility == "host"
+    # Identity must change with the address set, data version or final visibility.
+    for altered in (
+        replace(obligation, tensor_version=3),
+        replace(obligation, address_runs=(replace(obligation.address_runs[0], stride_bytes=256),)),
+        replace(obligation, ranges=(WeightByteRange(0, 64),)),
+        replace(obligation, required_final_visibility=EMPTY_SLOT),
+    ):
+        assert canonical_sha256(altered) != canonical_sha256(obligation)
 
 
 def test_alternating_conservation_overhead(
@@ -401,8 +397,9 @@ def test_alternating_conservation_overhead(
     aic: dict[tuple[int, int, int, str], int] = defaultdict(int)
     aiv: dict[tuple[int, int, int, str], int] = defaultdict(int)
     for kernel in _kernels(plan):
-        aic[kernel.subgraph_source_key] += round(kernel.declared_work.total_aic_flops)
-        aiv[kernel.subgraph_source_key] += round(kernel.declared_work.total_aiv_ops)
+        k_aic, k_aiv = kernel_work_totals(kernel)
+        aic[kernel.subgraph_source_key] += k_aic
+        aiv[kernel.subgraph_source_key] += k_aiv
 
     def verify() -> None:
         assert verify_declared_work_and_scale_conservation(plan.subgraph_demand.value, aic, aiv, {}).is_clean

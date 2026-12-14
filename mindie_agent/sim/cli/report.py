@@ -19,7 +19,7 @@
       ``vllm-ascend`` and Diffusion/DiT to ``diffusion-native``), parses
       ``--from-script <serve.sh>`` statically through ``adapter.launch_codec``,
       resolves checkpoints once without bare-string re-expansion, accepts
-      Pass-2 ``--rewrite-plan <plan.json>`` & ``--mode {modeling,simulation}``,
+      ``--mode {modeling,simulation}`` and optional execution attribution,
       and writes ``*_comparison.xlsx``, ``*_trace_view.json``, ``< 8 KB``
       ``*_agent_brief.json``, optional ``*_optimized_serve.sh`` (strictly when
       ``--from-script`` is supplied), and a stdout Markdown digest;
@@ -58,7 +58,6 @@ from typing import (
     TypeAlias,
     TypedDict,
     TypeGuard,
-    TypeVar,
     Unpack,
     runtime_checkable,
 )
@@ -105,10 +104,6 @@ from mindie_agent.sim.export.public_view import (
     project_export_surface,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
-from mindie_agent.sim.optimization.framework_solver import (
-    COMPARISON_STARTED_MONO,
-    SolveBudgetExhausted,
-)
 from mindie_agent.sim.prediction.network.sla import _prefill_chunk_schedule
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO, check_active_deadline
 from mindie_agent.sim.prediction.structure import parse_case
@@ -117,7 +112,6 @@ from mindie_agent.sim.public.reporting import (
     build_export_bundle,
     evaluate_origin,
     export_msprof_trace,
-    project_tiered_floor,
 )
 from mindie_agent.sim.public.workflow_launch import (
     apply_launch_runtime_constraints,
@@ -129,10 +123,8 @@ from mindie_agent.sim.schema.case import (
     validate_speculative_acceptance,
 )
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
-    PlainJsonValue,
     normalize_json,
     normalize_json_object,
     plain_json_value,
@@ -230,7 +222,6 @@ class _ReportArgs(Protocol):
     pp: int | None
     prefix: str | None
     prompt_tokens: int | None
-    rewrite_plan: str | Path | None
     spec_method: str | None
     spec_tokens: int | None
     stack: str | None
@@ -536,28 +527,100 @@ def _launch_wire_record(value: JsonValue, field: str) -> JsonObject:
     return wire_mapping(value, field)
 
 
+def _apply_env_vars_to_environment(runtime: _WireRecord, env_vars: Mapping[str, JsonValue]) -> None:
+    if not env_vars or not isinstance(runtime.get("environment"), Mapping):
+        return
+    env_dict = _record(runtime["environment"], "environment")
+    for key, target in (
+        ("HCCL_OP_EXPANSION_MODE", "expansion_mode"),
+        ("hccl_op_expansion_mode", "expansion_mode"),
+        ("PYTORCH_NPU_ALLOC_CONF", "allocator_settings"),
+        ("cann_version", "cann_version"),
+    ):
+        if key in env_vars:
+            raw_str = env_vars[key]
+            if isinstance(raw_str, str) and raw_str.strip():
+                env_dict[target] = raw_str.strip()
+    if "HCCL_ALGO" in env_vars:
+        raw_algo = env_vars["HCCL_ALGO"]
+        if isinstance(raw_algo, str):
+            env_dict["hccl_algorithms"] = raw_algo
+    for key, target in (
+        ("TASK_QUEUE_ENABLE", "task_queue_level"),
+        ("task_queue_level", "task_queue_level"),
+        ("HCCL_BUFFSIZE", "hccl_buffsize_mib"),
+        ("hccl_buffsize_mib", "hccl_buffsize_mib"),
+        ("HCCL_BUFFSIZE_EP", "hccl_buffsize_ep_mib"),
+        ("hccl_buffsize_ep_mib", "hccl_buffsize_ep_mib"),
+    ):
+        if key in env_vars:
+            raw_num = env_vars[key]
+            if isinstance(raw_num, (int, float, str)) and not isinstance(raw_num, bool):
+                val = int(raw_num)
+                env_dict[target] = val
+                if target == "hccl_buffsize_mib":
+                    env_dict["configured_hccl_buffsize_mib"] = val
+    for key, target in (
+        ("HCCL_INTRA_ROCE_ENABLE", "hccl_intra_roce_enable"),
+        ("hccl_intra_roce_enable", "hccl_intra_roce_enable"),
+        ("HCCL_INTRA_PCIE_ENABLE", "hccl_intra_pcie_enable"),
+        ("hccl_intra_pcie_enable", "hccl_intra_pcie_enable"),
+    ):
+        if key in env_vars:
+            raw_flag = env_vars[key]
+            env_dict[target] = (
+                raw_flag if isinstance(raw_flag, bool)
+                else str(raw_flag).strip().lower() in {"1", "true", "yes", "on"}
+            )
+
+
 def _apply_script_overrides_to_case(raw_case: _WireRecord, script_info: _ScriptInfo) -> _WireRecord:
     runtime = _record_field(raw_case, "runtime")
-    runtime_details = _record_field(runtime, "metadata")
-    inputs = _record_field(_record_field(runtime_details, "single_spine"), "contract_inputs")
-    options = _record_field(inputs, "requested_options")
+    spine_contract = runtime.get("spine_contract")
+    options: _WireRecord | None = (
+        _record_field(_record(spine_contract, "spine_contract"), "requested_options")
+        if isinstance(spine_contract, Mapping) else None
+    )
+    # JSON wire input for Software.from_mapping.
+    raw_legacy_meta = runtime.get("metadata")
+    legacy_meta: _WireRecord | None = _record(raw_legacy_meta, "metadata") if isinstance(raw_legacy_meta, Mapping) else None
+    legacy_options: _WireRecord | None = None
+    if legacy_meta is not None and isinstance(legacy_meta.get("single_spine"), Mapping):
+        legacy_inputs = _record_field(_record(legacy_meta["single_spine"], "single_spine"), "contract_inputs")
+        legacy_options = _record_field(legacy_inputs, "requested_options")
     flags = STACK_HOOKS.get().normalize_wire(normalize_json_object(script_info["flags"]))
     limits = script_info["limits"]
     compilation = _launch_wire_record(flags["compilation_config"], "report_invalid_compilation_config")
-    options.update(flags)
-    runtime_details["env_vars"] = dict(_launch_wire_record(flags["env_vars"], "report_invalid_env_vars"))
+    if options is not None:
+        options.update(flags)
+    if legacy_options is not None:
+        legacy_options.update(flags)
+    env_vars = dict(_launch_wire_record(flags["env_vars"], "report_invalid_env_vars"))
+    _apply_env_vars_to_environment(runtime, env_vars)
+    if legacy_meta is not None:
+        legacy_meta["env_vars"] = env_vars
     if compilation:
         if capture_mode := compilation.get("cudagraph_mode"):
-            options["cudagraph_mode"] = capture_mode
+            if options is not None:
+                options["cudagraph_mode"] = capture_mode
+            if legacy_options is not None:
+                legacy_options["cudagraph_mode"] = capture_mode
         capture_extensions: JsonObject = {}
         compiled = _compilation_fields(
             {"compilation_config": compilation}, capture_extensions, str(runtime["graph_capture_mode"]),
         )
         if capture_extensions:
-            runtime_details.update(capture_extensions)
+            if "captured_execution_mode" in capture_extensions and isinstance(runtime.get("stack_context"), Mapping):
+                stack_ctx = _record(runtime["stack_context"], "stack_context")
+                stack_ctx["captured_execution_mode"] = capture_extensions["captured_execution_mode"]
+            if legacy_meta is not None:
+                legacy_meta.update(capture_extensions)
         runtime.pop("compilation_config", None)
         runtime.update(compiled)
-        options.update(compiled)
+        if options is not None:
+            options.update(compiled)
+        if legacy_options is not None:
+            legacy_options.update(compiled)
     for key in ("max_model_len", "max_num_seqs", "max_num_batched_tokens"):
         if key in limits:
             runtime[key] = limits[key]
@@ -567,29 +630,18 @@ def _apply_script_overrides_to_case(raw_case: _WireRecord, script_info: _ScriptI
         if key in flags:
             runtime[key] = flags[key]
     if flags["enforce_eager"]:
-        runtime_details["enforce_eager"] = True
-        runtime_details["captured_execution_mode"] = "NONE"
+        stack_ctx = _record(runtime.setdefault("stack_context", {}), "stack_context")
+        stack_ctx["captured_execution_mode"] = "NONE"
+        if legacy_meta is not None:
+            legacy_meta["enforce_eager"] = True
+            legacy_meta["captured_execution_mode"] = "NONE"
         runtime.pop("compilation_config", None)
         runtime.update(graph_capture_mode="none", enable_torch_compile=False, enable_npugraph_ex=False)
-        options.update(graph_capture_mode="none", cudagraph_mode="NONE", enable_torch_compile=False)
+        if options is not None:
+            options.update(graph_capture_mode="none", cudagraph_mode="NONE", enable_torch_compile=False)
+        if legacy_options is not None:
+            legacy_options.update(graph_capture_mode="none", cudagraph_mode="NONE", enable_torch_compile=False)
     return raw_case
-
-
-def _load_rewrite_plan(path: str | Path | None) -> PlainJsonValue:
-    if not path:
-        return None
-    target = Path(path).expanduser()
-    if not target.is_file():
-        raise FileNotFoundError(f"rewrite_plan_not_found:{target}")
-    if target.stat().st_size > MAX_SCRIPT_BYTES:
-        raise ModelingError("rewrite_plan_exceeds_50_mib_limit")
-    try:
-        loaded: PlainJsonValue = json.loads(target.read_text(encoding="utf-8-sig"))
-        return loaded
-    except TimeoutError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise ModelingError(f"rewrite_plan_invalid:{target}:{exc}") from exc
 
 
 def _estimate_auto_num_devices(model_spec: ModelSpec, sku: str, weight_quant: _QuantInput) -> int:
@@ -663,7 +715,6 @@ class _SolveOptions(TypedDict):
     mtp_proposal_tokens: int | None
     mtp_acceptance_length: float | None
     apply_target_envelope: bool
-    rewrite_plan: PlainJsonValue
     allow_unbound_formula: bool
     deadline_monotonic: float | None
     compose_overrides: NotRequired[Mapping[str, str]]
@@ -742,7 +793,7 @@ def _auto_solve_report_layout(
     deployment_mode: str, kv_pooling: str | bool | None = None,
     runtime_stack: str | None = None, feature_track: str | None = None,
     mtp_proposal_tokens: int | None = None, mtp_acceptance_length: float | None = None,
-    apply_target_envelope: bool = False, rewrite_plan: PlainJsonValue = None,
+    apply_target_envelope: bool = False,
     allow_unbound_formula: bool = True, phase: str = "decode",
     pinned_parallel: Mapping[str, int] | None = None, max_sequences_per_dp: int | None = None,
     spec_method: str | None = None,
@@ -778,7 +829,7 @@ def _auto_solve_report_layout(
         topology_preset=topology_preset, allow_unconstrained_ttft=(eff_ttft is None),
         runtime_stack=runtime_stack, feature_track=feature_track,
         mtp_proposal_tokens=mtp_proposal_tokens, mtp_acceptance_length=mtp_acceptance_length,
-        apply_target_envelope=apply_target_envelope, rewrite_plan=rewrite_plan,
+        apply_target_envelope=apply_target_envelope,
         allow_unbound_formula=allow_unbound_formula,
         deadline_monotonic=active_deadline.value if active_deadline.present else None,
     )
@@ -994,14 +1045,18 @@ def _report_column(
             indexer_kv_dtype=idx_kv, spec_method=spec_method if proposals else None, _stack_phase=phase,
             role=role if role in {"pd_prefill", "pd_decode"} else None, **parallel, **col_kw, **launch_kw,
         )
-        runtime_details = _record_field(_record_field(raw, "runtime"), "metadata")
-        if spec_method:
-            runtime_details["requested_spec_method"] = spec_method
+        raw_runtime = _record_field(raw, "runtime")
+        # JSON wire input for Software.from_mapping.
+        raw_legacy_meta = raw_runtime.get("metadata")
+        if isinstance(raw_legacy_meta, Mapping):
+            legacy_meta = _record(raw_legacy_meta, "metadata")
+            if spec_method:
+                legacy_meta["requested_spec_method"] = spec_method
+            if role == "pd_decode":
+                legacy_meta["ready_state_assumption"] = {
+                    "source": "pre_populated_hbm", "context_tokens": col_kw["prompt_tokens"], "layout": "paged_kv",
+                }
         prompt = col_kw["prompt_tokens"]
-        if role == "pd_decode":
-            runtime_details["ready_state_assumption"] = {
-                "source": "pre_populated_hbm", "context_tokens": prompt, "layout": "paged_kv",
-            }
         request = StepRequest(
             phase=phase, tokens=prompt if phase == "prefill" else 1 + proposals,
             context=0 if phase == "prefill" else prompt, sequences=conc, scope="model",
@@ -1246,9 +1301,9 @@ def _build_report_brief(
     except ExportContractError as exc:
         if str(exc) != _REQUIRED_FIELDS_EXCEED_BUDGET:
             raise
-        # The workbook and report receipt carry the full ladder evidence.
+        # The workbook and report retain all replayed candidates.
         brief = {**build_agent_brief(
-            before, dc_replace(after, co_design_opportunities=(), tiered_optimization_ladder=EMPTY_SLOT), **options,
+            before, dc_replace(after, co_design_opportunities=(), modeling_report=EMPTY_SLOT), **options,
         )}
         counts = _record_field(_record_field(brief, "compaction_receipt"), "omitted_counts")
         counts["codesign_opportunities"] = len(after.co_design_opportunities)
@@ -1295,8 +1350,17 @@ def _emit_report_artifacts(
             workload_checkpoint: _WireRecord | None = None
             if "workload_checkpoint" in script_info:
                 workload_checkpoint = asdict(script_info["workload_checkpoint"])
+            # The bounded CLI preview keeps the first 16 fields. Keep the actual
+            # workload and effective speculation visible even for large launches.
             launch_audit = {
                 "stack_id": ingress.stack_id, "source": ingress.source_label,
+                "active_sequences": before_facts["dp"] * before_facts["concurrency"],
+                "sequences_per_replica": {"before": before_facts["concurrency"], "tuned": tuned_facts["concurrency"],
+                                          "after": after_bundle.memory_ledger.concurrency},
+                "speculative": {"requested_method": args.spec_method or script_info["spec_method"],
+                                "effective_method": tuned_facts["spec_method"] if tuned_facts["spec_proposals"] else None,
+                                "proposal_tokens": tuned_facts["spec_proposals"],
+                                "draft_checkpoint": script_info.get("tuned_draft") or None},
                 "checkpoint": checkpoint_fields,
                 "workload_checkpoint": workload_checkpoint,
                 "launch_status": "template" if template else "verified",
@@ -1309,18 +1373,11 @@ def _emit_report_artifacts(
                 "indexer_kv_dtype": script_info["indexer_kv_dtype"],
                 "checkpoint_kv_scale_dtype": script_info["flags"]["checkpoint_kv_scale_dtype"] or None,
                 "checkpoint_kv_offset_dtype": script_info["flags"]["checkpoint_kv_offset_dtype"] or None,
-                "speculative": {"requested_method": args.spec_method or script_info["spec_method"],
-                                "effective_method": tuned_facts["spec_method"] if tuned_facts["spec_proposals"] else None,
-                                "proposal_tokens": tuned_facts["spec_proposals"],
-                                "draft_checkpoint": script_info.get("tuned_draft") or None},
                 "compilation": compilation,
                 "compilation_dialect": script_info["flags"]["compilation_dialect"],
                 "compilation_modeling_limitations": script_info["flags"]["compilation_modeling_limitations"],
                 "flag_dispositions": ledger,
                 "model_parameterized": bool(ingress.model_parameter) or weights_changed,
-                "active_sequences": before_facts["dp"] * before_facts["concurrency"],
-                "sequences_per_replica": {"before": before_facts["concurrency"], "tuned": tuned_facts["concurrency"],
-                                          "after": after_bundle.memory_ledger.concurrency},
                 "comparison_workload": {
                     "before": _report_column_workload(before_bundle), "after": _report_column_workload(after_bundle),
                 },
@@ -1356,7 +1413,7 @@ def _emit_report_artifacts(
 
     aligned = align_before_after_operators(before_bundle, after_bundle)
     matched = before_bundle.origin_receipt_sha256 and (
-        after_bundle.effective_config.get("tiered_baseline_origin_sha256") == before_bundle.origin_receipt_sha256
+        after_bundle.effective_config.get("comparison_baseline_origin_sha256") == before_bundle.origin_receipt_sha256
     )
     cmp_req = build_default_comparison_request(
         before_bundle, after_bundle,
@@ -1420,23 +1477,6 @@ def _report_tracks(*, compare_track: str, target_track: str, enforce_eager: bool
     if raw_after not in STACK_TRACKS:
         raise ModelingError(f"invalid_stack_track:{raw_after!r}")
     return "eager" if enforce_eager else raw_before, raw_after
-
-
-_BeforeBundle = TypeVar("_BeforeBundle", bound=ExportBundle)
-
-
-def _project_comparison_floor(before: _BeforeBundle, after: ExportBundle) -> _BeforeBundle:
-    ladder = after.effective_config.get("tiered_optimization_ladder")
-    baseline_origin = after.effective_config.get("tiered_baseline_origin_sha256")
-    if ladder is not None and baseline_origin and baseline_origin == before.origin_receipt_sha256:
-        resources = after.effective_config["tiered_root_tight_resources"]
-        if isinstance(resources, str) or not isinstance(resources, Sequence):
-            raise ModelingError("report_invalid_tiered_root_resources")
-        return project_tiered_floor(
-            before, wire_mapping(ladder, "report_invalid_tiered_ladder"),
-            tight_resources=tuple(str(resource) for resource in resources),
-        )
-    return before
 
 
 def _report_execution_track(track: str) -> str:
@@ -1533,7 +1573,7 @@ class _ReportColumns(TypedDict):
 def _solve_report_columns(
     *, args: _ReportArgs, model_arg: _ModelInput, policy: _QuantPolicy,
     script_info: _ScriptInfo | None, dep_mode: DeploymentMode, eff_phase: Phase,
-    eff_ttft: float | None, mode: str, rewrite_plan: PlainJsonValue, topo_preset: str | None,
+    eff_ttft: float | None, mode: str, topo_preset: str | None,
     prompt_tokens: int, output_tokens: int, before_track: str, after_track: str,
     before_quant: _QuantInput, before_kv: str | None,
     after_quant: _QuantInput, after_kv: str | None, after_idx_kv: str | None,
@@ -1560,8 +1600,6 @@ def _solve_report_columns(
         and args.concurrency is not None and (args.ep is not None or not _is_moe_model(policy["model_spec"]))
     )
     has_target_after = after_track == "target"
-    if rewrite_plan is not None and not has_target_after:
-        raise ModelingError("report_rewrite_plan_requires_target_track")
     explicit_spec = args.spec_tokens
     if explicit_spec is None and script_info is not None:
         explicit_spec = script_info["spec_tokens"]
@@ -1625,8 +1663,8 @@ def _solve_report_columns(
             feature_track=_report_execution_track(after_track),
             # The report verifies and times synthesis at the selected workload.
             # Per-probe synthesis repeats full model work across the sizing ramp.
-            apply_target_envelope=has_target_after and mode == MODE_MODELING and rewrite_plan is not None,
-            rewrite_plan=rewrite_plan if has_target_after else None, allow_unbound_formula=(mode == MODE_MODELING),
+            apply_target_envelope=False,
+            allow_unbound_formula=(mode == MODE_MODELING),
         )
         after_par = _parallel_values(layout_after)
         conc = int(layout_after["concurrency"])
@@ -1638,7 +1676,7 @@ def _solve_report_columns(
         elif script_info:
             layout_tuned = _auto_solve_report_layout(
                 **common_solve, quant=after_quant, kv_cache_dtype=after_kv, indexer_kv_dtype=after_idx_kv,
-                feature_track="shipping", apply_target_envelope=False, rewrite_plan=None, allow_unbound_formula=False,
+                feature_track="shipping", apply_target_envelope=False, allow_unbound_formula=False,
             )
             tuned_par, tuned_conc = _parallel_values(layout_tuned), int(layout_tuned["concurrency"])
             before_par = _parallel_values(script_info)
@@ -1648,7 +1686,7 @@ def _solve_report_columns(
             layout_before = _auto_solve_report_layout(
                 **common_solve, quant=before_quant, kv_cache_dtype=before_kv, indexer_kv_dtype=policy["indexer_kv_dtype"],
                 feature_track=_report_execution_track(before_track),
-                apply_target_envelope=False, rewrite_plan=None, allow_unbound_formula=False,
+                apply_target_envelope=False, allow_unbound_formula=False,
             )
             before_par = _parallel_values(layout_before)
             before_conc = int(layout_before["concurrency"])
@@ -1819,7 +1857,6 @@ class _PrefillEvaluationOptions(_EvaluationEvidence):
     engram_host_offload: bool | None
     apply_target_envelope: bool
     target_synthesis: bool
-    rewrite_plan: PlainJsonValue
     allow_unbound_formula: bool
 
 
@@ -1832,7 +1869,6 @@ class _OriginEvaluationOptions(_EvaluationEvidence, total=False):
     apply_target_envelope: bool
     target_synthesis: bool
     comparison_baseline: StepEvaluation | None
-    rewrite_plan: PlainJsonValue
     allow_unbound_formula: bool
 
 
@@ -1974,15 +2010,17 @@ def _assemble_report_receipt(
                 "reason": "hbm_capacity_oom", "capacity_failures": failures, "components_at_peak": components,
             },
         )
-    if ladder := after_bundle.effective_config.get("tiered_optimization_ladder"):
-        receipt["tiered_optimization_ladder"] = ladder
-        coverage = wire_mapping(after_bundle.effective_config["tiered_optimization_coverage"], "report_invalid_tiered_coverage")
-        receipt["coverage_receipt"] = {**coverage, "completed_candidates": coverage["covered_frontier_count"]}
-        if hbm_feasible and coverage["status"] != "complete" and coverage["unresolved_candidates"]:
-            receipt.update(
-                domain_outcome="partial", status="partial_budget_exceeded",
-                error_code="SIM_BUDGET_EXHAUSTED", budget_exceeded=True,
-            )
+    if after_bundle.modeling_report.present:
+        from mindie_agent.sim.export.modeling import modeling_payload
+
+        modeled = after_bundle.modeling_report.value
+        receipt["modeling"] = modeling_payload(modeled)
+        receipt["coverage_receipt"] = {
+            "fusion_candidates": modeled.fusion_candidates,
+            "fusion_evaluated": modeled.fusion_evaluated,
+            "optimization_candidates": modeled.optimization_candidates,
+            "optimization_evaluated": modeled.optimization_evaluated,
+        }
     if prefill_ttft_ms is not None:
         receipt["prefill_ttft_ms"] = round(prefill_ttft_ms, STEP_MS_ROUND_DIGITS)
     if args.concurrency is not None:
@@ -2005,10 +2043,12 @@ def _redact_model_fields(values: Mapping[str, JsonValue]) -> tuple[tuple[str, Js
 
 def _public_recorded_model(model: ModelSpec, identity: str) -> ModelSpec:
     name = public_checkpoint_model_name(model, identity)
-    model_fields = {**{key: value for key, value in model.metadata}, "launch_checkpoint_identity": identity}
     quant_source = {**dict(model.quant.value.source), "checkpoint": identity}
+    redacted_repo = _redact_text(model.checkpoint_repo_id) if model.checkpoint_repo_id else ""
     return dc_replace(
-        model, name=name, metadata=_redact_model_fields(model_fields),
+        model,
+        name=name,
+        checkpoint_repo_id=redacted_repo,
         catalog_facts=_redact_model_fields(dict(model.catalog_facts)),
         quant=Slot.of(dc_replace(model.quant.value, source=tuple(
             (key, _redact_text(value)) for key, value in sorted(quant_source.items())
@@ -2037,17 +2077,10 @@ def run_report_command(args: argparse.Namespace) -> _WireRecord:
         work_deadline = wall.deadline_monotonic - min(wall.cleanup_grace_s, budget / 2)
         deadline = work_deadline if previous is None else min(previous, work_deadline)
     token = active.set(Slot.of(deadline) if deadline is not None else EMPTY_SLOT)
-    comparison_token = COMPARISON_STARTED_MONO.set(None)
     try:
         return _run_report_command(args)
     except ReportSolvePartial as exc:
         return {"command": "report", **exc.payload}
-    except SolveBudgetExhausted as exc:
-        coverage: _WireRecord = asdict(exc.coverage_receipt)
-        return {
-            "command": "report", "domain_outcome": "partial", "status": "partial_budget_exceeded",
-            "error_code": exc.error_code, "budget_exceeded": True, "coverage_receipt": coverage,
-        }
     except TimeoutError as exc:
         if deadline is None or monotonic() < deadline:
             raise
@@ -2056,7 +2089,6 @@ def run_report_command(args: argparse.Namespace) -> _WireRecord:
             "budget_s": budget, "elapsed_s": monotonic() - started, "completed_candidates": 0,
         }).payload}
     finally:
-        COMPARISON_STARTED_MONO.reset(comparison_token)
         active.reset(token)
 
 
@@ -2107,7 +2139,6 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
         raise ModelingError("unknown_model:<redacted>")
     model_ref = raw_model if isinstance(raw_model, Path) else _normalize_model_argument(str(raw_model))
     mode = str((args.mode if "mode" in args else None) or MODE_MODELING).strip().lower()
-    rewrite_plan = _load_rewrite_plan(args.rewrite_plan if "rewrite_plan" in args else None)
     output_tokens = int(args.output_tokens or DEFAULT_SCENARIO_OUTPUT_TOKENS)
     script_max_len = script_info["max_model_len"] if script_info is not None else None
     if args.prompt_tokens is not None:
@@ -2150,8 +2181,7 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
         if script_info is None or (not supplied_local and model_ref != "<redacted>"):
             raise
         raise ModelingError("launch_checkpoint_model_configuration_unresolved") from exc
-    quant_declared = declared_field(model_spec.metadata, "checkpoint_quant_declared")
-    has_quant_metadata = quant_declared.present and bool(quant_declared.value) and (
+    has_quant_metadata = model_spec.checkpoint_quant_declared and (
         supplied_local or flags.get("quantization_source") == "checkpoint_metadata"
     )
     if flags.get("checkpoint_quantization_unresolved") and not (
@@ -2227,7 +2257,7 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
     cols = _solve_report_columns(
         args=args, model_arg=model_arg, policy=policy, script_info=script_info,
         dep_mode=dep_mode, eff_phase=eff_phase, eff_ttft=eff_ttft,
-        mode=mode, rewrite_plan=rewrite_plan, topo_preset=topo_preset,
+        mode=mode, topo_preset=topo_preset,
         prompt_tokens=prompt_tokens, output_tokens=output_tokens,
         before_track=before_track, after_track=after_track,
         before_quant=before_quant, before_kv=before_kv,
@@ -2274,9 +2304,8 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
     )
     script_supplied = script_info is not None
     before_eval = None
-    COMPARISON_STARTED_MONO.set(monotonic())
     if cols["has_target_after"] and before_track != "target":
-        step_eval, _, _, _ = _evaluate_step_via_spine(
+        step_eval, _, _, _, _ = _evaluate_step_via_spine(
             parse_case(raw_before), step_b, replay=replay, primitive_table=None, streams=(),
         )
         before_eval = step_eval
@@ -2309,13 +2338,11 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
             raw_after, request=step_a, replay=replay, cache_dtype=after_kv, engram_host_offload=args.engram_offload,
             apply_target_envelope=cols["has_target_after"], target_synthesis=mode == MODE_MODELING,
             comparison_baseline=before_eval,
-            rewrite_plan=rewrite_plan if cols["has_target_after"] else None,
             allow_unbound_formula=(mode == MODE_MODELING), **meta_a,
         )),
         serve_script_supplied=script_supplied,
         solver_feasible=(bool(cols["layout_after"].get("solver_feasible", True)) if cols["layout_after"] is not None else None),
     )
-    before_bundle = _project_comparison_floor(before_bundle, after_bundle)
     if after_method and cols["after_spec"]:
         after_bundle = dc_replace(after_bundle, spec_method=after_method)
         if script_info is not None:
@@ -2324,8 +2351,9 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
                 auxiliary = after_model.auxiliary.value
                 draft = auxiliary.dspark if auxiliary.dspark.present else auxiliary.mtp
                 if draft.present:
-                    checkpoint_repo = declared_field(draft.value.source, "checkpoint_repo")
-                    script_info["tuned_draft"] = _redact_text(checkpoint_repo.value_or(""))
+                    source_repo = next((val for key, val in draft.value.source if key == "checkpoint_repo"), "")
+                    checkpoint_repo = draft.value.checkpoint_repo or source_repo
+                    script_info["tuned_draft"] = _redact_text(checkpoint_repo)
     if launch_method and cols["before_spec"]:
         before_bundle = dc_replace(before_bundle, spec_method=launch_method)
     if tuned_bundle is not None and after_method and cols["after_spec"]:
@@ -2344,7 +2372,6 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
             engram_host_offload=args.engram_offload,
             apply_target_envelope=cols["has_target_after"],
             target_synthesis=mode == MODE_MODELING,
-            rewrite_plan=rewrite_plan if cols["has_target_after"] else None,
             allow_unbound_formula=(mode == MODE_MODELING),
             **meta_prefill_a,
         )
@@ -2357,7 +2384,6 @@ def _run_report_command(args: _ReportArgs) -> _WireRecord:
             engram_host_offload=args.engram_offload,
             apply_target_envelope=cols["has_target_after"],
             target_synthesis=mode == MODE_MODELING,
-            rewrite_plan=rewrite_plan if cols["has_target_after"] else None,
             allow_unbound_formula=(mode == MODE_MODELING),
             **meta_a,
         )
@@ -2386,24 +2412,77 @@ def _quickstart_hardware_label(alias: str) -> str:
     return f"{resolved[0]} ({', '.join(ascend_sku_aliases(alias))})"
 
 
+class _GoldenCommand(TypedDict):
+    name: str
+    cmd: str
+    description: NotRequired[str]
+    setup: NotRequired[list[str]]
+
+
 def run_quickstart_command(args: argparse.Namespace) -> _WireRecord:
     """Return turnkey quickstart guide (Markdown by default, or ``--json``)."""
     options: _ReportArgs = args
-    agent_loop = [
-        "Pass 1: Run `mindie sim report --deployment-mode <colocated|pd_disaggregated|pd_prefill|pd_decode>` -> read `<prefix>_agent_brief.json` (<8 KB).",
-        "Pass 2: Emit `plan.json` and re-run `mindie sim report --rewrite-plan plan.json`.",
-        "Mode Split: `--mode simulation` enforces Layer-2 bound ops only; `--mode modeling` evaluates verified target ceiling.",
+    probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
+    prerequisites = (
+        "Use an empty working directory with mindie on PATH. The examples use a POSIX shell "
+        "and run in uncertified structural probe mode."
+    )
+    workflow = [
+        "Inspect the execution receipt, resource bounds, and replayed opportunities.",
+        "Compare the same workload under the proposed configuration before adopting a change.",
     ]
-    golden_commands: list[dict[str, str]] = [
-        {"name": "zero_config_modeling_report", "cmd": "mindie sim report --model kimi-k3.1 --hardware 950dt --deployment-mode pd_decode --num-devices 32 --context 128k --tpot-ms 1000 --out-dir ./out"},
-        {"name": "pass2_agent_rewrite_plan", "cmd": "mindie sim report --model kimi-k3.1 --hardware 950dt --deployment-mode pd_decode --num-devices 32 --tpot-ms 1000 --rewrite-plan ./out/plan.json --out-dir ./out"},
-        {"name": "strict_simulation_mode", "cmd": "mindie sim report --model qwen3-32b --hardware a3 --deployment-mode colocated --mode simulation --compare-track shipping --target-track proposed --out-dir ./out"},
-        {"name": "audit_launch_script", "cmd": "mindie sim report --from-script ./serve.sh --hardware a3 --deployment-mode colocated --out-dir ./out"},
-        {"name": "blind_box_hf_config", "cmd": "mindie sim report --model ./my_hf_model/config.json --hardware a3 --deployment-mode colocated --tpot-ms 20 --out-dir ./out"},
+    report = (
+        "mindie sim report --hardware a3 --deployment-mode colocated "
+        f"--admission-mode {probe} "
+        "--dp 1 --tp 1 --ep 1 --context 32 --output-tokens 4 --concurrency 1 --tpot-ms 100 "
+        "--spec-tokens 0 --lang en --no-xlsx --no-trace"
+    )
+    model = "--model qwen3-0.6b"
+    config = {
+        "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 1024,
+        "intermediate_size": 2048, "num_hidden_layers": 1, "num_attention_heads": 8,
+        "num_key_value_heads": 2, "head_dim": 128, "vocab_size": 32768,
+        "max_position_embeddings": 4096, "torch_dtype": "bfloat16", "tie_word_embeddings": True, "qkv_bias": False,
+    }
+    golden_commands: list[_GoldenCommand] = [
+        {
+            "name": "model_one_step",
+            "description": "Compose one layer and replay up to two optimization candidates on that step.",
+            "setup": [
+                f"mindie sim compose {model} --hardware a3 --admission-mode {probe} --layers 1 "
+                "--prompt-tokens 32 --output-tokens 4 --output case.json",
+            ],
+            "cmd": (
+                f"mindie sim optimize case.json --admission-mode {probe} --phase decode "
+                "--context 32 --max-trials 2 --force-local --output modeling.json"
+            ),
+        },
+        {"name": "zero_config_modeling_report", "cmd": f"{report} {model} --out-dir ./out"},
+        {
+            "name": "strict_simulation_mode",
+            "cmd": f"{report} {model} --mode simulation --compare-track shipping --target-track proposed --out-dir ./out/strict",
+        },
+        {
+            "name": "audit_launch_script",
+            "description": "Create a launch script for static inspection.",
+            "setup": [
+                "printf '%s\\n' 'vllm serve Qwen/Qwen3-0.6B --tensor-parallel-size 1 --max-model-len 4096' > ./serve.sh",
+            ],
+            "cmd": f"{report} --mode simulation --from-script ./serve.sh --out-dir ./out/launch",
+        },
+        {
+            "name": "blind_box_hf_config",
+            "description": "Write a small Hugging Face model configuration for a config-only evaluation.",
+            "setup": [
+                "mkdir -p ./my_hf_model",
+                f"printf '%s\\n' {quote(json.dumps(config))} > ./my_hf_model/config.json",
+            ],
+            "cmd": f"{report} --mode simulation --model ./my_hf_model/config.json --out-dir ./out/config",
+        },
     ]
     payload: _WireRecord = {
         "schema": "mindie-sim.quickstart/1",
-        "golden_commands": golden_commands,
+        "golden_commands": plain_json_value(project_json(golden_commands)),
         "hardware_aliases": {
             alias: _quickstart_hardware_label(alias)
             for alias in ("a5", "a5-pod", "a3", "a2")
@@ -2413,21 +2492,23 @@ def run_quickstart_command(args: argparse.Namespace) -> _WireRecord:
             "a2_a3": "MoE -> w4a8 + c8(int8) KV; Dense -> w8a8 + c8 KV",
             "a5": "MoE -> mxfp8_mxfp4 + fp8 KV/Indexer; Dense -> mxfp8 + fp8 KV",
         },
-        "agent_2_pass_loop": agent_loop,
+        "prerequisites": prerequisites,
+        "agent_2_pass_loop": workflow,
     }
     if not ("emit_json" in options and options.emit_json):
-        payload["_stdout_markdown"] = "\n".join([
-            "# MindIE-Sim Quickstart (Agent-First Ascend NPU Performance Compass)", "",
-            "## 1. Golden Commands", "```bash",
-            *(item["cmd"] for item in golden_commands), "```", "",
-            "## 2. Hardware Aliases & Default Ascend Quantization Policy (auto_va)",
-            "Automatically selects the validated production quantization recipe for each model class and Ascend generation.",
-            "",
-            "- **A5 (`950dt`/`a5`)**: MoE -> `mxfp8_mxfp4` + `fp8` KV/Indexer | Dense -> `mxfp8` + `fp8` KV",
-            "- **A3 (`a3`/`910c`) / A2 (`a2`/`910b`)**: MoE -> `w4a8` + `c8` KV | Dense -> `w8a8` + `c8` KV", "",
-            "## 3. 2-pass agent optimization loop",
-            *(f"{i}. {line}" for i, line in enumerate(agent_loop, 1)), "",
-        ])
+        lines = ["# MindIE-Sim quickstart", "", prerequisites, ""]
+        for item in golden_commands:
+            lines.extend((f"## {item['name'].replace('_', ' ').capitalize()}", ""))
+            if "description" in item:
+                lines.extend((item["description"], ""))
+            lines.append("```bash")
+            if "setup" in item:
+                lines.extend(item["setup"])
+            lines.extend((item["cmd"], "```", ""))
+        lines.extend(("## Hardware aliases", ""))
+        lines.extend(f"- {alias} — {_quickstart_hardware_label(alias)}" for alias in ("a5", "a5-pod", "a3", "a2"))
+        lines.extend(("", "## Compare results", "", *workflow, ""))
+        payload["_stdout_markdown"] = "\n".join(lines)
     return payload
 
 

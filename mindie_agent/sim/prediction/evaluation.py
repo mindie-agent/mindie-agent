@@ -60,6 +60,7 @@ from typing import (
     runtime_checkable,
 )
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.case import Case as CaseSpec
@@ -71,11 +72,10 @@ from mindie_agent.sim.schema.datapath import (
     ub_peer_edges_for_rank,
 )
 from mindie_agent.sim.schema.hardware import FrozenHardwareView
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import _SequenceContext
 from mindie_agent.sim.schema.workload import RequestView
 
-from .mechanism import Geometry, OperatorPlan
+from .mechanism import Geometry, OperatorPlan, PlannedRecipe
 from .ownership import _bounded_lru_cache
 from .program.binding import Recipe, RecipeContext, _MetadataValue
 from .program.primitives import PrimitiveStore
@@ -100,30 +100,38 @@ class ExecutionProgramSelection(Protocol):
 
     @property
     def recipes(self) -> dict[str, RecipeBinding]: ...
-
     @property
     def families(self) -> dict[str, RecipeBinding]: ...
-
     @property
     def default(self) -> RecipeBinding | None: ...
+    def select(self, op: LogicalOpNode, /) -> RecipeBinding: ...
+    def prepare(self, op: LogicalOpNode, geometry: Geometry, /) -> tuple[LogicalOpNode, Recipe]: ...
+    def expand(self, ops: tuple[LogicalOpNode, ...], /) -> tuple[LogicalOpNode, ...]: ...
 
-    def select(self, op: OpSpec, /) -> RecipeBinding: ...
-    def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]: ...
-    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]: ...
+
+ProgramSelection: TypeAlias = ExecutionProgramSelection
 
 
 class _ReplaySequenceSource(Protocol):
     @property
     def request_views(self) -> Mapping[int, tuple[RequestView, ...]]: ...
+    def sequence_context(self, replica: int, op: LogicalOpNode) -> _SequenceContext: ...
 
-    def sequence_context(self, replica: int, op: OpSpec) -> _SequenceContext: ...
+
+def _bind_sequence_recipe(recipe: Recipe, sequence: _SequenceContext) -> Recipe:
+    if isinstance(recipe, OperatorPlan):
+        def bind(context: RecipeContext) -> RecipeContext:
+            return recipe.bind_context(replace(context, **sequence))
+
+        return replace(recipe, context_binder=bind)
+    return recipe
 
 
 @dataclass(frozen=True, slots=True)
 class _ReplayPrograms:
     """Bind sequence geometry at preparation time for each replay occurrence."""
 
-    programs: ExecutionProgramSelection
+    programs: ProgramSelection
     graph: _ReplaySequenceSource
 
     @property
@@ -138,23 +146,94 @@ class _ReplayPrograms:
     def default(self) -> RecipeBinding | None:
         return self.programs.default
 
-    def select(self, op: OpSpec, /) -> RecipeBinding:
+    def select(self, op: LogicalOpNode, /) -> RecipeBinding:
         return self.programs.select(op)
 
-    def prepare(self, op: OpSpec, geometry: Geometry, /) -> tuple[OpSpec, Recipe]:
-        if geometry.replica not in self.graph.request_views and not op.ports.request_shapes:
+    def prepare(self, op: LogicalOpNode, geometry: Geometry, /) -> tuple[LogicalOpNode, Recipe]:
+        needs_seq = geometry.replica in self.graph.request_views or bool(op.ports.request_shapes)
+        if not needs_seq:
             return self.programs.prepare(op, geometry)
         sequence = self.graph.sequence_context(geometry.replica, op)
-        prepared, recipe = self.programs.prepare(op, replace(geometry, **sequence))
-        if isinstance(recipe, OperatorPlan):
-            def bind(context: RecipeContext) -> RecipeContext:
-                return recipe.bind_context(replace(context, **sequence))
+        prepared_node, recipe = self.programs.prepare(op, replace(geometry, **sequence))
+        return prepared_node, _bind_sequence_recipe(recipe, sequence)
 
-            return prepared, replace(recipe, context_binder=bind)
-        return prepared, recipe
+    def expand(self, ops: tuple[LogicalOpNode, ...], /) -> tuple[LogicalOpNode, ...]:
+        return self.programs.expand(ops) if ops else ()
 
-    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]:
-        return self.programs.expand(ops)
+
+@dataclass(frozen=True, slots=True)
+class _ImplOverlayPrograms:
+    """Implementation/ABI-ID recipe overlay over an ``ExecutionProgramSelection``."""
+
+    base: ExecutionProgramSelection
+    _impl_bindings: Mapping[str, RecipeBinding]
+
+    @property
+    def recipes(self) -> dict[str, RecipeBinding]:
+        if not self._impl_bindings:
+            return dict(self.base.recipes)
+        return {**self.base.recipes, **self._impl_bindings}
+
+    @property
+    def families(self) -> dict[str, RecipeBinding]:
+        return self.base.families
+
+    @property
+    def default(self) -> RecipeBinding | None:
+        return self.base.default
+
+    def _bound_for(self, op: LogicalOpNode) -> RecipeBinding | None:
+        lowering = op.execution.lowering
+        if lowering.implementation.present and lowering.implementation.value in self._impl_bindings:
+            return self._impl_bindings[lowering.implementation.value]
+        if lowering.abi_id.present and lowering.abi_id.value in self._impl_bindings:
+            return self._impl_bindings[lowering.abi_id.value]
+        return None
+
+    def select(self, op: LogicalOpNode, /) -> RecipeBinding:
+        if (bound := self._bound_for(op)) is not None:
+            return bound
+        return self.base.select(op)
+
+    def prepare(self, op: LogicalOpNode, geometry: Geometry, /) -> tuple[LogicalOpNode, Recipe]:
+        if (bound := self._bound_for(op)) is not None:
+            return bound.prepare(op, geometry) if isinstance(bound, PlannedRecipe) else (op, bound)
+        return self.base.prepare(op, geometry)
+
+    def expand(self, ops: tuple[LogicalOpNode, ...], /) -> tuple[LogicalOpNode, ...]:
+        if not ops:
+            return ()
+        if not any(self._bound_for(n) is not None for n in ops):
+            return self.base.expand(ops)
+        return tuple(
+            child for n in ops for child in ((n,) if self._bound_for(n) is not None else self.base.expand((n,)))
+        )
+
+
+def overlay_implementation_programs(
+    base: ExecutionProgramSelection, impl_bindings: Mapping[str, RecipeBinding],
+) -> ExecutionProgramSelection:
+    """Return a program selection preferring ``impl_bindings`` by implementation or ABI ID."""
+    return _ImplOverlayPrograms(base, impl_bindings) if impl_bindings else base
+
+
+def select_program_logical(book: ExecutionProgramSelection, node: LogicalOpNode) -> RecipeBinding:
+    """Select one recipe binding directly for a pure SSA ``LogicalOpNode``."""
+    return book.select(node)
+
+
+def prepare_program_logical(
+    book: ExecutionProgramSelection, node: LogicalOpNode, geometry: Geometry,
+) -> tuple[LogicalOpNode, Recipe]:
+    """Prepare one pure SSA ``LogicalOpNode`` against ``book`` and ``geometry``."""
+    return book.prepare(node, geometry)
+
+
+def expand_programs_logical(
+    book: ExecutionProgramSelection, nodes: tuple[LogicalOpNode, ...],
+) -> tuple[LogicalOpNode, ...]:
+    """Expand call boundaries across a pure SSA ``LogicalOpNode`` sequence."""
+    return book.expand(nodes) if nodes else ()
 
 
 class _PeerFactory(Protocol):
@@ -167,7 +246,7 @@ def select_execution_programs(
     kernels: Mapping[str, JsonValue],
     *,
     replay_graph: _ReplaySequenceSource | None = None,
-) -> ExecutionProgramSelection:
+) -> ProgramSelection:
     """Bind explicit callback and scheduler programs for shared-engine replay."""
     from .collectives.peer_program import direct_peer_collective
     from .execution.streams import COLLECTIVE
@@ -216,10 +295,12 @@ def select_execution_programs(
         recipes, families=families, programs=programs,
         default_families=defaults, default_programs={"matmul": matrix},
     )
-    return book if replay_graph is None else _ReplayPrograms(book, replay_graph)
+    if replay_graph is None:
+        return book
+    return _ReplayPrograms(book, replay_graph)
 
 
-def select_callback_programs(overrides: Mapping[str, Recipe]) -> ExecutionProgramSelection:
+def select_callback_programs(overrides: Mapping[str, Recipe]) -> ProgramSelection:
     """Bind standalone callback overrides."""
     from .program.recipes import CONTROL, CONTROL_FAMILIES, ExecutionPrograms
 
@@ -296,13 +377,10 @@ class BoundedCache(Generic[_CacheValue]):
         self._data.clear()
 
     def stats(self) -> dict[str, int]:
-        return {"entries": len(self._data), "limit": self.limit,
-                "hits": self.hits, "misses": self.misses,
-                "evictions": self.evictions}
+        return {"entries": len(self._data), "limit": self.limit, "hits": self.hits, "misses": self.misses, "evictions": self.evictions}
 
 
-def _stage_geometry(case: CaseSpec,
-                    hardware: FrozenHardwareView) -> tuple[tuple[int, int, tuple[int, ...], tuple[str, ...]], ...]:
+def _stage_geometry(case: CaseSpec, hardware: FrozenHardwareView) -> tuple[tuple[int, int, tuple[int, ...], tuple[str, ...]], ...]:
     """Per (replica, stage) declared die geometry, from the frozen payloads."""
     parallel = case.runtime.parallel
     width = parallel.tp * parallel.pcp
@@ -313,10 +391,7 @@ def _stage_geometry(case: CaseSpec,
             if start + width > len(hardware.die_signatures):
                 raise ModelingError("placement_exceeds_physical_devices")
             indexes = tuple(range(start, start + width))
-            geometry.append((
-                replica, stage, indexes,
-                tuple(hardware.die_signatures[index] for index in indexes),
-            ))
+            geometry.append((replica, stage, indexes, tuple(hardware.die_signatures[i] for i in indexes)))
     return tuple(geometry)
 
 
@@ -373,39 +448,26 @@ class ExecutionBindings:
             collective_startup_mode=case.runtime.collective_startup_mode,
             primitive_table=primitive_table)
         datapaths = tuple(
-            (
-                int(die.rank),
-                datapath_for_die(
-                    die,
-                    ub_peer_edges=ub_peer_edges_for_rank(
-                        die.rank, case.machine.links, case.machine.transfer_channels
-                    ),
-                ),
-            )
+            (int(die.rank), datapath_for_die(
+                die, ub_peer_edges=ub_peer_edges_for_rank(die.rank, case.machine.links, case.machine.transfer_channels),
+            ))
             for die in case.machine.dies
         )
         from mindie_agent.sim.prediction.execution.context import build_stage_profiles
         profiles = build_stage_profiles(case, "", primitive_table=primitive_table)
         prim_sig = tuple(p.primitive_identity for p in profiles)
-        coverage_gaps = tuple(sorted({
-            gap for p in profiles for gap in p.primitive_coverage_gaps
-        }))
+        coverage_gaps = tuple(sorted({gap for p in profiles for gap in p.primitive_coverage_gaps}))
         topology_resources: Callable[[], Sequence[Resource]] = topology.resources
         signature = (
             hardware.digest(), geometry, _runtime_signature(case),
-            tuple(item.name for item in topology_resources()),
-            prim_sig,
+            tuple(item.name for item in topology_resources()), prim_sig,
         )
-        compute_arch = (
-            case.machine.dies[0].compute_arch
-            if case.machine.dies and case.machine.homogeneous
-            else None
+        compute_arch = case.machine.dies[0].compute_arch if case.machine.dies and case.machine.homogeneous else None
+        return cls(
+            hardware=hardware, resource_signature=signature, stage_geometry=geometry,
+            topology=topology, recipes=recipes, stage_profiles=profiles, datapaths=datapaths,
+            compute_arch=compute_arch, primitive_table=primitive_table, primitive_coverage_gaps=coverage_gaps,
         )
-        return cls(hardware=hardware, resource_signature=signature,
-                   stage_geometry=geometry, topology=topology, recipes=recipes,
-                   stage_profiles=profiles, datapaths=datapaths,
-                   compute_arch=compute_arch, primitive_table=primitive_table,
-                   primitive_coverage_gaps=coverage_gaps)
 
     def datapath_for_rank(self, rank: int, /) -> DatapathCapabilitySpec:
         """Return the precomputed immutable datapath spec for one physical rank."""
@@ -417,32 +479,24 @@ class ExecutionBindings:
 
     def datapath_for_stage(self, replica: int, stage: int, /) -> DatapathCapabilitySpec | None:
         """Return the homogeneity-checked datapath spec for ``(replica, stage)``."""
-        target_replica, target_stage = int(replica), int(stage)
+        key = (int(replica), int(stage))
         for profile in self.stage_profiles:
-            if profile.replica == target_replica and profile.stage == target_stage:
+            if (profile.replica, profile.stage) == key:
                 return profile.datapath
-        raise ModelingError(f"datapath_stage_unknown:{target_replica}:{target_stage}")
+        raise ModelingError(f"datapath_stage_unknown:{key[0]}:{key[1]}")
 
     def signature_for(self, stage: int, replica: int) -> tuple[Hashable, ...]:
         return (self.resource_signature, int(stage), int(replica))
 
     def profile_key(self, replica: int, stage: int) -> tuple[Hashable, ...]:
+        key = (int(replica), int(stage))
         for profile in self.stage_profiles:
-            if profile.replica == int(replica) and profile.stage == int(stage):
+            if (profile.replica, profile.stage) == key:
                 return profile.profile_key
-        return (self.resource_signature, int(replica), int(stage))
+        return (self.resource_signature, key[0], key[1])
 
     def with_recipes(self, recipes: ExecutionProgramSelection) -> ExecutionBindings:
-        if recipes is self.recipes:
-            return self
-        return ExecutionBindings(
-            hardware=self.hardware, resource_signature=self.resource_signature,
-            stage_geometry=self.stage_geometry, resources=self.resources,
-            pools=self.pools, topology=self.topology, recipes=recipes,
-            stage_profiles=self.stage_profiles, datapaths=self.datapaths,
-            compute_arch=self.compute_arch,
-            primitive_table=self.primitive_table,
-            primitive_coverage_gaps=self.primitive_coverage_gaps)
+        return self if recipes is self.recipes else replace(self, recipes=recipes)
 
 
 PRIMITIVE_TABLE_CACHE_MAXSIZE = 32
@@ -459,10 +513,7 @@ def _bundled_calibrated_primitive_table(sku: str) -> PrimitiveTable | None:
         return load_primitives(sku, require_calibrated=True)
     except ModelingError as exc:
         reason = str(exc.reason)
-        if (
-            reason.startswith("primitive_table_sku_unknown_or_ambiguous:")
-            or reason == "primitive_table_uncalibrated"
-        ):
+        if reason.startswith("primitive_table_sku_unknown_or_ambiguous:") or reason == "primitive_table_uncalibrated":
             return None
         raise
 
@@ -518,7 +569,10 @@ class _EvaluationInputs:
 class EvaluationContext(_EvaluationInputs):
     """Own the mutable caches for a single evaluation session."""
 
-    __slots__ = ("prepared_ops", "_cohort_pkey_dur_cache", "_cohort_diff_serviced_cache", "_cohort_diff_metrics_cache")
+    __slots__ = (
+        "prepared_nodes",
+        "_cohort_pkey_dur_cache", "_cohort_diff_serviced_cache", "_cohort_diff_metrics_cache",
+    )
     __eq__ = object.__eq__
     __hash__ = object.__hash__
 
@@ -539,7 +593,7 @@ class EvaluationContext(_EvaluationInputs):
             BoundedCache() if isolated_results is None else isolated_results,
             recipe_origin, _construction_counts() if construction_counts is None else construction_counts,
         )
-        self.prepared_ops: dict[tuple[int, str], OpSpec] | None = None
+        self.prepared_nodes: dict[tuple[int, str], LogicalOpNode] | None = None
         self._cohort_pkey_dur_cache = {} if _cohort_pkey_dur_cache is None else _cohort_pkey_dur_cache
         self._cohort_diff_serviced_cache = {} if _cohort_diff_serviced_cache is None else _cohort_diff_serviced_cache
         self._cohort_diff_metrics_cache = {} if _cohort_diff_metrics_cache is None else _cohort_diff_metrics_cache
@@ -577,26 +631,19 @@ def context_for(case: CaseSpec, context: EvaluationContext | None,
         return context
     from .network.cost import CostModel
 
-    if isinstance(recipes, Mapping):
-        programs = select_callback_programs(recipes)
-    elif recipes is None:
-        programs = select_execution_programs(case.runtime.kernels)
-    else:
-        programs = recipes
+    programs = (
+        select_callback_programs(recipes) if isinstance(recipes, Mapping)
+        else (select_execution_programs(case.runtime.kernels) if recipes is None else recipes)
+    )
     if primitive_table is None:
         primitive_table = ACTIVE_PRIMITIVE_TABLE.get()
-    if primitive_table is False:
-        eff_table = None
-    elif primitive_table is not None:
-        eff_table = primitive_table
-    else:
-        eff_table = _resolve_default_primitive_table(case)
-    bindings = ExecutionBindings.create(case, programs, primitive_table=eff_table)
-    cost = CostModel(
-        case, primitives, hardware=bindings.hardware,
-        primitive_table=bindings.primitive_table,
+    eff_table = None if primitive_table is False else (
+        primitive_table if primitive_table is not None else _resolve_default_primitive_table(case)
     )
-    return EvaluationContext(case=case, bindings=bindings, cost=cost,
-               recipe_origin="case" if recipes is None else "caller")
+    bindings = ExecutionBindings.create(case, programs, primitive_table=eff_table)
+    cost = CostModel(case, primitives, hardware=bindings.hardware, primitive_table=bindings.primitive_table)
+    return EvaluationContext(
+        case=case, bindings=bindings, cost=cost, recipe_origin="case" if recipes is None else "caller",
+    )
 
 ACTIVE_PRIMITIVE_TABLE: ContextVar[PrimitiveTable | None] = ContextVar("sim_primitive_table", default=None)

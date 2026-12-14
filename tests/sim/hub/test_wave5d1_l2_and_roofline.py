@@ -85,11 +85,11 @@ def _port(name, size, producer=""):
                               producer_op_id=producer, producer_port_name="out" if producer else "")
 
 
-def _op(name="vector", *, family="swiglu", impl="vec", symbol="Add", spec=None, inputs=(), outputs=()):
+def _op(name="vector", *, family="tensor_copy", impl="vec", symbol="Add", spec=None, inputs=(), outputs=()):
     return PhysicalKernelOp(
         (0, 0, 0, name), (name,), family,
         ResolvedAbiCapability(impl, symbol, True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT),
-        (), (), spec if spec is not None else VectorNormKernelSpec(rows=1, width=512),
+        (), (), spec if spec is not None else VectorNormKernelSpec(variant="tensor_move", rows=1, width=512),
         0, EMPTY_SLOT, 0, "eager", (), (), input_ports=inputs, output_ports=outputs,
     )
 
@@ -213,6 +213,16 @@ def test_two_rail_collective_respects_fabric_conservation(sku, collective, symbo
     work, = replay.kernel_work
     assert work.fabric_tier == tier.tier
     assert 0 < work.compulsory_link_us <= row.l_star_us <= row.duration_us
+    if tier.semantics == "per_pair":
+        # Full-duplex pair links carry one independent shard on each rail
+        # in each direction. TX and RX must not serialize on one port.
+        per_direction = 64 * 1024**2 / len(ranks)
+        expected_us = per_direction / (tier.physical_peak_gbps * tier.rails * 1000)
+        assert work.compulsory_link_us == pytest.approx(expected_us)
+        assert Counter(port.direction for port, _ in work.fabric_port_us) == {
+            "tx": len(ranks) - 1, "rx": len(ranks) - 1,
+        }
+        assert all(service == pytest.approx(expected_us) for _, service in work.fabric_port_us)
 
 
 @pytest.mark.parametrize("transport_cut", (0.0, 0.25, 1.5))
@@ -373,7 +383,6 @@ def test_grouped_builder_distinguishes_equal_sized_activation_and_weight_in_repl
     spec = MatrixKernelSpec(m=16, n=16, k=32, grouped=Slot.of(GroupedMatrixParams(group_rows=(16,), group_list_type="none")))
     grouped = _op("grouped", family="grouped_gemm", impl="grouped_gemm", symbol=symbols.GroupedMatmul, spec=spec,
                   inputs=(_port("activation", 1024, "activation_source"), _port("weight", 1024, "weight_source")))
-    grouped = replace(grouped, declared_work=ResourceWorkTerms(aic_flops=(("bf16", 2 * spec.m * spec.n * spec.k),)))
     leaf = GroupedMoeKernel().build_program(grouped, hw)
     loads = tuple(access for stage, _ in leaf.stage_runs() for access in stage.hbm_accesses if access.direction == "read")
     assert [(access.operand_port.value.value, access.logical_bytes) for access in loads] == [

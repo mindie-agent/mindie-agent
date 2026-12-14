@@ -23,6 +23,7 @@ from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec, MoeDispatchKernelSpec
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.mla_preprocess_policy import resolve_mla_preprocess_mode
 from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
@@ -38,9 +39,10 @@ def test_flashcomm1_tp1_preserves_raw_flag(ep):
         "admission_mode": _PROBE, "layers": 1, "dp": ep, "tp": 1, "ep": ep,
         "num_devices": ep, "quant": "bf16", "enable_flashcomm1": True,
     })
-    policy = dict(case.runtime.metadata)["execution_policy"]
-    assert policy["tutorial_flags_applied"]["enable_flashcomm1"] is True
-    assert policy["sp"] is False
+    assert case.runtime.execution_overrides.execution_policy.present
+    policy = case.runtime.execution_overrides.execution_policy.value
+    assert policy.enable_flashcomm1 == Slot.of(True)
+    assert policy.sp == Slot.of(False)
     assert "sequence_parallel" not in rebind_sequence_parallel(case, case.runtime.parallel).runtime.kernels
 
 
@@ -214,12 +216,97 @@ def test_glm_flash_keeps_decomposed_hc_when_fusion_is_unselected(arch, resource_
 @pytest.mark.parametrize("model", ("qwen3-32b", "qwen3-30b-a3b"))
 def test_text_rope_retains_verified_abi_while_plain_symbol_is_unprobed(model):
     registry = resolve_abi_registry()
-    assert not registry.lookup("split_qkv_rmsnorm_rope_kernel", "A5", available_only=True)
+    assert registry.lookup("split_qkv_rmsnorm_rope_kernel", "A5", available_only=True)
     spine = CanonicalOriginSpine(compose_case(model, "Ascend950DT_9582", options={"admission_mode": _PROBE, "layers": 1, "tp": 1}))
     invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=128, scope="model", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     fused = [op for _, kernels in plan.kernels_by_rank for op in kernels
-             if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"]
+             if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_rope_simt_kernel"]
     assert fused
     assert all(op.abi_binding.abi_verification_basis == "verified_shipping" for op in fused)
+
+
+def test_structure_subgraphs_consumes_logical_op_node_and_preserves_l2_purity() -> None:
+    """Lock pure ``LogicalOpNode`` consumption, exact draft scope, and L2 import purity."""
+    import ast
+    from dataclasses import replace
+    from pathlib import Path
+
+    from mindie_agent.sim.compose import structure_subgraphs as ss
+    from mindie_agent.sim.ir.op_extended_contracts import RewriteExecutionDeclaration
+    from mindie_agent.sim.ir.total_values import Slot
+
+    case = compose_case("deepseek-v3.2", "A5", options={
+        "admission_mode": _PROBE, "layers": 1, "tp": 1, "quant": "bf16",
+    })
+    spine = CanonicalOriginSpine(case)
+    invocation = spine.resolve_invocation(StepRequest("decode", tokens=1, context=64, scope="model", admission_mode=_PROBE))
+    base_node = invocation.logical_graph.nodes_by_rank[0][1][0]
+
+    model_doc: dict[str, ss._Wire] = {
+        "layer_plans": [{"attention": "mla", "ffn": "moe"}],
+        "auxiliary": {"mtp": {"layer_plans": [{"attention": "gqa", "ffn": "dense"}]}},
+    }
+    assert ss.layer_structure(model_doc, 0, op=replace(base_node, role="decode"))["attention_kind"] == "mla"
+    assert ss.layer_structure(model_doc, 0, op=replace(base_node, role="draft"))["attention_kind"] == "gqa"
+    assert ss.layer_structure(
+        model_doc, 0, op=replace(base_node, role="decode", speculative_role=Slot.of("draft_step")),
+    )["attention_kind"] == "gqa"
+    assert ss.layer_structure(
+        model_doc, 0, op=replace(base_node, role="decode", speculative_role=Slot.of("target_verify")),
+    )["attention_kind"] == "mla"
+    draft_exec = replace(base_node.execution, rewrite=Slot.of(RewriteExecutionDeclaration(model_scope=Slot.of("draft"))))
+    assert ss.layer_structure(
+        model_doc, 0, op=replace(base_node, role="decode", execution=draft_exec),
+    )["attention_kind"] == "gqa"
+    assert ss.layer_structure(
+        model_doc, 0, op=replace(base_node, role="decode", op_id="draft0.attn"),
+    )["attention_kind"] == "gqa"
+
+    assert ss._wire_node_shape({"shape": (8, 512), "local_shape": (1, 1)}) == (8, 512)
+    assert ss._wire_node_shape({"logical_outputs": [{"shape": (4, 256)}]}) == (4, 256)
+    partial_member: dict[str, ss._Wire] = {
+        "contract_scope": {
+            "prediction_coverage": {
+                "kind": "partial_program",
+                "reason": "quantized_epilogue_unmodeled",
+                "missing_work": ("packed_int4_output_rescale", "quantization_offset_correction"),
+            },
+        },
+    }
+    msd_scope = ss.subgraph_comparison_scope(
+        "grouped_gate_up_activation_quant", [partial_member],
+        resource={"operator": {"metadata": {"fusion_program_profile": "ascend_w4a8_msd"}}},
+    )
+    assert isinstance(msd_scope, str)
+    legacy_recipe_only = ss.subgraph_comparison_scope(
+        "grouped_gate_up_activation_quant", [partial_member],
+        resource={"recipe": "ascend_w4a8_msd", "operator": {"metadata": {}}},
+    )
+    assert isinstance(legacy_recipe_only, dict) and "prediction_coverage" in legacy_recipe_only
+
+    assert ss.__file__ is not None
+    src_path = Path(ss.__file__).resolve()
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    forbidden_prefixes = (
+        "mindie_agent.sim.prediction",
+        "mindie_agent.sim.hub.spine",
+        "mindie_agent.sim.hub.evaluator",
+        "mindie_agent.sim.hub.lowering",
+        "mindie_agent.sim.export",
+        "mindie_agent.sim.observations",
+        "mindie_agent.sim.onboarding",
+    )
+    bad_imports = [
+        node.module for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(forbidden_prefixes)
+    ] + [
+        alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+        for alias in node.names if alias.name.startswith(forbidden_prefixes)
+    ]
+    bad_recipes = [
+        node.lineno for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "recipe"
+    ]
+    assert bad_imports == []
+    assert bad_recipes == []

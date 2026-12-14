@@ -237,6 +237,9 @@ class PortBindingRecord:
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {"producer": encode(self.producer), "port": encode(self.port)}
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.producer), wire(self.port))
+
 
 @dataclass(frozen=True, slots=True)
 class RetainedPortRecord:
@@ -755,7 +758,7 @@ class OpShardingContract(OpShardingFields):
             "ep_transport_mode": encode(self.ep_transport_mode),
             "quantized_allreduce": encode(self.quantized_allreduce), "replicated": encode(self.replicated),
             "sp": encode(self.sp), "local_tp_applied": encode(self.local_tp_applied),
-            "idle_pcp_hupdate": encode(self.idle_pcp_hupdate),
+            "idle_pcp_hupdate": encode(self.idle_pcp_hupdate), "pcp_restore": encode(self.pcp_restore),
             "transpose_of_source_assignments": encode(self.transpose_of_source_assignments),
             "ep_alltoall_column_cut": encode(self.ep_alltoall_column_cut),
             "ep_alltoall_column_span": encode(self.ep_alltoall_column_span),
@@ -791,7 +794,7 @@ class OpShardingContract(OpShardingFields):
             wire(self.enable_pcp_o_proj_weight_sharding), wire(self.enable_shared_expert_dp),
             wire(self.ep_alltoall_overlap_branch), wire(self.ep_transport_mode), wire(self.quantized_allreduce),
             wire(self.replicated), wire(self.sp), wire(self.local_tp_applied), wire(self.idle_pcp_hupdate),
-            wire(self.transpose_of_source_assignments), wire(self.ep_alltoall_column_cut),
+            wire(self.pcp_restore), wire(self.transpose_of_source_assignments), wire(self.ep_alltoall_column_cut),
             wire(self.ep_alltoall_column_span), wire(self.ep_alltoall_row_cut), wire(self.peer_traffic),
             wire(self.shipping_collective_policy), wire(self.sequence_parallel), wire(self.assembled_shape),
             wire(self.group_ranks), wire(self.group_rows), wire(self.peer_shard_bytes), wire(self.rank_owned_rows),

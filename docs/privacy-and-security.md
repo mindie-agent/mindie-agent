@@ -56,6 +56,10 @@ mindie kb redact --check --repo-root . --json
 
 ## 远端 SSH 破坏性命令拦截与凭据隔离
 
+缺少默认目标或未注册主机缺少端口时，远端工具在发送前返回错误。请确认已获授权的目标，勿根据芯片型号猜测机器名或端口。
+
+Linux 连接池负责管理复用的工作进程，保留父进程退出时的清理机制。通信中断时不会自动重放已经发出的操作。
+
 ### 1. 发送前高危 Shell 命令词法门禁
 
 在任何远端命令通过 SSH 发出前，`mindie_agent/remote/command_policy.py` 会通过单遍 `O(N)` 内存词法切分器（限制 Shell 嵌套深度、零正则回溯风险、对不透明管道脚本默认拦截）在 `< 0.2 ms` 内拦截四类破坏性操作：
@@ -71,6 +75,7 @@ mindie kb redact --check --repo-root . --json
 
 - **MCP 协议层拒收口令与越权控制键**：MCP 网关在参数解析阶段直接拒收 `password`、`ssh_password` 以及 `dangerouslyDisableSandbox`、`sandbox_permissions` 等宿主沙箱绕过字段，杜绝密码进入大模型对话上下文。
 - **专用免密密钥管理**：SSH 首次配对仅通过终端交互隐藏输入（`mindie remote auth setup <target> --prompt`）或标准输入管道（`--password-stdin`）种入专用 `~/.mindie/ssh/id_ed25519` 公钥，后续全程免密通信。
+- **容器目标**。CLI 和 MCP 在省略目标时优先使用进程中的 `MINDIE_TASK_TARGET`。无效的任务绑定会中止隐式请求。该变量用于选择默认目标，访问控制仍由主机和容器实施。命令和文件传输都使用解析后的容器 ID。同一次传输的清单与数据流绑定到同一个 ID。若容器被替换，先核对目标再重试。
 - **Zip-Slip、符号链接与 Windows 11 NTFS 联接点阻断**：`remote/artifact_stream.py`（`artifact_pull` / `pull_files`）在请求前与线缆头校验两个阶段双向拒收 NUL 字节、反斜杠路径穿越、Windows 盘符前缀、前导斜杠、`..` 路径段、符号链接以及 **Windows 11 NTFS 联接点（Junction）**，确保目标文件严格落盘于 `dest_base.resolve()` 内；`remote/ops_patch.py` 在本地补丁沙盒内强制执行 `realpath` 祖先目录包含检查。
 - **更新通道 URL 凭据剥离与协议白名单**：`install/channel.py` 在持久化 `update-state.json` 及回读历史记录时自动剥离 `--channel-url` 中的 Basic Auth 用户信息并脱敏敏感查询参数（如 `token` / `access_token`）；`core/net.py` 严格限定环回与出站 HTTP 打开器仅放行 `http`/`https` 协议，彻底阻断 `file://`、`data:` 与 `ftp://` 本地读取或 SSRF 通道。
 

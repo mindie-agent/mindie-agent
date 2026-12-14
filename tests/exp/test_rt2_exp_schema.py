@@ -136,6 +136,8 @@ def test_rt_p2_019_exp_cli_preserves_l2_boundary_no_knowledge_or_cli_imports() -
         ["bogus", "--schema", "--json"],
         ["--bogus-flag", "--schema", "--json"],
         ["init", "extra", "--schema", "--json"],
+        ["task", "list", "extra", "--schema", "--json"],
+        ["task", "list", "--campaign", "demo", "--compact", "--task", "layout", "--json"],
         ["status", "--unknown-flag-xyz", "--json"],
         ["bogus-subcmd", "--json"],
     ],

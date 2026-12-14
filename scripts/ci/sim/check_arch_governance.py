@@ -9,7 +9,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Architecture governance gate (AG001..AG020) for ``mindie_agent.sim``.
+"""Architecture governance gate (AG001..AG027) for ``mindie_agent.sim``.
 
 [Role] Enforce governed ``mindie_agent/sim/prediction/operators/<family>/`` package
   boundaries, forbid flat ISA/CANN filename sprawl under ``mindie_agent/sim/**/*.py``,
@@ -23,11 +23,10 @@
   ban cross-subpackage imports of private ``_*.py`` modules (AG016), enforce
   single StackLoweringPlan owner (AG017), enforce pure read-only export
   import firewall banning ``prediction.spine``, ``stacks``, ``rewrite``, and
-  ``optimization`` inside ``mindie_agent/sim/export/**`` (AG018), forbid parallel
+  ``modeling`` inside ``mindie_agent/sim/export/**`` (AG018), forbid parallel
   primitive capacity table structs outside ``mindie_agent/sim/primitives/schema.py``
   (AG019), and forbid reverse subgraph pattern-guessing, ``.recipe`` semantic
-  matching in ``rewrite/**``/``optimization/**`` (excl. ``abi_attribution.py``),
-  and ``abi_registry`` imports inside ``fusion_witness.py``/``rewrite/**`` (AG020).
+  matching and reverse ABI registry imports in ``modeling/**`` (AG020).
 [Invariants] ``AG001`` scans strictly ``mindie_agent/sim/**/*.py`` so model catalog
   JSON files (e.g. ``qwen3.5-35b-a3b.json``) are never flagged. Governed
   ``operators/<family>/**`` modules, ``AG014``, ``AG015``, ``AG016``, ``AG017``,
@@ -189,8 +188,6 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "MemoryAccessPattern": ("mindie_agent/sim/prediction/runtime/memory_physics.py",),
     "PrimitiveTable": ("mindie_agent/sim/primitives/schema.py",),
     "CalibratedRateOverlay": ("mindie_agent/sim/primitives/loader.py",),
-    "certify_lower_bound": ("mindie_agent/sim/optimization/dual_bound.py",),
-    "OptimalityCertificate": ("mindie_agent/sim/optimization/dual_bound.py",),
     "Engine": ("mindie_agent/sim/prediction/runtime/engine.py",),
     "ParallelSpec": ("mindie_agent/sim/schema/parallel.py",),
     "MemoryHierarchySpec": ("mindie_agent/sim/schema/physical_mechanisms.py",),
@@ -227,9 +224,6 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "SpeculativeExecutionContract": ("mindie_agent/sim/catalog/draft_spec.py",),
     "SemanticWorkItem": ("mindie_agent/sim/ir/subgraph_conservation.py",),
     "SubgraphConservationReceipt": ("mindie_agent/sim/ir/subgraph_conservation.py",),
-    "UbAdmissionReceipt": ("mindie_agent/sim/templates/contracts.py",),
-    "TierLoweringOutcome": ("mindie_agent/sim/templates/contracts.py",),
-    "DualTierLoweringReceipt": ("mindie_agent/sim/templates/contracts.py",),
     "StageReceipt": ("mindie_agent/sim/schema/step.py",),
     "EngineStepReceipt": ("mindie_agent/sim/schema/step.py",),
     "NativeCallBinding": ("mindie_agent/sim/prediction/native_binding.py",),
@@ -242,13 +236,21 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "TensorShardingSpec": ("mindie_agent/sim/ir/linear_sharding.py",),
     "ReshardAction": ("mindie_agent/sim/ir/linear_sharding.py",),
     "derive_reshard": ("mindie_agent/sim/ir/linear_sharding.py",),
+    "FarkasCertificate": ("mindie_agent/sim/ir/ceiling_ir.py",),
+    "DualBoundCertificate": ("mindie_agent/sim/ir/ceiling_ir.py",),
+    "ModelingReport": ("mindie_agent/sim/ir/modeling_contracts.py",),
+    "BoundSummary": ("mindie_agent/sim/ir/modeling_contracts.py",),
+    "ModelingExecution": ("mindie_agent/sim/modeling/contracts.py",),
+    "ResourceChoiceProgram": ("mindie_agent/sim/modeling/contracts.py",),
+    "check_bound_certificate": ("mindie_agent/sim/modeling/linear_program.py",),
+    "check_farkas_dual": ("mindie_agent/sim/modeling/linear_program.py",),
+    "build_modeling_report": ("mindie_agent/sim/modeling/report_builder.py",),
     "DualTrackBoundSummary": ("mindie_agent/sim/schema/scenario.py",),
     "EngineeringAttributionRecord": ("mindie_agent/sim/schema/scenario.py",),
     "PhysicalFeasibilityVerdict": ("mindie_agent/sim/schema/scenario.py",),
     "ResolvedLayerGeometry": ("mindie_agent/sim/schema/scenario.py",),
     "resolve_layer_geometry": ("mindie_agent/sim/schema/scenario.py",),
     "OperatorAbiValidator": ("mindie_agent/sim/backends/abi_registry.py",),
-    "certify_global_pre_lowering_bound": ("mindie_agent/sim/optimization/dual_bound.py",),
 })
 
 def _is_allowed_isa_leaf(rel: PurePosixPath) -> bool:
@@ -862,7 +864,7 @@ def _check_ag005(
 
 
 _AG013_HARDENED_ROOTS = frozenset({
-    "rewrite", "optimization", "export", "solve", "sweep",
+    "modeling", "export", "solve", "sweep",
 })
 _AG013_ALLOWED_TIER_TOKENS = frozenset({"K3", "K3_dsl_pipeline"})
 _AG013_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -1558,8 +1560,7 @@ _AG018_EXPORT_PREFIX = "mindie_agent/sim/export/"
 _AG018_FORBIDDEN_EXPORT_PREFIXES: tuple[str, ...] = (
     'mindie_agent.sim.prediction.spine',
     'mindie_agent.sim.stacks',
-    'mindie_agent.sim.rewrite',
-    'mindie_agent.sim.optimization',
+    'mindie_agent.sim.modeling',
     'mindie_agent.sim.sweep',
     'mindie_agent.sim.api',
     'mindie_agent.sim.reporting',
@@ -1576,7 +1577,7 @@ def _ag018_matches_forbidden(module_name: str) -> str | None:
 def _check_ag018_export_import_firewall(
     rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
 ) -> list[Violation]:
-    """Enforce Pass 2 AST firewall: mindie_agent/sim/export/** must never import spine/stacks/rewrite/optimization/sweep/api/reporting."""
+    """Enforce Pass 2 AST firewall: mindie_agent/sim/export/** must never import spine/stacks/modeling/sweep/api/reporting."""
     pos = rel.as_posix()
     if not pos.startswith(_AG018_EXPORT_PREFIX):
         return []
@@ -1589,7 +1590,7 @@ def _check_ag018_export_import_firewall(
         fp = _fingerprint("AG018", rel, _enclosing_symbol(node, get_parents()), node)
         msg = (
             f"forbidden export-layer import ({detail}); mindie_agent/sim/export/** must remain pure "
-            "read-only and never import prediction.spine, stacks, rewrite, optimization, sweep, api, or reporting"
+            "read-only and never import prediction.spine, stacks, modeling, sweep, api, or reporting"
         )
         violations.append(Violation("AG018", rel, int(getattr(node, "lineno", 1)), fp, msg))
 
@@ -1727,9 +1728,8 @@ def _check_ag019_single_primitive_table_owner(
     return violations
 
 
-_AG020_FORBIDDEN_MODULES: tuple[str, ...] = (
-    'mindie_agent.sim.rewrite.algebra',
-    'mindie_agent.sim.rewrite._oracle_prefetch',
+_AG020_FORBIDDEN_MODULES = tuple(
+    f"mindie_agent.sim.{retired}" for retired in ("rewrite", "optimization", "templates")
 )
 _AG020_FORBIDDEN_SYMBOLS: frozenset[str] = frozenset({
     "select_catlass_candidates",
@@ -1755,10 +1755,7 @@ _AG020_SEMANTIC_RECIPE_TOKENS: frozenset[str] = frozenset({
     "l2norm", "norm_gate", "swiglu", "rmsnorm", "qkv", "gate_up",
     "all2all", "dispatch_ffn_combine", "mc2", "gmm",
 })
-_AG020_B_PREFIXES: tuple[str, ...] = ("mindie_agent/sim/rewrite/", "mindie_agent/sim/optimization/")
-_AG020_B_EXCLUDED = "mindie_agent/sim/optimization/abi_attribution.py"
-_AG020_C_FUSION_WITNESS = "mindie_agent/sim/optimization/fusion_witness.py"
-_AG020_C_REWRITE_PREFIX = "mindie_agent/sim/rewrite/"
+_AG020_MODELING_PREFIX = "mindie_agent/sim/modeling/"
 _AG020_ABI_REGISTRY_MOD = 'mindie_agent.sim.backends.abi_registry'
 _AG020_ABI_REGISTRY_SYMS: frozenset[str] = frozenset({
     "ProbedAbiRegistry",
@@ -1770,7 +1767,7 @@ _AG020_STR_TRANSFORMS: frozenset[str] = frozenset({
 _AG020_RE_METHODS: frozenset[str] = frozenset({"search", "match", "fullmatch"})
 _ZERO_ALLOWLIST_RULES: frozenset[str] = frozenset({
     "AG014", "AG016", "AG017", "AG018", "AG019", "AG020",
-    "AG021-INH", "AG022", "AG023", "AG024", "AG025",
+    "AG021-INH", "AG022", "AG023", "AG024", "AG025", "AG026", "AG027",
 })
 
 
@@ -2018,7 +2015,7 @@ def _ag020_check_b(
     emit: Callable[[ast.AST, str], None],
 ) -> None:
     pos = rel.as_posix()
-    if not pos.startswith(_AG020_B_PREFIXES) or pos == _AG020_B_EXCLUDED:
+    if not pos.startswith(_AG020_MODELING_PREFIX):
         return
     str_collections = _ag020_module_str_collections(tree, str_consts)
     compiled_re_tokens: dict[str, list[str]] = {}
@@ -2127,7 +2124,7 @@ def _ag020_check_c(
     emit: Callable[[ast.AST, str], None],
 ) -> None:
     pos = rel.as_posix()
-    if pos != _AG020_C_FUSION_WITNESS and not pos.startswith(_AG020_C_REWRITE_PREFIX):
+    if not pos.startswith(_AG020_MODELING_PREFIX):
         return
     abi_mods = (_AG020_ABI_REGISTRY_MOD,)
     for node in _nodes_of_types(tree, (ast.Import, ast.ImportFrom, ast.Call)):
@@ -2169,7 +2166,7 @@ def _check_ag020_no_reverse_pattern_guessing(
         fp = _fingerprint("AG020", rel, _enclosing_symbol(node, get_parents()), node)
         msg = (
             f"Pass 4 firewall violation ({detail}); consume forward SemanticRegion "
-            "and one-way optimization/abi_attribution.py instead"
+            "and the physical execution recorded by the Engine"
         )
         violations.append(Violation("AG020", rel, int(getattr(node, "lineno", 1)), fp, msg))
 

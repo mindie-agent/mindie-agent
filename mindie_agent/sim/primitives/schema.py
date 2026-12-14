@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, TypeAlias
 
+from mindie_agent.contracts.ir.hardware import MAX_HBM_RW_ALPHA
 from mindie_agent.sim.ir import FabricTier, PrimitiveId
 from mindie_agent.sim.ir.op_contracts import CaptureMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
@@ -160,7 +161,10 @@ class UncertaintyBand:
                 or not self.p50.present
                 or self.p50.value <= 0
                 or self.n_samples
-                or any(stat.present for name, stat in self._sample_stats() if name != "p50")
+                # Some captures retain only a median and its untrimmed CV.
+                # Missing quantiles and sample counts must remain absent.
+                or (self.cv_pct.present and self.cv_pct.value > MAX_CALIBRATED_CV_PCT)
+                or any(stat.present for name, stat in self._sample_stats() if name not in {"p50", "cv_pct"})
             ):
                 raise ModelingError("uncertainty_band_point_observation_invalid")
             if self.bound_kind == "rate_upper" and self.certified_upper_capacity < self.p50.value:
@@ -337,6 +341,19 @@ def _band(metric: str, value: JsonValue) -> UncertaintyBand:
         metric.endswith(("_ns", "_us", "_ms", "_cycles")) or metric in _LOWER_BOUND_METRICS
     ) and not is_rate else "rate_upper"
     band = UncertaintyBand.from_mapping(wire_mapping(value, "uncertainty_band_mapping_required"), bound_kind=kind)
+    if metric == "hbm_rw_alpha" and (
+        band.bound_kind != "latency_lower" or any(
+            value > MAX_HBM_RW_ALPHA
+            for stat in (band.p50, band.p99) for value in stat.entries
+        )
+    ):
+        raise ModelingError("primitive_hbm_rw_alpha_invalid")
+    if metric == "l2_effective_fraction" and (
+        band.bound_kind != "rate_upper" or band.certified_upper_capacity > 1.0
+    ):
+        raise ModelingError("primitive_l2_fraction_invalid")
+    if band.cv_pct.present and band.cv_pct.value > MAX_CALIBRATED_CV_PCT:
+        raise ModelingError(f"primitive_metric_calibration_invalid:{metric}")
     if is_rate and band.bound_kind != "rate_upper":
         raise ModelingError(f"primitive_metric_rate_upper_required:{metric}")
     return band
@@ -414,6 +431,8 @@ class PrimitiveCell(_PrimitiveCellFields):
         if status == "calibrated":
             _require_capture(evidence_id, f"primitive_evidence_invalid:{primitive_id}")
             calibrated_bands += _check_calibrated(metrics, primitive_id)
+            if primitive_id == "P18_hccl_collective_band":
+                _collective_bands(parameters)
         for name, mode in modes.items():
             if primitive_id == "P18_hccl_collective_band" and name not in literal_names(FabricTier):
                 raise ModelingError(f"primitive_fabric_tier_invalid:{name}")
@@ -540,6 +559,176 @@ def compute_envelope_sha256(payload: Mapping[str, JsonValue]) -> str:
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
+_COLLECTIVE_PROBES = frozenset({
+    "npugraph_startup_ns", "bus_64m_bytes_per_s", "bus_128m_bytes_per_s",
+    "batched_bus_64m_bytes_per_s", "batched_bus_128m_bytes_per_s",
+    "unblocked_bus_64m_bytes_per_s", "unblocked_bus_128m_bytes_per_s",
+})
+
+
+_AIV_GRID_SCHEMA_VERSION = "p18-aiv-grid/2"
+_AIV_GRID_CAPTURES = frozenset({"aclgraph_full", "aclgraph_env", "queued_device", "eager"})
+_AIV_GRID_OPS = frozenset({"allreduce", "allgather", "reduce_scatter"})
+_AIV_GRID_WORLDS = frozenset({2, 4, 8, 16})
+_BYTES_PER_GB = 1_000_000_000.0
+
+
+def _curve_record(value: FrozenJsonValue | None) -> FrozenJsonMapping:
+    if not isinstance(value, FrozenJsonMapping):
+        raise ModelingError("primitive_collective_curve_invalid")
+    return value
+
+
+def _strict_cv(value: FrozenJsonValue | None, reason: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ModelingError(reason)
+    if not 0.0 <= float(value) <= MAX_CALIBRATED_CV_PCT:
+        raise ModelingError(reason)
+    return float(value)
+
+
+def _strict_pos(value: FrozenJsonValue | None, reason: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0.0:
+        raise ModelingError(reason)
+    return float(value)
+
+
+def validate_strict_calibrated_band(metric: str, band: UncertaintyBand) -> None:
+    """Enforce full untrimmed sample stats and CV <= 5% with zero observation_id downgrade."""
+    if band.observation_id.present:
+        raise ModelingError(f"primitive_observation_id_downgrade_forbidden:{metric}")
+    if band.n_samples < 1 or any(not stat.present for stat in (band.p05, band.p50, band.p95, band.p99, band.cv_pct)):
+        raise ModelingError(f"primitive_full_stats_required:{metric}")
+    if band.cv_pct.value > MAX_CALIBRATED_CV_PCT:
+        raise ModelingError(f"primitive_metric_calibration_invalid:{metric}")
+
+
+def _validate_aiv_grid_point(
+    pt: FrozenJsonMapping, prefix: str, *, expect_aiv: bool,
+) -> tuple[float, float]:
+    n_samples = pt.get("n")
+    if type(n_samples) is not int or n_samples < 1:
+        raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:n")
+    _strict_cv(pt.get("time_cv_pct"), f"primitive_collective_aiv_grid_invalid:{prefix}:time_cv_pct")
+    _strict_cv(pt.get("bus_cv_pct"), f"primitive_collective_aiv_grid_invalid:{prefix}:bus_cv_pct")
+    lat_ns = _strict_pos(pt.get("p50_ns"), f"primitive_collective_aiv_grid_invalid:{prefix}:p50_ns")
+    bus_bps = _strict_pos(pt.get("bus_p50_Bps"), f"primitive_collective_aiv_grid_invalid:{prefix}:bus_p50_Bps")
+    selector, engine = pt.get("selector"), pt.get("engine")
+    if not isinstance(selector, str) or not selector or not isinstance(engine, str) or not engine:
+        raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:provenance")
+    if expect_aiv and engine != "AIV":
+        raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:engine")
+    if not expect_aiv and engine == "AIV":
+        raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:fallback_engine")
+    return lat_ns, bus_bps
+
+
+def _validate_aiv_expansion_grid(parameters: FrozenJsonMapping) -> dict[str, float]:
+    if "aiv_expansion_grid" not in parameters:
+        return {}
+    grid = _curve_record(parameters["aiv_expansion_grid"])
+    if not grid:
+        return {}
+    schema_ver = grid.get("schema_version")
+    if schema_ver != _AIV_GRID_SCHEMA_VERSION:
+        if schema_ver is not None or "points" in grid:
+            raise ModelingError("primitive_collective_aiv_grid_invalid:schema_version")
+        return {}
+    if grid.get("allow_arch_default") is not False:
+        raise ModelingError("primitive_collective_aiv_grid_invalid:allow_arch_default")
+    evidence = _curve_record(parameters.get("curve_evidence"))
+    tiers = _curve_record(grid.get("tiers"))
+    if not tiers:
+        raise ModelingError("primitive_collective_aiv_grid_invalid:tiers")
+    values: dict[str, float] = {}
+    for tier_name, tier_raw in tiers.items():
+        tier = _curve_record(tier_raw)
+        world = tier.get("world_size")
+        if type(world) is not int or world not in _AIV_GRID_WORLDS:
+            raise ModelingError(f"primitive_collective_aiv_grid_invalid:{tier_name}:world_size")
+        ops = _curve_record(tier.get("ops"))
+        for op_name, op_raw in ops.items():
+            if op_name not in _AIV_GRID_OPS:
+                raise ModelingError(f"primitive_collective_aiv_grid_invalid:{tier_name}:{op_name}")
+            for cap_name, cap_raw in _curve_record(op_raw).items():
+                if cap_name not in _AIV_GRID_CAPTURES:
+                    raise ModelingError(f"primitive_collective_aiv_grid_invalid:{tier_name}:{op_name}:{cap_name}")
+                cell = _curve_record(cap_raw)
+                prefix = f"P18_hccl_collective_band.d2d_intra_node.aiv_grid.{world}.{op_name}.{cap_name}"
+                source = cell.get("source")
+                if not isinstance(source, str) or not source:
+                    raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:source")
+                uri = _curve_record(evidence.get(source)).get("capture_uri")
+                if not isinstance(uri, str):
+                    raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:evidence")
+                _require_capture(uri, f"primitive_collective_aiv_grid_invalid:{prefix}:evidence")
+                n_cell = cell.get("n_samples")
+                if type(n_cell) is not int or n_cell < 1:
+                    raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:n_samples")
+                _strict_cv(cell.get("max_cv_pct"), f"primitive_collective_aiv_grid_invalid:{prefix}:max_cv_pct")
+                startup = _strict_pos(cell.get("startup_4kb_ns"), f"primitive_collective_aiv_grid_invalid:{prefix}:startup")
+                _strict_cv(cell.get("startup_4kb_cv_pct"), f"primitive_collective_aiv_grid_invalid:{prefix}:startup_cv")
+                values[f"{prefix}.startup_4kb_ns.p50"] = startup
+                points = _curve_record(cell.get("points"))
+                if not points:
+                    raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:points")
+                for b_key, pt_raw in points.items():
+                    if not b_key.isdecimal() or int(b_key) <= 0:
+                        raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:bytes:{b_key}")
+                    lat_ns, bus_bps = _validate_aiv_grid_point(
+                        _curve_record(pt_raw), f"{prefix}.{b_key}", expect_aiv=True,
+                    )
+                    values[f"{prefix}.lat_ns.{b_key}.p50"] = lat_ns
+                    values[f"{prefix}.busbw_gbps.{b_key}.p50"] = bus_bps / _BYTES_PER_GB
+                if "non_aiv_fallbacks" in cell:
+                    for b_key, fb_raw in _curve_record(cell.get("non_aiv_fallbacks")).items():
+                        if not b_key.isdecimal() or int(b_key) <= 0:
+                            raise ModelingError(f"primitive_collective_aiv_grid_invalid:{prefix}:fallback:{b_key}")
+                        _validate_aiv_grid_point(
+                            _curve_record(fb_raw), f"{prefix}.fallback.{b_key}", expect_aiv=False,
+                        )
+    return values
+
+
+def _collective_bands(parameters: FrozenJsonMapping) -> dict[str, float]:
+    """Retain executor, tier, group and collective boundaries on measured bus samples."""
+    values: dict[str, float] = {}
+    if "curves_by_topology" in parameters:
+        curves = _curve_record(parameters["curves_by_topology"])
+        if curves:
+            evidence = _curve_record(parameters.get("curve_evidence"))
+            for engine, tiers in curves.items():
+                if engine not in {"SDMA", "AICPU_TS", "AIV", "CCU_MS", "CCU_SCHED"}:
+                    raise ModelingError(f"primitive_collective_executor_invalid:{engine}")
+                for tier, groups in _curve_record(tiers).items():
+                    if tier not in {"d2d_intra_node", "d2d_intra_package"}:
+                        raise ModelingError(f"primitive_collective_tier_invalid:{tier}")
+                    for group, collectives in _curve_record(groups).items():
+                        if group not in {"2", "4", "8", "16"} or (tier == "d2d_intra_package" and group != "2"):
+                            raise ModelingError(f"primitive_collective_group_invalid:{tier}:{group}")
+                        for collective, metrics in _curve_record(collectives).items():
+                            if collective not in {"allreduce", "allgather", "reduce_scatter", "alltoall"}:
+                                raise ModelingError(f"primitive_collective_kind_invalid:{collective}")
+                            prefix = f"P18_hccl_collective_band.{tier}.{engine}.{group}.{collective}"
+                            for name, raw in _curve_record(metrics).items():
+                                record = _curve_record(raw)
+                                cv, p50, source = record.get("cv_pct"), record.get("p50"), record.get("source")
+                                if (name not in _COLLECTIVE_PROBES or not isinstance(source, str)
+                                        or record.get("cv_basis") not in ("event_time", "bus_bandwidth")
+                                        or isinstance(cv, bool) or not isinstance(cv, (int, float))
+                                        or not 0 <= cv <= MAX_CALIBRATED_CV_PCT
+                                        or isinstance(p50, bool) or not isinstance(p50, (int, float))
+                                        or not math.isfinite(p50) or p50 <= 0):
+                                    raise ModelingError(f"primitive_collective_point_invalid:{prefix}:{name}")
+                                uri = _curve_record(evidence.get(source)).get("capture_uri")
+                                if not isinstance(uri, str):
+                                    raise ModelingError(f"primitive_collective_evidence_invalid:{prefix}")
+                                _require_capture(uri, f"primitive_collective_evidence_invalid:{prefix}")
+                                values[f"{prefix}.{name}.p50"] = p50
+    values.update(_validate_aiv_expansion_grid(parameters))
+    return values
+
+
 def _band_values(prefix: str, metrics: Mapping[str, PrimitiveModeValue]) -> dict[str, float]:
     values: dict[str, float] = {}
     for metric, band in metrics.items():
@@ -577,6 +766,7 @@ class _PrimitiveTableFields:
     warnings: tuple[str, ...] = ()
     source: Slot[PrimitiveTableSource] = field(default=EMPTY_SLOT, kw_only=True, repr=False)
     _envelope: FrozenJsonMapping = field(default_factory=FrozenJsonMapping, kw_only=True, repr=False)
+    _envelope_canonical_sha256: str = field(default="", kw_only=True, repr=False)
 
 
 class PrimitiveTable(_PrimitiveTableFields):
@@ -586,7 +776,7 @@ class PrimitiveTable(_PrimitiveTableFields):
         self, schema_version: str, arch_preset: str, sku: str, cann_version: str,
         envelope_sha256: str, provenance: PrimitiveProvenance, primitives: Mapping[str, PrimitiveCell],
         warnings: tuple[str, ...] = (), *, source: Slot[PrimitiveTableSource] = EMPTY_SLOT,
-        _envelope: FrozenJsonMapping = _EMPTY_ENVELOPE,
+        _envelope: FrozenJsonMapping = _EMPTY_ENVELOPE, _envelope_canonical_sha256: str = "",
     ) -> None:
         if schema_version != PRIMITIVE_SCHEMA_VERSION:
             raise ModelingError("primitive_table_schema_version_invalid")
@@ -604,6 +794,7 @@ class PrimitiveTable(_PrimitiveTableFields):
         super().__init__(
             schema_version, arch_preset, sku, cann_version, envelope_sha256, provenance,
             MappingProxyType(dict(primitives)), tuple(warnings), source=source, _envelope=_envelope,
+            _envelope_canonical_sha256=_envelope_canonical_sha256,
         )
 
     def __reduce__(self) -> tuple[
@@ -649,6 +840,23 @@ class PrimitiveTable(_PrimitiveTableFields):
             for mode, metrics in cell.modes.items():
                 if cell.mode_status(Slot.of(mode)) != "unsupported":
                     values.update(_band_values(f"{primitive_id}.{mode}", metrics))
+        fabric = self.cell("P18_hccl_collective_band")
+        if fabric.status == "calibrated":
+            values.update(_collective_bands(fabric.parameters))
+        for pid, fields in (
+            ("P04_mte3_store", ("atomic_contention_ns_per_core_1kib", "atomic_rmw_warm_l2_bytes_per_s")),
+            ("P15_rts_stars", ("aclgraph_replay_issue_ns", "min_kernel_floor_aic_ns", "min_kernel_floor_aiv_ns",
+                               "min_kernel_floor_mix_ns", "min_kernel_floor_allcore_ns")),
+        ):
+            params = self.cell(pid).parameters
+            for field_name in fields:
+                if field_name not in params:
+                    continue
+                value = params[field_name]
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(value) or value <= 0):
+                    raise ModelingError(f"primitive_parameter_invalid:{pid}:{field_name}")
+                values[f"{pid}.{field_name}.p50"] = value
         sweep = self.cell("P05_l2_residency_reuse")
         if sweep.supported:
             rates = sweep.parameters.get("ws_sweep_bytes_per_s")
@@ -660,14 +868,21 @@ class PrimitiveTable(_PrimitiveTableFields):
         return tuple(sorted(values.items()))
 
     def to_envelope_dict(self) -> JsonObject:
-        if self._envelope:
+        if (
+            self._envelope
+            and self._envelope_canonical_sha256
+            and self._envelope.get("envelope_sha256") == self.envelope_sha256
+            and self._envelope_canonical_sha256 == self.canonical_envelope_sha256()
+        ):
             return {key: _thaw(value) for key, value in self._envelope.items()}
-        return {
+        base: JsonObject = {key: _thaw(value) for key, value in self._envelope.items()}
+        base.update({
             "schema_version": self.schema_version, "arch_preset": self.arch_preset,
             "sku": self.sku, "cann_version": self.cann_version, "envelope_sha256": self.envelope_sha256,
             "provenance": self.provenance.to_dict(),
             "primitives": {key: cell.to_dict() for key, cell in self.primitives.items()},
-        }
+        })
+        return base
 
     def canonical_envelope_sha256(self) -> str:
         key = id(self)
@@ -707,7 +922,7 @@ def parse_primitive_table(
     def text(name: str) -> str:
         return _text(record.get(name, JsonNull.NULL), f"primitive_table_field_invalid:{name}")
 
-    return PrimitiveTable(
+    table = PrimitiveTable(
         text("schema_version"), text("arch_preset"), text("sku"), text("cann_version"), text("envelope_sha256"),
         PrimitiveProvenance.from_mapping(wire_mapping(record.get("provenance", JsonNull.NULL), "primitive_provenance_mapping_required")),
         {key: PrimitiveCell.from_mapping(key, wire_mapping(cell, f"primitive_cell_mapping_required:{key}"))
@@ -715,12 +930,19 @@ def parse_primitive_table(
         warnings,
         source=source, _envelope=_freeze_record(record),
     )
+    return PrimitiveTable(
+        table.schema_version, table.arch_preset, table.sku, table.cann_version, table.envelope_sha256,
+        table.provenance, table.primitives, table.warnings,
+        source=table.source, _envelope=table._envelope,
+        _envelope_canonical_sha256=table.canonical_envelope_sha256(),
+    )
 
 
 __all__ = [
     "PRIMITIVE_SCHEMA_VERSION", "PRIMITIVE_IDS", "MAX_CALIBRATED_CV_PCT", "CellStatus",
     "BoundKind", "UncertaintyBand", "SiliconFingerprint", "PrimitiveProvenance",
     "PrimitiveCell", "PrimitiveTable", "compute_envelope_sha256", "parse_primitive_table",
+    "validate_strict_calibrated_band",
 ]
 
 

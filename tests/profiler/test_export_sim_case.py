@@ -15,6 +15,7 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.cli import main
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.integrations import profiler_adapter
 from mindie_agent.profiler.sim_export import use_sim_export_services
 from mindie_agent.profiler.sim_export.sim_bridge import _case_json, export_sim_case
@@ -27,6 +28,7 @@ from mindie_agent.profiler.sim_export.sim_bridge_observed import _model_declarat
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.compose.runtime import resolve_step_contracts
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.model_catalog import BUILTIN_MODEL_KEYS, CATALOG_MODEL_KEYS
 from mindie_agent.sim.prediction.structure import parse_case
@@ -62,7 +64,10 @@ def test_profiler_catalog_exposes_all_builtin_models():
     assert set(catalog["catalog_keys"]) | set(catalog["preset_keys"]) == set(BUILTIN_MODEL_KEYS)
 
     packaged = _packaged_model_lookup()
-    assert sorted({key for key in CATALOG_MODEL_KEYS if packaged.get(_compact(key)) != key}) == ["qwen3-8b"]
+    # These four geometries are Python catalog entries without a packaged
+    # JSON config or a default checkpoint. The injected service covers all four.
+    code_only = {"kimi-linear-48b-a3b", "llama2-7b-hf", "mixtral-8x7b", "qwen3-8b"}
+    assert {key for key in CATALOG_MODEL_KEYS if packaged.get(_compact(key)) != key} == code_only
     assert _compact("qwen3-14b") not in packaged
 
     with use_sim_export_services(profiler_adapter._sim_export_services()):
@@ -182,18 +187,47 @@ def test_stock_export_binds_vllm_server_defaults_without_synthetic_arrivals(tmp_
 
 
 
-def test_prefill_query_and_kv_shapes_supply_geometry(tmp_path, capsys):
-    (tmp_path / "kernel_details.csv").write_text(
+def _prefill_capture(tmp_path):
+    source = tmp_path / "kernel_details.csv"
+    source.write_text(
         'Device_id,Name,Type,Accelerator Core,Start Time(us),Duration(us),Input Shapes\n'
         '0,aclnnPromptFlashAttention_bsh,PromptFlashAttention,AI_CORE,42,6.5,'
         '"2,256,512;2,256,256;2,256,256"\n',
         encoding="utf-8",
     )
-    (tmp_path / "capture_meta.json").write_text(json.dumps({
+    return source, {
         "hardware_sku": "Ascend910B4", "output_len": 1,
         "serve_argv": ["vllm", "serve", "qwen3-8b", "--enforce-eager",
                        "--no-enable-prefix-caching", "--max-model-len", "4096"],
-    }), encoding="utf-8")
+    }
+
+
+@pytest.mark.parametrize("marked", ["archive", "result", "selected", "selected_result", "other"])
+def test_only_admitted_measurements_can_supply_production_geometry(tmp_path, capsys, marked):
+    source, base = _prefill_capture(tmp_path)
+    selected = {**base, "kernel_csv": source.name, "status": "ok", "result": {}}
+    other = {**base, "kernel_csv": "kernel_details_other.csv", "status": "ok"}
+    archive = {"result": {}, "subcaptures": [selected, other]}
+    declarations = {
+        "archive": archive, "result": archive["result"], "selected": selected,
+        "selected_result": selected["result"], "other": other,
+    }
+    declarations[marked]["runtime"] = {"admission": {"production_prediction": False}}
+    (tmp_path / "capture_meta.json").write_text(json.dumps(archive), encoding="utf-8")
+    output = tmp_path / "exported.json"
+    rc = main(["profiler", "export-sim-case", str(source), "--output", str(output)])
+    if marked == "other":
+        assert rc == 0
+        assert parse_case(json.loads(output.read_text(encoding="utf-8"))).runtime.admission.production_prediction
+    else:
+        assert rc == 2
+        assert "diagnostic_case_not_production" in capsys.readouterr().err
+        assert not output.exists()
+
+
+def test_prefill_query_and_kv_shapes_supply_geometry(tmp_path, capsys):
+    _, capture = _prefill_capture(tmp_path)
+    (tmp_path / "capture_meta.json").write_text(json.dumps(capture), encoding="utf-8")
 
     assert main(["profiler", "export-sim-case", str(tmp_path)]) == 0
     case = json.loads(capsys.readouterr().out)
@@ -204,6 +238,9 @@ def test_prefill_query_and_kv_shapes_supply_geometry(tmp_path, capsys):
                      "phase": "prefill", "query_tokens": 256, "seq_len": 256}
 
 
+# This exercises two full DP replicas through the prediction CLI, including
+# the first compilation, just like the other export/predict round trips.
+@pytest.mark.case_timeout(60)
 def test_archived_unrouted_dp_and_explicit_flashcomm1(tmp_path, capsys):
     path = tmp_path / "capture_meta.json"
     launch = [
@@ -238,7 +275,9 @@ def test_archived_unrouted_dp_and_explicit_flashcomm1(tmp_path, capsys):
     }
     exported = tmp_path / "case.json"
     exported.write_text(json.dumps(case), encoding="utf-8")
-    assert main(["sim", "predict-step", str(exported), "--json"]) == 0
+    mode = runtime["admission"]["stage_e_admission_mode"]
+    assert mode == SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
+    assert main(["sim", "predict-step", str(exported), "--admission-mode", mode, "--json"]) == 0
     result = json.loads(capsys.readouterr().out)["payload"]
     assert result["domain_outcome"] == "ok"
     assert result["step_request"]["selection_basis"] == "declared_scenario"
@@ -263,7 +302,9 @@ def test_kv_auto_exports_native_bf16_row_scatter_descriptors(tmp_path, capsys):
     payload = capsys.readouterr().out
     assert len(payload.encode("utf-8")) < 30_720
     case = json.loads(payload)
-    assert case["model"]["kv_dtype"] == parse_case(case).model.quant.kv_dtype == "bf16"
+    quant = parse_case(case).model.quant
+    assert quant.present
+    assert case["model"]["kv_dtype"] == quant.value.kv_dtype == "bf16"
     metadata = case["runtime"]["metadata"]
     assert metadata["trace_geometry"]["kv_cache_write"] == "bf16_row_scatter"
     assert metadata["execution_policy"]["automatic_optional_fusions"] is False
@@ -299,9 +340,15 @@ def test_export_preserves_decode_graph_and_explicit_hccl(capture, capsys, hccl, 
     assert runtime["metadata"]["profiler_provenance"]["runtime_origins"]["enable_prefix_caching"] == {
         "source": "capture:features.prefix_cache",
     }
-    env = CanonicalOriginSpine(case).resolve_environment(StepRequest(phase="decode", context=128))
-    assert env.hardware.runtime_env.hccl_op_expansion_mode == effective
-    assert dict(env.scenario.stack_options.collective_policy)["process_env_mode"] == effective
+    request = StepRequest(
+        phase="decode", context=128, admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
+    env = CanonicalOriginSpine(case).resolve_environment(request)
+    assert env.hardware.runtime_env.present
+    assert env.hardware.runtime_env.value.hccl_op_expansion_mode == effective
+    scenario, _, _ = resolve_step_contracts(case, request)
+    assert scenario.digest() == env.scenario_digest
+    assert dict(scenario.stack_options.collective_policy)["process_env_mode"] == effective
 
 
 @pytest.mark.parametrize("mode", ["HOST", "AI_CPU"])
@@ -390,7 +437,9 @@ def test_oversized_capture_keeps_draft_geometry_and_measured_totals():
     case = compose_case("qwen3.8-27b", "Ascend950DT_9582", layers=4, prompt_tokens=256, output_tokens=16)
     original = parse_case(case)
     declaration = _model_declaration("qwen3.8-27b", case["model"], declared_quant=None)
-    assert original.model.auxiliary.mtp.layer_plans
+    assert original.model.auxiliary.present
+    assert original.model.auxiliary.value.mtp.present
+    assert original.model.auxiliary.value.mtp.value.layer_plans
     assert len(json.dumps(declaration["auxiliary"])) < len(json.dumps(case["model"]["auxiliary"]))
     case["model"] = declaration
     case["machine"] = {"backend": "ascend", "sku": "Ascend950DT_9582", "num_devices": 1}

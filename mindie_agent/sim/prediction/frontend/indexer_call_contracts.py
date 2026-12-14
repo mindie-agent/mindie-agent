@@ -24,9 +24,10 @@ from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import (
 )
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import DTypeFlops, PortName, SymbolName
+from mindie_agent.sim.ir.domain_types import PortName, SymbolName
 from mindie_agent.sim.ir.leaf_linkage import StorageFormat
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     AttentionIndexGeometry,
@@ -61,14 +62,22 @@ from mindie_agent.sim.prediction.frontend.indexer_call_geometry import (
     align,
     ceil_div,
 )
+from mindie_agent.sim.prediction.frontend.mla_head_builders import (
+    build_resource_work,
+    parse_compute_precision,
+)
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    SsaBridgePhase,
+)
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import WireEncoder
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import (
     expand_manager_block_ids,
     validate_index_cache_page_geometry,
 )
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.workload import RequestView
@@ -613,20 +622,41 @@ def _kernel_spec(contract: SparseIndexerContract) -> SparseIndexerKernelSpec:
         layout_key=_index_layout(contract.layout_key, "PA_BSND"),
         return_values=contract.return_values or contract.return_choice == MSA_RETURN_INDICES_VALUES,
         sparse_mode=Slot.of(contract.effective_sparse_mode), invalid_sentinel=contract.invalid_sentinel,
+        sort_dtype=Slot.of(parse_dtype_code(contract.output_dtype)) if contract.abi == LIGHTNING_ABI else EMPTY_SLOT,
     )
 
 
-def make_op(
-    contract: SparseIndexerContract, *, op_id: str, deps: tuple[str, ...] = (),
-    stage: int = 0, layer: int = 0, requests: tuple[str, ...] = (),
-    phase: str = "decode", recipe: str | None = None, source: SourceRef | None = None,
-    request_views: Sequence[RequestView] | None = None, kv_lens: Sequence[int] | None = None,
+def _bridge_phase(phase: str) -> SsaBridgePhase:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode"
+            | "vision_encode" | "draft" | "verify" | "draft_prefill" | "denoise_step"
+        ):
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
+def _logical_role(phase: str) -> LogicalRole:
+    bridged = _bridge_phase(phase)
+    if bridged == "draft_prefill":
+        return "draft"
+    if bridged == "denoise_step":
+        return "denoise"
+    return bridged
+
+
+def resolve_indexer_contract(
+    contract: SparseIndexerContract,
+    *,
+    request_views: Sequence[RequestView] | None = None,
+    kv_lens: Sequence[int] | None = None,
     query_lens: Sequence[int] | None = None,
-) -> OpSpec:
+) -> SparseIndexerContract:
+    """Normalize, resolve per-request spans, and validate a ``SparseIndexerContract``."""
     contract = contract.normalized()
-    dtype = _CACHE_ALIASES.get(contract.cache_dtype, contract.cache_dtype)
-    if dtype != contract.cache_dtype:
-        contract = replace(contract, cache_dtype=dtype)
+    if contract.cache_dtype in _CACHE_ALIASES:
+        contract = replace(contract, cache_dtype=_CACHE_ALIASES[contract.cache_dtype])
     if not contract.request_spans:
         if request_views is not None:
             spans = _spans_from_request_views(request_views)
@@ -651,17 +681,29 @@ def make_op(
                     )
             contract = replace(contract, request_spans=inferred)
     validate_contract(contract)
+    return contract
+
+
+def make_op_logical(
+    contract: SparseIndexerContract, *, op_id: str, deps: tuple[str, ...] = (),
+    stage: int = 0, layer: int = 0, requests: tuple[str, ...] = (),
+    phase: str = "decode", source: SourceRef | None = None,
+    request_views: Sequence[RequestView] | None = None, kv_lens: Sequence[int] | None = None,
+    query_lens: Sequence[int] | None = None,
+) -> tuple[LogicalOpNode, ...]:
+    """Emit one pure SSA sparse-indexer ``LogicalOpNode``."""
+    contract = resolve_indexer_contract(
+        contract, request_views=request_views, kv_lens=kv_lens, query_lens=query_lens,
+    )
     items = contract.topk_items if contract.fused_topk else contract.score_items
     shape: tuple[int, ...] = (contract.query_tokens, items)
-    padded_shape = shape
-    returns: tuple[str, ...] = ()
+    storage_shape = shape
     provenance = EMPTY_PROVENANCE
     attention = OpAttentionContract()
     lowering = OpLoweringContract(native_kind=Slot.of(SymbolName(contract.abi)))
     ports = OpPortContract()
     quant = OpQuantContract()
     fusion = OpFusionContract()
-    value_item_bytes = 0
     if contract.abi == LIGHTNING_ABI:
         quant = OpQuantContract(
             query_dtype=Slot.of(DTypeCode(contract.effective_query_dtype)),
@@ -695,7 +737,6 @@ def make_op(
     if contract.return_values:
         value_dtype = sparse_values_dtype(contract.abi)
         value_item_bytes = BF16_BYTES if value_dtype == "bf16" else FP32_BYTES
-        returns = ("sparse_values",)
         ports = replace(
             ports, outputs=(PortName("sparse_indices"), PortName("sparse_values")),
             primary_output=Slot.of(PortName("sparse_indices")),
@@ -713,14 +754,13 @@ def make_op(
             attention = replace(attention, kv_lens=tuple(kv_i for _, kv_i in contract.request_spans))
     if contract.abi in MSA_ABIS:
         shape = (contract.msa_score_heads, *shape)
-        padded_shape = shape if contract.fused_topk else (*shape[:-1], contract.msa_score_stride)
+        storage_shape = shape if contract.fused_topk else (*shape[:-1], contract.msa_score_stride)
         msa_layout = TensorLayoutDeclaration(
-            shape=Slot.of(padded_shape),
-            storage_shape=Slot.of(padded_shape),
+            shape=Slot.of(storage_shape),
+            storage_shape=Slot.of(storage_shape),
         )
         ports = replace(ports, output_layout=Slot.of(msa_layout))
         if contract.return_choice == MSA_RETURN_INDICES_VALUES:
-            returns = ("values",)
             ports = replace(ports, tensor_outputs=(TensorGeometry(
                 PortName("values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(shape),
                 layout=Slot.of(msa_layout),
@@ -736,19 +776,64 @@ def make_op(
             top_k=Slot.of(contract.topk_items), key_block_size=Slot.of(contract.block_size),
             kv_lengths=tuple(kv for _, kv in contract.request_spans),
         )))
+    spec = _kernel_spec(contract)
+    out_dt = DTypeCode.INT32 if contract.fused_topk else DTypeCode.FP32
+    ssa = LogicalGraphBuilder(
+        layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    q_val = ssa.input(
+        "q", (contract.query_tokens, contract.index_heads, contract.index_dim),
+        parse_dtype_code(contract.effective_query_dtype),
+    )
+    k_val = ssa.input(
+        "k", (contract.scanned_rows, 1, contract.index_dim),
+        parse_dtype_code(contract.cache_dtype),
+    )
+    msa_tensor_layout = (
+        Slot.of(replace(TensorLayout.contiguous(shape), storage_shape=storage_shape))
+        if contract.abi in MSA_ABIS else EMPTY_SLOT
+    )
+    ssa.sparse_indexer(
+        q_val, k_val, kind="indexer", spec=spec, output_dtype=Slot.of(out_dt),
+        output_layout=msa_tensor_layout, return_values=contract.return_values,
+        values_dtype=(
+            parse_dtype_code(sparse_values_dtype(contract.abi))
+            if contract.return_values else DTypeCode.FP32
+        ),
+        msa_head_major=contract.abi in MSA_ABIS,
+        name=op_id,
+    )
+    (emitted,) = ssa.emit_logical_nodes()
+    logical_outputs = emitted.logical_outputs
+    if contract.abi in MSA_ABIS and contract.return_choice == MSA_RETURN_INDICES_VALUES:
+        val_bytes = contract.query_tokens * items * contract.msa_score_heads * FP32_BYTES
+        logical_outputs = (*logical_outputs, TensorSpec("values", shape, DTypeCode.FP32, val_bytes))
+    value_item_bytes = 0
+    if contract.return_values:
+        value_dtype = sparse_values_dtype(contract.abi)
+        value_item_bytes = BF16_BYTES if value_dtype == "bf16" else FP32_BYTES
     hbm_bytes, mte2_bytes, mte3_bytes, vector_ops = _minimum_indexer_io(contract, value_item_bytes)
-    return OpSpec(
-        op_id=op_id, deps=deps, family="indexer", recipe=recipe or FAMILY,
-        precision_abi=EMPTY_SLOT,
-        phase=phase, stage=stage, layer=layer, requests=requests,
-        semantic_shape=shape, local_shape=shape, padded_shape=padded_shape, launch_shape=padded_shape,
-        dtype="int32" if contract.fused_topk else "fp32", flops=contract.matrix_flops,
-        matrix_flops_typed=(DTypeFlops(DTypeCode(contract.matrix_dtype), contract.matrix_flops),),
-        vector_ops=vector_ops, hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
-        source_boundary="kernel", returns=returns, provenance=provenance,
-        ports=ports, quant=quant,
+    mprec = parse_compute_precision(contract.matrix_dtype)
+    idx_rw = build_resource_work(
+        aic_flops=((mprec, float(contract.matrix_flops)),) if contract.matrix_flops > 0.0 else (),
+        aiv_ops=float(vector_ops),
+        mte2_aic_bytes=float(mte2_bytes),
+        write_bytes=float(mte3_bytes),
+        hbm_read_bytes=max(0.0, float(hbm_bytes) - float(mte3_bytes)),
+        hbm_write_bytes=float(mte3_bytes),
+    )
+    lowering = replace(lowering, resource_work=Slot.of(idx_rw))
+    return (replace(
+        emitted,
+        data_deps=deps,
+        logical_outputs=logical_outputs,
+        source_boundary="kernel",
+        provenance=provenance,
+        semantics=EMPTY_SLOT,
+        ports=ports,
+        quant=quant,
         execution=OpExecutionContract(
             attention=attention, lowering=lowering, fusion=fusion,
-            kernels=Slot.of(KernelExecutionDeclarations(sparse_indexer=Slot.of(_kernel_spec(contract)))),
+            kernels=Slot.of(KernelExecutionDeclarations(sparse_indexer=Slot.of(spec))),
         ),
-    )
+    ),)

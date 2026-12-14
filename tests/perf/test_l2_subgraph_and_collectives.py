@@ -22,7 +22,7 @@ from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
 from mindie_agent.sim import api
 from mindie_agent.sim.prediction.collectives.protocol import lower_collective
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.frontend.ports import resolve_op_comm_group_spec
+from mindie_agent.sim.prediction.frontend.ports import resolve_op_comm_group_spec_logical
 from mindie_agent.sim.prediction.network.peaks import occurrence_transport_bound_ms
 from mindie_agent.sim.public.structure import export_structure
 from mindie_agent.sim.schema.step import StepRequest
@@ -94,16 +94,16 @@ def test_model_lowered_node_sequence_and_collective_bindings(workload, expected_
         metrics = origin.evaluation.occurrence_metrics
         comm_count = 0
         for row in origin.bundle.operators:
-            op = row.op_spec
-            if op is None or op.family not in {"allreduce", "allgather", "alltoall", "reduce_scatter"}:
+            if not row.logical_op.present or row.family not in {"allreduce", "allgather", "alltoall", "reduce_scatter"}:
                 continue
-            collective = f"comm: {row.occurrence.op_id} ({op.family})"
-            axis_slot = op.sharding.group_axis if op.sharding.group_axis.present else op.sharding.comm_axis
+            logical = row.logical_op.value
+            collective = f"comm: {row.occurrence.op_id} ({row.family})"
+            axis_slot = logical.sharding.group_axis if logical.sharding.group_axis.present else logical.sharding.comm_axis
             axis = axis_slot.value.value if axis_slot.present else ""
             widths = {"tp": workload.tp, "ep": workload.ep, "etp": case.runtime.parallel.etp,
                       "dp": workload.dp, "linear_sharding": case.runtime.parallel.linear_sharding.to_dict()}
             if axis in widths:
-                _, actual = resolve_op_comm_group_spec(op, case.runtime.parallel)
+                _, actual = resolve_op_comm_group_spec_logical(logical, case.runtime.parallel)
                 perf.check("group_size", widths[axis], actual, culprit=collective,
                            details={"axis": axis, "world_size": len(case.machine.dies)})
                 comm_count += 1

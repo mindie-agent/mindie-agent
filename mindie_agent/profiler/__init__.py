@@ -16,8 +16,9 @@
   actionable error types.
 
 [Invariants]
-  * ``analyze_profile`` requires an explicit window or ``full_range=True``;
-    no step is inferred from kernel rows.
+  * ``analyze_profile`` accepts measured windows, same-host streaming
+    timings and automatic step or forward discovery. Only measured step
+    markers or supplied labels identify scheduler steps.
   * The package exposes the C7 ``mindie-profile-summary/1`` dict as its
     cross-package interface; no external submodule is imported here.
   * ``analyze`` is a subpackage. The analysis callable is ``analyze_profile``.
@@ -28,7 +29,7 @@
   source adapters.
 
 [Side-Effect Policy]
-  No I/O at import time and no network anywhere in this package.
+  No I/O at import time. Analysis does not initiate network requests.
 """
 
 from __future__ import annotations
@@ -67,6 +68,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "cross_rank_stats": (".analyze.cross_rank", "cross_rank_stats"),
     "evaluate_ep_load_balance": (".analyze.cross_rank", "evaluate_ep_load_balance"),
     "inventory_profile": (".analyze.inventory", "inventory_profile"),
+    "inventory_phases": (".analyze.phases", "inventory_phases"),
     "CAPTURE_SCHEMA": (".capture.native_capture", "CAPTURE_SCHEMA"),
     "capture_profile": (".capture.native_capture", "capture_profile"),
     "prepare_standby_session": (".capture.native_capture", "prepare_standby_session"),
@@ -124,6 +126,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "resolve_ranks": (".analyze.segment", "resolve_ranks"),
     "iter_trace_events": (".sources.sources_trace_stream", "iter_trace_events"),
     "run_sql": (".sources.sql", "run_sql"),
+    "record_decode_requests": (".sources.request_timings", "record_decode_requests"),
+    "capture_decode_requests": (".capture.decode", "capture_decode_requests"),
     "start_profile": (".capture.collect", "start_profile"),
     "stop_profile": (".capture.collect", "stop_profile"),
     "L1ScorecardSummary": (".compare.scorecard_3d", "L1ScorecardSummary"),
@@ -185,6 +189,7 @@ __all__ = [
     "find_db_candidates",
     "find_trace_candidates",
     "inventory_profile",
+    "inventory_phases",
     "iter_trace_events",
     "load_steps_file",
     "mark_capture_step",
@@ -194,6 +199,8 @@ __all__ = [
     "read_collective_readiness",
     "resolve_ranks",
     "run_sql",
+    "record_decode_requests",
+    "capture_decode_requests",
     "start_profile",
     "stop_profile",
     "scan_aicpu_fallbacks",

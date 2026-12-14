@@ -14,6 +14,7 @@ import os
 from dataclasses import replace
 from itertools import product
 from math import prod
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
@@ -23,7 +24,7 @@ from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.graph_rewrite import (
     affine_leaf_spec,
     bind_affine_transfer,
-    validate_affine_contraction,
+    validate_affine_contraction_logical,
 )
 from mindie_agent.sim.hub.lowering import (
     ROPE_PRECOMPUTE_SYMBOL,
@@ -32,8 +33,8 @@ from mindie_agent.sim.hub.lowering import (
     _rank_inputs,
     _uses_1d_text_rope,
     companion_parent_id,
-    compile_plan,
-    logical_nodes,
+    compile_logical_program,
+    project_logical_nodes,
 )
 from mindie_agent.sim.ir.affine_legalize import (
     AbsorbedByFusedKernelWitness,
@@ -53,7 +54,12 @@ from mindie_agent.sim.ir.affine_legalize import (
     is_dense_bits,
     legalize_affine_edge,
 )
-from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, canonical_sha256
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    ResolvedAbiCapability,
+    canonical_sha256,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.conservation import (
     BitAffineIndexMap,
     StepBoundary,
@@ -61,7 +67,7 @@ from mindie_agent.sim.ir.conservation import (
     derive_source_obligation_ledger,
 )
 from mindie_agent.sim.ir.domain_types import NodeId, PortName, SymbolName
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     ControlEdgeRecord,
     OpPortContract,
@@ -88,9 +94,8 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout
 from tests.profiler.live_npu_bench_support import require_live_npu
 
@@ -188,15 +193,31 @@ def test_legalization_order_and_witnesses():
 
 
 def _op(op_id, family, shape, *, deps=(), dtype="bf16", layout="ND", source_layout=EMPTY_SLOT):
-    return OpSpec(
-        op_id, family, "decode", 0, -1, (), shape, shape, shape, shape,
-        deps=deps, dtype=dtype, layout=layout, ports=OpPortContract(source_layout=source_layout),
+    dtype_code = parse_dtype_code(dtype)
+    byte_count = round(prod(shape) * dtype_bytes(dtype)) if shape else 0
+    tensor = TensorSpec("output", shape, dtype_code, byte_count)
+    return LogicalOpNode(
+        op_id,
+        family,
+        -1,
+        "decode",
+        (tensor,),
+        (tensor,),
+        tuple(deps),
+        (),
+        family,
+        logical_attrs=LogicalOpAttributes(view=Slot.of(True)) if layout == "strided" else LogicalOpAttributes(),
+        ports=OpPortContract(source_layout=source_layout),
     )
+
+
+def _prepare(nodes: tuple[LogicalOpNode, ...]):
+    return _rank_inputs(0, nodes)
 
 
 def test_affine_view_cannot_exceed_declared_storage_bytes():
     layout = TensorLayoutDeclaration(Slot.of((1, 2)), (4, 1), Slot.of((1, 4)))
-    source = _op("source", "elementwise", (1, 2)).with_ports(OpPortContract(
+    source = replace(_op("source", "elementwise", (1, 2)), ports=OpPortContract(
         materialized=Slot.of(True),
         tensor_outputs=(TensorGeometry(PortName("output"), layout=Slot.of(layout), storage_bytes=Slot.of(4)),),
     ))
@@ -204,22 +225,22 @@ def test_affine_view_cannot_exceed_declared_storage_bytes():
         replace(layout, shape=Slot.of((1, 1)), offset=2),
     ))
     with pytest.raises(ModelingError, match="affine_legalization:slice:out_of_authorized_bit_region"):
-        _rank_inputs(RankOps(0, (source, view)))
+        _prepare((source, view))
 
 
 def test_cast_from_unmaterialized_zero_byte_alias_view_is_legalized():
     layout = TensorLayoutDeclaration(Slot.of((1, 2)), (2, 1), Slot.of((1, 2)))
-    source = _op("source", "elementwise", (1, 2)).with_ports(OpPortContract(
+    source = replace(_op("source", "elementwise", (1, 2)), ports=OpPortContract(
         materialized=Slot.of(True),
         tensor_outputs=(TensorGeometry(PortName("output"), layout=Slot.of(layout), storage_bytes=Slot.of(4)),),
     ))
-    view = _op("view", "tensor_view", (1, 2), deps=("source",), source_layout=Slot.of(layout)).with_ports(OpPortContract(
+    view = replace(_op("view", "tensor_view", (1, 2), deps=("source",), source_layout=Slot.of(layout)), ports=OpPortContract(
         materialized=Slot.of(False),
         source_layout=Slot.of(layout),
         tensor_outputs=(TensorGeometry(PortName("output"), layout=Slot.of(layout), storage_bytes=Slot.of(0)),),
     ))
     cast_op = _op("cast", "cast", (1, 2), deps=("view",), dtype="fp32")
-    prepared = _rank_inputs(RankOps(0, (source, view, cast_op)))
+    prepared = _prepare((source, view, cast_op))
     assert "view" not in prepared.executable_edges
     assert "cast" in prepared.affine_glue
     assert prepared.affine_glue["cast"].kind == "Cast"
@@ -236,25 +257,29 @@ def test_host_and_physical_affine_lowering(shape, storage, strides, dense):
     view = _op("slice", "slice_view", shape, deps=("source",), layout="strided", source_layout=Slot.of(source_layout))
     cast = _op("cast", "cast", shape, deps=("slice",), dtype="fp32")
     assert is_zero_kernel_view(view) is dense
-    assert is_zero_kernel_view(replace(view, family="tensor_view")) is dense
-    assert not is_zero_kernel_view(view.with_ports(OpPortContract()))
-    assert not is_zero_kernel_view(replace(view, dtype="int4", ports=OpPortContract(
-        source_layout=Slot.of(replace(source_layout, offset=1)),
-    )))
-    assert not is_zero_kernel_view(view.with_ports(replace(view.ports, materialized=Slot.of(True))))
-    assert not is_zero_kernel_view(replace(view, quant=replace(view.quant, output_format=Slot.of("fp32"))))
+    assert is_zero_kernel_view(replace(view, semantic_kind="tensor_view")) is dense
+    assert not is_zero_kernel_view(replace(view, ports=OpPortContract()))
+    int4_tensor = TensorSpec("x", shape, DTypeCode.INT4, 0)
+    assert not is_zero_kernel_view(replace(
+        view,
+        logical_inputs=(int4_tensor,),
+        logical_outputs=(int4_tensor,),
+        ports=OpPortContract(source_layout=Slot.of(replace(source_layout, offset=1))),
+    ))
+    assert not is_zero_kernel_view(replace(view, ports=replace(view.ports, materialized=Slot.of(True))))
+    assert not is_zero_kernel_view(replace(view, quant=replace(view.quant, output_format=Slot.of(DTypeCode.FP32))))
     overrun = replace(view, ports=replace(view.ports, source_layout=Slot.of(replace(source_layout, offset=10000))))
     with pytest.raises(ModelingError, match="out_of_authorized_bit_region"):
-        _rank_inputs(RankOps(0, (source, overrun, cast)))
-    entry = RankOps(0, (source, view, cast))
-    prepared = _rank_inputs(entry)
+        _prepare((source, overrun, cast))
+    entry = (source, view, cast)
+    prepared = _prepare(entry)
     assert ("slice" in prepared.executable_edges) is not dense
     assert prepared.affine_glue["cast"].kind == "Cast"
 
     case = compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 1})
     _, env, graph, plan = compile_origin_step(case, _STEP)
     kernels = tuple(_compile_rank(
-        entry, (), plan.hardware_env, env.stack_policy, env.abi_snapshot, DefaultAbiCapabilityResolver(),
+        0, (), plan.hardware_env, env.stack_policy, env.abi_snapshot, DefaultAbiCapabilityResolver(),
         graph, Topology(case.machine, case.runtime.parallel), plan.feature_plan,
         case, (), prepared=prepared, prepared_replica=0,
     ))
@@ -264,7 +289,8 @@ def test_host_and_physical_affine_lowering(shape, storage, strides, dense):
     if not dense:
         assert kernels[0].abi_binding.device_kernel_expansion == ("Slice",)
         assert kernels[1].input_ports[0].producer_op_id == "slice"
-        assert kernels[0].declared_work.hbm_read_bytes == kernels[0].declared_work.hbm_write_bytes > 0
+        slice_leaf = VectorPhysicsKernel().build_program(kernels[0], plan.hardware_env)
+        assert slice_leaf.total_work.hbm_read_bytes > 0 and slice_leaf.total_work.hbm_write_bytes > 0
 
 
 @pytest.mark.parametrize(("family", "dtype", "symbol", "conversion"), [
@@ -278,15 +304,15 @@ def test_rank_elides_only_conversions_owned_by_a_joint_abi(family, dtype, symbol
     declaration = TensorLayoutDeclaration(Slot.of(shape), (256, 1), Slot.of(storage))
     glue = _op("conversion", family, shape, deps=("source",), dtype=dtype, source_layout=Slot.of(declaration))
     boundary = FusionBoundaryDeclaration(native=Slot.of(SymbolName(symbol)), replaced_occurrences=("conversion", "fused"))
-    fused = _op("fused", "elementwise", shape, deps=("source",)).with_execution(OpExecutionContract(
+    fused = replace(_op("fused", "elementwise", shape, deps=("source",)), execution=OpExecutionContract(
         fusion=OpFusionContract(fusion_boundary=Slot.of(boundary)),
     ))
-    absorbed = _rank_inputs(RankOps(0, (source, glue, fused)))
+    absorbed = _prepare((source, glue, fused))
     assert absorbed.absorbed_conversions == {"fused": (AbsorbedByFusedKernelWitness("fused", conversion),)}
     assert "conversion" not in absorbed.executable_edges
 
     consumer = _op("other", "elementwise", shape, deps=("conversion",))
-    shared = _rank_inputs(RankOps(0, (source, glue, fused, consumer)))
+    shared = _prepare((source, glue, fused, consumer))
     assert shared.affine_glue["conversion"].kind == conversion
     assert "conversion" in shared.executable_edges
 
@@ -330,7 +356,11 @@ def test_rope_companion_in_catalog_plans(model, count):
     companions = tuple(op for op in kernels.values() if op.abi_binding.aclnn_symbol == ROPE_PRECOMPUTE_SYMBOL)
     assert len(companions) == count
     if model in {"qwen3.5-27b", "qwen3.6-27b"}:
-        assert any(op.abi_binding.aclnn_symbol == cann_symbols.AddRmsNorm for op in kernels.values())
+        assert any(op.abi_binding.device_kernel_expansion == ("AddRmsNorm",) for op in kernels.values())
+        assert any(
+            op.occurrence_key[-1].endswith(".gamma_shift") and op.abi_binding.abi_id == cann_symbols.Adds
+            for op in kernels.values()
+        )
         assert all(op.abi_binding.aclnn_symbol != cann_symbols.GemmaRmsNorm for op in kernels.values())
     for companion in companions:
         parent = kernels[companion_parent_id(companion)]
@@ -355,7 +385,8 @@ def test_unit_offset_rms_abi_on_each_ascend_architecture(chip):
     case = compose_case("qwen3-8b", chip, options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
     _, env, graph, plan = compile_origin_step(case, _STEP)
     resolver = DefaultAbiCapabilityResolver()
-    for family in ("rmsnorm", "add_rmsnorm"):
+    families: tuple[Literal["rmsnorm", "add_rmsnorm"], ...] = ("rmsnorm", "add_rmsnorm")
+    for family in families:
         node = LogicalOpNode("norm", family, 0, "decode", (), (), (), (), "none", logical_attrs=LogicalOpAttributes(
             norm_weight_offset=Slot.of(1.0),
         ))
@@ -370,7 +401,7 @@ def test_unit_offset_rms_abi_on_each_ascend_architecture(chip):
 
 
 def _realization(op, *ports):
-    return op.with_ports(replace(op.ports, affine_realizations=ports))
+    return replace(op, ports=replace(op.ports, affine_realizations=ports))
 
 
 def _bit_view(shape, strides, offset=0, bits=16):
@@ -389,7 +420,7 @@ def test_typed_affine_rank_realizations(shape, strides, offset, intent, kinds):
     source = _op("input", "view", (4, 5))
     consumer = _realization(_op("use", "cast", shape, deps=("input",), dtype="fp32"),
                             AffinePortRealization("output", _bit_view(shape, strides, offset), intent=intent))
-    prepared = _rank_inputs(RankOps(0, (source, consumer)))
+    prepared = _prepare((source, consumer))
     assert tuple(transfer.kind for transfer in prepared.affine.transfers.values()) == kinds
     verdict = prepared.affine.verdicts["use", "output"]
     if kinds:
@@ -411,11 +442,11 @@ def test_typed_affine_rank_realizations(shape, strides, offset, intent, kinds):
 
 
 def test_typed_affine_named_ports_and_copy_cache():
-    source = _op("input", "view", (4, 5)).with_ports(OpPortContract(
+    source = replace(_op("input", "view", (4, 5)), ports=OpPortContract(
         tensor_outputs=(TensorGeometry(PortName("payload")), TensorGeometry(PortName("residual"))),
     ))
     ports = tuple(PortBindingRecord(NodeId("input"), PortName(name)) for name in ("payload", "residual"))
-    consumer = _op("first", "add", (4, 5), deps=("input",)).with_ports(OpPortContract(input_bindings=Slot.of(ports)))
+    consumer = replace(_op("first", "add", (4, 5), deps=("input",)), ports=OpPortContract(input_bindings=Slot.of(ports)))
     declaration = AffinePortRealization("residual", intent="dense_copy", shared_temporary="packed_residual")
     first = _realization(consumer, declaration)
     second = replace(first, op_id="second")
@@ -425,19 +456,19 @@ def test_typed_affine_named_ports_and_copy_cache():
     different_destination = _realization(replace(first, op_id="alignment"), replace(declaration, required_align_bits=32))
     different_epoch = replace(first, op_id="epoch", capture=Slot.of(PhysicalCaptureDeclaration(epoch=1)))
     different_stream = replace(first, op_id="stream", stream="copy")
-    entry = RankOps(0, (source, first, second, different_view, different_destination, different_epoch, different_stream))
-    prepared = _rank_inputs(entry)
+    entry = (source, first, second, different_view, different_destination, different_epoch, different_stream)
+    prepared = _prepare(entry)
     bindings = prepared.affine.inputs
     assert bindings["first"][0]["output"] == "payload"
     assert bindings["first"][1]["producer"] == bindings["second"][1]["producer"]
     assert len(prepared.affine.transfers) == 5
-    assert len({bindings[op.op_id][1]["producer"] for op in entry.ops[1:]}) == 5
-    assert canonical_sha256(first.ports) != canonical_sha256(second.with_ports(consumer.ports).ports)
+    assert len({bindings[op.op_id][1]["producer"] for op in entry[1:]}) == 5
+    assert canonical_sha256(first.ports) != canonical_sha256(replace(second, ports=consumer.ports).ports)
 
 
 def test_typed_affine_destination_view_preserves_allocation_and_version():
     source = _op("input", "view", (2, 3))
-    target = _op("target", "view", (4, 5)).with_ports(OpPortContract(tensor_outputs=(
+    target = replace(_op("target", "view", (4, 5)), ports=OpPortContract(tensor_outputs=(
         TensorGeometry(PortName("target"), data_version=Slot.of(7)),
     )))
     declaration = AffinePortRealization(
@@ -445,7 +476,7 @@ def test_typed_affine_destination_view_preserves_allocation_and_version():
         write_target=Slot.of(AffinePortReference("target", "target", Slot.of(7))),
     )
     consumer = _realization(_op("write", "add", (2, 3), deps=("input", "target")), declaration)
-    prepared = _rank_inputs(RankOps(0, (source, target, consumer)))
+    prepared = _prepare((source, target, consumer))
     (prefix_id, prefix), (write_id, transfer) = prepared.affine.transfers.items()
     assert prefix.kind == "TensorMove"
     assert prepared.affine.inputs["write"][0]["producer"] == prefix_id
@@ -459,29 +490,29 @@ def test_typed_affine_destination_view_preserves_allocation_and_version():
     assert transfer.destination_version == 8
     assert prepared.values[write_id][0]["state_version"] == 8
     with pytest.raises(ModelingError, match="affine_stale_producer_version"):
-        _rank_inputs(RankOps(0, (source, target, consumer, replace(consumer, op_id="stale"))))
+        _prepare((source, target, consumer, replace(consumer, op_id="stale")))
     overlapping = replace(declaration, destination=_bit_view((2, 3), (0, 16)))
     with pytest.raises(ModelingError, match="invalid_affine_write_region"):
-        _rank_inputs(RankOps(0, (source, target, _realization(consumer, overlapping))))
+        _prepare((source, target, _realization(consumer, overlapping)))
 
 
 def test_view_copy_waits_for_readers_of_backing_version_across_streams():
     source = _op("source", "view", (2, 3))
-    target = _op("target", "elementwise", (4, 5)).with_ports(OpPortContract(tensor_outputs=(
+    target = replace(_op("target", "elementwise", (4, 5)), ports=OpPortContract(tensor_outputs=(
         TensorGeometry(PortName("output"), data_version=Slot.of(7)),
     )))
-    alias = _op("alias", "view", (4, 5), deps=("target",)).with_ports(OpPortContract(materialized=Slot.of(False)))
+    alias = replace(_op("alias", "view", (4, 5), deps=("target",)), ports=OpPortContract(materialized=Slot.of(False)))
     reader = replace(_op("reader", "elementwise", (4, 5), deps=("alias",)), stream="reader")
-    copied = _realization(replace(reader, op_id="copied", deps=("target",)),
+    copied = _realization(replace(reader, op_id="copied", data_deps=("target",)),
                           AffinePortRealization("output", intent="dense_copy"))
-    owner = _op("writer", "add", (2, 3), deps=("source", "target")).with_ports(OpPortContract(
+    owner = replace(_op("writer", "add", (2, 3), deps=("source", "target")), ports=OpPortContract(
         control_edges=Slot.of((ControlEdgeRecord(NodeId("target")),)),
     ))
     writer = _realization(owner, AffinePortRealization(
         "output", destination=_bit_view((2, 3), (80, 16), 16), intent="view_write",
         write_target=Slot.of(AffinePortReference("target", "output", Slot.of(7))),
     ))
-    prepared = _rank_inputs(RankOps(0, (source, target, alias, reader, copied, writer)))
+    prepared = _prepare((source, target, alias, reader, copied, writer))
     copy_id, temporary_id, write_id = prepared.affine.transfers
     assert prepared.affine.inputs["writer"][0]["producer"] == temporary_id
     assert prepared.executable_edges[write_id][0] == ("writer", "target")
@@ -520,21 +551,21 @@ def test_paired_cache_realizations_follow_formal_port_order(sku, key_kind):
     ).value for port, view, source_port in (
         ("key", key, key_port), ("value", key, key_port), ("key_rope", key_rope, rope_port),
     ))
-    reader = _op("sfa", "elementwise", (1,), deps=(owner,)).with_ports(OpPortContract(
+    reader = replace(_op("sfa", "elementwise", (1,), deps=(owner,)), ports=OpPortContract(
         input_bindings=Slot.of(tuple(PortBindingRecord(NodeId(owner), PortName(port))
                                      for port in dict.fromkeys((key_port, rope_port), True))),
     ))
-    prepared = _rank_inputs(RankOps(0, (*ops, _realization(reader, *reads))))
+    prepared = _prepare((*ops, _realization(reader, *reads)))
     transfer_ids = tuple(prepared.affine.transfers)
     assert tuple(prepared.affine.transfers[op_id].kind for op_id in transfer_ids[-3:]) == (key_kind, key_kind, "Slice")
     assert tuple(value["producer"] for value in prepared.affine.inputs["sfa"]) == transfer_ids[-3:]
-    assert tuple(op.op_id for op in prepared.affine.ops)[-4:] == (*transfer_ids[-3:], "sfa")
+    assert tuple(op.op_id for op in prepared.affine.nodes)[-4:] == (*transfer_ids[-3:], "sfa")
     if sku == "A3":
         before_rope, before_key, after_rope, after_key = transfer_ids[:4]
         assert tuple(prepared.affine.transfers[op_id].kind for op_id in transfer_ids[:4]) == (
             "Slice", "Slice", "ViewCopy", "ViewCopy",
         )
-        assert tuple(op.op_id for op in prepared.affine.ops)[1:6] == (
+        assert tuple(op.op_id for op in prepared.affine.nodes)[1:6] == (
             before_rope, before_key, owner, after_rope, after_key,
         )
         assert tuple(prepared.affine.inputs[op_id][0]["producer"] for op_id in transfer_ids[-3:]) == (
@@ -551,18 +582,18 @@ def test_paired_cache_realizations_follow_formal_port_order(sku, key_kind):
 def test_explicit_slice_epilog_requires_a_destination_view():
     source = _op("source", "view", (4, 5))
     target = _op("target", "view", (4, 5))
-    owner = _op("writer", "add", (4, 2), deps=("source", "target")).with_ports(OpPortContract(
+    owner = replace(_op("writer", "add", (4, 2), deps=("source", "target")), ports=OpPortContract(
         input_bindings=Slot.of((PortBindingRecord(NodeId("source"), PortName("output")),)),
         control_edges=Slot.of((ControlEdgeRecord(NodeId("target")),)),
     ))
     declaration = AffinePortRealization("output", _bit_view((4, 2), (80, 16), 16), intent="slice")
-    direct = _rank_inputs(RankOps(0, (source, target, _realization(owner, declaration))))
+    direct = _prepare((source, target, _realization(owner, declaration)))
     dense_stage, = direct.affine.transfers.values()
     assert (dense_stage.kind, dense_stage.aclnn_symbol, dense_stage.destination.payload_bytes) == ("Slice", "aclnnSlice", 16)
 
     into_view = replace(declaration, destination=_bit_view((4, 2), (80, 16), 32),
                         write_target=Slot.of(AffinePortReference("target", "output")))
-    prepared = _rank_inputs(RankOps(0, (source, target, _realization(owner, into_view))))
+    prepared = _prepare((source, target, _realization(owner, into_view)))
     sliced, epilog = prepared.affine.transfers.values()
     assert (sliced.kind, epilog.kind) == ("Slice", "ViewCopy")
     assert epilog.source.alloc_id == sliced.destination.alloc_id
@@ -576,28 +607,28 @@ def test_read_only_broadcast_uses_zero_copy_when_consumer_accepts_strides():
     source = _op("source", "view", (4, 5))
     owner = _op("use", "elementwise", (3, 5), deps=("source",))
     declaration = AffinePortRealization("output", _bit_view((3, 5), (0, 16)), accepts_strided=True)
-    prepared = _rank_inputs(RankOps(0, (source, _realization(owner, declaration))))
+    prepared = _prepare((source, _realization(owner, declaration)))
     verdict = prepared.affine.verdicts["use", "output"]
     assert isinstance(verdict, AliasZeroCopyWitness)
     assert verdict.layout.strides_bits == (0, 16)
     assert not prepared.affine.transfers
     assert prepared.affine.inputs["use"][0]["layout"]["strides"] == (0, 1)
     with pytest.raises(ModelingError, match="unproved_affine_slice_or_permutation"):
-        _rank_inputs(RankOps(0, (source, _realization(owner, replace(declaration, accepts_strided=False)))))
+        _prepare((source, _realization(owner, replace(declaration, accepts_strided=False))))
 
 
 def test_pure_copy_cache_reuses_one_stage_across_different_control_predecessors():
     source = _op("source", "view", (4096, 4096))
     fence_a = _op("fence_a", "elementwise", (1,))
     declaration = AffinePortRealization("output", intent="dense_copy", shared_temporary="packed_source")
-    first = _realization(_op("first", "elementwise", (4096, 4096), deps=("source",)).with_ports(OpPortContract(
+    first = _realization(replace(_op("first", "elementwise", (4096, 4096), deps=("source",)), ports=OpPortContract(
         control_edges=Slot.of((ControlEdgeRecord(NodeId("fence_a")),)),
     )), declaration)
     second = replace(first, op_id="second", ports=replace(
         first.ports, control_edges=Slot.of((ControlEdgeRecord(NodeId("fence_b")),)),
     ))
-    fence_b = replace(fence_a, op_id="fence_b", deps=("first",))
-    prepared = _rank_inputs(RankOps(0, (source, fence_a, first, fence_b, second)))
+    fence_b = replace(fence_a, op_id="fence_b", data_deps=("first",))
+    prepared = _prepare((source, fence_a, first, fence_b, second))
     (copy_id, transfer), = prepared.affine.transfers.items()
     assert transfer.destination.payload_bytes == 32 * 1024 * 1024
     assert prepared.edges[copy_id] == (("source",), ())
@@ -611,7 +642,7 @@ def test_typed_affine_absorption_rechecks_resolved_kernel_and_named_operand():
     op = _realization(_op("fused", "elementwise", (2, 3), deps=("input",)), AffinePortRealization(
         "output", _bit_view((2, 3), (80, 16), 16), fused_abi=symbol,
     ))
-    prepared = _rank_inputs(RankOps(0, (source, op)))
+    prepared = _prepare((source, op))
     witness, = prepared.affine.absorbed["fused"]
     assert isinstance(witness, AbsorbedByFusedKernelWitness)
     assert witness.auth.value.producer_port_name == "output"
@@ -619,40 +650,45 @@ def test_typed_affine_absorption_rechecks_resolved_kernel_and_named_operand():
     assert not prepared.affine.transfers
     operands = prepared.affine.inputs["fused"]
     abi = ResolvedAbiCapability(symbol, symbol, True, EMPTY_SLOT, "triton", "auto_default", EMPTY_SLOT)
-    validate_affine_contraction(op, abi, (witness,), operands)
+    validate_affine_contraction_logical(op, abi, (witness,), operands)
     with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
-        validate_affine_contraction(op, replace(abi, aclnn_symbol="split_qkv_rmsnorm_rope_kernel"), (witness,), operands)
+        validate_affine_contraction_logical(op, replace(abi, aclnn_symbol="split_qkv_rmsnorm_rope_kernel"), (witness,), operands)
     with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
-        validate_affine_contraction(op, abi, (witness,), ({**operands[0], "state_version": 1},))
+        validate_affine_contraction_logical(op, abi, (witness,), ({**operands[0], "state_version": 1},))
     for mutation in ({"offset": 1}, {"shape": (3, 5)}, {"strides": (6, 1)}):
         changed = {**operands[0], "layout": {**operands[0]["layout"], **mutation}}
         with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
-            validate_affine_contraction(op, abi, (witness,), (changed,))
+            validate_affine_contraction_logical(op, abi, (witness,), (changed,))
     forged = replace(witness, source=Slot.of(replace(witness.source.value, offset_bits=32)))
     with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
-        validate_affine_contraction(op, abi, (forged,), operands)
+        validate_affine_contraction_logical(op, abi, (forged,), operands)
 
 
 def test_typed_affine_1_to_1_kernels_directional_service_and_strict_supply():
     case = compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 1})
     spine, env, _, baseline = compile_origin_step(case, _STEP)
     invocation = spine.resolve_invocation(_STEP, environment=env)
-    source = _op("input", "view", (4, 64)).with_ports(OpPortContract(materialized=Slot.of(True)))
-    sink = _op("use", "cast", (3, 2), deps=("input",), dtype="fp32").with_ports(
-        OpPortContract(component_exit=Slot.of(True)),
+    source = replace(_op("input", "view", (4, 64)), ports=OpPortContract(materialized=Slot.of(True)))
+    sink = replace(
+        _op("use", "cast", (3, 2), deps=("input",), dtype="fp32"),
+        is_component_exit=True, ports=OpPortContract(component_exit=Slot.of(True)),
     )
     consumer = _realization(sink, AffinePortRealization(
         "output", _bit_view((3, 2), (16, 1024), 16),
     ))
-    entry = RankOps(0, (source, consumer))
+    entry = (source, consumer)
     base_graph = invocation.logical_graph
-    nodes = tuple(logical_nodes(entry.ops, base_graph.phase, base_graph.checkpoint_quant.cache_state_abi))
+    nodes = tuple(project_logical_nodes(entry, base_graph.phase, base_graph.checkpoint_quant.cache_state_abi))
     graph = replace(base_graph, nodes_by_rank=((0, nodes),), state_effects=(), published_outputs=())
     ledger = derive_source_obligation_ledger("affine-copy", StepBoundary("decode", 1, 128, 1, "model"), ())
     program = admit_logical_graph(graph, ledger, root_op_ids=("use",))
-    rewritten = RewrittenStep(invocation.base, (entry,), (entry,), ())
-    plan = compile_plan(program, rewritten, case, baseline.hardware_env, env.stack_policy,
-                        env.abi_snapshot, DefaultAbiCapabilityResolver(), resource_fusion=False, rewrite_names=())
+    rewritten = RewrittenStep(invocation.base, logical_nodes=((0, entry),), executable_nodes=((0, entry),))
+    plan = compile_logical_program(
+        program, case, baseline.hardware_env, env.stack_policy,
+        env.abi_snapshot, DefaultAbiCapabilityResolver(),
+        executable_nodes=rewritten.executable_nodes, rewritten=Slot.of(rewritten),
+        resource_fusion=False, rewrite_names=(),
+    )
     plan.validate_executable_abis()
     _, kernels = plan.kernels_by_rank[0]
     sliced, transposed, cast = kernels
@@ -670,12 +706,12 @@ def test_typed_affine_1_to_1_kernels_directional_service_and_strict_supply():
         assert written == 12
         read_us = reads / (arch.hbm_read_gbps * 1000)
         write_us = written / (arch.hbm_write_gbps * 1000)
-        assert leaf.lineage.theoretical_bound.hbm_floor_us == pytest.approx(max(
-            read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us,
-        ))
+        assert leaf.lineage.theoretical_bound.hbm_floor_us == pytest.approx(
+            max(read_us, write_us) + arch.hbm_rw_alpha * min(read_us, write_us)
+        )
         assert leaf.total_work.aiv_ops == 0
     assert plan.verify_work_conservation().present
-    broken = replace(sliced, declared_work=replace(sliced.declared_work, hbm_read_bytes=0))
+    broken = replace(sliced, inputs=(replace(sliced.inputs[0], affine_version=Slot.of(-1)),))
     with pytest.raises(ModelingError, match="post_lowering_work_conservation_violation:affine_transfer"):
         replace(plan, kernels_by_rank=((0, (broken, transposed, cast)),)).verify_work_conservation()
     proved = sliced.spec.affine_transfer.value
@@ -733,8 +769,14 @@ def test_k31_affine_copy_uses_sealed_rw11_and_device_minimum(k31_copy_environmen
         assert leaf.floor.setup_ms == 0
         assert 2.3 <= done.time * 1000 <= 4.0
     else:
-        assert expected_us == pytest.approx(5174, abs=1)
-        assert done.time * 1000 == pytest.approx(expected_us, abs=0.01)
+        # The RW11 copy cap and the controller turnaround come from
+        # independent observations. Both constrain a coupled transfer.
+        overlay = hardware.rate_overlay.value
+        read_us = packed.payload_bytes * 1e6 / overlay.hbm_read_rate.value
+        write_us = packed.payload_bytes * 1e6 / overlay.hbm_write_rate.value
+        turnaround = overlay.hbm_interleave_alpha.value * min(read_us, write_us)
+        controller_us = max(read_us, write_us) + turnaround
+        assert done.time * 1000 == pytest.approx(max(expected_us, controller_us), abs=0.01)
 
 
 @pytest.mark.parametrize("granule", [1, 4, 32])

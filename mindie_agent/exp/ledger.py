@@ -102,9 +102,11 @@ from mindie_agent.exp.evaluator import (
     canonical_trials,
     classify_record_run_status,
     evaluate_ab_gate,
+    guard_regression,
     parse_compare_trials,
     parse_pr_ab_trials,
     recommended_gate_from_sim,
+    required_pair_count,
     validate_record_evidence_schema,
 )
 
@@ -1691,6 +1693,12 @@ class ExperimentLedger:
                 tuple(sorted(json.loads(env).items())), detail.pop("untracked_files"), detail.pop("submodules"), knobs,
             )
             detail["problems"] = tuple(detail["problems"])
+            rows = canonical_trials(trials.get(eid, ()))
+            # Reapply the same coverage rule as the live gate to stored winners.
+            if verdict in ("supported", "subtarget_valid") and detail["paired_rounds"] != required_pair_count(rows):
+                verdict, outcome, gate_reached = "inconclusive", "measurement_invalid", 2
+                detail.update(measurement_passed=False, joint_measurement_verified=False, distill_ready=False)
+                detail["problems"] += ("invalid_paired_measurements_excluded",)
             # Apply the current Gate 4 rule to verdicts recorded before the strict bound.
             if verdict in ("supported", "subtarget_valid") and ci_lower is not None and ci_lower <= 1.0:
                 verdict, outcome = "inconclusive", "speedup_within_noise"
@@ -1702,7 +1710,7 @@ class ExperimentLedger:
                 campaign_id=campaign.campaign_id, exp_id=eid, hypothesis=hypothesis, fingerprint=fp,
                 direction=campaign.direction, run_status=status, run_ids=tuple(json.loads(run_ids)),
                 conditions=normalize_conditions_tuple(json.loads(conditions)),
-                trials=canonical_trials(trials.get(eid, ())),
+                trials=rows,
                 gate_verdict=AbGateVerdict(
                     verdict=verdict, outcome=outcome, gate_reached=gate_reached,
                     speedup_ratio=speedup, ci_lower_ratio=ci_lower,
@@ -2038,7 +2046,7 @@ class ExperimentLedger:
 
     @staticmethod
     def _measurement_matches(
-        item: VerifiedRunArtifact, trials: tuple[TrialMeasurement, ...],
+        item: VerifiedRunArtifact, record: ExperimentRecord,
     ) -> bool:
         if item.ref.kind not in {"exp_evidence", "profiler_pr_ab", "pr_ab", "profiler_compare", "profiler_diff"}:
             return False
@@ -2049,13 +2057,19 @@ class ExperimentLedger:
             if item.ref.schema != EXP_RECORD_SCHEMA:
                 raise ValueError(f"Unsupported record evidence reference schema {item.ref.schema!r}.")
             validate_record_evidence_schema(raw)
+            if "guard_workloads" in raw:
+                regressed, _ = guard_regression(
+                    raw["guard_workloads"], max_regression_pct=raw.get("max_guard_regression_pct", 0.0)
+                )
+                if regressed and record.gate_verdict.verdict in ("supported", "subtarget_valid"):
+                    raise ValueError("Qualified experiment has a regressed guard workload")
             if raw.keys() & {"trials", "rounds", "pairs", "differences"}:
-                return parse_pr_ab_trials(raw, schema=EXP_RECORD_SCHEMA) == trials
+                return parse_pr_ab_trials(raw, schema=EXP_RECORD_SCHEMA) == record.trials
             if not (raw.keys() & {"baseline_metric", "candidate_metric"}):
                 return False
         if item.ref.kind in {"profiler_pr_ab", "pr_ab"}:
-            return parse_pr_ab_trials(raw) == trials
-        return parse_compare_trials(raw) == trials
+            return parse_pr_ab_trials(raw) == record.trials
+        return parse_compare_trials(raw) == record.trials
 
     def _verify_record(
         self, conn: sqlite3.Connection, record: ExperimentRecord, *,
@@ -2078,7 +2092,7 @@ class ExperimentLedger:
             eligible = False
             for item in artifacts:
                 if not eligible or item.ref.kind == "exp_evidence":
-                    eligible |= self._measurement_matches(item, record.trials)
+                    eligible |= self._measurement_matches(item, record)
             loaded = self._has_worker_load(artifacts, record.fingerprint, record.run_ids, record.trials)
         except TimeoutError:
             raise

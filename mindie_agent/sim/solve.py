@@ -58,6 +58,7 @@ from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import FirstTokenCommitBoundary, canonical_sha256
 from mindie_agent.sim.ir.feature_plan import CaptureBucketSet, EngineFeatureEssenceIR
+from mindie_agent.sim.ir.modeling_contracts import ModelingReport
 from mindie_agent.sim.ir.origin_receipt import (
     EvaluatedKernelReceipt,
     EvaluatedOriginReceipt,
@@ -71,19 +72,17 @@ from mindie_agent.sim.ir.sla_ramp import (
 )
 from mindie_agent.sim.ir.stack_protocol import SealedDeploymentDecoder, ServingStackAdapter
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
-from mindie_agent.sim.optimization.ladder import solve_target_step_receipt
+from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
 from mindie_agent.sim.prediction.runtime.accel_build import build_accel
 from mindie_agent.sim.prediction.runtime.accel_loader import _check_library
 from mindie_agent.sim.prediction.runtime.accel_tables import Arena
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.rewrite.schema import RewritePlan
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonTree,
-    PlainJsonValue,
     normalize_json_object,
     plain_json_object,
     plain_json_value,
@@ -105,9 +104,7 @@ from mindie_agent.sim.schema.scenario import (
 from mindie_agent.sim.schema.stack import STACK_HOOKS, LaunchConfigIngress
 from mindie_agent.sim.schema.step import (
     CaseInput,
-    EngineStepReceipt,
     Phase,
-    ReplayOptions,
     Scope,
     StepRequest,
 )
@@ -119,7 +116,6 @@ from mindie_agent.sim.sweep.mapreduce import (
     resolve_jobs,
 )
 from mindie_agent.sim.sweep.pd import (
-    _SWEEP_TARGET_LADDER_TRIALS,
     _prefill_prefix_split,
     _prefill_workspace_tokens,
     _reclaim_sweep_memory,
@@ -323,7 +319,6 @@ _LAUNCH_AXES: tuple[MeshAxisName, ...] = ("tp", "dp", "ep", "pp", "dcp", "pcp")
 _Record: TypeAlias = Mapping[str, JsonTree]
 _Spec: TypeAlias = str | _Record
 _LaunchValue: TypeAlias = JsonTree | PhysicalKernelPlan | Iterable[ResolvedDeploymentBinding | JsonTree]
-_RewriteInput: TypeAlias = RewritePlan | Mapping[str, PlainJsonValue] | str | Path
 _ExportValue: TypeAlias = JsonTree | StepRequest | tuple[EvaluatedOriginReceipt, PhysicalKernelPlan]
 _ExportSource: TypeAlias = Mapping[str, _ExportValue]
 _EfficiencyProjector: TypeAlias = Callable[[EvaluatedOriginReceipt, StepRequest], _Record]
@@ -477,7 +472,12 @@ class _EvaluatedRole:
     origin: EvaluatedOriginReceipt
     binding: ResolvedDeploymentBinding | None
     plan: PhysicalKernelPlan | None = None
-    target_replay: EngineStepReceipt | None = None
+    modeling: Slot[ModelingReport] = EMPTY_SLOT
+    emitted_tokens: Slot[float] = EMPTY_SLOT
+
+    @property
+    def target_evaluated(self) -> bool:
+        return self.modeling.present
 
 
 def _winner_role_cases(solved: _Record) -> tuple[tuple[DeploymentRole, _Record], ...]:
@@ -550,11 +550,11 @@ def _evaluated_role(
     raw_case: _Record, solved: _Record, *, role: DeploymentRole, first_rank: int, prompt: int, output: int,
     primitive_table: PrimitiveTable | None, runtime_binding: _Record | None,
     track: str, admission_mode: SimulationAdmissionMode, retain_plan: bool = False, apply_target_envelope: bool = False,
-    allow_unbound_formula: bool = False, rewrite_plan: _RewriteInput | None = None,
 ) -> _EvaluatedRole:
     spine = CanonicalOriginSpine(parse_case(raw_case), primitive_table=Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT)
     best = _record(solved["best_configuration"])
     phase: Phase
+    emitted: Slot[float] = EMPTY_SLOT
     if role == "pd_prefill" or (role == "colocated" and output == 1):
         phase = "prefill"
         query, context = _resolve_prefill_tokens_and_context(solved, spine.case, prompt)
@@ -563,26 +563,14 @@ def _evaluated_role(
         sequences = 1
     else:
         phase, context = "decode", prompt
-        tokens, _ = _resolve_speculative_tokens(
+        tokens, accepted = _resolve_speculative_tokens(
             spine.case, output_budget=output, tokens_per_seq=None, emitted_tokens_per_seq=None,
         )
+        if accepted is not None:
+            emitted = Slot.of(accepted)
         sequences = _integer(best.get("b_goodput_opt") or best.get("b_feasible") or 1)
     request = StepRequest(phase=phase, scope="model", tokens=tokens, context=context, sequences=sequences,
                           admission_mode=admission_mode)
-    target_replay = None
-    if apply_target_envelope:
-        deadline = ACTIVE_DEADLINE_MONO.get()
-        target_replay = solve_target_step_receipt(
-            spine.case, request, spine=spine,
-            primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
-            replay=ReplayOptions(deadline_mono=deadline),
-            comparison_policy="diagnostic_unconstrained" if rewrite_plan is not None else "monotonic_optimization",
-            rewrite_plan=rewrite_plan, max_trials=_SWEEP_TARGET_LADDER_TRIALS,
-            allow_unbound_formula=allow_unbound_formula,
-        )
-        target = target_replay.stages[-1]
-        if target.status != "committed":
-            raise ModelingError(f"target_step_{target.status}:{target.rejection_reason}")
     env = spine.resolve_environment(request)
     adapter = STACK_HOOKS.get().get_adapter(env.stack_policy.stack_id)
     sealed = next((item for item in _records(best.get("resolved_deployment_bindings")) if item["role"] == role), None)
@@ -613,8 +601,13 @@ def _evaluated_role(
     plan = spine.compile_physical_plan(invocation.program, invocation)
     if binding is not None:
         plan = replace(plan, resolved_deployment_sha256=binding.binding_sha256)
-    origin = spine.evaluate(plan, request.scope)
-    return _EvaluatedRole(role, raw_case, request, origin, binding, plan if retain_plan else None, target_replay)
+    modeling: Slot[ModelingReport] = EMPTY_SLOT
+    if apply_target_envelope:
+        origin, execution = record_plan_execution(plan, request.scope)
+        modeling = Slot.of(build_modeling_report(execution))
+    else:
+        origin = spine.evaluate(plan, request.scope)
+    return _EvaluatedRole(role, raw_case, request, origin, binding, plan if retain_plan else None, modeling, emitted)
 
 
 def _memory_ledger(evaluated: Sequence[_EvaluatedRole], best: _Record | None) -> dict[str, JsonTree]:
@@ -763,7 +756,6 @@ class SolveArtifactWriter(Protocol):
         compare_track: str,
         target_track: str,
         mode: str,
-        rewrite_plan: _RewriteInput | None = None,
     ) -> dict[str, JsonTree]: ...
 
 
@@ -793,7 +785,6 @@ def _evaluate_winner_analysis(
     compare_track: str,
     target_track: str,
     mode: str,
-    rewrite_plan: _RewriteInput | None = None,
     winner: _EvaluatedRole,
 ) -> tuple[dict[str, JsonTree] | None, dict[str, JsonTree] | None]:
     """Compute the optional feature ablations and publish sealed winner exports."""
@@ -852,7 +843,7 @@ def _evaluate_winner_analysis(
             prompt_tokens=prompt, output_tokens=output, scope=win_scope,
             xlsx_path=xlsx_path, trace_path=trace_path,
             compare_track=compare_track, target_track=target_track,
-            mode=mode, rewrite_plan=rewrite_plan,
+            mode=mode,
         )
         if artifact_writer is not None and (xlsx_path is not None or trace_path is not None) else None
     )
@@ -889,19 +880,25 @@ def _iso_sla_state(
         "effective_tpot_ms": outcome["verified_tpot_ms"], "sla_dimensions": outcome["sla_dimensions"],
         "sustainable_tps_per_die": best.get("sustainable_tps_per_die"),
     }
-    if winner is not None and winner.target_replay is not None:
-        target = winner.target_replay.stages[-1]
-        state["replay"] = {
-            "execution_key_sha256": target.execution_key_sha256, "plan_sha256": target.plan_sha256,
-            "phase": winner.request.phase, "step_ms": target.span_ns / NS_PER_MS,
-            "sla_dimension": replay_sla,
-        }
-    elif winner is not None:
+    if winner is not None:
         state["replay"] = {
             "origin_receipt_sha256": winner.origin.receipt_sha256,
+            "plan_sha256": winner.origin.physical_plan_sha256,
             "phase": winner.request.phase,
-            "step_ms": winner.origin.summary.step_span_us / US_PER_MS,
+            "step_ms": winner.origin.summary.step_span_ns / NS_PER_MS,
+            "sla_dimension": replay_sla,
         }
+        if winner.modeling.present:
+            report = winner.modeling.value
+            state["modeling"] = {
+                "physical_plan_sha256": report.physical_plan_sha256,
+                "origin_receipt_sha256": report.origin_receipt_sha256,
+                "primitive_table_sha256": report.primitive_table_sha256,
+                "scope": report.bounds.scope,
+                "t_sim_ns": report.t_sim_ns,
+                "l_hw_global_ns": report.bounds.l_hw_global_ns,
+                "l_arch_practical_ns": report.bounds.l_arch_practical_ns,
+            }
     return state
 
 
@@ -925,16 +922,20 @@ def _candidate_receipt(item: _Record) -> SolveCandidateReceipt:
 def _target_replay_sla(
     winner: _EvaluatedRole | None, best: _Record | None, shared_kw: _SweepOptions,
 ) -> _ReplaySla | None:
-    if winner is None or winner.target_replay is None:
+    if winner is None or not winner.target_evaluated:
         return None
     assert best is not None
-    measured = winner.target_replay.stages[-1].span_ns / NS_PER_MS
+    measured = winner.origin.summary.step_span_ns / NS_PER_MS
     if winner.request.phase == "prefill":
         metric, limit = "ttft_ms", shared_kw["ttft_sla_ms"]
         complete = winner.request.tokens == best["effective_prefill_tokens"]
     else:
         metric, limit = "tpot_ms", shared_kw["tpot_sla_ms"]
-        measured /= _number(best["avg_accepted_tokens"])
+        if limit is None:
+            return None
+        if not winner.emitted_tokens.present or winner.emitted_tokens.value <= 0.0:
+            raise ModelingError("target_decode_acceptance_required")
+        measured /= winner.emitted_tokens.value
         complete = False
     if limit is None:
         return None
@@ -1016,7 +1017,7 @@ def solve_deployment(
     optimizations: Sequence[str] = (), exclude_optimizations: Sequence[str] = (),
     xlsx_path: str | Path | None = None, trace_path: str | Path | None = None,
     compare_track: str | None = None, target_track: str | None = None,
-    mode: str = "modeling", rewrite_plan: _RewriteInput | None = None, allow_unbound_formula: bool | None = None,
+    mode: str = "modeling", allow_unbound_formula: bool | None = None,
     primitive_table: PrimitiveTable | None = None,
     artifact_writer: SolveArtifactWriter | None = None,
     granted_workers: int | None = None,
@@ -1041,7 +1042,6 @@ def solve_deployment(
     compare_explicit = compare_track is not None
     explicit_target = (
         target_track is not None
-        or rewrite_plan is not None
         or allow_unbound_formula is True
         or (compare_explicit and solve_mode == "modeling")
     )
@@ -1052,14 +1052,12 @@ def solve_deployment(
         compare_track = "eager"
     if target_track is not None:
         target_track = normalize_feature_track(target_track)
-    elif explicit_target and rewrite_plan is None:
+    elif explicit_target:
         target_track = "target"
-    elif rewrite_plan is not None:
-        target_track = compare_track
-    if allow_unbound_formula is True and target_track != "target" and rewrite_plan is None:
-        raise ModelingError("unbound_formula_requires_target_track_or_rewrite_plan")
+    if allow_unbound_formula is True and target_track != "target":
+        raise ModelingError("unbound_formula_requires_target_track")
     if allow_unbound_formula is None:
-        allow_unbound_formula = solve_mode == "modeling" and (target_track == "target" or rewrite_plan is not None)
+        allow_unbound_formula = solve_mode == "modeling" and target_track == "target"
     pd_mode = _resolve_kv_pooling_mode(kv_pooling)
     assert num_devices is not None and prompt_tokens is not None and output_tokens is not None
     shared_kw = _SweepOptions(
@@ -1105,7 +1103,7 @@ def solve_deployment(
         solution = _solve_with_comparison(
             model, hardware, shared_kw=shared_kw, budget=budget_controller, deadline=deadline, primitive_table=primitive_table,
             solve_mode=solve_mode, kv_pooling=kv_pooling,
-            compare_track=compare_track, target_track=target_track, rewrite_plan=rewrite_plan,
+            compare_track=compare_track, target_track=target_track,
             allow_unbound_formula=allow_unbound_formula,
             efficiency_options=efficiency_options, launch_runtime_binding=launch_runtime_binding,
             efficiency_analyzer=efficiency_analyzer, winner_efficiency_projector=winner_efficiency_projector,
@@ -1120,7 +1118,7 @@ def solve_deployment(
 def _search_deployment(
     model: _Spec, hardware: _Spec, *, shared_kw: _SweepOptions, budget: SolveBudgetController,
     deadline: Deadline | None, track: str, apply_target_envelope: bool = False,
-    allow_unbound_formula: bool = False, rewrite_plan: _RewriteInput | None = None,
+    allow_unbound_formula: bool = False,
     runtime_binding: _Record | None,
 ) -> _Record | None:
     if not budget.can_spend_eval():
@@ -1138,7 +1136,7 @@ def _search_deployment(
     try:
         solved: dict[str, JsonTree] = solve_optimal_deployment(
             model, hardware, feature_track=track, apply_target_envelope=apply_target_envelope,
-            allow_unbound_formula=allow_unbound_formula, rewrite_plan=rewrite_plan,
+            allow_unbound_formula=allow_unbound_formula,
             deadline_monotonic=deadline, binding_resolver=binding_resolver, **sweep_kw,
         )
         return solved
@@ -1155,25 +1153,21 @@ def _solve_with_comparison(
     model: _Spec, hardware: _Spec, *, shared_kw: _SweepOptions, budget: SolveBudgetController,
     deadline: Deadline | None, primitive_table: PrimitiveTable | None, solve_mode: str,
     kv_pooling: str | bool | None, compare_track: str, target_track: str | None,
-    rewrite_plan: _RewriteInput | None, allow_unbound_formula: bool, efficiency_options: _Record | None,
+    allow_unbound_formula: bool, efficiency_options: _Record | None,
     launch_runtime_binding: _Record | None, efficiency_analyzer: EfficiencyAnalyzer | None,
     winner_efficiency_projector: _EfficiencyProjector | None, artifact_writer: SolveArtifactWriter | None,
     xlsx_path: str | Path | None, trace_path: str | Path | None, ablate_prs: bool,
 ) -> dict[str, JsonTree]:
     track = target_track if target_track is not None else compare_track
-    target_envelope = rewrite_plan is not None or (solve_mode == "modeling" and track == "target")
+    target_envelope = solve_mode == "modeling" and track == "target"
     dep_norm = shared_kw["deployment_mode"]
-    # The prefill sweep's external-plan policy is incompatible with EngineStepReceipt.
-    # Size on the selected track and verify the supplied plan at the winning geometry.
-    rewrite_at_winner = rewrite_plan is not None and dep_norm in {"colocated", "pd_prefill"}
     search_deployment = functools.partial(
         _search_deployment, model, hardware, shared_kw=shared_kw, budget=budget,
         deadline=deadline, runtime_binding=launch_runtime_binding,
     )
     solved = search_deployment(
-        track=track, apply_target_envelope=target_envelope and not rewrite_at_winner,
+        track=track, apply_target_envelope=target_envelope,
         allow_unbound_formula=allow_unbound_formula,
-        rewrite_plan=None if rewrite_at_winner else rewrite_plan,
     )
     search = _record(solved.get("search_coverage")) if solved is not None else {}
     frontier = _records(solved.get("pareto_frontier")) if solved is not None else ()
@@ -1198,8 +1192,8 @@ def _solve_with_comparison(
             item = _evaluated_role(
                 raw_case, solved, role=role, first_rank=first_rank, prompt=prompt, output=output,
                 primitive_table=primitive_table, runtime_binding=launch_runtime_binding, track=track,
-                apply_target_envelope=target_envelope, allow_unbound_formula=allow_unbound_formula,
-                rewrite_plan=rewrite_plan, admission_mode=shared_kw["admission_mode"],
+                apply_target_envelope=target_envelope,
+                admission_mode=shared_kw["admission_mode"],
                 retain_plan=export_requested and role == role_cases[-1][0],
             )
         except StackPolicyUnshippable as exc:
@@ -1317,7 +1311,7 @@ def _solve_with_comparison(
     before_solved = None
     if target_track is not None:
         before_solved = (
-            solved if compare_track == track and not target_envelope and rewrite_plan is None
+            solved if compare_track == track and not target_envelope
             else search_deployment(track=compare_track)
         )
         before = _iso_sla_state(before_solved, compare_track)
@@ -1339,10 +1333,8 @@ def _solve_with_comparison(
         }
         if target_envelope and output > 1 and dep_norm != "pd_prefill":
             # The sweep sizes decode on the composed case. Its SLA values and
-            # goodput do not measure the representative rewrite replay.
+            # goodput do not measure the representative step.
             after["decode_sizing_basis"] = "composed_track_sla_ramp"
-        if rewrite_at_winner:
-            after["prefill_sizing_basis"] = "composed_track_prefill_replay"
     elif feasible and not pending_materialization:
         solution["iso_sla_comparison"] = (
             {"status": "single_plan", "reason": "shipping_deployment_evaluated", "track": track}
@@ -1484,7 +1476,7 @@ def _solve_with_comparison(
                 indexer_kv_dtype=shared_kw["indexer_kv_dtype"], topology_preset=shared_kw["topology_preset"],
                 ranks_per_node=shared_kw["ranks_per_node"], mtp_accept=shared_kw["mtp_acceptance_length"],
                 ablate_prs=ablate_prs, artifact_writer=artifact_writer, xlsx_path=xlsx_path, trace_path=trace_path,
-                compare_track=compare_track, target_track=track, mode=solve_mode, rewrite_plan=rewrite_plan,
+                compare_track=compare_track, target_track=track, mode=solve_mode,
                 winner=winner,
             )
         except TimeoutError as exc:
@@ -1503,7 +1495,7 @@ def _solve_with_comparison(
         solution["four_track_waterfall"] = waterfall
         if exports is not None:
             solution["exports"] = (
-                {**exports, "replay_basis": "canonical_hub_winner"} if winner.target_replay is not None else exports
+                {**exports, "replay_basis": "canonical_hub_winner"} if winner.target_evaluated else exports
             )
     return solution
 
@@ -1513,6 +1505,7 @@ def _origin_roofline(winner: _EvaluatedRole) -> dict[str, JsonTree]:
     request = winner.request
     lead_families: dict[tuple[str, str], list[EvaluatedKernelReceipt]] = defaultdict(list)
     exposed_by_family: dict[tuple[str, str], float] = defaultdict(float)
+    key: tuple[str, str]
     for kernel in winner.origin.kernels:
         key = kernel.family, kernel.implementation_id or kernel.aclnn_symbol
         exposed_by_family[key] += kernel.exposed_us

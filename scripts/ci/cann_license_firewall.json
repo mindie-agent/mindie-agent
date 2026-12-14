@@ -75,11 +75,11 @@
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
-      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "origin_commit": "9f466f4c3ffc8cef610b3ffe12d922240ea48f26",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
-      "sha256": "f5946197e8c708b5ff132e02bcd415c1e04d4d3bdae74a33cb63d10df8244fa0",
+      "sha256": "0ece4d89c5b56de46411abcb3545e44aee8613e530b548b3a6e308d1d1595065",
       "license": "MulanPSL-2.0",
-      "clearance": "P0 OSS CANN clean-room review of C11 capacity allocation and integration"
+      "clearance": "P0 OSS CANN clean-room review of C11 capacity allocation and integration, first-party mixed HBM service correction"
     },
     {
       "destination": "tests/sim/runtime/native/accel_sanitizer_handback.h",

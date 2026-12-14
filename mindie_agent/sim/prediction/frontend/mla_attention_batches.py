@@ -16,59 +16,65 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.sim.catalog.context_parallel import layer_dcp_degree
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.attention_prefix_reads import (
-    annotate_sparse_prefix_unknown,
-    apply_attention_prefix_reads,
-    apply_sparse_prefix_reads,
+    annotate_sparse_prefix_unknown_logical,
+    apply_attention_prefix_reads_logical,
+    apply_sparse_prefix_reads_logical,
 )
 from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
-    paired_sfa_attention_batch,
+    paired_sfa_attention_batch_logical,
 )
 from mindie_agent.sim.prediction.frontend.context_parallel_geometry import (
+    SOFTMAX_VECTOR_OPS_PER_PAIR,
     resolve_cp_rank_candidates,
     should_split_mtp_dcp,
 )
 from mindie_agent.sim.prediction.frontend.context_parallel_ops import (
-    emit_dcp_output_exchange_combine,
-    emit_mtp_current_attention,
+    emit_dcp_output_exchange_combine_logical,
+    emit_mtp_current_attention_logical,
 )
 from mindie_agent.sim.prediction.frontend.mla_attention_contracts import DEFAULT_BLOCK_SIZE
 from mindie_agent.sim.prediction.frontend.mla_cp_geometry import window_cache_read_by_rank
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import SharedSelectionRef
+from mindie_agent.sim.prediction.frontend.mla_head_builders import (
+    attach_dcp_exchange_wire_bytes_logical,
+    build_resource_work,
+    parse_compute_precision,
+    resource_work_write_bytes,
+)
 from mindie_agent.sim.prediction.frontend.mla_request_builders import (
-    _attach_mla_dcp_metadata,
     _group_mla_attention_views,
     _history_only_metrics,
+    attach_mla_dcp_metadata_logical,
 )
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaPlacementContext
+from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _logical_role
 from mindie_agent.sim.prediction.frontend.mla_view_geometry import (
     attention_view_record,
     pool_sparse_view_records,
     worst_dsa_cp_rank,
 )
+from mindie_agent.sim.schema.common import dtype_bytes
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder as Builder
+    from mindie_agent.sim.prediction.frontend.mla_head_builders import LogicalMlaBuilder
     from mindie_agent.sim.prediction.frontend.mla_view_geometry import _AttentionViewRecord
     from mindie_agent.sim.prediction.frontend.software_bindings import Selection
     from mindie_agent.sim.prediction.operators.attention.leaf import AttentionPolicy
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.workload import RequestView
 
-    class _MixedQuantLowering(Protocol):
+    class _MixedQuantLogicalLowering(Protocol):
         def __call__(
-            self, ops: list[OpSpec], outputs: list[str], *, selection: Selection,
+            self, nodes: Sequence[LogicalOpNode], outputs: Sequence[str], *, selection: Selection,
             views: Sequence[RequestView], plan: LayerPlan, topk_present: bool,
             prefix: str, parallel: ParallelSpec, runtime: Software | None,
-        ) -> list[str]: ...
-
-    class _ReplaceCurrentDeps(Protocol):
-        def __call__(self, op: OpSpec, /, *, deps: tuple[str | None, ...]) -> OpSpec: ...
+        ) -> tuple[tuple[LogicalOpNode, ...], str]: ...
 
     class _IndexedViewRecord(_AttentionViewRecord):
         orig_idx: int
@@ -81,12 +87,41 @@ if TYPE_CHECKING:
         ) -> tuple[str, float, float]: ...
 
 
-def _builder_requests(builder: Builder) -> tuple[str, ...]:
+def finalize_mla_attention_group_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, grp_outputs: Sequence[str],
+    grp_views: Sequence[RequestView], mode: str, eff_cp: int, paired_sfa_mode: bool,
+    rank_pairs: Sequence[float], rank_sweeps: Sequence[int], worst_pairs_r: int,
+    worst_sweeps_r: int, mtp_split: bool, sparse_phase: bool,
+) -> tuple[LogicalOpNode, ...]:
+    """Narrow mixed-batch attention roles and attach DCP balance metadata on pure SSA ``LogicalOpNode``s."""
+    updated: tuple[LogicalOpNode, ...] = tuple(nodes)
+    if mode == "mixed":
+        phases = {view.request_id: view.phase for view in grp_views}
+        output_ids = set(grp_outputs)
+        mode_role = _logical_role(mode)
+        narrowed: list[LogicalOpNode] = []
+        for node in updated:
+            if node.op_id in output_ids and node.role == mode_role:
+                local_phases = {phases[request] for request in node.requests if request in phases}
+                if len(local_phases) == 1:
+                    node = replace(node, role=_logical_role(local_phases.pop()))
+            narrowed.append(node)
+        updated = tuple(narrowed)
+    if eff_cp > 1 and grp_outputs:
+        updated = attach_mla_dcp_metadata_logical(
+            updated, prefix=prefix, grp_outputs=grp_outputs, paired_sfa_mode=paired_sfa_mode,
+            rank_pairs=rank_pairs, rank_sweeps=rank_sweeps, worst_pairs_r=worst_pairs_r,
+            worst_sweeps_r=worst_sweeps_r, mtp_split=mtp_split, sparse_phase=sparse_phase,
+        )
+    return updated
+
+
+def _builder_requests(builder: LogicalMlaBuilder) -> tuple[str, ...]:
     return builder.common["requests"]
 
 
 def _batch_mla_attention(
-    b: Builder, grp_outputs: list[str], grp_views: tuple[RequestView, ...],
+    b: LogicalMlaBuilder, grp_outputs: list[str], grp_views: tuple[RequestView, ...],
     grp_prefix: str, plan: LayerPlan, parallel: ParallelSpec, runtime: Software | None,
     mixed_quant: Selection | None, topk: str | None, selected: Selection | None,
     pcp_prefill: bool, eff_cp: int, paired_sfa_mode: bool, pcp_factor: int,
@@ -98,31 +133,48 @@ def _batch_mla_attention(
     *, peer_rows: Sequence[int] | None = None, local_dp_pos: int = 0,
     cp_interleave_size: int | None = None,
 ) -> list[str]:
-    ops: list[OpSpec] = b.ops
+    nodes = b.nodes
     if mixed_quant:
-        lower_attention: _MixedQuantLowering = mixed_quant.module.lower_attention
-        grp_outputs = lower_attention(
-            ops, grp_outputs, selection=mixed_quant, views=grp_views, plan=plan,
+        lower_attention: _MixedQuantLogicalLowering = mixed_quant.module.lower_attention_logical
+        updated_nodes, mqs_out = lower_attention(
+            nodes, grp_outputs, selection=mixed_quant, views=grp_views, plan=plan,
             topk_present=bool(topk), prefix=grp_prefix, parallel=parallel,
-            runtime=runtime)
+            runtime=runtime,
+        )
+        nodes[:] = list(updated_nodes)
+        grp_outputs = [mqs_out]
     elif not selected:
-        from mindie_agent.sim.prediction.frontend.indexed_mla_builders import batch_analytic_ops
+        from mindie_agent.sim.prediction.frontend.indexed_mla_builders import (
+            batch_analytic_ops_logical,
+        )
         from mindie_agent.sim.prediction.frontend.mla_batch_builders import (
-            batch_general_mla_ops,
-            batch_ops,
+            batch_general_mla_ops_logical,
+            batch_ops_logical,
         )
         if plan.cache_kind == "dense" and not pcp_prefill:
-            grp_outputs = batch_ops(
-                ops, grp_outputs, runtime=runtime, views=grp_views,
-                prefix=grp_prefix)
+            batched_nodes, grp_outputs = batch_ops_logical(
+                nodes, grp_outputs, runtime=runtime, views=grp_views,
+                prefix=grp_prefix,
+            )
+            nodes[:] = list(batched_nodes)
             if eff_cp == 1:
-                grp_outputs = batch_analytic_ops(
-                    ops, grp_outputs, runtime=runtime, views=grp_views,
-                    prefix=grp_prefix)
+                analytic_nodes, analytic_outs = batch_analytic_ops_logical(
+                    nodes, grp_outputs, runtime=runtime, views=grp_views,
+                    prefix=grp_prefix,
+                )
+                nodes[:] = list(analytic_nodes)
+                grp_outputs = list(analytic_outs)
         if not paired_sfa_mode:
-            grp_outputs = batch_general_mla_ops(
-                ops, grp_outputs, views=grp_views, prefix=grp_prefix,
-                runtime=runtime, policy=policy)
+            gen_nodes, grp_outputs = batch_general_mla_ops_logical(
+                nodes, grp_outputs, views=grp_views, prefix=grp_prefix,
+                runtime=runtime, policy=policy,
+            )
+            from mindie_agent.sim.prediction.frontend.sharedkv_decode import lower_batch
+
+            nodes[:] = [
+                lower_batch(member, prefix=b.prefix, plan=plan, views=grp_views)
+                if member.op_id in grp_outputs else member for member in gen_nodes
+            ]
         from mindie_agent.sim.prediction.implementation_selection import is_caller_pinned_binding
         pinned_attn = (
             is_caller_pinned_binding(runtime, "families", "attention")
@@ -132,28 +184,106 @@ def _batch_mla_attention(
             )
         )
         if paired_sfa_mode:
-            grp_outputs = paired_sfa_attention_batch(
-                _MlaPlacementContext(b), grp_outputs, grp_views, plan=plan, heads=heads,
-                local_heads=logical_heads, cp=eff_cp, rows=q, runtime=runtime,
+            member_ids = set(grp_outputs)
+            members = [node for node in nodes if node.op_id in member_ids]
+            m_mte2_aic = sum(
+                n.execution.lowering.resource_work.value.mte2_aic_bytes
+                for n in members if n.execution.lowering.resource_work.present
+            )
+            m_mte2_aiv = sum(
+                n.execution.lowering.resource_work.value.mte2_aiv_bytes
+                for n in members if n.execution.lowering.resource_work.present
+            )
+            m_mte3 = sum(
+                resource_work_write_bytes(n.execution.lowering.resource_work.value)
+                for n in members if n.execution.lowering.resource_work.present
+            )
+            m_hbm_r = sum(
+                n.execution.lowering.resource_work.value.hbm_read_bytes
+                for n in members if n.execution.lowering.resource_work.present
+            )
+            m_hbm_w = sum(
+                n.execution.lowering.resource_work.value.hbm_write_bytes
+                for n in members if n.execution.lowering.resource_work.present
+            )
+            paired_nodes, grp_outputs = paired_sfa_attention_batch_logical(
+                nodes, grp_outputs, grp_views, prefix=b.prefix, model=b.model, plan=plan,
+                heads=heads, local_heads=logical_heads, cp=eff_cp, rows=q,
+                stage=b.placement["stage"], requests=b.placement["requests"],
+                phase=b.placement["phase"], runtime=runtime,
                 pcp_factor=pcp_factor, tp_gather=tp_gather, dp_width=dp_width,
                 peer_rows=peer_rows, local_dp_pos=local_dp_pos,
-                interleave=cp_interleave_size)
+                interleave=cp_interleave_size,
+            )
+            batch_id = f"{b.prefix}.latent_attention_batch"
+            q_rows = sum(view.q_len for view in grp_views)
+            act_bytes = dtype_bytes(b.model.activation_dtype)
+            c_prec = parse_compute_precision(b.model.compute_dtype)
+            refreshed: list[LogicalOpNode] = []
+            for p_node in paired_nodes:
+                if (
+                    p_node.op_id == batch_id
+                    and p_node.execution.attention.attention_contract.present
+                    and p_node.execution.attention.local_pairs.present
+                ):
+                    geom = p_node.execution.attention.attention_contract.value.geometry
+                    local_p = p_node.execution.attention.local_pairs.value
+                    qk_w, val_w = geom.arithmetic_widths()
+                    score_f = float(2 * local_p * geom.num_q_heads * (qk_w + val_w))
+                    vec_ops = float(SOFTMAX_VECTOR_OPS_PER_PAIR * local_p * geom.num_q_heads)
+                    phys_r = p_node.execution.attention.physical_query_rows.value_or(q_rows)
+                    lse_w = (
+                        float(p_node.execution.kernels.value.lse_write_bytes.value_or(0.0))
+                        if p_node.execution.kernels.present else 0.0
+                    )
+                    extra_out = lse_w + float(
+                        max(0, phys_r - q_rows) * heads * plan.kv_lora_rank * act_bytes
+                    )
+                    new_rw = build_resource_work(
+                        aic_flops=((c_prec, score_f),) if score_f > 0.0 else (),
+                        aiv_ops=vec_ops,
+                        mte2_aic_bytes=m_mte2_aic,
+                        mte2_aiv_bytes=m_mte2_aiv,
+                        write_bytes=m_mte3 + extra_out,
+                        hbm_read_bytes=m_hbm_r,
+                        hbm_write_bytes=m_hbm_w + extra_out,
+                    )
+                    p_node = replace(
+                        p_node,
+                        execution=replace(
+                            p_node.execution,
+                            lowering=replace(p_node.execution.lowering, resource_work=Slot.of(new_rw)),
+                        ),
+                    )
+                refreshed.append(p_node)
+            paired_nodes = tuple(refreshed)
+            if eff_cp > 1:
+                exact_split = pcp_factor * tp_gather * dp_width == eff_cp
+                paired_nodes = attach_dcp_exchange_wire_bytes_logical(
+                    paired_nodes, rows=q, local_heads=logical_heads, v_dim=plan.kv_lora_rank,
+                    act_dtype=b.model.activation_dtype,
+                    pcp_factor=pcp_factor if exact_split else 1,
+                    tp_gather=tp_gather if exact_split else eff_cp,
+                    dp_width=dp_width if exact_split else 1,
+                    peer_rows=peer_rows, local_dp_pos=local_dp_pos,
+                )
+            nodes[:] = list(paired_nodes)
         prefix: str = b.prefix
         out_set = ({prefix + ".latent_attention_batch"} if paired_sfa_mode
                    else set(grp_outputs))
-        for idx_op, op_item in enumerate(ops):
-            if op_item.op_id not in out_set or op_item.source_boundary:
+        for idx_node, node_item in enumerate(nodes):
+            if node_item.op_id not in out_set or node_item.source_boundary:
                 continue
             if topk:
-                ops[idx_op] = (
-                    apply_sparse_prefix_reads(
-                        op_item, views=grp_views, row_bytes=float(kv_row_b),
+                nodes[idx_node] = (
+                    apply_sparse_prefix_reads_logical(
+                        node_item, views=grp_views, row_bytes=float(kv_row_b),
                         runtime=runtime, hierarchy=hierarchy,
                         kv_hbm_bytes=kv_hbm_total,
-                        kv_mte2_bytes=kv_mte2_total)
+                        kv_mte2_bytes=kv_mte2_total)[0]
                     if len(grp_outputs) == 1 and eff_cp == 1
                     and plan.cache_kind == "dense"
-                    else annotate_sparse_prefix_unknown(op_item, runtime))
+                    else annotate_sparse_prefix_unknown_logical(node_item, runtime))
             elif len(grp_outputs) == 1:
                 read_mode = str((runtime.prefix_read_mode if runtime is not None else "auto") or "auto")
                 reuse_kind = (
@@ -165,35 +295,30 @@ def _batch_mla_attention(
                         else "tile"
                     )
                 )
-                ops[idx_op] = apply_attention_prefix_reads(
-                    op_item, views=grp_views, sweeps_by_view=sweeps_by_view,
+                nodes[idx_node] = apply_attention_prefix_reads_logical(
+                    node_item, views=grp_views, sweeps_by_view=sweeps_by_view,
                     shared_sweeps_by_view=shared_by_view, row_bytes=float(kv_row_b),
                     layer_index=plan.index, runtime=runtime,
                     kernel_reuse=reuse_kind,
-                    allow_recipe_rebind=not pinned_attn,
                     kv_hbm_bytes=kv_hbm_total,
-                    kv_mte2_bytes=kv_mte2_total,
-                    geometry=hierarchy)
+                    geometry=hierarchy)[0]
             else:
-                record = view_records[grp_outputs.index(op_item.op_id)] \
-                    if op_item.op_id in grp_outputs else None
+                record = view_records[grp_outputs.index(node_item.op_id)] \
+                    if node_item.op_id in grp_outputs else None
                 if record is not None:
-                    component = kv_components.get(op_item.op_id,
-                                                  (0.0, 0.0))
-                    ops[idx_op] = apply_attention_prefix_reads(
-                        op_item, views=(record["view"],),
-                        sweeps_by_view=(sweeps_by_view[grp_outputs.index(op_item.op_id)],),
-                        shared_sweeps_by_view=(shared_by_view[grp_outputs.index(op_item.op_id)],),
+                    component = kv_components.get(node_item.op_id) or (0.0, 0.0)
+                    nodes[idx_node] = apply_attention_prefix_reads_logical(
+                        node_item, views=(record["view"],),
+                        sweeps_by_view=(sweeps_by_view[grp_outputs.index(node_item.op_id)],),
+                        shared_sweeps_by_view=(shared_by_view[grp_outputs.index(node_item.op_id)],),
                         row_bytes=float(kv_row_b), layer_index=plan.index,
                         runtime=runtime, kernel_reuse="native_per_sequence",
-                        allow_recipe_rebind=False,
-                        kv_hbm_bytes=component[0],
-                        kv_mte2_bytes=component[1])
+                        kv_hbm_bytes=component[0])[0]
     return grp_outputs
 
 
 def _append_mla_attention(
-    b: Builder, outputs: list[str], views: Sequence[RequestView], runtime: Software | None,
+    b: LogicalMlaBuilder, outputs: list[str], views: Sequence[RequestView], runtime: Software | None,
     selected: Selection | None, parallel: ParallelSpec, dsa_prefill: bool,
     model: ModelSpec, plan: LayerPlan, quant: QuantSpec, query_tile: int,
     cp_interleave_size: int, topk: str | None, local_heads: int, dcp_heads: int,
@@ -209,7 +334,7 @@ def _append_mla_attention(
     sfa_replicated_prefill_path: bool = False, has_unabsorbed_prefill: bool = False,
     unabsorbed_qk_dim: int | None = None, unabsorbed_v_dim: int | None = None,
 ) -> set[str]:
-    """[Cohesive-Pipeline] Append per-phase MLA attention ops, DCP/PCP gathers, and unabsorbed outputs."""
+    """[Cohesive-Pipeline] Append per-phase MLA attention SSA nodes, DCP/PCP gathers, and unabsorbed outputs."""
     block_size = max(1, int((runtime.kv_block_size if runtime is not None else DEFAULT_BLOCK_SIZE)
                               or DEFAULT_BLOCK_SIZE))
     layer_dcp = layer_dcp_degree(plan, parallel)
@@ -231,7 +356,7 @@ def _append_mla_attention(
     multi_group = len(phase_groups) > 1
     unabsorbed_outputs: set[str] = set()
     prefix: str = b.prefix
-    ops: list[OpSpec] = b.ops
+    nodes = b.nodes
     for grp_idx, (eff_cp, kv_row_b, grp_unabsorbed, grp_is_dp_cohort, indexed_views) in enumerate(phase_groups):
         grp_views = tuple(view for _, view in indexed_views)
         grp_prefix = f"{prefix}.phase{grp_idx}" if multi_group else prefix
@@ -357,18 +482,14 @@ def _append_mla_attention(
             view_records, kv_components,
             peer_rows=(peer_decode_rows if (dp_width > 1 and eff_cp > 1) else None),
             local_dp_pos=local_dp_pos, cp_interleave_size=cp_interleave_size)
-        if mode == "mixed":
-            phases = {view.request_id: view.phase for view in grp_views}
-            output_ids = set(grp_outputs)
-            for index, op in enumerate(ops):
-                if op.op_id in output_ids and op.phase == mode:
-                    local_phases = {phases[request] for request in op.requests if request in phases}
-                    if len(local_phases) == 1:
-                        ops[index] = replace(op, phase=local_phases.pop())
-        if eff_cp > 1 and grp_outputs:
-            _attach_mla_dcp_metadata(
-                b, grp_outputs, paired_sfa_mode, rank_pairs, rank_sweeps,
-                worst_pairs_r, worst_sweeps_r, mtp_split, sparse_phase)
+        if mode == "mixed" or (eff_cp > 1 and grp_outputs):
+            nodes[:] = list(finalize_mla_attention_group_logical(
+                nodes, prefix=prefix, grp_outputs=grp_outputs, grp_views=grp_views,
+                mode=mode, eff_cp=eff_cp, paired_sfa_mode=paired_sfa_mode,
+                rank_pairs=rank_pairs, rank_sweeps=rank_sweeps,
+                worst_pairs_r=worst_pairs_r, worst_sweeps_r=worst_sweeps_r,
+                mtp_split=mtp_split, sparse_phase=sparse_phase,
+            ))
         if eff_cp > 1 and grp_outputs and not paired_sfa_mode:
             current_dep = None
             if mtp_split:
@@ -380,22 +501,17 @@ def _append_mla_attention(
                     requests = _builder_requests(b)
                     base_deps = (*grp_outputs, q_local)
                     deps = base_deps if store is None else (*base_deps, store)
-                    current_dep = emit_mtp_current_attention(
-                        ops, prefix=grp_prefix, stage=stage, layer=plan.index,
+                    current_node = emit_mtp_current_attention_logical(
+                        prefix=grp_prefix, stage=stage, layer=plan.index,
                         requests=requests, mode=mode,
                         deps=tuple({dep: None for dep in deps}),
                         views=cur_views, local_heads=logical_heads, qk_dim=grp_qk_dim,
-                        v_dim=grp_v_dim, kv_row_bytes=kv_row_b,
-                        act_dtype=model.activation_dtype)
-                    if store is None:
-                        # The idle owner has no store and historically emits an empty dependency slot.
-                        replace_deps: _ReplaceCurrentDeps = replace
-                        current = ops[-1]
-                        ops[-1] = replace_deps(current, deps=(*current.deps, None))
+                        v_dim=grp_v_dim, act_dtype=model.activation_dtype)
+                    current_dep = b.add(current_node)
             grp_rows = max(1, sum(int(v.q_len) for v in grp_views) or max(0, q))
             requests = _builder_requests(b)
-            merged_last = emit_dcp_output_exchange_combine(
-                ops, prefix=grp_prefix, stage=stage, layer=plan.index,
+            merged_nodes, merged_last = emit_dcp_output_exchange_combine_logical(
+                prefix=grp_prefix, stage=stage, layer=plan.index,
                 requests=requests, mode=mode,
                 deps=tuple(grp_outputs), rows=grp_rows, local_heads=logical_heads,
                 v_dim=grp_v_dim, act_dtype=model.activation_dtype,
@@ -403,7 +519,16 @@ def _append_mla_attention(
                 local_current_dep=current_dep,
                 peer_rows=(peer_decode_rows if dp_width > 1 else None),
                 local_dp_pos=local_dp_pos,
-                meta_extra=(("cp_interleave", int(cp_interleave_size)),))
+                meta_extra=(("cp_interleave", int(cp_interleave_size)),),
+                prior_nodes=nodes)
+            b.extend(attach_dcp_exchange_wire_bytes_logical(
+                merged_nodes, rows=grp_rows, local_heads=logical_heads, v_dim=grp_v_dim,
+                act_dtype=model.activation_dtype, pcp_factor=pcp_factor,
+                tp_gather=tp_gather, dp_width=dp_width,
+                defer_combine=current_dep is not None,
+                peer_rows=(peer_decode_rows if dp_width > 1 else None),
+                local_dp_pos=local_dp_pos,
+            ))
             grp_outputs = [merged_last]
         if grp_unabsorbed:
             unabsorbed_outputs.update(grp_outputs)

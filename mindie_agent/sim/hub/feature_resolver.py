@@ -25,6 +25,7 @@ from mindie_agent.sim.catalog.expert_slots import (
     a5_w8a8_dynamic_level3,
     flashcomm1_pipeline_supported,
     megamoe_routed_geometry_supported,
+    resolve_moe_route_policy,
 )
 from mindie_agent.sim.catalog.ops import effective_linear_method
 from mindie_agent.sim.catalog.paired_sfa import validate_dspark_cache
@@ -78,7 +79,7 @@ from mindie_agent.sim.ir.hub_contracts import (
 )
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.logical_graph import ParallelTopology, routed_activation_dtype
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.overrides import Override
@@ -110,6 +111,7 @@ class FeatureRequestOptions:
     capture_buckets: tuple[int, ...] = ()
     enable_torch_compile: Override[bool] = Override()
     enable_npugraph_ex: Override[bool] = Override()
+    enable_super_kernel: Override[bool] = Override()
     breakable_cudagraph: bool = False
     # Compatibility inputs for callers that still inspect rejected plans.
     dual_batch_overlap: Override[bool] = Override()
@@ -441,12 +443,9 @@ def _build_explicit_requests(
         _MSO: request.multistream_overlap_shared_expert,
         _CAPTURE: Override.of(_capture_active(capture.value)) if capture.specified else Override(),
         _COMPILE: request.enable_torch_compile,
-        _QAR: Override.of(request.quantized_allreduce_dtype.value != "none")
-        if request.quantized_allreduce_dtype.specified else Override(),
+        _QAR: Override.of(request.quantized_allreduce_dtype.value != "none") if request.quantized_allreduce_dtype.specified else Override(),
         _RECOVER: _prefer(request.recover_ssm_enabled, _when_enabled(spec.recover_ssm_enabled)),
-        "wy_cube_speculative_verify": _prefer(
-            request.wy_cube_speculative_verify, _when_enabled(spec.wy_cube_speculative_verify),
-        ),
+        "wy_cube_speculative_verify": _prefer(request.wy_cube_speculative_verify, _when_enabled(spec.wy_cube_speculative_verify)),
         "enable_prefix_caching": _prefer(request.enable_prefix_caching, _when_enabled(serving.enable_prefix_caching)),
         "sparse_kv_offload": _prefer(request.sparse_kv_offload, _when_enabled(serving.sparse_kv_offload)),
         "enable_kv_nz": _prefer(request.enable_kv_nz, _when_enabled(serving.enable_kv_nz)),
@@ -456,6 +455,7 @@ def _build_explicit_requests(
         "decode_context_parallel": _when_enabled(topology.dcp > 1),
         "prefill_context_parallel": _when_enabled(topology.pcp > 1),
         "enable_npugraph_ex": request.enable_npugraph_ex,
+        "enable_super_kernel": request.enable_super_kernel,
     }
     for feature in sorted(request.optimizations):
         if explicit.get(feature) == Override.of(False):
@@ -546,14 +546,33 @@ def _enabled(states: Mapping[str, ResolvedFeatureState], feature: str) -> bool:
     return feature in states and states[feature].state == "enabled"
 
 
+_SFA_MIN_INDEX_KPOOL = 2
+_SFA_MIN_POSITIVE_FACT = 1
+
+
+def _has_positive_fact(value: JsonValue | None, *, minimum: int = _SFA_MIN_POSITIVE_FACT) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value >= minimum
+    if isinstance(value, (list, tuple)):
+        return any(
+            isinstance(item, (int, float)) and not isinstance(item, bool) and item >= minimum
+            for item in value
+        )
+    return False
+
+
 def model_uses_sfa_sparse(model: ModelSpec) -> bool:
     """Identify the uncompressed sparse attention backend from model geometry."""
     facts = dict(model.catalog_facts)
-    if "index_kpool" in facts or "compress_ratios" in facts or any(
-        layer.index_kpool > 1 or layer.compress_ratio > 0 for layer in model.layer_plans
+    if (
+        _has_positive_fact(facts.get("index_kpool"), minimum=_SFA_MIN_INDEX_KPOOL)
+        or _has_positive_fact(facts.get("compress_ratios"), minimum=_SFA_MIN_POSITIVE_FACT)
+        or any(layer.index_kpool > 1 or layer.compress_ratio > 0 for layer in model.layer_plans)
     ):
         return False
-    return "index_topk" in facts or any(
+    return _has_positive_fact(facts.get("index_topk"), minimum=_SFA_MIN_POSITIVE_FACT) or any(
         layer.indexer and layer.index_topk > 0 and layer.indexer_kind not in {"qsa", "region_csa"}
         for layer in model.layer_plans
     )
@@ -646,7 +665,7 @@ def _apply_constraints(
     if on(_MLAPO):
         a5_dtypes = {"bf16", "bfloat16", "int8", "w8a8", "mxfp8", "mx_fp8", "fp8_e4m3", "fp8_e4m3fn"}
         allowed = (arch == "A5" and facts.attention_weights <= a5_dtypes) or (
-            role == "pd_decode" and arch in {"A2", "A3"} and facts.attention_weights <= {"int8", "w8a8"}
+            role != "pd_prefill" and pcp == 1 and arch in {"A2", "A3"} and facts.attention_weights <= {"int8", "w8a8"}
         )
         if (arch == "A3" and model.present and role != "pd_prefill" and pcp == 1
                 and facts.attention_weights <= {"bf16", "bfloat16"}
@@ -721,8 +740,10 @@ def _apply_constraints(
         or on("dsv41_pcp_c2_ring_gather")
     ):
         reject("decode_context_parallel", "MX-09:dcp_model_or_topology")
-    if pcp > 1 and caps["has_gdn"]:
+    if pcp > 1 and caps["has_gdn"] and not caps["has_qsa_indexed_gbsa"]:
         reject("prefill_context_parallel", "MX-09:pcp_unsupported_on_gdn")
+    if pcp > 1 and caps["has_msa_gbsa"]:
+        reject("prefill_context_parallel", "MX-09:pcp_unsupported_on_msa_gbsa")
     if on(_RECOVER) and not (
         spec.num_speculative_tokens > 0 and pp == dcp == 1
         and ((caps["has_gdn"] and pcp == 1)
@@ -749,11 +770,12 @@ def _apply_constraints(
     if eager and on(_COMPILE):
         reject(_COMPILE, "MX-14:raw_eager_forbids_compile")
     if request.enable_torch_compile == Override.of(False) or eager:
-        for feature in _COMPILE_PASSES:
-            if on(feature):
-                reject(feature, "MX-14:compile_disabled")
+        for feature in (f for f in _COMPILE_PASSES if on(f)):
+            reject(feature, "MX-14:compile_disabled")
     if request.breakable_cudagraph and on("enable_npugraph_ex"):
         states["enable_npugraph_ex"] = replace(states["enable_npugraph_ex"], state="disabled", reason="MX-14:breakable_cudagraph", source_layer="mutual_exclusion")
+    if on("enable_super_kernel") and (arch not in {"A3", "A5"} or eager or not _capture_active(capture)):
+        reject("enable_super_kernel", "MX-14:super_kernel_requires_captured_npugraph_ex", allow_graceful_disable=True)
     if on("enable_kv_nz") and not (is_mla and not is_sparse and role == "pd_decode"):
         reject("enable_kv_nz", "MX-15:kv_nz_requires_pd_decode_mla")
     return capture
@@ -812,6 +834,18 @@ def _build_plan(
         essence.sequence_parallel, enabled=placement.enabled,
         replicated_sp_dense_ffn=placement.replicated_sp_dense_ffn,
     ))
+    effective_mc2: Literal[0, 1, 2, 3] = mode if on(_MC2) else 0
+    if effective_mc2 == 3 and model.present:
+        moe_policy = resolve_moe_route_policy(
+            arch=arch,
+            model=model.value,
+            requested_fused_mc2=Slot.of(3),
+            requested_mso=False,
+            tp=tp,
+            enable_shared_expert_dp=request.enable_shared_expert_dp,
+        )
+        if moe_policy["effective_enable_fused_mc2"] == 2:
+            effective_mc2 = 2
     return ResolvedFeatureMechanisms(
         policy.stack_id, track, policy.phase, policy.role, tuple(states.values()),
         GraphCaptureFeatureConfig(
@@ -827,7 +861,7 @@ def _build_plan(
             **{feature: on(feature) for feature in _PARALLEL_FEATURES},
         ),
         MoeRoutingFeatureConfig(
-            enable_fused_mc2=mode if on(_MC2) else 0, mc2_comm_alg=request.mc2_comm_alg,
+            enable_fused_mc2=effective_mc2, mc2_comm_alg=request.mc2_comm_alg,
             multistream_overlap_shared_expert=on(_MSO), enable_shared_expert_dp=request.enable_shared_expert_dp,
             force_eplb_mode=request.force_eplb_mode if on("force_eplb") else "off",
             eplb_mode=request.eplb_mode if on("eplb") else "off",

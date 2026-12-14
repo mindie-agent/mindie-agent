@@ -962,7 +962,10 @@ def run_service_replay(
         raise ModelingError("service_replay_requires_shared_execution")
     if not isinstance(case, Mapping) or "pools" not in case:
         case = parse_case(case)
-        if next((value is False for key, value in reversed(case.runtime.metadata) if key == "scenario_declared"), False):
+        if (
+            case.runtime.stack_context.scenario_declared.present
+            and not case.runtime.stack_context.scenario_declared.value
+        ):
             from mindie_agent.sim.schema.scenario import missing_scenario_error
 
             raise missing_scenario_error(("prompt_tokens", "output_tokens"))

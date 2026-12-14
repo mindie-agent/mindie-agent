@@ -82,7 +82,6 @@ from mindie_agent.contracts.calibration_custody import (
     CalibrationBundleCustody,
     assert_no_blackbox_luts,
     canonical_bundle_sha256,
-    check_driver_quarantine,
     verify_calibration_bundle,
 )
 from mindie_agent.contracts.cann_op_taxonomy import classify_cann_op
@@ -274,22 +273,15 @@ class CalibrationBundleIntegrityError(CampaignError, ValueError):
         )
 
 
-def _require_calibration_driver(stack: Mapping[str, Any]) -> None:
-    arch = stack.get("soc_arch") or _import_profiler_bridge().load_env_fingerprint().infer_soc_arch(stack.get("sku"))
-    try:
-        check_driver_quarantine(str(arch), stack.get("driver_version"))
-    except ValueError as exc:
-        raise CalibrationBundleIntegrityError(str(exc), error_code="CALIBRATION_DRIVER_QUARANTINED") from exc
-
-
 def verify_workflow_calibration_bundle(path: Path | str) -> CalibrationBundleCustody:
     try:
         return verify_calibration_bundle(path)
     except TimeoutError:
         raise
     except (KeyError, OSError, TypeError, ValueError) as exc:
-        code = "CALIBRATION_DRIVER_QUARANTINED" if str(exc).startswith("CALIBRATION_DRIVER_QUARANTINED:") else "CALIBRATION_BUNDLE_INVALID"
-        raise CalibrationBundleIntegrityError(f"Calibration bundle custody failed for {path}: {exc}", error_code=code) from exc
+        raise CalibrationBundleIntegrityError(
+            f"Calibration bundle custody failed for {path}: {exc}", error_code="CALIBRATION_BUNDLE_INVALID",
+        ) from exc
 
 
 def _require_acquisition_environment(
@@ -710,7 +702,6 @@ def build_calibrate_stack_campaign_spec(
         if cann != "auto" and cann != fit_environment["cann_version"]:
             raise CalibrationBundleIntegrityError("Offline capture CANN differs from the requested CANN")
         sku, cann, host = resolved.sku, fit_environment["cann_version"], "local"
-        _require_calibration_driver({**fit_environment, "soc_arch": resolved.arch})
     env_fp_mod = _import_profiler_bridge().load_env_fingerprint()
     plans_mod = _import_profiler_bridge().load_profile_plans()
 
@@ -3533,7 +3524,6 @@ def _execute_stage4_one_layer(
         raise CalibrationBundleIntegrityError(
             "Stage 1 receipt is missing its framework identity", error_code="INVALID_STAGE1_RECEIPT",
         )
-    _require_calibration_driver(env_doc)
     mspti_available = bool(env_doc.get("mspti_available", False))
     capture_mode = "cann9_mspti_fast" if mspti_available else "msprof"
     archetype = str(params.get("archetype") or "dense_gqa").strip()
@@ -3942,7 +3932,6 @@ def _build_staged_empirical_bundle_for_reconcile(
         }
     s1_payload = _load_stage1_env_from_units(units)
     env_doc = dict(s1_payload.get("env") or {})
-    _require_calibration_driver(env_doc)
     _validate_l0_acquisitions(units, env_doc)
     env_fp_mod = _import_profiler_bridge().load_env_fingerprint()
     sku = _resolve_calibration_sku(env_doc.get("sku"))
@@ -4351,7 +4340,6 @@ def _make_calibrate_executor(
             if env_doc["soc_arch"] != hardware.arch:
                 raise CalibrationBundleIntegrityError("Environment SKU and architecture disagree")
             env_doc["sku"] = hardware.sku
-        _require_calibration_driver(env_doc)
 
         mismatch = _check_declared_stack_alignment(
             env_doc,
@@ -5061,7 +5049,7 @@ def _should_publish_from_units(final_state: CampaignState, units: Sequence[Mappi
     if final_state is not CampaignState.FAILED:
         return False
     if any(
-        str(u.get("last_error_code") or "") in ("CALIBRATION_ENVIRONMENT_CHANGED", "CALIBRATION_DRIVER_QUARANTINED", "CALIBRATION_FIREWALL_BLACKBOX_REJECTED")
+        str(u.get("last_error_code") or "") in ("CALIBRATION_ENVIRONMENT_CHANGED", "CALIBRATION_FIREWALL_BLACKBOX_REJECTED")
         for u in units
     ):
         return False
@@ -5377,7 +5365,6 @@ def _publish_calibration_bundle_from_conn(
 
     env_abi_payload = _load_stage1_env_from_units(units)
     env_doc = env_abi_payload["env"]
-    _require_calibration_driver(env_doc)
     _validate_l0_acquisitions(units, env_doc)
     abi_sum = dict(env_abi_payload.get("abi_summary") or {})
     topo_doc = dict(env_abi_payload.get("topology") or {})

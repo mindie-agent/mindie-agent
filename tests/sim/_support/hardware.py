@@ -25,16 +25,18 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from mindie_agent.sim.ir.total_values import Slot, EMPTY_SLOT
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.mechanism import Work
 from mindie_agent.sim.prediction.program import KernelProgram, Stage
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.operators import OpSpec
 
 MODEL = {
     "name": "pipeline-geometry", "layers": 1, "hidden_size": 8, "num_heads": 1,
@@ -116,9 +118,22 @@ def hardware_case() -> dict:
     }
 
 
-def op(name: str, recipe: str, stream: str = "main") -> OpSpec:
-    return OpSpec(name, "test", "prefill", 0, 0, (name,), (1,), (1,), (1,), (1,),
-                  recipe=recipe, stream=stream, dtype="bf16")
+def op(name: str, recipe: str, stream: str = "main") -> LogicalOpNode:
+    tensor = TensorSpec("x", (1,), DTypeCode.BF16, 2)
+    return LogicalOpNode(
+        op_id=name,
+        semantic_kind="elementwise",
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="elementwise",
+        requests=(name,),
+        stream=stream,
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of(recipe))),
+    )
 
 
 def run(case, ops, recipes, *, primitive_table=None, **kwargs) -> dict:

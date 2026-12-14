@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeVar
 
@@ -30,12 +30,17 @@ from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry, default_ab
 from mindie_agent.sim.catalog.context_parallel import validate_parallel
 from mindie_agent.sim.catalog.serialization import parse_model_spec
 from mindie_agent.sim.compose.case import decode_case
-from mindie_agent.sim.ir.total_values import JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.feature_plan import ArchFamilyCode
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.model_catalog import normalize_model
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.case import (
+    Case,
+    RequestMediaTokensEntry,
+    RuntimeShardingOverrides,
+    Software,
+)
 from mindie_agent.sim.schema.common import ModelingError, _unknown, validate_expert_partition
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_wire import normalize_json_object
 from mindie_agent.sim.schema.model import ModelSpec, SloSpec, WorkloadSpec
 
 if TYPE_CHECKING:
@@ -66,13 +71,30 @@ def _parse_case_uncached(value: Case | Mapping[str, _Value], registry: ProbedAbi
 
 
 def _bind_node_relay_geometry(
-    kernels: JsonObject, fields: JsonObject, ranks_per_node: int,
-) -> None:
+    kernels: JsonObject, sharding: RuntimeShardingOverrides, ranks_per_node: int,
+) -> RuntimeShardingOverrides:
     """Supply the node geometry required by the ep_alltoall transport declaration."""
     options = kernels.get("moe_transport")
     options = options if isinstance(options, dict) else {}
-    if (options.get("mode") == "ep_alltoall" or fields.get("enable_ep_alltoall", False)) and not options.get("ranks_per_node"):
-        fields.setdefault("ep_ranks_per_node", int(ranks_per_node))
+    if (
+        (options.get("mode") == "ep_alltoall" or sharding.enable_ep_alltoall)
+        and not options.get("ranks_per_node")
+        and not sharding.ep_ranks_per_node
+    ):
+        return replace(sharding, ep_ranks_per_node=int(ranks_per_node))
+    return sharding
+
+
+def _arch_family_code(arch: str) -> ArchFamilyCode:
+    match arch.strip().upper():
+        case "A2":
+            return "A2"
+        case "A3":
+            return "A3"
+        case "A5":
+            return "A5"
+        case _:
+            return ""
 
 
 def parse_case(value: Case | Mapping[str, _Value]) -> Case:
@@ -138,23 +160,6 @@ def parse_model(value: Case | Mapping[str, JsonValue]) -> Case:
     return _normalize_parsed_case(replace(case, workload=WorkloadSpec._pure_model_sentinel()), default_abi_registry())
 
 
-class _ReplaceModelFields(Protocol):
-    def __call__(
-        self, model: ModelSpec, /, *, metadata: tuple[tuple[str, JsonValue | tuple[str, ...]], ...],
-    ) -> ModelSpec: ...
-
-
-_replace_model_fields: _ReplaceModelFields = replace
-
-
-def _legacy_labels(value: JsonValue | tuple[str, ...]) -> Iterable[str]:
-    if isinstance(value, (str, tuple, dict)):
-        return value
-    if isinstance(value, list):
-        return [label for label in value if isinstance(label, str)]
-    raise TypeError(f"'{type(value).__name__}' object is not iterable")
-
-
 class _PrepareSparseOffload(Protocol):
     def __call__(
         self, model: ModelSpec, runtime: Software, machine: Hardware, workload: WorkloadSpec,
@@ -162,8 +167,145 @@ class _PrepareSparseOffload(Protocol):
     ) -> tuple[ModelSpec, Software]: ...
 
 
+def _prepare_lowered_case(
+    model: ModelSpec, runtime: Software, case: Case, registry: ProbedAbiRegistry,
+    lowerings: Mapping[str, JsonValue],
+) -> tuple[ModelSpec, Software]:
+    from .frontend.software_bindings import select
+    from .implementation_selection import prepared_selection
+
+    pool = prepared_selection(lowerings, "pool_key_indexer")
+    if pool and pool.name == "ascend_cann_keypool_caller":
+        model = pool.module.prepare_model(model, runtime, pool)
+    elif model.cache_policy.native_keypool_caller.present:
+        model = replace(model, cache_policy=replace(model.cache_policy, native_keypool_caller=EMPTY_SLOT))
+    prolog = prepared_selection(lowerings, "mla_prolog")
+    if prolog:
+        model = prolog.module.prepare_model(model, runtime, prolog)
+    head_padding = prepared_selection(lowerings, "mla_head_padding")
+    if head_padding:
+        model = head_padding.module.prepare_model(model, runtime)
+    elif model.cache_policy.mla_head_padding.present:
+        # Parsed cases can be reused with another explicit implementation.
+        # Derived prepared-weight/head state must not survive its selection.
+        model = replace(model, cache_policy=replace(model.cache_policy, mla_head_padding=EMPTY_SLOT))
+    conv = prepared_selection(lowerings, "causal_conv_update")
+    if conv:
+        from .frontend.causal_conv_builders import prepare_model as prepare_convolution_model
+
+        model = prepare_convolution_model(model, runtime)
+    elif model.lowering_hints.causal_conv_update.present:
+        model = replace(model, lowering_hints=replace(model.lowering_hints, causal_conv_update=EMPTY_SLOT))
+    kda_projection = select(lowerings, "kda_input_projection")
+    if kda_projection:
+        model = kda_projection.module.prepare_model(model, runtime)
+    elif model.lowering_hints.kda_input_projection.present:
+        model = replace(model, lowering_hints=replace(model.lowering_hints, kda_input_projection=EMPTY_SLOT))
+    mx_matrix = prepared_selection(lowerings, "mx_matrix")
+    if mx_matrix:
+        model = mx_matrix.module.prepare_model(model, runtime, mx_matrix)
+    elif model.lowering_hints.prepared_mx32_matrix.present:
+        model = replace(model, lowering_hints=replace(model.lowering_hints, prepared_mx32_matrix=EMPTY_SLOT))
+    sparse_offload = select(lowerings, "sparse_kv_offload")
+    if sparse_offload:
+        from .frontend.sparse_offload_memory import prepare_case
+
+        prepare_sparse_offload: _PrepareSparseOffload = prepare_case
+        return prepare_sparse_offload(
+            model, runtime, case.machine, case.workload, sparse_offload,
+            shipping_available=registry.is_shipping_available)
+    if (
+        model.cache_policy.sparse_kv_offload
+        or runtime.execution_overrides.sparse_kv_offload
+        or runtime.execution_overrides.sparse_kv_offload_budget.present
+    ):
+        from mindie_agent.sim.prediction.frontend.sparse_offload_memory import (
+            strip_case,
+        )
+        model, runtime = strip_case(model, runtime)
+        if model.cache_policy.sparse_kv_offload:
+            model = replace(model, cache_policy=replace(model.cache_policy, sparse_kv_offload=False))
+        if (
+            runtime.execution_overrides.sparse_kv_offload
+            or runtime.execution_overrides.sparse_kv_offload_budget.present
+        ):
+            runtime = replace(
+                runtime,
+                execution_overrides=replace(
+                    runtime.execution_overrides,
+                    sparse_kv_offload=False,
+                    sparse_kv_offload_budget=EMPTY_SLOT,
+                ),
+            )
+    return model, runtime
+
+
+def _apply_gdn_assumptions(machine: Hardware, lowerings: Mapping[str, JsonValue]) -> Hardware:
+    binding = lowerings.get("gdn_decode")
+    options = binding.get("options") if isinstance(binding, dict) else None
+    if isinstance(binding, dict):
+        assumptions = dict(machine.assumptions)
+        assumptions["gdn_decode_selected"] = "1"
+        if isinstance(options, dict) and options.get("recurrent_implementation"):
+            assumptions["gdn_recurrent_implementation"] = str(options["recurrent_implementation"])
+        machine = replace(machine, assumptions=tuple(sorted(assumptions.items())))
+    if isinstance(options, dict) and "gating_beta_store" in options:
+        store = options.get("gating_beta_store")
+        if store in ({}, None):
+            store = {"disabled": True}
+        elif isinstance(store, dict):
+            store = dict(store)
+            if not store.get("from_hardware"):
+                store.pop("bytes_per_element", None)
+        assumptions = dict(machine.assumptions)
+        assumptions["gdn_gating_beta_store"] = json.dumps(store, sort_keys=True)
+        machine = replace(machine, assumptions=tuple(sorted(assumptions.items())))
+    return machine
+
+
+def _finalize_parsed_runtime(
+    case: Case,
+    machine: Hardware,
+    runtime: Software,
+    counts: tuple[int, ...],
+    attnres_arch: ArchFamilyCode,
+    arch_code: ArchFamilyCode,
+) -> Software:
+    if case.workload.requests:
+        media_pairs = sorted(
+            (request.request_id, request.media_tokens)
+            for request in case.workload.requests
+            if request.media_tokens and not request.media_encoded
+        )
+        new_media_engram = replace(
+            runtime.media_engram,
+            request_media_tokens=tuple(
+                RequestMediaTokensEntry(request_id=request_id, tokens=tokens)
+                for request_id, tokens in media_pairs
+            ),
+        )
+    else:
+        new_media_engram = runtime.media_engram
+    new_sharding = _bind_node_relay_geometry(
+        runtime.kernels, runtime.sharding_overrides, machine.ranks_per_node,
+    )
+    new_exec = replace(runtime.execution_overrides, attnres_shipping_arch=attnres_arch)
+    new_stack_context = (
+        replace(runtime.stack_context, target_arch=arch_code)
+        if arch_code else runtime.stack_context
+    )
+    return replace(
+        runtime,
+        pp_layer_partition=Slot.of(counts),
+        stack_context=new_stack_context,
+        sharding_overrides=new_sharding,
+        execution_overrides=new_exec,
+        media_engram=new_media_engram,
+    )
+
+
 def _normalize_parsed_case(case: Case, registry: ProbedAbiRegistry) -> Case:
-    from .frontend.attnres_builders import NATIVE_KIND, SHIPPING_ARCH_KEY
+    from .frontend.attnres_builders import NATIVE_KIND
 
     model = normalize_model(case.model)
     # Every declared model acquires its explicit native auxiliary plans here,
@@ -172,62 +314,8 @@ def _normalize_parsed_case(case: Case, registry: ProbedAbiRegistry) -> Case:
     # raises ``draft_explicit_layer_plans_required`` at the geometry entry.
     from mindie_agent.sim.catalog.draft import declare_native_auxiliary_plans
     model = declare_native_auxiliary_plans(model)
-    from .frontend.software_bindings import select
-    from .implementation_selection import prepared_selection
-
     lowerings = _json_record(case.runtime.kernels.get("lowerings", {}))
-    pool = prepared_selection(lowerings,
-                              "pool_key_indexer")
-    if pool and pool.name == "ascend_cann_keypool_caller":
-        model = pool.module.prepare_model(model, case.runtime, pool)
-    elif any(key == "native_keypool_caller" for key, _ in model.metadata):
-        model = replace(model, metadata=tuple((key, value) for key, value in model.metadata
-                                             if key != "native_keypool_caller"))
-    prolog = prepared_selection(lowerings, "mla_prolog")
-    if prolog:
-        model = prolog.module.prepare_model(model, case.runtime, prolog)
-    head_padding = prepared_selection(lowerings, "mla_head_padding")
-    if head_padding:
-        model = head_padding.module.prepare_model(model, case.runtime)
-    elif any(key == "mla_head_padding" for key, _ in model.metadata):
-        # Parsed cases can be reused with another explicit implementation.
-        # Derived prepared-weight/head state must not survive its selection.
-        model = replace(model, metadata=tuple((key, value) for key, value in model.metadata
-                                             if key != "mla_head_padding"))
-    conv = prepared_selection(lowerings, "causal_conv_update")
-    if conv:
-        from .frontend.causal_conv_builders import prepare_model as prepare_convolution_model
-
-        model = prepare_convolution_model(model, case.runtime)
-    elif any(key == "causal_conv_update" for key, _ in model.metadata):
-        model = replace(model, metadata=tuple((key, value) for key, value in model.metadata
-                                             if key != "causal_conv_update"))
-    kda_projection = select(lowerings, "kda_input_projection")
-    if kda_projection:
-        model = kda_projection.module.prepare_model(model, case.runtime)
-    elif any(key == "kda_input_projection" for key, _ in model.metadata):
-        model = replace(model, metadata=tuple((key, value) for key, value in model.metadata
-                                             if key != "kda_input_projection"))
-    mx_matrix = prepared_selection(lowerings, "mx_matrix")
-    if mx_matrix:
-        model = mx_matrix.module.prepare_model(model, case.runtime, mx_matrix)
-    elif any(key == "prepared_mx32_matrix" for key, _ in model.metadata):
-        model = replace(model, metadata=tuple((key, value) for key, value in model.metadata
-                                             if key != "prepared_mx32_matrix"))
-    runtime = case.runtime
-    sparse_offload = select(lowerings, "sparse_kv_offload")
-    if sparse_offload:
-        from .frontend.sparse_offload_memory import prepare_case
-
-        prepare_sparse_offload: _PrepareSparseOffload = prepare_case
-        model, runtime = prepare_sparse_offload(
-            model, runtime, case.machine, case.workload, sparse_offload,
-            shipping_available=registry.is_shipping_available)
-    elif any(key == "sparse_kv_offload" for key, _ in model.metadata) or any(key == "sparse_kv_offload" for key, _ in runtime.metadata):
-        from mindie_agent.sim.prediction.frontend.sparse_offload_memory import (
-            strip_case,
-        )
-        model, runtime = strip_case(model, runtime)
+    model, runtime = _prepare_lowered_case(model, case.runtime, case, registry, lowerings)
     for index, layer in enumerate(model.layer_plans):
         if layer.index != index:
             raise ModelingError("layer_indices_must_be_contiguous")
@@ -246,84 +334,71 @@ def _normalize_parsed_case(case: Case, registry: ProbedAbiRegistry) -> Case:
            and 0 <= layer.kv_owner_layer_id < layer.index
            and stages[layer.kv_owner_layer_id] != stages[layer.index]
            for layer in model.layer_plans):
-        model_fields: dict[str, JsonValue | tuple[str, ...]] = {key: value for key, value in model.metadata}
-        gaps = set(_legacy_labels(model_fields.get("unmodeled_features", ())))
-        gaps.add("cross_pp_shared_kv_receive_residency_and_copy_endpoints")
-        degraded = set(_legacy_labels(model_fields.get("degraded_submodules", ())))
-        degraded.add("cross_pp_shared_kv:transport_only_proxy")
-        model_fields.update(model_coverage="partial", unmodeled_features=tuple(sorted(gaps)),
-                        degraded_submodules=tuple(sorted(degraded)))
-        model = _replace_model_fields(model, metadata=tuple(sorted(model_fields.items())))
+        gaps = tuple(sorted({
+            *model.coverage.unmodeled_features,
+            "cross_pp_shared_kv_receive_residency_and_copy_endpoints",
+        }))
+        degraded = tuple(sorted({
+            *model.coverage.degraded_submodules,
+            "cross_pp_shared_kv:transport_only_proxy",
+        }))
+        new_coverage = replace(
+            model.coverage,
+            status="partial",
+            unmodeled_features=gaps,
+            degraded_submodules=degraded,
+        )
+        model = replace(model, coverage=new_coverage)
     case.machine.validate_placement(p)
     if p.linear_sharding.placements:
         from .sharding.local_tp import validate_local_projection_tp
         validate_local_projection_tp(case)
     case.workload.validate_model(model, runtime)
-    runtime_fields = {key: value for key, value in runtime.metadata if key != SHIPPING_ARCH_KEY}
     if model.auxiliary.present and any(
         draft.value.is_synthetic for draft in (model.auxiliary.value.mtp, model.auxiliary.value.dspark)
         if draft.present
     ):
-        spine = runtime_fields.get("single_spine")
-        if isinstance(spine, dict) and (
-            spine.get("optimization_mode") == "simulation"
-            or spine.get("stack_track") in {"eager", "shipping", "proposed"}
+        spine_slot = runtime.spine_contract
+        if spine_slot.present and (
+            spine_slot.value.requested_options.optimization_mode == "simulation"
+            or runtime.stack_context.optimization_mode == "simulation"
+            or spine_slot.value.stack_track in {"eager", "shipping", "proposed"}
         ):
             raise ModelingError(
                 "simulation_mode_forbids_synthetic_gqa_draft:"
                 "actual_deployment_requires_real_speculative_checkpoint"
             )
-    # Carry the unaltered case machine/model identity with the parsed runtime so
-    # every ordinary FeatureConfig/compiled feature record receives it.  This is
-    # the deployment identity, not a measured supply or model-label branch.
-    from .frontend.features import _identity_metadata
-    identity: JsonObject = normalize_json_object(_identity_metadata(case.machine, model))
-    runtime_fields.update(identity)
-    # The body frontend and recipe planner consume the same resolved SoC capability.
-    arch = case.machine.arch_family
-    attnres_capability: tuple[tuple[str, JsonValue], ...] = (
-        ((SHIPPING_ARCH_KEY, arch),)
-        if (arch in registry.archs and any(layer.residual_block_size for layer in model.layer_plans)
-            and registry.is_shipping_available(NATIVE_KIND, arch))
-        else ()
+    arch_text = case.machine.arch_family
+    arch_code = _arch_family_code(arch_text)
+    attnres_arch: ArchFamilyCode = (
+        arch_code
+        if (
+            arch_code
+            and arch_text in registry.archs
+            and any(layer.residual_block_size for layer in model.layer_plans)
+            and registry.is_shipping_available(NATIVE_KIND, arch_text)
+        )
+        else ""
     )
-    from .sharding.context_parallel import validate_quantized_allreduce_runtime
-    validate_quantized_allreduce_runtime(
-        runtime_fields, arch=str(case.machine.arch_family or ""), tp=int(p.tp),
+    qar_slot = runtime.sharding_overrides.quantized_allreduce
+    if qar_slot.present and qar_slot.value.enabled:
+        qar = qar_slot.value
+        qar_cfg: JsonObject = {"enable": True}
+        if qar.min_numel.present:
+            qar_cfg["min_numel"] = qar.min_numel.value
+        from .sharding.context_parallel import validate_quantized_allreduce_runtime
+
+        validate_quantized_allreduce_runtime(
+            {"quantized_all_reduce_config": qar_cfg},
+            arch=str(case.machine.arch_family or ""),
+            tp=int(p.tp),
+        )
+    final_lowerings = _json_record(runtime.kernels["lowerings"]) if "lowerings" in runtime.kernels else {}
+    machine = _apply_gdn_assumptions(case.machine, final_lowerings)
+    final_rt = _finalize_parsed_runtime(
+        case, machine, runtime, counts, attnres_arch, arch_code,
     )
-    if case.workload.requests:
-        media: dict[str, JsonValue] = {
-            request.request_id: request.media_tokens
-            for request in case.workload.requests
-            if request.media_tokens and not request.media_encoded
-        }
-        if media:
-            runtime_fields["media_tokens_by_request"] = media
-        else:
-            runtime_fields.pop("media_tokens_by_request", None)
-    _bind_node_relay_geometry(runtime.kernels, runtime_fields, case.machine.ranks_per_node)
-    binding = _json_record(runtime.kernels.get("lowerings", {})).get("gdn_decode")
-    options = binding.get("options") if isinstance(binding, dict) else None
-    if isinstance(binding, dict):
-        assumptions = dict(case.machine.assumptions)
-        assumptions["gdn_decode_selected"] = "1"
-        if isinstance(options, dict) and options.get("recurrent_implementation"):
-            assumptions["gdn_recurrent_implementation"] = str(options["recurrent_implementation"])
-        case = replace(case, machine=replace(case.machine, assumptions=tuple(sorted(assumptions.items()))))
-    if isinstance(options, dict) and "gating_beta_store" in options:
-        store = options.get("gating_beta_store")
-        if store in ({}, None):
-            store = {"disabled": True}
-        elif isinstance(store, dict):
-            store = dict(store)
-            if not store.get("from_hardware"):
-                store.pop("bytes_per_element", None)
-        assumptions = dict(case.machine.assumptions)
-        assumptions["gdn_gating_beta_store"] = json.dumps(store, sort_keys=True)
-        case = replace(case, machine=replace(case.machine, assumptions=tuple(sorted(assumptions.items()))))
-    return replace(case, model=model, runtime=replace(
-        runtime, pp_layer_partition=Slot.of(counts),
-        metadata=tuple(sorted((*runtime_fields.items(), *attnres_capability)))))
+    return replace(case, machine=machine, model=model, runtime=final_rt)
 
 
 def stage_map(model: ModelSpec, runtime: Software) -> tuple[int, ...]:

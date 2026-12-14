@@ -107,7 +107,7 @@ GOVERNED_SIM_CI_SCRIPTS: tuple[str, ...] = (
     "scripts/ci/sim/_arch_governance_runtime.py",
     "scripts/ci/sim/check_arch_governance.py",
     "scripts/ci/sim/check_no_magic_numbers.py",
-    "scripts/ci/sim/check_template_provenance.py",
+    "scripts/ci/sim/check_operator_provenance.py",
 )
 
 ACTIVE_MAINTAINER_SCRIPTS: tuple[str, ...] = (

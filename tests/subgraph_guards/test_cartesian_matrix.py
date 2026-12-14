@@ -26,21 +26,22 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import mindie_agent.sim as sim
 import pytest
 from mindie_agent.sim import feature_mechanisms as fm
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
+from mindie_agent.sim.catalog.loading import resolve_catalog_alias
+from mindie_agent.sim.catalog.npu_checkpoints import resolve_checkpoint_metadata
 from mindie_agent.sim.compose import resolve_case_contracts
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.model_catalog import CONFIG_DIR, load_model
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives.tilelang import load_tilelang_calibration
-from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
 from mindie_agent.sim.schema.datapath import datapath_for_die
-from mindie_agent.sim.templates.fuse_region import resolve_tilelang_profile
 
 DATA_DIR = CONFIG_DIR.parent
 ALL_SKUS: tuple[tuple[str, str], ...] = (
@@ -198,7 +199,8 @@ def _build_registry_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dic
 
 ALL_MODELS, CURATED_CHECKPOINTS = _build_registry_snapshot()
 DIRECT_CKPT_BASE_MODEL: dict[str, str] = {
-    cid: sim.parse_case(sim.compose_case(cid, hardware="Ascend950DT_9582")).model.name
+    # Collection needs the base model identity, independent of shipping admission.
+    cid: resolve_catalog_alias(resolve_checkpoint_metadata(cid, hw_family="a5").canonical_model)
     for cid in sorted(CURATED_CHECKPOINTS)
     if cid not in PURE012_SET
 }
@@ -359,7 +361,7 @@ def _assert_graph_cost_invariants(
         }
         aux = parsed.model.auxiliary
         assert aux is not None and (aux.mtp is not None or aux.dspark is not None), "spec_k>0 missing draft spec"
-        spec_method = str(dict(parsed.runtime.metadata).get("spec_method") or "").strip().lower()
+        spec_method = parsed.runtime.speculative_input.spec_method.strip().lower()
         draft_kind = spec_method if spec_method in {"dspark", "dflash"} else (aux.mtp.kind if aux.mtp is not None else "dspark")
         expected_steps = {0} if draft_kind in {"dspark", "dflash"} else set(range(spec_k))
         assert len(draft_prefixes) == len(expected_steps), (
@@ -651,13 +653,10 @@ def test_cartesian_registry_completeness_abi_and_tilelang_overlay() -> None:
     assert tl_cal.arch_preset == "npu_arch_3510"
     dt_case = sim.parse_case(sim.compose_case("deepseek-v4.1-flash", hardware="Ascend950DT_9582", tp=2, ep=2, feature_track="proposed"))
     die_dp = datapath_for_die(dt_case.machine.dies[0])
-    for blk in (False, True):
-        lowering, overlay_slot = resolve_tilelang_profile(die_dp, calibration_source=SEALED_TILELANG_CALIBRATION, backend="tilelang_simd", blockscaled=blk)
-        assert overlay_slot.present
-        overlay = overlay_slot.value
-        assert lowering.ub_ceiling_bytes > 0
-        assert lowering.calibration_sha256 == overlay.envelope_sha256
-        assert 0.0 < overlay.cube_attainment("bf16") <= 1.0
+    assert tl_cal.observed_silicon == die_dp.sku
+    assert 0 < tl_cal.ub_ceiling_bytes(uses_simt=False) <= dict(die_dp.buffers)["ub"]
+    assert 0.0 < tl_cal.cube_attainment("bf16") <= 1.0
+    assert 0.0 < tl_cal.cube_attainment("mxfp8", blockscaled=True) <= 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -795,6 +794,22 @@ def _op_signature(graphs: Any) -> list[tuple[Any, ...]]:
     ]
 
 
+def _active_mechanisms(case: Mapping[str, object]) -> set[str]:
+    report = sim.parse_case(case).runtime.stack_context.feature_track_report
+    assert report.present
+    return {entry.mechanism_id for entry in report.value.active_mechanisms}
+
+
+def _set_eplb_peak_to_avg(case: dict[str, object], ratio: float) -> None:
+    runtime = case["runtime"]
+    assert isinstance(runtime, dict)
+    kernels = runtime.setdefault("kernels", {})
+    assert isinstance(kernels, dict)
+    transport = dict(kernels.get("moe_transport", {}))
+    transport["eplb_peak_to_avg"] = ratio
+    kernels["moe_transport"] = transport
+
+
 @pytest.mark.case_timeout(45)
 @pytest.mark.parametrize(
     ("mid", "model_in", "sku", "track", "opt_in", "phase", "tokens", "ctx", "seqs", "base_kw", "on_only_kw", "inc_sub"),
@@ -822,8 +837,8 @@ def test_cartesian_27_active_feature_mechanisms_on_vs_off(
 
     c_on = sim.compose_case(model_in, hardware=sku, **kw_on)
     c_off = sim.compose_case(model_in, hardware=sku, **kw_off)
-    act_on = {m["id"] for m in c_on["runtime"]["metadata"]["feature_track_report"]["active_mechanisms"]}
-    act_off = {m["id"] for m in c_off["runtime"]["metadata"]["feature_track_report"]["active_mechanisms"]}
+    act_on = _active_mechanisms(c_on)
+    act_off = _active_mechanisms(c_off)
     assert mid in act_on, f"{mid} failed to activate ON"
     assert mid not in act_off, f"{mid} failed to deactivate OFF"
 
@@ -892,7 +907,7 @@ def test_cartesian_execution_regimes(arch_id: str, mid: str, sku: str, is_moe: b
         c_bal = sim.compose_case(mid, hardware=sku, **par, moe_comm_mode="alltoall")
         c_bal["runtime"]["routing"] = {"policy": "balanced"}
         c_sk = sim.compose_case(mid, hardware=sku, **par, moe_comm_mode="alltoall")
-        c_sk["runtime"]["metadata"]["eplb_peak_to_avg"] = 4.0
+        _set_eplb_peak_to_avg(c_sk, 4.0)
         g_bal = sim.target_graphs(c_bal, phase="decode", tokens=1, context=1024, sequences=16, scope="model", layer_limit=ll)
         g_sk = sim.target_graphs(c_sk, phase="decode", tokens=1, context=1024, sequences=16, scope="model", layer_limit=ll)
         d_bal = float(sim.graph_costs(c_bal, g_bal)["duration_ms"])
@@ -979,7 +994,7 @@ def test_cartesian_canonical_pd_roles_with_native_mla_prolog() -> None:
     common = {"hardware": "Ascend950DT_9582", "quant": "w8a8", "prompt_tokens": 128, "output_tokens": 2, "concurrency": 1}
     pf = sim.compose_case("deepseek-v3.2-prune-3l", dp=2, tp=4, ep=8, role="pd_prefill", ttft_slo_ms=1000.0, **common)
     dc = sim.compose_case("deepseek-v3.2-prune-3l", dp=8, tp=1, ep=8, role="pd_decode", tpot_slo_ms=100.0, **common)
-    dc_active = {m["id"] for m in dc["runtime"]["metadata"]["feature_track_report"]["active_mechanisms"]}
+    dc_active = _active_mechanisms(dc)
     assert "mla_prolog_fusion" in dc_active
     pd = {**pf, "pools": {"prefill": {}, "decode": {"runtime": dc["runtime"], "machine": dc["machine"]}}, "connector": {"bytes_per_s": 12.5e9}}
     res = sim.predict_pd(pd, trace_limit=1, event_limit=0)
@@ -1014,7 +1029,7 @@ def test_cartesian_moe_skew_4x_strictly_slower_at_expert_saturation(batch_size: 
     cb = sim.compose_case("deepseek-v2-lite", hardware="Ascend910B4-1", dp=1, tp=4, ep=4, moe_comm_mode="alltoall")
     cb["runtime"]["routing"] = {"policy": "balanced"}
     cs = sim.compose_case("deepseek-v2-lite", hardware="Ascend910B4-1", dp=1, tp=4, ep=4, moe_comm_mode="alltoall")
-    cs["runtime"]["metadata"]["eplb_peak_to_avg"] = 4.0
+    _set_eplb_peak_to_avg(cs, 4.0)
     gb = sim.target_graphs(cb, phase="decode", tokens=1, context=1024, sequences=batch_size, scope="model", layer_limit=4)
     gs = sim.target_graphs(cs, phase="decode", tokens=1, context=1024, sequences=batch_size, scope="model", layer_limit=4)
     db = float(sim.graph_costs(cb, gb)["duration_ms"])
@@ -1136,7 +1151,7 @@ PURE007_TOGGLE_BROKEN: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
 @pytest.mark.xfail(strict=True, reason="PURE-007: tp_mc2_overlap missing from feature_track_report (desync) / dspark_static_kernel_allowlist broken")
 def test_pure007_toggle_broken_mechanisms(mid: str, model_in: str, track: str, kwargs: dict[str, Any]) -> None:
     case = sim.compose_case(model_in, hardware="Ascend950DT_9582", feature_track=track, **kwargs)
-    active = {m["id"] for m in case["runtime"]["metadata"]["feature_track_report"]["active_mechanisms"]}
+    active = _active_mechanisms(case)
     assert mid in active
 
 

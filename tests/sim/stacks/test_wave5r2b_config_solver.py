@@ -30,7 +30,7 @@ from mindie_agent.sim.ir.bindings import (
     canonical_sha256,
 )
 from mindie_agent.sim.ir.total_values import JsonNull, Slot
-from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.case import ScopedTpOverride
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
@@ -434,12 +434,12 @@ def test_batch_geometry_canonical_wire_and_caller_padding() -> None:
 def test_force_eplb_eager_public_gate(eager: dict[str, bool | str], comm: str) -> None:
     options = dict(tp=4, dp=1, ep=4, layers=1, enable_force_eplb=True, moe_comm_mode=comm, **eager)
     a3_case = compose_case("qwen3-30b-a3b", _A3, options=options)
-    assert declared_field(a3_case.runtime.metadata, "force_eplb_mode").value == "dp_ep"
-    assert declared_field(a3_case.runtime.metadata, "force_eplb_transport").value == comm
+    assert a3_case.runtime.sharding_overrides.force_eplb_mode == "dp_ep"
+    assert a3_case.runtime.sharding_overrides.force_eplb_transport == comm
     assert a3_case.runtime.routing["policy"] == "balanced"
     case = compose_case("qwen3-30b-a3b", _A5, options=options)
     kernels = case.runtime.kernels
-    assert declared_field(case.runtime.metadata, "force_eplb_mode").value == "mc2_tp"
+    assert case.runtime.sharding_overrides.force_eplb_mode == "mc2_tp"
     assert case.runtime.routing["policy"] == "balanced"
     if comm in {"allgather", "alltoall"}:
         assert kernels["force_eplb_source"]["kind"] == f"ascend_{comm}_force_eplb"
@@ -459,7 +459,11 @@ def test_qwen4_exp_steady_selectors(hardware: str, method: str, speculator: str,
     case = compose_case("qwen3.8-flash-next", hardware, options={
         "tp": 4, "ep": 4, "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2, "spec_method": method,
     })
-    decision = declared_field(case.runtime.metadata, "qwen4_exp_length_sync").value
+    options = VllmAscendStackAdapter().resolve_options(
+        case.model, case.machine, case.runtime.parallel, track="shipping", role="colocated",
+        field_origins={}, requested_options=case.runtime.spine_contract.value.requested_options_dict(),
+    )
+    decision = dict(dict(options.effective_mechanisms)["qwen4_exp_length_sync"])
     assert decision == {
         "applies": True, "speculator_class": speculator, "can_skip_cpu_length_sync": skip,
         "init_sync_required": skip, "steady_branch": branch, "sparse_kv_offload_rejected_reason": "",
@@ -498,11 +502,12 @@ def test_adapter_consumes_the_sealed_additional_config() -> None:
             },
         },
     )
-    assert declared_field(options.effective_mechanisms, "lmhead_tensor_parallel_size").value == 4
-    assert dict(declared_field(options.effective_mechanisms, "scoped_tp_config").value) == {
+    effective = dict(options.effective_mechanisms)
+    assert effective["lmhead_tensor_parallel_size"] == 4
+    assert dict(effective["scoped_tp_config"]) == {
         "lmhead_tp": 4, "embedding_tp": 1, "oproj_tp": 1, "mlp_tp": 1,
     }
-    assert declared_field(options.effective_mechanisms, "enable_shared_expert_dp").value is False
+    assert effective["enable_shared_expert_dp"] is False
     with pytest.raises(ValueError, match="ascend_config_capability_gap:2a:cann_ops_transformer"):
         adapter.resolve_options(
             case.model, case.machine, case.runtime.parallel, track="shipping", role="colocated", field_origins={},
@@ -544,7 +549,7 @@ def test_adapter_enforces_a5_megamoe_quantization(quantization: str, fused_mc2: 
             "config_package_evidence": {_CANN: True},
         },
     )
-    assert declared_field(options.effective_mechanisms, "enable_fused_mc2").value == fused_mc2
+    assert dict(options.effective_mechanisms)["enable_fused_mc2"] == fused_mc2
 
 
 def test_composition_projects_scoped_tp_and_dynamic_moe_policy() -> None:
@@ -552,11 +557,11 @@ def test_composition_projects_scoped_tp_and_dynamic_moe_policy() -> None:
         "tp": 1, "dp": 4, "ep": 4, "layers": 1,
         "scoped_tp_config": {"lmhead_tp": 4},
     })
-    assert declared_field(case.runtime.metadata, "scoped_tp_config").value == {
-        "lmhead_tp": 4, "embedding_tp": 1, "oproj_tp": 1, "mlp_tp": 1,
-    }
-    assert declared_field(case.runtime.metadata, "moe_dynamic_comm_enabled").value is True
-    assert declared_field(case.runtime.metadata, "moe_dynamic_default_max_seqs").value == 512
+    assert case.runtime.sharding_overrides.scoped_tp_config == Slot.of(
+        ScopedTpOverride(o_proj_tp_size=1, mlp_tp_size=1, lmhead_tp_size=4, embed_tp_size=1),
+    )
+    assert case.runtime.sharding_overrides.moe_dynamic_comm_enabled == Slot.of(True)
+    assert case.runtime.sharding_overrides.moe_dynamic_default_max_seqs == 512
 
 
 def test_composition_marks_dense_stack_sequence_parallel() -> None:
@@ -570,7 +575,11 @@ def test_mtp_spec3_has_four_physical_tp_head_gathers() -> None:
         "tp": 4, "ep": 4, "layers": 4, "prompt_tokens": 16, "output_tokens": 32,
         "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2, "spec_method": "mtp",
     })
-    assert declared_field(case.runtime.metadata, "mtp_lm_head_allgather_passes").value == 4
+    options = VllmAscendStackAdapter().resolve_options(
+        case.model, case.machine, case.runtime.parallel, track="shipping", role="colocated",
+        field_origins={}, requested_options=case.runtime.spine_contract.value.requested_options_dict(),
+    )
+    assert dict(options.effective_mechanisms)["mtp_lm_head_allgather_passes"] == 4
     spine = CanonicalOriginSpine(case)
     request = StepRequest("decode", scope="model", admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE, requests=(
         RequestView("r0", 4, 16, True, "decode", draft_proposal_tokens=3, next_draft_proposal_tokens=Slot.of(3)),

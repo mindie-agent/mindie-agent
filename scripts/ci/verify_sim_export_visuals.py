@@ -84,7 +84,6 @@ from mindie_agent.sim.export.trace_projection import NS_PER_US, TracePidAllocato
 from mindie_agent.sim.export.xlsx_exporter import _ZH_SHEETS, export_bilingual_workbooks
 from mindie_agent.sim.export.xlsx_summary import SHEET_SUMMARY
 from mindie_agent.sim.hub import evaluator, spine
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.origin_receipt import NonKernelRecord, NonKernelRecordLedger
 from mindie_agent.sim.ir.pipeline_schedule import (
     KernelDesignCard,
@@ -100,7 +99,7 @@ from mindie_agent.sim.reporting import prepare_trace
 from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS, plan_artifact_set
 from mindie_agent.sim.schema.json_codec import json_payload
 from mindie_agent.sim.schema.overrides import Override
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 
 NS = {"s": NS_MAIN, "c": NS_CHART, "a": NS_DRAWING_MAIN, "xdr": NS_DRAWING_XDR, "rel": NS_REL_PKG}
 POSITIVE_LABELS = ("Vector", "Cube", "Prefill", "Decode", "MFU", "MBU", "HBM", "TPOT", "TTFT", "ACLGraph")
@@ -153,15 +152,15 @@ def build_fixture(*, admission_mode: SimulationAdmissionMode) -> ExportBundle:
     case = api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1, "admission_mode": mode})
     bundle = api.evaluate_origin(
         case, request=StepRequest("decode", tokens=1, context=2048, admission_mode=mode),
-        replay=ReplayOptions(include_submission=True),
+        apply_target_envelope=True, target_synthesis=False,
     ).bundle
     kpis = require_step_kpis(bundle)
-    span, floor = kpis.step_span_ns, kpis.step_l_star_ns
-    # Supply sealed receipts for features absent from this compact origin run.
-    ladder = FiveLevelLadderMetrics(
-        floor, floor, span, span, span, span, 0, 0, 0, span - floor, 0.0,
-        floor, "current_op", floor, floor, span, span, 0,
-    )
+    span = kpis.step_span_ns
+    model = bundle.modeling_report.value
+    require(model.t_sim_ns == span and model.origin_receipt_sha256 == bundle.origin_receipt_sha256,
+            "The origin and its modeling report must be recorded together")
+    require(model.bounds.gaps.total_ns + model.bounds.l_hw_global_ns == span,
+            "Modeling gaps must account for the full distance to the hardware bound")
     points = (
         SlaRampPoint(1, span, scalar_present(0.6), scalar_present(0.65), 1300, 800_000_000, True, True, "hbm"),
         SlaRampPoint(2, 1_500_000, scalar_present(1.4), scalar_present(1.5), 1500, 850_000_000, False, True, "hbm"),
@@ -187,7 +186,7 @@ def build_fixture(*, admission_mode: SimulationAdmissionMode) -> ExportBundle:
         host_submit_ns=issue_ns - launch_delay_ns, descriptor_issue_ns=issue_ns,
     )
     return replace(
-        bundle, stack_label="Neutral Stack", five_level_ladder=Slot.of(ladder), sla_ramp=Slot.of(ramp),
+        bundle, stack_label="Neutral Stack", sla_ramp=Slot.of(ramp),
         operators=tuple(timed_op if row is op else row for row in bundle.operators),
         variable_length_tax=Slot.of(VariableLengthTaxReceipt("unavailable", "No matched variable-length workload")),
         framework_capability_gaps=(CapabilityGap("gate", "STACK_ADAPTER_UNSHIPPED", "framework_target",
@@ -256,7 +255,8 @@ def verify_stripped_kpi(bundle: ExportBundle, output: Path, role: str) -> None:
 
 def verify_brief_boundary(bundle: ExportBundle, size: int, tier: str | None) -> None:
     # Use a mandatory UTF-8 field so compaction cannot delete the boundary payload.
-    minimal = replace(bundle, recommended_checkpoint=EMPTY_SLOT, dual_track_bounds=EMPTY_SLOT, comparison_decision=EMPTY_SLOT)
+    minimal = replace(bundle, recommended_checkpoint=EMPTY_SLOT, dual_track_bounds=EMPTY_SLOT,
+                      modeling_report=EMPTY_SLOT, comparison_decision=EMPTY_SLOT)
     overhead = len(encode_agent_brief(build_agent_brief_v2(minimal, run_id="x"))) - 1
     count, remainder = divmod(size - overhead, len("测".encode()))
     run_id = "测" * count + "x" * remainder

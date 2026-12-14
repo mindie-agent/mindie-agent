@@ -22,6 +22,7 @@ import shutil
 import stat
 import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -333,6 +334,7 @@ def test_p1_6_canonical_wheel_carries_requires_dist_and_build_digest(tmp_path: P
     assert len(whl_sha) == 64
     with zipfile.ZipFile(whl_path, "r") as zf:
         names = set(zf.namelist())
+        assert all(entry.date_time == zipfile.ZipInfo().date_time for entry in zf.infolist())
         assert "mindie_agent/workflows/model_advisor.py" in names
         assert "mindie_agent/sim/__main__.py" in names
         assert "mindie_agent/profiler/__main__.py" in names
@@ -354,6 +356,34 @@ def test_p1_6_canonical_wheel_carries_requires_dist_and_build_digest(tmp_path: P
             assert int(size) == len(contents)
         stored_digest = zf.read("mindie_agent-0.2.0.dist-info/MINDIE_BUILD_DIGEST").decode("utf-8").strip()
         assert stored_digest == digest
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX staging shell")
+@pytest.mark.parametrize("has_venv", [True, False])
+def test_concurrent_cold_installs_share_one_complete_environment(tmp_path: Path, has_venv: bool) -> None:
+    repo = _make_unified_source_tree(tmp_path / "repo")
+    digest = ex._compute_local_package_tree_digest("mindie-agent", source_root=repo)
+    wheel, sha = ex.build_pure_python_wheel(
+        "mindie-agent", "0.2.0", repo / "mindie_agent", tmp_path / "out", build_digest=digest,
+    )
+    directory = tmp_path / "worker environments" / digest[:16]
+    script, python, site = ex._build_remote_venv_install_cmd(
+        base_python=sys.executable, remote_venv_dir=str(directory), staged_wheels=((str(wheel), sha),),
+        stage_digest=digest, has_venv=has_venv,
+    )
+
+    def install(_: int) -> str:
+        result = run_owned(ProcessSpec(argv=("/bin/sh", "-c", script), deadline=Deadline.from_timeout(45.0)))
+        assert result.exit_code == 0, result.stderr
+        return result.stdout.decode()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outputs = list(pool.map(install, range(2)))
+    assert all(out.strip().endswith(site or python) for out in outputs)
+    stamp = (Path(site) if site else directory) / ".mindie-build-digest"
+    assert stamp.read_text().strip() == digest
+    assert sum("Successfully installed" in out for out in outputs) == 1
+    assert list(directory.glob("**/mindie_agent/workflows/model_advisor.py"))
 
 
 @pytest.mark.tier1

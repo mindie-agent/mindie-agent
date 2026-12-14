@@ -28,45 +28,38 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkabl
 
 from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
 from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS, profiles
-from mindie_agent.sim.catalog.ops import (
-    precision_abi_for_gemm,
-    vector_op,
-)
+from mindie_agent.sim.catalog.ops import precision_abi_for_gemm, weight_block_slot
 from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, PackedProjectionSlice
 from mindie_agent.sim.ir.op_domain_contracts import (
     IntSpan,
     TensorGeometry,
     TensorLayoutDeclaration,
 )
+from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
 from mindie_agent.sim.ir.total_values import JsonObject, Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    _ssa_role,
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.tensors import affine_index, affine_result
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json_pairs
+from mindie_agent.sim.schema.json_codec import freeze_json_pairs
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.operators import TensorPrecisionABI
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.lowering import Builder
-    from mindie_agent.sim.prediction.tensors import TensorLowering
+    from mindie_agent.sim.prediction.lowering import Builder, BuilderCoordinates
+    from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.stack import RuntimeQuantPlan
-
-    class _OpsBuilder(Protocol):
-        ops: list[OpSpec]
-
-    class _AffineViewBuilder(_OpsBuilder, Protocol):
-        def work(
-            self, name: str, deps: Iterable[str], shape: tuple[int, ...], /, *,
-            family: str = ..., dtype: str | None = ..., ports: OpPortContract = ...,
-        ) -> str: ...
 
 _ProjectionRole = tuple[str, str, int, str]
 _TaggedProjectionRole = tuple[str, str, int, str, bool]
@@ -101,90 +94,87 @@ def _resolve_projection_arch(runtime: Software | None, machine: Hardware | None)
             if preset == "a3":
                 return "A3"
     if runtime is not None:
-        for key in ("arch_family", "device_arch"):
-            family = str(declared_field(runtime.metadata, key).value_or("") or "").strip().upper()
-            if family in _ASCEND_ARCH_FAMILIES:
-                return family
+        family = runtime.stack_context.target_arch.strip().upper()
+        if family in _ASCEND_ARCH_FAMILIES:
+            return family
     return ""
 
 
-def packed_slice_realization(
-    b: _OpsBuilder,
-    producer: str,
-    roles: Collection[str],
-    *,
-    required_dtype: DTypeCode | Literal[""] = "",
-    accepts_strided: bool = False,
-    materialize_as_strided: bool = False,
+def _packed_slice_realization_logical(
+    node: LogicalOpNode, roles: Collection[str], *,
+    required_dtype: DTypeCode | Literal[""] = "", accepts_strided: bool = False, materialize_as_strided: bool = False,
 ) -> tuple[TensorLayout, DTypeCode, AffinePortRealization] | None:
-    """Build a typed ``AffinePortRealization`` for adjacent packed projection columns."""
-    op = next((item for item in reversed(b.ops) if item.op_id == producer), None)
-    if op is None:
-        return None
-    columns = tuple(item.columns for item in op.ports.packed_projection_slices if item.port.value in roles)
+    """Build a typed ``AffinePortRealization`` for adjacent packed projection columns on SSA."""
+    columns = tuple(item.columns for item in node.ports.packed_projection_slices if item.port.value in roles)
     if not columns:
         return None
-    start = columns[0].start
-    offset = start
+    start = offset = columns[0].start
     for span in columns:
         if span.start != offset:
             raise ValueError("packed_projection_slice_requires_adjacent_source_roles")
         offset = span.stop
-    width = offset - start
-    rows, total_width = op.local_shape[:2]
-    outputs = produced_values(op)
+    rows, total_width = node_primary_shape(node)[:2]
+    outputs = produced_values_logical(node)
     if not outputs:
         return None
-    port_name = str(outputs[0]["output"])
     source_dtype = parse_dtype_code(str(outputs[0]["dtype"]))
-    layout = TensorLayout.contiguous((rows, total_width)).narrow(1, start, width)
+    layout = TensorLayout.contiguous((rows, total_width)).narrow(1, start, offset - start)
     realization = AffinePortRealization(
-        port_name,
-        Slot.of(affine_index(layout, source_dtype.value)),
-        required_dtype=required_dtype,
-        accepts_strided=accepts_strided,
-        materialize_as_strided=materialize_as_strided,
+        str(outputs[0]["output"]), Slot.of(affine_index(layout, source_dtype.value)),
+        required_dtype=required_dtype, accepts_strided=accepts_strided, materialize_as_strided=materialize_as_strided,
     )
     return layout, source_dtype, realization
 
 
-def dense_affine_result(
-    op: OpSpec,
-    shape: tuple[int, ...],
-    target_dtype: DTypeCode,
-    realization: AffinePortRealization,
-) -> OpSpec:
-    """Wrap a view op with an affine realization and dense output geometry."""
+def packed_slice_realization_logical(
+    nodes: Sequence[LogicalOpNode], producer: str, roles: Collection[str], *,
+    required_dtype: DTypeCode | Literal[""] = "", accepts_strided: bool = False, materialize_as_strided: bool = False,
+) -> tuple[TensorLayout, DTypeCode, AffinePortRealization] | None:
+    """Build a typed ``AffinePortRealization`` for adjacent packed projection columns on pure SSA nodes."""
+    node = next((item for item in reversed(nodes) if item.op_id == producer), None)
+    return None if node is None else _packed_slice_realization_logical(
+        node, roles, required_dtype=required_dtype,
+        accepts_strided=accepts_strided, materialize_as_strided=materialize_as_strided,
+    )
+
+
+def _dense_affine_result_logical(
+    node: LogicalOpNode, shape: tuple[int, ...], target_dtype: DTypeCode, realization: AffinePortRealization,
+) -> LogicalOpNode:
     dense = TensorLayout.contiguous(shape)
     out = TensorGeometry(
         PortName("output"), dtype=Slot.of(target_dtype), shape=Slot.of(shape),
-        layout=Slot.of(TensorLayoutDeclaration(
-            shape=Slot.of(shape), strides=dense.strides, storage_shape=Slot.of(shape),
-        )),
+        layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(shape), strides=dense.strides, storage_shape=Slot.of(shape))),
     )
-    return affine_result(
-        op.with_ports(replace(op.ports, tensor_outputs=(out,), materialization=Slot.of("view"))),
-        realization,
-    )
+    return affine_result(replace(node, ports=replace(node.ports, tensor_outputs=(out,), materialization=Slot.of("view"))), realization)
 
 
-def emit_affine_view(
-    b: _AffineViewBuilder,
-    name: str,
-    producer: str,
-    layout: TensorLayout,
-    source_dtype: DTypeCode,
+def emit_affine_view_logical(
+    nodes: list[LogicalOpNode], *, prefix: str, common: BuilderCoordinates,
+    name: str, producer: str, layout: TensorLayout, source_dtype: DTypeCode,
     realization: AffinePortRealization,
 ) -> str:
-    """Publish one zero-kernel unary affine view that contracts to 0 kernels when dense."""
+    """Publish one zero-kernel unary affine view directly onto ``nodes`` (pure SSA)."""
     target_dtype = realization.required_dtype if isinstance(realization.required_dtype, DTypeCode) else source_dtype
-    view_id = b.work(name, (producer,), layout.shape, family="view", dtype=target_dtype.value)
-    b.ops[-1] = dense_affine_result(b.ops[-1], layout.shape, target_dtype, realization)
-    return view_id
+    op_id = f"{prefix}.{name}"
+    nbytes = round(layout.elements * dtype_bytes(target_dtype.value))
+    base = LogicalOpNode(
+        op_id=op_id, semantic_kind="view", layer_idx=common["layer"],
+        role=_ssa_role(common["phase"]), logical_inputs=(),
+        logical_outputs=(TensorSpec("output", layout.shape, target_dtype, nbytes),),
+        data_deps=(producer,), control_deps=(), quant_role="view",
+        execution=replace(EMPTY_OP_EXECUTION_CONTRACT, lowering=replace(
+            EMPTY_OP_EXECUTION_CONTRACT.lowering, implementation=Slot.of(name),
+        )),
+        stage=common["stage"], requests=common["requests"],
+    )
+    nodes.append(_dense_affine_result_logical(base, layout.shape, target_dtype, realization))
+    return op_id
 
 
-def kda_nonmixed_affine_realizations(
+def kda_nonmixed_affine_realizations_logical(
     b: Builder,
+    nodes: list[LogicalOpNode],
     *,
     plan: LayerPlan,
     qkv: Sequence[str],
@@ -198,43 +188,53 @@ def kda_nonmixed_affine_realizations(
     recover: bool,
     beta_ops: int,
 ) -> tuple[tuple[str, ...], str, str]:
-    """Attach source-grounded affine realizations on non-mixed KDA packed slices."""
+    """Attach source-grounded affine realizations on non-mixed KDA packed slices (pure SSA)."""
     conv_deps = tuple({producer: None for producer in qkv})
     if len(conv_deps) == 1 and (
-        qkv_slice := packed_slice_realization(b, conv_deps[0], ("q", "k", "v"), accepts_strided=False)
+        qkv_slice := packed_slice_realization_logical(nodes, conv_deps[0], ("q", "k", "v"), accepts_strided=False)
     ) is not None:
-        conv_deps = (emit_affine_view(b, "kda_qkv_slice", conv_deps[0], *qkv_slice),)
+        conv_deps = (emit_affine_view_logical(
+            nodes, prefix=b.prefix, common=b.common, name="kda_qkv_slice", producer=conv_deps[0],
+            layout=qkv_slice[0], source_dtype=qkv_slice[1], realization=qkv_slice[2],
+        ),)
     if analytical_prefill or (decode and not use_beta_sigmoid):
-        beta_slice = packed_slice_realization(
-            b, beta, ("b",), required_dtype=DTypeCode.FP32, accepts_strided=False,
+        beta_slice = packed_slice_realization_logical(
+            nodes, beta, ("b",), required_dtype=DTypeCode.FP32, accepts_strided=False,
         )
         if beta_slice is not None:
             beta_realization: tuple[AffinePortRealization, ...] = (beta_slice[2],)
         else:
-            beta_op = next((item for item in reversed(b.ops) if item.op_id == beta), None)
-            beta_out = produced_values(beta_op) if beta_op is not None else ()
+            beta_node = next((item for item in reversed(nodes) if item.op_id == beta), None)
+            beta_out = produced_values_logical(beta_node) if beta_node is not None else ()
             beta_realization = (
                 (AffinePortRealization(str(beta_out[0]["output"]), required_dtype=DTypeCode.FP32, accepts_strided=False),)
                 if beta_out else ()
             )
         fp32_bytes = tokens * heads * dtype_bytes("fp32")
-        beta = b.add(vector_op(
-            op_id=b.prefix + ".linear_beta_sigmoid", deps=(beta,), elements=tokens * heads,
-            ops_per_element=beta_ops, recipe="linear_beta_sigmoid", family="sigmoid", dtype="fp32",
-            shape=Slot.of((tokens, heads)),
+        sig_node = b.vector_logical(
+            "linear_beta_sigmoid", (beta,), tokens * heads, beta_ops,
+            family="sigmoid", dtype="fp32", shape=Slot.of((tokens, heads)),
             read_bytes_override=Slot.of(fp32_bytes), write_bytes_override=Slot.of(fp32_bytes),
-            ports=OpPortContract(affine_realizations=beta_realization), **b.common,
-        ))
+            ports=OpPortContract(affine_realizations=beta_realization),
+        )
+        nodes.append(sig_node)
+        beta = sig_node.op_id
     elif decode and use_beta_sigmoid and not recover and (
-        beta_slice := packed_slice_realization(b, beta, ("b",), accepts_strided=False)
+        beta_slice := packed_slice_realization_logical(nodes, beta, ("b",), accepts_strided=False)
     ) is not None:
-        beta = emit_affine_view(b, "kda_beta_slice", beta, *beta_slice)
+        beta = emit_affine_view_logical(
+            nodes, prefix=b.prefix, common=b.common, name="kda_beta_slice", producer=beta,
+            layout=beta_slice[0], source_dtype=beta_slice[1], realization=beta_slice[2],
+        )
     if plan.gate_rank == 0 and (
-        gate_slice := packed_slice_realization(
-            b, gate, ("g",), accepts_strided=False, materialize_as_strided=True,
+        gate_slice := packed_slice_realization_logical(
+            nodes, gate, ("g",), accepts_strided=False, materialize_as_strided=True,
         )
     ) is not None:
-        gate = emit_affine_view(b, "kda_output_gate_slice", gate, *gate_slice)
+        gate = emit_affine_view_logical(
+            nodes, prefix=b.prefix, common=b.common, name="kda_output_gate_slice", producer=gate,
+            layout=gate_slice[0], source_dtype=gate_slice[1], realization=gate_slice[2],
+        )
     return conv_deps, gate, beta
 
 
@@ -271,24 +271,17 @@ def _representation(quant: QuantSpec, category: str) -> tuple[str | int | float 
     )
 
 
-def _attach_precision_abi(b: Builder, op_id: str, category: str) -> str:
-    if not b.ops or b.ops[-1].op_id != op_id:
-        return op_id
-    op = b.ops[-1]
-    abi = (
-        op.precision_abi.value if op.precision_abi.present else
-        precision_abi_for(b.quant, category, prequant=b.model.activation_dtype)
-    )
-    quant = op.quant
-    if (op.precision_abi.present and op.precision_abi.value is abi
-            and quant.linear_method.value_or("none") == abi.linear_method
-            and quant.precision_abi_signature.value_or("") == abi.abi_signature):
-        return op_id
-    b.ops[-1] = replace(op, precision_abi=Slot.of(abi)).with_quant(replace(
-        quant, linear_method=Slot.of(abi.linear_method),
-        precision_abi_signature=Slot.of(abi.abi_signature),
+def _attach_quant_signature_logical(node: LogicalOpNode, abi: TensorPrecisionABI) -> LogicalOpNode:
+    """Attach canonical linear method, precision ABI signature, and weight block onto SSA ``node.quant``."""
+    wb = node.quant.weight_block if node.quant.weight_block.present else weight_block_slot(abi)
+    if (node.quant.linear_method.value_or("none") == abi.linear_method
+            and node.quant.precision_abi_signature.value_or("") == abi.abi_signature
+            and node.quant.weight_block == wb):
+        return node
+    return replace(node, quant=replace(
+        node.quant, linear_method=Slot.of(abi.linear_method), precision_abi_signature=Slot.of(abi.abi_signature),
+        weight_block=wb,
     ))
-    return op_id
 
 
 def _spec(item: _ProjectionRole | _TaggedProjectionRole) -> _TaggedProjectionRole:
@@ -318,13 +311,24 @@ def _compatible_groups(
     return [tuple(buckets[key]) for key in order]
 
 
-def _packed_matrix(
-    b: Builder,
-    name: str,
-    deps: str,
-    tokens: int,
-    hidden: int,
-    group: Sequence[_TaggedProjectionRole],
+def _emit_matrix_node_logical(
+    b: Builder, nodes: list[LogicalOpNode], name: str, deps: str,
+    tokens: int, width: int, hidden: int, category: str, *,
+    slices: tuple[PackedProjectionSlice, ...] = (),
+) -> str:
+    node = b.matrix_logical(name, (deps,), tokens, width, hidden, category=category)
+    if slices:
+        node = replace(node, ports=replace(node.ports, packed_projection_slices=slices))
+    if not node.quant.precision_abi_signature.present:
+        abi = precision_abi_for(b.quant, category, prequant=b.model.activation_dtype)
+        node = _attach_quant_signature_logical(node, abi)
+    nodes.append(node)
+    return node.op_id
+
+
+def _packed_matrix_logical(
+    b: Builder, nodes: list[LogicalOpNode], name: str, deps: str,
+    tokens: int, hidden: int, group: Sequence[_TaggedProjectionRole],
 ) -> str:
     width = sum(spec[2] for spec in group)
     offset = 0
@@ -332,14 +336,14 @@ def _packed_matrix(
     for role, _, size, _, _ in group:
         typed_slices.append(PackedProjectionSlice(PortName(role), IntSpan(0, tokens), IntSpan(offset, offset + size)))
         offset += size
-    op_id = b.matrix(name, (deps,), tokens, width, hidden, category=group[0][3])
-    op = b.ops[-1]
-    b.ops[-1] = op.with_ports(replace(op.ports, packed_projection_slices=tuple(typed_slices)))
-    return _attach_precision_abi(b, op_id, group[0][3])
+    return _emit_matrix_node_logical(
+        b, nodes, name, deps, tokens, width, hidden, group[0][3], slices=tuple(typed_slices),
+    )
 
 
-def input_projections(
+def input_projections_logical(
     b: Builder,
+    nodes: list[LogicalOpNode],
     *,
     name: str,
     deps: str,
@@ -348,38 +352,26 @@ def input_projections(
     roles: Iterable[_ProjectionRole | _TaggedProjectionRole],
     packed: bool,
 ) -> dict[str, str]:
-    """Return role->producer; ``roles`` are (role, recipe, width, category).
-
-    A split is a strided view of the common output. Consumers retain their own
-    payload reads; no copy is inferred simply because the row stride grows.
-    When the declared operand representations differ, the roles are grouped by
-    identical representation and every multi-role group shares one matrix.
-    """
+    """Emit pure SSA role->producer projections directly onto ``nodes``."""
     specs = tuple(_spec(item) for item in roles)
     if not packed:
         return {
-            spec[0]: _attach_precision_abi(
-                b,
-                b.matrix(spec[1], (deps,), tokens, spec[2], hidden, category=spec[3]),
-                spec[3],
-            )
+            spec[0]: _emit_matrix_node_logical(b, nodes, spec[1], deps, tokens, spec[2], hidden, spec[3])
             for spec in specs
         }
     groups = _compatible_groups(b.quant, specs)
     if len(groups) == 1:
-        producer = _packed_matrix(b, name, deps, tokens, hidden, groups[0])
+        producer = _packed_matrix_logical(b, nodes, name, deps, tokens, hidden, groups[0])
         return {spec[0]: producer for spec in specs}
-    producers = {}
+    producers: dict[str, str] = {}
     for group in groups:
         if len(group) == 1:
             spec = group[0]
-            op_id = b.matrix(
-                spec[1], (deps,), tokens, spec[2], hidden, category=spec[3])
-            producers[spec[0]] = _attach_precision_abi(b, op_id, spec[3])
+            producers[spec[0]] = _emit_matrix_node_logical(b, nodes, spec[1], deps, tokens, spec[2], hidden, spec[3])
             continue
-        producer = _packed_matrix(
-            b, name + "." + "".join(spec[0] for spec in group),
-            deps, tokens, hidden, group)
+        producer = _packed_matrix_logical(
+            b, nodes, name + "." + "".join(spec[0] for spec in group), deps, tokens, hidden, group,
+        )
         producers.update({spec[0]: producer for spec in group})
     return producers
 
@@ -415,8 +407,9 @@ def _replicated_categories(model: IdentityKey[ModelSpec], plan: IdentityKey[Laye
         if term.shard == _REPLICATED_SHARD)
 
 
-def kda_projections(
+def kda_projections_logical(
     b: Builder,
+    nodes: list[LogicalOpNode],
     *,
     plan: LayerPlan,
     tokens: int,
@@ -429,14 +422,7 @@ def kda_projections(
     runtime: Software | None = None,
     machine: Hardware | None = None,
 ) -> tuple[list[str], str, str, str]:
-    """Return ``(qkv_producers, output_gate, raw_beta, decay)`` for KDA.
-
-    Beta activation belongs to the selected recurrent caller, not this linear
-    projection boundary. Decay is per state head/key channel, independent of
-    value width; a low-rank output gate is per value channel.  The low-rank
-    ``f_a``/``g_a`` factors are replicated on every owner rank, so their packed
-    slices keep the declared width while Q/K/V/B split output features.
-    """
+    """Emit pure SSA KDA input projections directly onto ``nodes``."""
     replicated = replicated_categories(b)
     gate_width = plan.gate_rank or value_width
     gate_role = "g_a" if plan.gate_rank else "g"
@@ -450,31 +436,40 @@ def kda_projections(
          gate_width, "kda." + gate_role),
     )
     tagged = tuple((*role, str(role[3]) in replicated) for role in roles)
-    projected = input_projections(
-        b, name="linear_qkvbfg_a", deps=deps, tokens=tokens, hidden=hidden,
-        roles=tagged, packed=plan.packed_input_projection)
+    projected = input_projections_logical(
+        b, nodes, name="linear_qkvbfg_a", deps=deps, tokens=tokens, hidden=hidden,
+        roles=tagged, packed=plan.packed_input_projection,
+    )
     accepts_strided_matmul = _resolve_projection_arch(runtime, machine) == "A5"
     gate = projected[gate_role]
     if plan.gate_rank:
         gate_dep = gate
-        if (resolved := packed_slice_realization(
-            b, gate_dep, (gate_role,), accepts_strided=accepts_strided_matmul,
+        if (resolved := packed_slice_realization_logical(
+            nodes, gate_dep, (gate_role,), accepts_strided=accepts_strided_matmul,
         )) is not None:
-            gate_dep = emit_affine_view(b, "kda_gate_a_slice", gate_dep, *resolved)
-        gate = b.matrix("linear_gate_b", (gate_dep,), tokens, value_width,
-                        plan.gate_rank, category="kda.g_b")
+            gate_dep = emit_affine_view_logical(
+                nodes, prefix=b.prefix, common=b.common, name="kda_gate_a_slice", producer=gate_dep,
+                layout=resolved[0], source_dtype=resolved[1], realization=resolved[2],
+            )
+        gate_node = b.matrix_logical("linear_gate_b", (gate_dep,), tokens, value_width, plan.gate_rank, category="kda.g_b")
+        nodes.append(gate_node)
+        gate = gate_node.op_id
     decay_dep = projected["f_a"]
-    if (resolved := packed_slice_realization(
-        b, decay_dep, ("f_a",), accepts_strided=accepts_strided_matmul,
+    if (resolved := packed_slice_realization_logical(
+        nodes, decay_dep, ("f_a",), accepts_strided=accepts_strided_matmul,
     )) is not None:
-        decay_dep = emit_affine_view(b, "kda_decay_a_slice", decay_dep, *resolved)
-    decay = b.matrix("linear_decay_b", (decay_dep,), tokens,
-                     heads * dk, dk, category="kda.f_b")
-    return [projected[key] for key in ("q", "k", "v")], gate, projected["b"], decay
+        decay_dep = emit_affine_view_logical(
+            nodes, prefix=b.prefix, common=b.common, name="kda_decay_a_slice", producer=decay_dep,
+            layout=resolved[0], source_dtype=resolved[1], realization=resolved[2],
+        )
+    decay_node = b.matrix_logical("linear_decay_b", (decay_dep,), tokens, heads * dk, dk, category="kda.f_b")
+    nodes.append(decay_node)
+    return [projected[key] for key in ("q", "k", "v")], gate, projected["b"], decay_node.op_id
 
 
-def mla_input_projections(
+def mla_input_projections_logical(
     b: Builder,
+    nodes: list[LogicalOpNode],
     *,
     plan: LayerPlan,
     tokens: int,
@@ -483,11 +478,13 @@ def mla_input_projections(
     deps: str,
     packed: bool = True,
 ) -> dict[str, str]:
-    return input_projections(
-        b, name="qkv_a", deps=deps, tokens=tokens, hidden=hidden,
+    """Emit pure SSA MLA input projections directly onto ``nodes``."""
+    return input_projections_logical(
+        b, nodes, name="qkv_a", deps=deps, tokens=tokens, hidden=hidden,
         roles=(("q_a", "q_a", plan.q_lora_rank, "mla.q_a"),
                ("kv_a", "kv_a", kv_width, "mla.kv_a")),
-        packed=packed and plan.packed_input_projection)
+        packed=packed and plan.packed_input_projection,
+    )
 
 
 GDN_PROJECTION_ROLES = (
@@ -555,9 +552,10 @@ def bind_gdn_projection_quant(model: ModelSpec, quant_plan: RuntimeQuantPlan) ->
     )))
 
 
-def gdn_input_projections(
+def gdn_input_projections_logical(
     b: Builder,
-    tensors: TensorLowering,
+    nodes: list[LogicalOpNode],
+    tensors: LogicalTensorLowering,
     *,
     deps: str,
     tokens: int,
@@ -566,67 +564,27 @@ def gdn_input_projections(
     value_width: int,
     heads: int,
 ) -> tuple[TensorValue, TensorValue, tuple[TensorValue, TensorValue]]:
-    """Emit GDN QKV+Z and beta+alpha projections under homogeneous ABI packing.
+    """Emit pure SSA GDN QKV+Z and beta+alpha projections directly onto ``nodes``."""
+    explicit_keys = {str(key) for key, _ in b.quant.category_overrides} | set(b.quant.exclusions)
 
-    When QKV and Z (or beta and alpha) share identical effective representation,
-    keep the single packed ``linear_qkvz`` / ``linear_beta_alpha`` GEMM and
-    return strided slices.  When explicit role overrides separate precision
-    (e.g. quantized QKV with BF16 Z), split into homogeneous matrices instead
-    of mixing precisions in one GEMM.
-    """
-    explicit_keys = (
-        {str(key) for key, _ in b.quant.category_overrides}
-        | set(b.quant.exclusions)
-    )
-    qkvz_rep = _representation(b.quant, "gdn.qkvz")
+    def _emit_gdn(name: str, width: int, cat: str) -> str:
+        return _emit_matrix_node_logical(b, nodes, name, deps, tokens, width, hidden, cat)
+
     qkv_cat = "gdn.qkv" if "gdn.qkv" in explicit_keys else "gdn.qkvz"
     z_cat = "gdn.z" if "gdn.z" in explicit_keys else "gdn.qkvz"
-    if _representation(b.quant, qkv_cat) == _representation(b.quant, z_cat) == qkvz_rep:
-        qkvz = b.matrix(
-            "linear_qkvz", (deps,), tokens, conv_width + value_width, hidden,
-            category="gdn.qkvz",
-        )
-        _attach_precision_abi(b, qkvz, "gdn.qkvz")
-        proj = tensors.result(qkvz, (tokens, conv_width + value_width))
-        conv_view = proj.narrow(1, 0, conv_width)
-        z_view = proj.narrow(1, conv_width, value_width)
+    if _representation(b.quant, qkv_cat) == _representation(b.quant, z_cat) == _representation(b.quant, "gdn.qkvz"):
+        proj = tensors.result(_emit_gdn("linear_qkvz", conv_width + value_width, "gdn.qkvz"), (tokens, conv_width + value_width))
+        conv_view, z_view = proj.narrow(1, 0, conv_width), proj.narrow(1, conv_width, value_width)
     else:
-        qkv = b.matrix(
-            "linear_qkv", (deps,), tokens, conv_width, hidden,
-            category=qkv_cat,
-        )
-        _attach_precision_abi(b, qkv, qkv_cat)
-        z = b.matrix(
-            "linear_z", (deps,), tokens, value_width, hidden,
-            category=z_cat,
-        )
-        _attach_precision_abi(b, z, z_cat)
-        conv_view = tensors.result(qkv, (tokens, conv_width))
-        z_view = tensors.result(z, (tokens, value_width))
+        conv_view = tensors.result(_emit_gdn("linear_qkv", conv_width, qkv_cat), (tokens, conv_width))
+        z_view = tensors.result(_emit_gdn("linear_z", value_width, z_cat), (tokens, value_width))
 
-    ba_rep = _representation(b.quant, "gdn.beta_alpha")
     beta_cat = "gdn.b" if "gdn.b" in explicit_keys else "gdn.beta_alpha"
     alpha_cat = "gdn.a" if "gdn.a" in explicit_keys else "gdn.beta_alpha"
-    if _representation(b.quant, beta_cat) == _representation(b.quant, alpha_cat) == ba_rep:
-        gates = b.matrix(
-            "linear_beta_alpha", (deps,), tokens, 2 * heads, hidden,
-            category="gdn.beta_alpha",
-        )
-        _attach_precision_abi(b, gates, "gdn.beta_alpha")
-        gate_proj = tensors.result(gates, (tokens, 2 * heads))
-        beta_view = gate_proj.narrow(1, 0, heads)
-        alpha_view = gate_proj.narrow(1, heads, heads)
+    if _representation(b.quant, beta_cat) == _representation(b.quant, alpha_cat) == _representation(b.quant, "gdn.beta_alpha"):
+        gate_proj = tensors.result(_emit_gdn("linear_beta_alpha", 2 * heads, "gdn.beta_alpha"), (tokens, 2 * heads))
+        beta_view, alpha_view = gate_proj.narrow(1, 0, heads), gate_proj.narrow(1, heads, heads)
     else:
-        beta_op = b.matrix(
-            "linear_beta", (deps,), tokens, heads, hidden,
-            category=beta_cat,
-        )
-        _attach_precision_abi(b, beta_op, beta_cat)
-        alpha_op = b.matrix(
-            "linear_alpha", (deps,), tokens, heads, hidden,
-            category=alpha_cat,
-        )
-        _attach_precision_abi(b, alpha_op, alpha_cat)
-        beta_view = tensors.result(beta_op, (tokens, heads))
-        alpha_view = tensors.result(alpha_op, (tokens, heads))
+        beta_view = tensors.result(_emit_gdn("linear_beta", heads, beta_cat), (tokens, heads))
+        alpha_view = tensors.result(_emit_gdn("linear_alpha", heads, alpha_cat), (tokens, heads))
     return conv_view, z_view, (beta_view, alpha_view)

@@ -33,13 +33,10 @@ from mindie_agent.contracts.ir.capability import CapabilityGap
 from mindie_agent.contracts.ir.spine import EvaluationReceipt
 from mindie_agent.contracts.ir.types import Phase
 from mindie_agent.sim.ir.cache_abi import CacheStateABI
-from mindie_agent.sim.ir.ceiling_ir import (
-    DualBoundCertificate,
-    FiveLevelLadderMetrics,
-    StepBoundChainWitness,
-)
 from mindie_agent.sim.ir.feature_plan import FeatureExecutionReceipt
 from mindie_agent.sim.ir.linear_sharding import TensorShardingSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.modeling_contracts import DEFAULT_MODELING_TRIALS, ModelingReport
 from mindie_agent.sim.ir.origin_receipt import (
     AccuracyGateVerdict,
     LayerOccurrenceDelta,
@@ -50,6 +47,7 @@ from mindie_agent.sim.ir.origin_receipt import (
     StepCaptureSummary,
     StepStreamSyncEdge,
 )
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.pipeline_schedule import (
     KernelDesignCard,
     KernelMicroarchTelemetry,
@@ -80,7 +78,10 @@ from mindie_agent.sim.schema.defaults import (
 from mindie_agent.sim.schema.export_format import ArtifactDescriptor, ns_to_us_exact
 from mindie_agent.sim.schema.json_wire import WireEncoder
 from mindie_agent.sim.schema.memory import MemoryCalculatorLedger, ResidentMemoryReceipt
-from mindie_agent.sim.schema.operators import KernelBinding, OpSpec, TensorPrecisionABI
+from mindie_agent.sim.schema.operators import (
+    KernelBinding,
+    TensorPrecisionABI,
+)
 from mindie_agent.sim.schema.scenario import (
     CoDesignOpportunity,
     DualTrackBoundSummary,
@@ -125,7 +126,6 @@ MAX_OBSERVATION_JSON_BYTES = 50 * MIB_BYTES
 #: Microseconds per millisecond, nanoseconds per microsecond, microseconds per second.
 US_PER_MS = 1000.0
 NS_PER_US = 1000.0
-NS_PER_US_INT = 1_000
 NS_PER_MS = 1_000_000
 US_PER_SECOND = 1_000_000.0
 #: Positive denominator floors.
@@ -135,15 +135,13 @@ MIN_DENOM_EPS = 1e-9
 DEFAULT_GAP_RADAR_TOP_K = 20
 DEFAULT_TOP_OPTIMIZE_KERNELS = 6
 # Cover capture, both L2 strategies, and the L3–L5 compositions with room for graph rewrites.
-DEFAULT_EXPORT_TARGET_TRIALS = 8
+DEFAULT_EXPORT_TARGET_TRIALS = DEFAULT_MODELING_TRIALS
 #: Absolute tolerance floor (us) and relative APE threshold (%) for reconciliation.
 RECONCILE_ABS_FLOOR_US = 2.0
 RECONCILE_APE_THRESHOLD_PCT = 10.0
 #: Quantile constants for measured APE summary statistics.
 P50_QUANTILE = 0.5
 P90_QUANTILE = 0.9
-#: Minimum semantic token length for automated kernel_details.csv matching.
-MIN_MATCH_TOKEN_LEN = 2
 #: Default batching, model-length, and scenario prompt/output parameters.
 DEFAULT_MIN_BATCHED_TOKENS = 768
 DEFAULT_MODEL_LEN_HEADROOM = 1024
@@ -175,8 +173,6 @@ LAUNCH_BOUND_SHORT_US = 6.0
 LAUNCH_BOUND_WORK_SHARE = 0.25
 #: Maximum displayed layer indices in a compact archetype label before ellipsis.
 MAX_EXPLICIT_LAYER_LABELS = 4
-#: Graph digest hex truncation length.
-GRAPH_DIGEST_HEX_LEN = 16
 #: Tensor shape rank constants for contract formatting.
 GEMM_SHAPE_RANK = 3
 MATRIX_2D_RANK = 2
@@ -248,18 +244,9 @@ KERNEL_STATUS_NEW_OP = "[New Kernel Required]"
 KERNEL_STATUS_EXTEND_ABI = "[Kernel ABI Extension Required]"
 KERNEL_STATUS_EXTEND_TILING = "[Tiling Extension Required]"
 KERNEL_STATUS_NEW_OR_EXTEND = "[New Kernel or Extension Required]"
-#: Normalized mapping from core ``structure.py`` ``readiness`` tokens.
-STRUCTURE_READINESS_MAP: dict[str, tuple[str, bool]] = {
-    "existing": (KERNEL_STATUS_EXISTING, False),
-    "framework_enable": (KERNEL_STATUS_FRAMEWORK, False),
-    "new_kernel_required": (KERNEL_STATUS_NEW_OP, True),
-    "extend_tiling": (KERNEL_STATUS_EXTEND_TILING, True),
-    "new_or_extend": (KERNEL_STATUS_NEW_OR_EXTEND, True),
-}
 
 #: Pending kernel categories rendered in Sheet 4 (``Pending_Kernel_Details``).
 PENDING_KIND_TO_OPTIMIZE = "[现成算子深度调优]"
-PENDING_KIND_AT_FLOOR = "[已近物理下界 / 无需改动]"
 
 #: Canonical domain-standard Ascend submodule labels (zero "Other").
 SUB_EMBED_TAIL = "Embedding / Logits / Spec Verify"
@@ -335,15 +322,6 @@ MACRO_L1_HIERARCHY: tuple[tuple[str, tuple[str, ...]], ...] = (
         MACRO_MOD_VERIFY_HEAD,
     )),
 )
-
-#: Display ordering of Sheet 1 Block 3 L2 macro-modules (optional modules appended if present).
-MACRO_MODULE_CORE_ORDER: tuple[str, ...] = (
-    MACRO_MOD_KDA_GDN, MACRO_MOD_MLA_PROLOG, MACRO_MOD_DSA_LI, MACRO_MOD_LATENT_ATTN,
-    MACRO_MOD_GATED_O_PROJ, MACRO_MOD_MOE_ROUTER, MACRO_MOD_MOE_ROUTED,
-    MACRO_MOD_MOE_SHARED, MACRO_MOD_DENSE_FFN, MACRO_MOD_RESIDUAL_NORM,
-    MACRO_MOD_COLLECTIVES, MACRO_MOD_DRAFT_LAYERS, MACRO_MOD_VERIFY_HEAD,
-)
-MACRO_MODULE_OPTIONAL_ORDER: tuple[str, ...] = (MACRO_MOD_ENGRAM, MACRO_MOD_VISION)
 
 #: Quantization rule tokens for live Excel Sheet 3 formulas.
 QUANT_RULE_FOLLOW_PRESET = "FollowPreset"
@@ -697,7 +675,7 @@ class OperatorExportRow:
     layer_label: str
     submodule: str
     family: str
-    recipe: str
+    recipe: str  # TEMP_B4_BRIDGE: legacy display label; prefer implementation
     implementation: str
     stream: str
     stream_index: int
@@ -762,7 +740,6 @@ class OperatorExportRow:
     l_star_ns: int = 0
     kernel_binding: Slot[KernelBinding] = EMPTY_SLOT
     precision_abi: Slot[TensorPrecisionABI] = EMPTY_SLOT
-    op_spec: Slot[OpSpec] = field(default=EMPTY_SLOT, repr=False)
     h2d_bytes: float = 0.0
     d2h_bytes: float = 0.0
     host_node_id: int = 0
@@ -808,6 +785,8 @@ class OperatorExportRow:
     start_ns: int = 0
     end_ns: int = 0
     host_bubble_ns: int = 0
+    logical_op: Slot[LogicalOpNode] = field(default=EMPTY_SLOT, repr=False)
+    physical_kernel: Slot[PhysicalKernelOp] = field(default=EMPTY_SLOT, repr=False)
 
     def wire_fields(self, encode: WireEncoder) -> JsonObject:
         return {
@@ -818,7 +797,7 @@ class OperatorExportRow:
             "layer_label": encode(self.layer_label),
             "submodule": encode(self.submodule),
             "family": encode(self.family),
-            "recipe": encode(self.recipe),
+            "recipe": encode(self.recipe),  # TEMP_B4_BRIDGE: legacy wire label
             "implementation": encode(self.implementation),
             "stream": encode(self.stream),
             "stream_index": encode(self.stream_index),
@@ -883,7 +862,6 @@ class OperatorExportRow:
             "l_star_ns": encode(self.l_star_ns),
             "kernel_binding": encode(self.kernel_binding),
             "precision_abi": encode(self.precision_abi),
-            "op_spec": encode(self.op_spec),
             "h2d_bytes": encode(self.h2d_bytes),
             "d2h_bytes": encode(self.d2h_bytes),
             "host_node_id": encode(self.host_node_id),
@@ -1673,6 +1651,7 @@ class ExportBundle:
     gap_radar: tuple[GapRadarRow, ...]
     memory_ledger: MemoryCalculatorLedger
     reconciliation: Slot[ReconciliationSummary] = EMPTY_SLOT
+    modeling_report: Slot[ModelingReport] = EMPTY_SLOT
     archetypes: tuple[LayerArchetypeSpec, ...] = ()
     full_trace_schedule: tuple[TraceScheduleEntry, ...] = ()
     total_target_layers: int = 0
@@ -1733,9 +1712,6 @@ class ExportBundle:
     workload_binding_sha256: str = ""
     representative_detail_ref: Slot[RepresentativeDetailRef] = EMPTY_SLOT
     kpi_receipt: Slot[StepKpiReceipt] = EMPTY_SLOT
-    five_level_ladder: Slot[FiveLevelLadderMetrics] = EMPTY_SLOT
-    dual_bound_certificate: Slot[DualBoundCertificate] = EMPTY_SLOT
-    step_bound_chain_witness: Slot[StepBoundChainWitness] = EMPTY_SLOT
     sla_ramp: Slot[SlaRampSeries] = EMPTY_SLOT
     workload_distribution: Slot[WorkloadDistributionSpec] = EMPTY_SLOT
     variable_length_tax: Slot[VariableLengthTaxReceipt] = EMPTY_SLOT
@@ -1762,7 +1738,6 @@ class ExportBundle:
     sharding_summary: tuple[TensorShardingSpec, ...] = ()
     cache_abi_summary: tuple[CacheStateABI, ...] = ()
     feature_receipt: Slot[FeatureExecutionReceipt] = EMPTY_SLOT
-    tiered_optimization_ladder: Slot[JsonObject] = EMPTY_SLOT
     subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
@@ -1860,9 +1835,6 @@ class ExportBundle:
             "workload_binding_sha256": encode(self.workload_binding_sha256),
             "representative_detail_ref": encode(self.representative_detail_ref),
             "kpi_receipt": encode(self.kpi_receipt),
-            "five_level_ladder": encode(self.five_level_ladder),
-            "dual_bound_certificate": encode(self.dual_bound_certificate),
-            "step_bound_chain_witness": encode(self.step_bound_chain_witness),
             "sla_ramp": encode(self.sla_ramp),
             "workload_distribution": encode(self.workload_distribution),
             "variable_length_tax": encode(self.variable_length_tax),
@@ -1889,7 +1861,6 @@ class ExportBundle:
             "sharding_summary": encode(self.sharding_summary),
             "cache_abi_summary": encode(self.cache_abi_summary),
             "feature_receipt": encode(self.feature_receipt),
-            "tiered_optimization_ladder": encode(self.tiered_optimization_ladder),
         }
         if self.subgraph_conservation.present:
             audit = self.subgraph_conservation.value

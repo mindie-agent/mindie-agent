@@ -25,17 +25,18 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypeAlias, TypedDict, Ty
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.memo_scope import ScopedMemo, memoized_operation
 from mindie_agent.sim.coverage import _ModelCoverage
-from mindie_agent.sim.ir.total_values import JsonObject
-from mindie_agent.sim.prediction.body_defaults import BodySelection, TargetGraphSet
+from mindie_agent.sim.ir.total_values import JsonObject, Slot
+from mindie_agent.sim.prediction.body_defaults import BodySelection, LogicalTargetGraphSet
+from mindie_agent.sim.prediction.fusion_regions import node_capture
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case, reject_diagnostic_case
+from mindie_agent.sim.schema.case import Case, Software, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import normalize_json_object, project_json
 from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.step import Phase, StepRequest
 
 from .execution import admit_prediction, require_admission_mode
 from .frontend.body_spec import (
-    _GRAPH_CACHE_LIMIT,
     describe_included_components,
     physical_global_ranks,
 )
@@ -52,6 +53,7 @@ _HC_COMBINE_OPS_PER_ELEMENT = 4
 _RESIDUAL_SOFTMAX_OPS_PER_ELEMENT = 5
 _FP32_BYTES = 4
 FINAL_LAYER = -1
+_GRAPH_CACHE_LIMIT = 2
 _BODY_PHASES: tuple[Phase, ...] = ("prefill", "decode", "denoise_step")
 
 if TYPE_CHECKING:
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
     from .execution.decode_probe import _ProbeValue
     from .execution.dispatch import _Lower
     from .frontend.driver import Frontend
-    from .operator_analysis import ModelGraphSet
+    from .operator_analysis import LogicalModelGraphSet
     from .program.binding import Recipe
     from .program.primitives import PrimitiveStore
 
@@ -146,7 +148,7 @@ class _GraphGeometry:
     padded_idle: bool
 
 
-_GRAPH_CACHE: ScopedMemo[tuple[str, _GraphGeometry], tuple[Case, TargetGraphSet | ModelGraphSet]] = ScopedMemo()
+_GRAPH_CACHE: ScopedMemo[tuple[str, _GraphGeometry], tuple[Case, LogicalTargetGraphSet | LogicalModelGraphSet]] = ScopedMemo()
 
 
 def _declaration_key(case: _CaseInput, geometry: _GraphGeometry) -> tuple[str, _GraphGeometry]:
@@ -161,7 +163,7 @@ def _declaration_key(case: _CaseInput, geometry: _GraphGeometry) -> tuple[str, _
 def _declared_graphs(
     case: _CaseInput, *, phase: str, tokens: int, context: int, sequences: _SequenceCounts,
     scope: str, apply_body_defaults: bool, padded_idle: bool,
-) -> tuple[Case, TargetGraphSet | ModelGraphSet]:
+) -> tuple[Case, LogicalTargetGraphSet | LogicalModelGraphSet]:
     graph_cache = _GRAPH_CACHE.table()
     key = _declaration_key(case, _GraphGeometry(
         phase, tokens, context, tuple(sequences) if isinstance(sequences, list) else sequences,
@@ -170,8 +172,8 @@ def _declared_graphs(
     if (cached := graph_cache.get(key)) is not None:
         return cached
     parsed = parse_case(case)
-    from mindie_agent.sim.prediction.operator_analysis import target_graphs
-    graphs = target_graphs(
+    from mindie_agent.sim.prediction.operator_analysis import target_graphs_logical
+    graphs = target_graphs_logical(
         parsed, phase=phase, tokens=tokens, context=context,
         sequences=sequences, scope=scope,
         apply_body_defaults=apply_body_defaults, padded_idle=padded_idle)
@@ -209,7 +211,7 @@ def body_forward(
             replay.mode.value_or("aclgraph_full" if replay.graph_replay_scope.value_or("none") == "full"
                                  else "aclgraph_piecewise")
             for ops in graphs.values() for op in ops
-            if (replay := op.capture_replay).graph_captured.value_or(replay.graph_replay_scope.value_or("none") == "full")
+            if (replay := node_capture(op)).graph_captured.value_or(replay.graph_replay_scope.value_or("none") == "full")
         )
         admit_prediction(parsed, step, mode=admission_mode, table=primitive_table,
                          resource_fusion=resource_fusion, captures=captures)
@@ -353,15 +355,17 @@ def pd_body_forward(raw: Mapping[str, ReportValue], **options: Unpack[_BodyOptio
 def _pd_body_prediction_case(
     case: Mapping[str, ReportValue], *, resource_fusion: bool,
 ) -> Mapping[str, ReportValue]:
-    from mindie_agent.sim.compose.bindings import _declaration_record
-
     pools: dict[str, ReportValue] = {}
     for name, value in _input_record(case["pools"], "pools").items():
         pool = _input_record(value, name)
         runtime = _input_record(pool.get("runtime", case.get("runtime", {})), f"{name}.runtime")
-        declarations = _declaration_record(runtime.get("metadata"), "runtime_metadata_invalid")
-        declarations.update(deployment_role=f"pd_{name}", resource_fusion=resource_fusion)
-        pools[name] = {**pool, "runtime": {**runtime, "metadata": declarations}}
+        software = Software.from_mapping(normalize_json_object(project_json(runtime)))
+        updated_sw = replace(
+            software,
+            stack_context=replace(software.stack_context, deployment_role=f"pd_{name}"),
+            execution_overrides=replace(software.execution_overrides, resource_fusion=Slot.of(resource_fusion)),
+        )
+        pools[name] = {**pool, "runtime": updated_sw.to_dict()}
     return {**case, "pools": pools}
 
 
@@ -370,9 +374,13 @@ def _body_prediction_case(case: _CaseInput, *, resource_fusion: bool) -> _CaseIn
         return case
     parsed = parse_case(case)
     runtime = parsed.runtime
-    declarations = {key: value for key, value in runtime.metadata}
-    declarations["resource_fusion"] = False
-    return replace(parsed, runtime=replace(runtime, metadata=tuple(declarations.items())))
+    return replace(
+        parsed,
+        runtime=replace(
+            runtime,
+            execution_overrides=replace(runtime.execution_overrides, resource_fusion=Slot.of(False)),
+        ),
+    )
 
 
 @memoized_operation

@@ -19,10 +19,13 @@ from math import prod
 from types import MappingProxyType
 from typing import Literal, TypeAlias
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+
 from .bindings import (
     BitAffineIndexMap as BitAffineIndexMap,
 )
 from .bindings import (
+    CanonicalBytesEncoder,
     CanonicalValueEncoder,
     DTypeCode,
     ModelingError,
@@ -59,7 +62,9 @@ from .bindings import (
 from .bindings import (
     ValidatedDomainId as ValidatedDomainId,
 )
+from .domain_types import SymbolName
 from .leaf_linkage import StorageFormat
+from .leaf_specs import TRITON_QK_NORM_ROPE_CACHE_ABI
 from .logical_graph import (
     LogicalModelGraph,
     LogicalNodeKey,
@@ -67,7 +72,13 @@ from .logical_graph import (
     call_exit_id,
 )
 from .logical_graph import StateObligationPlane as StateObligationPlane
-from .op_enums import ExecutionPhase
+from .op_enums import (
+    CacheStoreKind,
+    ExecutionPhase,
+    parse_barrier_role,
+    parse_cache_store_kind,
+    parse_state_obligation_plane,
+)
 from .op_semantics import RecurrentSemantics
 from .subgraph_conservation import SubgraphDemandLedger
 from .total_values import EMPTY_SLOT, JsonObject, Slot
@@ -146,6 +157,12 @@ class SourceObligationEntry:
             "raw_tag": encode(self.raw_tag),
             "version_transition": encode(self.version_transition),
         }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.scope), wire(self.layer_idx), wire(self.expert_idx), wire(self.role),
+            wire(self.suffix), wire(self.kind), wire(self.raw_tag), wire(self.version_transition),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,48 +433,89 @@ _STATE_ROOT_PLANE_BY_KIND: MappingProxyType[str, StateObligationPlane] = Mapping
     "offload_tier_write": "offload_tier",
 })
 
-DSA_INDEX_CARRY = "dsa_index_carry"
+DSA_INDEX_CARRY: CacheStoreKind = "dsa_index_carry"
+_CACHE_STORE_PLANES: MappingProxyType[CacheStoreKind, tuple[StateObligationPlane, ...]] = MappingProxyType({
+    "gqa_kv": ("kv_k", "kv_v"),
+    "gqa_key": ("kv_k",),
+    "gqa_value": ("kv_v",),
+    "keypool_dual": ("dsa_index", "conv"),
+    "qsa_index_dual": ("dsa_index", "conv"),
+    "region_summary_dual": ("dsa_index", "conv"),
+})
+_KV_PORT_PLANES: MappingProxyType[str, StateObligationPlane] = MappingProxyType({"key": "kv_k", "value": "kv_v"})
+_COMPRESSOR_NATIVE_KIND = SymbolName(cann_symbols.Compressor)
+_POOL_KERNEL_NAME = SymbolName("_pool_kernel")
+_KEYPOOL_WRITE_NATIVE_KIND = SymbolName("_write_keypool_caches_kernel")
+_QSA_STORE_NATIVE_KIND = SymbolName("_store_qsa_rows_kernel")
 
 
 def is_dsa_index_carry(node: LogicalOpNode) -> bool:
     attrs = node.logical_attrs
     return (
         node.semantic_kind == "view"
-        and attrs.source_recipe.value_or("") == DSA_INDEX_CARRY
-        and attrs.cache_kind.text_or("") == "index_store"
+        and attrs.cache_store_kind.present
+        and parse_cache_store_kind(attrs.cache_store_kind.value) == DSA_INDEX_CARRY
+        and attrs.cache_kind == Slot.of("index_store")
         and attrs.abi.present and attrs.abi.value.valid_store_rows == Slot.of(0)
     )
 
 
 def logical_state_planes(node: LogicalOpNode) -> tuple[StateObligationPlane, ...]:
     """Recognize state effects by their typed frontend declaration."""
+    attrs = node.logical_attrs
+    if attrs.state_obligation_planes:
+        return tuple(parse_state_obligation_plane(plane) for plane in attrs.state_obligation_planes)
+    if (node.semantic_kind == "rotary"
+            and attrs.native_kind == Slot.of(SymbolName(TRITON_QK_NORM_ROPE_CACHE_ABI))):
+        return ("kv_k", "kv_v", "dsa_index")
     if plane := _STATE_ROOT_PLANE_BY_KIND.get(node.semantic_kind):
         return (plane,)
-    source_recipe = node.logical_attrs.source_recipe.value_or("")
-    cache = node.logical_attrs.cache_kind.text_or("")
-    if node.semantic_kind == "barrier" and source_recipe == "kv_cache_ready":
+    cache = attrs.cache_kind.text_or("")
+    if node.semantic_kind == "barrier" and attrs.barrier_role.present:
+        return ("kv_k", "kv_v") if parse_barrier_role(attrs.barrier_role.value) == "kv_cache_ready" else ()
+    if attrs.cache_store_kind.present:
+        store_kind = parse_cache_store_kind(attrs.cache_store_kind.value)
+        if store_kind == DSA_INDEX_CARRY:
+            return ("dsa_index",) if is_dsa_index_carry(node) else ()
+        if store_kind in {"gqa_kv", "gqa_key", "gqa_value"}:
+            return _CACHE_STORE_PLANES[store_kind] if node.semantic_kind == "cache_store" and cache in {"", "gqa"} else ()
+        if store_kind == "keypool_dual":
+            return _CACHE_STORE_PLANES[store_kind] if node.semantic_kind == "cache_store" else ()
+        if store_kind == "qsa_index_dual":
+            return _CACHE_STORE_PLANES[store_kind] if node.semantic_kind == "kv_cache_write" else ()
+        if store_kind == "region_summary_dual":
+            return _CACHE_STORE_PLANES[store_kind] if node.semantic_kind == "indexer_quant_cache" else ()
+    if node.semantic_kind == "cache_store" and cache in {"", "gqa"} and node.ports.kv_ports:
+        kv_planes = tuple({
+            plane: True for port in node.ports.kv_ports if (plane := _KV_PORT_PLANES.get(port.port.value))
+        })
+        if kv_planes:
+            return kv_planes
+    if node.semantic_kind == "cache_store" and cache == "gqa" and (
+        attrs.kv_plane_count == Slot.of(2)
+        or (not attrs.kv_plane_count.present
+            and {"kv_k", "kv_v"} <= {_kv_port_plane(spec.name) for spec in node.logical_inputs})
+    ):
         return ("kv_k", "kv_v")
-    if node.semantic_kind == "cache_store" and cache == "gqa":
-        if source_recipe == "kv_store":
-            return ("kv_k", "kv_v")
-        if source_recipe == "cache_key":
-            return ("kv_k",)
-        if source_recipe == "cache_value":
-            return ("kv_v",)
-    if node.semantic_kind == "cache_store" and source_recipe == "cann_keypool_cache_write":
+    if node.semantic_kind == "cache_store" and attrs.native_kind == Slot.of(_KEYPOOL_WRITE_NATIVE_KIND):
         return ("dsa_index", "conv")
-    if node.semantic_kind == "kv_cache_write" and source_recipe == "qsa_index_cache_write":
+    if node.semantic_kind == "kv_cache_write" and attrs.native_kind == Slot.of(_QSA_STORE_NATIVE_KIND):
+        return ("dsa_index", "conv")
+    if (node.semantic_kind == "indexer_quant_cache"
+            and not attrs.native_kind.present
+            and attrs.abi.present and attrs.abi.value.valid_store_rows.present):
         return ("dsa_index", "conv")
     if node.semantic_kind == "cache_store" and cache == "index_pool_tail":
         return ("conv",)
     if cache in {"mla", "latent", "swa"} or node.semantic_kind == "mla_prolog":
         return ("local_window_kv", "kv_latent")
-    if (is_dsa_index_carry(node) or (cache == "index_store" and node.semantic_kind != "view")
-            or node.semantic_kind == "kv_cache_write"):
+    if (cache == "index_store" and node.semantic_kind != "view") or node.semantic_kind == "kv_cache_write":
         return ("dsa_index",)
-    if source_recipe in {"compress_pool", "index_compress_pool", "short_convolution", "ple_conv"} or node.semantic_kind in {
-        "short_convolution", "causal_conv1d_fn", "conv1d",
-    }:
+    if (attrs.native_kind == Slot.of(_COMPRESSOR_NATIVE_KIND)
+            or node.execution.lowering.kernel == Slot.of(_POOL_KERNEL_NAME)
+            or (node.semantic_kind == "elementwise" and attrs.abi.present
+                and attrs.abi.value.kernel_width.present and attrs.abi.value.state_history_slots.present)
+            or node.semantic_kind in {"short_convolution", "causal_conv1d_fn", "conv1d"}):
         return ("conv",)
     if node.semantic_kind in {"kda", "gdn", "recurrent_scan", "linear_attention"}:
         if (node.semantics.present and isinstance(recurrent := node.semantics.value, RecurrentSemantics)

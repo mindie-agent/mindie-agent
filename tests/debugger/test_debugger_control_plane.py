@@ -188,6 +188,10 @@ def test_decode_wave13_cann_codes(code: str, subsystem: str, summary_fragment: s
         "[INFO] HCCL link_ready[1] socket_ok[1]",
         "[INFO] Worker started pid=207008",
         "[INFO] Batch complete processed_tokens=507015",
+        "(Worker_TP0 pid=123) INFO Initializing Mooncake worker",
+        "[INFO] Registered Mooncake KV caches with transfer_engine",
+        "[2/2] c++ kernel.o -shared -L/opt/ascend/op_api/lib -o output.so",
+        "[INFO] HCCL_BUFFSIZE_EP=512",
     ],
 )
 def test_triage_wave13_startup_records_are_context_only(line: str) -> None:
@@ -249,6 +253,10 @@ def test_triage_fault_rule_classes_and_aicore_subunit() -> None:
         "hbm_oom": "2026-11-29 10:00:01.000 [ERROR] EA0000 NPU out of memory during rtMalloc failed",
         "hccl_collective_timeout": "2026-11-29 10:00:01.000 [ERROR] EL0004 HCCL_EXEC_TIMEOUT notify wait timeout",
         "hccl_transport_or_init_error": "2026-11-29 10:00:01.000 [ERROR] EL0003 hccl comm init failed RoCE link down",
+        "hccl_ep_buffer_too_small": "[ASSERT] HCCL_BUFFSIZE_EP is too small",
+        "compiled_kernel_unpack_mismatch": (
+            'File "<string>", line 18, in kernel\nValueError: too many values to unpack (expected 5)'
+        ),
         "aclgraph_capture_or_replay_fault": "2026-11-29 10:00:01.000 [ERROR] aclgraph stream capture error",
         "custom_op_abi_or_kernel_mismatch": "2026-11-29 10:00:01.000 [ERROR] EZ3003 No supported op kernel in ASCEND_CUSTOM_OPP_PATH",
         "multithread_context_conflict": "2026-11-29 10:00:01.000 [ERROR] 107003 stream belongs to another thread",
@@ -269,7 +277,7 @@ def test_triage_fault_rule_classes_and_aicore_subunit() -> None:
     assert set(samples) == set(MODEL_FAULT_CATEGORIES)
 
     for expected_cat, line in samples.items():
-        report = triage_stream([line])
+        report = triage_stream(line.splitlines())
         verify_triage_payload_contract(report)
         assert report.status == "diagnosed"
         assert report.root_cause_category == expected_cat
@@ -280,6 +288,70 @@ def test_triage_fault_rule_classes_and_aicore_subunit() -> None:
     assert decode_aicore_subunit("AICORE fault subunit VEC") == "VEC"
     assert decode_aicore_subunit("AICORE_ERROR err_type=0x10") == "MTE1"
     assert decode_aicore_subunit("aicore_error_code=0x88") == "CUBE/VEC"
+
+
+@pytest.mark.tier0
+def test_triage_dispatch_assertion_precedes_later_runtime_wrapper() -> None:
+    assertion = (
+        "[rank2] [ASSERT] " + ("Tensor, " * 150)
+        + "HCCL_BUFFSIZE_EP is too SMALL, NEEDED_HCCL_BUFFSIZE=1048577 Bytes, actual CCL_BUFFSIZE=507015 Bytes"
+    )
+    report = triage_stream([
+        *([assertion] * 100),
+        "[rank2] ERROR 507035",
+        "2026-01-01 02:03:04 [rank2] EE9999 rtEventQueryStatus failed, reason=vector core exception",
+        "2026-01-01 02:03:05 [rank2] EZ9999 vector core exception",
+    ])
+    verify_triage_payload_contract(report)
+    assert report.root_cause_category == "hccl_ep_buffer_too_small"
+    assert report.root_cause_rank == 2 and report.root_cause_code is None
+    first = report.top_events[0]
+    assert first.line_number == 1 and first.timestamp is None
+    assert "minimum 2 MiB" in first.summary and "actual 507015 bytes" in first.summary
+    assert sum(ev.category == first.category for ev in report.top_events) == 1
+    assert any(ev.category == "aicore_exception" for ev in report.top_events)
+    assert any("HCCL_BUFFSIZE_EP" in action for action in report.next_actions)
+
+
+@pytest.mark.tier0
+def test_optional_module_discovery_does_not_hide_a_required_import_failure() -> None:
+    probe = [
+        "Module media.io was found but failed to import",
+        "Traceback (most recent call last):",
+        '  File "plugins.py", line 20, in _has_module',
+        "    if importlib.util.find_spec(module_name) is not None:",
+    ]
+    missing = "ModuleNotFoundError: No module named 'media'"
+    assert triage_stream([*probe, missing]).status == "no_fault_found"
+    for lines in (
+        [missing],
+        [*probe, missing, missing],
+        [*probe, missing.replace("media", "other")],
+        [*probe[:2], "    import media", missing],
+        [*probe, "Traceback (most recent call last):", missing],
+    ):
+        assert triage_stream(lines).root_cause_category == "unclassified_error"
+
+
+@pytest.mark.tier0
+def test_triage_generated_kernel_requires_adjacent_matching_traceback() -> None:
+    frame = '(Worker pid=55) ERROR File "<string>", line 32, in kernel'
+    error = "(Worker pid=55) ERROR ValueError: not enough values to unpack (expected 9, got 2)"
+    report = triage_stream([frame, error, "(EngineCore_DP1 pid=42) ERROR EngineCore failed to start."])
+    assert report.root_cause_category == "compiled_kernel_unpack_mismatch"
+    for other in (frame.replace("55", "66"), frame.replace("kernel", "read_input"), "unrelated"):
+        result = triage_stream([other, error])
+        assert result.root_cause_category != "compiled_kernel_unpack_mismatch"
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("line, expected", [
+    ("[ERROR] Mooncake connection refused", "mooncake_kv_transfer_fault"),
+    ("transfer_engine metadata failure", "mooncake_kv_transfer_fault"),
+    ("ImportError: /opt/ascend/op_api/lib/a.so: cannot open shared object file", "custom_op_abi_or_kernel_mismatch"),
+])
+def test_triage_real_transport_and_link_failures(line: str, expected: str) -> None:
+    assert triage_stream([line]).root_cause_category == expected
 
 
 @pytest.mark.tier1

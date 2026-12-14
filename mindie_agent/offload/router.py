@@ -33,7 +33,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -72,6 +72,7 @@ from mindie_agent.core.platform import (
     read_local_swap_usage,
 )
 from mindie_agent.core.result import unwrap_mindie_result
+from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.offload.api import (
     DoctorReadinessReport,
     DoctorSeverity,
@@ -1323,6 +1324,21 @@ def _find_explicit_candidate(
     return None
 
 
+def _explicit_destination(
+    target: str, candidates: Sequence[RemoteHostCandidate],
+) -> tuple[RemoteHostCandidate | None, str, str | None]:
+    """Size against the registered machine, preserving the transport's host/container override."""
+    host, _, container = target.strip().partition("/")
+    candidate = _find_explicit_candidate(host, candidates)
+    host_only = False
+    if candidate is None and host.endswith("-host"):
+        candidate = _find_explicit_candidate(host.removesuffix("-host"), candidates)
+        host_only = True
+    if container or host_only or candidate is None:
+        return candidate, target.strip(), container or None
+    return candidate, candidate.host_id, candidate.container_name
+
+
 def _remote_workdir_for(policy: OffloadPolicy, run_id: str | None) -> str | None:
     if policy.command_domain == "sim":
         suffix = (run_id or uuid.uuid4().hex[:8]).strip()
@@ -1743,6 +1759,11 @@ def route_workload(
             reasons=("tier_t3_remote_npu_lease",),
         )
 
+    # Resolve the task before the auto router can consider local execution or other hosts.
+    target = resolve_task_target(policy.target, force_local=policy.force_local)
+    if target is not None and target != policy.target:
+        policy = replace(policy, target=target)
+
     diag_warnings: tuple[str, ...]
     observed = _fresh_probe_map(probe_snapshot, time.time() if now is None else now)
     if machines is None or isinstance(machines, MachinesRegistry):
@@ -1772,7 +1793,7 @@ def route_workload(
                 ),
             )
         if policy.target != "auto":
-            matched = _find_explicit_candidate(policy.target, candidates)
+            matched, target_host, container = _explicit_destination(policy.target, candidates)
             if matched is not None and matched.reachable is False:
                 raise OffloadRoutingError(
                     f"Explicit remote target {matched.host_id!r} is marked unreachable.",
@@ -1780,8 +1801,6 @@ def route_workload(
                     remediation="Verify SSH connectivity, choose another --target <host>, or rerun `mindie host probe`.",
                     exit_code=ExitCode.RUNTIME_ERROR,
                 )
-            target_host = matched.host_id if matched is not None else policy.target.strip()
-            container = matched.container_name if matched is not None else None
         else:
             reachable = [c for c in candidates if c.reachable is not False]
             if not reachable:
@@ -1837,7 +1856,9 @@ def route_workload(
                 exit_code=ExitCode.USAGE_ERROR,
             )
         record = machines.get(target_clean) if isinstance(machines, MachinesRegistry) else None
-        matched = _find_explicit_candidate(record.alias if record is not None else target_clean, candidates)
+        matched, target_host, container = _explicit_destination(
+            record.alias if record is not None else target_clean, candidates,
+        )
         if matched is not None and matched.reachable is False:
             raise OffloadRoutingError(
                 f"Explicit remote target {matched.host_id!r} is marked unreachable.",
@@ -1863,8 +1884,6 @@ def route_workload(
             matched = _apply_probe_result_to_candidate(matched, live)
             if matched.reachable is False:
                 raise _target_capacity_unavailable(target_clean)
-        target_host = matched.host_id
-        container = matched.container_name
         resolved_jobs, ram_clamped = _size_remote_workers(policy, matched.cpu_cores, matched.available_ram_gib)
         if resolved_jobs == 0:
             raise OffloadRoutingError(

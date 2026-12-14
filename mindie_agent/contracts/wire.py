@@ -767,11 +767,11 @@ def _sim_case_from_public(_version: str, row: dict[str, object]) -> SimCase:
     # The SIM_CASE envelope has verified that all five values are objects.
     objects = cast(dict[str, dict[str, object]], row)
     runtime = objects["runtime"]
-    metadata: dict[str, object] = _required(runtime, "metadata", dict)
-    provenance: dict[str, object] = _required(metadata, "profiler_provenance", dict)
+    provenance: dict[str, object] = _required(runtime, "profiler_provenance", dict)
+    provenance_path = "$.runtime.profiler_provenance"
     _required(provenance, "source_kind", str, nonempty=True)
     if provenance.get("no_forward_latency_leakage") is False:
-        raise CodecError("$.runtime.metadata.profiler_provenance", "forward_latency_leakage")
+        raise CodecError(provenance_path, "forward_latency_leakage")
     return SimCase(**{name: _freeze_object(objects[name]) for name in SIM_KEYS})
 
 

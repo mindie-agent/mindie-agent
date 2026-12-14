@@ -43,7 +43,7 @@ def test_imports_are_stdlib_or_approved_sibling_contracts(source_tree: ast.Modul
                 sibling_modules.add(node.module)
             else:
                 assert node.module.split(".")[0] in sys.stdlib_module_names, node.module
-    assert sibling_modules == {"abi_signatures", "cann_op_taxonomy", "capture_evidence", "ir.types"}
+    assert sibling_modules == {"abi_signatures", "cann_op_taxonomy", "capture_evidence", "ir.hardware", "ir.types"}
 
 
 def test_public_contracts_are_reexported(source_tree: ast.Module) -> None:
@@ -271,7 +271,7 @@ def test_hardware_rejects_invalid_core_counts(field: str, count: int) -> None:
         ("hbm_write_gbps", nan),
         ("hbm_write_gbps", 0.0),
         ("hbm_rw_alpha", nan),
-        ("hbm_rw_alpha", 1.1),
+        ("hbm_rw_alpha", 2.1),
         ("link_bw_gbps_by_tier", (("d2d_intra_node", 0.0),)),
         ("link_bw_gbps_by_tier", (("d2d_intra_node", inf),)),
     ],

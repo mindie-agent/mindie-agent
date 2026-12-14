@@ -429,9 +429,9 @@ def _require_c11_compiler() -> Path:
     from mindie_agent.sim.prediction.runtime import accel_build
 
     compiler, _ = accel_build.discover_compiler()
-    if compiler is None:
+    if not compiler.present:
         pytest.skip("Requires a C11 compiler for the cold-cache toolchain check")
-    return compiler
+    return Path(compiler.value)
 
 
 @pytest.mark.tier1

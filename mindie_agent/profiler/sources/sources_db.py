@@ -303,26 +303,38 @@ class DbSource:
             return rows_by_id, read_rows, bad_values
         wanted = sorted({int(item) for item in global_task_ids})
         wanted_ids = set(wanted)
+        # Use the resolver's existing bounded cache. A handful of integer metric names
+        # can repeat across millions of readings. Misses still go through normal validation.
+        resolved_names = self._strings
 
         def consume(cursor: Iterator[tuple[Any, Any, Any]]) -> None:
             nonlocal read_rows, bad_values
             for global_id, name_id, value in cursor:
-                if _as_optional_int(global_id) not in wanted_ids:
+                gid = global_id if type(global_id) is int else _as_optional_int(global_id)
+                if gid is None or gid not in wanted_ids:
                     continue
                 read_rows += 1
                 if read_rows > budget:
                     raise ProfilerQueryError(
-                        f"{Path(self.schema.path).name}: PMU row budget {budget} exceeded for "
-                        f"{len(wanted)} selected globalTaskIds"
+                        f"{Path(self.schema.path).name}: remaining PMU row budget {budget} exceeded for "
+                        f"{len(wanted)} selected globalTaskIds. For timings and shapes on the same window "
+                        "use profiler analyze --skip-db-pmu or profiler advisor --skip-db-pmu. "
+                        "For PMU counters try a shorter --window. "
+                        "--max-rows cannot raise the independent PMU cap."
                     )
-                metric = _text(strings, name_id, unresolved)
+                metric = resolved_names.get(name_id) if type(name_id) is int else None
+                if metric is None:
+                    metric = _text(strings, name_id, unresolved)
                 numeric: float | None = None
                 if value is not None:
                     try:
                         numeric = float(value)
                     except (TypeError, ValueError):
                         bad_values += 1
-                rows_by_id.setdefault(int(global_id), []).append((metric, numeric))
+                rows = rows_by_id.get(gid)
+                if rows is None:
+                    rows = rows_by_id[gid] = []
+                rows.append((metric, numeric))
 
         if self._pmu_cache is not None:
             for global_id in wanted:
@@ -387,10 +399,9 @@ class DbSource:
     ) -> dict[str, Any]:
         per_metric: dict[str, dict[str, Any]] = {}
         for metric, value in rows:
-            entry = per_metric.setdefault(
-                metric,
-                {"rows": 0, "values": 0, "distinct_values": 0, "_values": []},
-            )
+            entry = per_metric.get(metric)
+            if entry is None:
+                entry = per_metric[metric] = {"rows": 0, "values": 0, "distinct_values": 0, "_values": []}
             entry["rows"] += 1
             if value is not None:
                 entry["values"] += 1
@@ -436,14 +447,13 @@ class DbSource:
                 "raw_rows": 0,
             }
             return
-        per_metric: dict[str, int] = {}
-        for metric, _value in rows:
-            per_metric[metric] = per_metric.get(metric, 0) + 1
+        # A replayed graph may reference the same ID many times. Cardinality
+        # already rules out binding its PMU group to an individual occurrence.
         if occurrences is None:
             status = "cardinality_unknown"
         elif occurrences > 1:
             status = "ambiguous_task_occurrence"
-        elif any(count != 1 for count in per_metric.values()):
+        elif len({metric for metric, _ in rows}) != len(rows):
             status = "duplicate_metric_rows"
         elif any(value is None for _metric, value in rows):
             status = "incomplete_metric_value"
@@ -454,6 +464,7 @@ class DbSource:
             meta = self.mapping["pmu_metrics"]
             canonical: dict[str, float] = {}
             for metric, value in rows:
+                assert value is not None  # The incomplete_metric_value branch above excludes missing values.
                 spec = meta.get(metric, {})
                 key = str(spec.get("db_metric", metric))
                 factor = float(spec.get("db_scale", 1.0))
@@ -465,7 +476,7 @@ class DbSource:
                 "task_occurrences_full_capture": occurrences,
                 "status": "bound",
                 "raw_rows": len(rows),
-                "metric_count": len(per_metric),
+                "metric_count": len(rows),
                 "binding": "unique_task_occurrence",
             }
             return
@@ -498,8 +509,11 @@ class DbSource:
                 con = self._connection(scaled)
                 try:
                     deadline = time.perf_counter() + scaled
-                    con.set_progress_handler(
-                        lambda _deadline=deadline: 1 if time.perf_counter() > _deadline else 0, 20_000)
+
+                    def timed_out(_deadline: float = deadline) -> int:
+                        return 1 if time.perf_counter() > _deadline else 0
+
+                    con.set_progress_handler(timed_out, 20_000)
                     self._task_occurrence_counts(con)
                     self._prime_pmu_cache(con, [window], max_rows=max_rows)
                 finally:
@@ -547,7 +561,9 @@ class DbSource:
         *,
         max_rows: int = 1_000_000,
         timeout_s: float = 20.0,
+        include_pmu: bool = True,
     ) -> tuple[list[Event], QueryStats]:
+        """Read tasks with bounded counters, skipping counters only for structure discovery."""
         started = time.perf_counter()
         con = self._connection(timeout_s)
         deadline = started + max(0.1, timeout_s)
@@ -686,7 +702,7 @@ class DbSource:
                             "status": wait_status,
                         },
                         pmu_kind="aicore",
-                        pmu_source="TASK_PMU_INFO",
+                        pmu_source="TASK_PMU_INFO" if include_pmu else None,
                         task_occurrences_full_capture=occurrence_count,
                         locator={
                             "source": self.schema.path,
@@ -703,7 +719,7 @@ class DbSource:
                     events.append(event)
                     if table == compute:
                         compute_events.append(event)
-                        if global_id is not None:
+                        if include_pmu and global_id is not None:
                             pmu_ids.add(global_id)
                     else:
                         event.pmu_status = "not_applicable"

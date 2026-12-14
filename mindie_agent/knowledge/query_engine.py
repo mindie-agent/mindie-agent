@@ -25,9 +25,12 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import Path
@@ -35,6 +38,8 @@ from types import MappingProxyType
 from typing import Any
 
 from mindie_agent.knowledge.api import (
+    MAX_EXPLAIN_TOKEN_BUDGET,
+    MAX_QUERY_TOKEN_BUDGET,
     ApplicabilityResult,
     ApplicabilityState,
     ConditionalAvoidEntry,
@@ -85,17 +90,23 @@ __all__ = (
     "DEFAULT_EXPLAIN_TOKEN_BUDGET",
     "DEFAULT_QUERY_TOKEN_BUDGET",
     "KnowledgeEngine",
+    "SessionDelivery",
     "create_read_engine",
+    "defer_session_delivery",
 )
 
 DEFAULT_QUERY_TOKEN_BUDGET: int = 8_000
-MAX_QUERY_TOKEN_BUDGET: int = 64_000
 DEFAULT_EXPLAIN_TOKEN_BUDGET: int = 16_000
-MAX_EXPLAIN_TOKEN_BUDGET: int = 128_000
 
 _BM25_K1: float = 1.5
 _BM25_B: float = 0.75
 _ASCEND_TOPIC_TERMS = frozenset({"cann", "hccl"})
+_ERROR_CODE = re.compile(
+    r"(?:\berr(?:or)?(?:[ _-]?code)?\b|错误码|返回码|报错)\s*[:：=为]?\s*([0-9]{6})(?![0-9a-z_]|\.\d)",
+    re.IGNORECASE,
+)
+_RUNTIME_CODE = re.compile(r"\b(?:ascend|cann|hccl)\s+([0-9]{6})(?![0-9a-z_]|\.\d)", re.IGNORECASE)
+_FAULT_TERMS = frozenset({"errcode", "error", "exception", "fault", "retcode"})
 _BASELINE_SCORE: float = 0.05
 _MAX_REFERENCE_CARDS: int = 5
 _TOP_HITS_FOR_COMMON_CHAIN: int = 5
@@ -285,6 +296,9 @@ def _build_snapshot_accel(snapshot: FrozenKnowledgeSnapshot) -> _SnapshotQueryAc
         tier_rank.append(_TIER_RANK[unit.tier])
         unit_ids.append(unit.unit_id)
         is_l4.append(unit.tier == "L4")
+        # Keep array indices aligned, but match the active-only inverted index.
+        if unit.status != "active":
+            continue
         for term in unit.header_terms:
             bucket = h_map.get(term)
             if bucket is None:
@@ -341,6 +355,17 @@ def _score_bm25(
     raw_get = raw_scores.get
     header_postings = accel.header_postings
     path_postings = accel.path_postings
+    # Six-digit context lengths, token budgets and decimal fragments also occur in
+    # the index. Accept runtime shorthand only for codes indexed by fault headers.
+    codes = {code for code in _ERROR_CODE.findall(query) if code in inverted and code in q_weights}
+    for code in _RUNTIME_CODE.findall(query):
+        if code in q_weights and any(
+            not _FAULT_TERMS.isdisjoint(snapshot.units[idx].header_terms)
+            for idx in header_postings.get(code, ())
+        ):
+            codes.add(code)
+    literals = {term for term, weight in q_weights.items() if weight == 1.0 and term in inverted}
+    has_topic = any(not word.isdecimal() for word in literals)
     for term, weight in sorted(q_weights.items()):
         postings = inverted.get(term)
         if not postings:
@@ -351,23 +376,33 @@ def _score_bm25(
             raise IndexIntegrityError(f"Missing IDF for indexed term {term!r}") from exc
         headers = set(header_postings.get(term, ()))
         paths = set(path_postings.get(term, ()))
-        numeric_code = len(term) == 6 and term.isdecimal()
+        numeric_code = term in codes or (
+            len(term) == 6 and term.isdecimal() and weight == 1.0 and bool(headers)
+            and (cand_lookup is None or not headers.isdisjoint(cand_lookup))
+        )
+        require_context = numeric_code and term not in codes and has_topic
         identifier = len(term) > 3 and term.isascii() and any(char.isdigit() for char in term) and any(char.isalpha() for char in term)
         specificity = 5.0 if numeric_code else 3.0 if identifier and weight == 1.0 else 1.0
         w_idf = weight * idf * specificity
         for doc_idx, tf in postings:
             if cand_lookup is not None and doc_idx not in cand_lookup:
                 continue
+            match_idf = w_idf
+            if require_context:
+                # Another unit's header cannot establish the relevance of a bare
+                # number. Keep the boost for a local header hit or a full match.
+                unit = snapshot.units[doc_idx]
+                if literals.isdisjoint(unit.header_terms) and not literals <= unit.term_freqs.keys():
+                    match_idf = weight * idf
             field_weight = 1.65 if doc_idx in headers else 1.15 if doc_idx in paths else 1.0
             raw_scores[doc_idx] = (
                 raw_get(doc_idx, 0.0)
-                + w_idf * field_weight * (tf * k1_plus_1) / (tf + doc_norms[doc_idx])
+                + match_idf * field_weight * (tf * k1_plus_1) / (tf + doc_norms[doc_idx])
             )
 
     if not raw_scores:
         return []
 
-    codes = {term for term in q_weights if len(term) == 6 and term.isdecimal() and term in inverted}
     code_docs = {doc_idx for term in codes for doc_idx, _ in inverted[term]}
     topic_terms = _ASCEND_TOPIC_TERMS.intersection(q_weights) if norm_prefix is None else ()
     topic_docs = {
@@ -523,6 +558,10 @@ class _SessionDedupTracker:
     ) -> None:
         if not units and not cards:
             return
+        pending = _DEFERRED.get()
+        if pending is not None:
+            pending.append(SessionDelivery(self, snapshot_digest, tuple(units), tuple(cards)))
+            return
         with self._lock:
             changed = False
             for unit in units:
@@ -545,6 +584,42 @@ class _SessionDedupTracker:
                 changed = True
             if changed:
                 self._cache_digest = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionDelivery:
+    """One snapshot projection awaiting the client's final inline selection."""
+
+    tracker: _SessionDedupTracker
+    snapshot_digest: str
+    units: tuple[UnitBodyView, ...]
+    cards: tuple[NavigationCard, ...]
+
+    def confirm(self, *, bodies: frozenset[str], cards: frozenset[str]) -> None:
+        """Record only fully visible bodies and independently delivered card revisions."""
+        self.tracker.record(
+            self.snapshot_digest,
+            units=tuple(unit for unit in self.units if unit.ref in bodies),
+            cards=tuple(card for card in self.cards if card.ref in cards),
+        )
+
+
+_DEFERRED: ContextVar[list[SessionDelivery] | None] = ContextVar("kb_session_delivery", default=None)
+
+
+@contextmanager
+def defer_session_delivery() -> Iterator[list[SessionDelivery]]:
+    """Defer deduplication until a transport has finished selecting the inline result.
+
+    Direct SDK callers receive their entire response and retain eager deduplication.
+    Concurrent tool calls each have their own pending projection.
+    """
+    pending: list[SessionDelivery] = []
+    token = _DEFERRED.set(pending)
+    try:
+        yield pending
+    finally:
+        _DEFERRED.reset(token)
 
 
 def _resolve_ref_in_snapshot(
@@ -1213,8 +1288,13 @@ class KnowledgeEngine:
             token_budget=budget,
             snapshot_digest=snap.snapshot_digest,
         )
-        if self._session_dedup is not None and (resp.requires or resp.units):
-            self._session_dedup.record(snap.snapshot_digest, (*resp.requires, *resp.units))
+        if self._session_dedup is not None:
+            if resp.requires or resp.units:
+                self._session_dedup.record(snap.snapshot_digest, (*resp.requires, *resp.units))
+            elif _DEFERRED.get() is not None and not resp.budget_met and len(req.refs) == 1:
+                # The transport may deliver whole prerequisites first. They
+                # remain pending until it confirms the actual inline bodies.
+                self._session_dedup.record(snap.snapshot_digest, requires_views)
         return resp
 
 

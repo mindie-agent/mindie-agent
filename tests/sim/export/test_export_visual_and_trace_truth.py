@@ -59,11 +59,16 @@ from mindie_agent.sim.schema.report import (
     TraceScheduleEntry,
 )
 from mindie_agent.sim.schema.step import NS_PER_MS, NS_PER_SECOND
-from test_html_json_brief2_parity import bundle as bundle
+from test_html_json_brief2_parity import build_export_fixture
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
+
+
+@pytest.fixture(name="bundle")
+def _export_fixture() -> ExportBundle:
+    return build_export_fixture()
 
 
 def seal_synthetic_bundle(bundle: ExportBundle) -> OriginExportBundle:

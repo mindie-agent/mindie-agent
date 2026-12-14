@@ -54,7 +54,7 @@ def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> 
                    for (replica, _), *effect in graph.state_effects) == Counter(ledger.state_transitions)
     index_effects = tuple(effect for effect in graph.state_effects if effect[2] == "dsa_index")
     assert {effect[1] for effect in index_effects} == {2, 4, 6}
-    ops = {op.op_id: op for op in invocation.graphs[0]}
+    ops = {op.op_id: op for op in invocation.logical_graphs[0]}
     nodes = {node.op_id: node for _, rank_nodes in graph.nodes_by_rank for node in rank_nodes}
     for (_, owner), native, resident, written, before, after in (
         (key, native, resident, written, before, after)
@@ -64,14 +64,22 @@ def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> 
         op = ops[owner]
         if context == 512:
             assert (resident, written, before) == (16640, 0, 7)
-            assert op.recipe == DSA_INDEX_CARRY and is_zero_kernel_view(op)
-            assert op.execution.lowering.launch_count.value == op.mte3_bytes == 0
-            (backing,) = (source.binding for source in nodes[owner].source_bindings
-                          if source.binding.plane_kind == "dsa_index")
-            assert backing.source_id.value.endswith(f".layer{native}.dsa_index")
-            assert backing.read_version == before
+            if hardware == _A3:
+                write_bytes = sum(a.bytes for a in op.execution.memory.memory_accesses if a.direction == "write")
+                assert op.execution.attention.cache_kind == Slot.of("index_store") and write_bytes > 0
+                assert op.execution.memory.slot_table_bytes.value > 0
+                assert not is_zero_kernel_view(op)
+            else:
+                assert nodes[owner].logical_attrs.cache_store_kind == Slot.of(DSA_INDEX_CARRY)
+                assert is_zero_kernel_view(op)
+                assert op.execution.lowering.launch_count.value == op.logical_outputs[0].logical_bytes == 0
+                (backing,) = (source.binding for source in nodes[owner].source_bindings
+                              if source.binding.plane_kind == "dsa_index")
+                assert backing.source_id.value.endswith(f".layer{native}.dsa_index")
+                assert backing.read_version == before
         else:
-            assert written > 0 and op.mte3_bytes > 0
+            write_bytes = sum(a.bytes for a in op.execution.memory.memory_accesses if a.direction == "write")
+            assert written > 0 and write_bytes > 0
             assert op.execution.memory.slot_table_bytes.value > 0
             assert not is_zero_kernel_view(op)
     if context == 512:
@@ -104,7 +112,7 @@ def test_v4_flash_hash_router_uses_full_vocabulary_table() -> None:
         StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE),
     )
     (router,) = (
-        op for op in invocation.graphs[0]
+        op for op in invocation.logical_graphs[0]
         if op.execution.lowering.native_call.present
         and op.execution.lowering.native_call.value.native_kinds == ("MoeGatingTopKHash",)
     )
@@ -127,7 +135,7 @@ def test_v41_native_declarations_and_engram_batch_grid() -> None:
     invocation = CanonicalOriginSpine(replace(case, runtime=runtime)).resolve_invocation(
         StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE),
     )
-    ops = invocation.graphs[0]
+    ops = invocation.logical_graphs[0]
     calls = [op.execution.lowering.native_call.value for op in ops if op.execution.lowering.native_call.present]
     sparse = [call for call in calls if call.native_kinds == ("SparseFlashMla",)]
     assert len(sparse) == 16
@@ -137,13 +145,13 @@ def test_v41_native_declarations_and_engram_batch_grid() -> None:
     assert len(routers) == 16
     assert all(call.inputs[0].port.value == "x" and call.inputs[0].producer.present for call in routers)
     assert all(call.abi_id == Slot.of(cann_symbols.MoeGatingTopKHash) for call in routers)
-    (request_map,) = [op for op in ops if op.recipe == "engram_request_index"]
-    (hash_grid,) = [op for op in ops if op.family == "engram_query"]
-    tables = [op for op in ops if op.recipe == "engram_hash_table_view"]
-    assert request_map.op_id in hash_grid.deps and request_map.execution.lowering.launch_count.value == 1
-    assert hash_grid.launch_shape == (1, 2) and hash_grid.execution.lowering.launch_count.value == 1
+    (request_map,) = [op for op in ops if op.op_id.endswith(".engram_request_index")]
+    (hash_grid,) = [op for op in ops if op.semantic_kind == "engram_query"]
+    tables = [op for op in ops if op.semantic_kind == "view" and ".engram_query_t" in op.op_id]
+    assert request_map.op_id in hash_grid.data_deps and request_map.execution.lowering.launch_count.value == 1
+    assert hash_grid.logical_outputs[0].shape[:2] == (1, 2) and hash_grid.execution.lowering.launch_count.value == 1
     assert len(tables) == 2
-    assert all(op.deps == (hash_grid.op_id,) and is_zero_kernel_view(op) for op in tables)
+    assert all(op.data_deps == (hash_grid.op_id,) and is_zero_kernel_view(op) for op in tables)
 
 
 def test_engram_request_map_and_hash_bind_separate_physical_launches() -> None:
@@ -156,7 +164,8 @@ def test_engram_request_map_and_hash_bind_separate_physical_launches() -> None:
     assert Counter(
         op.abi_binding.aclnn_symbol
         for _, kernels in plan.kernels_by_rank for op in kernels
-        if op.logical_attrs.source_recipe.value_or("") in {"engram_request_index", "catalog_engram_query"}
+        if op.logical_attrs.native_kind.present
+        and op.logical_attrs.native_kind.value.value in {"_engram_req_index_kernel", "_hash_ids_kernel"}
     ) == Counter({"_engram_req_index_kernel": 1, "_hash_ids_kernel": 1})
 
 

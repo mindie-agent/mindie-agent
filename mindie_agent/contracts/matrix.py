@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import cast
 
+from .abi_registry import symbols as cann_symbols
 from .digest import canonical_sha256
 from .vocabulary import (
     ContractDiagnostic,
@@ -31,6 +32,9 @@ from .vocabulary import (
     native_tensor_contract,
     native_tensor_diagnostic,
 )
+
+# One wire identity shared by the bench producer and its simulator projection.
+UNIT_OFFSET_RMS_NORM_BINDING = ("gemma_rms_norm", cann_symbols.GemmaRmsNorm)
 
 BENCH_PLAN_SCHEMA = "mindie-bench-plan/2"
 SUBGRAPH_PLAN_SCHEMA = "mindie-bench-subgraph-plan/1"

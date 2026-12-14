@@ -12,13 +12,14 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.sim import api
-from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.catalog.ops import _vector_logical
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.workload_distribution import PrefixLineage
 from mindie_agent.sim.prediction.cache_path import CacheGeometry, CacheState
 from mindie_agent.sim.prediction.cache_representation import load, store
 from mindie_agent.sim.prediction.engine import Allocation, Engine, Resource
-from mindie_agent.sim.prediction.lowering import Builder
+from mindie_agent.sim.prediction.lowering import LogicalBuilder
 from mindie_agent.sim.prediction.mechanism import Geometry
 from mindie_agent.sim.prediction.memory_accounting import (
     compute_memory_quant_ledger,
@@ -33,7 +34,7 @@ from mindie_agent.sim.prediction.memory_traffic import (
 from mindie_agent.sim.prediction.prefix_reads import CacheAccess, plan_prefix_reads
 from mindie_agent.sim.prediction.program.invocation import InvocationProgram
 from mindie_agent.sim.prediction.program.stages import KernelProgram, Stage
-from mindie_agent.sim.prediction.projections import _representation, gdn_input_projections
+from mindie_agent.sim.prediction.projections import _representation, gdn_input_projections_logical
 from mindie_agent.sim.prediction.streams import (
     StreamCoreBudget,
     StreamEvent,
@@ -46,7 +47,7 @@ from mindie_agent.sim.prediction.streams import (
     stream_quota_resources,
     validate_program_owners,
 )
-from mindie_agent.sim.prediction.tensors import TensorLowering
+from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
 from mindie_agent.sim.prediction.transactions import QueuedStore
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
@@ -74,7 +75,7 @@ def datapath() -> DatapathCapabilitySpec:
 
 
 def test_cache_store_and_load_share_attached_residency(case: Case) -> None:
-    class CacheBuilder(Builder):
+    class CacheBuilder(LogicalBuilder):
         cache_state: CacheState
 
     builder = CacheBuilder("cache", case.model.layer_plans[0], 0, (), case.model, "decode")
@@ -86,8 +87,8 @@ def test_cache_store_and_load_share_attached_residency(case: Case) -> None:
     read = load(builder, "read", (written,), 1, 8, "gqa_kv", identity="request")
 
     assert (written, read) == ("cache.write", "cache.read")
-    assert builder.ops[-1].deps == (written,)
-    assert builder.ops[-1].hbm_bytes == 0.0
+    assert builder.nodes[-1].data_deps == (written,)
+    assert builder.nodes[-1].execution.lowering.resource_work.value.total_hbm_bytes == 0.0
     assert builder.cache_state.counters["hits"] == 1
 
 
@@ -137,10 +138,14 @@ def test_prefix_reuse_intersects_versioned_pages_with_materialized_spans() -> No
 
 
 def test_homogeneous_gdn_projection_preserves_packed_tensor_views(case: Case) -> None:
-    builder = Builder("gdn", case.model.layer_plans[0], 0, (), case.model, "decode")
+    builder = LogicalBuilder("gdn", case.model.layer_plans[0], 0, (), case.model, "decode")
+    tensors = LogicalTensorLowering(
+        builder.nodes, prefix=builder.prefix, common=builder.common,
+        activation_dtype=case.model.activation_dtype,
+    )
     assert _representation(builder.quant, "gdn.qkv") == _representation(builder.quant, "gdn.z")
-    conv, z, (beta, alpha) = gdn_input_projections(
-        builder, TensorLowering(builder), deps="input", tokens=2, hidden=16,
+    conv, z, (beta, alpha) = gdn_input_projections_logical(
+        builder, builder.nodes, tensors, deps="input", tokens=2, hidden=16,
         conv_width=12, value_width=4, heads=2,
     )
     assert conv.producer == z.producer == "gdn.linear_qkvz"
@@ -150,11 +155,12 @@ def test_homogeneous_gdn_projection_preserves_packed_tensor_views(case: Case) ->
 
 
 def test_stream_edges_require_and_lower_cross_lane_events() -> None:
-    producer = vector_op(
+    producer = _vector_logical(
         op_id="producer", deps=(), requests=(), dtype="bf16", family="elementwise",
-        recipe="producer", elements=4, ops_per_element=1, phase="decode", stage=0, layer=0,
+        shape=(4,), phase="decode", stage=0, layer=0,
+        execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("producer"))),
     )
-    consumer = replace(producer, op_id="consumer", deps=("producer",))
+    consumer = replace(producer, op_id="consumer", data_deps=("producer",))
     lanes = (StreamLane("main"), StreamLane("aux"))
     plan = StreamPlan(0, lanes, (("consumer", "aux"),))
     with pytest.raises(ModelingError, match="stream_cross_dependency_missing_event"):
@@ -162,7 +168,7 @@ def test_stream_edges_require_and_lower_cross_lane_events() -> None:
 
     plan = replace(plan, events=(StreamEvent("ready", "main", "producer", "aux", ("consumer",)),))
     lowered = lower_stream_edges((consumer, producer), plan)
-    assert [(op.op_id, op.stream, op.deps) for op in lowered] == [
+    assert [(node.op_id, node.stream, node.data_deps) for node in lowered] == [
         ("producer", "main", ()), ("consumer", "aux", ("producer",)),
     ]
 
@@ -215,3 +221,27 @@ def test_shared_quota_split_retains_first_service_latency(datapath: DatapathCapa
     done = bound.start(engine, "split", ready)
     engine.advance(until=(done,))
     assert done.time == pytest.approx(7.0)
+
+
+def test_stream_edges_pure_ssa_logical_nodes_and_control_deps() -> None:
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+
+    producer = LogicalOpNode(
+        op_id="producer", semantic_kind="elementwise", layer_idx=0, role="decode",
+        logical_inputs=(), logical_outputs=(), data_deps=(), control_deps=(), quant_role="none", stage=0,
+    )
+    consumer = LogicalOpNode(
+        op_id="consumer", semantic_kind="elementwise", layer_idx=0, role="decode",
+        logical_inputs=(), logical_outputs=(), data_deps=("producer",), control_deps=(), quant_role="none", stage=0,
+    )
+    lanes = (StreamLane("main"), StreamLane("aux"))
+    plan = StreamPlan(0, lanes, (("consumer", "aux"),))
+    with pytest.raises(ModelingError, match="stream_cross_dependency_missing_event"):
+        lower_stream_edges((producer, consumer), plan)
+
+    plan_with_event = replace(plan, events=(StreamEvent("ready", "main", "producer", "aux", ("consumer",)),))
+    lowered = lower_stream_edges((consumer, producer), plan_with_event)
+    assert [(n.op_id, n.stream, n.data_deps, n.control_deps) for n in lowered] == [
+        ("producer", "main", (), ()),
+        ("consumer", "aux", ("producer",), ("producer",)),
+    ]

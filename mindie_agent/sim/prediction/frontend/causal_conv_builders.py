@@ -12,11 +12,12 @@
 
 from dataclasses import replace
 
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonObject, JsonValue, project_json
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import PreparedKernelHint, PreparedKernelLayerEntry
 
 _CALLER_MODELS_KIMI_K3_NVIDIA_KDA_PY = SourceRef('', '', 'vllm/models/kimi_k3/nvidia/kda.py', '')
 
@@ -56,32 +57,8 @@ SOURCE = {
 }
 
 
-def _history_acceptance(raw: JsonValue) -> JsonObject:
-    if raw is None or raw is JsonNull.NULL:
-        return {}
-    value = project_json(raw)
-    if isinstance(value, dict):
-        return value
-    if not isinstance(value, list):
-        raise ModelingError("operator_record_expected:causal_conv_history_acceptance")
-    result: JsonObject = {}
-    for pair in value:
-        if not isinstance(pair, list):
-            raise ModelingError("operator_array_expected:causal_conv_history_acceptance")
-        name, entry = pair
-        if not isinstance(name, str):
-            raise ModelingError("operator_text_expected:causal_conv_history_acceptance")
-        result[name] = entry
-    return result
-
-
 def prepare_model(model: ModelSpec, runtime: Software) -> ModelSpec:
-    prepared: dict[str, JsonObject] = {}
-    history = next((
-        value for key, value in reversed(model.metadata)
-        if key == "causal_conv_history_acceptance"
-    ), JsonNull.NULL)
-    acceptance = _history_acceptance(history)
+    layer_entries: list[PreparedKernelLayerEntry] = []
     for layer in model.layer_plans:
         if layer.attention != "kda":
             continue
@@ -101,24 +78,18 @@ def prepare_model(model: ModelSpec, runtime: Software) -> ModelSpec:
         history_slots = elements // width
         if history_slots < layer.conv_kernel - 1:
             raise ModelingError("causal_conv_update_state_history_below_kernel_width")
-        index = str(layer.index)
-        entry: JsonObject = {
-            "dtype": model.activation_dtype,
-            "prepared_weight_policy": "retain_original_fp32_checkpoint_weight",
-            "state_layout": "slots_history_channels",
-            "state_history_slots": history_slots,
-            "conv_width": width,
-        }
-        if index in acceptance:
-            accepted = acceptance[index]
-            if accepted is JsonNull.NULL:
-                accepted = []
-            if not isinstance(accepted, list):
-                raise ModelingError(f"operator_array_expected:{index}")
-            entry["history_acceptance"] = accepted
-        prepared[index] = entry
-    declarations = {key: project_json(value) for key, value in model.metadata}
-    declarations["causal_conv_update"] = {
-        "implementation": CONV, "layers": project_json(prepared), "source": project_json(SOURCE),
-    }
-    return replace(model, metadata=tuple(sorted(declarations.items())))
+        layer_entries.append(PreparedKernelLayerEntry(
+            layer_index=layer.index,
+            dtype=model.activation_dtype,
+            state_history_slots=history_slots,
+            conv_width=width,
+            state_layout="slots_history_channels",
+            prepared_weight_policy="retain_original_fp32_checkpoint_weight",
+        ))
+    hint = PreparedKernelHint(
+        implementation=CONV,
+        layer_indices=tuple(sorted(entry.layer_index for entry in layer_entries)),
+        layers=tuple(layer_entries),
+    )
+    updated_hints = replace(model.lowering_hints, causal_conv_update=Slot.of(hint))
+    return replace(model, lowering_hints=updated_hints)

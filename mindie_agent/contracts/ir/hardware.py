@@ -9,7 +9,6 @@
 # See the Mulan PSL v2 for more details.
 
 # Preserve the existing enum string representation.
-# ruff: noqa: UP042
 
 from __future__ import annotations
 
@@ -25,6 +24,15 @@ from ._validate import (
     require_pos_int,
 )
 from .types import CollectiveKind, DType, HardwareLinkTier
+
+# Measured turnaround is a service multiplier on the shorter direction.
+# It can exceed one on buses that stall when switching direction.
+MAX_HBM_RW_ALPHA = 2.0
+
+
+def hbm_service_time(read: float, write: float, alpha: float) -> float:
+    """Service time for a mixed transfer in the input time unit."""
+    return max(read, write) + alpha * min(read, write)
 
 
 class ChipArch(str, Enum):
@@ -109,7 +117,9 @@ class MemorySpec:
         require_finite_pos(self.hbm_bandwidth_gbps_per_die, "hbm_bandwidth_gbps_per_die")
         require_finite_pos(self.hbm_read_gbps_per_die, "hbm_read_gbps_per_die")
         require_finite_pos(self.hbm_write_gbps_per_die, "hbm_write_gbps_per_die")
-        require_finite_ratio(self.hbm_rw_alpha, "hbm_rw_alpha")
+        require_finite_nonneg(self.hbm_rw_alpha, "hbm_rw_alpha")
+        if self.hbm_rw_alpha > MAX_HBM_RW_ALPHA:
+            raise ValueError(f"hbm_rw_alpha exceeds {MAX_HBM_RW_ALPHA}")
         require_pos_int(self.l2_capacity_bytes_per_die, "l2_capacity_bytes_per_die")
         require_finite_pos(self.l2_bandwidth_gbps_per_die, "l2_bandwidth_gbps_per_die")
         require_pos_int(self.l2_sector_bytes, "l2_sector_bytes")

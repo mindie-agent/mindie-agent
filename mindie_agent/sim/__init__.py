@@ -150,7 +150,11 @@ __all__ = [
     'register_runtime_stack',
     'load_runtime_stack_manifest',
     'compare_feature_tracks',
-    'optimize_ladder',
+    'compare_modeling',
+    'build_modeling_report',
+    'evaluate_modeling',
+    'MegaKernelFeasibilityProof',
+    'ModelingReport',
 ]
 
 _LAZY_SUBMODULES = ("api", "cohort_accuracy", "structure")
@@ -545,10 +549,26 @@ def _load_export(name: str) -> _Export:
             import mindie_agent.sim.api as loaded_api
 
             export = loaded_api
-        case "optimize_ladder":
-            from .api import optimize_ladder
+        case "compare_modeling":
+            from .api import compare_modeling
 
-            export = optimize_ladder
+            export = compare_modeling
+        case "evaluate_modeling":
+            from .api import evaluate_modeling
+
+            export = evaluate_modeling
+        case "build_modeling_report":
+            from .modeling import build_modeling_report
+
+            export = build_modeling_report
+        case "MegaKernelFeasibilityProof":
+            from .ir.modeling_contracts import MegaKernelFeasibilityProof
+
+            export = MegaKernelFeasibilityProof
+        case "ModelingReport":
+            from .ir.modeling_contracts import ModelingReport
+
+            export = ModelingReport
         case "cohort_accuracy":
             import mindie_agent.sim.cohort_accuracy as loaded_cohort_accuracy
 

@@ -3,7 +3,7 @@
   "device_arch": "A5",
   "sku_id": "ascend950dt_9582",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "9863f6ff4a65cb8626f65e802a79ae436934a5a876b4b6a63eff98ff56a9c4e2",
+  "payload_sha256": "6d50a5595bbb40c8aef181586552ca72a25e9b24fd085424651fc29ccb4bb164",
   "entries": [
     {
       "entry_id": "a5_cann_embedding",
@@ -714,6 +714,23 @@
       "require_no_bias": false,
       "probe_signature_sha256": "d4a96c17daffb96c9f7189f23da79663dbc80c6c9b87cfefe9546516caaf8b74",
       "probe_domain_note": "Standard decode MoE MC2 dispatch (V3 on A5 via op-plugin probe, V2 on A2/A3; compatible with MSO=True); live_silicon_observed=MoeDistributeDispatchV3",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0_2d",
+          "expert_ids:int32:ND:@rows",
+          "scales:fp32:ND:@rows",
+          "expert_scales:fp32:ND:@rows"
+        ],
+        "outputs": [
+          "expand_x::ND:@0",
+          "dynamic_scales:fp32:ND:@rows",
+          "assist_info:int32:ND:@rows",
+          "expert_token_nums:int64:ND:@scalar",
+          "ep_recv_counts:int32:ND:@scalar",
+          "tp_recv_counts:int32:ND:@scalar",
+          "expand_scales:fp32:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -819,6 +836,22 @@
       "require_no_bias": false,
       "probe_signature_sha256": "6de8cd0a7fd101811a49f27927b81d98bd8115f90a74067465368480731fe989",
       "probe_domain_note": "Standard decode MoE MC2 combine (V3 on A5 via op-plugin V6/V4/V3 probe, V2 on A2/A3; 5 required inputs); live_silicon_observed=MoeDistributeCombineV3",
+      "launch_ports": {
+        "inputs": [
+          "expand_x::ND:@0",
+          "expert_ids:int32:ND:@rows",
+          "assist_info:int32:ND:@rows",
+          "ep_send_counts:int32:ND:@scalar",
+          "expert_scales:fp32:ND:@rows",
+          "tp_send_counts:int32:ND:@scalar",
+          "x_active_mask:bool:ND:@rows",
+          "expand_scales:fp32:ND:@rows",
+          "shared_expert_x::ND:@in0"
+        ],
+        "outputs": [
+          "x_out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -3240,6 +3273,340 @@
       "require_no_bias": false,
       "probe_signature_sha256": "3c7d98301c36ac2cbf9ea25356e0b63d2c8516f5439baaf58b63b7266619cccc",
       "probe_domain_note": "Cube FRACTAL_M=16 per-expert alignment; live_silicon_observed=GroupedMatmul",
+      "tuple_core_types": [
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "",
+        "",
+        "",
+        "",
+        "MIX",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "MIX",
+        "MIX",
+        "MIX",
+        "MIX",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "MIX",
+        "",
+        "",
+        "MIX",
+        "MIX"
+      ],
+      "tuple_launch_ports": [
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        }
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -3326,6 +3693,19 @@
       "require_no_bias": false,
       "probe_signature_sha256": "4e882df1ccdab14258a8b716b5bbc30554587bd5fac9d9e3cb249fc9647ff5e5",
       "probe_domain_note": "A2/A3 shipping W8A8 GMM+SwiGLU+Quant V1 (K<65536, even N<=10240); A5 uses V2/WeightNzV2",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "weight::FRACTAL_NZ:@weight",
+          "weight_scale:fp32:ND:@cols",
+          "x_scale:fp32:ND:@scale",
+          "group_list:int64:ND:@groups"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "y_scale::ND:@1"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -3423,6 +3803,19 @@
       "probe_signature_sha256": "b336a58e072178c3a1ae10ddf759c833222a8620bd0caaa607192a26bd45a0df",
       "probe_domain_note": "A2/A3 shipping W4A8 GMM+SwiGLU+Quant V1 (A8W4 requires K<20000, even N<=10240, non-null bias)",
       "require_bias": true,
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "weight::FRACTAL_NZ:@weight",
+          "weight_scale:fp32:ND:@cols",
+          "x_scale:fp32:ND:@scale",
+          "group_list:int64:ND:@groups"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "y_scale::ND:@1"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -3449,6 +3842,10 @@
         [
           "x:int8:ND:per_token_int8::fp32",
           "w:int8:FRACTAL_NZ:per_channel_int8::fp32"
+        ],
+        [
+          "x:fp4_e2m1:ND:mx_fp4:32:fp8_e8m0",
+          "w:fp4_e2m1:FRACTAL_NZ:mx_fp4:32:fp8_e8m0"
         ]
       ],
       "shape_constraints": {
@@ -3503,6 +3900,10 @@
         [
           "y:int8:ND",
           "y_scale:fp32:ND"
+        ],
+        [
+          "y:fp4_e2m1:ND",
+          "y_scale:fp8_e8m0:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -3522,6 +3923,73 @@
       "require_no_bias": false,
       "probe_signature_sha256": "578087729ffa7b297a4e801ec943bd9d9346634f2da5cf377560455c81dcf225",
       "probe_domain_note": "Rejects BF16/FP16; A2/A3 A8W4 enforces K<20000 and even N<=10240 The op-plugin dispatch for FRACTAL_NZ weights uses aclnnGroupedMatmulSwigluQuantWeightNzV2.",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "weight_scale:fp32:ND:@cols",
+          "x_scale:fp32:ND:@scale",
+          "weight::FRACTAL_NZ:@weight",
+          "group_list:int64:ND:@groups"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "y_scale::ND:@1"
+        ]
+      },
+      "tuple_launch_ports": [
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight_scale:fp32:ND:@cols",
+            "x_scale:fp32:ND:@scale",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "y_scale::ND:@1"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight_scale:fp32:ND:@cols",
+            "x_scale:fp32:ND:@scale",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "y_scale::ND:@1"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight_scale:fp32:ND:@cols",
+            "x_scale:fp32:ND:@scale",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "y_scale::ND:@1"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight_scale:fp32:ND:@cols",
+            "x_scale:fp32:ND:@scale",
+            "weight::ND:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "y_scale::ND:@1"
+          ]
+        }
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -3756,6 +4224,81 @@
       "require_no_bias": false,
       "probe_signature_sha256": "b26197cfbf578b51c839f8982d5dfb6f0113a78ad5a2f5dd5269f4064e18f92e",
       "probe_domain_note": "Shipping CANN aclnnMoeGatingTopK across A2/A3/A5 (AddConfig ascend910b/93/950; optional 1D bias); live_silicon_observed=MoeGatingTopK; vLLM standard softmax routing uses norm_type=0",
+      "tuple_launch_ports": [
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "bias::ND:@cols"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "bias::ND:@cols"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "bias::ND:@cols"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        }
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -4269,6 +4812,20 @@
       "require_no_bias": false,
       "probe_signature_sha256": "151b45cf10e8bb4eff7866b4307fc83bf5da38fd1dc184084c89dfdc6164e26c",
       "probe_domain_note": "Merged norm_quant_fusion pass (INT8 dynamic quant; skips W4A4)",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0",
+          "x2::ND:@in0",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y1::ND:@0",
+          "y2:int8:ND:@in0",
+          "x_out:bf16:ND:@in0",
+          "scale1:fp32:ND:@rows",
+          "scale2:fp32:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -4582,6 +5139,22 @@
         [
           "x1:fp8_e4m3fn:ND:mx_fp8:32:fp8_e8m0",
           "x2:fp4_e2m1:FRACTAL_NZ:mx_fp4:32:fp8_e8m0"
+        ],
+        [
+          "x1:int4:ND:per_token_int4::fp32",
+          "x2:int4:ND:per_channel_int4::fp32"
+        ],
+        [
+          "x1:int4:ND:per_token_int4::fp32",
+          "x2:int4:ND:per_channel_int4::fp32"
+        ],
+        [
+          "x1:int4:ND:per_token_int4::fp32",
+          "x2:int4:FRACTAL_NZ:per_channel_int4::fp32"
+        ],
+        [
+          "x1:int4:ND:per_token_int4::fp32",
+          "x2:int4:FRACTAL_NZ:per_channel_int4::fp32"
         ]
       ],
       "shape_constraints": {
@@ -4669,6 +5242,18 @@
         ],
         [
           "y:bf16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -4688,6 +5273,238 @@
       "require_no_bias": false,
       "probe_signature_sha256": "3a13c596124379accca24da3a3dc64696751538e759719d6ea10aaaf5e70fff4",
       "probe_domain_note": "Quantized linear layers execute QuantBatchMatmulV3 on NPU",
+      "tuple_core_types": [
+        "MIX",
+        "MIX",
+        "",
+        "MIX",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "MIX",
+        "MIX"
+      ],
+      "tuple_launch_ports": [
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::ND:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x1::ND:@0",
+            "x2::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "pertoken_scale:fp32:ND:@scale"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        }
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -4772,6 +5589,17 @@
       "require_no_bias": false,
       "probe_signature_sha256": "b488da8a0d7f415092e1f1cea8fd6f2178ee96c64605efcd06d2f1eb9b385be7",
       "probe_domain_note": "Source-qualified A5 ND MXFP8 x MXFP4, group 32 with E8M0 scales. U133 WeightNz MXFP8 x MXFP8 dispatches QuantBatchMatmulV3.",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0",
+          "x2::FRACTAL_NZ:@weight",
+          "x1_scale:fp8_e8m0:ND:@scale",
+          "x2_scale:fp8_e8m0:ND:@cols"
+        ],
+        "outputs": [
+          "y::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -4896,6 +5724,15 @@
       "require_no_bias": false,
       "probe_signature_sha256": "4b9876862f5c28097c9e8505e2333a255bd110555b5e91e9f8cddfbd142c642d",
       "probe_domain_note": "Dense BF16/FP16 matrix multiplication; live_silicon_observed=MatMulV3",
+      "tuple_core_types": [
+        "",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "MIX",
+        "MIX"
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -5355,6 +6192,32 @@
           "rope_cos:bf16:ND:dense::none",
           "kv_cache_ref:bf16:ND:dense::none",
           "kr_cache_ref:bf16:ND:dense::none"
+        ],
+        [
+          "token_x:fp8_e4m3fn:ND:mx_fp8:32:fp8_e8m0",
+          "weight_dq:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uq_qr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uk:bf16:ND:dense::none",
+          "weight_dkv_kr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "rmsnorm_gamma_cq:bf16:ND:dense::none",
+          "rmsnorm_gamma_ckv:bf16:ND:dense::none",
+          "rope_sin:bf16:ND:dense::none",
+          "rope_cos:bf16:ND:dense::none",
+          "kv_cache_ref:fp8_e4m3fn:ND:dense::none",
+          "kr_cache_ref:fp8_e4m3fn:ND:dense::none"
+        ],
+        [
+          "token_x:fp8_e4m3fn:ND:mx_fp8:32:fp8_e8m0",
+          "weight_dq:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uq_qr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uk:bf16:ND:dense::none",
+          "weight_dkv_kr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "rmsnorm_gamma_cq:bf16:ND:dense::none",
+          "rmsnorm_gamma_ckv:bf16:ND:dense::none",
+          "rope_sin:bf16:ND:dense::none",
+          "rope_cos:bf16:ND:dense::none",
+          "kv_cache_ref:fp8_e4m3fn:ND:dense::none",
+          "kr_cache_ref:bf16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -5425,6 +6288,18 @@
           "query_rope_out:bf16:ND",
           "query_norm_out:int8:ND",
           "dequant_scale_q_norm_out:fp32:ND"
+        ],
+        [
+          "query_out:bf16:ND",
+          "query_rope_out:bf16:ND",
+          "query_norm_out:fp8_e4m3fn:ND",
+          "dequant_scale_q_norm_out:fp8_e8m0:ND"
+        ],
+        [
+          "query_out:bf16:ND",
+          "query_rope_out:bf16:ND",
+          "query_norm_out:fp8_e4m3fn:ND",
+          "dequant_scale_q_norm_out:fp8_e8m0:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -5444,6 +6319,28 @@
       "require_no_bias": false,
       "probe_signature_sha256": "fd4ebe7625ea6be8685e092331193ba0f61207ccc192efaddaa36a8ca5bd4975",
       "probe_domain_note": "Exact 11-input/4-output signature (aclnn_mla_prolog_v3_weight_nz.cpp:195); A5 BF16/MXFP8/INT8 (rejects FP16); A2/A3 INT8 NZ; live_silicon_observed=MlaPrologV3",
+      "launch_ports": {
+        "inputs": [
+          "token_x::ND:@0",
+          "weight_dq::FRACTAL_NZ:@name:weight_dq",
+          "weight_uq_qr::FRACTAL_NZ:@name:weight_uq_qr",
+          "weight_uk:bf16:ND:@cols",
+          "weight_dkv_kr::FRACTAL_NZ:@name:weight_dkv_kr",
+          "rmsnorm_gamma_cq:bf16:ND:@cols",
+          "rmsnorm_gamma_ckv:bf16:ND:@cols",
+          "rope_sin:bf16:ND:@rows",
+          "rope_cos:bf16:ND:@rows",
+          "kv_cache_ref:bf16:ND:@rows",
+          "kr_cache_ref:bf16:ND:@rows",
+          "cache_index:int32:ND:@rows"
+        ],
+        "outputs": [
+          "query_out::ND:@0",
+          "query_rope_out:bf16:ND:@rows",
+          "kv_cache_out:bf16:ND:@rows",
+          "kr_cache_out:bf16:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -5518,6 +6415,32 @@
           "rmsnorm_gamma_cq:bf16:ND:dense::none",
           "rmsnorm_gamma_ckv:bf16:ND:dense::none",
           "kv_cache_ref:bf16:ND:dense::none",
+          "kr_cache_ref:bf16:ND:dense::none"
+        ],
+        [
+          "token_x:fp8_e4m3fn:ND:mx_fp8:32:fp8_e8m0",
+          "weight_dq:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uq_qr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uk:bf16:ND:dense::none",
+          "weight_dkv_kr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "rmsnorm_gamma_cq:bf16:ND:dense::none",
+          "rmsnorm_gamma_ckv:bf16:ND:dense::none",
+          "rope_sin:bf16:ND:dense::none",
+          "rope_cos:bf16:ND:dense::none",
+          "kv_cache_ref:fp8_e4m3fn:ND:dense::none",
+          "kr_cache_ref:fp8_e4m3fn:ND:dense::none"
+        ],
+        [
+          "token_x:fp8_e4m3fn:ND:mx_fp8:32:fp8_e8m0",
+          "weight_dq:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uq_qr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "weight_uk:bf16:ND:dense::none",
+          "weight_dkv_kr:fp8_e4m3fn:FRACTAL_NZ:mx_fp8:32:fp8_e8m0",
+          "rmsnorm_gamma_cq:bf16:ND:dense::none",
+          "rmsnorm_gamma_ckv:bf16:ND:dense::none",
+          "rope_sin:bf16:ND:dense::none",
+          "rope_cos:bf16:ND:dense::none",
+          "kv_cache_ref:fp8_e4m3fn:ND:dense::none",
           "kr_cache_ref:bf16:ND:dense::none"
         ]
       ],
@@ -5601,6 +6524,18 @@
           "query_rope_out:bf16:ND",
           "query_norm_out:bf16:ND",
           "dequant_scale_q_norm_out:fp32:ND"
+        ],
+        [
+          "query_out:bf16:ND",
+          "query_rope_out:bf16:ND",
+          "query_norm_out:fp8_e4m3fn:ND",
+          "dequant_scale_q_norm_out:fp8_e8m0:ND"
+        ],
+        [
+          "query_out:bf16:ND",
+          "query_rope_out:bf16:ND",
+          "query_norm_out:fp8_e4m3fn:ND",
+          "dequant_scale_q_norm_out:fp8_e8m0:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -5620,6 +6555,28 @@
       "require_no_bias": false,
       "probe_signature_sha256": "51e69c850c264b3325b1bf78f1d68495bfd6586ab1d733d1f4a4ca62420b8027",
       "probe_domain_note": "A5 MLA Prolog V4 NZ: 11-input RoPE and 9-input learned-tail signatures -> 4 outputs; U133 observes MlaPrologV3 with packed 656-byte FP8 C8 rows and an empty BF16 KR operand",
+      "launch_ports": {
+        "inputs": [
+          "token_x::ND:@0",
+          "weight_dq::FRACTAL_NZ:@name:weight_dq",
+          "weight_uq_qr::FRACTAL_NZ:@name:weight_uq_qr",
+          "weight_uk:bf16:ND:@cols",
+          "weight_dkv_kr::FRACTAL_NZ:@name:weight_dkv_kr",
+          "rmsnorm_gamma_cq:bf16:ND:@cols",
+          "rmsnorm_gamma_ckv:bf16:ND:@cols",
+          "rope_sin:bf16:ND:@rows",
+          "rope_cos:bf16:ND:@rows",
+          "kv_cache_ref:bf16:ND:@rows",
+          "kr_cache_ref:bf16:ND:@rows",
+          "cache_index:int32:ND:@rows"
+        ],
+        "outputs": [
+          "query_out::ND:@0",
+          "query_rope_out:bf16:ND:@rows",
+          "kv_cache_out:bf16:ND:@rows",
+          "kr_cache_out:bf16:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -5753,6 +6710,20 @@
       "require_no_bias": false,
       "probe_signature_sha256": "61253c5f0c3fcfa5b6be5a5f8c57729c666e10bd23fdd71fa89a0390065bd0c7",
       "probe_domain_note": "Standard CANN FIA attention across A2/A3/A5; live_silicon_observed=FusedInferAttentionScore",
+      "launch_ports": {
+        "inputs": [
+          "query::ND:@0",
+          "key::ND:@in0",
+          "value::ND:@in0",
+          "atten_mask:bool:ND:@scalar",
+          "actual_seq_lengths:int64:ND:@rows",
+          "actual_seq_lengths_kv:int64:ND:@rows",
+          "block_table:int32:ND:@rows"
+        ],
+        "outputs": [
+          "attention_out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -6232,6 +7203,22 @@
       "require_no_bias": false,
       "probe_signature_sha256": "0cc6c4356dce71a6218bfed9dab51b27cc23f40a9dd8f7636d970bf11a646b2e",
       "probe_domain_note": "U133 custom float paged MLA. The wrapper aliases K/V and publishes max/sum only when return_softmax_lse is set.",
+      "launch_ports": {
+        "inputs": [
+          "query::ND:@0",
+          "key::ND:@in0",
+          "value::ND:@in0",
+          "sparse_indices:int32:ND:@rows",
+          "block_table:int32:ND:@rows",
+          "seq_q:int32:ND:@rows",
+          "seq_kv:int32:ND:@rows",
+          "query_rope::ND:@in0",
+          "key_rope::ND:@in0"
+        ],
+        "outputs": [
+          "attention_out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -6325,6 +7312,22 @@
       "require_no_bias": false,
       "probe_signature_sha256": "ebe3459eaf32079995458d680fa5775b1508af5221fdc63fc5435b84ee00681d",
       "probe_domain_note": "Paired with GenericBlockSparseAttentionMetadata AI_CPU builder; live_silicon_observed=GenericBlockSparseAttention",
+      "launch_ports": {
+        "inputs": [
+          "query::ND:@0",
+          "key::ND:@in0",
+          "value::ND:@in0",
+          "sparse_block_idx:int32:ND:@rows",
+          "sparse_block_count:int32:ND:@rows",
+          "cu_seq_q:int32:ND:@rows",
+          "cu_seq_kv:int32:ND:@rows",
+          "seqused_q:int32:ND:@rows",
+          "block_table:int32:ND:@rows"
+        ],
+        "outputs": [
+          "out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -6428,6 +7431,19 @@
       "require_no_bias": false,
       "probe_signature_sha256": "d1279501100c1467430c06baa2fb68fd640ae2a99c973ba8b9f3d257b01d401a",
       "probe_domain_note": "BF16/FP16 dense-weight LightningIndexer across A2/A3/A5 (3 required inputs -> 2 outputs); live_silicon_observed=LightningIndexer",
+      "launch_ports": {
+        "inputs": [
+          "query::ND:@0",
+          "key::ND:@in0",
+          "weights::ND:@rows",
+          "actual_seq_q:int32:ND:@rows",
+          "actual_seq_kv:int32:ND:@rows",
+          "block_table:int32:ND:@rows"
+        ],
+        "outputs": [
+          "sparse_indices:int32:ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -6618,6 +7634,21 @@
           ":int8:ND",
           ":fp16:ND",
           ":int8:ND"
+        ],
+        [
+          "payload:int8:ND",
+          ":fp16:ND",
+          ":int8:ND"
+        ],
+        [
+          ":fp8_e4m3fn:ND",
+          ":fp32:ND",
+          ":fp8_e4m3fn:ND"
+        ],
+        [
+          ":int8:ND",
+          ":fp16:ND",
+          ":int8:ND"
         ]
       ],
       "shape_constraints": {
@@ -6692,6 +7723,15 @@
         ],
         [
           ":int8:ND"
+        ],
+        [
+          ":int32:ND"
+        ],
+        [
+          ":int32:ND"
+        ],
+        [
+          ":int32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -7169,11 +8209,220 @@
       "require_no_bias": false,
       "probe_signature_sha256": "682429206f2e4ae69628bcec2df1ca64db457927def599253d546a8280e51c8b",
       "probe_domain_note": "Decode GDN CANN kernel (BF16-only Q/K/V/beta/out, FP32/BF16 state; 7 required inputs -> 2 outputs); live_silicon_observed=RecurrentGatedDeltaRule. The four-input row models the decode scan with state and index operands supplied by lowering.",
+      "launch_ports": {
+        "inputs": [
+          "query::ND:@0",
+          "key::ND:@in0",
+          "value::ND:@in0",
+          "beta::ND:@rows",
+          "state:fp32:ND:@in0",
+          "actual_seq_lengths:int32:ND:@rows",
+          "ssm_state_indices:int32:ND:@rows",
+          "g:fp32:ND:@rows",
+          "num_accepted_tokens:int32:ND:@rows",
+          "init_state:bool:ND:@rows"
+        ],
+        "outputs": [
+          "out::ND:@0",
+          "state_out:fp32:ND:@in0"
+        ]
+      },
       "min_cann_version": "9.0.RC1",
       "max_cann_version": null,
       "verified_cann_versions": [
         "9.3.0"
       ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_fla_recurrent_gdn_v2",
+      "abi_id": "aclnnRecurrentGatedDeltaRuleV2",
+      "available_on_device": true,
+      "backend_kind": "third_party_wheel",
+      "symbol_or_kernel": "aclnnRecurrentGatedDeltaRuleV2",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@a28bbccfd",
+      "role": "third_party_kernel",
+      "dtype_tuple": [
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:fp32:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:bf16:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none",
+          "A_log:fp32:ND:dense::none",
+          "dt_bias:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none"
+        ],
+        [
+          "query:bf16:ND:dense::none",
+          "key:bf16:ND:dense::none",
+          "value:bf16:ND:dense::none",
+          "beta:bf16:ND:dense::none",
+          "state:bf16:ND:dense::none",
+          "actual_seq_lengths:int32:ND:none::none",
+          "ssm_state_indices:int32:ND:none::none",
+          "g:fp32:ND:dense::none",
+          "num_accepted_tokens:int32:ND:none::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "flashserve/flash-linear-attention-npu",
+        "revision": "7b0b1b7c14d87bba0e057a1ed341dd77a2c02b4b",
+        "relative_path": "fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/recurrent_gated_delta_rule_tiling.cpp",
+        "source_sha256": "43cabaebd8f89451ccc98c77e23bcc34f9cb3f902933451a9e589ba088b7d1bb"
+      },
+      "graph_motif": "recurrent_gdn",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/gdn.py:1037",
+      "op_plugin_ref": "torch_custom/fla_npu/csrc/src/stable_recurrent_gated_delta_rule.cpp:82",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "RecurrentGatedDeltaRule"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "61248482e00503e3e2d25d0adab657e16dce8c52510a78ecdb76edda46e58e07",
+      "probe_domain_note": "FLA 26.11.0.dev20261126+7b0b1b7 is bundled by the selected vLLM Ascend stack. The signature digest covers stable_recurrent_gated_delta_rule.cpp, including ordered V2 dispatch and the mutable state. Source-derived only. No live wheel verification on this device.",
+      "min_cann_version": "9.0.RC1",
+      "max_cann_version": null,
+      "verified_cann_versions": [],
       "optional_provider_pkg": null
     },
     {
@@ -7605,6 +8854,16 @@
       "require_no_bias": false,
       "probe_signature_sha256": "094de2350ca7f0b81b5e0ee4d873fdcb6fc74f06eb1a641b5b1c871c3171e53e",
       "probe_domain_note": "Shipping CANN unit-offset GemmaRmsNorm (2 required inputs -> y, rstd; live A3 & A5 verified)",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "rstd:fp32:ND:@rows1"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -7900,6 +9159,18 @@
       "require_no_bias": false,
       "probe_signature_sha256": "8069eac2daa76a104bc30779fbcd568703b6e5a7a64dc4fa34b5f9060acbf4fa",
       "probe_domain_note": "Shipping CANN CausalConv1d for GDN/KDA/Mamba (3 required inputs -> y; live A5 verified); live_silicon_observed=CausalConv1d",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "weight::ND:@cols",
+          "conv_states::ND:@in0",
+          "cache_indices:int32:ND:@rows",
+          "query_start_loc:int32:ND:@rows"
+        ],
+        "outputs": [
+          "y::ND:@0"
+        ]
+      },
       "min_cann_version": "9.0.RC1",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -8579,6 +9850,92 @@
       "optional_provider_pkg": null
     },
     {
+      "entry_id": "a5_cann_transpose_quant_batch_mat_mul_mx",
+      "abi_id": "aclnnTransposeQuantBatchMatMul",
+      "available_on_device": true,
+      "backend_kind": "cann_aclnn",
+      "symbol_or_kernel": "aclnnTransposeQuantBatchMatMul",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "dense_matmul",
+      "dtype_tuple": [
+        [
+          "x1:fp8_e4m3fn:ND:mx_fp8::fp8_e8m0",
+          "x2:fp8_e4m3fn:ND:mx_fp8::fp8_e8m0",
+          "x1_scale:fp8_e8m0:ND:dense::none",
+          "x2_scale:fp8_e8m0:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "cann/ops-nn",
+        "revision": "1c16f87daa4426a325e5c383a651af68c94906d0",
+        "relative_path": "matmul/transpose_quant_batch_mat_mul/op_api/aclnn_transpose_quant_batch_mat_mul.cpp",
+        "source_sha256": "36567e5e310a11999fc0154444843eba60238ef890633b24a46ed6fa595705bf"
+      },
+      "graph_motif": "transpose_batchmatmul",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/dsa_v1.py:2272-2287",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "matmul/transpose_quant_batch_mat_mul/op_api/aclnn_transpose_quant_batch_mat_mul.cpp:362",
+      "device_kernel_expansion": [
+        "TransposeQuantBatchMatMul"
+      ],
+      "allowed_output_tuples": [
+        [
+          "y:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": false,
+      "require_no_bias": true,
+      "probe_signature_sha256": "96b9ceb8a6b91edcba3e64fee708d53c32bb4b39649d0c98ce638b7357b9eb8c",
+      "probe_domain_note": "Source-derived A5 MXFP8 grouped output projection. The source signature covers dtype, scale and permutation checks in aclnn_transpose_quant_batch_mat_mul.cpp. No device probe claimed.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
       "entry_id": "a5_csrc_attn_res_fwd",
       "abi_id": "AttnResFwd",
       "available_on_device": true,
@@ -8925,6 +10282,20 @@
       "require_no_bias": false,
       "probe_signature_sha256": "41bee5b43c1e8fd42fe1b3b4c661d3e0f06e85b164c638b5e18d6ae29e395720",
       "probe_domain_note": "Fused mHC pre-mix (MIX_AIC) verified live on A3 and A5; 4 required inputs -> 3 required outputs; live_silicon_observed=HcPre",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "hc_fn:fp32:ND:@cols",
+          "hc_scale:fp32:ND:@scalar",
+          "hc_base:fp32:ND:@scalar"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "post:fp32:ND:@rows",
+          "comb_frag:fp32:ND:@rows",
+          "pre:fp32:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -9135,6 +10506,18 @@
       "require_no_bias": false,
       "probe_signature_sha256": "3c430276697b4228a160af52f6ba1c93ad64157d602ee6e1f45d008f0734daaf",
       "probe_domain_note": "Shipping vllm-ascend csrc AddRmsNormBias across A2/A3/A5 (3 required inputs -> 3 outputs); live_silicon_observed=AddRmsNormBias",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0",
+          "x2::ND:@in0",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "rstd:fp32:ND:@rows1",
+          "x_out::ND:@in0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -9443,6 +10826,13 @@
           "w:fp32:ND:dense::none",
           "q_descale:fp32:ND:dense::none",
           "k_descale:fp32:ND:dense::none"
+        ],
+        [
+          "q:int8:ND:per_token_int8::fp16",
+          "k:int8:ND:per_token_int8::fp16",
+          "w:fp16:ND:dense::none",
+          "q_descale:fp16:ND:dense::none",
+          "k_descale:fp16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -9489,6 +10879,10 @@
         [
           "sparse_indices:int32:ND",
           "sparse_values:bf16:ND"
+        ],
+        [
+          "sparse_indices:int32:ND",
+          "sparse_values:fp32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -9722,6 +11116,10 @@
         [
           "q:bf16:ND:dense::none",
           "k:bf16:ND:dense::none"
+        ],
+        [
+          "q:bf16:ND:dense::none",
+          "k:bf16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -9767,6 +11165,9 @@
       "allowed_output_tuples": [
         [
           "scores:fp32:ND"
+        ],
+        [
+          "scores:int32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -9786,6 +11187,21 @@
       "require_no_bias": false,
       "probe_signature_sha256": "40368f4d5f96919259f26782c472ff88e551c07eded9b1805d14106e3524821e",
       "probe_domain_note": "Block-max MSA indexer score verified live on A3 and A5; live_silicon_observed=MsaIndexScore",
+      "launch_ports": {
+        "inputs": [
+          "query::ND:@0",
+          "key::ND:@in0",
+          "start_loc:int32:ND:@rows",
+          "block_table:int32:ND:@rows",
+          "q_scale:fp32:ND:@rows",
+          "k_scale:fp32:ND:@rows",
+          "seq_klen:int32:ND:@rows"
+        ],
+        "outputs": [
+          "sparse_indices:int32:ND:@0",
+          "sparse_count:int32:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -9997,6 +11413,11 @@
           ":bf16:ND",
           ":bf16:ND",
           ":fp32:ND"
+        ],
+        [
+          ":bf16:ND",
+          ":bf16:ND",
+          ":fp32:ND"
         ]
       ],
       "shape_constraints": {
@@ -10045,6 +11466,9 @@
         ],
         [
           ":bf16:TND"
+        ],
+        [
+          ":bf16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -10064,6 +11488,25 @@
       "require_no_bias": false,
       "probe_signature_sha256": "84940aff76d6c994aef4b0f2919cf4de53a17f7f36d7560ae4e35c9368549f19",
       "probe_domain_note": "KDA decode recurrent kernel verified live on A3 and A5; live_silicon_observed=RecurrentKda",
+      "launch_ports": {
+        "inputs": [
+          "q::ND:@0",
+          "k::ND:@in0",
+          "v::ND:@in0",
+          "gate::ND:@in0",
+          "beta::ND:@rows",
+          "state:fp32:ND:@in0",
+          "cu_seqlens:int32:ND:@rows",
+          "ssm_idx:int32:ND:@rows",
+          "A_log:fp32:ND:@rows",
+          "dt_bias:fp32:ND:@rows"
+        ],
+        "outputs": [
+          "out::ND:@0",
+          "state_in:fp32:ND:@in0",
+          "state_out:fp32:ND:@in0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -12799,7 +14242,7 @@
       "op_plugin_ref": "",
       "cann_check_params_ref": "",
       "device_kernel_expansion": [
-        "layer_norm_gated_fwd_kernel"
+        "_layer_norm_fwd_1pass_kernel_npu"
       ],
       "allowed_output_tuples": [
         [
@@ -12837,7 +14280,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "d66f92ee5a21886f39584249b9e9cc5b28ca1aa9fc50c2faaee98210a255023b",
-      "probe_domain_note": "Gated RMSNorm Triton kernel for KDA/GDN (live A3 & A5); live_silicon_observed=layer_norm_gated_fwd_kernel The gated value rows include the required affine weight and expose the normalized output; the kernel also writes normalization statistics.",
+      "probe_domain_note": "GDN gated RMSNorm Triton kernel (live A3 & A5); live_silicon_observed=_layer_norm_fwd_1pass_kernel_npu",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -14301,6 +15744,16 @@
       "require_no_bias": false,
       "probe_signature_sha256": "d3cd30ef809e310e7f2955ba64516eaf471c2836444f0136bd14e991d2114108",
       "probe_domain_note": "PyTorch torch_npu op-plugin dispatch (exact upstream signature); live_silicon_observed=RmsNorm",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@in0_out_shape",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "rstd:fp32:ND:@rows1"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -14408,6 +15861,18 @@
       "require_no_bias": false,
       "probe_signature_sha256": "28b39f98bf45b3437fcbb579b097b8dcc7caa8d82ecda427400307a1d83e0a27",
       "probe_domain_note": "PyTorch torch_npu op-plugin dispatch (exact upstream signature); live_silicon_observed=AddRmsNorm",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0",
+          "x2::ND:@in0",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "rstd:fp32:ND:@rows1",
+          "x_out::ND:@in0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -14649,6 +16114,16 @@
       "require_no_bias": false,
       "probe_signature_sha256": "9c84ba1b8f80df465ecdd52cc9695f98b5828402e4db4df0c273ea44c9e024ef",
       "probe_domain_note": "PyTorch torch_npu op-plugin dispatch (exact upstream signature); live_silicon_observed=DynamicQuantV2",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "scale::ND:@rows",
+          "offset:fp32:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -14876,6 +16351,71 @@
       "require_no_bias": false,
       "probe_signature_sha256": "80aefad7a43703a3ad7a143cdb83ecda8daee591d58372c6739332ce42971ced",
       "probe_domain_note": "PyTorch torch_npu op-plugin dispatch (exact upstream signature); live_silicon_observed=MoeGatingTopK",
+      "tuple_launch_ports": [
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "bias::ND:@cols"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "bias::ND:@cols"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "bias::ND:@cols"
+          ],
+          "outputs": [
+            "y::ND:@0",
+            "expert_idx:int32:ND:@rows",
+            "out:fp32:ND:@rows"
+          ]
+        }
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -15218,6 +16758,106 @@
       "require_no_bias": false,
       "probe_signature_sha256": "98a9d8121313dc66a0b3745ced081a0979d43abc9a2612822c64b35b905283f5",
       "probe_domain_note": "PyTorch torch_npu op-plugin dispatch (exact upstream signature); live_silicon_observed=GroupedMatmul",
+      "tuple_core_types": [
+        "",
+        "",
+        "",
+        "",
+        "MIX",
+        "MIX",
+        "",
+        ""
+      ],
+      "tuple_launch_ports": [
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::ND:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::ND:@weight",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        },
+        {
+          "inputs": [
+            "x::ND:@0",
+            "weight::FRACTAL_NZ:@weight",
+            "scale:fp32:ND:@cols",
+            "per_token_scale:fp32:ND:@scale",
+            "group_list:int64:ND:@groups"
+          ],
+          "outputs": [
+            "y::ND:@0"
+          ]
+        }
+      ],
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -17577,6 +19217,16 @@
       "require_no_bias": false,
       "probe_signature_sha256": "6dbbcdfe330506c4c34bde7a249c1c387f51009f6730bdeeb16e8c5b453c23e8",
       "probe_domain_note": "Shipping CANN InplacePartialRotaryMul across A2/A3/A5 (AddConfig ascend910b/93/950; backs v41_partial_rotary)",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "cos::ND:@in0",
+          "sin::ND:@in0"
+        ],
+        "outputs": [
+          "x::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -21208,6 +22858,14 @@
       "require_no_bias": false,
       "probe_signature_sha256": "6582a033e8a0ad3dfe4ebe2b98421e7768c6185d52f711846e4c92fe84c15984",
       "probe_domain_note": "Source-derived ND input and destination dtype pairs for aclnnCast.",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@in0_out_shape"
+        ],
+        "outputs": [
+          "y::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -21614,6 +23272,18 @@
       "require_no_bias": false,
       "probe_signature_sha256": "3d1b1157ed6e75568fb0c64cd3ea51ef06f60775191bcb3113e3a1a1c41111bd",
       "probe_domain_note": "Native LayerNormV4 device dispatch. The logical norm output omits the unused statistics.",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "gamma::ND:@cols",
+          "beta::ND:@cols"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "mean:fp32:ND:@rows1",
+          "rstd:fp32:ND:@rows1"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -22109,6 +23779,19 @@
       "require_no_bias": false,
       "probe_signature_sha256": "06f60fef12367cdc9041e0aff34a6fbe0fa44148df0549e72fd138bb4e25d06c",
       "probe_domain_note": "Source-derived ND KV cache writes. The pinned vLLM-Ascend device adapter dispatches npu_scatter_pa_kv_cache in Norm mode. Shorter modeled signatures omit cache or slot operands supplied by the wrapper. The supported domain includes FP8 E4M3 on A5 only.",
+      "launch_ports": {
+        "inputs": [
+          "key::ND:@0",
+          "value::ND:@in0",
+          "key_cache::ND:@in0",
+          "value_cache::ND:@in0",
+          "slot_mapping:int32:ND:@rows"
+        ],
+        "outputs": [
+          "key_cache_out::ND:@0",
+          "value_cache_out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -22214,6 +23897,15 @@
       "require_no_bias": false,
       "probe_signature_sha256": "dd8b09b3fc10dbd15cd0d611b98bb34bee009f7b9cc93003708ae47f226d2b7b",
       "probe_domain_note": "Upstream source ABI. Device execution was not measured for this entry.",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0_flat",
+          "x2::ND:@in1_flat"
+        ],
+        "outputs": [
+          "y::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -22337,6 +24029,15 @@
       "require_no_bias": false,
       "probe_signature_sha256": "d997a491efb0165316fafae1abec139e6a0e03f70446b099fc43636532a61461",
       "probe_domain_note": "Upstream source ABI. Device execution was not measured for this entry.",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0_flat",
+          "x2::ND:@in1_flat"
+        ],
+        "outputs": [
+          "y::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -22609,7 +24310,7 @@
       "op_plugin_ref": "",
       "cann_check_params_ref": "ops-nn/index/gather_elements/op_api/aclnn_topk.cpp",
       "device_kernel_expansion": [
-        "aclnnTopk"
+        "TopKV2"
       ],
       "allowed_output_tuples": [
         [
@@ -23224,6 +24925,24 @@
         [
           "x:fp8_e4m3fn:ND:dense::none",
           "expert_idx:int32:ND:dense::none"
+        ],
+        [
+          "x:int8:ND:dense::none",
+          "expert_idx:int32:ND:dense::none",
+          "scale:fp32:ND:dense::none"
+        ],
+        [
+          "x:fp8_e4m3fn:ND:dense::none",
+          "expert_idx:int32:ND:dense::none",
+          "scale:fp8_e8m0:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "expert_idx:int32:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "expert_idx:int32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -23338,6 +25057,30 @@
           "output:fp8_e4m3fn:ND",
           "activation_scales:fp8_e8m0:ND",
           "inverse_indices:int32:ND"
+        ],
+        [
+          "expanded_x:int8:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp32:ND"
+        ],
+        [
+          "expanded_x:fp8_e4m3fn:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp8_e8m0:ND"
+        ],
+        [
+          "expanded_x:int8:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp32:ND"
+        ],
+        [
+          "expanded_x:fp8_e4m3fn:ND",
+          "expanded_row_idx:int32:ND",
+          "expert_tokens_count:int64:ND",
+          "expanded_scale:fp8_e8m0:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -23356,7 +25099,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "5cac6696bf7dc128b21945b40ba1caeb05819d5ac6feb5db48c3a537781ef2f9",
-      "probe_domain_note": "Unquantized routing with expert token counts enabled.",
+      "probe_domain_note": "aclnnMoeInitRoutingV3, LaunchL0AndCopyOutputs. quantMode=-1 permutes data and scales together. Dynamic routing from BF16 produces expanded scales without a scale input.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -24234,6 +25977,20 @@
       "require_no_bias": false,
       "probe_signature_sha256": "1c417b9f95267b500f7dd19d4b2e543ead8f123f20e5a872ee003ba5ff4cc05a",
       "probe_domain_note": "Upstream source ABI. Device execution was not measured for this entry.",
+      "tuple_core_types": [
+        "AIV",
+        "AIV",
+        "AIV",
+        "AIV"
+      ],
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0_flat"
+        ],
+        "outputs": [
+          "y::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -28478,7 +30235,7 @@
       "op_plugin_ref": "",
       "cann_check_params_ref": "ops-math/math/div/op_api/aclnn_div.cpp",
       "device_kernel_expansion": [
-        "aclnnDiv"
+        "RealDiv"
       ],
       "allowed_output_tuples": [
         [
@@ -30507,6 +32264,10 @@
         [
           "self:bf16:ND:dense::none",
           "mask:bool:ND:dense::none"
+        ],
+        [
+          "self:fp16:ND:dense::none",
+          "mask:bool:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -30543,7 +32304,7 @@
       "vllm_ascend_track": "merged",
       "required_stack_pass_id": "",
       "required_mechanism_id": "",
-      "vllm_ascend_ref": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/vocab_parallel_embedding.py:410,439",
       "op_plugin_ref": "",
       "cann_check_params_ref": "ops-math/conversion/masked_fill/op_api/aclnn_masked_fill_scalar.cpp",
       "device_kernel_expansion": [
@@ -30555,6 +32316,9 @@
         ],
         [
           "self:bf16:ND"
+        ],
+        [
+          "self:fp16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -30573,7 +32337,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "0a9271b4926c822c80ef7918f4d43933dc90cda162111aa1d4d2bff10d9e6b09",
-      "probe_domain_note": "CANN scalar masked fill supports FP32 destination and boolean mask on Atlas A2, A3 and Ascend 950.",
+      "probe_domain_note": "FP32 routing and BF16/FP16 vocabulary outputs use a broadcastable bool mask. The vocabulary domain follows CheckDtypeValid and CheckShape in aclnn_masked_fill_scalar.cpp, lines 54-106, and the AICore list in masked_fill.cpp.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -30963,6 +32727,62 @@
           "x:fp16:ND:dense::none",
           "weight:int4:ND:antiquant_per_group::fp16",
           "antiquant_scale:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int4:ND:antiquant_per_group::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int4:ND:antiquant_per_group::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::bf16",
+          "antiquant_scale:bf16:ND:dense::none",
+          "antiquant_offset:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:ND:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "weight:int8:FRACTAL_NZ:antiquant_per_channel::fp16",
+          "antiquant_scale:fp16:ND:dense::none",
+          "antiquant_offset:fp16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -31008,6 +32828,36 @@
       "allowed_output_tuples": [
         [
           "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
         ],
         [
           "y:fp16:ND"
@@ -31220,6 +33070,19 @@
       "require_no_bias": false,
       "probe_signature_sha256": "330e64dd4a881d16715e7746bad81932105ce466abbda8b5353adf1f6fab9436",
       "probe_domain_note": "Source-derived PA_NZ INT8 K and V updates using the already quantized key and value planes.",
+      "launch_ports": {
+        "inputs": [
+          "key::ND:@0",
+          "value::ND:@in0",
+          "key_cache::ND:@in0",
+          "value_cache::ND:@in0",
+          "slot_mapping:int32:ND:@rows"
+        ],
+        "outputs": [
+          "key_cache_out::ND:@0",
+          "value_cache_out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -32105,6 +33968,18 @@
       "require_no_bias": true,
       "probe_signature_sha256": "f37a4e3625730d99fde81ef71be80c8569945e3b09ec63663ccf75c4ff9e633d",
       "probe_domain_note": "Native CANN entry for the existing AddRmsNorm kernel and joint input/output contract, including target and draft norms.",
+      "launch_ports": {
+        "inputs": [
+          "x1::ND:@0",
+          "x2::ND:@in0",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "rstd:fp32:ND:@rows1",
+          "x_out::ND:@in0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -32572,6 +34447,19 @@
       "require_no_bias": false,
       "probe_signature_sha256": "50e4bc9bd5968e3a08acea15a97006c98938bf202c16567f9b9f1f6bc31507e7",
       "probe_domain_note": "Text hash-routing ports from the A3/A5 op definition and fused router. Optional multimodal and expert-replica tables are outside this domain.",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "bias::ND:@cols",
+          "input_ids:int32:ND:@rows",
+          "routing_table:int32:ND:@cols"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "expert_idx:int32:ND:@rows",
+          "out:fp32:ND:@rows"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -32997,6 +34885,18 @@
       "require_no_bias": true,
       "probe_signature_sha256": "e7e78063e3236de7d93a495f2cebf65299186863bad5792ea09cab0c5f7e5a9c",
       "probe_domain_note": "A5 W4A8 MXFP4 NZ weight and MXFP8 activation. BF16 SiTU intermediate and E4M3/E8M0 output.",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "x_scale:fp32:ND:@scale",
+          "weight::FRACTAL_NZ:@weight",
+          "weight_scale:fp32:ND:@cols"
+        ],
+        "outputs": [
+          "y::ND:@0",
+          "y_scale::ND:@1"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -33377,6 +35277,16 @@
       "require_no_bias": true,
       "probe_signature_sha256": "594f2be32a305cee7e857778d651306a45dd23eb41303754bc03ad65182ee30f",
       "probe_domain_note": "A5 DeepSeek-V4.1 in-place writer for MXFP8 window and byte-packed MXFP4 compressed cache records.",
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "key_cache::ND:@in0",
+          "slots:int32:ND:@rows"
+        ],
+        "outputs": [
+          "out::ND:@0"
+        ]
+      },
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
@@ -34991,6 +36901,711 @@
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_triton_kda_layer_norm_gated_fwd",
+      "abi_id": "layer_norm_gated_fwd_kernel",
+      "available_on_device": true,
+      "backend_kind": "triton",
+      "symbol_or_kernel": "layer_norm_gated_fwd_kernel",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "linear_attention",
+      "dtype_tuple": [
+        [
+          "x:bf16:ND:dense::none",
+          "w:bf16:ND:dense::none",
+          "z:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "w:fp16:ND:dense::none",
+          "z:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:ND:dense::none",
+          "z:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "z:fp16:ND:dense::none"
+        ],
+        [
+          "x:bf16:TND:dense::none",
+          "z:bf16:ND:dense::none"
+        ],
+        [
+          "x:bf16:TND:dense::none",
+          "w:bf16:ND:dense::none",
+          "z:bf16:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-ascend",
+        "revision": "0744daac050fc7708e16a7d823e693fa4b55aace",
+        "relative_path": "vllm_ascend/ops/triton/kda/kda.py",
+        "source_sha256": "68f61d7f13547a11ca38eb33c0cd560dc6a569ad97c7fbc6681d1370db70a774"
+      },
+      "graph_motif": "layer_norm_gated_fwd",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/triton/kda/kda.py:200",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "layer_norm_gated_fwd_kernel"
+      ],
+      "allowed_output_tuples": [
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:fp16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ],
+        [
+          "y:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "c6637411e08115d4d617922f88fc8e3c4424144d717db42988e1fad1899434b5",
+      "probe_domain_note": "KDA gated RMSNorm Triton kernel (live A3 & A5); live_silicon_observed=layer_norm_gated_fwd_kernel",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_triton_split_qkv_rmsnorm_rope",
+      "abi_id": "split_qkv_rmsnorm_rope_kernel",
+      "available_on_device": true,
+      "backend_kind": "triton",
+      "symbol_or_kernel": "split_qkv_rmsnorm_rope_kernel",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "attention",
+      "dtype_tuple": [
+        [
+          "in_qkv:bf16:ND:dense::none",
+          "q_weight:bf16:ND:dense::none",
+          "k_weight:bf16:ND:dense::none",
+          "cos_sin:bf16:ND:dense::none"
+        ],
+        [
+          "in_qkv:fp16:ND:dense::none",
+          "q_weight:fp16:ND:dense::none",
+          "k_weight:fp16:ND:dense::none",
+          "cos_sin:fp16:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py",
+        "source_sha256": "ba3c7e740c3a2a9c8850733d3be77fefac79bc3ed02a45b4be076b58d6f7632d"
+      },
+      "graph_motif": "split_qkv_rmsnorm_rope",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py:26",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "split_qkv_rmsnorm_rope_kernel"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out_q:bf16:ND",
+          "out_k:bf16:ND",
+          "out_v:bf16:ND"
+        ],
+        [
+          "out_q:fp16:ND",
+          "out_k:fp16:ND",
+          "out_v:fp16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "eff06f47684802a676ff9fab52d02d257c0ad88d6401e936724b7c4cd537a578",
+      "probe_domain_note": "1D text Split QKV + RMSNorm + RoPE Triton kernel (A5); live_silicon_observed=split_qkv_rmsnorm_rope_kernel",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_triton_split_qkv_rmsnorm_rope_simt",
+      "abi_id": "split_qkv_rmsnorm_rope_simt_kernel",
+      "available_on_device": true,
+      "backend_kind": "triton",
+      "symbol_or_kernel": "split_qkv_rmsnorm_rope_simt_kernel",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "attention",
+      "dtype_tuple": [
+        [
+          "in_qkv:bf16:ND:dense::none",
+          "q_weight:bf16:ND:dense::none",
+          "k_weight:bf16:ND:dense::none",
+          "cos_sin:bf16:ND:dense::none"
+        ],
+        [
+          "in_qkv:fp16:ND:dense::none",
+          "q_weight:fp16:ND:dense::none",
+          "k_weight:fp16:ND:dense::none",
+          "cos_sin:fp16:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope_simt.py",
+        "source_sha256": "ba3c7e740c3a2a9c8850733d3be77fefac79bc3ed02a45b4be076b58d6f7632d"
+      },
+      "graph_motif": "split_qkv_rmsnorm_rope_simt",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope_simt.py:40",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "split_qkv_rmsnorm_rope_simt_kernel"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out_q:bf16:ND",
+          "out_k:bf16:ND",
+          "out_v:bf16:ND"
+        ],
+        [
+          "out_q:fp16:ND",
+          "out_k:fp16:ND",
+          "out_v:fp16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "1cdd262ec2ef377ebf1b6bab15a739a65da40156ee8b88b0fb0a6f922c34ea05",
+      "probe_domain_note": "A5 1D text Split QKV + RMSNorm + RoPE SIMT Triton kernel; live_silicon_observed=split_qkv_rmsnorm_rope_simt_kernel",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_cann_compressor",
+      "abi_id": "aclnnCompressor",
+      "available_on_device": true,
+      "backend_kind": "cann_aclnn",
+      "symbol_or_kernel": "aclnnCompressor",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "attention",
+      "dtype_tuple": [
+        [
+          "kv:bf16:ND:dense::none",
+          "score:bf16:ND:dense::none"
+        ],
+        [
+          "kv:fp16:ND:dense::none",
+          "score:fp16:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ops/triton/compressor/compressor_triton.py",
+        "source_sha256": "3a4dc00693c7350d0da1bf85125f62d5fd25ce440f403d72bce2e7a13d740474"
+      },
+      "graph_motif": "c2_compressor_pool",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/attention/dsa_v4.py:Compressor.forward",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "vllm_ascend/csrc/compressor/op_host/compressor_def.cpp:20",
+      "device_kernel_expansion": [
+        "Compressor",
+        "Muls"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND"
+        ],
+        [
+          "out:fp16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "73482b32fd046b7f62ae688ae4322d77572dd81b6edb512cf48afbc90cf7fc46",
+      "probe_domain_note": "DSV4 gated-ring Compressor + Muls (A5); live_silicon_observed=Compressor,Muls",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_superkernel_mix_aic",
+      "abi_id": "SuperKernel",
+      "available_on_device": true,
+      "backend_kind": "cann_aclnn",
+      "symbol_or_kernel": "SuperKernel",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "super_kernel",
+      "dtype_tuple": [
+        [
+          "mix:bf16:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ascend_config.py",
+        "source_sha256": "70a37be7756d7f7cb31008e7145c842d01bff01120d7ca8632c2cc4a63ab302b"
+      },
+      "graph_motif": "superkernel_mix_aic",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ascend_config.py:enable_super_kernel",
+      "op_plugin_ref": "vllm_ascend/compilation/npugraph_ex.py:enable_super_kernel",
+      "cann_check_params_ref": "cann/npugraph_ex/super_kernel_scope_fusion.cpp:CheckParams",
+      "device_kernel_expansion": [
+        "SuperKernel"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": false,
+      "require_no_bias": true,
+      "probe_signature_sha256": "61336d873b6611cd9376ed31fea8329646b150166efdf3614666822a2850c992",
+      "probe_domain_note": "A5 CANN npugraph_ex SuperKernel MIX_AIC scope fusion under enable_super_kernel=True + enable_static_kernel=True.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0",
+        "9.3.0.P253",
+        "9.3.0.P257"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_superkernel_aiv",
+      "abi_id": "SuperKernel",
+      "available_on_device": true,
+      "backend_kind": "cann_aclnn",
+      "symbol_or_kernel": "SuperKernel",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "super_kernel",
+      "dtype_tuple": [
+        [
+          "aiv:bf16:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+        "relative_path": "vllm_ascend/ascend_config.py",
+        "source_sha256": "70a37be7756d7f7cb31008e7145c842d01bff01120d7ca8632c2cc4a63ab302b"
+      },
+      "graph_motif": "superkernel_aiv",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ascend_config.py:enable_super_kernel",
+      "op_plugin_ref": "vllm_ascend/compilation/npugraph_ex.py:enable_super_kernel",
+      "cann_check_params_ref": "cann/npugraph_ex/super_kernel_scope_fusion.cpp:CheckParams",
+      "device_kernel_expansion": [
+        "SuperKernel"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:bf16:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": false,
+      "require_no_bias": true,
+      "probe_signature_sha256": "f60564e86e9b0f128d10618f2264f712675ee36fc02e69650612dc7e0e9ffbf1",
+      "probe_domain_note": "A5 CANN npugraph_ex SuperKernel MIX_AIV/AIV scope fusion under enable_super_kernel=True + enable_static_kernel=True.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0",
+        "9.3.0.P253",
+        "9.3.0.P257"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a5_cann_rmsnorm_dynamic_quant",
+      "abi_id": "aclnnRmsNormDynamicQuant",
+      "available_on_device": true,
+      "backend_kind": "cann_aclnn",
+      "symbol_or_kernel": "aclnnRmsNormDynamicQuant",
+      "device_arch": "A5",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "norm_quant",
+      "dtype_tuple": [
+        [
+          "x:bf16:ND:dense::none",
+          "gamma:bf16:ND:dense::none"
+        ],
+        [
+          "x:fp16:ND:dense::none",
+          "gamma:fp16:ND:dense::none"
+        ],
+        [
+          ":bf16:ND"
+        ],
+        [
+          ":fp16:ND"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "cann/ops-nn",
+        "revision": "238f76a06d0cfc5ee90071e2c08310e2b517c3a6",
+        "relative_path": "norm/add_rms_norm_dynamic_quant/op_host/op_api/aclnn_add_rms_norm_dynamic_quant_v2.cpp",
+        "source_sha256": "262748d8aedb4a8e5ab7da0d27f8fb32cfc1a2f76cb2ce0214335eb5f60011d6"
+      },
+      "graph_motif": "rmsnorm_quant",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "norm_quant_fusion",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/compilation/passes/norm_quant_fusion_pass.py:348",
+      "op_plugin_ref": "op_plugin/ops/opapi/AddRmsNormDynamicQuantKernelNpuOpApi.cpp",
+      "cann_check_params_ref": "ops-nn/norm/add_rms_norm_dynamic_quant/op_host/op_api/aclnn_add_rms_norm_dynamic_quant_v2.cpp:47",
+      "device_kernel_expansion": [
+        "RmsNormDynamicQuant"
+      ],
+      "allowed_output_tuples": [
+        [
+          ":int8:ND",
+          ":fp32:ND"
+        ],
+        [
+          ":int8:ND",
+          ":fp32:ND"
+        ],
+        [
+          ":int8:ND",
+          ":fp32:ND"
+        ],
+        [
+          ":int8:ND",
+          ":fp32:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "eda9e9b415d536c2bb7c78f426a61b48a96302083f8cb8ed88d492c1941394a9",
+      "probe_domain_note": "Shipping CANN RmsNormDynamicQuant (AIV) on A5 for non-residual RMSNorm+DynamicQuant fusion.",
+      "tuple_core_types": [
+        "AIV",
+        "AIV",
+        "AIV",
+        "AIV"
+      ],
+      "launch_ports": {
+        "inputs": [
+          "x::ND:@0",
+          "gamma::ND:@gamma"
+        ],
+        "outputs": [
+          "y:int8:ND:@0",
+          "scale:fp32:ND:@rows"
+        ]
+      },
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
       "optional_provider_pkg": null
     }
   ]

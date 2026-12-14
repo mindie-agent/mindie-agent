@@ -535,10 +535,10 @@ def semantic_subgraph_ledger(
         node = nodes.get(member)
         if node is None or not is_wire_array(wire_field(node, "deps")):
             return EMPTY_SLOT
-        declared_work = SemanticMemberWork.from_wire(wire_map(wire_field(node, "physical_work")))
-        if not declared_work.present:
+        member_work = SemanticMemberWork.from_wire(wire_map(wire_field(node, "physical_work")))
+        if not member_work.present:
             return EMPTY_SLOT
-        work_by_id[member] = declared_work.value
+        work_by_id[member] = member_work.value
 
     declarations = {member: MathNodeDeclaration.from_wire(nodes[member]) for member in members}
     algebraic_cube_flops = sum(work_by_id[member].flops for member in members)

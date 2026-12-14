@@ -39,11 +39,11 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import AttentionTrafficPlan
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.ir.workload_distribution import PrefixLineage
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.mechanism import Geometry
@@ -312,10 +312,14 @@ def _parse_materialized_entry(entry: _MaterializedEntry, upper: int) -> tuple[tu
     if entry is None or upper <= 0:
         return ()
     if isinstance(entry, Mapping):
-        if "materialized_intervals" in entry or "intervals" in entry:
-            raw = entry.get("materialized_intervals", entry.get("intervals"))
-            return _parse_materialized_entry(raw, upper)
-        limit = entry.get("materialized_tokens", entry.get("valid_tokens"))
+        if "materialized_intervals" in entry:
+            return _parse_materialized_entry(entry["materialized_intervals"], upper)
+        if "intervals" in entry:
+            return _parse_materialized_entry(entry["intervals"], upper)
+        if "materialized_tokens" in entry:
+            limit = entry["materialized_tokens"]
+        else:
+            limit = entry.get("valid_tokens")
         if limit is None:
             return ((0, upper),)
         return _parse_materialized_entry(limit, upper)
@@ -340,8 +344,9 @@ def _materialized_prefix_intervals(
         return ()
     if cache_state is None:
         return ((0, declared),)
-    entry = cache_state.get(access.prefix_key, cache_state.get("*"))
-    return _parse_materialized_entry(entry, declared)
+    if access.prefix_key in cache_state:
+        return _parse_materialized_entry(cache_state[access.prefix_key], declared)
+    return _parse_materialized_entry(cache_state.get("*"), declared)
 
 
 def _resolve_shared_intervals(
@@ -356,10 +361,11 @@ def _resolve_shared_intervals(
         (hi for _lo, hi in raw_shared),
         default=max(0, int(access.prefix_tokens)),
     )
-    entry = cache_state.get(access.prefix_key, cache_state.get("*"))
-    return _intersect_interval_sets(
-        raw_shared, _parse_materialized_entry(entry, upper),
-    )
+    if access.prefix_key in cache_state:
+        materialized = _parse_materialized_entry(cache_state[access.prefix_key], upper)
+    else:
+        materialized = _parse_materialized_entry(cache_state.get("*"), upper)
+    return _intersect_interval_sets(raw_shared, materialized)
 
 
 def _resolve_access_partition(
@@ -489,28 +495,26 @@ def plan_prefix_reads(
     scale_total = math.fsum(
         float(access.scale_bytes) * float(max(0, int(access.q_len)))
         for access in accesses)
-    if not accesses or mode == MODE_PER_SEQUENCE:
+    def _no_reuse(reason_key: str) -> PrefixReadPlan:
         return PrefixReadPlan(
             logical, logical, logical, query_reads, scale_total, 0, 0,
-            REUSE_PER_SEQUENCE, False, NO_REUSE_REASONS["mode_not_shared"])
+            REUSE_PER_SEQUENCE, False, NO_REUSE_REASONS[reason_key],
+        )
+
+    if not accesses or mode == MODE_PER_SEQUENCE:
+        return _no_reuse("mode_not_shared")
     shared_candidates = [
         access for access in accesses
         if int(access.prefix_tokens) > 0 and int(access.q_len) > 0
     ]
     if len(accesses) <= 1:
-        return PrefixReadPlan(
-            logical, logical, logical, query_reads, scale_total, 0, 0,
-            REUSE_PER_SEQUENCE, False, NO_REUSE_REASONS["single_access"])
+        return _no_reuse("single_access")
     if mode == MODE_BATCH_SHARED and kernel_reuse not in SUPPORTED_BATCH_SHARED_REUSE:
         raise ModelingError("shared_prefix_kernel_reuse_unsupported")
     if mode == MODE_AUTO and kernel_reuse not in SUPPORTED_AUTO_REUSE:
-        return PrefixReadPlan(
-            logical, logical, logical, query_reads, scale_total, 0, 0,
-            REUSE_PER_SEQUENCE, False, NO_REUSE_REASONS["unsupported_kernel"])
+        return _no_reuse("unsupported_kernel")
     if not shared_candidates:
-        return PrefixReadPlan(
-            logical, logical, logical, query_reads, scale_total, 0, 0,
-            REUSE_PER_SEQUENCE, False, NO_REUSE_REASONS["empty_prefix"])
+        return _no_reuse("empty_prefix")
     unique_payload = ZERO_FLOAT
     unique_scale = ZERO_FLOAT
     core = ZERO_FLOAT
@@ -570,70 +574,80 @@ def plan_prefix_reads(
         "" if applied else NO_REUSE_REASONS["no_savings"])
 
 
-def apply_prefix_read_plan(
-    op: OpSpec,
+def _resolve_prefix_read_budget(
     plan: PrefixReadPlan,
     *,
+    base_hbm: float,
+    base_mte2: float,
     hbm_component: float | None = None,
     mte2_component: float | None = None,
-) -> OpSpec:
-    """Replace one precharged key-read component with its physical union.
+) -> tuple[float, float]:
+    """Validate and adjust ``(hbm_bytes, mte2_bytes)`` for one applied prefix-read plan."""
+    if not plan.read_reuse_applied:
+        return base_hbm, base_mte2
+    hp = float(plan.logical_query_bytes if hbm_component is None else hbm_component)
+    mp = float(plan.logical_query_bytes if mte2_component is None else mte2_component)
+    if ((hbm_component is not None and not ZERO_FLOAT <= hp <= base_hbm + SAVINGS_EPS)
+            or (mte2_component is not None and not ZERO_FLOAT <= mp <= base_mte2 + SAVINGS_EPS)):
+        raise ModelingError("prefix_read_component_exceeds_declared_work")
+    hbm = base_hbm - hp + float(plan.unique_hbm_bytes)
+    mte2 = base_mte2 - mp + float(plan.l2_to_core_bytes)
+    if hbm < -SAVINGS_EPS or mte2 < -SAVINGS_EPS:
+        raise ModelingError(f"prefix_read_component_underflow:{hp:.3f}>{base_hbm:.3f}:{mp:.3f}>{base_mte2:.3f}")
+    return max(ZERO_FLOAT, hbm), max(ZERO_FLOAT, mte2)
 
-    ``HBM_new = HBM_old - KV_HBM_precharged + KV_HBM_union`` and
-    ``MTE2_new = MTE2_old - KV_MTE2_precharged + KV_core_refills``.  Both
-    components are supplied by the caller that constructed them, so query,
-    output and score traffic outside the key component is never subtracted and
-    no ``max(0, ...)`` repair can erase mandatory work.
-    """
-    hbm = op.hbm_bytes
-    mte2 = op.mte2_bytes
-    if plan.read_reuse_applied:
-        # A caller that does not name its key component keeps the historical
-        # delta form; the component-aware callers pass the exact precharged
-        # bytes so query/output/score payloads are never touched.
-        hbm_precharged = (float(plan.logical_query_bytes)
-                          if hbm_component is None else float(hbm_component))
-        mte2_precharged = (float(plan.logical_query_bytes)
-                           if mte2_component is None else float(mte2_component))
-        if ((hbm_component is not None and
-             not ZERO_FLOAT <= hbm_precharged <= hbm + SAVINGS_EPS)
-                or (mte2_component is not None and
-                    not ZERO_FLOAT <= mte2_precharged <= mte2 + SAVINGS_EPS)):
-            raise ModelingError("prefix_read_component_exceeds_declared_work")
-        hbm = hbm - hbm_precharged + float(plan.unique_hbm_bytes)
-        mte2 = mte2 - mte2_precharged + float(plan.l2_to_core_bytes)
-        if hbm < -SAVINGS_EPS or mte2 < -SAVINGS_EPS:
-            raise ModelingError(
-                "prefix_read_component_underflow:"
-                f"{hbm_precharged:.3f}>"
-                f"{op.hbm_bytes:.3f}:"
-                f"{mte2_precharged:.3f}>"
-                f"{op.mte2_bytes:.3f}")
-        hbm, mte2 = max(ZERO_FLOAT, hbm), max(ZERO_FLOAT, mte2)
-    attention = op.execution.attention
+
+def _apply_prefix_read_plan_logical(
+    node: LogicalOpNode, plan: PrefixReadPlan, *,
+    hbm_component: float | None = None, mte2_component: float | None = None,
+    hbm_budget: float | None = None, mte2_budget: float | None = None,
+) -> tuple[LogicalOpNode, float, float]:
+    """Apply a physical prefix-read union directly onto a pure SSA ``LogicalOpNode``."""
+    attention = node.execution.attention
     traffic = attention.attention_traffic_plan.value_or(AttentionTrafficPlan())
+    rw = node.execution.lowering.resource_work
+    base_hbm = (
+        float(hbm_budget) if hbm_budget is not None
+        else float(rw.value.total_hbm_bytes) if rw.present
+        else float(node.execution.memory.cert_hbm_bytes.value_or(plan.logical_query_bytes))
+    )
+    base_mte2 = (
+        float(mte2_budget) if mte2_budget is not None
+        else float(rw.value.mte2_aiv_bytes + rw.value.mte2_aic_bytes) if rw.present
+        else float(traffic.cache_read_bytes.value_or(plan.logical_query_bytes))
+    )
+    hbm, mte2 = _resolve_prefix_read_budget(
+        plan, base_hbm=base_hbm, base_mte2=base_mte2,
+        hbm_component=hbm_component, mte2_component=mte2_component,
+    )
+    lowering = node.execution.lowering
+    if plan.read_reuse_applied and rw.present:
+        t = rw.value
+        lowering = replace(lowering, resource_work=Slot.of(replace(
+            t,
+            hbm_read_bytes=max(ZERO_FLOAT, hbm - t.hbm_write_bytes),
+            mte2_aiv_bytes=max(ZERO_FLOAT, mte2 - t.mte2_aic_bytes),
+        )))
     execution = replace(
-        op.execution,
+        node.execution, lowering=lowering,
         attention=replace(
             attention,
-            cert_kv_hbm_read_bytes=Slot.of(plan.unique_hbm_bytes)
-            if plan.read_reuse_applied else attention.cert_kv_hbm_read_bytes,
-            attention_traffic_plan=Slot.of(replace(
-                traffic, cache_read_bytes=Slot.of(plan.l2_to_core_bytes),
-            )),
+            cert_kv_hbm_read_bytes=Slot.of(plan.unique_hbm_bytes) if plan.read_reuse_applied else attention.cert_kv_hbm_read_bytes,
+            attention_traffic_plan=Slot.of(replace(traffic, cache_read_bytes=Slot.of(plan.l2_to_core_bytes))),
         ),
         memory=replace(
-            op.execution.memory,
-            cert_hbm_bytes=Slot.of(min(op.execution.memory.cert_hbm_bytes.value, hbm))
-            if op.execution.memory.cert_hbm_bytes.present else op.execution.memory.cert_hbm_bytes,
+            node.execution.memory,
+            cert_hbm_bytes=Slot.of(min(node.execution.memory.cert_hbm_bytes.value, hbm))
+            if node.execution.memory.cert_hbm_bytes.present else node.execution.memory.cert_hbm_bytes,
         ),
     )
-    return replace(
-        op,
-        hbm_bytes=hbm,
-        mte2_bytes=mte2,
-        execution=execution,
-        notes=op.notes + (
-            "prefix_read_plan_applied" if plan.read_reuse_applied
-            else "prefix_read_plan_not_applied",),
-    )
+    status = "applied" if plan.read_reuse_applied else "not_applied"
+    return replace(node, execution=execution, provenance=node.provenance.with_entry("prefix_read_plan", status)), hbm, mte2
+
+
+def apply_prefix_read_plan(
+    op: LogicalOpNode, plan: PrefixReadPlan, *,
+    hbm_component: float | None = None, mte2_component: float | None = None,
+) -> LogicalOpNode:
+    """Replace one precharged key-read component with its physical union on pure SSA ``LogicalOpNode``."""
+    return _apply_prefix_read_plan_logical(op, plan, hbm_component=hbm_component, mte2_component=mte2_component)[0]

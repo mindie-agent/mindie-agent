@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass, replace
 from itertools import product
 
+from mindie_agent.contracts.abi_registry.symbols import CANN_ENTRY_PREFIX
 from mindie_agent.contracts.abi_signatures import AbiSignatureTemplate, lookup_abi_signature
 from mindie_agent.sim.ir import DieMicroarchSpec, ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import PortName
@@ -59,6 +60,7 @@ from mindie_agent.sim.prediction.operators.triton import (
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.operators import operator_choice
+from mindie_agent.sim.schema.physical_mechanisms import DAV_2201_PRESET
 
 NATIVE_KIND = "InplacePartialRotaryMul"
 
@@ -107,6 +109,7 @@ _OPS_PER_TFLOP = 1e12
 
 
 _FP32_BYTES = 4.0
+_PARTIAL_DOUBLE_BUFFERED_PAIR = 4
 
 
 IMPLEMENTATION = "rotary_position_embedding"
@@ -160,7 +163,14 @@ CACHE_ABIS = frozenset({
 })
 
 
-ROTARY_LEAF_ABIS = APPLY_ABIS | CACHE_ABIS | {PRECOMPUTE_ABI, SISO_ABI, ROTARY_MUL_ABI}
+QKV_RMSNORM_ROPE_CACHE_ABIS = frozenset({
+    "QkvRmsNormRopeCache",
+    f"{CANN_ENTRY_PREFIX}QkvRmsNormRopeCache",
+    "qkv_rms_norm_rope_cache",
+})
+
+
+ROTARY_LEAF_ABIS = APPLY_ABIS | CACHE_ABIS | QKV_RMSNORM_ROPE_CACHE_ABIS | {PRECOMPUTE_ABI, SISO_ABI, ROTARY_MUL_ABI}
 ROTARY_TRITON_IDS = frozenset(kernel.value for kernel in ROTARY_TRITON_KERNELS)
 
 
@@ -249,6 +259,20 @@ _NS_PER_MS = 1_000_000
 _SIMT_WARP_LANES = 32
 
 
+_PA_NZ_SCATTER_BYTES = 32
+_QKV_CACHE_MPMD_K_SHARE = 0.6
+_QKV_CACHE_MPMD_CEIL_BIAS = 0.999999
+_QKV_RMSNORM_ALU_OPS_PER_ELEM = 3
+_QKV_ROPE_ALU_OPS_PER_ELEM = 4
+_QKV_QUANT_ALU_OPS_PER_ELEM = 3
+_QKV_CACHE_UB_RESERVED_BYTES = 1024
+_QKV_CACHE_GAMMA_COUNT = 2
+_QKV_CACHE_QUANT_PARAM_PLANES = 2
+_QKV_CACHE_MIN_KV_CORES = 2
+_QKV_CACHE_PA_NZ_RANK = 4
+_QKV_CACHE_INT8_BYTES = 1
+
+
 def _check_deferred_primitive(*selectors: str) -> None:
     for selector in selectors:
         compact = "".join(char for char in selector.lower() if char.isalnum())
@@ -261,10 +285,18 @@ def _check_deferred_primitive(*selectors: str) -> None:
 
 _QUERY_NAMES = ("query", "q", "query_in", "query_in_gm_ptr", "x", "input", "output")
 _KEY_NAMES = ("key", "k", "key_in", "key_in_gm_ptr")
+_QKV_NAMES = ("qkv", "in_qkv", "x", "input")
+_COS_NAMES = ("cos", "cosine", "cos_gm_ptr")
+_SIN_NAMES = ("sin", "sine", "sin_gm_ptr")
 _COEFFICIENT_NAMES = ("cos_sin_cache", "cos_sin", "cos_sin_table", "cos_sin_cache_gm_ptr", "cos_sin_ptr", "cache")
-_POSITION_NAMES = ("positions", "position_ids", "pos_ptr", "positions_ptr", "positions_gm_ptr")
-_QUERY_OUTPUT_NAMES = ("out_q", "query", "q", "query_out", "query_out_gm_ptr", "y", "output", "out", "cos_sin_table")
-_KEY_OUTPUT_NAMES = ("out_k", "key", "k", "key_out", "key_out_gm_ptr")
+_POSITION_NAMES = ("positions", "position_ids", "pos_ptr", "positions_ptr", "positions_gm_ptr", "index", "slot_mapping")
+_QUERY_OUTPUT_NAMES = ("out_q", "query", "q", "q_out", "query_out", "query_out_gm_ptr", "y", "output", "out", "cos_sin_table")
+_KEY_OUTPUT_NAMES = ("out_k", "key", "k", "k_out", "key_out", "key_out_gm_ptr")
+_K_CACHE_NAMES = ("k_cache", "key_cache")
+_V_CACHE_NAMES = ("v_cache", "value_cache")
+_GAMMA_Q_NAMES = ("gamma_q", "q_weight", "q_norm_weight")
+_GAMMA_K_NAMES = ("gamma_k", "k_weight", "k_norm_weight")
+_K_SCALE_NAMES = ("k_scale", "k_cache_scale", "v_scale", "v_cache_scale")
 
 
 def _rotary_port(ports: tuple[TensorPortContract, ...], names: tuple[str, ...]) -> Slot[PortName]:
@@ -276,6 +308,17 @@ def _rotary_input(op: PhysicalKernelOp, names: tuple[str, ...]) -> TensorPortCon
     if port.present:
         return next(item for item in op.input_ports if item.port_name == port.value.value)
     return next((layout for layout in op.inputs if layout.name.rsplit(".", 1)[-1] in names), None)
+
+
+def _rotary_output(op: PhysicalKernelOp, names: tuple[str, ...]) -> TensorPortContract | PhysicalTensorLayout | None:
+    port = _rotary_port(op.output_ports, names)
+    if port.present:
+        return next(item for item in op.output_ports if item.port_name == port.value.value)
+    return next((layout for layout in op.outputs if layout.name.rsplit(".", 1)[-1] in names), None)
+
+
+def _is_membase_soc(hw: ResolvedHardwareEnv) -> bool:
+    return hw.arch_preset == DAV_2201_PRESET or (not hw.arch_preset and hw.soc_arch in {"A2", "A3"})
 
 
 class RotaryPhysics:
@@ -293,15 +336,18 @@ class RotaryPhysics:
             return evaluate_triton_program(spec.triton_program.value, hw, op=op)
         if abi.implementation_id in ROTARY_TRITON_IDS:
             return evaluate_triton_program(triton_program_for_op(op), hw, op=op)
-        invocation = _rotary_invocation(op, spec)
         if not hw.microarch.present:
             raise ValueError("rotary_requires_aiv_microarchitecture")
         arch = hw.microarch.value
-
         overlap = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
         capture = op.capture_eligibility.value_or(CaptureEligibility(
             op.capture_mode != "eager", op.capture_mode, "device_kernel",
         ))
+        if (abi.implementation_id in QKV_RMSNORM_ROPE_CACHE_ABIS
+                or abi.aclnn_symbol in QKV_RMSNORM_ROPE_CACHE_ABIS):
+            return _build_qkv_rmsnorm_rope_cache_program(op, spec, hw, arch, overlap, capture)
+        invocation = _rotary_invocation(op, spec)
+
         triton = abi.launch_path == "triton"
         cache = None if triton else _mrope_cache(op, spec, invocation)
         if cache is not None:
@@ -309,7 +355,15 @@ class RotaryPhysics:
 
         tokens, heads = invocation.tokens, invocation.heads
         cores = overlap.aiv_core_partition or tuple(range(arch.aiv_count))
-        part = _owner_partition(tokens, 1 if invocation.dual or triton else heads, len(cores))
+        mixed_partial = invocation.partial_inplace and all(
+            row == invocation.width * _FP32_BYTES for row in invocation.coefficient_rows
+        )
+        membase = _is_membase_soc(hw)
+        # On A2/A3 membase, InplacePartialRotaryMul and RotaryPositionEmbedding split
+        # strictly along tokens min(T, aiv); only A5 regbase splits across heads.
+        token_only = invocation.dual or triton or membase
+        balanced_token_split = token_only and membase
+        part = _owner_partition(tokens, 1 if token_only else heads, len(cores))
         cycle_ms = MS_PER_SECOND / arch.nominal_clock_hz if arch.nominal_clock_hz else 0.0
         simt_rate = (hw.primitive_band("P11_simt", "simt_warp_instructions_per_s_per_aiv").value_or(0.0)
                      if invocation.precompute else 0.0)
@@ -344,11 +398,8 @@ class RotaryPhysics:
             ),)
         load_flag = hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(0.0)
         store_flag = hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0)
-        envelope = next(iter(hw.dispatch_envelope.entries), None)
-        dispatch = max(envelope.aiv_floor_ms(part["owners"]), envelope.aiv_first_issue_ms) if (
-            envelope is not None and tokens
-        ) else 0.0
-        launch_floor = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0) if triton and tokens else 0.0
+        # Launch/issue pacing (including first_issue_ms) is owned solely by the runtime queue.
+        launch_floor = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0) if tokens else 0.0
 
         inputs, outputs = op.input_ports, op.output_ports
         query_port, key_port = _rotary_port(inputs, _QUERY_NAMES), _rotary_port(inputs, _KEY_NAMES)
@@ -357,20 +408,31 @@ class RotaryPhysics:
             query_out = Slot.of(PortName(outputs[0].port_name))
         cache_port = _rotary_port(inputs, _COEFFICIENT_NAMES)
         position_port = _rotary_port(inputs, _POSITION_NAMES)
-        cos = _rotary_port(inputs, ("cos", "cosine", "cos_gm_ptr"))
-        sin = _rotary_port(inputs, ("sin", "sine", "sin_gm_ptr"))
+        cos = _rotary_port(inputs, _COS_NAMES)
+        sin = _rotary_port(inputs, _SIN_NAMES)
         coefficient_ports = (cos if cos.present else cache_port, sin if sin.present else cache_port)
         stages, edges = [], []
         reads = writes = hits = mte2 = flops = ub_peak = 0
         if tokens:
-            token_block = part["block_factor"] if tokens > 1 else 1
-            head_block = heads if invocation.dual or triton else part["block_factor_n"]
             die = op.occurrence_key[2]
-            starts = product(range(0, tokens, token_block), range(0, heads, head_block))
-            for owner_idx, (token_start, head_start) in enumerate(starts):
+            if balanced_token_split:
+                active_owners = min(tokens, len(cores))
+                per_owner, extra = divmod(tokens, max(active_owners, 1))
+                token_block = per_owner + int(extra > 0)
+                head_block = heads
+                slices = [
+                    (per_owner + int(idx < extra), heads, 0)
+                    for idx in range(active_owners)
+                ]
+            else:
+                token_block = part["block_factor"] if tokens > 1 else 1
+                head_block = heads if token_only else part["block_factor_n"]
+                slices = [
+                    (min(tokens - t_start, token_block), min(heads - h_start, head_block), h_start)
+                    for t_start, h_start in product(range(0, tokens, token_block), range(0, heads, head_block))
+                ]
+            for owner_idx, (owner_tokens, owner_heads, head_start) in enumerate(slices):
                 owner = cores[owner_idx]
-                owner_tokens = min(tokens - token_start, token_block)
-                owner_heads = min(heads - head_start, head_block)
                 rows = owner_tokens * owner_heads
                 activation = rows * input_row
                 output = rows * output_row
@@ -386,6 +448,13 @@ class RotaryPhysics:
                     raise ValueError("rotary_row_exceeds_ub")
                 tiles = owner_tokens * (-(-owner_heads // tile_rows))
                 ub = coeff_ub + min(owner_heads, tile_rows) * data_ub
+                if mixed_partial:
+                    tiles, ub, coefficient_copies = _partial_tiles(
+                        arch.ub_bytes, invocation.width, token_block, head_block, owner_tokens, owner_heads,
+                        membase=membase, single_shared=tokens == 1 and heads > 1,
+                    )
+                    coeff_service = coefficient_copies * coeff_row
+                    coeff_miss = coeff_service - hit + position_service
                 if invocation.dual:
                     # BAB ApplyRotaryPosEmb assigns full tokens and stages a
                     # token/head tile per queue. Cached RoPE gathers per token.
@@ -492,15 +561,15 @@ class RotaryPhysics:
             l2_hit_bytes=hits, l2_miss_bytes=reads + writes,
             hbm_read_bytes=reads, hbm_write_bytes=writes,
         )
-        bound = _lower_bound(arch, work, memory, vector_peak, l2_rate, max(dispatch, launch_floor))
+        bound = _lower_bound(arch, work, memory, vector_peak, l2_rate, launch_floor)
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
             "AIV", capture, bound, hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
         )
         floor = LowerBoundFloor(
             minimum_ms=max(launch_floor, bound.hbm_floor_us / MS_PER_SECOND),
-            setup_ms=dispatch + (simt_launch if tokens else 0.0),
-            provenance="p15_dispatch_envelope" if dispatch else "none",
+            setup_ms=simt_launch if tokens else 0.0,
+            provenance="hardware_invocation" if launch_floor else "none",
         )
         return LeafExecutionProgram(
             op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, overlap,
@@ -602,8 +671,8 @@ def _rotary_invocation(op: PhysicalKernelOp, spec: VectorNormKernelSpec) -> _Rot
     output_row = math.ceil(input_width * dtype_bytes(spec.output_dtype))
     cache = route in {CACHE_ABI, SISO_ABI}
     positions = _position_row_bytes(op, tokens, required=route == CACHE_ABI) if cache else 0
-    coeff_row = _cache_row_bytes(op, width, rotary.coefficient_dtype)
-    coeff_rows = (coeff_row,) if cache else (coeff_row,) * COS_SIN_TENSOR_COUNT
+    coeff_rows = _coefficient_rows(op, width, rotary.coefficient_dtype, single_cache=cache)
+    mixed_fp32_coeff = all(row == math.ceil(width * _FP32_BYTES) for row in coeff_rows)
     key = _rotary_input(op, _KEY_NAMES)
     if route == "apply_qk" or (route == CACHE_ABI and key is not None):
         k_heads = heads
@@ -618,7 +687,7 @@ def _rotary_invocation(op: PhysicalKernelOp, spec: VectorNormKernelSpec) -> _Rot
             position = _rotary_input(op, _POSITION_NAMES)
             if position is not None and tokens:
                 sections = math.prod(position.logical_shape) // tokens
-            coeff_rows = (coeff_row // COS_SIN_TENSOR_COUNT,) * COS_SIN_TENSOR_COUNT
+            coeff_rows = (coeff_rows[0] // COS_SIN_TENSOR_COUNT,) * COS_SIN_TENSOR_COUNT
         casts = int(dtype_bytes(spec.input_dtype) != dtype_bytes(spec.compute_dtype))
         casts += int(dtype_bytes(spec.output_dtype) != dtype_bytes(spec.compute_dtype))
         return _RotaryInvocation(
@@ -626,8 +695,9 @@ def _rotary_invocation(op: PhysicalKernelOp, spec: VectorNormKernelSpec) -> _Rot
             position_row_bytes=positions, q_heads=heads, k_heads=k_heads, casts_per_element=casts,
             cache_sections=sections,
         )
-    casts = (int(dtype_bytes(spec.input_dtype) != dtype_bytes(spec.compute_dtype))
-             + int(dtype_bytes(spec.output_dtype) != dtype_bytes(spec.compute_dtype))) if route in {IMPLEMENTATION, SISO_ABI} else 0
+    compute_bytes = _FP32_BYTES if mixed_fp32_coeff else dtype_bytes(spec.compute_dtype)
+    casts = (int(dtype_bytes(spec.input_dtype) != compute_bytes)
+             + int(dtype_bytes(spec.output_dtype) != compute_bytes)) if route in {IMPLEMENTATION, SISO_ABI, ABI_IMPLEMENTATION} else 0
     return _RotaryInvocation(
         tokens, heads, width, input_row, output_row, coeff_rows, rotary.interleaved,
         position_row_bytes=positions, casts_per_element=casts, partial_inplace=rotary.partial_inplace,
@@ -637,6 +707,19 @@ def _rotary_invocation(op: PhysicalKernelOp, spec: VectorNormKernelSpec) -> _Rot
 def _cache_row_bytes(op: PhysicalKernelOp, width: int, default_dtype: str) -> int:
     cache = _rotary_input(op, _COEFFICIENT_NAMES)
     return math.ceil(width * dtype_bytes(cache.dtype if cache is not None else default_dtype))
+
+
+def _coefficient_rows(
+    op: PhysicalKernelOp, width: int, default_dtype: str, *, single_cache: bool,
+) -> tuple[int, ...]:
+    if single_cache:
+        return (_cache_row_bytes(op, width, default_dtype),)
+    cache = _rotary_input(op, _COEFFICIENT_NAMES)
+    cos = _rotary_input(op, _COS_NAMES) or cache
+    sin = _rotary_input(op, _SIN_NAMES) or cache
+    cos_bytes = math.ceil(width * dtype_bytes(cos.dtype if cos is not None else default_dtype))
+    sin_bytes = math.ceil(width * dtype_bytes(sin.dtype if sin is not None else default_dtype))
+    return (cos_bytes, sin_bytes)
 
 
 def _round_up(amount: int, unit: int) -> int:
@@ -755,8 +838,7 @@ def _build_mrope_program(
     if owners and ub_rows < 1:
         raise ValueError("rotary_row_exceeds_ub")
 
-    envelope = next(iter(hw.dispatch_envelope.entries), None)
-    dispatch = max(envelope.aiv_floor_ms(owners), envelope.aiv_first_issue_ms) if envelope and owners else 0.0
+    launch_floor = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0) if owners else 0.0
     cycle_ms = MS_PER_SECOND / arch.nominal_clock_hz if arch.nominal_clock_hz else 0.0
     load_caps, store_caps = _stage_caps(hw)
     peak = dict(hw.vector_peaks_tflops)["fp32"]
@@ -899,8 +981,7 @@ def _build_mrope_program(
                 reads += amount
             copy_in, copy_out = f"viewcopy_load_{label}", f"viewcopy_store_{label}"
             stages.extend((
-                LeafStageSpec(copy_in, stream_id=op.stream_id, hbm_accesses=(access,),
-                              latency_ms=envelope.aiv_first_issue_ms if envelope else 0.0),
+                LeafStageSpec(copy_in, stream_id=op.stream_id, hbm_accesses=(access,)),
                 LeafStageSpec(copy_out, stream_id=op.stream_id,
                               hbm_accesses=(_mrope_access(die, amount, amount, sector, write=True,
                                                           operand_port=outputs[label]),)),
@@ -922,7 +1003,7 @@ def _build_mrope_program(
     memory = MemoryFootprintDelta(ub_peak_bytes=ub_peak, hbm_read_bytes=reads, hbm_write_bytes=writes,
                                   l2_hit_bytes=hits, l2_miss_bytes=reads + writes,
                                   workspace_peak_bytes=temporary_bytes)
-    bound = _lower_bound(arch, work, memory, peak, None, dispatch)
+    bound = _lower_bound(arch, work, memory, peak, None, launch_floor)
     lineage = CaptureAndCalibrationLineage(
         op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
         "AIV", capture, bound, hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
@@ -930,10 +1011,308 @@ def _build_mrope_program(
     return LeafExecutionProgram(
         op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, overlap,
         emitted_ports=op.output_ports, stages=tuple(stages), sync_edges=tuple(edges),
-        floor=LowerBoundFloor(minimum_ms=bound.hbm_floor_us / MS_PER_SECOND, setup_ms=dispatch,
-                              provenance="p15_dispatch_envelope" if dispatch else "none"),
+        floor=LowerBoundFloor(minimum_ms=max(launch_floor, bound.hbm_floor_us / MS_PER_SECOND),
+                              provenance="hardware_invocation" if launch_floor else "none"),
         memory_delta=memory,
     )
+
+
+def _qkv_rmsnorm_rope_cache_owners(
+    tokens: int, h_q: int, h_k: int, h_v: int, aiv_total: int, *, membase: bool,
+) -> tuple[int, int, int, int]:
+    """Return (active_cores, q_cores, k_cores, v_cores) for QkvRmsNormRopeCache."""
+    if tokens <= 0 or aiv_total <= 0:
+        return 0, 0, 0, 0
+    if not membase:
+        # Arch35 regbase partitions strictly across tokens min(T, aiv).
+        used = min(aiv_total, tokens)
+        block_factor = -(-tokens // used)
+        active = -(-tokens // block_factor)
+        return active, active, active, active
+    # Arch22 DS MPMD partitions across (Q, K, V) heads to saturate all AIV cores.
+    total_heads = h_q + h_k + h_v
+    token_sum_q = tokens * h_q
+    token_sum_k = tokens * h_k
+    token_sum_v = tokens * h_v
+    core_num_kv = (
+        (aiv_total * (h_k + h_v)) // total_heads
+        if aiv_total * (h_k + h_v) >= total_heads
+        else _QKV_CACHE_MIN_KV_CORES
+    )
+    core_num_kv = min(aiv_total, max(_QKV_CACHE_MIN_KV_CORES, core_num_kv)) if aiv_total >= _QKV_CACHE_MIN_KV_CORES else 1
+    if core_num_kv <= _QKV_CACHE_MIN_KV_CORES:
+        core_num_k = 1
+        core_num_v = max(1, core_num_kv - core_num_k)
+    else:
+        raw_k = int(core_num_kv * _QKV_CACHE_MPMD_K_SHARE + _QKV_CACHE_MPMD_CEIL_BIAS)
+        core_num_k = core_num_kv - 1 if raw_k >= core_num_kv else max(1, raw_k)
+        core_num_v = core_num_kv - core_num_k
+    block_factor_k = -(-token_sum_k // core_num_k)
+    block_dim_k = -(-token_sum_k // block_factor_k)
+    block_factor_v = -(-token_sum_v // core_num_v)
+    block_dim_v = -(-token_sum_v // block_factor_v)
+    core_num_q = max(1, aiv_total - block_dim_k - block_dim_v)
+    block_factor_q = -(-token_sum_q // core_num_q)
+    block_dim_q = -(-token_sum_q // block_factor_q)
+    active = min(aiv_total, block_dim_q + block_dim_k + block_dim_v)
+    return active, block_dim_q, block_dim_k, block_dim_v
+
+
+def _resolve_qkv_cache_geometry(
+    op: PhysicalKernelOp, spec: VectorNormKernelSpec,
+) -> tuple[int, int, int, int, int, int, int, int, int, int]:
+    """Recover (tokens, h_q, h_k, h_v, head_dim, rope_dim, qkv_b, k_b, v_b, cos_b)."""
+    qkv_in = _rotary_input(op, _QKV_NAMES)
+    q_out = _rotary_output(op, _QUERY_OUTPUT_NAMES)
+    k_cache = _rotary_output(op, _K_CACHE_NAMES) or _rotary_input(op, _K_CACHE_NAMES)
+    v_cache = _rotary_output(op, _V_CACHE_NAMES) or _rotary_input(op, _V_CACHE_NAMES)
+    cos_in = _rotary_input(op, _COS_NAMES)
+    rotary = spec.rotary.value if spec.rotary.present else None
+
+    head_dim = spec.head_dim or (rotary.head_dim if rotary is not None else 0)
+    if head_dim <= 0:
+        raise ValueError("qkv_rmsnorm_rope_cache_requires_head_dim")
+    rope_dim = (rotary.rotary_width if rotary is not None else head_dim) or head_dim
+    tokens = (
+        qkv_in.logical_shape[0]
+        if qkv_in is not None and len(qkv_in.logical_shape) >= 2
+        else (q_out.logical_shape[0] if q_out is not None and len(q_out.logical_shape) >= 2 else spec.rows)
+    )
+    q_width = math.prod(q_out.logical_shape[1:]) if q_out is not None and len(q_out.logical_shape) >= 2 else 0
+    h_q = (q_width // head_dim) if q_width else (rotary.num_heads if rotary is not None else spec.num_heads)
+    qkv_width = math.prod(qkv_in.logical_shape[1:]) if qkv_in is not None and len(qkv_in.logical_shape) >= 2 else spec.width
+    h_k = 0
+    if k_cache is not None and len(k_cache.logical_shape) == _QKV_CACHE_PA_NZ_RANK:
+        h_k = (k_cache.logical_shape[1] * k_cache.logical_shape[3]) // head_dim
+    if h_k <= 0 and qkv_width > h_q * head_dim:
+        h_k = (qkv_width // head_dim - h_q) // 2
+    if h_k <= 0:
+        h_k = h_q
+    h_v = h_k
+    if v_cache is not None and len(v_cache.logical_shape) == _QKV_CACHE_PA_NZ_RANK:
+        h_v = (v_cache.logical_shape[1] * v_cache.logical_shape[3]) // head_dim
+    if tokens < 0 or h_q < 1 or h_k < 1 or h_v < 1 or rope_dim < 2 or rope_dim % 2:
+        raise ValueError("qkv_rmsnorm_rope_cache_invalid_geometry")
+    qkv_bytes = math.ceil(dtype_bytes(qkv_in.dtype if qkv_in is not None else spec.input_dtype))
+    k_bytes = math.ceil(dtype_bytes(k_cache.dtype if k_cache is not None else spec.output_dtype))
+    v_bytes = math.ceil(dtype_bytes(v_cache.dtype if v_cache is not None else spec.output_dtype))
+    cos_default = rotary.coefficient_dtype if rotary is not None else spec.input_dtype
+    cos_bytes = math.ceil(dtype_bytes(cos_in.dtype if cos_in is not None else cos_default))
+    return tokens, h_q, h_k, h_v, head_dim, rope_dim, qkv_bytes, k_bytes, v_bytes, cos_bytes
+
+
+def _build_qkv_rmsnorm_rope_cache_program(
+    op: PhysicalKernelOp, spec: VectorNormKernelSpec, hw: ResolvedHardwareEnv,
+    arch: DieMicroarchSpec, overlap: StreamOverlapContract, capture: CaptureEligibility,
+) -> LeafExecutionProgram:
+    """White-box physics for QkvRmsNormRopeCache (A3 MPMD vs A5 token-only + PA_NZ 32B scatter)."""
+    abi = op.abi_binding
+    tokens, h_q, h_k, h_v, head_dim, rope_dim, qkv_b, k_b, v_b, cos_b = _resolve_qkv_cache_geometry(op, spec)
+    cores = overlap.aiv_core_partition or tuple(range(arch.aiv_count))
+    membase = _is_membase_soc(hw)
+    active, q_cores, k_cores, v_cores = _qkv_rmsnorm_rope_cache_owners(
+        tokens, h_q, h_k, h_v, len(cores), membase=membase,
+    )
+    active_units = cores[:active]
+    q_units = cores[:min(q_cores, len(cores))] if membase else active_units
+    kv_units = (cores[len(q_units):min(len(cores), len(q_units) + k_cores + v_cores)] or active_units) if membase else active_units
+    die = op.occurrence_key[2]
+    sector = arch.l2_sector_bytes
+    scatter_sector = max(_PA_NZ_SCATTER_BYTES, sector)
+    is_k_quant = k_b == _QKV_CACHE_INT8_BYTES
+    is_v_quant = v_b == _QKV_CACHE_INT8_BYTES
+    qkv_read = tokens * (h_q + h_k + h_v) * head_dim * qkv_b
+    gamma_read = _QKV_CACHE_GAMMA_COUNT * head_dim * qkv_b
+    cos_sin_read = COS_SIN_TENSOR_COUNT * tokens * rope_dim * cos_b
+    index_read = tokens * _INT64_POSITION_BYTES
+    quant_param_read = (
+        _QKV_CACHE_QUANT_PARAM_PLANES
+        * ((h_k if is_k_quant else 0) + (h_v if is_v_quant else 0))
+        * head_dim * int(_FP32_BYTES)
+    )
+    q_write = tokens * h_q * head_dim * qkv_b
+    k_cache_logical = tokens * h_k * head_dim * k_b
+    v_cache_logical = tokens * h_v * head_dim * v_b
+    k_chunks = -(-k_cache_logical // _PA_NZ_SCATTER_BYTES) if k_cache_logical else 0
+    v_chunks = -(-v_cache_logical // _PA_NZ_SCATTER_BYTES) if v_cache_logical else 0
+    k_scatter_dram = k_chunks * scatter_sector
+    v_scatter_dram = v_chunks * scatter_sector
+
+    load_caps, store_caps = _stage_caps(hw)
+    scatter_bw = hw.gather_cold_bw(_PA_NZ_SCATTER_BYTES, scatter=True)
+    mte3_per_aiv = hw.primitive_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv").value_or(0.0)
+    kv_store_caps: tuple[PipeCapTerm, ...] = (
+        (PipeCapTerm("mte3", mte3_per_aiv * len(kv_units) / MS_PER_SECOND, rate_scope="chip_total"),)
+        if mte3_per_aiv and kv_units else ()
+    )
+    if scatter_bw.found and kv_units:
+        kv_store_caps += (
+            PipeCapTerm("hbm_w", scatter_bw.value * len(kv_units) / (arch.aiv_count * MS_PER_SECOND), rate_scope="chip_total"),
+        )
+    elif store_caps:
+        kv_store_caps += tuple(cap for cap in store_caps if cap.pipe == "hbm_w")
+
+    qkv_port = _rotary_port(op.input_ports, _QKV_NAMES)
+    gamma_q_port = _rotary_port(op.input_ports, _GAMMA_Q_NAMES)
+    gamma_k_port = _rotary_port(op.input_ports, _GAMMA_K_NAMES)
+    cos_port = _rotary_port(op.input_ports, _COS_NAMES)
+    sin_port = _rotary_port(op.input_ports, _SIN_NAMES)
+    index_port = _rotary_port(op.input_ports, _POSITION_NAMES)
+    q_out_port = _rotary_port(op.output_ports, _QUERY_OUTPUT_NAMES)
+    k_cache_port = _rotary_port(op.output_ports, _K_CACHE_NAMES)
+    if not k_cache_port.present:
+        k_cache_port = _rotary_port(op.input_ports, _K_CACHE_NAMES)
+    v_cache_port = _rotary_port(op.output_ports, _V_CACHE_NAMES)
+    if not v_cache_port.present:
+        v_cache_port = _rotary_port(op.input_ports, _V_CACHE_NAMES)
+
+    stages: list[LeafStageSpec] = []
+    edges: list[SyncEdge] = []
+    reads = writes = mte2 = mte3 = flops = ub_peak = 0
+    precision: ComputePrecision = "fp32"
+    vector_peak = dict(hw.vector_peaks_tflops)[precision] if tokens else 0.0
+    if tokens and active_units:
+        read_accesses = [
+            _mrope_access(die, qkv_read, _round_up(qkv_read, _UB_ALIGNMENT_BYTES), sector, operand_port=qkv_port),
+            _mrope_access(die, gamma_read // 2, _round_up(gamma_read // 2, _UB_ALIGNMENT_BYTES), sector, operand_port=gamma_q_port),
+            _mrope_access(die, gamma_read // 2, _round_up(gamma_read // 2, _UB_ALIGNMENT_BYTES), sector, operand_port=gamma_k_port),
+            _mrope_access(die, cos_sin_read // 2, _round_up(cos_sin_read // 2, _UB_ALIGNMENT_BYTES), sector, operand_port=cos_port),
+            _mrope_access(die, cos_sin_read // 2, _round_up(cos_sin_read // 2, _UB_ALIGNMENT_BYTES), sector, operand_port=sin_port),
+            _mrope_access(die, index_read, _round_up(index_read, _UB_ALIGNMENT_BYTES), sector, operand_port=index_port),
+        ]
+        if quant_param_read:
+            k_scale_port = _rotary_port(op.input_ports, _K_SCALE_NAMES)
+            read_accesses.append(_mrope_access(
+                die, quant_param_read, _round_up(quant_param_read, _UB_ALIGNMENT_BYTES), sector, operand_port=k_scale_port,
+            ))
+        reads = int(sum(access.dram_service_bytes for access in read_accesses))
+        mte2 = sum(access.aligned_bytes for access in read_accesses)
+
+        qk_heads = tokens * (h_q + h_k)
+        norm_ops = qk_heads * (head_dim * (_QKV_RMSNORM_ALU_OPS_PER_ELEM + 2) + 1)
+        rope_ops = qk_heads * rope_dim * _QKV_ROPE_ALU_OPS_PER_ELEM
+        quant_elems = tokens * ((h_k if is_k_quant else 0) + (h_v if is_v_quant else 0)) * head_dim
+        quant_ops = quant_elems * _QKV_QUANT_ALU_OPS_PER_ELEM
+        casts = qk_heads * head_dim * 2 if qkv_b < int(_FP32_BYTES) else 0
+        flops = norm_ops + rope_ops + quant_ops + casts
+
+        q_out_access = _mrope_access(die, q_write, _round_up(q_write, _UB_ALIGNMENT_BYTES), sector, write=True, operand_port=q_out_port)
+        k_scatter_access = DirectionalHbmAccess(
+            die, "write", k_cache_logical, k_chunks * _PA_NZ_SCATTER_BYTES,
+            0, k_scatter_dram, scatter_sector, k_scatter_dram, "mte3", operand_port=k_cache_port,
+        )
+        v_scatter_access = DirectionalHbmAccess(
+            die, "write", v_cache_logical, v_chunks * _PA_NZ_SCATTER_BYTES,
+            0, v_scatter_dram, scatter_sector, v_scatter_dram, "mte3", operand_port=v_cache_port,
+        )
+        writes = int(
+            q_out_access.dram_service_bytes
+            + k_scatter_access.dram_service_bytes
+            + v_scatter_access.dram_service_bytes
+        )
+        mte3 = q_out_access.aligned_bytes + k_scatter_access.aligned_bytes + v_scatter_access.aligned_bytes
+        per_token_ub = (
+            (h_q + h_k + h_v) * head_dim * qkv_b
+            + COS_SIN_TENSOR_COUNT * rope_dim * cos_b
+            + h_k * head_dim * k_b + h_v * head_dim * v_b
+        )
+        ub_peak = min(arch.ub_bytes, gamma_read + quant_param_read + per_token_ub + _QKV_CACHE_UB_RESERVED_BYTES)
+
+        nominal = vector_peak * _OPS_PER_TFLOP / arch.aiv_count
+        measured = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv").value_or(0.0)
+        vec_cap = PipeCapTerm("aiv", min(nominal, measured or nominal) / MS_PER_SECOND, rate_scope="per_aiv")
+        flag_ns = hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(0.0)
+        load_flag = hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(flag_ns) / _NS_PER_MS
+        store_flag = hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(flag_ns) / _NS_PER_MS
+        alloc = BufferAllocation("qkv_cache_ub", "ub", ub_peak, active_units, lifetime="invocation")
+        stages = [
+            LeafStageSpec(
+                "load_qkv_inputs", allocations=(alloc,), stream_id=op.stream_id,
+                hbm_accesses=tuple(read_accesses), placement=(PipePlacement("mte2_aiv", active_units),),
+                caps=load_caps, latency_ms=load_flag,
+            ),
+            LeafStageSpec(
+                "rmsnorm_rope_compute", ResourceWorkTerms(aiv_ops_by_dtype=((precision, flops),)),
+                stream_id=op.stream_id, placement=(PipePlacement("aiv", active_units),),
+                caps=(vec_cap,),
+            ),
+            LeafStageSpec(
+                "store_q_out", stream_id=op.stream_id,
+                hbm_accesses=(q_out_access,), placement=(PipePlacement("mte3", q_units),),
+                caps=store_caps, latency_ms=store_flag,
+            ),
+            LeafStageSpec(
+                "scatter_pa_nz_kv_cache", stream_id=op.stream_id,
+                allocations=(BufferAllocation(alloc.name, "ub", ub_peak, active_units, "release"),),
+                hbm_accesses=(k_scatter_access, v_scatter_access),
+                placement=(PipePlacement("mte3", kv_units),),
+                caps=kv_store_caps, latency_ms=store_flag,
+            ),
+        ]
+        edges = [
+            SyncEdge("load_qkv_inputs", "rmsnorm_rope_compute"),
+            SyncEdge("rmsnorm_rope_compute", "store_q_out"),
+        ]
+        if membase:
+            edges.append(SyncEdge("rmsnorm_rope_compute", "scatter_pa_nz_kv_cache"))
+        else:
+            edges.append(SyncEdge("store_q_out", "scatter_pa_nz_kv_cache"))
+
+    launch_floor = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0) if tokens else 0.0
+    work = ResourceWorkTerms(
+        aiv_ops_by_dtype=((precision, flops),) if flops else (),
+        mte2_aiv_bytes=mte2, mte3_bytes=mte3, hbm_read_bytes=reads, hbm_write_bytes=writes,
+    )
+    memory = MemoryFootprintDelta(
+        ub_peak_bytes=ub_peak, l2_miss_bytes=reads + writes, hbm_read_bytes=reads, hbm_write_bytes=writes,
+    )
+    bound = _lower_bound(arch, work, memory, vector_peak, None, launch_floor)
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
+        "AIV", capture, bound, hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, overlap,
+        emitted_ports=op.output_ports, stages=tuple(stages), sync_edges=tuple(edges),
+        floor=LowerBoundFloor(minimum_ms=max(launch_floor, bound.hbm_floor_us / MS_PER_SECOND),
+                              provenance="hardware_invocation" if launch_floor else "none"),
+        memory_delta=memory,
+    )
+
+
+def _partial_tiles(
+    capacity: int, width: int, block: int, head_block: int, tokens: int, heads: int,
+    *, membase: bool, single_shared: bool,
+) -> tuple[int, int, int]:
+    """Return passes, peak UB and GM coefficient rows for a mixed RoPE owner."""
+    row = _round_up(width * int(_FP32_BYTES), _UB_ALIGNMENT_BYTES)
+    if membase:
+        # InplacePartialRotaryMul membase tiling: a gather index plane is fixed
+        # and both X and Y double buffers hold FP32 rows. When all heads exceed
+        # UB, slice heads inside the same token-parallel core (TilingSplitNMixed).
+        indices = heads * row
+        per_token = _PARTIAL_DOUBLE_BUFFERED_PAIR * (indices + row)
+        if capacity > indices and (capacity - indices) >= per_token:
+            tile = min(block, (capacity - indices) // per_token)
+            return -(-tokens // tile), indices + tile * per_token, tokens
+        coeff = _PARTIAL_DOUBLE_BUFFERED_PAIR * row
+        per_head = (_PARTIAL_DOUBLE_BUFFERED_PAIR + 1) * row
+        head_tile = max(1, min(heads, (capacity - coeff) // per_head))
+        head_slices = -(-heads // head_tile)
+        return tokens * head_slices, min(capacity, head_tile * per_head + coeff), tokens
+    # DAV_3510 AB tiles use two double-buffered BF16 queues plus two
+    # FP32 coefficient queues. In the single broadcast case cos and sin
+    # stay in single buffers across all head tiles.
+    data = _PARTIAL_DOUBLE_BUFFERED_PAIR * _round_up(width * 2, _UB_ALIGNMENT_BYTES)
+    coeff = (2 if single_shared else _PARTIAL_DOUBLE_BUFFERED_PAIR) * row
+    head_tile = min(head_block, (capacity - coeff) // data)
+    if head_tile < 1:
+        raise ValueError("rotary_row_exceeds_ub")
+    per_token = head_tile * data + coeff
+    token_tile = min(block, capacity // per_token)
+    head_slices = -(-heads // head_tile)
+    copies = tokens if single_shared else tokens * head_slices
+    return head_slices * -(-tokens // token_tile), per_token * token_tile, copies
 
 
 def _vector_work(

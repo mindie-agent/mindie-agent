@@ -450,7 +450,7 @@ class RaggedGeometry:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class OpSpec:
+class SubgraphOpNode:
     op_id: str
     precision: PrecisionSpec
     tensor_slots: tuple[TensorSlot, ...]
@@ -493,7 +493,7 @@ class SubgraphEdge:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SubgraphSpec:
-    nodes: tuple[OpSpec, ...]
+    nodes: tuple[SubgraphOpNode, ...]
     edges: tuple[SubgraphEdge, ...]
     timed_op_ids: tuple[str, ...]
     boundary: Boundary
@@ -875,7 +875,7 @@ IR_TYPES = (
     CommPayload,
     NativeGeometry,
     RaggedGeometry,
-    OpSpec,
+    SubgraphOpNode,
     SubgraphEdge,
     SubgraphSpec,
     AcquisitionInput,

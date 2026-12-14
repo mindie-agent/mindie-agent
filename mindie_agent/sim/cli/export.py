@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, Unpack
@@ -717,9 +717,8 @@ def _run_oneshot_export(args: argparse.Namespace, execution: SimulationRun) -> _
     from mindie_agent.sim.schema.common import ModelingError
     from mindie_agent.sim.schema.step import ReplayOptions
 
-    from .report import _project_comparison_floor, _report_execution_track, resolve_auto_va_policy
+    from .report import _report_execution_track, resolve_auto_va_policy
 
-    project_floor: Callable[[ExportBundle, ExportBundle], ExportBundle] = _project_comparison_floor
     flags: _OneShotArguments = args
     plan = _export_destinations(args)
     dep_mode = flags.deployment_mode
@@ -771,7 +770,6 @@ def _run_oneshot_export(args: argparse.Namespace, execution: SimulationRun) -> _
             after, pd = _evaluate_pd_export(
                 flags, flags.target_track, flags.observations_after, common_kw, options, baseline=pd,
             )
-            before = project_floor(before, after)
             execution.heartbeat.update(execution.candidate_count, execution.candidate_count, execution.workers)
         check_active_deadline()
         return _publish_exports(args, before, after, plan, pd)
@@ -803,7 +801,6 @@ def _run_oneshot_export(args: argparse.Namespace, execution: SimulationRun) -> _
             raw_after, after_req, flags.observations_after, apply_target_envelope=flags.target_track == "target",
             comparison_baseline=before_eval, **options,
         )
-        before = project_floor(before, after)
     if after is not None:
         execution.heartbeat.update(execution.candidate_count, execution.candidate_count, execution.workers)
     check_active_deadline()

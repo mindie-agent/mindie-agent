@@ -8,15 +8,15 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Metadata normalization, cache keys, and N-stream owner/FIFO helpers.
+"""SSA stream owner/FIFO helpers, contract keys, and collective basis projection.
 
 [Role]
-  Provide canonical layer-normalized operator metadata keys, bounded metadata
-  diffs/patches, rank-token normalization, and N-stream (``N >= 1``) stream
-  owner application helpers for ``mindie_sim.prediction.execution``.
+  Provide canonical SSA contract keys, collective native-basis projection,
+  ledger-bound cost views, and N-stream (``N >= 1``) stream owner application
+  helpers for ``mindie_sim.prediction.execution``.
 
 [Invariants]
-  * Metadata caches are strictly bounded by ``META_CACHE_LIMIT`` /
+  * Caches are strictly bounded by ``META_CACHE_LIMIT`` /
     ``NO_REV_OPS_CACHE_LIMIT`` and cache only immutable structural projections,
     never simulated durations or served counts.
   * Stream helpers impose no fixed two-stream ceiling and preserve per-stream
@@ -31,19 +31,28 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from operator import itemgetter
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard, TypeVar, Unpack
+from typing import TYPE_CHECKING, Protocol, TypedDict, TypeGuard, Unpack
 
 from mindie_agent.core.memo_scope import ScopedMemo
+from mindie_agent.sim.ir.bindings import canonical_json_value
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_PORT_CONTRACT,
+    EMPTY_OP_QUANT_CONTRACT,
+    EMPTY_OP_SHARDING_CONTRACT,
+)
+from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
-from mindie_agent.sim.schema.operators import OpSpec
 
 from ..collectives.band_plan import BandCollectivePlan
 from ..collectives.direct_peer import DirectMeshPlan
 from ..collectives.topology_program import MESH_ALGORITHM, lower_topology_collective
+from ..fusion_regions import lookup_or
 from ..physical_recipe_base import build_plan
 from ..program.binding import _MetadataValue as _MetadataValue
 from ..program.binding import _ServiceCurve as _ServiceCurve
@@ -60,13 +69,11 @@ if TYPE_CHECKING:
     from ..program.binding import RecipeContext
     from ..program.primitives import PrimitiveKey, PrimitiveStore, PrimitiveTiming
     from ..program.stages import NativeProgram
-    from ..runtime.contracts import Event
     from ..runtime.engine_types import Resource
-    from ..runtime.stage import Program, ProgramRuntime
+    from ..runtime.stage import Program
     from ..streams import StreamOwners
 
-# The graph expansion API also supplies external wire annotations here.
-_Metadata: TypeAlias = tuple[tuple[str, _MetadataValue], ...] | Mapping[str, _MetadataValue]
+
 class _PrimitiveLookup(TypedDict):
     key: PrimitiveKey
     timing: PrimitiveTiming | None
@@ -81,28 +88,17 @@ META_CACHE_LIMIT = 512
 NO_REV_OPS_CACHE_LIMIT = 16
 DEFAULT_STREAM_ID = "main"
 
-_SCAN_REBIND_KEYS = frozenset({
-    "state_accesses", "memory_accesses", "memory_bindings", "memory_binding",
-})
-_SCAN_MEM_BIND_KEYS = frozenset({"memory_bindings", "memory_binding"})
-
-_META_KEY_CACHE: ScopedMemo[int, tuple[_Metadata, tuple[Hashable, ...]]] = ScopedMemo()
-_META_SCAN_CACHE: ScopedMemo[int, tuple[_Metadata, bool, bool, bool]] = ScopedMemo()
-_NO_REV_OPS_CACHE: ScopedMemo[int, tuple[OpSpec, ...]] = ScopedMemo()
+_NO_REV_OPS_CACHE: ScopedMemo[int, tuple[LogicalOpNode, ...]] = ScopedMemo()
 _DEVICE_UNITS_CACHE: ScopedMemo[int, tuple[Device, Hashable]] = ScopedMemo()
 
-
-def clear_stream_caches() -> None:
-    """Release bounded structural metadata caches between independent sweep candidates."""
-    device_units = _DEVICE_UNITS_CACHE.table()
-    metadata_keys = _META_KEY_CACHE.table()
-    metadata_scans = _META_SCAN_CACHE.table()
-    no_reverse_ops = _NO_REV_OPS_CACHE.table()
-    for cache in (
-        metadata_keys,
-        metadata_scans, no_reverse_ops, device_units,
-    ):
-        cache.clear()
+_COLLECTIVE_BASIS_ALIASES = {
+    "allgather": "all_gather",
+    "reducescatter": "reduce_scatter",
+    "alltoall": "all_to_all",
+    "alltoallv": "all_to_allv",
+    "allreduce": "all_reduce",
+}
+_NATIVE_BASIS_FLOAT_TOL = 1e-9
 
 
 def _is_metadata_tuple(value: _MetadataValue) -> TypeGuard[tuple[_MetadataValue, ...]]:
@@ -131,10 +127,7 @@ def _freeze_key(value: _MetadataValue) -> Hashable:
     if _is_metadata_set(value):
         return ("__set__", tuple(sorted((_freeze_key(item) for item in value), key=repr)))
     if _is_metadata_mapping(value):
-        return ("__map__", tuple(sorted(
-            ((str(k), _freeze_key(v)) for k, v in value.items()),
-            key=itemgetter(0),
-        )))
+        return ("__map__", tuple(sorted(((str(k), _freeze_key(v)) for k, v in value.items()), key=itemgetter(0))))
     try:
         hash(value)
         return value
@@ -142,78 +135,81 @@ def _freeze_key(value: _MetadataValue) -> Hashable:
         return ("__repr__", type(value), repr(value))
 
 
-def _has_reverse_collective(declared: Mapping[str, _MetadataValue]) -> bool:
-    return bool(declared.get("reverse_of_collective"))
-
-
-def meta_scan_flags(metadata: _Metadata) -> tuple[bool, bool, bool]:
-    """Return cached ``(has_rebind_keys, has_reverse_of_collective, has_mem_bind_keys)``."""
-    metadata_scans = _META_SCAN_CACHE.table()
-    if not metadata:
-        return False, False, False
-    hit = metadata_scans.get(id(metadata))
-    if hit is not None and hit[0] is metadata:
-        return hit[1], hit[2], hit[3]
-    if isinstance(metadata, Mapping):
-        has_reb = any(k in _SCAN_REBIND_KEYS for k in metadata)
-        has_rev = _has_reverse_collective(metadata)
-        has_mb = any(k in _SCAN_MEM_BIND_KEYS for k in metadata)
-    else:
-        has_reb = False
-        has_rev = False
-        has_mb = False
-        for k, v in metadata:
-            if not has_reb and k in _SCAN_REBIND_KEYS:
-                has_reb = True
-            if not has_mb and k in _SCAN_MEM_BIND_KEYS:
-                has_mb = True
-            if k == "reverse_of_collective" and v:
-                has_rev = True
-    if len(metadata_scans) >= META_CACHE_LIMIT:
-        metadata_scans.clear()
-    metadata_scans[id(metadata)] = (metadata, has_reb, has_rev, has_mb)
-    return has_reb, has_rev, has_mb
-
-
-def mark_no_rev_collective(ops: tuple[OpSpec, ...]) -> None:
+def mark_no_rev_collective_logical(nodes: tuple[LogicalOpNode, ...]) -> None:
+    """Record a pure SSA node tuple with no reverse-collective declarations."""
     no_reverse_ops = _NO_REV_OPS_CACHE.table()
     if len(no_reverse_ops) >= NO_REV_OPS_CACHE_LIMIT:
         no_reverse_ops.clear()
-    no_reverse_ops[id(ops)] = ops
+    no_reverse_ops[id(nodes)] = nodes
 
 
-def seed_meta_id_key(metadata: _Metadata, key: tuple[Hashable, ...]) -> None:
-    metadata_keys = _META_KEY_CACHE.table()
-    if len(metadata_keys) >= META_CACHE_LIMIT:
-        metadata_keys.clear()
-    metadata_keys[id(metadata)] = (metadata, key)
+mark_no_rev_collective = mark_no_rev_collective_logical
 
 
-def inherit_meta_id_key(old_meta: _Metadata, new_meta: _Metadata) -> None:
-    metadata_keys = _META_KEY_CACHE.table()
-    hit = metadata_keys.get(id(old_meta))
-    if hit is not None and hit[0] is old_meta:
-        if len(metadata_keys) >= META_CACHE_LIMIT:
-            metadata_keys.clear()
-        metadata_keys[id(new_meta)] = (new_meta, hit[1])
+def _node_wire_bytes(node: LogicalOpNode) -> float:
+    if node.sharding.wire_bytes.present:
+        return float(node.sharding.wire_bytes.value)
+    work = node.execution.lowering.resource_work
+    return float(work.value.hccl_bytes) if (work.present and work.value.hccl_bytes > 0.0) else 0.0
 
 
-def op_meta_key_from_metadata(metadata: _Metadata) -> tuple[Hashable, ...]:
-    """Layer-zero canonical projection of one immutable metadata declaration."""
-    metadata_keys = _META_KEY_CACHE.table()
-    from ..program.physical_key import operator_metadata_key
-    hit = metadata_keys.get(id(metadata))
-    if hit is not None and hit[0] is metadata:
-        return hit[1]
-    key: tuple[Hashable, ...] = operator_metadata_key(metadata, 0, 0)
-    seed_meta_id_key(metadata, key)
-    return key
+def _node_primary_dtype(node: LogicalOpNode) -> str:
+    if node.logical_outputs:
+        return node.logical_outputs[0].dtype.value
+    if node.logical_inputs:
+        return node.logical_inputs[0].dtype.value
+    if node.quant.output_dtype.present:
+        return node.quant.output_dtype.value.value
+    return node.quant.output_format.text_or("")
 
 
-def _op_meta_key(op: OpSpec) -> tuple[Hashable, ...]:
-    """Canonical occurrence-relative projection of one operator's metadata."""
-    from ..program.physical_key import operator_contract_key
-    return operator_contract_key(op)
+def _node_contract_key(node: LogicalOpNode) -> tuple[Hashable, ...]:
+    """Occurrence-relative identity of one SSA LogicalOpNode's typed contracts."""
+    from ..program.physical_key import normalize_graph_value
+
+    sharding = node.sharding
+    if sharding.collective_id.present or sharding.reverse_of_collective.present:
+        sharding = replace(sharding, collective_id=EMPTY_SLOT, reverse_of_collective=EMPTY_SLOT)
+    sections = (
+        ("semantics", node.semantics, EMPTY_SLOT),
+        ("ports", node.ports, EMPTY_OP_PORT_CONTRACT),
+        ("quant", node.quant, EMPTY_OP_QUANT_CONTRACT),
+        ("sharding", sharding, EMPTY_OP_SHARDING_CONTRACT),
+        ("execution", node.execution, EMPTY_OP_EXECUTION_CONTRACT),
+    )
+    key: list[Hashable] = [
+        (name, normalize_graph_value(canonical_json_value(value), node.stage, node.layer_idx))
+        for name, value, empty in sections if value != empty
+    ]
+    if node.capture.present:
+        declaration = node.capture.value
+        if declaration.layer.present:
+            declaration = replace(declaration, layer=Slot.of(declaration.layer.value - node.layer_idx))
+        key.append(("capture", normalize_graph_value(canonical_json_value(declaration), node.stage, node.layer_idx)))
+    return tuple(key)
+
+
+def _node_physical_key_logical(node: LogicalOpNode) -> tuple[Hashable, ...]:
+    from ..program.physical_key import IDENTITY_VERSION, normalize_graph_value
+
+    return (
+        IDENTITY_VERSION,
+        node.semantic_kind,
+        node.role,
+        tuple((s.name, s.shape, s.dtype.value, s.logical_bytes) for s in node.logical_inputs),
+        tuple((s.name, s.shape, s.dtype.value, s.logical_bytes) for s in node.logical_outputs),
+        node.quant_role,
+        node.source_boundary,
+        node.speculative_role.text_or(""),
+        node.kv_pointwise_kind.text_or(""),
+        normalize_graph_value(canonical_json_value(node.logical_attrs), node.stage, node.layer_idx),
+        _node_contract_key(node),
+    )
+
+
+def _op_meta_key(op: LogicalOpNode) -> tuple[Hashable, ...]:
+    """Canonical occurrence-relative projection of one node's typed contracts."""
+    return _node_contract_key(op)
 
 
 def _rank_token(context: RecipeContext) -> str | None:
@@ -230,9 +226,6 @@ def _rank_token(context: RecipeContext) -> str | None:
     return None
 
 
-_NATIVE_BASIS_FLOAT_TOL = 1e-9
-
-
 def _exact_collective_bytes(wire_bytes: float, numerator: int, denominator: int) -> Fraction:
     raw = Fraction(str(wire_bytes)) * numerator / denominator
     if raw.denominator == 1:
@@ -244,77 +237,43 @@ def _exact_collective_bytes(wire_bytes: float, numerator: int, denominator: int)
     return raw
 
 
-def _collective_native_basis(
-    op: OpSpec,
+def collective_native_basis_logical(
+    node: LogicalOpNode,
     group_size: int,
 ) -> tuple[str, Fraction | None, str | None]:
-    """Logical per-rank native input admitted by a TP/DP collective op."""
-    sharding = op.sharding
-    collective = (sharding.collective.value if sharding.collective.present else op.family).lower()
-    collective = {
-        "allgather": "all_gather",
-        "reducescatter": "reduce_scatter",
-        "alltoall": "all_to_all",
-        "alltoallv": "all_to_allv",
-        "allreduce": "all_reduce",
-    }.get(collective, collective)
+    """Logical per-rank native input admitted by an SSA TP/DP collective node."""
+    sharding = node.sharding
+    raw_kind = (
+        sharding.collective.value if sharding.collective.present
+        else node.execution.lowering.semantic_family.value.value
+        if node.semantic_kind == "custom" and node.execution.lowering.semantic_family.present
+        else node.semantic_kind
+    )
+    collective = lookup_or(_COLLECTIVE_BASIS_ALIASES, raw_kind.lower(), raw_kind.lower())
     n = max(1, int(group_size))
     declared_n = sharding.comm_group_size.value_or(0) or len(sharding.group_ranks)
     if declared_n <= 1 and sharding.steps.value_or(0) > 0:
         steps = sharding.steps.value
         declared_n = (steps // 2) + 1 if collective == "all_reduce" and steps % 2 == 0 else steps + 1
-    if declared_n is not None and 1 < declared_n < n:
+    if 1 < declared_n < n:
         n = declared_n
     count = max(1, n - 1)
+    wire_bytes = _node_wire_bytes(node)
     expected: Fraction | None
-    if collective == "all_gather" and op.link_bytes > 0:
-        expected = _exact_collective_bytes(op.link_bytes, 1, count)
-    elif collective == "reduce_scatter" and op.link_bytes > 0:
-        expected = _exact_collective_bytes(op.link_bytes, n, count)
-    elif collective == "all_reduce" and op.link_bytes > 0:
-        expected = (
-            _exact_collective_bytes(op.link_bytes, n, 2 * count)
-            if n > 1 else Fraction(str(op.link_bytes))
-        )
+    if collective == "all_gather" and wire_bytes > 0:
+        expected = _exact_collective_bytes(wire_bytes, 1, count)
+    elif collective == "reduce_scatter" and wire_bytes > 0:
+        expected = _exact_collective_bytes(wire_bytes, n, count)
+    elif collective == "all_reduce" and wire_bytes > 0:
+        expected = _exact_collective_bytes(wire_bytes, n, 2 * count) if n > 1 else Fraction(str(wire_bytes))
     else:
-        expected = Fraction(op.link_bytes) if op.link_bytes > 0 else None
-    precision = op.quant.payload_dtype
-    dtype = precision.value.value if precision.present else op.dtype or None
+        expected = Fraction(wire_bytes) if wire_bytes > 0 else None
+    precision = node.quant.payload_dtype
+    dtype = precision.value.value if precision.present else _node_primary_dtype(node) or None
     return collective, expected, dtype
 
 
-def _normalize_token(value: _MetadataValue, token: str) -> _MetadataValue:
-    if isinstance(value, str):
-        return value.replace(token, "@r*")
-    if _is_metadata_tuple(value):
-        return tuple(_normalize_token(item, token) for item in value)
-    if _is_metadata_list(value):
-        return [_normalize_token(item, token) for item in value]
-    if _is_metadata_mapping(value):
-        return {str(key): _normalize_token(item, token) for key, item in value.items()}
-    return value
-
-
-def _isolated_script_key(
-    prog_key: tuple[Hashable, ...],
-    context: RecipeContext,
-    token: str,
-) -> tuple[_MetadataValue, tuple[tuple[str, float], ...], tuple[tuple[str, float], ...], int]:
-    """Physical identity shared by equal ranks. Replica ids are not part of it."""
-    rates = tuple(sorted(
-        (role, context.rates[name])
-        for role, name in context.resource_names.items()
-        if name in context.rates
-    ))
-    pools = tuple(sorted(
-        (str(key), float(value)) for key, value in context.pool_capacities.items()
-    ))
-    return (_normalize_token(prog_key[1:], token), rates, pools, int(context.core_count))
-
-
-def stream_id_for_op(op: OpSpec) -> str:
-    """Resolve canonical N-stream identifier for an operator (``N >= 1``)."""
-    return str(op.stream or DEFAULT_STREAM_ID)
+_collective_native_basis = collective_native_basis_logical
 
 
 class _StreamProgramBinder(Protocol):
@@ -345,13 +304,18 @@ def apply_stream_owners(
     if not isinstance(owners, StreamOwners) or not isinstance(datapath, DatapathCapabilitySpec):
         raise ModelingError("stream_owner_application_requires_typed_context")
     op = context.op
-    stream_id = (op.stream if isinstance(op, OpSpec) else "") or MAIN_STREAM
+    if isinstance(op, LogicalOpNode):
+        stream_id = op.stream or MAIN_STREAM
+        label = str(op.op_id)
+    else:
+        stream_id = MAIN_STREAM
+        label = "op"
     check_work_against_stream_budget(
         context.work,
         owners,
         resource_names=context.resource_names,
         stream_id=stream_id,
-        label=str(op.op_id) if isinstance(op, OpSpec) else "op",
+        label=label,
         datapath=datapath,
     )
     quota_map = {
@@ -402,22 +366,9 @@ class ResourceRates(Mapping[str, float]):
         return len(self.resources)
 
 
-@dataclass(frozen=True)
-class _ServiceSetupProgram:
-    """One declared resource-service fixed term before an existing body."""
-
-    body: Program
-    setup_ms: float
-
-    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
-        setup = engine.submit(name + ":service_setup", after=(ready,),
-                              latency=self.setup_ms, owner=owner)
-        return self.body.start(engine, name, ready=setup, owner=owner)
-
-
 class _DiagnosticLookup(Protocol):
     def __call__(
-        self, op: OpSpec, scope: str, /, *, ledger: CostLedger,
+        self, op: LogicalOpNode, scope: str, /, *, ledger: CostLedger,
     ) -> _PrimitiveLookup | None: ...
 
 
@@ -486,10 +437,10 @@ class _LedgerBoundCost:
     def diagnostic_primitive_hits(self) -> int:
         return self.ledger.diagnostic_primitive_hits
 
-    def price(self, op: OpSpec, scope: str) -> OpCost:
+    def price(self, op: LogicalOpNode, scope: str) -> OpCost:
         return self.model.price(op, scope, ledger=self.ledger)
 
-    def lookup_diagnostic(self, op: OpSpec, scope: str) -> _PrimitiveLookup | None:
+    def lookup_diagnostic(self, op: LogicalOpNode, scope: str) -> _PrimitiveLookup | None:
         lookup: _DiagnosticLookup = self.model.lookup_diagnostic
         return lookup(op, scope, ledger=self.ledger)
 
@@ -498,11 +449,7 @@ class _LedgerBoundCost:
         return write(mapping, ledger=self.ledger)
 
     def record_service(
-        self,
-        curve: _ServiceCurve,
-        basis: str,
-        *,
-        capacity_limited: bool = False,
+        self, curve: _ServiceCurve, basis: str, *, capacity_limited: bool = False,
     ) -> None:
         write: _ServiceRecorder = self.model.record_service
         return write(curve, basis, capacity_limited=capacity_limited, ledger=self.ledger)
@@ -521,8 +468,7 @@ class _LedgerBoundCost:
         return write(selection, reference_cost, ledger=self.ledger)
 
     def summary(self, ledger: CostLedger | None = None) -> dict[str, _MetadataValue]:
-        summary: dict[str, _MetadataValue] = self.model.summary(
-            self.ledger if ledger is None else ledger)
+        summary: dict[str, _MetadataValue] = self.model.summary(self.ledger if ledger is None else ledger)
         return summary
 
     @property
@@ -542,24 +488,6 @@ class _LedgerBoundCost:
     def unrecorded_mappings(self) -> int:
         count: int = self.model.unrecorded_mappings
         return count
-
-
-_RecordResult = TypeVar("_RecordResult", covariant=True)
-
-
-class _Recorder(Protocol[_RecordResult]):
-    def __call__(self, *args: _MetadataValue, ledger: CostLedger, **kwargs: _MetadataValue) -> _RecordResult: ...
-
-
-class _BoundRecorder(Protocol[_RecordResult]):
-    def __call__(self, *args: _MetadataValue, **kwargs: _MetadataValue) -> _RecordResult: ...
-
-
-def _ledger_recorder(method: _Recorder[_RecordResult], ledger: CostLedger) -> _BoundRecorder[_RecordResult]:
-    """Bind one CostModel recorder to this execution's private ledger."""
-    def record(*args: _MetadataValue, **kwargs: _MetadataValue) -> _RecordResult:
-        return method(*args, ledger=ledger, **kwargs)
-    return record
 
 
 @dataclass(frozen=True)
@@ -585,7 +513,7 @@ class TopologyCollectiveRecipe:
     traffic_rewrite_capable: bool = True
     mesh_capable: bool = True
 
-    def build(self, op: OpSpec, geometry: Geometry) -> OperatorPlan:
+    def build(self, op: LogicalOpNode, geometry: Geometry) -> OperatorPlan:
         return build_plan(self, op, geometry)
 
     def lower(self, context: RecipeContext) -> Program:

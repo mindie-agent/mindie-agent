@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
@@ -21,7 +22,7 @@ from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import SHARDED_QUANT_I
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
-from mindie_agent.sim.hub.lowering import logical_nodes
+from mindie_agent.sim.hub.lowering import project_logical_nodes
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import CacheDtypeBinding, DTypeCode, PortName
 from mindie_agent.sim.ir.leaf_specs import (
@@ -29,24 +30,31 @@ from mindie_agent.sim.ir.leaf_specs import (
     index_score_selection_work,
     sort32_topk_work,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_execution_contracts import OpAttentionContract, OpExecutionContract
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.frontend.driver import Frontend
+from mindie_agent.sim.prediction.frontend.mla_head_builders import LogicalMlaBuilder
 from mindie_agent.sim.prediction.frontend.mla_indexer_geometry import (
     index_arithmetic_dtype,
     index_cache_format,
     index_cache_is_packed,
     index_operands_quantized,
 )
-from mindie_agent.sim.prediction.frontend.mla_indexer_selection import semantic_index_selection
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder
-from mindie_agent.sim.prediction.frontend.quant_indexer_builders import _span_metrics
-from mindie_agent.sim.prediction.frontend.quant_indexer_builders import (
-    declare as declare_quant_indexer,
+from mindie_agent.sim.prediction.frontend.mla_indexer_selection import (
+    build_semantic_index_selection_logical,
 )
-from mindie_agent.sim.prediction.operator_analysis import target_graphs
+from mindie_agent.sim.prediction.frontend.quant_indexer_builders import (
+    _span_metrics,
+)
+from mindie_agent.sim.prediction.frontend.quant_indexer_builders import (
+    declare_logical as declare_quant_indexer_logical,
+)
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.schema.case import RuntimeStackContext, Software
 from mindie_agent.sim.schema.checkpoint import (
     CacheQuantRule,
     CheckpointProvenance,
@@ -55,8 +63,11 @@ from mindie_agent.sim.schema.checkpoint import (
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonValue
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.model_types import (
+    CacheRegionFormatSpec,
+    LayerCacheRegionEntry,
+    QuantSpec,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import CacheStateABI, ResolvedStackOptions
 from mindie_agent.sim.schema.step import StepRequest
@@ -73,7 +84,7 @@ from tests.profiler.live_npu_bench_support import require_live_npu
 
 _A3 = "Ascend910_9362"
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-_PHASE = "decode"
+_PHASE: Literal["decode"] = "decode"
 _ROLE = "colocated"
 _W8A8 = QuantSpec(
     "W8A8", weight_format="int8", activation_format="int8", expert_weight_format="int8",
@@ -107,33 +118,60 @@ def _cache_abis(
 
 def _select(
     model: ModelSpec, hw: str, *, layer: int = 0, sharded_wrapper: bool = False,
-) -> OpSpec:
+) -> LogicalOpNode:
     plan = model.layer_plans[layer]
     quant = model.quant.value
     dtype = index_arithmetic_dtype(model, quant, plan=plan, phase=_PHASE)
+    dtype_code = DTypeCode(dtype)
+    elem_bytes = 1 if dtype == "int8" else 2
     views = (RequestView("request", 1, 128, True, _PHASE),)
-    builder = _MlaBuilder("mla", plan, 0, views, model, _PHASE)
     query_shape = (1, plan.index_heads, plan.index_dim)
     query_ports = OpPortContract()
+    prior_nodes: list[LogicalOpNode] = []
     key_deps: tuple[str, ...] = ()
     if sharded_wrapper:
         query_ports = OpPortContract(tensor_outputs=(
             TensorGeometry(PortName("payload"), Slot.of(DTypeCode.INT8), Slot.of(query_shape)),
             TensorGeometry(PortName("index_scales"), Slot.of(DTypeCode.FP16), Slot.of((1, plan.index_heads))),
         ))
-        key_deps = (builder.work("index_key_scale", (), (1,), dtype="fp16", recipe="index_scale_store"),)
-    query = builder.work("index_query", (), query_shape, dtype=dtype, ports=query_ports)
-    weights = builder.work("index_weights", (), (1, plan.index_heads), dtype="bf16")
-    key = builder.work("index_store", key_deps, (1, plan.index_dim), dtype=dtype)
-    op_id = semantic_index_selection(
-        builder, deps=(query, weights, key), views=views, plan=plan, model=model, quant=quant,
-        parallel=ParallelSpec(), shard=1, prefix=builder.prefix, padded_tokens=1,
-        runtime=Software(metadata=(("arch_family", hw.upper()),)), score_rows=views[0].kv_len,
+        scale_node = LogicalOpNode(
+            op_id="mla.index_key_scale", semantic_kind="vector", layer_idx=plan.index, role=_PHASE,
+            logical_inputs=(), logical_outputs=(TensorSpec("output", (1,), DTypeCode.FP16, 2),),
+            data_deps=(), control_deps=(), quant_role="vector", stage=0, requests=("request",),
+            execution=OpExecutionContract(attention=OpAttentionContract(cache_kind=Slot.of("index_scale_store"))),
+        )
+        prior_nodes.append(scale_node)
+        key_deps = (scale_node.op_id,)
+    query = LogicalOpNode(
+        op_id="mla.index_query", semantic_kind="vector", layer_idx=plan.index, role=_PHASE,
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("payload", query_shape, dtype_code, plan.index_heads * plan.index_dim * elem_bytes),),
+        data_deps=(), control_deps=(), quant_role="vector", ports=query_ports, stage=0, requests=("request",),
     )
-    return next(op for op in builder.ops if op.op_id == op_id)
+    weights = LogicalOpNode(
+        op_id="mla.index_weights", semantic_kind="vector", layer_idx=plan.index, role=_PHASE,
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (1, plan.index_heads), DTypeCode.BF16, plan.index_heads * 2),),
+        data_deps=(), control_deps=(), quant_role="vector", stage=0, requests=("request",),
+    )
+    key = LogicalOpNode(
+        op_id="mla.index_store", semantic_kind="vector", layer_idx=plan.index, role=_PHASE,
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (1, plan.index_dim), dtype_code, plan.index_dim * elem_bytes),),
+        data_deps=key_deps, control_deps=(), quant_role="vector", stage=0, requests=("request",),
+    )
+    prior_nodes.extend((query, weights, key))
+    emitted, _, op_id, _ = build_semantic_index_selection_logical(
+        prior_nodes,
+        prefix="mla", stage=0, layer=plan.index, requests=("request",), phase=_PHASE,
+        deps=(query.op_id, weights.op_id, key.op_id), views=views, plan=plan, model=model, quant=quant,
+        parallel=ParallelSpec(), shard=1,
+        runtime=Software(stack_context=RuntimeStackContext(target_arch=hw.upper())), score_rows=views[0].kv_len,
+    )
+    return next(node for node in emitted if node.op_id == op_id)
 
 
-def _assert_selection(op: OpSpec, dtype: str, symbol: str, score_dtype: str, topk: int) -> None:
+def _assert_selection(op: LogicalOpNode, dtype: str, symbol: str, score_dtype: str, topk: int) -> None:
     assert op.execution.lowering.native_kind.value.value == symbol
     kernel = op.execution.kernels.value.sparse_indexer.value
     assert (kernel.query_dtype, kernel.cache_dtype) == (dtype, dtype)
@@ -142,7 +180,7 @@ def _assert_selection(op: OpSpec, dtype: str, symbol: str, score_dtype: str, top
     assert (indices.port.value, indices.dtype.value.value) == ("sparse_indices", "int32")
     assert (scores.port.value, scores.dtype.value.value) == ("candidate_scores", score_dtype)
     assert scores.storage_bytes.value == topk * score_item_bytes
-    assert op.mte3_bytes == topk * (4 + score_item_bytes)
+    assert sum(v["write_bytes"] for v in produced_values_logical(op)) == topk * (4 + score_item_bytes)
 
 
 def test_compressed_index_work_matches_source_and_bound_kernel() -> None:
@@ -157,9 +195,15 @@ def test_complete_quant_indexer_lowers_its_indices_native_view() -> None:
     model = load_model("deepseek-v4-flash-0731")
     plan = next(layer for layer in model.layer_plans if layer.indexer)
     views = (RequestView("request", 1, 128, True, _PHASE),)
-    builder = _MlaBuilder("mla", plan, 0, views, model, _PHASE)
-    declare_quant_indexer(builder, deps=(), views=views, plan=plan, quant=model.quant.value, parallel=ParallelSpec())
-    node, = logical_nodes(builder.ops, _PHASE, CacheDtypeBinding(DTypeCode.INT8, Slot(), Slot(), "", "", False, "ND", "none"))
+    builder = LogicalMlaBuilder("mla", plan, 0, views, model, _PHASE)
+    builder.add(declare_quant_indexer_logical(
+        arch="A3", prefix=builder.prefix, stage=builder.common["stage"], layer=builder.common["layer"],
+        requests=builder.common["requests"], phase=builder.common["phase"],
+        model=model, deps=(), views=views, plan=plan, quant=model.quant.value, parallel=ParallelSpec(),
+    ))
+    node, = project_logical_nodes(
+        tuple(builder.nodes), _PHASE, CacheDtypeBinding(DTypeCode.INT8, Slot(), Slot(), "", "", False, "ND", "none"),
+    )
     assert node.logical_attrs.abi.value.native_tensor_view_kind.value == "indices"
 
 
@@ -190,24 +234,24 @@ def test_a3_w8a8_sparse_mla_lowers_without_index_quantization(kv_dtype: str) -> 
     _, quant_plan, _ = spine._ingest_step_contracts(request)
     index_abis = quant_plan.index_cache_abi
     assert index_abis and all(abi.planes[0].dtype == "bf16" for abi in index_abis)
-    graphs = target_graphs(
-        case, phase=request.phase, tokens=request.tokens, context=request.context,
-        sequences=request.sequences, scope=request.scope, resource_fusion=False,
-        quant_plan=quant_plan, stack_id=quant_plan.stack_id,
+    from mindie_agent.sim.schema.workload import IterationPlan
+
+    work = Frontend().lower_iteration_logical(
+        IterationPlan((RequestView("r0", 1, 256, True, _PHASE),)),
+        case.model, case.runtime, case.machine, resource_fusion=False,
     )
-    assert graphs
-    for rank_ops in graphs.values():
-        ops = spine.expand_source_calls(rank_ops, case.runtime.kernels)
-        selection, = (op for op in ops if op.op_id.endswith(".index_lightning"))
-        assert selection.execution.lowering.native_kind.value.value in {symbols.LightningIndexer, "npu_lightning_indexer"}
-        kernel = selection.execution.kernels.value.sparse_indexer.value
-        assert (kernel.query_dtype, kernel.cache_dtype) == ("bf16", "bf16")
-        assert not [
-            (op.op_id, op.family) for op in ops
-            if "quant_lightning" in op.op_id
-            or op.op_id.endswith((".index_query_quantize", ".index_key_quantize", ".index_weights_fp16",
-                                   ".index_weights_fp32"))
-        ]
+    assert work.nodes
+    nodes = work.nodes
+    selection, = (node for node in nodes if node.op_id.endswith(".index_lightning"))
+    assert selection.execution.lowering.native_kind.value.value in {symbols.LightningIndexer, "npu_lightning_indexer"}
+    kernel = selection.execution.kernels.value.sparse_indexer.value
+    assert (kernel.query_dtype, kernel.cache_dtype) == ("bf16", "bf16")
+    assert not [
+        (node.op_id, node.semantic_kind) for node in nodes
+        if "quant_lightning" in node.op_id
+        or node.op_id.endswith((".index_query_quantize", ".index_key_quantize", ".index_weights_fp16",
+                                ".index_weights_fp32"))
+    ]
 
 
 @pytest.mark.tier0
@@ -241,13 +285,18 @@ def test_explicit_quantized_index_retains_its_score_abi(
 @pytest.mark.tier0
 def test_index_region_overrides_are_owner_and_phase_specific() -> None:
     model = _model(layers=3)
-    packed = {"dtype": "uint8", "packed_elements": 2, "group_size": 32, "scale_dtype": "e8m0"}
-    model = replace(model, metadata=(
-        ("cache_representations", {"index_k": {"dtype": "int8", "group_size": 128, "scale_dtype": "fp16"}}),
-        ("layer_cache_representations", {
-            "1": {"index_k:decode": packed},
-            "2": {"index_k:decode": {"dtype": "bf16"}},
-        }),
+    packed = CacheRegionFormatSpec(
+        region_key="index_k:decode", dtype="uint8", packed_elements=2, group_size=32, scale_dtype="e8m0",
+    )
+    model = replace(model, cache_policy=replace(
+        model.cache_policy,
+        cache_representations=(
+            CacheRegionFormatSpec(region_key="index_k", dtype="int8", group_size=128, scale_dtype="fp16"),
+        ),
+        layer_cache_representations=(
+            LayerCacheRegionEntry(layer_index=1, regions=(packed,)),
+            LayerCacheRegionEntry(layer_index=2, regions=(CacheRegionFormatSpec(region_key="index_k:decode", dtype="bf16"),)),
+        ),
     ))
     first, second, third = model.layer_plans
     _, index = _cache_abis(model, CacheQuantRule(kv_tag="BF16"), "a5", {})

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Protocol, TypeAlias, overload, runtime_checkable
 
 from mindie_agent.sim.backends import parse_hardware
+from mindie_agent.sim.ir.bindings import PrimitiveBandKey, PrimitiveTableBinding
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import (
     AIC_RATE_KEYS,
@@ -297,6 +298,18 @@ def _base_die_hbm_peak(
 def physical_hbm_peak_bytes_per_s(hardware: Hardware) -> float:
     """Return the per-die physical HBM peak for homogeneous hardware."""
     return _base_die_hbm_peak(hardware.dies[0].to_dict(), dict(hardware.assumptions), device_index=0)
+
+
+def derived_l2_read_ratio(
+    binding: PrimitiveTableBinding, *, aic_count: int, aiv_count: int,
+) -> float:
+    """Scale die-wide L2 saturation from enabled read ports, independent of HBM bandwidth."""
+    aic = binding.aic_read_bw(aic_count, warm=True)
+    aiv = binding.lookup_band(PrimitiveBandKey("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core"))
+    saturated = binding.lookup_band(PrimitiveBandKey("P05_l2_residency_reuse", "l2_die_bytes_per_s"))
+    if not (aic.found and aiv.found and saturated.found and saturated.value > 0):
+        raise ModelingError(f"hardware_derivation_warm_read_evidence_missing:{binding.sku_id}")
+    return max(aic.value, aiv_count * aiv.value) / saturated.value
 
 
 def _device_section(device: JsonObject, key: str) -> JsonObject:

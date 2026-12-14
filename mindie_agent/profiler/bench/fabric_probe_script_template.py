@@ -1115,7 +1115,7 @@ def live_hccl_worker() -> int:
     import torch.distributed as dist
     import torch_npu
 
-    from .fabric_probe import _hccl_driver_caps
+    from .fabric_probe import _hccl_hardware_caps
 
     options = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     rank, local_rank, world = (int(os.environ[key]) for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
@@ -1125,7 +1125,7 @@ def live_hccl_worker() -> int:
         raise ProfilerUsageError("torchrun device mask differs from prechecked devices")
     torch.npu.set_device(local_rank)
     observed_sku = torch.npu.get_device_name(local_rank)
-    caps = _hccl_driver_caps(observed_sku, options["driver_version"])
+    caps = _hccl_hardware_caps(observed_sku)
     for case in options["cases"]:
         op = case["op"]
         if op in caps and case["bytes"] > caps[op]:

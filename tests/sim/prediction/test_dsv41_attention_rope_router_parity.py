@@ -23,13 +23,14 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, StepRequest
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, ResolvedAbiCapability
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import CacheRepresentation, ControlEdgeRecord
 from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics, VectorSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog
+from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog_logical
 from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
-    resolve_mqsmla_cache_representations,
+    resolve_mqsmla_cache_representations_logical,
 )
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import PagedMlaPhysics
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -69,11 +70,17 @@ def _compose(model: str, sku: str, **overrides: object):
     return api.compose_case(model, sku, options=options)
 
 
-def _resolve_ops(case, *, phase: str = "decode", q_len: int = 1, concurrency: int = _CONCURRENCY_EVEN):
+def _op_suffix(node: LogicalOpNode) -> str:
+    return node.op_id.rsplit(".", 1)[-1]
+
+
+def _resolve_ops(
+    case, *, phase: str = "decode", q_len: int = 1, concurrency: int = _CONCURRENCY_EVEN,
+) -> tuple[LogicalOpNode, ...]:
     invocation = CanonicalOriginSpine(case).resolve_invocation(
         StepRequest(phase, q_len, _PROMPT_TOKENS, concurrency, scope="body", admission_mode=_PROBE),
     )
-    return invocation.graphs[0]
+    return invocation.logical_graph.nodes_by_rank[0][1]
 
 
 def test_d1_a3_partial_rotary_across_all_sites_and_pcp_prefill() -> None:
@@ -81,8 +88,8 @@ def test_d1_a3_partial_rotary_across_all_sites_and_pcp_prefill() -> None:
     lowerings = case.runtime.kernels["lowerings"]
     assert isinstance(lowerings, dict) and lowerings["v41_rotary"] == "v41_partial_rotary"
     ops = _resolve_ops(case)
-    rotaries = [op for op in ops if op.family == "rotary"]
-    recipes = {op.recipe for op in rotaries}
+    rotaries = [op for op in ops if op.semantic_kind == "inplace_partial_rotary_mul"]
+    recipes = {_op_suffix(op) for op in rotaries}
     assert {
         "q_rotary", "kv_rotary", "compress_rotary",
         "index_rotary", "index_query_rotary", "output_inverse_rotary",
@@ -92,14 +99,16 @@ def test_d1_a3_partial_rotary_across_all_sites_and_pcp_prefill() -> None:
         assert op.execution.fusion.fusion_role == Slot.of("inplace_partial_rotary_mul")
         assert op.semantics.present and isinstance(op.semantics.value, RotaryPositionalSemantics)
         assert op.semantics.value.rope_variant == "interleaved_1d"
-        if op.recipe == "index_rotary":
-            assert len(op.local_shape) == 2 and op.ports.native_tensor_view.present
-    assert not any(op.recipe == "output_inverse_rotary_neg_sin" for op in ops)
+        if _op_suffix(op) == "index_rotary":
+            assert len(op.logical_outputs[0].shape) == 2 and op.ports.native_tensor_view.present
+    assert not any(_op_suffix(op) == "output_inverse_rotary_neg_sin" for op in ops)
     l1_case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4", layers=1, concurrency=1)
     assert l1_case.runtime.kernels["lowerings"]["v41_rotary"] == "v41_partial_rotary"
-    assert any(op.recipe == "output_inverse_rotary_neg_sin" for op in _resolve_ops(l1_case, concurrency=1))
+    assert any(_op_suffix(op) == "output_inverse_rotary_neg_sin" for op in _resolve_ops(l1_case, concurrency=1))
     v4_case = _compose("deepseek-v4-flash-0731", _A5, quant="fp8", concurrency=1)
-    assert "v41_rotary" not in v4_case.runtime.kernels["lowerings"]
+    assert v4_case.runtime.kernels["lowerings"]["v41_rotary"] == "v41_partial_rotary"
+    v32_case = _compose("deepseek-v3.2", _A5, quant="fp8", concurrency=1)
+    assert "v41_rotary" not in v32_case.runtime.kernels["lowerings"]
 
     pcp_case = _compose(
         _DSV41, _A3, quant="w8a8", pcp=2, tp=1, dp=1, ep=2, sp=False,
@@ -107,8 +116,8 @@ def test_d1_a3_partial_rotary_across_all_sites_and_pcp_prefill() -> None:
     )
     pcp_ops = CanonicalOriginSpine(pcp_case).resolve_invocation(
         StepRequest("prefill", _PROMPT_TOKENS, 0, 1, scope="model", admission_mode=_PROBE),
-    ).graphs[0]
-    pcp_compress_rotaries = [op for op in pcp_ops if op.recipe == "compress_rotary"]
+    ).logical_graph.nodes_by_rank[0][1]
+    pcp_compress_rotaries = [op for op in pcp_ops if _op_suffix(op) == "compress_rotary"]
     assert pcp_compress_rotaries
     assert all(
         op.execution.lowering.aclnn_symbol == Slot.of(SymbolName(cann_symbols.InplacePartialRotaryMul))
@@ -120,12 +129,12 @@ def test_d1_a5_emits_typed_neg_sin_before_output_inverse_rotary() -> None:
     case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4", concurrency=_PADDED_ACTIVE_ROWS)
     ops = _resolve_ops(case, concurrency=_PADDED_ACTIVE_ROWS)
     by_id = {op.op_id: op for op in ops}
-    neg_ops = [op for op in ops if op.recipe == "output_inverse_rotary_neg_sin"]
+    neg_ops = [op for op in ops if _op_suffix(op) == "output_inverse_rotary_neg_sin"]
     assert len(neg_ops) == _LAYERS
     for neg in neg_ops:
-        assert neg.family == "elementwise"
-        assert neg.dtype == "fp32"
-        assert neg.local_shape == (_PADDED_BUCKET_ROWS, 1, 1, _ROPE_WIDTH)
+        assert neg.semantic_kind == "elementwise"
+        assert neg.logical_outputs[0].dtype == DTypeCode.FP32
+        assert neg.logical_outputs[0].shape == (_PADDED_BUCKET_ROWS, 1, 1, _ROPE_WIDTH)
         assert neg.semantics.present and isinstance(neg.semantics.value, VectorSemantics)
         assert len(neg.semantics.value.terms) == 1
         assert neg.semantics.value.terms[0].kind == "unary"
@@ -134,20 +143,21 @@ def test_d1_a5_emits_typed_neg_sin_before_output_inverse_rotary() -> None:
         assert neg.execution.lowering.aclnn_symbol == Slot.of(SymbolName("aclnnNeg"))
         assert neg.execution.lowering.native_implementation.present
         assert neg.execution.lowering.native_implementation.value.abi_id == Slot.of("aclnnNeg")
-        assert neg.ports.control_edges.present and len(neg.ports.control_edges.value) == len(neg.deps)
+        assert neg.data_deps == ()
+        assert neg.ports.control_edges.present and len(neg.ports.control_edges.value) == len(neg.control_deps)
         inv_id = neg.op_id.replace("output_inverse_rotary_neg_sin", "output_inverse_rotary")
         inv = by_id[inv_id]
-        assert neg.op_id in inv.deps
+        assert neg.op_id in inv.control_deps
+        assert neg.op_id not in inv.data_deps
         assert inv.ports.control_edges.present
         assert ControlEdgeRecord(NodeId(neg.op_id)) in inv.ports.control_edges.value
-        assert inv.deps[0] != neg.op_id
 
 
 def test_d2_sqrtsoftplus_router_declares_moe_gating_topk_hash_variant() -> None:
     for sku, quant in ((_A3, "w8a8"), (_A5, "mxfp8_mxfp4")):
         case = _compose(_DSV41, sku, quant=quant)
         ops = _resolve_ops(case)
-        routers = [op for op in ops if op.recipe == "moe_gating_topk"]
+        routers = [op for op in ops if _op_suffix(op) == "moe_gating_topk"]
         assert len(routers) == _LAYERS
         for op in routers:
             assert op.execution.kernels.present and op.execution.kernels.value.routing.present
@@ -179,7 +189,7 @@ def test_d3_a3_sparse_flash_mla_head_tiling_and_release_pin_dispatch(
         extra["stack_version"] = stack_version
     case = _compose(_DSV41, _A3, **extra)
     ops = _resolve_ops(case)
-    attns = [op for op in ops if op.recipe == "sparse_flash_mla"]
+    attns = [op for op in ops if _op_suffix(op) == "sparse_flash_mla"]
     assert len(attns) == _LAYERS
     for op in attns:
         assert op.execution.attention.heads == Slot.of(expected_heads)
@@ -208,9 +218,11 @@ def test_d3_a3_sparse_flash_mla_head_tiling_and_release_pin_dispatch(
             spec = op.execution.attention.attention_contract.value.geometry
             pairs = op.execution.attention.local_pairs.value
             qk_w, v_w = spec.arithmetic_widths()
-            assert 2 * pairs * expected_heads * (qk_w + v_w) == op.flops
-            kop = PhysicalKernelOp((0, 0, 0, op.op_id), (op.op_id,), "paged_mla", abi, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), ())
-            assert PagedMlaPhysics().build_program(kop, hw).total_work.total_aic_flops >= op.flops
+            expected_flops = 2 * pairs * expected_heads * (qk_w + v_w)
+            kop = PhysicalKernelOp(
+                (0, 0, 0, op.op_id), (op.op_id,), "paged_mla", abi, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
+            )
+            assert PagedMlaPhysics().build_program(kop, hw).total_work.total_aic_flops >= expected_flops
         assert attns[0].execution.attention.local_pairs.value == 256
         assert attns[2].execution.attention.local_pairs.value == 768
 
@@ -246,7 +258,7 @@ def test_d3_a5_mqsmla_kernel_dispatch_provider_gate_and_ngp_head_guard() -> None
     assert "tilelang" not in no_tl_case.runtime.environment_declaration.packages.installed_providers
     assert "mqsmla_attention" not in no_tl_case.runtime.kernels["lowerings"]
     dsl_ops = _resolve_ops(dsl_case)
-    mqsmla_ops = [op for op in dsl_ops if op.recipe == "cann_mixed_quant_sparse_flash_mla"]
+    mqsmla_ops = [op for op in dsl_ops if _op_suffix(op) == "mqsmla"]
     assert len(mqsmla_ops) == _LAYERS
     hw_a5 = resolve_hardware_env(_A5)
     dsl_abi = ResolvedAbiCapability(
@@ -261,28 +273,41 @@ def test_d3_a5_mqsmla_kernel_dispatch_provider_gate_and_ngp_head_guard() -> None
         geom = op.execution.attention.attention_contract.value.geometry
         assert geom.mla.present and not geom.mla.value.absorbed and geom.arithmetic_widths() == (512, 512)
         assert geom.kv_layout == "PACKED_LATENT" and geom.kv_dtype == DTypeCode.FP8_E4M3
-        kop = PhysicalKernelOp((0, 0, 0, op.op_id), (op.op_id,), "paged_mla", dsl_abi, (), (), geom, 0, EMPTY_SLOT, 0, "eager", (), ())
-        assert PagedMlaPhysics().build_program(kop, hw_a5).total_work.total_aic_flops >= op.flops
+        expected_flops = (
+            2 * op.execution.attention.local_pairs.value
+            * op.execution.attention.heads.value * sum(geom.arithmetic_widths())
+        )
+        kop = PhysicalKernelOp(
+            (0, 0, 0, op.op_id), (op.op_id,), "paged_mla", dsl_abi, (), (), geom, 0, EMPTY_SLOT, 0, "eager", (), (),
+        )
+        assert PagedMlaPhysics().build_program(kop, hw_a5).total_work.total_aic_flops >= expected_flops
     # PP=2 stage 1 preserves topk_transfer producer, and symmetric packed formats derive structurally.
     pp2_case = _compose(_DSV41, _A3, quant="w8a8", layers=6, pp=2, tp=1, ep=1, sp=False)
     pp2_ops = CanonicalOriginSpine(pp2_case).resolve_invocation(
         StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY_EVEN, scope="body", admission_mode=_PROBE),
-    ).graphs[0]
+    ).logical_graph.nodes_by_rank[0][1]
     s1_l3 = next(op for op in pp2_ops if op.op_id == "s1.l3.sparse_flash_mla")
     s1_ports = {inp.port.value: inp.producer for inp in s1_l3.execution.lowering.native_call.value.inputs}
     assert s1_ports["cmp_sparse_indices"] == Slot.of(NodeId("s1.l3.topk_transfer"))
     sym_win = CacheRepresentation("window", DTypeCode.FP8_E4M3, Slot.of(32), Slot.of(1), Slot.of(DTypeCode.FP8_E8M0))
-    sym_op = replace(s1_l3, execution=replace(s1_l3.execution, attention=replace(s1_l3.execution.attention, cache_format=Slot.of(sym_win))))
-    assert resolve_mqsmla_cache_representations((sym_op,), (sym_op.op_id,))[1] == replace(sym_win, region="compressed_kv")
+    sym_op = replace(
+        s1_l3,
+        execution=replace(
+            s1_l3.execution, attention=replace(s1_l3.execution.attention, cache_format=Slot.of(sym_win)),
+        ),
+    )
+    assert resolve_mqsmla_cache_representations_logical((sym_op,), (sym_op.op_id,))[1] == replace(
+        sym_win, region="compressed_kv",
+    )
 
 
 def test_d4_three_way_window_compressed_cache_scatter_and_epilog_v2() -> None:
     # 1. A3 BF16 window_compressed -> ScatterNdUpdateSk (int32 [T, 2] indices).
     a3_case = _compose(_DSV41, _A3, quant="w8a8")
-    a3_stores = [op for op in _resolve_ops(a3_case) if op.recipe in {"kv_store", "compressed_store"}]
+    a3_stores = [op for op in _resolve_ops(a3_case) if _op_suffix(op) in {"kv_store", "compressed_store"}]
     assert len(a3_stores) == _LAYERS + 1
     for op in a3_stores:
-        assert op.family == "cache_store"
+        assert op.semantic_kind == "cache_store"
         assert op.execution.lowering.native_kind == Slot.of(SymbolName("ScatterNdUpdateSk"))
         call = op.execution.lowering.native_implementation.value
         assert call.abi_id == Slot.of("_C_ascend.npu_scatter_nd_update_sk")
@@ -295,36 +320,47 @@ def test_d4_three_way_window_compressed_cache_scatter_and_epilog_v2() -> None:
         assert "tilelang" not in a5_bf16_case.runtime.environment_declaration.packages.installed_providers
         assert "mqsmla_attention" not in a5_bf16_case.runtime.kernels["lowerings"]
         assert a5_bf16_case.runtime.kernels["lowerings"]["v41_rotary"] == "v41_partial_rotary"
-        a5_bf16_stores = [op for op in _resolve_ops(a5_bf16_case) if op.recipe in {"kv_store", "compressed_store"}]
+        a5_bf16_stores = [
+            op for op in _resolve_ops(a5_bf16_case) if _op_suffix(op) in {"kv_store", "compressed_store"}
+        ]
         assert len(a5_bf16_stores) == _LAYERS + 1
         for op in a5_bf16_stores:
-            assert op.family == "cache_store"
+            assert op.semantic_kind == "cache_store"
             assert op.execution.lowering.native_kind == Slot.of(SymbolName("ScatterNdUpdate"))
             call = op.execution.lowering.native_implementation.value
             assert call.abi_id == Slot.of(cann_symbols.ScatterNdUpdate)
             assert call.inputs[1].dtype == Slot.of(DTypeCode.INT64)
             assert call.inputs[1].shape.value[1] == _SCATTER_COORD_COLS
 
-    # 3. A5 FP8/FP4 -> KvCompressEpilogV2 unconditionally; A3 stays V1 KvCompressEpilog.
+    # 3. A5 FP8/FP4 -> KvCompressEpilogV2; A3 window_compressed -> ScatterNdUpdateSk; non-window A3 -> KvCompressEpilog.
     a5_fp8_case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4")
-    a5_fp8_stores = [op for op in _resolve_ops(a5_fp8_case) if op.recipe in {"kv_store", "compressed_store"}]
+    a5_fp8_stores = [op for op in _resolve_ops(a5_fp8_case) if _op_suffix(op) in {"kv_store", "compressed_store"}]
     assert len(a5_fp8_stores) == _LAYERS + 1
     for op in a5_fp8_stores:
-        assert op.family == "kv_compress_epilog"
+        assert op.semantic_kind == "kv_compress_epilog"
         assert op.execution.lowering.native_kind == Slot.of(SymbolName("KvCompressEpilogV2"))
-    a3_epilog = kv_cache_epilog(a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "window", native=True, arch="A3")
-    assert a3_epilog.execution.lowering.native_kind == Slot.of(SymbolName(cann_symbols.KvCompressEpilog))
+    a3_window = kv_cache_epilog_logical(
+        a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "window", native=True, arch="A3",
+    )
+    assert a3_window.execution.lowering.native_kind == Slot.of(SymbolName("ScatterNdUpdateSk"))
+    a3_non_window = kv_cache_epilog_logical(
+        a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "mla_kv", native=True, arch="A3",
+    )
+    assert a3_non_window.execution.lowering.native_kind == Slot.of(SymbolName(cann_symbols.KvCompressEpilog))
 
 
 def test_gate_a_aclgraph_padded_index_weights_use_active_rows() -> None:
     case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4", concurrency=_PADDED_ACTIVE_ROWS)
     ops = _resolve_ops(case, concurrency=_PADDED_ACTIVE_ROWS)
-    by_recipe = {op.recipe: op for op in ops if op.recipe in {"index_weights_fp32", "index_weights_scale"}}
+    by_recipe = {
+        _op_suffix(op): op for op in ops if _op_suffix(op) in {"index_weights_fp32", "index_weights_scale"}
+    }
     assert set(by_recipe) == {"index_weights_fp32", "index_weights_scale"}
-    expected_work = float(_PADDED_ACTIVE_ROWS * _INDEX_HEADS)
+    expected_bytes = _PADDED_ACTIVE_ROWS * _INDEX_HEADS * 4
     for recipe_name, op in by_recipe.items():
-        assert op.local_shape == (_PADDED_ACTIVE_ROWS, _INDEX_HEADS), recipe_name
-        assert op.vector_ops == expected_work, recipe_name
+        assert op.logical_outputs[0].shape == (_PADDED_ACTIVE_ROWS, _INDEX_HEADS), recipe_name
+        assert op.logical_outputs[0].dtype == DTypeCode.FP32, recipe_name
+        assert op.logical_outputs[0].logical_bytes == expected_bytes, recipe_name
 
 
 @pytest.mark.parametrize(("model_name", "sku", "quant"), (
@@ -336,9 +372,9 @@ def test_non_v41_models_remain_unaffected_by_v41_dispatch(model_name: str, sku: 
     assert isinstance(lowerings, dict) and "v41_rotary" not in lowerings and "mqsmla_attention" not in lowerings
     assert "tilelang" not in case.runtime.environment_declaration.packages.installed_providers
     ops = _resolve_ops(case, concurrency=1)
-    assert not any(op.recipe == "output_inverse_rotary_neg_sin" for op in ops)
+    assert not any(_op_suffix(op) == "output_inverse_rotary_neg_sin" for op in ops)
     assert not any(op.execution.lowering.native_kind == Slot.of(SymbolName("KvCompressEpilogV2")) for op in ops)
-    routers = [op for op in ops if op.recipe == "moe_gating_topk"]
+    routers = [op for op in ops if _op_suffix(op) == "moe_gating_topk"]
     assert routers
     for op in routers:
         assert op.execution.kernels.present and op.execution.kernels.value.routing.present

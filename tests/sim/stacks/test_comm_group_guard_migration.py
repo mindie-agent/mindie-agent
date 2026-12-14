@@ -15,11 +15,11 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
-from mindie_agent.sim.catalog.ops import comm_op
 from mindie_agent.sim.hub.lowering import _communication_group
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.comm_group_algebra import map_groups_to_physical
 from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.topology import Topology
@@ -28,9 +28,9 @@ from mindie_agent.sim.prediction.sharding.local_tp import (
     vocab_tp_width,
 )
 from mindie_agent.sim.prediction.sharding.routing import ledger, select
+from mindie_agent.sim.schema.case import ScopedTpOverride
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Device, Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -93,7 +93,17 @@ def test_pd_decode_admits_all_seven_scoped_tp_options() -> None:
         "max_num_batched_tokens": 8, "scoped_tp_config": scoped,
         "concurrency": 8, "prompt_tokens": 256, "output_tokens": 8,
     })
-    assert declared_field(case.runtime.metadata, "scoped_tp_config").value == scoped
+    assert case.runtime.sharding_overrides.scoped_tp_config == Slot.of(
+        ScopedTpOverride(
+            o_proj_tp_size=2,
+            mlp_tp_size=2,
+            lmhead_tp_size=2,
+            embed_tp_size=2,
+            qkv_iproj_tp_size=2,
+            g_proj_tp_size=2,
+            shared_expert_tp_size=2,
+        ),
+    )
     parallel = case.runtime.parallel
     assert parallel.linear_sharding.to_dict() == dict.fromkeys(
         ("shared_expert", "linear_attention", "attention_input", "attention_output", "dense_mlp", "logits"), 2,
@@ -142,15 +152,14 @@ def test_communication_group_uses_executing_rank_and_rejects_unmatched_owner() -
     request = StepRequest("decode", 1, 256, 4, admission_mode=_PROBE, scope="model")
     hw = CanonicalOriginSpine(case).resolve_environment(request).hardware
     topology = Topology(case.machine, case.runtime.parallel)
-    op = comm_op(
-        op_id="dp_gather", deps=(), stage=0, layer=0, requests=(), family="allgather",
-        phase="decode", recipe="dp_gather", link_bytes=128, shape=(64,),
-        sharding=OpShardingContract(group_axis=Slot.of(AxisName("dp"))),
+    op = LogicalOpNode(
+        "dp_gather", "allgather", 0, "decode", (), (), (), (), "allgather",
+        sharding=OpShardingContract(group_axis=Slot.of(AxisName("dp")), wire_bytes=Slot.of(128.0)),
     )
     assert _communication_group(topology, 0, op, hw, owner_rank=1).value.ranks == (1, 3)
     with pytest.raises(ModelingError, match="communication_group_owner_missing:dp_gather:dp:rank=9"):
         _communication_group(topology, 0, op, hw, owner_rank=9)
-    explicit = op.with_sharding(replace(op.sharding, group_ranks=(0, 2)))
+    explicit = replace(op, sharding=replace(op.sharding, group_ranks=(0, 2)))
     with pytest.raises(ModelingError, match="communication_group_owner_missing:dp_gather:dp:rank=1"):
         _communication_group(topology, 0, explicit, hw, owner_rank=1)
 

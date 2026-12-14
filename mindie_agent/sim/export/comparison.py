@@ -997,8 +997,8 @@ def build_default_comparison_request(
         after_case_digest=str(after_bundle.case_digest or ""),
         before_execution_key=str(before_bundle.execution_key_sha256 or ""),
         after_execution_key=str(after_bundle.execution_key_sha256 or ""),
-        before_plan_sha256=str(before_bundle.rewrite_plan_sha256 or ""),
-        after_plan_sha256=str(after_bundle.rewrite_plan_sha256 or ""),
+        before_plan_sha256=before_bundle.graph_id,
+        after_plan_sha256=after_bundle.graph_id,
         comparison_policy=comparison_policy,
         require_model_scope=eff_req_model,
     )
@@ -1026,9 +1026,9 @@ def assert_comparison_polarity(
         raise ModelingError("export_comparison_reversed_before_after:bundle_execution_key_role_mismatch")
     if comparison_request.after_execution_key and a_ek != comparison_request.after_execution_key:
         raise ModelingError("export_comparison_reversed_before_after:bundle_execution_key_role_mismatch")
-    if comparison_request.before_plan_sha256 and before_bundle.rewrite_plan_sha256 != comparison_request.before_plan_sha256:
+    if comparison_request.before_plan_sha256 and before_bundle.graph_id != comparison_request.before_plan_sha256:
         raise ModelingError("export_comparison_reversed_before_after:bundle_plan_sha256_role_mismatch")
-    if comparison_request.after_plan_sha256 and after_bundle.rewrite_plan_sha256 != comparison_request.after_plan_sha256:
+    if comparison_request.after_plan_sha256 and after_bundle.graph_id != comparison_request.after_plan_sha256:
         raise ModelingError("export_comparison_reversed_before_after:bundle_plan_sha256_role_mismatch")
     if comparison_request.require_model_scope and (before_bundle.scope != "model" or after_bundle.scope != "model"):
         raise ModelingError(

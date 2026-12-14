@@ -38,7 +38,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
 
 from mindie_agent.profiler.sources import _dfx_trace
 
@@ -60,6 +60,10 @@ from ..sources.events import PARSER_VERSION, ProfilerUsageError
 from . import current_sim_export_services
 
 BRIDGE_SCHEMA = "mindie-profiler-sim-bridge/1"
+
+JsonScalar: TypeAlias = None | bool | int | float | str
+JsonValue: TypeAlias = JsonScalar | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
+JsonObject: TypeAlias = dict[str, JsonValue]
 
 def _compact(value: Any) -> str:
     return re.sub(r"[\s_.-]+", "", str(value).casefold())
@@ -256,6 +260,7 @@ def _resolve_hw_token(text: str, *, strict: bool = False) -> str | None:
 _JSON_NAMES = {"scene.json": "scene", "run_meta.json": "run_meta", "benchmark_summary.json": "benchmark_summary", "client_cell.json": "client_cell", "capture.json": "capture", "provenance.json": "provenance", "model_config.json": "model_config", "config.json": "model_config", "summary.json": "report", "attribution.json": "report", "analysis.json": "report", "report.json": "report"}
 
 _JSON_NAMES.update(dict.fromkeys(("capture_meta.json", "capture_manifest.json"), "capture_archive"))
+_RUN_DECLARATIONS = ("run_meta", "capture", "benchmark_summary", "client_cell", "provenance")
 
 _CSV_NAMES = ("op_statistic.csv", "kernel_details.csv", "step_trace_time.csv", "api_statistic.csv")
 
@@ -420,6 +425,26 @@ def _quantization(override: Any, run_meta: Mapping[str, Any], env: Mapping[str, 
     vals = (cmd, config.get("quantization"), config.get("quant_method"), run_meta.get("model_name"), run_meta.get("model"), run_meta.get("weight_path"), env.get("MODEL_NAME"), env.get("WEIGHT_PATH"))
     return next((f for v in vals if (f := _normalize_quant(v))), None)
 
+def _validate_export_admission(case: Mapping[str, object], *, diagnostic: bool) -> None:
+    """Reject restricted source evidence before overrides can rebuild its runtime."""
+    runtime = _mapping(case.get("runtime"))
+    admission = _mapping(runtime.get("admission"))
+    metadata = _mapping(runtime.get("metadata"))
+    records = (case, runtime, admission, metadata)
+    if any(
+        record.get(field) == ProvenanceTier.DIAGNOSTIC_UNSEALED
+        for record in records
+        for field in ("provenance_tier", "admission_mode", "stage_e_admission_mode")
+    ):
+        raise ProfilerUsageError("diagnostic_unsealed_execution_forbidden")
+    if not diagnostic and any(
+        ("diagnostic_mode" in record and record["diagnostic_mode"] is not False)
+        or ("production_prediction" in record and record["production_prediction"] is not True)
+        for record in records
+    ):
+        raise ProfilerUsageError("invalid simulation case: diagnostic_case_not_production")
+
+
 def _validate_case(case: Mapping[str, Any], *, precomposed: bool = False,
                    diagnostic: bool = False) -> None:
     from . import require_sim_export_services
@@ -429,18 +454,10 @@ def _validate_case(case: Mapping[str, Any], *, precomposed: bool = False,
     sections = ("machine", "model", "runtime", "workload", "slo")
     if missing := [key for key in sections if not isinstance(case.get(key), Mapping)]:
         raise ProfilerUsageError("invalid simulation case: missing_case_sections:" + ",".join(missing))
+    _validate_export_admission(case, diagnostic=diagnostic)
     runtime, model = case["runtime"], case["model"]
     par = _mapping(runtime.get("parallel"))
-    metadata = _mapping(runtime.get("metadata"))
-    if any(
-        record.get(field) == ProvenanceTier.DIAGNOSTIC_UNSEALED
-        for record in (case, runtime, metadata)
-        for field in ("provenance_tier", "admission_mode", "stage_e_admission_mode")
-    ):
-        raise ProfilerUsageError("diagnostic_unsealed_execution_forbidden")
     if precomposed and not diagnostic:
-        if metadata.get("diagnostic_mode") is True or metadata.get("production_prediction") is False:
-            raise ProfilerUsageError("invalid simulation case: diagnostic_case_not_production")
         if gaps := _case_request_gaps(case):
             raise ProfilerUsageError("invalid simulation case: " + ";".join(gaps))
         for key in ("max_num_seqs", "max_num_batched_tokens", "max_model_len", "kv_block_size"):
@@ -648,96 +665,270 @@ def _report_capture_provenance(
     return dvfs, mode, pipe if isinstance(pipe, bool) else None
 
 
-def _attach_metadata(case: dict[str, Any], facts: Mapping[str, Any], observed: Mapping[str, Any], applied: Sequence[str]) -> None:
-    runtime, spec_k, acc_len = case["runtime"], facts["structural"].get("spec_tokens"), _first_float(facts.get("mtp_acceptance_length"))
-    metadata = runtime.setdefault("metadata", {})
+_SPEC_DRAFT_MODE_ALIASES: dict[str, str] = {
+    "deepseek_mtp": "mtp",
+    "qwen3_5_mtp": "mtp",
+    "qwen3_next_mtp": "mtp",
+    "glm_mtp": "mtp",
+    "dflash_2": "dflash2",
+    "mtp_dspark": "dspark",
+}
+
+
+def _canonical_draft_mode(raw_method: object) -> str:
+    text = str(raw_method or "").strip().lower()
+    if not text:
+        return ""
+    if text in _SPEC_DRAFT_MODE_ALIASES:
+        return _SPEC_DRAFT_MODE_ALIASES[text]
+    return text
+
+
+def _attach_metadata(
+    case: Mapping[str, JsonValue],
+    facts: Mapping[str, JsonValue],
+    observed: Mapping[str, JsonValue],
+    applied: Sequence[str],
+) -> None:
+    runtime = case["runtime"]
+    if not isinstance(runtime, dict):
+        return
+    structural = _mapping(facts.get("structural"))
+    spec_k = structural.get("spec_tokens")
+    acc_len = _first_float(facts.get("mtp_acceptance_length"))
     bucket_field = {"full": "graph_capture_keys", "piecewise": "piecewise_capture_keys"}.get(
-        facts["graph_capture_mode"]
+        str(facts["graph_capture_mode"]),
     )
-    if bucket_field and not runtime.get(bucket_field):
-        metadata["graph_capture_gap"] = bucket_field
-    metadata.update(
-        execution_mode=facts["execution_mode"], observed_profile=dict(observed),
-        stage_e_admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value,
-    )
+    graph_capture_gap = bucket_field if (bucket_field and not runtime.get(bucket_field)) else ""
     expansion = facts["hccl_op_expansion_mode"]
-    if str(expansion or "").strip().lower() not in {"", "unspecified"}:
-        metadata["hccl_op_expansion_mode"] = expansion
-    else:
-        metadata.pop("hccl_op_expansion_mode", None)
+    expansion_active = str(expansion or "").strip().lower() not in {"", "unspecified"}
     if acc_len is not None and acc_len > 1.0:
         runtime["mtp_acceptance_length"] = round(float(acc_len), 4)
-    if spec_k is not None:
-        metadata["spec_tokens"] = int(spec_k)
-        if int(spec_k) > 0:
+
+    # Update explicit typed admission/environment/speculative_input sections when present
+    # without shadowing composed sections still hydrating via the legacy bridge.
+    if isinstance(admission := runtime.get("admission"), dict):
+        admission["stage_e_admission_mode"] = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
+
+    if isinstance(env_section := runtime.get("environment"), dict):
+        if expansion_active:
+            env_section["expansion_mode"] = expansion
+        else:
+            env_section.pop("expansion_mode", None)
+
+    draft_mode_val = ""
+    raw_method = ""
+    dml: int | None = None
+    spec_int = _first_int(spec_k)
+    if spec_int is not None:
+        spec_section = runtime.get("speculative_input")
+        if spec_int > 0:
             # Draft structure is declared by compose; this records the mode
             # only and never mutates the composed model.
-            aux = _mapping(case["model"].get("auxiliary"))
-            metadata.update(
-                draft_mode=(metadata.get("draft_mode") or facts.get("spec_method") or
-                            ("eagle3" if aux.get("eagle3") else
-                             "dspark" if aux.get("dspark") and not aux.get("mtp") else "mtp")),
-                draft_proposal_tokens=int(spec_k),
+            model_map = _mapping(case.get("model"))
+            aux = _mapping(model_map.get("auxiliary"))
+            existing_mode = spec_section.get("draft_mode") if isinstance(spec_section, Mapping) else None
+            raw_method = _canonical_draft_mode(facts.get("spec_method"))
+            draft_mode_val = str(
+                existing_mode
+                or raw_method
+                or (
+                    "eagle3" if aux.get("eagle3")
+                    else "dspark" if aux.get("dspark") and not aux.get("mtp")
+                    else "mtp"
+                )
             )
-    if facts.get("trace_facts"):
-        metadata["trace_geometry"] = dict(facts["trace_facts"])
-    metadata["profiler_provenance"] = {"schema_version": BRIDGE_SCHEMA, "parser_version": PARSER_VERSION, "source_path": facts.get("source_path"), "source_kind": facts.get("source_kind"), "cell_tag": facts.get("cell_tag"), "extracted_hardware": facts["hardware"], "extracted_model": facts.get("model_override_raw") or facts.get("model"), "execution_mode": facts["execution_mode"], "hccl_op_expansion_mode": facts["hccl_op_expansion_mode"], "overrides_applied": list(applied), "parallel_origins": dict(facts["parallel_origins"]), "no_forward_latency_leakage": True}
-    dvfs, mode, pipe = facts.get("capture_provenance") or _report_capture_provenance({})
-    compact_dvfs = dvfs_to_dict(dvfs)
+            facts_rt = _mapping(facts.get("runtime"))
+            dml = _first_int(facts_rt.get("draft_max_model_len"))
+        if isinstance(spec_section, dict):
+            spec_section["num_speculative_tokens"] = spec_int
+            spec_section["num_speculative_tokens_declared"] = True
+            if spec_int > 0:
+                if raw_method and not spec_section.get("spec_method"):
+                    spec_section["spec_method"] = raw_method
+                spec_section["draft_mode"] = draft_mode_val
+                spec_section["draft_proposal_tokens"] = spec_int
+                spec_section["draft_proposal_tokens_declared"] = True
+                if dml is not None:
+                    spec_section["draft_max_model_len"] = dml
+
+    cap_prov = facts.get("capture_provenance")
+    dvfs, mode, pipe = cap_prov if isinstance(cap_prov, tuple) else _report_capture_provenance({})
+    compact_dvfs: JsonObject = _mapping(dvfs_to_dict(dvfs))
     compact_dvfs.pop("samples")
     compact_dvfs["sample_count"] = len(dvfs.samples)
-    for section in ("observed_profile", "profiler_provenance"):
-        metadata[section].update(
-            dvfs=dict(compact_dvfs),
-            observed_aicore_freq_mhz=dvfs.observed_aicore_freq_mhz,
-            pipe_utilization_present=pipe,
-            capture_mode=capture_mode_to_dict(mode),
-        )
-    if source_path := facts.get("source_path"):
-        metadata["profiler_provenance"]["source_path"] = Path(source_path).name
-    metadata["profiler_provenance"]["runtime_origins"] = {
-        key: {"source": source} for key, source in facts.get("runtime_origins", {}).items()
+    capture_extras: JsonObject = {
+        "dvfs": dict(compact_dvfs),
+        "observed_aicore_freq_mhz": dvfs.observed_aicore_freq_mhz,
+        "pipe_utilization_present": pipe,
+        "capture_mode": _mapping(capture_mode_to_dict(mode)),
     }
-    metadata["bridge_summary"] = {"system": {"hardware": facts["hardware"], "model": facts.get("model"), "quantization": facts.get("quantization") or _mapping(case["model"].get("quant")).get("name") or case["model"].get("quantization"), "execution_mode": facts["execution_mode"], "spec_tokens": spec_k}, "parallel": dict(facts["parallel"]), "workload": {key: value for key, value in facts["workload"].items() if not str(key).startswith("_")}}
+    observed_payload: JsonObject = {**dict(observed), **capture_extras}
+    source_path = facts.get("source_path")
+    source_name: JsonValue = Path(source_path).name if isinstance(source_path, (str, Path)) and source_path else source_path
+    origins_map = _mapping(facts.get("runtime_origins"))
+    prov_payload: JsonObject = {
+        "schema_version": BRIDGE_SCHEMA,
+        "parser_version": PARSER_VERSION,
+        "source_path": source_name,
+        "source_kind": facts.get("source_kind"),
+        "cell_tag": facts.get("cell_tag"),
+        "extracted_hardware": facts["hardware"],
+        "extracted_model": facts.get("model_override_raw") or facts.get("model"),
+        "execution_mode": facts["execution_mode"],
+        "hccl_op_expansion_mode": facts["hccl_op_expansion_mode"],
+        "overrides_applied": list(applied),
+        "parallel_origins": dict(_mapping(facts.get("parallel_origins"))),
+        "no_forward_latency_leakage": True,
+        **capture_extras,
+        "runtime_origins": {key: {"source": source} for key, source in origins_map.items()},
+    }
     if facts.get("quantization_initialization"):
-        metadata["profiler_provenance"]["quantization_initialization"] = facts["quantization_initialization"]
+        prov_payload["quantization_initialization"] = facts["quantization_initialization"]
+    model_map = _mapping(case.get("model"))
+    system_summary: JsonObject = {
+        "hardware": facts["hardware"],
+        "model": facts.get("model"),
+        "quantization": (
+            facts.get("quantization")
+            or _mapping(model_map.get("quant")).get("name")
+            or model_map.get("quantization")
+        ),
+        "execution_mode": facts["execution_mode"],
+        "spec_tokens": spec_k,
+    }
+    parallel_summary: JsonObject = dict(_mapping(facts.get("parallel")))
+    workload_summary: JsonObject = {
+        key: value for key, value in _mapping(facts.get("workload")).items() if not str(key).startswith("_")
+    }
     for field in ("sequence_parallel", "flashcomm1"):
         if facts.get(field) is not None:
-            metadata["bridge_summary"]["parallel"]["sp"] = facts[field]
+            parallel_summary["sp"] = facts[field]
     if facts.get("spec_method"):
-        metadata["bridge_summary"]["system"]["spec_method"] = facts["spec_method"]
+        system_summary["spec_method"] = facts["spec_method"]
     if facts.get("image_size") is not None:
-        metadata["bridge_summary"]["workload"]["image_size"] = facts["image_size"]
+        workload_summary["image_size"] = facts["image_size"]
+    if expansion_active:
+        system_summary["hccl_op_expansion_mode"] = expansion
+    bridge_summary: JsonObject = {
+        "system": system_summary,
+        "parallel": parallel_summary,
+        "workload": workload_summary,
+    }
+    capture_model_config: JsonObject | None = None
     if _mapping(facts.get("model_config")).get("vision_config"):
-        config = _mapping(facts["model_config"])
-        metadata["capture_model_config"] = {
-            key: config[key] for key in ("text_config", "language_config", "llm_config", "vision_config")
+        config = _mapping(facts.get("model_config"))
+        capture_model_config = {
+            key: config[key]
+            for key in ("text_config", "language_config", "llm_config", "vision_config")
             if key in config
         }
+    typed_prov: JsonObject = {
+        **prov_payload,
+        "observed_profile": dict(observed_payload),
+        "bridge_summary": bridge_summary,
+    }
+    if graph_capture_gap:
+        typed_prov["graph_capture_gap"] = graph_capture_gap
+    if facts.get("trace_facts"):
+        typed_prov["trace_geometry"] = dict(_mapping(facts.get("trace_facts")))
+    if capture_model_config is not None:
+        typed_prov["capture_model_config"] = capture_model_config
     if facts.get("workload_timing"):
-        metadata["workload_timing"] = facts["workload_timing"]
+        typed_prov["workload_timing"] = facts["workload_timing"]
     if facts.get("profile_step") is not None:
-        metadata["profile_step"] = facts["profile_step"]
-    if "hccl_op_expansion_mode" in metadata:
-        metadata["bridge_summary"]["system"]["hccl_op_expansion_mode"] = expansion
+        typed_prov["profile_step"] = facts["profile_step"]
+    runtime["profiler_provenance"] = typed_prov
 
-def _first_int(*values: Any) -> int | None:
+    # JSON wire input for Software.from_mapping (and exported case wire contract).
+    metadata = runtime.setdefault("metadata", {})
+    if isinstance(metadata, dict):
+        if graph_capture_gap:
+            metadata["graph_capture_gap"] = graph_capture_gap
+        metadata.update(
+            execution_mode=facts["execution_mode"],
+            observed_profile=observed_payload,
+            stage_e_admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value,
+        )
+        if expansion_active:
+            metadata["hccl_op_expansion_mode"] = expansion
+        else:
+            metadata.pop("hccl_op_expansion_mode", None)
+        if spec_int is not None:
+            metadata["spec_tokens"] = spec_int
+            if spec_int > 0:
+                if raw_method:
+                    metadata["spec_method"] = raw_method
+                metadata.update(draft_mode=draft_mode_val, draft_proposal_tokens=spec_int)
+                if dml is not None:
+                    metadata["draft_max_model_len"] = dml
+        if facts.get("trace_facts"):
+            metadata["trace_geometry"] = dict(_mapping(facts.get("trace_facts")))
+        metadata["profiler_provenance"] = prov_payload
+        metadata["bridge_summary"] = bridge_summary
+        if capture_model_config is not None:
+            metadata["capture_model_config"] = capture_model_config
+        if facts.get("workload_timing"):
+            metadata["workload_timing"] = facts["workload_timing"]
+        if facts.get("profile_step") is not None:
+            metadata["profile_step"] = facts["profile_step"]
+
+def _first_int(*values: object) -> int | None:
     return None if (num := _first_float(*values)) is None else int(num)
 
-def _flatten_record(item: Mapping[str, Any]) -> dict[str, Any]:
+def _flatten_record(item: Mapping[str, JsonValue]) -> JsonObject:
     record = {**_mapping(item.get("traits")), **dict(item)}
     if {"machine", "model", "workload"} <= set(item):
-        m_hw, m_mod, m_rt, m_wl = _mapping(item.get("machine")), _mapping(item.get("model")), _mapping(item.get("runtime")), _mapping(item.get("workload"))
-        m_par, m_meta = _mapping(m_rt.get("parallel")), _mapping(m_rt.get("metadata"))
-        reqs = m_wl.get("requests") if isinstance(m_wl.get("requests"), Sequence) and not isinstance(m_wl.get("requests"), (str, bytes)) else []
+        m_hw = _mapping(item.get("machine"))
+        m_mod = _mapping(item.get("model"))
+        m_rt = _mapping(item.get("runtime"))
+        m_wl = _mapping(item.get("workload"))
+        m_par = _mapping(m_rt.get("parallel"))
+        m_prov = _mapping(m_rt.get("profiler_provenance"))
+        m_spec = _mapping(m_rt.get("speculative_input"))
+        m_env = _mapping(m_rt.get("environment"))
+        m_spine_opts = _mapping(_mapping(m_rt.get("spine_contract")).get("requested_options"))
+        m_bridge_sys = _mapping(_mapping(m_prov.get("bridge_summary")).get("system"))
+        raw_reqs = m_wl.get("requests")
+        reqs = raw_reqs if isinstance(raw_reqs, Sequence) and not isinstance(raw_reqs, (str, bytes)) else []
         req0 = _mapping(reqs[0]) if reqs else {}
         n_exp = _first_int(m_mod.get("num_experts"), m_mod.get("n_routed_experts"))
         top_k = _first_int(m_mod.get("top_k"), m_mod.get("num_experts_per_tok"))
-        sim_fields = {"hw": m_hw.get("sku") or m_hw.get("hardware_key") or m_hw.get("name"), "topology_preset": m_hw.get("topology_preset"), "model_name": m_mod.get("catalog_key") or m_mod.get("name"), "tp": m_par.get("tp", m_rt.get("tp")), "dp": m_par.get("dp", m_rt.get("dp")), "ep": m_par.get("ep", m_rt.get("ep")), "pp": m_par.get("pp", m_rt.get("pp")), "cp": m_par.get("dcp", m_par.get("cp", m_rt.get("cp"))), "pcp": m_par.get("pcp", m_par.get("prefill_context_parallel_size", m_rt.get("pcp"))), "concurrency": len(reqs) if reqs else None, "seq_len": req0.get("prompt_tokens"), "decode_steps": req0.get("output_tokens"), "prefix_len": req0.get("prefix_tokens"), "graph_mode": m_meta.get("execution_mode") or m_rt.get("graph_capture_mode") or m_rt.get("graph_mode"), "hccl_op_expansion_mode": m_meta.get("hccl_op_expansion_mode"), "layers": m_mod.get("layers"), "n_routed_experts": n_exp if (n_exp and n_exp > 0) else None, "num_experts_per_tok": top_k if (top_k and top_k > 0) else None, "spec_tokens": _first_int(m_meta.get("spec_tokens"), m_meta.get("draft_proposal_tokens")), "draft_max_model_len": _first_int(m_meta.get("draft_max_model_len")), "mtp_acceptance_length": _first_float(m_rt.get("mtp_acceptance_length")), "observed_profile": m_meta.get("observed_profile")}
+        sim_fields = {
+            "hw": m_hw.get("sku") or m_hw.get("hardware_key") or m_hw.get("name"),
+            "topology_preset": m_hw.get("topology_preset"),
+            "model_name": m_mod.get("catalog_key") or m_mod.get("name"),
+            "tp": m_par.get("tp", m_rt.get("tp")),
+            "dp": m_par.get("dp", m_rt.get("dp")),
+            "ep": m_par.get("ep", m_rt.get("ep")),
+            "pp": m_par.get("pp", m_rt.get("pp")),
+            "cp": m_par.get("dcp", m_par.get("cp", m_rt.get("cp"))),
+            "pcp": m_par.get("pcp", m_par.get("prefill_context_parallel_size", m_rt.get("pcp"))),
+            "concurrency": len(reqs) if reqs else None,
+            "seq_len": req0.get("prompt_tokens"),
+            "decode_steps": req0.get("output_tokens"),
+            "prefix_len": req0.get("prefix_tokens"),
+            "graph_mode": m_prov.get("execution_mode") or m_rt.get("graph_capture_mode") or m_rt.get("graph_mode"),
+            "hccl_op_expansion_mode": m_env.get("expansion_mode") or m_prov.get("hccl_op_expansion_mode"),
+            "layers": m_mod.get("layers"),
+            "n_routed_experts": n_exp if (n_exp and n_exp > 0) else None,
+            "num_experts_per_tok": top_k if (top_k and top_k > 0) else None,
+            "spec_tokens": _first_int(
+                m_spec.get("num_speculative_tokens"),
+                m_spec.get("draft_proposal_tokens"),
+                m_bridge_sys.get("spec_tokens"),
+            ),
+            "draft_max_model_len": _first_int(
+                m_spec.get("draft_max_model_len"),
+                m_spine_opts.get("draft_max_model_len"),
+            ),
+            "mtp_acceptance_length": _first_float(m_rt.get("mtp_acceptance_length")),
+            "observed_profile": m_prov.get("observed_profile"),
+        }
         record.update({k: v for k, v in sim_fields.items() if v is not None})
-        if "profile_step" in m_meta:
-            record["profile_step"] = m_meta["profile_step"]
-        bridge_workload = _mapping(_mapping(m_meta.get("bridge_summary")).get("workload"))
+        if "profile_step" in m_prov:
+            record["profile_step"] = m_prov["profile_step"]
+        bridge_workload = _mapping(_mapping(m_prov.get("bridge_summary")).get("workload"))
         if bridge_workload.get("phase") is not None and record.get("phase") is None:
             record["phase"] = bridge_workload["phase"]
         elif (record.get("phase") is None and {"runtime", "slo"} <= set(item)
@@ -886,7 +1077,12 @@ def _runtime_facts(
         result["kv_cache_dtype"] = kv_dtype
     elif run_meta.get("dummy_c8_scales"):
         result["kv_cache_dtype"] = "int8"
-    dml = _first_int(*(s.get("draft_max_model_len") for s in sources), *(_mapping(s.get("metadata")).get("draft_max_model_len") for s in sources), *(_mapping(s.get("speculative_config")).get("draft_max_model_len") for s in sources), env.get("DRAFT_MAX_MODEL_LEN"))
+    dml = _first_int(
+        *(s.get("draft_max_model_len") for s in sources),
+        *(_mapping(s.get("speculative_input")).get("draft_max_model_len") for s in sources),
+        *(_mapping(s.get("speculative_config")).get("draft_max_model_len") for s in sources),
+        env.get("DRAFT_MAX_MODEL_LEN"),
+    )
     if dml is None and (m := re.search(r"--draft-max-model-len(?:=|\s+)(\d+)", cmd)):
         dml = int(m.group(1))
     if dml is not None:
@@ -1087,11 +1283,11 @@ def _case_request_gaps(value: Mapping[str, Any]) -> list[str]:
     requests = workload.get("requests")
     if not isinstance(requests, Sequence) or isinstance(requests, (str, bytes)) or not requests:
         return ["workload.requests"]
-    metadata = _mapping(_mapping(value.get("runtime")).get("metadata"))
-    bridge_workload = _mapping(_mapping(metadata.get("bridge_summary")).get("workload"))
+    prov = _mapping(_mapping(value.get("runtime")).get("profiler_provenance"))
+    bridge_workload = _mapping(_mapping(prov.get("bridge_summary")).get("workload"))
     return _request_gaps(
         requests, require_prefix=bridge_workload.get("phase") != "decode",
-        require_arrival=metadata.get("workload_timing") == "arrival_rate",
+        require_arrival=prov.get("workload_timing") == "arrival_rate",
     )
 
 def _workload(overrides: Mapping[str, Any], run_meta: Mapping[str, Any], bench: Mapping[str, Any], client: Mapping[str, Any], env: Mapping[str, str], record: Mapping[str, Any], report: Mapping[str, Any], cell_tag: str | None = None, *,
@@ -1312,6 +1508,15 @@ def _archived_run(archive: Mapping[str, Any]) -> dict[str, Any]:
 def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *,
                    diagnostic: bool = False, runtime_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
     js = bundle.get("json", {})
+    # A later declaration can replace the entire runtime during composition.
+    # Check every contributing source independently before applying precedence.
+    for name in _RUN_DECLARATIONS:
+        if isinstance(js.get(name), Mapping):
+            _validate_export_admission(js[name], diagnostic=diagnostic)
+    if isinstance(js.get("capture_archive"), Mapping):
+        selected = js["capture_archive"]
+        _validate_export_admission(selected, diagnostic=diagnostic)
+        _validate_export_admission(_mapping(selected.get("result")), diagnostic=diagnostic)
     raw_rm, bench, client = _mapping(js.get("run_meta")), _mapping(js.get("benchmark_summary")), _mapping(js.get("client_cell"))
     capture, provenance = _mapping(js.get("capture")), _mapping(js.get("provenance"))
     archive = _archived_run(_mapping(js.get("capture_archive")))

@@ -27,8 +27,24 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, TypeGuard, over
 
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
-from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId
+from mindie_agent.sim.ir.leaf_program import ComputePrecision, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.op_contract_fields import CollectiveKind
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.op_execution_contracts import (
+    EMPTY_OP_LOWERING_CONTRACT,
+    EMPTY_OP_MOE_CONTRACT,
+    OpExecutionContract,
+    OpLoweringContract,
+    OpMoeContract,
+)
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.scheduler.progress import DraftPolicy
 from mindie_agent.sim.primitives.schema import PrimitiveTable
@@ -36,7 +52,7 @@ from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.hardware import Device, Link
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonObject, declared_field
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonObject
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
     is_wire_null,
@@ -45,13 +61,14 @@ from mindie_agent.sim.schema.json_wire import (
     wire_mapping,
 )
 from mindie_agent.sim.schema.model import RequestSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ReshardAction
 from mindie_agent.sim.schema.step import StepEvaluation
 
 from ..collectives.topology import Topology
+from ..fusion_regions import _SAFE_KERNEL_FAMILIES
 from ..native_binding import project_native_call
 from ..structure import parse_case
+from .cost import _node_family_name, _node_wire_bytes, _physical_link_bytes
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.step import OperatorSequenceRow, OpOccurrence
@@ -90,32 +107,13 @@ _BOUNDS = ("memory_bound", "cube_bound", "vector_bound", "link_bound", "launch_b
 _KINDS = ("cube", "vector", "cv_fused", "communication", "memory_only")
 _SCALE_KEYS = ("hbm_bw_scale", "cube_flops_scale", "vector_ops_scale", "link_bw_scale", "hbm_capacity_scale")
 _TRANSFER_CHANNEL_BW_KEYS = (
-    "uni_peak_bw_gbps",
-    "bi_peak_bw_gbps",
-    "calibrated_uni_bw_gbps",
-    "calibrated_bi_bw_gbps",
-    "derived_uni_bw_gbps",
-    "derived_bi_bw_gbps",
-    "effective_uni_bw_gbps",
-    "effective_bi_bw_gbps",
-    "pageable_uni_bw_gbps",
-    "node_peak_bw_gbps",
-    "solo_uni_bw_gbps",
-    "solo_effective_uni_bw_gbps",
-    "single_peer_flow_cap_gbps",
-    "single_peer_flow_cap_bytes_per_ms",
-    "capacity_gbps",
-    "gbps",
-    "capacity_bytes_per_ms",
-    "peak_capacity_bytes_per_ms",
-    "switch_capacity_bytes_per_ms",
+    "uni_peak_bw_gbps", "bi_peak_bw_gbps", "calibrated_uni_bw_gbps", "calibrated_bi_bw_gbps",
+    "derived_uni_bw_gbps", "derived_bi_bw_gbps", "effective_uni_bw_gbps", "effective_bi_bw_gbps",
+    "pageable_uni_bw_gbps", "node_peak_bw_gbps", "solo_uni_bw_gbps", "solo_effective_uni_bw_gbps",
+    "single_peer_flow_cap_gbps", "single_peer_flow_cap_bytes_per_ms", "capacity_gbps", "gbps",
+    "capacity_bytes_per_ms", "peak_capacity_bytes_per_ms", "switch_capacity_bytes_per_ms",
 )
-_TOPOLOGY_OPTION_BW_KEYS = (
-    "intra_bw_4p_gbps",
-    "intra_bw_8p_gbps",
-    "superpod_bw_gbps",
-    "inter_pod_bw_gbps",
-)
+_TOPOLOGY_OPTION_BW_KEYS = ("intra_bw_4p_gbps", "intra_bw_8p_gbps", "superpod_bw_gbps", "inter_pod_bw_gbps")
 _HOST_CHANNEL_NAMES = frozenset({"h2d", "d2h"})
 
 
@@ -274,19 +272,14 @@ def scale_case_hardware(
     _scale_machine_links(machine, link_bw_scale)
     kernels = deepcopy(parsed.runtime.kernels)
     legacy_rules = kernels.get("service_regimes")
-    runtime_fields = parsed.runtime.metadata
+    stack_context = parsed.runtime.stack_context
     if isinstance(legacy_rules, list) and legacy_rules:
-        diagnostics: JsonValue = {
-            "production_prediction": False, "scaled": False,
-            "source": "runtime.kernels.service_regimes", "rules": deepcopy(legacy_rules),
-        }
-        key = "legacy_service_regime_diagnostics"
-        runtime_fields = tuple(sorted((
-            *((name, value) for name, value in runtime_fields if name != key),
-            (key, diagnostics),
-        )))
-    return replace(parsed, machine=parse_hardware(machine),
-                   runtime=replace(parsed.runtime, kernels=kernels, metadata=runtime_fields))
+        stack_context = replace(stack_context, legacy_service_regime_diagnostics=True)
+    return replace(
+        parsed,
+        machine=parse_hardware(machine),
+        runtime=replace(parsed.runtime, kernels=kernels, stack_context=stack_context),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,7 +338,7 @@ def decode_sla_work_floor(
     private_context = min(context, min_context)
     kv_elements = 0
     if (runtime.prefix_cache_mode == "private" and not runtime.attention_policy
-            and not declared_field(runtime.metadata, "sparse_kv_offload").value_or(False)
+            and not runtime.execution_overrides.sparse_kv_offload
             and all(not req.prefix_tokens for req in case.workload.requests)):
         kv_elements = private_context * sum(
             layer.num_kv_heads * (layer.head_dim + (layer.v_head_dim or layer.head_dim))
@@ -401,25 +394,6 @@ def resolve_efficiency_scope(case: CaseSpec | _WireRecord, scope: str | None) ->
     query_tokens, _ = _resolve_speculative_tokens(
         parsed, output_budget=None, tokens_per_seq=None, emitted_tokens_per_seq=None)
     return "model" if query_tokens > 1 else "body"
-
-
-def _resolve_link_bw_bytes_per_ms(case: CaseSpec, scope: str) -> float:
-    """Effective machine-wide link bandwidth in bytes/ms (slowest configured link)."""
-    links = parse_case(case).machine.links
-    if not links:
-        return 0.0
-    return float(min(link.capacity_bytes_per_ms for link in links))
-
-
-def _resolve_link_peak_bw_bytes_per_ms(case: CaseSpec, scope: str) -> float:
-    """Peak machine-wide link bandwidth before configured utilization is applied."""
-    links = parse_case(case).machine.links
-    if not links:
-        return 0.0
-    return float(min(
-        link.effective_peak_capacity_bytes_per_ms
-        for link in links
-    ))
 
 
 def _role_scale_factor(role: str, *, hbm_bw_scale: float, cube_flops_scale: float, vector_ops_scale: float, link_bw_scale: float) -> float:
@@ -546,7 +520,11 @@ def extract_hardware_peaks(case: CaseSpec | _WireRecord, *, stage: int = DEFAULT
         r_key = (r_scope, lnk.rail_id)
         rail_caps[r_key] = max(rail_caps.get(r_key, 0.0), bw)
     link_peak = math.fsum(rail_caps.values()) if rail_caps else 0.0
-    is_lane_issue = "lane operation per cycle" in declared_field(parsed.machine.assumptions, "vector_issue").text_or()
+    vector_issue = next(
+        (value for key, value in reversed(parsed.machine.assumptions) if key == "vector_issue"),
+        "",
+    )
+    is_lane_issue = "lane operation per cycle" in vector_issue
     default_dtype = parsed.model.compute_dtype
     if not default_dtype.strip():
         raise ModelingError("efficiency_model_compute_dtype_required")
@@ -615,32 +593,9 @@ def _operator_invocation_bounds(op: _WireRecord, row: _WireRecord, parsed: CaseS
     return min(startup_ms, duration_ms), min(minimum_ms, duration_ms)
 
 
-def diagnostic_legacy_invocation_bounds(basis: _WireRecord) -> dict[str, JsonTree]:
-    """Explicit diagnostic replay of archived service-regime floors.
-
-    Never called by the ordinary analysis path.  The returned fixed/minimum
-    values retain the source rule id and are marked ``production_prediction``
-    false so legacy whole-call floors cannot silently re-enter timing.
-    """
-    fixed_ms, minimum_ms, sources = 0.0, 0.0, []
-    for reg in map(_record, _array(basis.get("service_regimes"))):
-        queries, resp = _record(reg.get("queries")), _record(reg.get("response"))
-        if (queries.get("observable_response") or queries.get("joint_native_service")) and _number(resp.get("fixed_us", 0.0) or 0.0) > 0:
-            sources.append(str(reg.get("rule_id") or reg.get("id") or "service_regime"))
-            if resp.get("terms") or resp.get("services"):
-                fixed_ms = max(fixed_ms, _number(resp["fixed_us"]) / 1000.0)
-            else:
-                minimum_ms = max(minimum_ms, _number(resp["fixed_us"]) / 1000.0)
-    return {"fixed_ms": fixed_ms, "minimum_ms": minimum_ms,
-            "source_rule_ids": sources, "production_prediction": False}
-
-
 def legacy_service_regime_diagnostics(case: CaseSpec | _WireRecord) -> dict[str, JsonTree] | None:
     """Expose archived service-regime rules as diagnostic-only, never as production price."""
     parsed = parse_case(case)
-    existing = declared_field(parsed.runtime.metadata, "legacy_service_regime_diagnostics")
-    if existing.present and isinstance(existing.value, Mapping):
-        return deepcopy(dict(_record(existing.value)))
     rules = list(_array(parsed.runtime.kernels.get("service_regimes")))
     if not rules:
         return None
@@ -654,12 +609,12 @@ def _operator_comm_groups(
     op: _WireRecord,
     replica: int,
 ) -> tuple[tuple[int, ...], ...]:
-    from ..frontend.ports import resolve_transport_rank_groups
+    from ..frontend.ports import resolve_transport_rank_groups_logical
 
-    op_spec = _op_spec_from_mapping(op)
-    if op_spec is None:
+    node = _logical_node_from_input(op)
+    if node is None:
         raise ModelingError("transport_operator_identity_missing")
-    return tuple(group for group in resolve_transport_rank_groups(topology, op_spec, replica)
+    return tuple(group for group in resolve_transport_rank_groups_logical(topology, node, replica)
                  if len(group) > 1)
 
 
@@ -839,18 +794,6 @@ def _physical_link_service_with_owner(
     return best_ms, math.fsum(wire.values()), best_name, service_by_res
 
 
-def physical_link_service(comm_info: _WireRecord) -> tuple[float, float] | None:
-    """Exact per-physical-link byte service from the communication ledger.
-
-    Returns ``(max(wire_bytes / peak_bytes_per_ms), sum(wire_bytes))`` only
-    when every published resource carries its own matching capacity.  The
-    numerator and denominator then cover the same rank boundary, so utilization
-    is never repaired by clipping or by averaging uneven traffic away.
-    """
-    resolved = _physical_link_service_with_owner(comm_info)
-    return None if resolved is None else (resolved[0], resolved[1])
-
-
 _SINGLE_WIRE_CUT_PREFERENCE = (
     "tx_port", "pair", "switch", "rx_port", "link", "die_injection", "sdma_flow",
 )
@@ -1014,140 +957,187 @@ def _is_transport_resource_map(value: _ReceiptValue) -> TypeGuard[Mapping[str, _
     return isinstance(value, Mapping)
 
 
+def _resource_capacity_bytes_per_ms(item: _ReceiptRecord) -> float:
+    raw_phys_bps = _number(item["physical_rate_bps"]) if item.get("physical_rate_bps") else 0.0
+    raw_rate_bps = _number(item["rate_bps"]) if item.get("rate_bps") else 0.0
+    for candidate in (
+        item.get("physical_capacity_bytes_per_ms"),
+        raw_phys_bps / _MS_PER_S if raw_phys_bps > 0.0 else 0.0,
+        item.get("peak_bytes_per_ms"),
+        item.get("capacity_bytes_per_ms"),
+        raw_rate_bps / _MS_PER_S if raw_rate_bps > 0.0 else 0.0,
+    ):
+        if candidate:
+            val = _number(candidate)
+            if val > 0.0:
+                return val
+    return 0.0
+
+
+def _obs_declared_wire(obs: _ReceiptRecord) -> float | None:
+    for key in ("total_wire_bytes", "wire_bytes"):
+        if key in obs and obs.get(key) is not None:
+            return _number(obs[key]) if obs[key] else 0.0
+    return None
+
+
 def _directed_obligations_resource_service(
-    obligations: _ReceiptRecord | None,
-    *,
-    resource_rates: Mapping[str, float] | None = None,
+    obligations: _ReceiptRecord | None, *, resource_rates: Mapping[str, float] | None = None,
 ) -> tuple[float, float, str | None, dict[str, float]] | None:
     """Exact max over directed pair/port/die/switch resource service times (ms)."""
+    del resource_rates
     obs = _unwrap_transport_receipt(obligations)
     if obs is None:
         return None
     resources = obs.get("resources")
+    declared_wire = _obs_declared_wire(obs)
     if not _is_transport_resource_map(resources):
         if "bound_ms" in obs or "max_resource_service_ms" in obs:
-            svc = _number(obs.get("bound_ms", obs.get("max_resource_service_ms", 0.0)) or 0.0)
-            wire = _number(obs.get("total_wire_bytes", obs.get("wire_bytes", 0.0)) or 0.0)
+            svc = _number(obs["bound_ms"]) if obs.get("bound_ms") else (_number(obs["max_resource_service_ms"]) if obs.get("max_resource_service_ms") else 0.0)
             dom = obs.get("dominant_resource")
-            return svc, wire, (str(dom) if dom else None), {}
+            return svc, (declared_wire if declared_wire is not None else 0.0), (str(dom) if dom else None), {}
         return None
     if not resources:
-        wire = _number(obs.get("total_wire_bytes", obs.get("wire_bytes", 0.0)) or 0.0)
-        return 0.0, wire, None, {}
-    best_ms = 0.0
-    best_name: str | None = None
-    service_by_res: dict[str, float] = {}
+        return 0.0, (declared_wire if declared_wire is not None else 0.0), None, {}
+    best_ms, best_name, service_by_res = 0.0, None, {}
     for res_name in sorted(resources):
         item = resources[res_name]
         if not isinstance(item, Mapping):
             continue
-        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        if wire_b <= 0.0:
-            continue
-        raw_phys_bps = _number(item.get("physical_rate_bps", 0.0) or 0.0)
-        raw_rate_bps = _number(item.get("rate_bps", 0.0) or 0.0)
-        cap = _number(
-            item.get("physical_capacity_bytes_per_ms", 0.0)
-            or (raw_phys_bps / _MS_PER_S if raw_phys_bps > 0.0 else 0.0)
-            or item.get("peak_bytes_per_ms", 0.0)
-            or item.get("capacity_bytes_per_ms", 0.0)
-            or (raw_rate_bps / _MS_PER_S if raw_rate_bps > 0.0 else 0.0)
-            or 0.0
-        )
-        if cap <= 0.0 or not math.isfinite(cap):
-            # A receipt can certify wire demand while leaving the physical
-            # capacity ceiling open. It contributes no finite service floor.
+        raw_wire = item["wire_bytes"] if "wire_bytes" in item else item.get("bytes")
+        wire_b = _number(raw_wire) if raw_wire else 0.0
+        cap = _resource_capacity_bytes_per_ms(item) if wire_b > 0.0 else 0.0
+        if wire_b <= 0.0 or cap <= 0.0 or not math.isfinite(cap):
             continue
         svc_ms = wire_b / cap
         if not math.isfinite(svc_ms):
             raise ModelingError(f"transport_resource_service_nonfinite:{res_name}")
         service_by_res[str(res_name)] = svc_ms
         if svc_ms > best_ms or best_name is None:
-            best_ms = svc_ms
-            best_name = str(res_name)
-    del resource_rates
-    if "total_wire_bytes" in obs and obs.get("total_wire_bytes") is not None:
-        total_wire = _number(obs["total_wire_bytes"] or 0.0)
-    elif "wire_bytes" in obs and obs.get("wire_bytes") is not None:
-        total_wire = _number(obs["wire_bytes"] or 0.0)
-    else:
-        total_wire = _single_cut_wire_bytes(resources)
-    return best_ms, total_wire, best_name, service_by_res
+            best_ms, best_name = svc_ms, str(res_name)
+    return best_ms, (declared_wire if declared_wire is not None else _single_cut_wire_bytes(resources)), best_name, service_by_res
 
 
-def _op_spec_from_mapping(op: _WireRecord | OpSpec | None) -> OpSpec | None:
-    """Restore the operator identity and placement needed for transport projection."""
-    if isinstance(op, OpSpec):
-        return op
-    if not isinstance(op, Mapping):
-        return None
-    fam = str(op.get("family") or "").strip()
-    if not fam:
-        return None
-    legacy_fields = dict(_pairs(op.get("metadata")))
-    sharding = _record(op.get("sharding"))
-
-    def field(name: str, legacy: str | None = None) -> JsonTree:
-        value = sharding.get(name, legacy_fields.get(legacy or name))
-        return None if value is JsonNull.NULL else value
-
-    def integer_slot(name: str, legacy: str | None = None) -> Slot[int]:
-        value = field(name, legacy)
-        return EMPTY_SLOT if value is None else Slot.of(_integer(value))
-
-    group_axis = field("group_axis")
-    comm_axis = field("comm_axis")
-    shape = tuple(map(_integer, _array(op.get("local_shape"))))
-    raw_reqs = op.get("requests")
-    requests = (raw_reqs,) if isinstance(raw_reqs, str) else tuple(map(str, _array(raw_reqs)))
-    return OpSpec(
-        op_id=str(op.get("op_id") or fam),
-        family=fam,
-        recipe=str(op.get("recipe") or ""),
-        stage=_integer(op.get("stage") or 0),
-        layer=_integer(op.get("layer") or 0),
-        requests=requests,
-        phase=str(op.get("phase") or "decode"),
-        dtype=str(op.get("dtype") or ""),
-        local_shape=shape,
-        semantic_shape=tuple(map(_integer, _array(op.get("semantic_shape") or shape))),
-        padded_shape=tuple(map(_integer, _array(op.get("padded_shape") or shape))),
-        launch_shape=tuple(map(_integer, _array(op.get("launch_shape") or shape))),
-        link_bytes=_number(op.get("link_bytes") or 0.0),
+def _logical_from_physical(op: PhysicalKernelOp) -> LogicalOpNode:
+    _, stage, _, op_id = op.occurrence_key
+    group_ranks = op.hccl_group.value.ranks if op.hccl_group.present else ()
+    wire_b = _physical_link_bytes(op)
+    comm_axis: Slot[AxisName] = EMPTY_SLOT
+    coll_kind: Slot[CollectiveKind] = EMPTY_SLOT
+    if isinstance(op.spec, CollectiveKernelSpec):
+        comm_axis, coll_kind = Slot.of(AxisName(op.spec.comm_axis)), Slot.of(op.spec.collective)
+    elif op.semantics.present and isinstance(sem := op.semantics.value, CollectiveSemantics):
+        comm_axis, coll_kind = Slot.of(AxisName(sem.comm_domain)), Slot.of(sem.collective_kind)
+        if not group_ranks:
+            group_ranks = sem.ordered_group_ranks
+    outs = tuple(TensorSpec(t.name, t.logical_shape, t.dtype, t.payload_bytes) for t in op.outputs)
+    moe = OpMoeContract(megamoe_geometry=op.fused_expert_geometry) if op.fused_expert_geometry.present else EMPTY_OP_MOE_CONTRACT
+    return LogicalOpNode(
+        op_id=op_id, semantic_kind=op.family, layer_idx=0, role="decode",
+        logical_inputs=(), logical_outputs=outs, data_deps=op.data_deps, control_deps=op.control_deps,
+        quant_role="collective", semantics=op.semantics,
         sharding=OpShardingContract(
-            group_axis=Slot.of(AxisName(str(group_axis))) if group_axis else EMPTY_SLOT,
-            comm_axis=Slot.of(AxisName(str(comm_axis))) if comm_axis else EMPTY_SLOT,
-            group_ranks=tuple(map(_integer, _array(field("group_ranks")))),
-            comm_group_size=integer_slot("comm_group_size"),
-            source_stage=integer_slot("source_stage"),
-            destination_stage=integer_slot("destination_stage"),
-            ep_rank=integer_slot("ep_rank"),
-            tp=integer_slot("tp", "dcp_tp_gather"),
-            pcp=integer_slot("pcp", "dcp_pcp_factor"),
-            dp=integer_slot("dp", "dcp_dp_width"),
-            local_tp_width=integer_slot("local_tp_width"),
-            local_tp_stride=integer_slot("local_tp_stride"),
+            group_axis=comm_axis, comm_axis=comm_axis, collective=coll_kind, group_ranks=group_ranks,
+            comm_group_size=Slot.of(len(group_ranks)) if group_ranks else EMPTY_SLOT,
+            wire_bytes=Slot.of(wire_b) if wire_b > 0.0 else EMPTY_SLOT,
         ),
+        execution=OpExecutionContract(moe=moe), stage=stage,
     )
+
+
+_PurePeakOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+_COMPUTE_PRECISIONS: frozenset[ComputePrecision] = frozenset({
+    "bf16", "fp16", "fp32", "int8", "int4", "fp8_e4m3", "fp8_e5m2", "hifloat8", "mxfp8", "mxfp4", "fp4_e2m1",
+})
+
+
+def _parse_compute_precision(raw: str) -> ComputePrecision:
+    match raw:
+        case "bf16" | "fp16" | "fp32" | "int8" | "int4" | "fp8_e4m3" | "fp8_e5m2" | "hifloat8" | "mxfp8" | "mxfp4" | "fp4_e2m1":
+            return raw
+        case _:
+            return "bf16"
+
+
+def _logical_node_from_input(op: _WireRecord | _PurePeakOp | None) -> LogicalOpNode | None:
+    """Resolve pure SSA ``LogicalOpNode`` for transport projection."""
+    match op:
+        case None:
+            return None
+        case LogicalOpNode():
+            return op
+        case PhysicalKernelOp():
+            return _logical_from_physical(op)
+        case Mapping():
+            raw_fam = op.get("family")
+            fam = str(raw_fam).strip() if raw_fam else ""
+            if not fam:
+                return None
+            legacy_fields, sharding_map = dict(_pairs(op.get("metadata"))), _record(op.get("sharding"))
+
+            def field(name: str, legacy: str | None = None) -> JsonTree:
+                val = sharding_map[name] if name in sharding_map else legacy_fields.get(legacy if legacy is not None else name)
+                return None if val is JsonNull.NULL else val
+
+            def int_slot(name: str, legacy: str | None = None) -> Slot[int]:
+                val = field(name, legacy)
+                return EMPTY_SLOT if val is None else Slot.of(_integer(val))
+
+            raw_shape_val, raw_dtype = op.get("local_shape"), op.get("dtype")
+            shape = tuple(map(_integer, _array(raw_shape_val if raw_shape_val is not None else op.get("shape"))))
+            dtype_text = str(raw_dtype).strip() if raw_dtype else ""
+            outs = (
+                (TensorSpec("output", shape, dt := parse_dtype_code(dtype_text), round(math.prod(shape) * dtype_bytes(dt.value))),)
+                if dtype_text and shape else ()
+            )
+            raw_reqs = op.get("requests")
+            requests = (raw_reqs,) if isinstance(raw_reqs, str) else tuple(map(str, _array(raw_reqs)))
+            mapped_fam = "causal_conv" if fam == "causal_conv1d" else fam
+            if mapped_fam in _SAFE_KERNEL_FAMILIES:
+                sem_kind, lowering = op_enums.parse_kernel_family(mapped_fam), EMPTY_OP_LOWERING_CONTRACT
+            else:
+                sem_kind, lowering = "custom", OpLoweringContract(semantic_family=Slot.of(OpFamilyId(fam)))
+            raw_phase = op.get("phase")
+            phase_text = str(raw_phase).strip().lower() if raw_phase else "decode"
+            role: LogicalRole = "prefill" if phase_text == "prefill" else ("draft" if phase_text == "draft" else "decode")
+            raw_link, raw_op_id, raw_stage, raw_layer = op.get("link_bytes"), op.get("op_id"), op.get("stage"), op.get("layer")
+            group_axis, comm_axis_val = field("group_axis"), field("comm_axis")
+            return LogicalOpNode(
+                op_id=str(raw_op_id) if raw_op_id else fam, semantic_kind=sem_kind,
+                layer_idx=_integer(raw_layer) if raw_layer else 0, role=role,
+                logical_inputs=(), logical_outputs=outs, data_deps=(), control_deps=(), quant_role="collective",
+                sharding=OpShardingContract(
+                    group_axis=Slot.of(AxisName(str(group_axis))) if group_axis else EMPTY_SLOT,
+                    comm_axis=Slot.of(AxisName(str(comm_axis_val))) if comm_axis_val else EMPTY_SLOT,
+                    group_ranks=tuple(map(_integer, _array(field("group_ranks")))),
+                    comm_group_size=int_slot("comm_group_size"), source_stage=int_slot("source_stage"),
+                    destination_stage=int_slot("destination_stage"), ep_rank=int_slot("ep_rank"),
+                    tp=int_slot("tp", "dcp_tp_gather"), pcp=int_slot("pcp", "dcp_pcp_factor"),
+                    dp=int_slot("dp", "dcp_dp_width"), local_tp_width=int_slot("local_tp_width"),
+                    local_tp_stride=int_slot("local_tp_stride"),
+                    wire_bytes=Slot.of(_number(raw_link)) if raw_link is not None and raw_link is not JsonNull.NULL else EMPTY_SLOT,
+                ),
+                execution=OpExecutionContract(lowering=lowering),
+                stage=_integer(raw_stage) if raw_stage else 0, requests=requests,
+            )
+
+
+def _transport_target(op: _WireRecord | _PurePeakOp | None) -> LogicalOpNode | None:
+    return _logical_node_from_input(op)
 
 
 def occurrence_transport_bound_ms(
     obligations: _ReceiptRecord | None = None,
     *,
     parsed: CaseSpec | None = None,
-    op: _WireRecord | OpSpec | None = None,
+    op: _WireRecord | _PurePeakOp | None = None,
     replica: int = DEFAULT_REPLICA,
     resource_rates: Mapping[str, float] | None = None,
 ) -> tuple[float, float, str | None, dict[str, float]] | None:
-    """Resolve exact per-occurrence directed transport service lower bound (ms).
-
-    Consumes R1 published directed pair/port/die/switch obligations directly when
-    present, or projects them once via ``project_directed_transport_obligations``.
-    Never collapses distinct rails into a stage-wide scalar bandwidth.
-    """
-    op_spec = _op_spec_from_mapping(op)
-    topology = Topology(parsed.machine, parsed.runtime.parallel) if parsed and op_spec else None
-    _, service = _resolve_occurrence_transport(op_spec, obligations, topology, replica, resource_rates)
+    """Resolve exact per-occurrence directed transport service lower bound (ms)."""
+    target = _transport_target(op)
+    topology = Topology(parsed.machine, parsed.runtime.parallel) if parsed and target else None
+    _, service = _resolve_occurrence_transport(target, obligations, topology, replica, resource_rates)
     return service
 
 
@@ -1157,8 +1147,6 @@ def _projection_receipt(projection: DirectedTransportProjection | None) -> _Wire
     receipt = projection["receipt"]
     if receipt is None:
         return None
-    # Rank-keyed diagnostic maps can be large. Only project the fields the
-    # service and invocation calculations read.
     service_fields = (
         "resources", "source_resource_demands", "total_wire_bytes", "wire_bytes",
         "bound_ms", "max_resource_service_ms", "dominant_resource", "invocation_id",
@@ -1171,33 +1159,38 @@ def _projection_receipt(projection: DirectedTransportProjection | None) -> _Wire
     }
 
 
+def _logical_missing_transport(node: LogicalOpNode, replica: int) -> None:
+    if _node_wire_bytes(node) > 0.0 and _node_family_name(node) != "barrier":
+        raise ModelingError(f"transport_obligation_missing:r{replica}:{node.op_id}")
+
+
 @overload
 def _resolve_occurrence_transport(
-    op: OpSpec | None, obligations: _WireRecord | None, topology: Topology | None,
+    target: LogicalOpNode | None, obligations: _WireRecord | None, topology: Topology | None,
     replica: int, resource_rates: Mapping[str, float] | None,
 ) -> tuple[_WireRecord | None, _TransportService | None]: ...
 
 
 @overload
 def _resolve_occurrence_transport(
-    op: OpSpec | None, obligations: _ReceiptRecord | None, topology: Topology | None,
+    target: LogicalOpNode | None, obligations: _ReceiptRecord | None, topology: Topology | None,
     replica: int, resource_rates: Mapping[str, float] | None,
 ) -> tuple[_ReceiptRecord | None, _TransportService | None]: ...
 
 
 def _resolve_occurrence_transport(
-    op: OpSpec | None, obligations: _ReceiptRecord | None, topology: Topology | None,
+    target: LogicalOpNode | None, obligations: _ReceiptRecord | None, topology: Topology | None,
     replica: int, resource_rates: Mapping[str, float] | None,
 ) -> tuple[_ReceiptRecord | None, _TransportService | None]:
-    from ..frontend.ports import resolve_directed_transport_obligation
+    from ..frontend.ports import resolve_directed_transport_obligation_logical
 
     resolved = _directed_obligations_resource_service(obligations, resource_rates=resource_rates)
-    if resolved is None and op is not None and topology is not None:
-        projection = resolve_directed_transport_obligation(op, topology=topology, replica=replica)
+    if resolved is None and target is not None and topology is not None:
+        projection = resolve_directed_transport_obligation_logical(target, topology=topology, replica=replica)
         obligations = _projection_receipt(projection)
         resolved = _directed_obligations_resource_service(obligations, resource_rates=resource_rates)
-    if resolved is None and op is not None and op.link_bytes > 0.0 and op.family != "barrier":
-        raise ModelingError(f"transport_obligation_missing:r{replica}:{op.op_id}")
+    if resolved is None and target is not None:
+        _logical_missing_transport(target, replica)
     return obligations, resolved
 
 
@@ -1208,20 +1201,23 @@ class DirectedTransportService:
         self.topology = topology
         self._ep_projections: dict[tuple[Hashable, ...], DirectedTransportProjection] = {}
 
-    def bound_ms(self, op: OpSpec, replica: int) -> Slot[float]:
-        from ..frontend.ports import resolve_directed_transport_obligation
+    def bound_ms(self, op: _PurePeakOp, replica: int) -> Slot[float]:
+        from ..frontend.ports import resolve_directed_transport_obligation_logical
 
+        node = _logical_node_from_input(op)
+        if node is None:
+            return EMPTY_SLOT
+        family = _node_family_name(node)
         if self.topology.present:
-            collective = op if op.execution.moe.megamoe_geometry.present else replace(op, op_id=op.family)
-            obligation = resolve_directed_transport_obligation(
-                collective, topology=self.topology.value, replica=replica,
-                ep_projections=self._ep_projections,
+            collective = node if node.execution.moe.megamoe_geometry.present else replace(node, op_id=family)
+            obligation = resolve_directed_transport_obligation_logical(
+                collective, topology=self.topology.value, replica=replica, ep_projections=self._ep_projections,
             )
             bound = occurrence_transport_bound_ms(obligations=None if obligation is None else obligation["receipt"])
         else:
-            bound = occurrence_transport_bound_ms(op=op, replica=replica)
-        if bound is None and op.link_bytes > 0.0 and op.family != "barrier":
-            raise ModelingError(f"transport_obligation_missing:r{replica}:{op.op_id}")
+            bound = occurrence_transport_bound_ms(op=node, replica=replica)
+        if bound is None:
+            _logical_missing_transport(node, replica)
         return Slot.of(bound[0]) if bound is not None else EMPTY_SLOT
 
 
@@ -1311,48 +1307,24 @@ def _accumulate_step_resource_totals(
 
 def _merge_source_resource_demands(
     per_inv_src_res: dict[tuple[_InvocationKey, int, str], tuple[float, float, float]],
-    inv_key: _InvocationKey,
-    raw_demands: Sequence[JsonTree],
-    *,
-    resource_rates: Mapping[str, float] | None = None,
+    inv_key: _InvocationKey, raw_demands: Sequence[JsonTree], *, resource_rates: Mapping[str, float] | None = None,
 ) -> None:
     """Union repeated ``(invocation, source_rank, resource)`` entries across full or partial views."""
     del resource_rates
     for entry in raw_demands:
         if not isinstance(entry, Mapping):
             continue
-        raw_src = entry.get("source_rank")
-        raw_res = entry.get("resource")
+        raw_src, raw_res = entry.get("source_rank"), entry.get("resource")
         if raw_src is None or isinstance(raw_src, bool) or not raw_res:
             continue
-        src_rank = _integer(raw_src)
-        res_name = str(raw_res)
-        wire_b = _number(entry.get("wire_bytes", entry.get("bytes", 0.0)) or 0.0)
-        raw_phys_bps = _number(entry.get("physical_rate_bps", 0.0) or 0.0)
-        raw_rate_bps = _number(entry.get("rate_bps", 0.0) or 0.0)
-        cap = _number(
-            entry.get("physical_capacity_bytes_per_ms", 0.0)
-            or (raw_phys_bps / _MS_PER_S if raw_phys_bps > 0.0 else 0.0)
-            or entry.get("peak_bytes_per_ms", 0.0)
-            or entry.get("capacity_bytes_per_ms", 0.0)
-            or (raw_rate_bps / _MS_PER_S if raw_rate_bps > 0.0 else 0.0)
-            or 0.0
-        )
-        if not math.isfinite(wire_b) or wire_b <= 0.0:
+        raw_wire = entry["wire_bytes"] if "wire_bytes" in entry else entry.get("bytes")
+        wire_b = _number(raw_wire) if raw_wire else 0.0
+        cap = _resource_capacity_bytes_per_ms(entry)
+        if not math.isfinite(wire_b) or wire_b <= 0.0 or cap <= 0.0 or not math.isfinite(cap):
             continue
-        if cap <= 0.0 or not math.isfinite(cap):
-            continue
-        src_key = (inv_key, src_rank, res_name)
+        src_key = (inv_key, _integer(raw_src), str(raw_res))
         prev = per_inv_src_res.get(src_key)
-        if prev is None:
-            per_inv_src_res[src_key] = (wire_b, cap, 0.0)
-        else:
-            prev_wire, prev_cap, _ = prev
-            per_inv_src_res[src_key] = (
-                max(prev_wire, wire_b),
-                prev_cap if prev_cap > 0.0 else cap,
-                0.0,
-            )
+        per_inv_src_res[src_key] = (wire_b, cap, 0.0) if prev is None else (max(prev[0], wire_b), prev[1] if prev[1] > 0.0 else cap, 0.0)
 
 
 class StepTransportBounds(TypedDict):
@@ -1366,19 +1338,9 @@ class StepTransportBounds(TypedDict):
 
 def step_transport_bound_ms(
     step_or_rows: StepEvaluation | Iterable[OperatorSequenceRow],
-    *,
-    parsed: CaseSpec | None = None,
-    resource_rates: Mapping[str, float] | None = None,
+    *, parsed: CaseSpec | None = None, resource_rates: Mapping[str, float] | None = None,
 ) -> StepTransportBounds:
-    """Compute step-level directed transport lower bound across resources and dep path.
-
-    Unions repeated per-source views keyed by ``(invocation, source_rank, resource)``
-    from ``source_resource_demands`` and sums distinct ``(invocation, source_rank)``
-    wire contributions per physical resource before applying resource capacity so
-    full, overlapping, and disjoint source-filtered views reproduce the full ledger
-    while distinct communicators remain additive. Falls back to aggregate
-    ``resources`` only for legacy receipts without ``source_resource_demands``.
-    """
+    """Compute step-level directed transport lower bound across resources and dep path."""
     eff_case = parsed
     if isinstance(step_or_rows, StepEvaluation):
         rows = step_or_rows.operators
@@ -1386,9 +1348,7 @@ def step_transport_bound_ms(
             eff_case = step_or_rows.effective_case.value
         step_obs_map: _WireRecord = step_or_rows.transport_obligations
     else:
-        rows = tuple(step_or_rows)
-        step_obs_map = {}
-
+        rows, step_obs_map = tuple(step_or_rows), {}
     occ_bound_ms: dict[OpOccurrence, float] = {}
     per_inv_src_res: dict[tuple[_InvocationKey, int, str], tuple[float, float, float]] = {}
     invs_with_source_demands: set[_InvocationKey] = set()
@@ -1396,20 +1356,16 @@ def step_transport_bound_ms(
     preds_by_occ: dict[OpOccurrence, tuple[OpOccurrence, ...]] = {}
     order: list[OpOccurrence] = []
     topo: Topology | None = None
-
     for row in rows:
         occ = row.occurrence
         order.append(occ)
         preds_by_occ[occ] = tuple(row.predecessors)
-        raw_ob: _WireRecord | None = (row.transport_obligations.value if row.transport_obligations.present else None)
-        if raw_ob is None:
-            raw_ob = lookup_step_transport_obligation(step_obs_map, occ)
-        op_spec = row.op_spec.value if row.op_spec.present else None
-        if raw_ob is None and op_spec is not None and eff_case is not None and topo is None:
+        raw_ob: _WireRecord | None = row.transport_obligations.value if row.transport_obligations.present else lookup_step_transport_obligation(step_obs_map, occ)
+        raw_op = row.logical_op.value if row.logical_op.present else None
+        target = _transport_target(raw_op) if raw_ob is None and raw_op is not None else None
+        if raw_ob is None and target is not None and eff_case is not None and topo is None:
             topo = Topology(eff_case.machine, eff_case.runtime.parallel)
-        raw_ob, resolved = _resolve_occurrence_transport(
-            op_spec, raw_ob, topo, int(occ.replica), resource_rates,
-        )
+        raw_ob, resolved = _resolve_occurrence_transport(target, raw_ob, topo, int(occ.replica), resource_rates)
         if resolved is None:
             occ_bound_ms[occ] = row.transport_bound_ms.value if row.transport_bound_ms.status == "present" else 0.0
             continue
@@ -1417,46 +1373,27 @@ def step_transport_bound_ms(
         occ_bound_ms[occ] = float(bound_ms)
         inv_key = _transport_invocation_key(raw_ob, occ, row.reshard_action.value if row.reshard_action.present else None)
         obs = _unwrap_transport_receipt(raw_ob)
-        raw_src_demands = (
-            obs.get("source_resource_demands")
-            if isinstance(obs, Mapping) and "source_resource_demands" in obs
-            else None
-        )
+        raw_src_demands = obs.get("source_resource_demands") if isinstance(obs, Mapping) and "source_resource_demands" in obs else None
         if _is_array(raw_src_demands):
             invs_with_source_demands.add(inv_key)
-            _merge_source_resource_demands(
-                per_inv_src_res,
-                inv_key,
-                raw_src_demands,
-                resource_rates=resource_rates,
-            )
+            _merge_source_resource_demands(per_inv_src_res, inv_key, raw_src_demands, resource_rates=resource_rates)
             continue
         for res_name, svc_ms in svc_by_res.items():
             inv_res_key = (inv_key, res_name)
-            prev = legacy_inv_res_max.get(inv_res_key, 0.0)
-            if svc_ms > prev:
+            if svc_ms > legacy_inv_res_max.get(inv_res_key, 0.0):
                 legacy_inv_res_max[inv_res_key] = svc_ms
-
-    resource_totals = _accumulate_step_resource_totals(
-        per_inv_src_res, legacy_inv_res_max, invs_with_source_demands,
-    )
-
+    resource_totals = _accumulate_step_resource_totals(per_inv_src_res, legacy_inv_res_max, invs_with_source_demands)
     dominant_resource: str | None = None
     additive_ms = 0.0
     for res_name in sorted(resource_totals):
         val = resource_totals[res_name]
         if val > additive_ms or dominant_resource is None:
-            additive_ms = val
-            dominant_resource = res_name
-
+            additive_ms, dominant_resource = val, res_name
     dep_path_ms = _compute_occurrence_dep_path_ms(order, occ_bound_ms, preds_by_occ)
     return {
-        "bound_ms": max(additive_ms, dep_path_ms),
-        "additive_resource_ms": additive_ms,
-        "dep_path_ms": dep_path_ms,
-        "dominant_resource": dominant_resource,
-        "resource_service_ms": resource_totals,
-        "occurrence_bounds_ms": occ_bound_ms,
+        "bound_ms": max(additive_ms, dep_path_ms), "additive_resource_ms": additive_ms,
+        "dep_path_ms": dep_path_ms, "dominant_resource": dominant_resource,
+        "resource_service_ms": resource_totals, "occurrence_bounds_ms": occ_bound_ms,
     }
 
 
@@ -1605,14 +1542,38 @@ def _serviced_hbm_exec_ms(
 
 
 def _op_native_call_id(op: _WireRecord) -> str:
-    raw = dict(op)
-    raw["matrix_flops"] = {
-        key: _number(value) for key, value in _pairs(op.get("matrix_flops")) if value
-    }
-    # The native binder consumes OpSpec, including its typed lowering defaults.
-    from mindie_agent.sim.schema.json_wire import normalize_json_object
-
-    binding = project_native_call(OpSpec.from_fusion_phase(normalize_json_object(raw)))
+    node = _logical_node_from_input(op)
+    if node is None:
+        return ""
+    mflops = tuple(
+        (_parse_compute_precision(str(key)), _number(value))
+        for key, value in _pairs(op.get("matrix_flops")) if value
+    )
+    low = node.execution.lowering
+    raw_recipe = op.get("recipe")
+    recipe = raw_recipe.strip() if isinstance(raw_recipe, str) and raw_recipe.strip() else ""
+    if recipe or mflops:
+        low = replace(
+            low,
+            implementation=Slot.of(recipe) if recipe else low.implementation,
+            resource_work=Slot.of(ResourceWorkTerms(aic_flops=mflops)) if mflops else low.resource_work,
+        )
+    raw_layout = op.get("layout")
+    is_strided = isinstance(raw_layout, str) and raw_layout.strip().lower() == "strided"
+    raw_boundary = op.get("source_boundary")
+    boundary: Literal["", "call", "kernel"]
+    match raw_boundary:
+        case "call" | "kernel":
+            boundary = raw_boundary
+        case _:
+            boundary = ""
+    node = replace(
+        node,
+        execution=replace(node.execution, lowering=low),
+        logical_attrs=LogicalOpAttributes(view=Slot.of(True)) if is_strided else node.logical_attrs,
+        source_boundary=boundary,
+    )
+    binding = project_native_call(node)
     return str(binding.call_id) if binding is not None else ""
 
 
@@ -1780,15 +1741,14 @@ def analyze_operator_row(
     dominant_link_resource: str | None = None
     link_service_by_resource: dict[str, float] = {}
     if serviced_link is not None:
-        t_link_ideal_ms, _physical_link_bytes, dominant_link_resource, link_service_by_resource = serviced_link
+        t_link_ideal_ms, _wire_b, dominant_link_resource, link_service_by_resource = serviced_link
     elif physical_link is not None:
-        t_link_ideal_ms, _physical_link_bytes, dominant_link_resource, link_service_by_resource = physical_link
+        t_link_ideal_ms, _wire_b, dominant_link_resource, link_service_by_resource = physical_link
     elif directed_link is not None:
-        t_link_ideal_ms, _physical_link_bytes, dominant_link_resource, link_service_by_resource = directed_link
+        t_link_ideal_ms, _wire_b, dominant_link_resource, link_service_by_resource = directed_link
     elif link_bytes > 0.0:
         op_link_peak = _resolve_operator_link_peak(parsed, op, hw, replica=replica)
-        t_link_ideal_ms = ((link_bytes / op_link_peak) * _MS_PER_S
-                           if op_link_peak > 0.0 else 0.0)
+        t_link_ideal_ms = (link_bytes / op_link_peak) * _MS_PER_S if op_link_peak > 0.0 else 0.0
     else:
         t_link_ideal_ms = 0.0
 
@@ -1854,24 +1814,16 @@ def _resolve_speculative_tokens(
     emitted_tokens_per_seq: float | None, phase: str = "decode",
     request_id: str | None = None, require_acceptance: bool = False,
 ) -> tuple[int, float | None]:
-    """Resolve verify width and expected committed tokens for the declared policy.
-
-    Structural callers can use the verify width with an unknown acceptance mean.
-    """
+    """Resolve verify width and expected committed tokens for the declared policy."""
     if phase == "denoise_step":
         tokens = 1 if tokens_per_seq is None else tokens_per_seq
         if type(tokens) is not int or tokens < 1:
             raise ValueError(f"tokens_per_seq_must_be_positive_int:{tokens_per_seq}")
         return tokens, 1.0
+    reqs = case.workload.requests
     if phase == "prefill":
         if tokens_per_seq is None:
-            reqs = case.workload.requests
-            if reqs and reqs[0].request_id != "__structure_probe__":
-                prompt_tok = int(reqs[0].prompt_tokens or 1)
-                prefix_tok = int(reqs[0].prefix_tokens or 0)
-                resolved_q = max(1, prompt_tok - prefix_tok)
-            else:
-                resolved_q = 1
+            resolved_q = max(1, int(reqs[0].prompt_tokens if reqs[0].prompt_tokens else 1) - int(reqs[0].prefix_tokens if reqs[0].prefix_tokens else 0)) if reqs and reqs[0].request_id != "__structure_probe__" else 1
         else:
             resolved_q = int(tokens_per_seq)
         if isinstance(tokens_per_seq, bool) or resolved_q < 1:
@@ -1879,47 +1831,22 @@ def _resolve_speculative_tokens(
         return resolved_q, float(resolved_q)
     if isinstance(output_budget, bool):
         raise ValueError(f"output_budget_must_be_int_or_none:{output_budget}")
-    bounded_output = int(output_budget) if (output_budget is not None and int(output_budget) >= 1) else None
-    reqs = case.workload.requests
-    matched_req = (
-        next((r for r in reqs if r.request_id == request_id), None)
-        if request_id is not None else None
-    )
+    bounded_output = int(output_budget) if output_budget is not None and int(output_budget) >= 1 else None
+    matched_req = next((r for r in reqs if r.request_id == request_id), None) if request_id is not None else None
     if matched_req is not None:
-        req_out = (
-            bounded_output if bounded_output is not None
-            else max(1, int(matched_req.output_tokens or 1))
-        )
+        req_out = bounded_output if bounded_output is not None else max(1, int(matched_req.output_tokens if matched_req.output_tokens else 1))
         req = replace(matched_req, output_tokens=req_out)
     else:
-        if bounded_output is not None:
-            req_out = bounded_output
-        else:
-            req_out = (
-                max(1, int(reqs[0].output_tokens or 1))
-                if reqs and reqs[0].request_id != "__structure_probe__"
-                else 1
-            )
-        req = RequestSpec(request_id=request_id or "sla", prompt_tokens=1, output_tokens=req_out, arrival_ms=0.0)
+        default_out = max(1, int(reqs[0].output_tokens if reqs[0].output_tokens else 1)) if reqs and reqs[0].request_id != "__structure_probe__" else 1
+        req = RequestSpec(request_id=request_id if request_id else "sla", prompt_tokens=1, output_tokens=bounded_output if bounded_output is not None else default_out, arrival_ms=0.0)
     dp_pol = DraftPolicy.for_request(case, req)
-    policy_proposal = dp_pol.proposal if dp_pol.proposal > 0 else 0
-    policy_mean = dp_pol.mean if dp_pol.proposal > 0 else 1.0
-    if policy_proposal == 0:
-        contract_prop = resolve_speculative_proposals(case.runtime, phase="decode")
-        if contract_prop > 0:
-            policy_proposal = contract_prop
-            acceptance = case.runtime.mtp_acceptance_for_output(req.output_tokens)
-            raw_mean = acceptance.value if acceptance.present else None
-            policy_mean = (
-                min(float(policy_proposal + 1), max(1.0, float(raw_mean)))
-                if raw_mean is not None else None
-            )
-    max_prop = (
-        min(policy_proposal, max(0, bounded_output - 1))
-        if bounded_output is not None else policy_proposal
-    )
-    batch_budget = max(1, int(case.runtime.max_num_batched_tokens))
-    max_prop = min(max_prop, max(0, batch_budget - 1))
+    policy_proposal, policy_mean = (dp_pol.proposal, dp_pol.mean) if dp_pol.proposal > 0 else (0, 1.0)
+    if policy_proposal == 0 and (contract_prop := resolve_speculative_proposals(case.runtime, phase="decode")) > 0:
+        policy_proposal = contract_prop
+        acceptance = case.runtime.mtp_acceptance_for_output(req.output_tokens)
+        policy_mean = min(float(policy_proposal + 1), max(1.0, float(acceptance.value))) if acceptance.present else None
+    max_prop = min(policy_proposal, max(0, bounded_output - 1)) if bounded_output is not None else policy_proposal
+    max_prop = min(max_prop, max(0, max(1, int(case.runtime.max_num_batched_tokens)) - 1))
     resolved_q = int(tokens_per_seq) if tokens_per_seq is not None else (1 + max_prop if max_prop > 0 else 1)
     if isinstance(tokens_per_seq, bool) or resolved_q < 1:
         raise ValueError(f"tokens_per_seq_must_be_positive_int:{tokens_per_seq}")
@@ -1930,25 +1857,16 @@ def _resolve_speculative_tokens(
         if eff_prop == 0:
             return resolved_q, 1.0
         if dp_pol.distribution:
-            expected = sum(
-                (1.0 + float(min(eff_prop, acc))) * float(prob)
-                for acc, prob in enumerate(dp_pol.distribution)
-            )
+            expected = sum((1.0 + float(min(eff_prop, acc))) * float(prob) for acc, prob in enumerate(dp_pol.distribution))
         elif dp_pol.trace:
-            expected = sum(
-                1.0 + float(min(eff_prop, acc)) for acc in dp_pol.trace
-            ) / float(len(dp_pol.trace))
+            expected = sum(1.0 + float(min(eff_prop, acc)) for acc in dp_pol.trace) / float(len(dp_pol.trace))
         elif policy_mean is None:
             if require_acceptance:
                 raise ModelingError(f"speculative_acceptance_length_required:{req.request_id}")
             return resolved_q, None
         else:
             clamped_gain = max(0.0, min(float(policy_proposal), policy_mean - 1.0))
-            expected = (
-                1.0 + clamped_gain
-                if eff_prop == policy_proposal
-                else 1.0 + (clamped_gain * float(eff_prop)) / float(policy_proposal)
-            )
+            expected = 1.0 + (clamped_gain if eff_prop == policy_proposal else (clamped_gain * float(eff_prop)) / float(policy_proposal))
         return resolved_q, min(float(resolved_q), expected)
     return resolved_q, float(resolved_q)
 

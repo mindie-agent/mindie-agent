@@ -16,11 +16,11 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindie_agent.sim.catalog.context_parallel import layer_dcp_degree, owned_positions
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_geometry import active_layer_dcp
 from mindie_agent.sim.prediction.frontend.gqa_cache_builders import _view_store_q
 from mindie_agent.sim.prediction.frontend.gqa_sparse_attention import _qsa_view_uses_fia
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 if TYPE_CHECKING:
@@ -102,34 +102,34 @@ def _group_gqa_phase_views(
     return phase_groups
 
 
-def _collect_input_ports(batches: list[OpSpec]) -> tuple[dict[str, str], ...]:
-    """Collect deduplicated consumer input ports from per-request batch ops."""
-    from mindie_agent.sim.prediction.program.implementation_audit import input_ports
-
+def _collect_input_ports_logical(batches: Sequence[LogicalOpNode]) -> tuple[dict[str, str], ...]:
+    """Collect deduplicated consumer input ports directly from SSA ``LogicalOpNode`` bindings."""
     merged: list[dict[str, str]] = []
-    seen: set[tuple[tuple[str, str], ...]] = set()
+    seen: set[tuple[str, str]] = set()
     for item in batches:
-        for port in input_ports(item):
-            key = tuple(sorted(port.items()))
+        for binding in item.ports.input_bindings.value_or(()):
+            key = (binding.producer.value, binding.port.value)
             if key not in seen:
                 seen.add(key)
-                merged.append(port)
+                merged.append({"op": key[0], "output": key[1]})
     return tuple(merged)
 
-def _reconcile_prefix_cert_metadata(op: OpSpec) -> OpSpec:
-    """Bound certified attention footprint by the realized HBM traffic."""
-    attention = op.execution.attention
-    memory = op.execution.memory
+
+def _reconcile_prefix_cert_metadata_logical(node: LogicalOpNode) -> LogicalOpNode:
+    """Bound certified attention footprint on ``LogicalOpNode`` by realized typed traffic."""
+    attention = node.execution.attention
+    memory = node.execution.memory
     certified_kv = attention.cert_kv_hbm_read_bytes
     certified_hbm = memory.cert_hbm_bytes
-    if certified_kv.present:
-        certified_kv = Slot.of(min(certified_kv.value, op.hbm_bytes))
-    if certified_hbm.present:
-        certified_hbm = Slot.of(min(certified_hbm.value, op.hbm_bytes))
-    if certified_kv == attention.cert_kv_hbm_read_bytes and certified_hbm == memory.cert_hbm_bytes:
-        return op
-    return op.with_execution(replace(
-        op.execution,
-        attention=replace(attention, cert_kv_hbm_read_bytes=certified_kv),
-        memory=replace(memory, cert_hbm_bytes=certified_hbm),
-    ))
+    if not certified_kv.present or not certified_hbm.present:
+        return node
+    bounded_kv = Slot.of(min(certified_kv.value, certified_hbm.value))
+    if bounded_kv == certified_kv:
+        return node
+    return replace(
+        node,
+        execution=replace(
+            node.execution,
+            attention=replace(attention, cert_kv_hbm_read_bytes=bounded_kv),
+        ),
+    )

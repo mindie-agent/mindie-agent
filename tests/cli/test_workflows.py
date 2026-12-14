@@ -26,13 +26,15 @@ from mindie_agent.cli.main import main as cli_main
 from mindie_agent.core.artifacts import RunArtifactRef, RunManifest, write_run_manifest
 from mindie_agent.core.consent import ConsentTier, write_consent
 from mindie_agent.exp.api import ExperimentFingerprint, LoadedNativeLib, TrialMeasurement
-from mindie_agent.exp.ledger import EvidenceIntent, ExperimentLedger
+from mindie_agent.exp.ledger import EvidenceIntent, ExperimentLedger, link_run_artifact
 from mindie_agent.knowledge.api import UNIT_SCHEMA_VERSION
+from mindie_agent.knowledge.model import parse_unit_text
 from mindie_agent.knowledge.snapshot import build_snapshot, write_snapshot
 from tests.exp.test_ledger_custody import BASELINE, WORKLOAD, qualified_trials
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS_PATH = REPO_ROOT / "mindie_agent" / "cli" / "workflows.py"
+ABLATION_REF = "evidence/operators/c4-assembly-health-ablation.json"
 
 
 def _seed_hbm_oom_kb(kb_root: Path, count: int = 5) -> Path:
@@ -84,6 +86,7 @@ def _seed_supported_experiment(
     *,
     campaign_id: str = "camp-w3",
     exp_id: str = "exp-w3-001",
+    ablation_retained: bool | None = None,
 ) -> tuple[Path, Path, Path, Path]:
     """Create a real ExperimentLedger + supported experiment + linked RunManifest artifact."""
     data_home = tmp_path / "data"
@@ -123,6 +126,7 @@ def _seed_supported_experiment(
         compile_ok=True,
         oracle_passed=True,
         generalization_ok=True,
+        ablation_retained=ablation_retained,
         evidence=(pr_ab_artifact(pr_ab_path, exp_id, trials),),
     )
     assert rec.record.gate_verdict.verdict == "supported"
@@ -262,7 +266,7 @@ def test_exp_promote_to_kb_runs_kb_distill_with_consent_enforcement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`exp promote-to-kb` enforces consent (exit 10 when denied) and distills a real graded KB unit when allowed."""
-    data_home, db_path, _, ws_root = _seed_supported_experiment(tmp_path)
+    data_home, db_path, pr_ab_path, ws_root = _seed_supported_experiment(tmp_path)
     write_run_manifest(RunManifest("exp-w3-001", campaign_id="other-campaign"), data_home=data_home)
     monkeypatch.setenv("MINDIE_EXP_LEDGER", str(db_path))
     ws_root.mkdir(parents=True, exist_ok=True)
@@ -336,6 +340,78 @@ def test_exp_promote_to_kb_runs_kb_distill_with_consent_enforcement(
     assert ok_obj["payload"]["distill_receipt"]["ok"] is True
     distilled_files = list((kb_root / "local").rglob("*.md"))
     assert len(distilled_files) == 1, f"Expected 1 distilled KB markdown file, got {distilled_files}"
+    candidate = ok_obj["payload"]["candidate"]
+    unit = parse_unit_text(distilled_files[0].read_text(encoding="utf-8"), node_path="performance")
+    assert unit.evidence_strength == "single_observation"
+    assert candidate["ablation_receipt"] is unit.provenance.ablation_receipt is None
+    assert unit.provenance.source_digest == candidate["fingerprint"]["source_digest"]
+    digest = hashlib.sha256(pr_ab_path.read_bytes()).hexdigest()
+    assert unit.provenance.evidence_refs == tuple(candidate["evidence_refs"]) == (f"profiler_pr_ab:sha256:{digest}",)
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize(("tier", "retained", "attached"), [
+    ("L2", True, False), ("L4", None, False), ("L2", None, True),
+])
+def test_exp_promotion_cannot_substitute_statistics_for_ablation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], tier: str, retained: bool | None, attached: bool,
+) -> None:
+    data_home, ledger, _, workspace = _seed_supported_experiment(tmp_path, ablation_retained=retained)
+    workspace.mkdir()
+    if attached:
+        # A real RMSNorm report cannot substantiate this FlashAttention experiment.
+        link_run_artifact(
+            "exp-w3-001", campaign_id="camp-w3", data_home=data_home,
+            kind="ablation", schema="mindie-bench-ablation/1", path=REPO_ROOT / "corpora" / ABLATION_REF,
+        )
+    config, kb = tmp_path / "config", tmp_path / "kb"
+    write_consent(tier=ConsentTier.LOCAL_ONLY, project_roots=(str(workspace.resolve()),),
+                  updated_by="test_workflows", config_home=config)
+    rc = cli_main([
+        "exp", "promote-to-kb", "--campaign", "camp-w3", "--exp", "exp-w3-001",
+        "--ledger", str(ledger), "--data-home", str(data_home), "--tier", tier,
+        "--workspace-root", str(workspace), "--config-home", str(config), "--kb-root", str(kb),
+        "--allow-unverified", "--json",
+    ])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == 2 and result["error_code"] == "DISTILL_REJECTED", result
+    assert "ablation_requires_verified_hash_linked_evidence" in result["message"]
+    assert "mindie kb distill --input-file" in result["remediation"]
+    assert result["payload"]["candidate"]["ablation_receipt"]["retained"] is retained
+    assert not list(kb.rglob("*.md"))
+
+
+@pytest.mark.tier1
+def test_kb_ablation_remediation_verifies_linked_report_bytes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw = (REPO_ROOT / "corpora" / ABLATION_REF).read_bytes()
+    linked = tmp_path / ABLATION_REF
+    linked.parent.mkdir(parents=True)
+    linked.write_bytes(raw)
+    config, kb = tmp_path / "config", tmp_path / "kb"
+    write_consent(tier=ConsentTier.LOCAL_ONLY, project_roots=(str(tmp_path.resolve()),),
+                  updated_by="test_workflows", config_home=config)
+    source = tmp_path / "candidate.json"
+    source.write_text(json.dumps({
+        "schema": "mindie-distill-candidate/1", "verdict": "supported",
+        "tier": "L4", "domain": "operators", "title": "Residual-free RMSNorm ablation",
+        "observation": "Verified the final combination against independent captures.",
+        "workspace_root": str(tmp_path), "ablation_receipt": json.loads(raw),
+        "evidence_refs": [ABLATION_REF], "fingerprint": {"source_digest": "sha256:" + hashlib.sha256(raw).hexdigest()},
+    }), encoding="utf-8")
+    command = [
+        "kb", "distill", "--input-file", str(source), "--dry-run", "--json",
+        "--config-home", str(config), "--kb-root", str(kb),
+    ]
+    assert cli_main(command) == 0
+    planned = json.loads(capsys.readouterr().out)["payload"]
+    assert planned["planned_refs"] and not planned["written_refs"]
+    linked.write_bytes(raw + b"\n")
+    assert cli_main(command) == 2
+    rejected = json.loads(capsys.readouterr().out)
+    assert "ablation_requires_verified_hash_linked_evidence" in rejected["payload"]["reason"]
+    assert not kb.exists()
 
 
 @pytest.mark.tier1

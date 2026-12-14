@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import random
 import sqlite3
 import sys
@@ -33,6 +34,8 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from mindie_agent.cli.main import main
+from mindie_agent.core.sqlite import open_database
 from mindie_agent.profiler.analyze.analyze_windows import (
     _native_windows_for_source,
     resolve_auto_step_windows,
@@ -157,6 +160,62 @@ def _pmu_status(events, gid: int) -> tuple[str, dict[str, float]]:
     return event.pmu_status, dict(event.pmu or ())
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_replayed_id_keeps_pmu_evidence_at_group_scope(tmp_path: Path, indexed: bool) -> None:
+    path = tmp_path / "replay.db"
+    _create_db(path, indexed=indexed)
+    con = open_database(path)
+    assert con is not None
+    with closing(con), con:
+        ids = _Ids(con)
+        _insert_task(con, ids, 1, 100, 200)
+        con.execute("INSERT INTO TASK SELECT globalTaskId, 300, 400, deviceId, streamId, taskId, "
+                    "modelId, contextId, taskType FROM TASK WHERE globalTaskId=1")
+        _insert_task(con, ids, 2, 400, 500)
+        _insert_task(con, ids, 3, 500, 600)
+        for gid in (1, 2, 3):
+            _insert_pmu(con, gid, ids("aic_mac_ratio"), 0.75)
+            if gid != 3:
+                _insert_pmu(con, gid, ids("aic_mac_ratio"), 0.25)
+
+    events, stats = DbSource(probe_db(path)).iter_window(Window(0, 700))
+    assert stats.pmu_rows == 5 and stats.pmu_bound_rows == 1 and stats.pmu_ambiguous_rows == 3
+    assert _pmu_status(events, 1) == ("ambiguous_task_occurrence", {})
+    assert _pmu_status(events, 2) == ("duplicate_metric_rows", {})
+    assert _pmu_status(events, 3) == ("bound", {"aic_mac_ratio": 0.75})
+    first, second = [e for e in events if e.locator["task_global_id"] == 1]
+    assert first.pmu_provenance == second.pmu_provenance
+    assert first.pmu_provenance["binding"] == "group_scoped_only"
+    assert first.pmu_provenance["per_metric"]["aic_mac_ratio"]["distinct_values"] == 2
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_repeated_pmu_names_preserve_invalid_values_and_unresolved_ids(tmp_path: Path, indexed: bool) -> None:
+    path = tmp_path / "metric_names.db"
+    _create_db(path, indexed=indexed)
+    con = open_database(path)
+    assert con is not None
+    with closing(con), con:
+        ids = _Ids(con)
+        for gid in (1, 2):
+            _insert_task(con, ids, gid, gid * 100, gid * 100 + 50)
+            _insert_pmu(con, gid, ids("aic_mac_ratio"), gid / 4)
+            _insert_pmu(con, gid, 9999, 0.0)
+        con.execute("INSERT INTO TASK_PMU_INFO VALUES (1, ?, 'invalid')", (ids("aic_mac_ratio"),))
+        con.execute("INSERT INTO TASK_PMU_INFO VALUES (1, 'text_metric', 1.25)")
+    source = DbSource(probe_db(path))
+    window = Window(0, 400)
+    for events, stats in (source.iter_window(window), source.iter_windows([window])[0]):
+        assert stats.pmu_rows == 6 and stats.pmu_bad_values == 1 and stats.unresolved_string_ids == 1
+        assert _pmu_status(events, 1) == ("duplicate_metric_rows", {})
+        assert _pmu_status(events, 2) == ("bound", {"aic_mac_ratio": 0.5, "<unresolved:9999>": 0.0})
+        summary = events[0].pmu_provenance["per_metric"]
+        assert summary["text_metric"]["min"] == summary["text_metric"]["max"] == 1.25
+        assert summary["aic_mac_ratio"] == {
+            "rows": 2, "values": 1, "distinct_values": 1, "all_zero": False, "min": 0.25, "max": 0.25,
+        }
+
+
 # --------------------------------------------------------------------------- #
 # 3. Indexed PMU measurements must survive iter_windows and later batches
 # --------------------------------------------------------------------------- #
@@ -219,7 +278,9 @@ def test_unindexed_pmu_cache_does_not_leak_into_next_batch(tmp_path: Path) -> No
 # --------------------------------------------------------------------------- #
 # 4. PMU budget counts only selected IDs, not unrelated range rows
 # --------------------------------------------------------------------------- #
-def test_pmu_budget_ignores_unrelated_rows_in_range_scan(tmp_path: Path) -> None:
+def test_pmu_budget_ignores_unrelated_rows_in_range_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     db_path = tmp_path / "pmu_budget.db"
     _create_db(db_path, indexed=False)
     selected = [*range(1, 401), 100_002]
@@ -254,16 +315,46 @@ def test_pmu_budget_ignores_unrelated_rows_in_range_scan(tmp_path: Path) -> None
     assert batch_stats.pmu_rows == len(selected)
     assert all(event.pmu_status == "bound" for event in batch)
 
+    advice = tmp_path / "advisor.json"
+    advisor = [
+        "profiler", "advisor", "--root", str(db_path), "--window", "0:3000", "--unit", "ns",
+        "--max-rows", "500", "--output", str(advice), "--json",
+    ]
+    assert main(advisor) == 0
+    assert "db_pmu_skipped" not in json.loads(capsys.readouterr().out)
+    assert "limitations" not in json.loads(advice.read_text())
+
     # Control: a genuinely oversized selected-row set still fails closed.
     with closing(sqlite3.connect(db_path)) as con, con:
         con.executemany(
             "INSERT INTO TASK_PMU_INFO VALUES (1, ?, 1.0)",
             ((metric,) for _ in range(_PMU_BUDGET_MIN - len(selected) + 1)),
         )
-    with pytest.raises(ProfilerQueryError, match="PMU row budget"):
+    with pytest.raises(ProfilerQueryError, match="PMU row budget.*analyze --skip-db-pmu.*advisor --skip-db-pmu"):
         source.iter_window(window, max_rows=500)
     with pytest.raises(ProfilerQueryError, match="PMU scan exceeded"):
         source.iter_windows([window], max_rows=500)
+
+    # The opt-in timing path must preserve every selected task and mark the lost evidence.
+    timed, timed_stats = source.iter_window(window, max_rows=500, include_pmu=False)
+    assert len(timed) == len(selected) and timed_stats.pmu_rows == 0
+    assert all(not event.pmu and event.pmu_source is None for event in timed)
+    report = tmp_path / "timings.json"
+    assert main([
+        "profiler", "analyze", "--root", str(db_path), "--window", "0:3000", "--unit", "ns",
+        "--max-rows", "500", "--skip-db-pmu", "--output", str(report), "--json",
+    ]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["db_pmu_skipped"] is True
+    result = json.loads(report.read_text())
+    assert any(item["code"] == "db_pmu_skipped" for item in result["limitations"])
+    assert result["window_accounting"][0]["event_count"] == len(selected)
+
+    assert main([*advisor, "--skip-db-pmu"]) == 0
+    assert json.loads(capsys.readouterr().out)["db_pmu_skipped"] is True
+    assert json.loads(advice.read_text())["limitations"] == [
+        item for item in result["limitations"] if item["code"] == "db_pmu_skipped"
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -405,7 +496,7 @@ def test_iter_windows_binds_distinct_deadline_per_progress_handler_and_reexports
     deadlines = {}
 
     def observe_progress(frame, event, decision):
-        if event == "return" and frame.f_code.co_qualname == "DbSource.iter_windows.<locals>.<lambda>":
+        if event == "return" and frame.f_code.co_qualname == "DbSource.iter_windows.<locals>.timed_out":
             label = frame.f_back.f_back.f_locals["window"].label
             deadlines.setdefault(label, set()).add((frame.f_locals["_deadline"], decision))
 

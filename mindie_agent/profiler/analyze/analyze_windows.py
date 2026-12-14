@@ -22,8 +22,8 @@
     not declare cross-rank clock alignment.
   * Selection only runs when the caller passed ``auto_step=True``; otherwise the
     explicit-window usage error is unchanged and contains ``explicit``.
-  * Zero native markers raise a usage error with copy-pasteable commands; they
-    never invent a window.
+  * Without native markers, use complete primary forwards from the same source.
+    Never invent scheduler step IDs or borrow a companion export's timestamps.
 [Timeouts & Locks]
   Each rank probe is bounded by ``timeout_s`` (SQLite progress handler or CSV
   row budget); the fan-out pool is bounded by ``jobs`` and holds no locks.
@@ -57,11 +57,13 @@ from mindie_agent.profiler.sources.events import (
     Window,
     structure_event,
 )
+from mindie_agent.profiler.sources.request_timings import read_request_overlap
 from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
 from mindie_agent.profiler.sources.sources_trace_stream import _ns_from_us
 from mindie_agent.profiler.sources.sql import open_readonly
 
 from .classify import classify_ordered, model_block
+from .decode import DecodeSelection, select_decode
 from .inventory import _native_windows, inventory_profile
 from .scene_detector import STEADY, SteadyStateConfig, StepSample, detect_steady_window
 from .segment import RankSource, chrome_step_windows
@@ -158,15 +160,15 @@ def _csv_step_markers(source: RankSource, *, timeout_s: float) -> tuple[list[dic
                 candidates = sorted(rank_dir.glob("step_trace_time*.csv"))
             if not candidates:
                 candidates = sorted((rank_dir / "mindstudio_profiler_output").glob("step_trace_time*.csv"))
-            path = candidates[-1] if candidates else None
-        if path is not None and not stat.S_ISREG(path.stat().st_mode):
+            if not candidates:
+                return [], []
+            path = candidates[-1]
+        if not stat.S_ISREG(path.stat().st_mode):
             raise ProfilerSchemaError(f"{path}: row 1: step marker must be a regular file")
     except TimeoutError:
         raise
     except OSError as exc:
         raise ProfilerSchemaError(f"{path}: row 1: cannot inspect step marker: {exc}") from exc
-    if path is None:
-        return [], []
     rows: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
     reader = None
@@ -293,6 +295,63 @@ def _probe_csv_structure(
     return StructureScan(structure, tuple(timings))
 
 
+def _probe_db_structure(
+    path: str, *, max_rows: int, remaining: Callable[[], float],
+) -> StructureScan | None:
+    """Probe only the selected DB, under the same rank deadline and event budget."""
+    from ..sources.sources_db import DbSource, probe_db
+
+    try:
+        source = DbSource(probe_db(path, timeout_s=remaining()))
+    except ProfilerSchemaError as exc:
+        raise NoAutoStepWindows(
+            f"No native steps and no usable task schema for detecting forwards: {exc}. "
+            "Select a profiling DB or inspect the capture with --full-range."
+        ) from exc
+    span = source.capture_range_ns(timeout_s=remaining())
+    if span is None:
+        return None
+    events, _ = source.iter_window(
+        Window(*span, label="structure_probe"), max_rows=max_rows, timeout_s=remaining(), include_pmu=False,
+    )
+    timings: list[LayerTiming] = []
+    rows = (
+        structure_event(event, index, block="FFN" if event.in_ffn_pattern else model_block(event.block))
+        for index, event in enumerate(classify_ordered(events))
+        if event.duration_ns and not event.is_hccl_aicpu_shadow
+    )
+    result = detect_structure(rows, (), layer_timings=timings)
+    return StructureScan(result, tuple(timings)) if result.complete_forward_count else None
+
+
+def resolve_decode_windows(
+    root: Path, sources: Sequence[RankSource], *, timeout_s: float, csv_timeout_s: float, max_rows: int,
+) -> DecodeSelection:
+    """Probe one local clock, then account only the selected cycles through the normal readers."""
+    if len(sources) != 1 or sources[0].kind not in {"db", "csv"}:
+        raise ProfilerUsageError("--decode-requests needs a single DB or CSV clock. Select one --rank.")
+    overlap = read_request_overlap(root)
+    source = sources[0]
+    deadline = time.perf_counter() + (csv_timeout_s if source.kind == "csv" else timeout_s)
+
+    def remaining() -> float:
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            raise ProfilerQueryError("Decode forward discovery exceeded its query budget")
+        return left
+
+    if source.kind == "db" and source.db_path:
+        scan = _probe_db_structure(source.db_path, max_rows=max_rows, remaining=remaining)
+    elif source.csv_path:
+        scan = _probe_csv_structure(source, (), timeout_s=remaining(), max_rows=max_rows)
+    else:
+        raise ProfilerUsageError("Missing timing source for decode selection")
+    remaining()
+    if scan is None:
+        raise ProfilerUsageError("No complete backbone found. Check --rank or supply a measured --window.")
+    return select_decode(overlap, scan.structure)
+
+
 def resolve_auto_step_windows(
     root: str | Path, sources: Sequence[RankSource], *,
     max_steps: int = MAX_AUTO_STEPS, timeout_s: float = 5.0,
@@ -335,24 +394,25 @@ def resolve_auto_step_windows(
             table = "step_trace_time.csv"
             if source.csv_path and (not windows or collect_structure):
                 scan = _probe_csv_structure(source, _step_markers(windows), max_rows=max_rows, timeout_s=remaining())
-                result = scan.structure
-                if not windows and result.complete_forward_count:
-                    primary = result.components[0]
-                    measured = [
-                        forward for forward in result.forwards
-                        if forward.complete and forward.component == primary.component
-                        and forward.layer_count == primary.layer_count
-                    ]
-                    if len(measured) > 1:
-                        measured = measured[1:]
-                    forward_win = [
-                        Window(item.start_ns, item.end_ns, label=f"forward={index}", source="measured_forward")
-                        for index, item in enumerate(measured[:max_steps], 1)
-                    ]
-                elif not windows and summaries:
-                    forward_win = []
         else:
             windows, table = _native_windows_for_source(source, timeout_s=remaining())
+            if not windows and source.kind == "db" and source.db_path:
+                scan = _probe_db_structure(source.db_path, max_rows=max_rows, remaining=remaining)
+        if not windows and scan is not None and scan.structure.complete_forward_count:
+            primary = scan.structure.components[0]
+            measured = [
+                forward for forward in scan.structure.forwards
+                if forward.complete and forward.component == primary.component
+                and forward.layer_count == primary.layer_count
+            ]
+            if len(measured) > 1:
+                measured = measured[1:]
+            forward_win = [
+                Window(item.start_ns, item.end_ns, label=f"forward={index}", source="measured_forward")
+                for index, item in enumerate(measured[:max_steps], 1)
+            ]
+        elif not windows and summaries:
+            forward_win = []
         remaining()
         return source.rank_id, windows, table, summaries, scan, forward_win
 

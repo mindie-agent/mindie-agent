@@ -111,11 +111,10 @@ SCANNERS = (
     ),
     Scanner("sim/check_arch_governance", NEGATIVE, b"def :\n", "syntax_error"),
     Scanner(
-        "sim/check_template_provenance",
-        PKG / "sim/templates/g5_negative.py",
+        "sim/check_operator_provenance",
+        PKG / "sim/prediction/operators/g5_negative.py",
         b"def :\n",
         "source_scan_failed",
-        options=("--no-runtime",),
     ),
     Scanner(
         "profiler/check_no_magic_numbers",

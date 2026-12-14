@@ -20,7 +20,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import logical_graph, op_semantics
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, canonical_sha256
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     PhysicalCaptureDeclaration,
     StructureOpSemantics,
@@ -50,13 +50,14 @@ from mindie_agent.sim.ir.op_semantics import (
     SpeculationSamplingSemantics,
     TopkScoreSelector,
     TransferOffloadSemantics,
+    VectorSemantics,
 )
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import OneHopDirectDma
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema import operators
-from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
+from mindie_agent.sim.schema.operators import TensorPrecisionABI
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.structure_native import StructureOperator
 
@@ -110,22 +111,25 @@ FAMILIES: tuple[tuple[OpAlgebraicSemantics, OpAlgebraicSemantics], ...] = (
         CollectiveSemantics("allreduce", "tp", (1, 0), Slot.of(REDUCTION)),
     ),
     (TRANSFER, replace(TRANSFER, physical_refinement=Slot.of(OneHopDirectDma()))),
+    (VectorSemantics((), (), (), independent_rows=0), VectorSemantics((), (), (), independent_rows=4)),
 )
 
 
-def example_op() -> OpSpec:
-    return OpSpec(
-        op_id="decode.layer0", family="gemm", phase="decode", stage=0, layer=0, requests=("request-7",),
-        semantic_shape=(1, 64), local_shape=(1, 64), padded_shape=(1, 64), launch_shape=(1, 64),
+def example_op() -> LogicalOpNode:
+    tensor = TensorSpec("x", (1, 64), DTypeCode.BF16, 128)
+    return LogicalOpNode(
+        op_id="decode.layer0", semantic_kind="gemm", layer_idx=0, role="decode",
+        logical_inputs=(tensor,), logical_outputs=(tensor,),
+        data_deps=(), control_deps=(), quant_role="gemm", requests=("request-7",),
     )
 
 
 def test_all_algebraic_semantics_families_are_exercised() -> None:
-    assert len(FAMILIES) == len(get_args(OpAlgebraicSemantics)) == 12
+    assert len(FAMILIES) == len(get_args(OpAlgebraicSemantics)) == 13
     assert {type(value) for value, _ in FAMILIES} == set(get_args(OpAlgebraicSemantics))
     assert {value.family_tag for value, _ in FAMILIES} == OP_SEMANTICS_FAMILY_TAGS
     base = example_op()
-    assert len({canonical_sha256(base.with_semantics(value).semantic_projection()) for value, _ in FAMILIES}) == 12
+    assert len({canonical_sha256(replace(base, semantics=Slot.of(value)).semantic_projection()) for value, _ in FAMILIES}) == 13
 
 
 @pytest.mark.parametrize(("value", "changed"), FAMILIES, ids=[value.family_tag for value, _ in FAMILIES])
@@ -135,20 +139,23 @@ def test_semantics_family_rejects_bag_and_commits_causal_fields(
     assert type(value) is type(changed)
     assert get_args(get_type_hints(type(value))["family_tag"]) == (value.family_tag,)
     base = example_op()
-    op = base.with_semantics(value)
+    op = replace(base, semantics=Slot.of(value))
     assert op.semantics.value is value
     assert canonical_sha256(op.semantic_projection()) != canonical_sha256(base.semantic_projection())
-    assert canonical_sha256(op.semantic_projection()) != canonical_sha256(base.with_semantics(changed).semantic_projection())
+    assert canonical_sha256(op.semantic_projection()) != canonical_sha256(
+        replace(base, semantics=Slot.of(changed)).semantic_projection()
+    )
 
-    with pytest.raises(TypeError, match="metadata"):
-        replace(value, metadata={"family_tag": "untyped"})
+    deleted_bag = "metadata"
+    with pytest.raises(TypeError, match=deleted_bag):
+        replace(value, **{deleted_bag: {"family_tag": "untyped"}})
     with pytest.raises(FrozenInstanceError, match="family_tag"):
         value.family_tag = "untyped"
 
 
 @pytest.mark.parametrize("value", [value for value, _ in FAMILIES], ids=[value.family_tag for value, _ in FAMILIES])
 def test_semantic_projection_is_invariant_under_provenance(value: OpAlgebraicSemantics) -> None:
-    op = example_op().with_semantics(value)
+    op = replace(example_op(), semantics=Slot.of(value))
     expected = op.semantic_projection()
     digest = canonical_sha256(expected)
     rng = Random(20261206)
@@ -160,19 +167,19 @@ def test_semantic_projection_is_invariant_under_provenance(value: OpAlgebraicSem
     evidence = EMPTY_PROVENANCE
     for label, text in mutations:
         evidence = evidence.with_entry(label, text).merged(OpaqueProvenance.from_diagnostic(label, text))
-        observed = op.with_provenance(evidence)
+        observed = replace(op, provenance=evidence)
         assert observed.provenance is evidence
         assert observed.semantic_projection() == expected
         assert canonical_sha256(observed.semantic_projection()) == digest
     reordered = OpaqueProvenance.from_pairs(tuple(reversed(mutations)))
-    assert op.with_provenance(reordered).semantic_projection() == expected
+    assert replace(op, provenance=reordered).semantic_projection() == expected
 
 
 def test_reduction_tree_changes_projection_digest() -> None:
     linear = LinearSemantics(reduction=REDUCTION)
-    op = example_op().with_semantics(linear)
+    op = replace(example_op(), semantics=Slot.of(linear))
     changed = replace(REDUCTION, order_kind=ReductionOrderKind.SEQUENTIAL_LEFT)
-    assert canonical_sha256(example_op().with_semantics(replace(linear, reduction=changed)).semantic_projection()) != (
+    assert canonical_sha256(replace(example_op(), semantics=Slot.of(replace(linear, reduction=changed))).semantic_projection()) != (
         canonical_sha256(op.semantic_projection())
     )
 
@@ -188,7 +195,7 @@ def test_typed_operator_contracts_replace_deleted_bags() -> None:
     capture = PhysicalCaptureDeclaration(bucket=Slot.of(16))
     weight_quant = WeightQuantContract(weight_only_bits=Slot.of(4))
     attrs = LogicalOpAttributes(top_k=Slot.of(8))
-    op = example_op().with_capture(capture)
+    op = replace(example_op(), capture=Slot.of(capture))
     abi = TensorPrecisionABI("dense", "bf16", weight_quant=weight_quant)
     node = LogicalOpNode("decode.layer0", "gemm", 0, "decode", (), (), (), (), "dense", logical_attrs=attrs)
     structure = StructureOperator.from_wire({"op_semantics": {"epsilon": 1e-5}})
@@ -206,7 +213,7 @@ def test_typed_operator_contracts_replace_deleted_bags() -> None:
         cls = type(instance)
         assert get_type_hints(cls)[name] == annotation
         assert deleted not in {item.name for item in fields(cls)}
-        assert not hasattr(instance, deleted)
+        assert deleted not in dir(instance)
         with pytest.raises(TypeError, match=deleted):
             replace(instance, **{deleted: {}})
 
@@ -214,7 +221,7 @@ def test_typed_operator_contracts_replace_deleted_bags() -> None:
 def test_deleted_bag_symbols_are_absent() -> None:
     for module in (operators, logical_graph, op_semantics):
         for name in ("OperatorField", "OperatorFields", "OperatorDeclaration", "LogicalAttrValue"):
-            assert not hasattr(module, name)
+            assert name not in dir(module)
 
 
 @pytest.mark.parametrize(("model", "sku", "phase", "tp", "proposals", "family"), [

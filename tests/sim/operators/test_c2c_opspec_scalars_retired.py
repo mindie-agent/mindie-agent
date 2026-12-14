@@ -8,11 +8,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Sub-Wave C3a regression tests verifying retired ``declared_work`` / ``OpSpec`` scalar reads."""
+"""Sub-Wave C3a regression tests verifying retired ``declared_work`` / legacy operator scalar reads."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from math import prod
 from pathlib import Path
 
@@ -22,8 +22,8 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
 from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
+    GBSA_GQA_IMPLEMENTATION,
     AttentionKernelSpec,
     ContextParallelParams,
     GdnParams,
@@ -35,6 +35,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MoeRoutingKernelSpec,
     PagedAttentionParams,
     RecurrentKernelSpec,
+    SparseIndexerKernelSpec,
     VectorNormKernelSpec,
 )
 from mindie_agent.sim.ir.op_contracts import OpQuantContract
@@ -44,6 +45,9 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     MatrixEpilogueContract,
 )
 from mindie_agent.sim.ir.op_enums import KernelFamily
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
+from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
+from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwiseSemantics
 from mindie_agent.sim.ir.physical_plan import (
     HC_COMBINE,
     HC_COMBINE_FINAL,
@@ -52,6 +56,10 @@ from mindie_agent.sim.ir.physical_plan import (
     PhysicalTensorLayout,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.operators.attention.leaf import (
+    ATTENTION_LEAF_DESCRIPTOR,
+    GBSA_ABI,
+)
 from mindie_agent.sim.prediction.operators.hyper_connections.leaf import (
     HYPER_CONNECTIONS_DESCRIPTOR,
 )
@@ -66,25 +74,16 @@ from mindie_agent.sim.prediction.operators.mla.leaf import (
     PCP_SPARSE_PREFILL_LEAF,
 )
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import MoeRoutingLeaf
+from mindie_agent.sim.prediction.operators.recurrent.leaf import RECURRENT_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import SPARSE_INDEXER_LEAF
+from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
 
 pytestmark = pytest.mark.tier0
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_EMPTY_WORK = ResourceWorkTerms()
-_BOGUS_WORK = ResourceWorkTerms(
-    aic_flops=(("bf16", 987_654_321.0),),
-    aiv_ops=876_543_210,
-    mte2_aiv_bytes=765_432_100.0,
-    mte3_bytes=654_321_000.0,
-    hbm_read_bytes=543_210_000.0,
-    hbm_write_bytes=432_100_000.0,
-    hccl_bytes=321_000_000.0,
-)
 
 
 def _port(name: str, shape: tuple[int, ...], dtype: str | DTypeCode = DTypeCode.BF16) -> TensorPortContract:
@@ -113,7 +112,6 @@ def _op(
     flags: frozenset[str] = frozenset(),
     group: Slot[HcclCommGroup] = EMPTY_SLOT,
     launch: str = "aclnn",
-    declared_work: ResourceWorkTerms = _EMPTY_WORK,
 ) -> PhysicalKernelOp:
     abi = ResolvedAbiCapability(
         impl,
@@ -139,7 +137,6 @@ def _op(
         "eager",
         (),
         (),
-        declared_work=declared_work,
         input_ports=input_ports,
         output_ports=output_ports,
         logical_attrs=logical_attrs,
@@ -166,11 +163,12 @@ def test_hyper_connections_split_sinkhorn_and_aux_ignore_declared_work() -> None
         input_ports=(_port("mix", (8, 24), DTypeCode.FP32),),
         output_ports=(_port("out", (8, 24), DTypeCode.FP32),),
     )
+    assert all(f.name != "declared_work" for f in fields(PhysicalKernelOp))
     clean_sk = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(sinkhorn, hw)
-    mutated_sk = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(replace(sinkhorn, declared_work=_BOGUS_WORK), hw)
-    assert clean_sk == mutated_sk
     assert any(stage.stage_id == "sinkhorn_inputs" for stage in clean_sk.stages)
     assert clean_sk.total_work.total_aiv_ops > 0
+    assert clean_sk.total_work.hbm_read_bytes > 0
+    assert clean_sk.total_work.hbm_write_bytes > 0
 
     aux_cases = (
         _op(
@@ -270,8 +268,7 @@ def test_hyper_connections_split_sinkhorn_and_aux_ignore_declared_work() -> None
     )
     for case_op in aux_cases:
         clean = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(case_op, hw)
-        mutated = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(replace(case_op, declared_work=_BOGUS_WORK), hw)
-        assert clean == mutated
+        assert clean.stages
         assert clean.total_work.total_aiv_ops > 0
         assert clean.total_work.hbm_read_bytes > 0
         assert clean.total_work.hbm_write_bytes > 0
@@ -280,6 +277,7 @@ def test_hyper_connections_split_sinkhorn_and_aux_ignore_declared_work() -> None
     injected_final = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(aux_cases[3], hw)
     assert injected_final.total_work.total_aiv_ops == 8 * 128 * 4 * 2
     assert injected_final.total_work.hbm_write_bytes == 8 * 4 * 128 * 2
+    assert injected_final.total_work.hbm_read_bytes > 0
 
     # Decode PLE gate: in=(4, 10240), out=(4, 16384) -> hc_hidden=8192, hidden=2048, hc_mult=4.
     ple_decode = _op(
@@ -291,7 +289,7 @@ def test_hyper_connections_split_sinkhorn_and_aux_ignore_declared_work() -> None
         outputs=(_tensor("out", (4, 16384), DTypeCode.BF16),),
     )
     dec_clean = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(ple_decode, hw)
-    assert dec_clean == HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(replace(ple_decode, declared_work=_BOGUS_WORK), hw)
+    assert dec_clean.stages
     assert dec_clean.total_work.hbm_read_bytes == (2 * 4 + 1) * 2048 * 4 * 2
     assert dec_clean.total_work.total_aiv_ops == 4 * 4 * 2048 * 6
     assert dec_clean.total_work.hbm_write_bytes == 2 * 4 * 2048 * 4 * 2
@@ -309,7 +307,7 @@ def test_hyper_connections_split_sinkhorn_and_aux_ignore_declared_work() -> None
         ),
     )
     pre_clean = HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(ple_prefill, hw)
-    assert pre_clean == HYPER_CONNECTIONS_DESCRIPTOR.kernel.build_program(replace(ple_prefill, declared_work=_BOGUS_WORK), hw)
+    assert pre_clean.stages
     assert pre_clean.total_work.hbm_read_bytes == (2 * 4 + 1) * 2048 * 128 * 2
     assert pre_clean.total_work.total_aiv_ops == 128 * 4 * 2048 * 6
     assert pre_clean.total_work.hbm_write_bytes == 2 * 4 * 2048 * 128 * 2
@@ -339,26 +337,25 @@ def test_linear_attention_standalone_gdn_and_port_backed_transfer_ignore_declare
         kda=Slot.of(KdaParams(48, 48, 128, 128, chunk_size=64)),
     )
     cases = (
-        ("gdn_prepare", gdn32, 234_881_024.0, 52_441_088, 12_656_640.0, 2_965_504.0),
-        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn32, 805_306_368.0, 31_457_280, 29_409_280.0, 22_020_096.0),
-        ("chunk_fwd_kernel_o", gdn32, 603_979_776.0, 10_616_832, 17_874_944.0, 3_145_728.0),
-        ("chunk_scaled_dot_kkt_fwd_kernel", gdn64, 100_663_296.0, 1_572_864, 3_145_728.0, 1_572_864.0),
-        ("merge_16x16_to_64x64_inverse_kernel", gdn64, 16_777_216.0, 786_432, 1_572_864.0, 786_432.0),
-        (cann_symbols.TriangularSolve, kda64, 12_582_912.0, 100_663_296, 12_582_912.0, 12_582_912.0),
-        ("recompute_w_u_fwd_kernel", gdn64, 201_326_592.0, 0, 3_932_160.0, 3_145_728.0),
-        ("recompute_w_u_fwd_kernel", kda64, 201_326_592.0, 9_437_184, 7_864_320.0, 6_291_456.0),
-        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn64, 402_653_184.0, 4_730_880, 11_010_048.0, 7_864_320.0),
-        ("chunk_fwd_kernel_o", gdn64, 402_653_184.0, 393_216, 11_010_048.0, 1_572_864.0),
+        ("gdn_prepare", gdn32, 234_881_024.0, 52_441_088, 7_340_032.0, 5_316_608.0, 2_965_504.0),
+        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn32, 805_306_368.0, 31_457_280, 19_922_944.0, 9_486_336.0, 22_020_096.0),
+        ("chunk_fwd_kernel_o", gdn32, 603_979_776.0, 10_616_832, 17_825_792.0, 49_152.0, 3_145_728.0),
+        ("chunk_scaled_dot_kkt_fwd_kernel", gdn64, 100_663_296.0, 1_572_864, 1_572_864.0, 36_864.0, 1_572_864.0),
+        ("merge_16x16_to_64x64_inverse_kernel", gdn64, 16_777_216.0, 786_432, 1_572_864.0, 0.0, 786_432.0),
+        (cann_symbols.TriangularSolve, kda64, 12_582_912.0, 100_663_296, 12_582_912.0, 0.0, 12_582_912.0),
+        ("recompute_w_u_fwd_kernel", gdn64, 201_326_592.0, 0, 3_932_160.0, 36_864.0, 3_145_728.0),
+        ("recompute_w_u_fwd_kernel", kda64, 201_326_592.0, 9_437_184, 7_864_320.0, 0.0, 6_291_456.0),
+        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn64, 402_653_184.0, 4_730_880, 4_718_592.0, 3_170_304.0, 7_864_320.0),
+        ("chunk_fwd_kernel_o", gdn64, 402_653_184.0, 393_216, 7_864_320.0, 24_576.0, 1_572_864.0),
     )
-    for impl, spec, exp_flops, exp_vec, exp_read, exp_write in cases:
+    for impl, spec, exp_flops, exp_vec, exp_aic_read, exp_aiv_read, exp_write in cases:
         op = _op("linear_attention", impl, impl, spec)
         clean = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
-        mutated = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(replace(op, declared_work=_BOGUS_WORK), hw)
-        assert clean == mutated
         assert clean.total_work.total_aic_flops == exp_flops
         assert clean.total_work.total_aiv_ops == exp_vec
-        assert clean.total_work.hbm_read_bytes == exp_read
-        assert clean.total_work.mte2_aiv_bytes == exp_read
+        assert clean.total_work.mte2_aic_bytes == exp_aic_read
+        assert clean.total_work.mte2_aiv_bytes == exp_aiv_read
+        assert clean.total_work.hbm_read_bytes == exp_aic_read + exp_aiv_read
         assert clean.total_work.hbm_write_bytes == exp_write
 
     # Port-backed state transfer derives bytes from bound ports and ignores declared_work.
@@ -372,36 +369,53 @@ def test_linear_attention_standalone_gdn_and_port_backed_transfer_ignore_declare
         launch="triton",
     )
     clean_tx = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(transfer, hw)
-    mutated_tx = LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(replace(transfer, declared_work=_BOGUS_WORK), hw)
-    assert clean_tx == mutated_tx
+    assert clean_tx.stages
+    assert clean_tx.total_work.total_aic_flops == 0.0
     assert clean_tx.total_work.hbm_read_bytes == 2048.0
     assert clean_tx.total_work.hbm_write_bytes == 2048.0
 
 
 def test_matrix_epilogue_ignores_opspec_vector_and_mte2_scalars() -> None:
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract
+
     quant = OpQuantContract(
         activation_format=Slot.of(DTypeCode.INT8),
         packed_weight_bytes=Slot.of(64 * 128 + 64 * 4),
         matrix_epilogue=Slot.of(MatrixEpilogueContract(16 * 4, 64 * 4, 2.0)),
     )
-    op = OpSpec(
-        "gemm",
-        "gemm",
-        "decode",
-        0,
-        0,
-        ("r0",),
-        (16, 64, 128),
-        (16, 64, 128),
-        (16, 64, 128),
-        (16, 64, 128),
-        recipe="w8a8",
-        dtype="bf16",
-        vector_ops=0.0,
-        mte2_bytes=0.0,
+    tensor = TensorSpec("x", (16, 64, 128), DTypeCode.BF16, 16 * 64 * 2)
+    op = LogicalOpNode(
+        op_id="gemm",
+        semantic_kind="gemm",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="gemm",
+        requests=("r0",),
         quant=quant,
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                implementation=Slot.of("w8a8"),
+                resource_work=Slot.of(ResourceWorkTerms(aiv_ops=0.0, mte2_aiv_bytes=0.0)),
+            ),
+            matrix=Slot.of(MatrixExecutionDeclaration(matrix_shape=Slot.of((16, 64, 128)))),
+        ),
     )
-    mutated = replace(op, vector_ops=999_999.0, mte2_bytes=888_888.0)
+    mutated = replace(
+        op,
+        execution=replace(
+            op.execution,
+            lowering=replace(
+                op.execution.lowering,
+                resource_work=Slot.of(ResourceWorkTerms(aiv_ops=999_999.0, mte2_aiv_bytes=888_888.0)),
+            ),
+        ),
+    )
     ep_clean = MatrixEpilogue.from_op(op)
     ep_mutated = MatrixEpilogue.from_op(mutated)
     assert ep_clean == ep_mutated
@@ -450,13 +464,14 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
         logical_attrs=attrs,
     )
     clean_pcp = PCP_SPARSE_PREFILL_LEAF.kernel.build_program(pcp_op, hw)
-    mutated_pcp = PCP_SPARSE_PREFILL_LEAF.kernel.build_program(replace(pcp_op, declared_work=_BOGUS_WORK), hw)
-    assert clean_pcp == mutated_pcp
+    assert clean_pcp.stages
     assert clean_pcp.total_work.total_aic_flops == 2 * 2048 * 16 * (576 + 512)
     assert clean_pcp.total_work.total_aiv_ops == 5 * 2048 * 16
+    assert clean_pcp.total_work.hbm_read_bytes > 0
+    assert clean_pcp.total_work.hbm_write_bytes > 0
 
     # paired_sfa_attention_batch (mla_decode, PA_BSND, lse_merge_enabled=False) under DCP=2 & DCP=4:
-    # writes 2 FP32 LSE words per (row, head), ignores bogus declared flops/writes, retains DCP-sharded read bytes.
+    # derives DCP-sharded KV read bytes purely from spec/cp/paged and ignores declared_work completely.
     for dcp_degree in (2, 4):
         paired_batch_spec = replace(
             sparse_spec,
@@ -465,7 +480,8 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
             mla=Slot.of(replace(mla_params, lse_merge_enabled=False)),
             cp=Slot.of(ContextParallelParams(pcp_degree=1, dcp_degree=dcp_degree)),
         )
-        sharded_read = float(1_234_560 // dcp_degree)
+        kv_pairs = 64 * (32 // dcp_degree)
+        expected_read = 64 * 16 * 576 * 2 + kv_pairs * 576 * 2 + max(16_384, kv_pairs * 4)
         paired_op = _op(
             "paired_mla_attention_analytic",
             PAIRED_SFA_FLOAT_RECIPE,
@@ -473,17 +489,12 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
             paired_batch_spec,
             output_ports=(_port("out", (64, 16, 512), DTypeCode.BF16),),
             logical_attrs=attrs,
-            declared_work=ResourceWorkTerms(
-                aic_flops=(("bf16", 999.0),),
-                aiv_ops=999,
-                hbm_read_bytes=sharded_read,
-                hbm_write_bytes=999.0,
-            ),
         )
         clean_paired = PAIRED_SFA_FLOAT_LEAF.kernel.build_program(paired_op, hw)
+        assert clean_paired.stages
         assert clean_paired.total_work.total_aic_flops == 2 * 2048 * 16 * (576 + 512)
         assert clean_paired.total_work.total_aiv_ops == 5 * 2048 * 16
-        assert clean_paired.total_work.hbm_read_bytes == sharded_read
+        assert clean_paired.total_work.hbm_read_bytes == expected_read
         # Paired SFA batch writes 2 FP32 LSE words per (row, head).
         assert clean_paired.total_work.hbm_write_bytes - clean_pcp.total_work.hbm_write_bytes == 64 * 16 * 4
 
@@ -502,10 +513,10 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
             restored_spec,
             output_ports=(_port("out", (64, 16, 512), DTypeCode.BF16),),
             logical_attrs=attrs,
-            declared_work=ResourceWorkTerms(hbm_read_bytes=sharded_read, hbm_write_bytes=999.0),
         )
         clean_restored = PAIRED_SFA_FLOAT_LEAF.kernel.build_program(restored_op, hw)
-        assert clean_restored.total_work.hbm_read_bytes == sharded_read
+        assert clean_restored.stages
+        assert clean_restored.total_work.hbm_read_bytes == expected_read
         assert clean_restored.total_work.hbm_write_bytes == clean_pcp.total_work.hbm_write_bytes
 
     # DCP communication derives payload from query_bytes * (degree - 1), ignoring declared_work.hccl_bytes.
@@ -534,8 +545,7 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
         group=Slot.of(dcp_group),
     )
     clean_dcp = MLA_DESCRIPTOR.kernel.build_program(dcp_op, hw)
-    mutated_dcp = MLA_DESCRIPTOR.kernel.build_program(replace(dcp_op, declared_work=_BOGUS_WORK), hw)
-    assert clean_dcp == mutated_dcp
+    assert clean_dcp.stages
     assert clean_dcp.total_work.hccl_bytes == 2 * 16 * 576 * 2
 
 
@@ -555,19 +565,19 @@ def test_moe_routing_topk_ignores_declared_work() -> None:
             1280,
         ),
         (
+            # 3D group_score with 1 group: (tokens=2, groups=1, experts_per_group=128) -> 128 experts total.
             _op(
                 "moe_routing",
                 cann_symbols.Topk,
                 cann_symbols.Topk,
                 VectorNormKernelSpec(rows=2, width=1, top_k=1, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32),
-                input_ports=(_port("scores", (2, 128), DTypeCode.FP32),),
+                input_ports=(_port("scores", (2, 1, 128), DTypeCode.FP32),),
                 output_ports=(_port("out", (2, 1), DTypeCode.FP32),),
-                logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("router_group_score_top2")),
             ),
             762,
         ),
         (
-            # 3D router_group_score_top2: (tokens=4, groups=8, experts_per_group=32) -> 256 experts total.
+            # 3D group_score: (tokens=4, groups=8, experts_per_group=32) -> 256 experts total.
             _op(
                 "moe_routing",
                 cann_symbols.Topk,
@@ -575,7 +585,6 @@ def test_moe_routing_topk_ignores_declared_work() -> None:
                 VectorNormKernelSpec(rows=4, width=8, top_k=2, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32),
                 input_ports=(_port("scores", (4, 8, 32), DTypeCode.FP32),),
                 output_ports=(_port("out", (4, 8), DTypeCode.FP32),),
-                logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("router_group_score_top2")),
             ),
             3 * 4 * (256 - 8),
         ),
@@ -587,12 +596,11 @@ def test_moe_routing_topk_ignores_declared_work() -> None:
                 VectorNormKernelSpec(rows=2, width=1, top_k=1, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32),
                 input_ports=(_port("scores", (2, 1), DTypeCode.FP32),),
                 output_ports=(_port("out", (2, 1), DTypeCode.FP32),),
-                logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("router_group_topk")),
             ),
             4,
         ),
         (
-            # DeepSeek-V3/V3.2 router_group_topk: 8 groups -> 4 selected must use group_topk (2 * rows * 8), not group_score.
+            # DeepSeek-V3/V3.2 group_topk: 8 groups -> 4 selected must use group_topk (2 * rows * 8), not group_score.
             _op(
                 "moe_routing",
                 cann_symbols.Topk,
@@ -600,7 +608,6 @@ def test_moe_routing_topk_ignores_declared_work() -> None:
                 VectorNormKernelSpec(rows=4, width=4, top_k=4, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32),
                 input_ports=(_port("group_scores", (4, 8), DTypeCode.FP32),),
                 output_ports=(_port("out", (4, 4), DTypeCode.FP32),),
-                logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("router_group_topk")),
             ),
             2 * 4 * 8,
         ),
@@ -612,9 +619,21 @@ def test_moe_routing_topk_ignores_declared_work() -> None:
                 VectorNormKernelSpec(rows=2, width=4, top_k=1, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.INT32),
                 input_ports=(_port("scores", (2, 128), DTypeCode.FP32),),
                 output_ports=(_port("out", (2, 4), DTypeCode.INT32),),
-                logical_attrs=LogicalOpAttributes(top_k=Slot.of(4), source_recipe=Slot.of("router_expert_topk")),
+                logical_attrs=LogicalOpAttributes(top_k=Slot.of(4)),
             ),
             512,
+        ),
+        (
+            # select_expert_logits emits ("values", FP32) + ("ids", INT64) and selects expert_topk without shadowing ("values", "indices").
+            _op(
+                "moe_routing",
+                cann_symbols.Topk,
+                cann_symbols.Topk,
+                VectorNormKernelSpec(rows=4, width=6, top_k=6, input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32),
+                input_ports=(_port("logits", (4, 64), DTypeCode.FP32),),
+                output_ports=(_port("values", (4, 6), DTypeCode.FP32), _port("ids", (4, 6), DTypeCode.INT64)),
+            ),
+            round(4 * 64 * 2.584962500721156),
         ),
         (
             _op(
@@ -641,25 +660,119 @@ def test_moe_routing_topk_ignores_declared_work() -> None:
     )
     for op, expected_aiv in cases:
         clean = leaf.build_program(op, hw)
-        mutated = leaf.build_program(replace(op, declared_work=_BOGUS_WORK), hw)
-        assert clean == mutated
+        assert clean.stages
         assert clean.total_work.total_aiv_ops == expected_aiv
+        assert clean.total_work.hbm_read_bytes > 0
 
 
-def test_sparse_indexer_metadata_write_derived_from_output_ports() -> None:
+def test_sparse_indexer_metadata_and_keypool_ignore_declared_work() -> None:
     hw = resolve_hardware_env(_A5)
-    op = _op(
+    meta_op = _op(
         "sparse_indexer",
         cann_symbols.SparseFlashMlaMetadata,
         cann_symbols.SparseFlashMlaMetadata,
         VectorNormKernelSpec(variant="attention_metadata", rows=0, width=0),
+        input_ports=(_port("token_indices", (8, 2051), DTypeCode.INT32),),
         output_ports=(_port("schedule", (1024,), DTypeCode.INT32),),
-        declared_work=ResourceWorkTerms(hbm_read_bytes=72.0, hbm_write_bytes=999_999.0),
     )
-    program = SPARSE_INDEXER_LEAF.kernel.build_program(op, hw)
-    by_stage = {stage.stage_id: stage.work for stage in program.stages}
+    clean_meta = SPARSE_INDEXER_LEAF.kernel.build_program(meta_op, hw)
+    by_stage = {stage.stage_id: stage.work for stage in clean_meta.stages}
     assert by_stage["publish_core_schedule"].hbm_write_bytes == 4096.0
     assert by_stage["read_sequence_lengths"].hbm_read_bytes == 72.0
+    assert clean_meta.total_work.hbm_write_bytes >= 4096.0
+
+    keypool_op = _op(
+        "key_pool",
+        cann_symbols.KeyPool,
+        cann_symbols.KeyPool,
+        SparseIndexerKernelSpec(
+            variant="dsa_indexer_prolog", query_tokens=1024, index_dim=128, scanned_rows=4096,
+            compress_ratio=4, query_dtype=DTypeCode.BF16,
+        ),
+        input_ports=(_port("hidden", (1024, 4096), DTypeCode.BF16), _port("state", (2, 4, 256), DTypeCode.FP32)),
+        output_ports=(_port("output", (258, 128), DTypeCode.BF16),),
+    )
+    clean_kp = SPARSE_INDEXER_LEAF.kernel.build_program(keypool_op, hw)
+    ring_stage = next(stage for stage in clean_kp.stages if stage.stage_id == "advance_token_ring")
+    assert sum(a.logical_bytes for a in ring_stage.hbm_accesses if a.direction == "write") == 4_259_840
+    assert clean_kp.total_work.hbm_write_bytes >= 4_259_840
+
+
+def test_gbsa_recurrent_standalone_and_clipped_sigmoid_ignore_declared_work() -> None:
+    hw = resolve_hardware_env(_A3)
+    gbsa_spec = AttentionKernelSpec(
+        variant="gqa_decode", phase="decode", batch_size=8, query_tokens=8, num_q_heads=64,
+        num_kv_heads=4, head_dim=128, v_head_dim=128, sequences=((1, 4097),) * 8,
+    )
+    gbsa_abi = ResolvedAbiCapability(
+        GBSA_GQA_IMPLEMENTATION, cann_symbols.BlockSparseAttention, True, EMPTY_SLOT, "aclnn", "caller",
+        EMPTY_SLOT, abi_id=GBSA_ABI,
+    )
+    gbsa_op = replace(
+        _op(
+            "attention", GBSA_GQA_IMPLEMENTATION, cann_symbols.BlockSparseAttention, gbsa_spec,
+            input_ports=(_port("q", (8, 68, 64), DTypeCode.BF16), _port("sel", (4, 8, 16), DTypeCode.INT32)),
+            output_ports=(_port("out", (8, 64, 128), DTypeCode.BF16),),
+            logical_attrs=LogicalOpAttributes(attention_local_pairs=Slot.of(16_384)),
+        ),
+        abi_binding=gbsa_abi,
+    )
+    clean_gbsa = ATTENTION_LEAF_DESCRIPTOR.kernel.build_program(gbsa_op, hw)
+    assert clean_gbsa.total_work.total_aic_flops > 0
+    assert clean_gbsa.total_work.hbm_read_bytes == 33_687_552
+    assert clean_gbsa.total_work.hbm_write_bytes == 131_072
+
+    # Speculative decode (q=4/req) shares selected KV blocks across the Q tile and strips QSA residual slots.
+    qsa_spec = AttentionKernelSpec(
+        variant="gqa_decode", phase="decode", batch_size=4, query_tokens=16, num_q_heads=16,
+        num_kv_heads=2, head_dim=256, v_head_dim=256, sequences=((4, 4100),) * 4,
+    )
+    qsa_op = replace(
+        _op(
+            "attention", GBSA_GQA_IMPLEMENTATION, cann_symbols.BlockSparseAttention, qsa_spec,
+            input_ports=(_port("query", (16, 4096), DTypeCode.BF16), _port("output", (16, 515), DTypeCode.INT32)),
+            output_ports=(_port("output", (16, 16, 256), DTypeCode.BF16),),
+            logical_attrs=LogicalOpAttributes(attention_local_pairs=Slot.of(32_768)),
+        ),
+        abi_binding=gbsa_abi,
+    )
+    qsa_prog = ATTENTION_LEAF_DESCRIPTOR.kernel.build_program(qsa_op, hw)
+    assert qsa_prog.total_work.total_aic_flops > 0
+    assert qsa_prog.total_work.hbm_read_bytes == 16_941_056
+    assert qsa_prog.total_work.hbm_write_bytes == 131_072
+
+    gdn_spec = RecurrentKernelSpec(
+        variant="gdn_prefill_chunk64", lengths=(128,), dtype=DTypeCode.BF16, state_dtype=DTypeCode.FP32,
+        gdn=Slot.of(GdnParams(16, 16, 48, 128, 128, chunk_size=64, bt=64)),
+    )
+    for impl, out_ports in (
+        ("gdn_recurrent_output", (_port("out", (128, 48, 128), DTypeCode.BF16),)),
+        ("pcp_gdn_hupdate", (_port("phi", (1, 48, 128, 128), DTypeCode.FP32),)),
+        ("pcp_gdn_prefix_scan", (_port("state", (3, 1, 48, 128, 128), DTypeCode.FP32),)),
+    ):
+        rec_op = _op("recurrent", impl, impl, gdn_spec, output_ports=out_ports, launch="triton")
+        clean_rec = RECURRENT_DESCRIPTOR.kernel.build_program(rec_op, hw)
+        assert clean_rec.total_work.total_aic_flops > 0
+        assert clean_rec.total_work.hbm_read_bytes > 0
+        assert clean_rec.total_work.hbm_write_bytes > 0
+
+    sig_sem = NormPointwiseSemantics(
+        "pointwise", EMPTY_SLOT, 0.0, False, False, "none", "none", EMPTY_SLOT,
+        ActivationScalarSpec("clipped_swiglu", alpha=1.702), EMPTY_SLOT,
+    )
+    sig_op = replace(
+        _op(
+            "vector", cann_symbols.Sigmoid, cann_symbols.Sigmoid,
+            VectorNormKernelSpec(rows=8, width=128, input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.BF16),
+            input_ports=(_port("x", (8, 128), DTypeCode.BF16),),
+            output_ports=(_port("y", (8, 128), DTypeCode.BF16),),
+        ),
+        semantics=Slot.of(sig_sem),
+    )
+    sig_prog = VECTOR_DESCRIPTOR.kernel.build_program(sig_op, hw)
+    assert sig_prog.total_work.total_aiv_ops > 0
+    assert sig_prog.total_work.hbm_read_bytes >= 8 * 128 * 2
+    assert sig_prog.total_work.hbm_write_bytes >= 8 * 128 * 2
 
 
 def test_leaf_hard_line_caps() -> None:
@@ -667,3 +780,122 @@ def test_leaf_hard_line_caps() -> None:
     indexer_lines = len((_REPO_ROOT / "mindie_agent/sim/prediction/operators/sparse_indexer/leaf.py").read_text(encoding="utf-8").splitlines())
     assert mla_lines <= 900
     assert indexer_lines <= 1800
+
+
+def test_b4_dense_leaf_and_paged_mla_pure_ssa_contracts() -> None:
+    """Dense matrix epilogue and paged MLA dispatch run natively on LogicalOpNode and PhysicalKernelOp."""
+    from mindie_agent.sim.ir.bindings import PortName
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_domain_contracts import (
+        LogicalMatrixGeometry,
+        NativeCallDeclaration,
+        TensorGeometry,
+    )
+    from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract
+    from mindie_agent.sim.prediction.operators.matrix.dense_leaf import weight_scale_shape
+    from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
+        FIA_ABI,
+        FLASH_ABI,
+        resolve_paged_mla_native_abi,
+        resolve_paged_mla_sync_contract,
+    )
+
+    # W8A8 node whose output is BF16 must still resolve INT8 compute dtype via quant/input and not skip typed scales.
+    native_call = NativeCallDeclaration(
+        inputs=(
+            TensorGeometry(PortName("pertoken_scale"), Slot.of(DTypeCode.FP32), Slot.of((16,))),
+            TensorGeometry(PortName("scale"), Slot.of(DTypeCode.FP32), Slot.of((64,))),
+        ),
+    )
+    w8a8_quant = OpQuantContract(
+        compute_format=Slot.of(DTypeCode.INT8),
+        activation_format=Slot.of(DTypeCode.INT8),
+        activation_scale_format=Slot.of(DTypeCode.FP32),
+        activation_scale_bytes=Slot.of(16.0 * 4.0),
+        activation_scale_shape=Slot.of((16,)),
+        weight_scale_format=Slot.of(DTypeCode.FP32),
+        weight_scale_bytes=Slot.of(4.0),
+        weight_scale_shape=Slot.of((64,)),
+        int8_weight_metadata=Slot.of("scale_only"),
+        packed_weight_bytes=Slot.of(64 * 128 + 64 * 4),
+        matrix_epilogue=Slot.of(MatrixEpilogueContract(16 * 4, 64 * 4, 2.0)),
+    )
+    w8a8_node = LogicalOpNode(
+        "w8a8_gemm", "matmul", 0, "decode",
+        (TensorSpec("x", (16, 128), DTypeCode.INT8, 16 * 128),),
+        (TensorSpec("y", (16, 64), DTypeCode.BF16, 16 * 64 * 2),),
+        (), (), "matmul",
+        logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(16, 64, 128))),
+        quant=w8a8_quant,
+        execution=OpExecutionContract(lowering=OpLoweringContract(native_call=Slot.of(native_call))),
+    )
+    assert weight_scale_shape(w8a8_node, 64) == (64,)
+    ep = MatrixEpilogue.from_op(w8a8_node)
+    assert ep.row_scale_bytes == 64.0 and ep.column_scale_bytes == 256.0
+    assert ep.operands(w8a8_node) == (16 * 128.0, 64 * 128.0)
+
+    # Also verify input-dtype fallback when compute_format/activation_format are empty and output is BF16.
+    input_fallback_node = replace(
+        w8a8_node,
+        quant=replace(w8a8_quant, compute_format=EMPTY_SLOT, activation_format=EMPTY_SLOT),
+    )
+    assert weight_scale_shape(input_fallback_node, 64) == (64,)
+
+    # Paged MLA native ABI & sync contract on pure LogicalOpNode and PhysicalKernelOp.
+    mla_logical = LogicalOpNode(
+        "mla_0", "paged_mla", 0, "decode", (), (), (), (), "attention",
+        quant=OpQuantContract(compute_format=Slot.of(DTypeCode.BF16)),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(abi_id=Slot.of(FLASH_ABI)),
+        ),
+    )
+    assert resolve_paged_mla_native_abi(mla_logical, arch_id="A3") == FLASH_ABI
+    sync_logical = resolve_paged_mla_sync_contract(mla_logical, arch_id="A3")
+    assert sync_logical.score_slots == 1
+
+    mla_phys = _op(
+        "paged_mla", FIA_ABI, FIA_ABI,
+        AttentionKernelSpec(
+            variant="paged_mla", phase="decode", batch_size=1, query_tokens=1,
+            num_q_heads=16, num_kv_heads=1, head_dim=576, v_head_dim=512, sequences=((1, 128),),
+        ),
+    )
+    assert resolve_paged_mla_native_abi(mla_phys, arch_id="A3") == FIA_ABI
+    sync_phys = resolve_paged_mla_sync_contract(mla_phys, arch_id="A3")
+    assert sync_phys.score_slots == 2
+
+    from mindie_agent.sim.schema.common import UnmodeledCapabilityError
+
+    with pytest.raises(UnmodeledCapabilityError, match="paged_mla"):
+        resolve_paged_mla_native_abi(mla_logical, arch_id="A3", requested_abi=FIA_ABI)
+    with pytest.raises(UnmodeledCapabilityError, match="paged_mla"):
+        resolve_paged_mla_sync_contract(mla_logical, arch_id="A3", requested_abi="unsupported.mla.abi")
+
+
+def test_b4_l3_operators_ast_purity_lock() -> None:
+    """L3 operator files must not import L4 modules, query_ports, or retired legacy operator helpers."""
+    import ast
+
+    l4_forbidden = ("fusion_regions", "graph_rewrite", "frontend.iteration")
+    op_files = (
+        "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py",
+        "mindie_agent/sim/prediction/operators/mc2/tp_mc2.py",
+        "mindie_agent/sim/prediction/operators/paged_mla/paged_mla_dispatch.py",
+    )
+    for rel in op_files:
+        text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "query_ports" not in text, f"{rel} must not reference query_ports"
+        l4_hits = [
+            node.module
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, ast.ImportFrom) and node.module and any(bad in node.module for bad in l4_forbidden)
+        ]
+        assert not l4_hits, f"{rel} illegally imports L4 {l4_hits}"
+    mla_imports = {
+        alias.name
+        for node in ast.walk(ast.parse((_REPO_ROOT / op_files[2]).read_text(encoding="utf-8")))
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert "operator_choice" not in mla_imports
+    assert "schema.operators" not in (_REPO_ROOT / op_files[1]).read_text(encoding="utf-8")

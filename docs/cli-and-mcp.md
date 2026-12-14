@@ -72,8 +72,10 @@ mindie-agent mcp --schema
 开启 `--surface workflow` 或 `--surface all,workflow` 后，AI Agent 可零前置绑定直接通过 `mindie_workflow` 调用仿真引擎（`action: "start"`、`workflow: "sim"`、不传 `campaign_id`）。支持的 `params.subcommand` 包括 `solve`、`report`、`export`、`reconcile`、`diff-trace`、`structure`（位置参数 `params.case`，可选整数数组 `params.replicas`）、`catalog`（可选位置参数 `params.name`）以及只读分段读取 `read_artifact`；其余 CLI 选项统一以 `snake_case` 标量键值传入（开关型参数设为 `true`）。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"solve","model":"qwen3-8b","hardware":"a3","budget_s":60,"allow_slow_local":true}}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"solve","model":"qwen3-8b","hardware":"a3","deployment":"colocated","admission_mode":"uncertified_structural_probe","budget_s":60,"allow_slow_local":true}}}}
 ```
+
+此例显式选择未认证的结构探测。`solve`、`report`、`export` 与 `structure` 默认使用 `certified_shipping`，缺少精确 CANN 补丁号或五元组认证时会拒绝请求。仅做结构分析时，可传 `params.admission_mode` 为 `uncertified_structural_probe`。命令行对应 `mindie sim inspect structure … --admission-mode uncertified_structural_probe`。探测结果不能作为已认证的性能证据。
 
 - **看门狗与耗时预算**：`budget_s` 必须为正有限数且 **`<= 610 s`**（MCP 硬看门狗上限 `630 s`，默认 `300 s`，并在子进程预算后保留至少 `10 s` 清理宽限期）；`allow_slow_local` 为布尔值。若预检耗时准入判定本地算力不足，工具返回 `isError: true`、`status: "local_compute_insufficient"`、`decision: "offload_recommended"`、主机内存/Swap 遥测及精炼的 `recommended_actions`。
 - **零 `_meta` 直通与可选进度流**：标准调用无需传递任何 `_meta`、会话随机数或前置钩子；如需在长耗时求解期间流式接收进度，可按需传入标准 MCP `tools/call.params._meta.progressToken`，服务端将发送 `notifications/progress` 并在 `_meta["mindie-sim-heartbeat/1"]` 中附带结构化心跳字段（已完候选数、总候选数、已耗时长、ETA、活跃工作进程数与 RSS）。
@@ -105,6 +107,17 @@ mindie-agent mcp --schema
 | **作业句柄键** | `job_id` | `task_id` | `TaskId` | `session_id` | `task_id` | 返回结果中标识后台长作业的原生字段名 |
 
 > **统一 `target` 寻址语法**：所有远端 MCP 工具的 `target` 参数均为可选（省略时自动路由至默认已注册开发机/容器），支持已注册别名（如 `a3-dev`）或内联目标规格 `[user@]host:port[/container][:cwd]`（例如 `root@192.0.2.10:22/vllm-dev:/workspace`）。
+
+省略 `target` 前请确认已配置默认目标。如果没有默认目标，使用已获授权的别名或明确的主机与端口。本地文件用本地工具处理。
+
+Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭其他请求仍在使用的连接。收到连接中断回执后，先核对操作状态。
+
+调用 `kb_explain` 时，将 `kb_query` 返回的带版本引用放入 `refs` 数组。每次请求一个条目。
+当完整正文和前置资料无法在一条消息中同时送达时，先阅读 `requires` 中的完整前置资料。
+按 `continuation_hint` 在同一会话重发请求，保留原条件和用途。若预算过小，请按提示调整
+`token_budget`。只有收到所请求的 `units` 正文并确认适用条件后，才能据此操作。
+若一次查询多个引用且预算不足，请对照最初的 `refs` 逐个补读未收到的正文。
+`budget_excluded` 可能只列出部分缺失条目，文件指针也不能算作已读正文。
 
 ---
 
@@ -151,10 +164,150 @@ mindie-agent mcp --schema
 | --- | --- | --- | --- |
 | **Simulator** | `mindie sim` | `report \| solve \| export \| export-trace \| export-xlsx \| matrix \| quickstart \| catalog \| onboard-sku \| onboard-operator \| reconcile \| diff-trace \| obs \| calibrate \| accuracy \| validate \| sweep \| sla \| efficiency \| feature-tracks \| compare \| optimize \| compose \| predict \| graph \| operators \| inspect \| build-accel \| doctor \| remote-guide \| extensions` | 纯 CPU **五层因果性能仿真管线**（56 个内置目录模型 + 5 类工作负载画像）：支持 A2 / A3 / A5 部署寻优、双语导出（`--lang both\|en\|zh`）、只读零落盘（`--stdout-only`）、主机算力预检准入（`--budget-s` / `--allow-slow-local`）、`doctor --no-compile` 与四层实测对账 |
 | **Profiler** | `mindie profiler`（`prof`） | `capture \| analyze \| compare \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| export-raw \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | 受控 `msprof` / `torch_npu` 稳态采集、**远端原地只读流式剖析**（`sql` 强制单条只读 `SELECT/WITH/EXPLAIN/VALUES` 且越限报错）、全量 56 模型 `export-sim-case`、P15/P18 与 L0 算子微基准及免头文件算子 ABI 查询 |
-| **Experiment** | `mindie exp` | `init \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | 科学优化实验账本：源码指纹去重、仿真预筛导入、四阶段 AB/BA 统计门禁、结构化 `EXPERIMENT_NOT_FOUND` 错误映射与一键升格知识库 |
+| **Experiment** | `mindie exp` | `init \| task \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | 科学优化实验账本：源码指纹去重、仿真预筛导入、四阶段 AB/BA 统计门禁、结构化 `EXPERIMENT_NOT_FOUND` 错误映射与一键升格知识库 |
 | **Workflow** | `mindie workflow`（`wf`） | `profile-capture \| calibrate-stack \| model-advisor \| model-ceiling`（`--budget-s`、`--allow-slow-local`、`--resume`）与 `status \| list \| inspect \| resume \| reconcile \| abort` | 基于 SQLite 持久化的断点可恢复端到端工作流：`model-ceiling` 支持预算封顶与部分进度回执续跑，`model-advisor` 执行零 NPU 权重头扫描并发布规范部署方案与启动包 |
 
 > **规范嵌套路由与兼容别名**：日常使用推荐规范嵌套 `mindie sim` 子命令：`predict (service|step|tiers|call)`、`inspect (case|structure)`、`compare (skus|study|cohorts)`、`obs (inventory|index|find|rows|validate|accuracy|scoreboard|subgraph-parity|bench-packets|diff-campaigns)`、`calibrate (record|bind-profiler)` 以及 `doctor` / `remote-guide`（`mindie sim doctor --no-compile` 支持零编译只读就绪体检）。平铺别名（`predict-step`、`predict-service`、`predict-tiers`、`compare-skus`、`compare-cohorts`、`study`、`structure`、`observations`）继续保留以兼容既有脚本。`mindie sim report --from-script` 通过 `STACK_HOOKS` 规范化 `vllm-ascend` 的 `FULL_DECODE_ONLY` 配置，并可解析用户主目录下的本地 HuggingFace 权重配置，同时在全部产物与错误路径中将私有路径脱敏为 `<redacted>`。`mindie doctor` 与 `mindie diag status` 均以纯只读方式读取 GitHub CLI `hosts.yml`（零 `gh` 子进程、零磁盘写入）。
+
+### 实机优化前的检查
+
+- `mindie check checkpoint` 从分片头部核对权重。与同层索引投影形状和配置匹配的 QSA 层把门控和 Q 一起存放。对于专家权重，只有量化描述中精确匹配完整张量名的 `FLOAT` 声明才表示该项有意保留浮点。容量仍按实际字节计算，另给 KV 缓存和工作区留出空间。
+- `mindie check env` 和 `mindie check comm` 在容器内按可见设备的逻辑编号检查运行时掩码。仅挂载物理 2 号卡时，容器内该卡为逻辑 0，租约仍按物理编号申请。单机服务可将 `VLLM_HOST_IP` 设为回环地址，多机检查仍要求可路由地址。
+- 用 `mindie check env --pid` 检查在运行的进程时，已映射的厂商 `op_api/lib/libcust_opapi.so` 可以解释该目录为何未出现在 `LD_LIBRARY_PATH` 中。只认可对应目录的有效可执行映射。用此证据只能判断当前进程，修改环境后要重启验证。
+
+### 多宿主优化任务交接
+
+`mindie-optimize` 按需加载。单个假设由当前会话直接验证。已有诊断时，查轨迹、读代码、准备补丁都无需初始化实验或登记任务。多个假设能独立验证且允许委派时，用宿主原生子代理并行。需要联动的算子、调度和配置交给同一成员。主会话负责优先级、卡时预算、租约和验收。
+
+**先复用可用基线。** 已有满足约束的目标模型启动记录时，直接分析它的轨迹。缺少基线时，优先找同模型实测，再查对应版本 vLLM-Ascend 的 `docs/source/tutorials/models/`、`recipes/models/` 或 `recipes/overlays/`。覆盖文件需与同一模型的基础配方和硬件变体一起解读。跨模型时，按硬件、软件栈、拓扑、部署模式、负载和实际执行路径选一个参考。保留目标权重、精度和模型专用参数，核对显存、实际启用的路径和代表请求。参考模型的实测成绩只适用于原场景。
+
+例如从四卡 MoE 配方迁移到单卡时，可核对图模式与缓存策略，去掉依赖多卡的专家并行和通信选项。记录来源、差异与实际生效的配置。没有新的瓶颈依据时，保持基线不动。若推测解码开销显著，先看每步有效输出和步耗时，再决定是否比较 MTP 深度。更换量化权重要单独验质量。已有覆盖目标场景的校准仿真时，可用 `exp screen-import` 导入预筛结果，保留未覆盖项，实测后再确认收益。
+
+申请设备前，想清楚测量结果会改变什么决定，以及哪些条件必须保留。可以复用现有轨迹、只取部分层的权重、回放子图，或对支持的模型用 `mindie dbg slim-moe` 裁剪专家。排查专家负载倾斜时，优先缩短回放，保留路由分布和通信组。若原版在小实验中已不再出现目标现象，先调整实验。直接调用新实现可能绕过分派逻辑，需核实目标负载确实命中新路径。局部收益只在测量范围内成立。问题依赖真实服务交互时，可直接安排预算内的服务对照。
+
+MoE 强制均衡只用于计时参考。比较分组矩阵乘时，固定部署布局和每个专家的行数，回放典型负载和尾部负载。比较通信时，额外保留各来源到各目的地的分配。改动若在路由前，检查下游逻辑专家 Top-K 和权重。验收服务时关闭强制路由，使用目标部署的 EPLB 策略。
+
+给成员一条简短消息即可。例如“用基线 R0 的轨迹核对 16 行和 64 行是否走到新实现。返回依据和建议。若还要占卡，说明待确认的问题和预计卡秒。”主会话核对结果、保留产物后按需补位。有直接依赖时再续接原成员。不同方案按同一边界比较。写入要隔离，共用目录时并行读、串行改。
+
+**按需使用任务账本。** 跨会话交接、多人争抢同一任务或需要持久化依赖时再用 `exp task`。已登记的任务沿用原认领记录。真机测量仍需预算和租约，测量本身无需另建任务。
+
+只看线索时，用 `plan` 预览观测耗时排序，无需 `exp init` 或 `--campaign`。自动生成的任务要求固定启动配置，适用于提交补丁或停测依据。要交接联合改动、共享实验或自定优先级的任务，可用 `exp task add`。
+
+**把计算放在任务服务器上。** 每位执行者在控制端用 `export MINDIE_TASK_TARGET="$data_host"` 绑定自己的服务器别名或 `别名/容器名`。支持远程放置的命令省略目标或使用 `auto` 时继承该目标，显式指定其他远端可覆盖。绑定后拒绝显式 `local`。在相应服务器的 checkout 内执行没有放置参数的计算。重试前核对实际主机。未绑定时仍遵循各命令默认值，`auto` 可能选中本机。
+
+在启动宿主前设置变量。Codex 安装配置只保留变量名，每次启动时从宿主读取值。已经运行的 MCP 服务读不到新 shell 的导出值。切换服务器时，显式传入目标或在绑定后的 shell 运行 CLI。不同任务之间不要共用同一个固定值。
+
+CLI 和 MCP 的远程命令与文件工具也遵守任务绑定。省略 `target` 或传 `default` 时，任务目标优先于 `machines.json` 中的 `default_alias`。在启动 MCP 服务前设置该环境变量。切换任务后，重启服务或显式给出新目标。已有作业按保存的端点恢复。
+
+**在数据所在主机上分析。** 轨迹和输出都用该主机的绝对路径。远端 T2 任务在主机 CPU 上运行，按需同步运行环境。原始轨迹和完整 C7 报告留在原地，控制端只接收有大小限制的结果并维护任务账本。
+
+先用已有热点和代表性输入做小样。只有边界会改变排序、复现条件或验收结论时，才继续细分。下面两种入口可以独立使用。
+
+**全程采集后查 DB。** 对已有的 DB 或采集目录运行第一条命令即可。`--phases` 按 rank 只读查询 SQLite，不生成 CSV、时间线文件或完整分析报告。`workload` 区分 prefill、decode、疑似 PD 混跑和未知，`load` 描述爬坡、持平、回落或过渡。优先读取单次调度的 context 和 generation 计数，缺失时用同一次主干前向内的计算和投影形状推断。`basis` 和 `evidence` 说明判定依据。设备推断有歧义，补齐的行数不能直接当作请求数。`steady_decode_candidate` 只提示值得检查的区段。调度标记使用主机时钟，不能直接用作设备边界。多 rank 使用各自时钟。全程采集时，生成之后出现纯 prefill 会重新判断负载趋势。长轨迹可加 `--output "$phases"` 在数据主机保留完整区段。回执的 `phase_preview` 按工作类型和负载各取一个连续批次最多的区段，`steady_decode_intervals` 统计全部候选区段。
+
+**只有原始文件时再导出。** 若服务支持推迟解析，可让 torch_npu 只落原始文件，释放设备后在能访问这些文件的 CPU 主机或容器上运行一次 `mindie profiler export-raw --target "$cpu_host" --root "$raw" --db-only --cpu-only`。用该主机上的绝对路径，目标可以是 `主机别名/容器名`。需要匹配的 torch_npu 和带 devlib 的 CANN 工具包。厂商工具在原处写 DB，跳过已有 DB 的目录。部分 vLLM-Ascend 版本默认同步导出文本，需在服务适配层设置 DB 格式并关闭同步解析。客户端的迭代参数不会改变服务端导出行为。
+
+**在持续出流时短采。** 预热启用了 profiling 的独占服务。下面的 `stream_concurrently_and_join` 代表现有压测客户端，每个有效输出块调用 `on_chunk(response_id)`，所有请求结束后返回。使用与轨迹同机的新目录 `timings`。所有请求开始后，每路再收到一次输出才会触发后台启动。示例请求延迟 2 次迭代，最多采 12 次，实际覆盖以 DB 为准。
+
+```python
+from mindie_agent.profiler import capture_decode_requests
+
+with capture_decode_requests(
+    timings, endpoint=url, profile_dir=trace, expected_requests=len(requests),
+    delay_iterations=2, max_iterations=12,
+) as on_chunk:
+    stream_concurrently_and_join(requests, on_chunk)
+```
+
+客户端知道每块新增的准确 token 数时，整波都用 `on_chunk(response_id, token_count=len(new_token_ids))`。不要传累积数、字符数或把一块算成一个 token。缺少计数时只传 ID。工具写匿名序号、时钟和可选的块计数，不保存输出内容。
+
+`inventory --phases` 的 `request_overlap.client_overlap` 和 `analyze` 的 `decode.client_overlap` 对应相同的客户端时钟。它们统计最晚首块之后、最早末块及之前实际交付的 `delivered_tokens`，给出 `overlap_ns` 与 `tokens_per_s`。任何一路没有逐块记录，交付量与吞吐留空。采集期间的速率仅供诊断。`wave_output_tokens` 覆盖整波，`span_ms` 只覆盖设备上完整的周期，不能相除。
+
+已有稳定流量时，可直接在能够访问服务的主机运行 `mindie profiler capture http start --endpoint "$url" --delay-iterations 2 --max-iterations 12 --receipt "$control"`，负载结束后用 `mindie profiler capture http stop --endpoint "$url" --receipt "$control"` 收尾。工作流可设 `capture.online_http.delay_iterations` 和 `capture.online_http.max_iterations`。参数需要服务支持，HTTP 确认只表示收到请求。部分服务会同步导出并暂停出流。采集期间的请求时延不能用于服务验收。状态未知时先核对回执。
+
+**统计客户端吞吐。** 对未开启采集的同机请求日志，使用 `mindie profiler inventory --target "$data_host" --root "$requests" --request-kind "$kind" --json`。每行一个 JSON 对象，按 `kind` 精确筛选，按非负整数 `group` 分波。每波需要唯一的 `response_id`、`prompt_tokens`、`first_ns`、`last_ns` 和按时间排列的 `chunks`（每项为到达纳秒、有效 token 数）。只统计最晚首包之后至最早末包为止的输出，左开右闭。各波并发和输入输出长度分布相同时才返回中位数。核对 `wave_count`，如回执装不下全部波次，用 `--output` 保留完整汇总。设备区间只用于定位，不能推导客户端吞吐或 SLO 达标率。首次采集后可查看 `compare_hint.missing_fields`，提前补齐对照需要的字段。空列表仅表示字段齐全，取值和跨次匹配由 `compare` 校验。
+
+`service_metrics` 与 `compare` 共用口径，给出共同区间吞吐、整波吞吐、P95 TTFT 和 P95 TPOT。TPOT 按每条请求的首末有效块间隔除以输出 token 数减一计算。时间戳缺失时相应指标留空，可选时钟矛盾时保留逐块数据，省略 `service_metrics` 并给出 `service_metrics_error`。
+
+每波在同一共同区间内报告交付块数 `delivered_chunks`、每秒交付块数 `chunks_per_s` 和平均每块 token 数 `tokens_per_chunk`。后两项相乘得到本波 `tokens_per_s`。调整投机深度或流式分块时分别比较这两项。客户端可能合并输出，推理轮数和草稿接受率仍需查引擎记录。
+
+**对照两次服务运行。** 先用相同部署和负载的两份无采集日志检查 A/A 波动，再用相同命令比较原版和改版。两份日志各自使用客户端时钟，按稳定的请求 `key` 对齐，允许响应顺序和 `response_id` 改变。
+
+```bash
+mindie profiler compare --target "$data_host" "$before" "$after" \
+  --request-kind mixed --guard-kind qa --guard-reference "$labels" --output "$comparison"
+```
+
+- 除单日志字段外，所选记录需要各自负载内唯一的 `key`、小写十六进制 `prompt_sha256`、非空整数数组 `token_ids` 以及合法的 `finish_reason`（`stop` 或 `length`）。若有 `echoed_prompt_sha256`，必须与输入一致。请求、分组、输入哈希或输入输出长度不一致时，返回 `not_comparable`、退出码 3 和空的 `observed_ratio`。格式错误或请求失败时退出码为 2。
+- 负载一致时，`observed_ratio` 为后一次与前一次的吞吐中位数之比。输出 token、文本或终止原因不同会保留该比值，标记 `accuracy=review_required`，并返回差异数和首个差异的零基位置。回执和报告均不含请求键、文本或 token ID。单次对照无法证明整网提速。
+- 回执和报告中的 `baseline_metrics`、`candidate_metrics` 同时给出共同输出窗口吞吐中位数 `common_tok_s` 和整波吞吐 `e2e_tok_s`。后者用所有输出 token 数除以各波时长之和，每波从最早的 `start_ns` 到最晚的 `end_ns`。仅在每条计时请求都记录对应时间戳时计算。
+- `p95_ttft_ms` 取各请求从 `start_ns` 到 `first_ns` 的时长，`p95_tpot_ms` 取从 `first_ns` 到 `last_ns` 的时长除以输出 token 数减一。两项均将所有计时请求的毫秒值升序排列，取第 `ceil(0.95 × N)` 项。多 token 分块时 TPOT 是流式估计。缺少起止时间只将受影响的指标置为 `null`，时间顺序错误则拒绝对照。工具不预设 SLO。
+- 校验为可选项。`--guard-kind qa` 单独对照非计时请求，不要求有共同输出区间。如果校验单独落盘，再加 `--guard-logs "$qa_before" "$qa_after"`。此时只读这两个 JSONL 中的 `qa`，不合入计时日志的同类记录。`guard.baseline_log_sha256` 和 `guard.candidate_log_sha256` 标识这两份输入。远端使用绝对路径。
+- `--guard-reference` 需要同时指定 `--guard-kind`。独立金标 JSONL 每行包含 `key`、`prompt_sha256` 和字符串 `answer`，须完整覆盖两份日志中的校验请求。按 `text.strip() == answer` 统计 `guard.baseline_correct`、`guard.candidate_correct` 和两边都答错的 `guard.both_wrong`。其中 `guard.same_wrong` 统计两边给出相同错误答案的次数。没有金标时只报告输出是否一致。校验结果只代表所选样本。
+- 即使两次得分相同，也要核对原来正确而本次答错的 `guard.lost` 和本次答对的原错题数 `guard.gained`。对应的 `lost_label_lines` 和 `gained_label_lines` 各返回前 16 个金标文件行号，从 1 开始，计入空行。回执不包含问题、答案或请求键。
+
+**按需拆解和派工。** 先运行第一条命令。单 rank 的设备推断路径会选出连续批次最多的稳态 Decode 候选区间 `variant_window`。`top_variants` 将区间内完整的设备调用按核名、输入形状、精度和布局合并，按累计耗时返回前 8 组，包含调用次数。拿到代表性输入后即可分发互不依赖的小实验。多个调用方可能共用同一组输入，累计耗时可能重叠。使用调度标记或多个 rank 时不生成这组设备数据。
+
+同一区间的 `repeated_sequences` 最多给出 4 个在不同周期内重复的短计算调用序列，按同流核名顺序匹配。可用首次出现的起止时间和流号回查源码。`total_ms` 是各次计算时长之和，期间可能穿插拷贝和同步。判断能否省去这些调用，还要检查数据依赖和关键路径。缺少可靠流号时列表为空。
+
+`inventory` 和 `compare` 的 `--request-kind` 可接收客户端 JSONL 路径或直接包含 `requests.jsonl` 的运行目录。`--decode-requests` 可传计时目录或其中的 `profile-requests.json`、`clock-pairs.json` 任一文件。两份计时文件必须在同一目录。所有路径在数据主机上解析，工具不会搜索其他轮次。
+
+需要确认周期、细分调用方或生成可恢复的任务时，再使用后两条命令。`$source_digest` 是基线源码的 `sha256:<64 位小写十六进制>` 指纹。`$receipt` 是控制端小回执，`$report` 是数据主机上的完整 C7。
+
+```bash
+export MINDIE_TASK_TARGET="$data_host"
+mindie profiler inventory --root "$trace" --phases --json
+mindie profiler analyze --root "$trace" --decode-requests "$timings" --source db --skip-db-pmu --hash --group-by kernel --top 80 --output "$report" > "$receipt"
+mindie exp task plan --from-analysis "$receipt" --baseline "$source_digest" --config-key "$key" --top 4 --json
+```
+
+`profiler analyze` 和 `profiler advisor` 都可用 `--skip-db-pmu` 跳过 DB 的 `TASK_PMU_INFO` 读取，保留时间、调用次数和形状。若 PMU 行数超限，只看耗时和形状时可用它重跑同一窗口。检查结果中的 `db_pmu_skipped`。需要计数器的假设，应去掉该选项并选择有代表性的短区间。`--max-rows` 无法提高独立的 PMU 上限。
+
+对单 rank 可在第一条命令加 `--decode-requests "$timings"`。该目录含 `profile-requests.json` 和 `clock-pairs.json` 两个数组。每路记录唯一 `response_id` 和首末有效块的 `first_ns`、`last_ns`（单调时钟）。至少在请求前后各记录一组 `lo_mono_ns`、`realtime_ns`、`hi_mono_ns`。只需时间和匿名编号。`analyze` 自动检查共同出流区间内完整主干与草稿、分段开销和热点总和。`--from-analysis` 核验主机与报告散列，也可用 `--profile "$report"`。单次主干前向不等于调度步。无请求记录时可改用 `--auto-step` 探查原生标记或完整前向，已知区间可用 `--unit ns --window "$begin_ns:$end_ns"`。仅对已隔离的回放用 `--full-range`。`--phase` 只描述场景。
+
+对单个 DB 窗口，用 `profiler correlate --target "$data_host" --root "$trace" --unit ns --window "$begin_ns:$end_ns" --kernel-name "$kernel" --output "$calls"` 检查设备任务与主机调用的匹配情况。核对 `selected_task_count`、`matched_task_count` 和歧义 ID 数。用 `profiler sql --target "$data_host" --db "$db" --query "$query" --output "$rows"` 验证具体模式。远端两项都需要新输出路径，调用栈和查询明细留在数据主机。`row_count` 表示结果行数，`SELECT COUNT(*)` 通常只返回一行。
+
+每次另存报告并重新预览。`hotspot_count` 是 `--top` 限制下报告保留的行数，回执的 `top_kernels` 只预览其中一部分。按需用 `--group-by variant` 深入同一窗口的输入形状。需要全程形状目录时用 `profiler kernels --target "$data_host" --root "$trace" --output-dir "$catalog"`。用 `profiler advisor` 在同一窗口查规则建议。用 `profiler compare --target "$data_host" "$before" "$after" --diff-mode strict --output "$comparison"` 检查两份报告能否比较。远端建议和比较都需指定输出路径。若结果为 `not_comparable`，先处理 `first_reason` 指出的缺口。
+
+`kernels --root` 用于查全程形状。复用采集耗时时，改用 `--manifest "$manifest"`。清单的 `roots` 填数据主机上的绝对路径，`contexts` 的每项用 `prefix` 匹配路径，`context` 填入实测的 `hardware_key`、`environment_key`、`capture_group` 和 `split`。保留留出集的 `heldout` 标记。检查 `cost_variants` 和 `gap_reasons`。这些样本只覆盖采集到的设备执行时间。
+
+可选的 `--config-key` 使用与基线 `exp propose` 一致的非敏感配置标识。它写入派工说明并参与任务和计划标识计算，同一实现仍共享写入范围。主会话另附对应的启动记录供成员核对。只有轨迹时可省略该参数。要让多个会话接力处理这批任务，使用相同参数并指定已有实验显式入队。用返回的 `payload.plan_id` 设置 `$plan`。
+
+```bash
+mindie exp task plan --campaign decode --target "$data_host" --from-analysis "$receipt" --baseline "$source_digest" --config-key "$key" --top 4 --pick 3 --pick 1 --enqueue --json
+mindie exp task next --campaign decode --plan "$plan" --owner worker-1 --max-active 2 --ttl 900 --json
+mindie exp task list --campaign decode --plan "$plan" --json
+```
+
+- `--pick` 按预览中从 1 开始的位置选择任务。示例只派第 3 和第 1 项，依次领取。使用本次入队返回的 `plan_id`。省略 `--pick` 时保留全部。若几项对应同一原因，合并为一个自定义任务。主会话补充要检验的假设、最小样例和停止条件。
+- 对 `--decode-requests --group-by kernel` 的报告，回执中每个热点的 `leading_variant` 给出设备时间最长的输入形状、类型、布局、调用次数和原始 `variant_inputs` 下标，便于立即验证。任务单带回报告位置和设备耗时最高的至多两个变体。每段调用次数除以该段主干区间数才可比较频次。切到不完整调用时省略单次均值。原报告的 `variant_inputs` 保留全部变体的形状、类型、布局、分段次数和时长。成员可直接选小样。
+- 用 `mindie profiler bench run-plan --plan "$plan_file" --campaign-dir "$store" --dry-run` 预检小样。A5 的 FP8 × MXFP4 `grouped_matmul` 在 `mindie-bench-plan/2` 的 `canonical_key` 中分别声明 `dtypes.input=fp8_e4m3`、`dtypes.weight=mxfp4`、`dtypes.output=bf16`、`layouts.input=ND` 和 `layouts.weight=FRACTAL_NZ`。K 需为 64 的倍数。`per_expert_token_counts` 按专家顺序包含零值，合计为 M。比较偏斜时固定非空专家集合和 M。强制均衡可能改变实际参与计算的专家数。计划预检后仍需验证实机布局和数值。
+- `--enqueue` 在一个事务内登记整批。重复导入同一位置的报告、相同基线与依赖会保留已认领或交付的任务。可重复使用 `--depends-on` 指定必要交付。保留原报告和轨迹，核对摘要。摘要只能检查内容一致性。
+- `plan` 按观测毫秒数降序排列。它合并同一语义块、同名 kernel 在该 rank 上入榜的各形状，仅取耗时最大的 rank。被确认为等待假热点的条目不算入核时。另取单个最大内部空档，邻近算子仅提供定位线索。排序不能推算端到端收益。若多条线索指向同一段等待，先合并问题，按目标影响和验证成本另行派工。联合改动只报告组合实测收益，单项归因需要单独对照。
+- `next` 在同一事务内跳过依赖未满足和互斥冲突的任务并认领。只有 `payload.state=claimed` 才新派成员，取 `payload.task` 中的 `task_id` 与 `attempt`。同一 owner 的 `resume` 表示核对既有成员。`capacity` 表示满员，`blocked` 表示没有可领取的剩余项，`reconcile` 需要对账，`complete` 表示交付齐全。保持同一计划的 `--max-active` 一致，过期未对账也占名额。直接 `claim` 和其他计划的总并发由主会话控制。
+- 每次提交和恢复校验后再调 `next` 补位。CLI 只管选择和所有权，成员由宿主原生工具启动。会话丢失时用 `list --compact` 的 `plan_ids` 找回计划，用 `list --plan` 按原序查看。
+
+| 宿主 | 任务调度 |
+| --- | --- |
+| [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | 在获准后明确委派子代理。CLI 并行试验保留父会话并检查每次派发是否返回子线程标识。每个独立点开新线程，只有紧密相关的后续工作才考虑续接原线程。 |
+| [DSH](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/subagent/tool-subagent/README.zh.md) | 按当前配置使用原生委派工具。使用账本时，将子代理标识与任务、尝试编号关联。无界面运行时用有时限的等待和状态查询逐项收尾。父进程正常退出仍可能留有未交付的任务。 |
+| [Antigravity Swarm](https://antigravity.google/docs/swarm/) | 可以从[命令行](https://antigravity.google/docs/cli/headless/)运行 `agy --output-format stream-json --print "/swarm …"`。核对命令展开和成员事件，用看板具名派单。先验证成员能读到脚本和依赖，多目录时使用绝对路径。保存父会话 ID。即使退出成功也要逐件核对交付，超时可用 `--conversation` 回到原看板。等待中的成员可以唤醒，移除可能删除其工作副本。 |
+
+不支持逐项补位时分批执行，无法委派时串行。切换宿主或压缩上下文后，先核对现有成员、文件、作业与租约。已有账本时，在同一控制机指向同一 `MINDIE_EXP_LEDGER`，查 `exp task list` 和 `exp status`。以下示例在已有实验中保存一份补丁，`--attempt` 取自本次 `claim` 的 `payload.attempt`，示例值为 1。
+
+```bash
+mindie exp task add --campaign decode --task pack --scope layout --brief "核对基线 R0 的布局转换并提交补丁" --json
+mindie exp task claim --campaign decode --task pack --owner worker-1 --ttl 900 --json
+mindie exp task submit --campaign decode --task pack --owner worker-1 --attempt 1 --file candidate.patch --json
+mindie exp task list --campaign decode --compact --json
+mindie exp task list --campaign decode --task pack --json
+mindie exp task recover --campaign decode --task pack --output recovered.patch --json
+```
+
+- `--compact` 按 `ready`、`blocked`、`claimed`、`reconcile`、`submitted` 列出任务 ID。先看短清单，再用 `--task` 取单个任务。`ready` 仅代表当时的依赖和互斥条件，派发前须成功领取。若 `truncated=true`，用 `spill.sha256` 校验 `spill.path` 后读取全文，或缩小查询范围。不可依据预览调度。
+- `--scope` 是同一实验内精确匹配的互斥标签。`--depends-on pack` 只等待文件交付。有性能依赖时另查实测结论。交付后先恢复到工作副本外的新文件并核对摘要和内容，再移除成员。
+- 有效期内可用 `renew` 续期。仅在确认旧尝试和关联作业均已停止后，使用相同的 `--owner` 和 `--attempt` 执行 `requeue --confirmed-stopped`。过期不会自动重派，旧尝试的迟到交付不能覆盖新尝试。
+- 真机提交前用 `exp gate` 传入 `--exp-id`、实际设备数 `--slots` 和整轮时长上限 `--duration-seconds`。仅当决策为 `submit` 时申请设备。由工作负载的测量程序生成真实配对数据，`exp record` 可读取证据中的 `trials` 或单独的 `--pr-ab-file`。看板消息和补丁摘要都不能证明性能提升。
 
 ### `mindie sim` 与工作流执行契约（双语导出、零落盘与主机算力防护）
 
@@ -193,6 +346,8 @@ mindie workflow list --json
 mindie workflow resume <campaign_id>
 ```
 
+排查分离部署时，先看 `triage` 的第一条现场证据。显式的 EP 窗口不足断言会保留需求字节数、实配字节数和向上取整的 MiB 下限。核对每个 rank 的 `HCCL_BUFFSIZE_EP`、最大派发批量和剩余显存，再决定是否调整。生成内核帧后紧接的解包异常会提示核对签名和独立缓存。单条解包错误不能证明缓存冲突。
+
 ---
 
 ## 四级工程知识库检索与沉淀指南
@@ -229,6 +384,8 @@ mindie kb distill \
 # 从离线解压语料包同步公共 feeds/（或直接设置 MINDIE_KB_FEEDS_ROOT 免同步只读挂载）
 mindie kb sync --json
 ```
+
+快速提炼会根据标题生成条目 ID。重复提交相同内容不会产生新版本。如果生成的 ID 已被另一份内容占用，命令保留原文并返回 `duplicate_detected`。用 `--update <ref>@<revision>` 明确修订原条目，或用 `--force-new` 保留两份。两种操作互斥，均可先用 `--dry-run` 查看计划。
 
 > **安全发布边界**：执行 `mindie kb publish` 向社区仓库提交知识 PR 前，系统会强制校验 `mindie sharing` 隐私授权（需为 `contribute-kb` 或 `contribute-all` 且命中已授权项目路径），并通过本地脱敏扫描 + `gitleaks >= 8.30.1` 双重防线校验，详见[隐私与安全指南](./privacy-and-security.md)。
 

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.mcp import server as mcp
@@ -30,6 +31,7 @@ from mindie_agent.mcp.api import SurfaceMode
 from mindie_agent.sim.compose import compose_case
 
 pytestmark = pytest.mark.tier1
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
 
 
 def _call(
@@ -114,6 +116,26 @@ def _read_request(descriptor: dict[str, Any], **overrides: Any) -> dict[str, Any
     return _call("read_artifact", **{
         "artifact_id": descriptor["artifact_id"], "expected_sha256": descriptor["sha256"], **overrides,
     })
+
+
+def _read_result(
+    data_home: Path, descriptor: dict[str, Any], *, framing: mcp.FramingMode = "jsonl",
+) -> bytes:
+    restored = bytearray()
+    total = descriptor["bytes_written"]
+    while len(restored) < total:
+        request = _read_request(descriptor, offset=len(restored))
+        piece = _result(_roundtrip(request, data_home, framing=framing))
+        assert piece["artifact_id"] == descriptor["artifact_id"]
+        assert piece["sha256"] == descriptor["sha256"] and piece["total_bytes"] == total
+        assert piece["offset"] == len(restored) and piece["encoding"] == "base64"
+        data = base64.b64decode(piece["data"], validate=True)
+        assert 0 < len(data) == piece["length"] <= 4096
+        restored.extend(data)
+        assert piece["next_offset"] == len(restored) <= total
+        assert piece["eof"] is (len(restored) == total)
+    assert len(restored) == total and hashlib.sha256(restored).hexdigest() == descriptor["sha256"]
+    return bytes(restored)
 
 
 def test_schema_and_cold_native_catalog_call(tmp_path: Path) -> None:
@@ -217,7 +239,7 @@ def test_command_dispatch(
         source.write_text(json.dumps(compose_case(
             "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
         )), encoding="utf-8")
-        params = {**params, "case": str(source)}
+        params = {**params, "case": str(source), "admission_mode": _PROBE}
     reply = _result(_roundtrip(_call(subcommand, **params), tmp_path), is_error=error_code is not None)
     assert reply["subcommand"] == subcommand
     if error_code is not None:
@@ -225,22 +247,24 @@ def test_command_dispatch(
         assert reply["error_code"] == error_code
     else:
         assert reply["exit_code"] == 0
-        if subcommand == "catalog":
-            assert reply["payload"]["name"] == "qwen3-32b"
-            assert reply["payload"]["layers"] == 64
+        assert reply["domain_outcome"] == "ok"
+        if reply.get("truncated"):
+            restored = json.loads(_read_result(tmp_path, reply["artifact"]))
+            assert restored["exit_code"] == 0
+            payload = restored["payload"]
         else:
-            assert reply["domain_outcome"] == "ok"
-            descriptor = reply["artifact"]
-            contents = bytearray()
-            while len(contents) < descriptor["bytes_written"]:
-                part = _result(_roundtrip(_read_request(descriptor, offset=len(contents)), tmp_path))
-                assert part["length"] > 0
-                contents.extend(base64.b64decode(part["data"], validate=True))
-            assert hashlib.sha256(contents).hexdigest() == descriptor["sha256"]
-            structure = json.loads(contents)["payload"]
-            assert structure["schema_version"] == "mindie-model-structure/1"
-            assert structure["execution"]["context"] == 16
-            assert structure["nodes"]
+            payload = reply["payload"]
+        if subcommand == "catalog":
+            assert payload["name"] == "qwen3-32b" and payload["layers"] == 64
+        else:
+            assert reply["truncated"] and reply["artifact"]["role"] == "report_json"
+            assert payload["schema_version"] == "mindie-model-structure/1"
+            assert payload["source"] == {
+                "kind": "case_file", "sha256": hashlib.sha256(Path(params["case"]).read_bytes()).hexdigest(),
+                "admission_mode": _PROBE, "provenance_tier": "UNCERTIFIED_STRUCTURAL_PROBE",
+            }
+            assert payload["execution"]["context"] == 16
+            assert payload["nodes"]
     assert not (tmp_path / "campaigns").exists()
 
 
@@ -256,19 +280,7 @@ def test_bounded_range_reads_and_opaque_spill(
     descriptor = reply["artifact"]
     assert set(descriptor) == {"artifact_id", "role", "sha256", "bytes_written"}
     assert descriptor["artifact_id"].startswith("artifact://")
-    restored = bytearray()
-    offset = 0
-    while True:
-        piece = _result(_roundtrip(_read_request(descriptor, offset=offset), tmp_path, framing=framing))
-        assert piece["encoding"] == "base64"
-        data = base64.b64decode(piece["data"], validate=True)
-        assert len(data) == piece["length"] <= 4096
-        restored.extend(data)
-        offset = piece["next_offset"]
-        if piece["eof"]:
-            break
-    assert hashlib.sha256(restored).hexdigest() == descriptor["sha256"]
-    assert len(restored) == descriptor["bytes_written"]
+    restored = _read_result(tmp_path, descriptor, framing=framing)
     stored, = (tmp_path / "sim" / ".runs").glob("*/result.json")
     assert restored == stored.read_bytes()
     assert any(entry["sku"] == "Ascend950DT_9582" for entry in json.loads(restored)["payload"]["hardware"])
@@ -396,7 +408,7 @@ def test_sim_watchdog_allows_partial_budget_receipt(tmp_path: Path) -> None:
     result = _result(_roundtrip(_call(
         "solve", model="qwen3-32b", hardware="a5", deployment="colocated", num_devices=1,
         layers=1, prompt_tokens=16, output_tokens=4, max_sequences_per_dp=1,
-        tpot_slo_ms=1000, budget_s=budget_s, stdout_only=True,
+        tpot_slo_ms=1000, budget_s=budget_s, admission_mode=_PROBE, stdout_only=True,
     ), tmp_path), is_error=True)
     assert result["exit_code"] == 3 and result["error_code"] == "SIM_BUDGET_EXHAUSTED"
     receipt = result["payload"]["coverage_receipt"]
@@ -408,7 +420,7 @@ def test_sim_watchdog_allows_partial_budget_receipt(tmp_path: Path) -> None:
 def test_sim_admission_from_nonzero_child_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_DISABLE_ACCEL", "1")
     result = _result(_roundtrip(_call(
-        "solve", model="qwen3-32b", hardware="a5", deployment="colocated", num_devices=32,
+        "solve", model="qwen3-32b", hardware="a5", deployment="colocated", num_devices=32, admission_mode=_PROBE,
     ), tmp_path), is_error=True)
     assert result["status"] == result["error_code"] == "local_compute_insufficient"
     assert result["decision"] == "offload_recommended" and result["exit_code"] == 3
@@ -463,7 +475,7 @@ def test_live_stderr_heartbeat_bridge(tmp_path: Path, token: str | int | None, f
     request = _call(
         "export", token=token, model="qwen3-32b", hardware="a5", deployment_mode="colocated",
         prompt_tokens=16, output_tokens=4, tpot_ms=1000, ttft_ms=1000,
-        budget_s=0.35, stdout_only=True,
+        budget_s=0.35, admission_mode=_PROBE, stdout_only=True,
     )
     env = (
         ("MINDIE_DATA_HOME", str(tmp_path)),

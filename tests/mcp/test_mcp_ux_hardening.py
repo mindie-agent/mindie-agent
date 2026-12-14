@@ -96,6 +96,67 @@ def _router(host: str, *, executor: KernelExecutor | None = None) -> MCPRouter:
 
 
 @pytest.mark.tier1
+@pytest.mark.parametrize(
+    "host, tool, arguments",
+    [
+        ("codex", "remote_ls", {}),
+        ("dsh", "remote_ls", {}),
+        ("agy", "remote_list_dir", {}),
+        ("codex", "remote_glob", {"pattern": "*.py"}),
+        ("dsh", "remote_glob", {"pattern": "*.py"}),
+        ("agy", "remote_find_by_name", {"Pattern": "*.py"}),
+        ("codex", "remote_grep", {"pattern": "main"}),
+        ("dsh", "remote_grep", {"pattern": "main"}),
+        ("agy", "remote_grep_search", {"Query": "main"}),
+    ],
+)
+def test_remote_listing_needs_a_known_destination(host, tool, arguments, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("REMOTE_DEV_STATE_DIR", str(tmp_path / "remote-state"))
+    router = _router(host)
+    reply = router.call_tool(tool, arguments)
+    assert reply["isError"] is True
+    error = _result(reply)
+    assert error["error_code"] == "no_default_target"
+    assert error["submission_state"] == "not_sent"
+    assert error["effect_state"] == "not_applied"
+    assert "Never guess" in error["native_escape_hint"]
+    assert len(reply["content"][0]["text"].encode()) <= 450
+    repair = error["input_repair"]
+    assert repair["field"] == "target"
+    assert "local tools" in repair["suggestion"]
+    assert "host:port" in repair["suggestion"]
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize(
+    "host, tool",
+    [("codex", "remote_ls"), ("dsh", "remote_ls"), ("agy", "remote_list_dir")],
+)
+@pytest.mark.parametrize("target", ["unassigned", "reader@192.0.2.90", "reader@" + "node-" * 10 + "01.example"])
+def test_remote_listing_missing_port_repair_is_bounded(
+    host: str, tool: str, target: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REMOTE_DEV_STATE_DIR", str(tmp_path / "remote-state"))
+    monkeypatch.delenv("MINDIE_SSH_CONFIG", raising=False)
+    reply = _router(host).call_tool(tool, {"target": target})
+    assert reply["isError"] is True
+    wire = reply["content"][0]["text"]
+    assert len(wire.encode("utf-8")) <= 450
+    assert target not in wire and ":22" not in wire
+    error = _result(reply)
+    assert error["error_code"] == "target_port_required"
+    assert error["details"]["exit_code"] == 2
+    assert error["submission_state"] == "not_sent"
+    assert error["effect_state"] == "not_applied"
+    assert error["retryable"] is False
+    assert "Never guess" in error["native_escape_hint"]
+    repair = error["input_repair"]
+    assert repair["field"] == "target" and repair["problem"] == "missing_port"
+    assert repair["hint"] == repair["suggestion"]
+    assert "local tools" in repair["suggestion"] and "host:port" in repair["suggestion"]
+
+
+@pytest.mark.tier1
 def test_stdio_ignores_inherited_cli_json() -> None:
     command = (sys.executable, "-B", "-m", "mindie_agent", "mcp", "serve")
     env = (("MINDIE_OUTPUT_FORMAT", "json"), ("MINDIE_DISABLE_UPDATE_CHECK", "1"))
@@ -392,6 +453,39 @@ def test_input_repair() -> None:
         assert exc.value.input_repair.field == "ByteOffset"
 
 
+@pytest.mark.tier1
+@pytest.mark.parametrize("host,tool,path_key", [
+    ("dsh", "remote_edit", "path"),
+    ("codex", "remote_edit", "path"),
+    ("agy", "remote_edit_file", "Path"),
+])
+def test_multi_edit_validates_each_item_before_writing(
+    remote_kernel: InProcessKernelExecutor, tmp_path: Path, host: str, tool: str, path_key: str,
+) -> None:
+    path = tmp_path / "batch.txt"
+    original = "first second second\n"
+    path.write_text(original, encoding="utf-8")
+    router = _router(host, executor=remote_kernel)
+    first = {"old_string": "first", "new_string": "one"}
+    second = {"old_string": "second", "new_string": "two", "replace_all": True}
+
+    for malformed, field in (
+        ({"old_string": "second"}, "new_string"),
+        ({**second, "typo": True}, "typo"),
+        ({**second, "replace_all": "yes"}, "replace_all"),
+    ):
+        rejected = router.call_tool(tool, {path_key: str(path), "edits": [first, malformed]})
+        assert rejected["isError"]
+        error = _result(rejected)
+        assert error["submission_state"] == "not_sent"
+        assert error["input_repair"]["field"] == field
+        assert path.read_text(encoding="utf-8") == original
+
+    applied = router.call_tool(tool, {path_key: str(path), "edits": [first, second]})
+    assert not applied["isError"], applied
+    assert path.read_text(encoding="utf-8") == "one two two\n"
+
+
 @pytest.mark.tier0
 def test_dialect_timeout_and_compact_descriptions() -> None:
     codex = get_adapter("codex")
@@ -407,6 +501,13 @@ def test_dialect_timeout_and_compact_descriptions() -> None:
         tools = build_tool_schemas(session.family, session.dialect, surface="all,workflow", expose_admin=True)
         assert len(json.dumps({"tools": tools}, separators=(",", ":")).encode()) < 6500
         lookup = {tool["name"].lower(): tool for tool in tools}
+        listing = next(tool for name, tool in lookup.items() if name in ("remote_ls", "remote_list_dir"))
+        glob = next(tool for name, tool in lookup.items() if name in ("remote_glob", "remote_find_by_name"))
+        grep = next(tool for name, tool in lookup.items() if name in ("remote_grep", "remote_grep_search"))
+        assert "configured default" in listing["description"] and "local tools" in listing["description"]
+        for discovery in (glob, grep):
+            assert "target/default" in discovery["description"] and "local tools" in discovery["description"]
+        assert "host:port" in listing["inputSchema"]["properties"]["target"]["description"]
         write = next(tool for name, tool in lookup.items() if name in ("remote_write", "remote_write_file"))
         patch = next(tool for name, tool in lookup.items() if name in ("remote_apply_patch", "remote_applypatch"))
         assert "Overwrite by default" in write["description"] and "creates parents" in write["description"]

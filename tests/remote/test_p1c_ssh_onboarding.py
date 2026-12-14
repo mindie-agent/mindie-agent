@@ -384,7 +384,7 @@ def test_rt_live_021_remote_grep_emits_completed_effect_state(
 def test_native_ssh_config_and_json_bom_handling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """OpenSSH owns config validation while JSON registries continue to accept UTF-8 BOM."""
+    """Normalize a BOM without changing the source or hiding native config errors."""
     from mindie_agent.remote.target import _read_json_dict, load_machines_doc, resolve_target
 
     # Case 1: UTF-8 BOM + CRLF on line-1 Host block (Windows PowerShell 5.1 / Notepad)
@@ -397,11 +397,18 @@ def test_native_ssh_config_and_json_bom_handling(
     )
     empty_machines = tmp_path / "empty_machines.json"
     monkeypatch.setenv("MINDIE_SSH_CONFIG", str(cfg))
+    original = cfg.read_bytes()
+    with_bom = resolve_target("a5box", machines_path=empty_machines)
+    assert (with_bom.host, with_bom.user, with_bom.port) == ("192.0.2.44", "root", 33491)
+    assert cfg.read_bytes() == original
+
+    # The transport already strips a leading BOM. Keep malformed options invalid.
+    cfg.write_bytes(original.replace(b"Port 33491", b"Port invalid"))
     with pytest.raises(RemoteError, match="OpenSSH could not resolve") as invalid:
         resolve_target("a5box", machines_path=empty_machines)
     assert invalid.value.code == "ssh_config_invalid"
 
-    cfg.write_bytes(cfg.read_bytes().removeprefix(b"\xef\xbb\xbf"))
+    cfg.write_bytes(original.removeprefix(b"\xef\xbb\xbf"))
     resolved = resolve_target("a5box", machines_path=empty_machines)
     assert resolved.host == "192.0.2.44"
     assert resolved.user == "root"

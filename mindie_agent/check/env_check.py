@@ -11,7 +11,7 @@
 """Zero-NPU Ascend runtime environment preflight validator (`check env`).
 
 [Role] Enforce the 4 high-signal `vllm-ascend` environment conflict rules, optional
-read-only `/proc/<pid>/environ` capture, read-only `/dev/shm/hccl*` inspection, and
+read-only `/proc/<pid>/{environ,maps}` inspection, read-only `/dev/shm/hccl*` inspection, and
 single-round remote in-place execution.
 [Invariants]
 - Strictly zero `torch` / `torch_npu` imports and zero NPU device context creation.
@@ -19,7 +19,7 @@ single-round remote in-place execution.
 - Framework registry `ENV_VALIDATORS` contains only verified `vllm-ascend` in v0.2.0
   (zero dead uncalled validators per NG-17).
 - Always precedes `except OSError:` with `except TimeoutError: raise`.
-[Timeouts & Locks] Pure memory evaluation <1 ms; `/proc/<pid>/environ` capped at 256 KiB.
+[Timeouts & Locks] Pure memory evaluation <1 ms; environ capped at 256 KiB, maps at 4 MiB.
 [Side-Effect Policy] Strictly read-only.
 """
 
@@ -38,7 +38,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypeGuard
 
 from mindie_agent.check.api import (
     CommCheckReport,
@@ -201,6 +201,7 @@ def _check_rule2_custom_ops_lib_path(
     env: Mapping[str, str],
     *,
     enable_custom_ops: bool,
+    mapped_op_api_dirs: tuple[str, ...],
     issues: list[PreflightIssue],
     recommended: dict[str, str],
 ) -> None:
@@ -238,6 +239,9 @@ def _check_rule2_custom_ops_lib_path(
         for part in _norm(env.get("LD_LIBRARY_PATH")).split(":")
         if part.strip()
     }
+    # A process may have loaded the vendor API by absolute path, outside the
+    # dynamic linker's search path. Only credit that exact vendor for this PID.
+    ld_parts.update(mapped_op_api_dirs)
     vendor_dirs = [part.rstrip("/") for part in opp_raw.split(":") if part.strip()]
     missing_lib_dirs = [
         f"{vendor}/op_api/lib"
@@ -270,7 +274,10 @@ def _check_rule3_multinode_socket(
     issues: list[PreflightIssue],
     recommended: dict[str, str],
 ) -> None:
-    loopback_keys = [k for k in _LOOPBACK_CHECK_KEYS if is_loopback_value(_norm(env.get(k)))]
+    loopback_keys = [
+        k for k in _LOOPBACK_CHECK_KEYS
+        if (multi_node or k != "VLLM_HOST_IP") and is_loopback_value(_norm(env.get(k)))
+    ]
     if loopback_keys:
         details = ", ".join(f"{k}={env.get(k)}" for k in loopback_keys)
         issues.append(
@@ -425,6 +432,7 @@ def validate_vllm_ascend_runtime_env(
     multi_node: bool = False,
     enable_sleep_mode: bool = False,
     dynamic_shape_or_moe: bool = False,
+    mapped_op_api_dirs: tuple[str, ...] = (),
 ) -> tuple[tuple[PreflightIssue, ...], tuple[tuple[str, str], ...]]:
     """Evaluate all 4 `vllm-ascend` environment conflict rules purely in memory."""
     issues: list[PreflightIssue] = []
@@ -434,7 +442,8 @@ def validate_vllm_ascend_runtime_env(
         env, enforce_eager=enforce_eager, issues=issues, recommended=recommended
     )
     _check_rule2_custom_ops_lib_path(
-        env, enable_custom_ops=enable_custom_ops, issues=issues, recommended=recommended
+        env, enable_custom_ops=enable_custom_ops, mapped_op_api_dirs=mapped_op_api_dirs,
+        issues=issues, recommended=recommended,
     )
     _check_rule3_multinode_socket(
         env, multi_node=multi_node, issues=issues, recommended=recommended
@@ -514,6 +523,17 @@ def _parse_host_env_probe(raw: Any) -> HostEnvProbe | None:
         ulimit_nofile_soft=raw["ulimit_nofile_soft"],
         ulimit_memlock_kb=raw["ulimit_memlock_kb"],
     )
+
+
+def _runtime_device_ids(probe: HostEnvProbe) -> tuple[int, ...]:
+    # ASCEND_RT_VISIBLE_DEVICES selects logical IDs before the process mask.
+    # A container enumerates its mounted devices from zero. The node names
+    # retain physical IDs and do not establish logical-to-physical ordering.
+    physical = {
+        index for path in probe.davinci_devices
+        if (index := match_davinci_device(path)) is not None
+    }
+    return tuple(range(len(physical))) if probe.is_container else tuple(sorted(physical))
 
 
 def _check_host_probe_rules(
@@ -596,10 +616,7 @@ def _check_host_probe_rules(
         )
 
     if probe.visible_devices_env:
-        avail_indices = {
-            phy_id for dev in probe.davinci_devices
-            if (phy_id := match_davinci_device(dev)) is not None
-        }
+        avail_indices = _runtime_device_ids(probe)
         try:
             indices = parse_visible_devices(probe.visible_devices_env)
         except ValueError as exc:
@@ -609,7 +626,7 @@ def _check_host_probe_rules(
                 env_keys=("ASCEND_RT_VISIBLE_DEVICES",),
             ))
             return
-        bad_indices = [str(phy_id) for phy_id in indices if phy_id not in avail_indices]
+        bad_indices = [str(index) for index in indices if index not in avail_indices]
         if bad_indices:
             issues.append(
                 PreflightIssue(
@@ -617,11 +634,11 @@ def _check_host_probe_rules(
                     severity="error",
                     detail=(
                         f"ASCEND_RT_VISIBLE_DEVICES={probe.visible_devices_env!r} references "
-                        f"unmounted device index(es): {', '.join(bad_indices)}."
+                        f"unavailable logical device ID(s): {', '.join(bad_indices)}."
                     ),
                     remediation=(
-                        "Align ASCEND_RT_VISIBLE_DEVICES with mounted /dev/davinci* indices "
-                        f"({sorted(avail_indices)})."
+                        "Align ASCEND_RT_VISIBLE_DEVICES with the runtime's logical device IDs "
+                        f"({list(avail_indices)})."
                     ),
                     env_keys=("ASCEND_RT_VISIBLE_DEVICES",),
                 )
@@ -649,6 +666,27 @@ def _read_host_text(path, limit):
         return None
 
 
+def _mapped_op_api_dirs(pid: int, opp: str, proc_root: str = "/proc") -> "list[str]":  # noqa: UP037 - Python 3.8 payload
+    """Report only executable custom API mappings under declared vendor paths."""
+    candidates = {
+        vendor.rstrip("/") + "/op_api/lib/libcust_opapi.so"
+        for vendor in opp.split(":") if vendor.startswith("/")
+    }
+    if not candidates:
+        return []
+    maps = _read_host_text(os.path.join(proc_root, str(pid), "maps"), 4 * 1024 * 1024)
+    if not maps:
+        return []
+    # Exclude any partial final record at the read limit and deleted mappings.
+    found = set()
+    executable = re.compile(r"[0-9a-f]+-[0-9a-f]+ r-x[ps] [0-9a-f]+ [0-9a-f]+:[0-9a-f]+ [1-9][0-9]* +(.+)")
+    for line in maps.rpartition("\n")[0].split("\n"):
+        match = executable.fullmatch(line)
+        if match and match[1] in candidates:
+            found.add(match[1].rsplit("/", 1)[0])
+    return sorted(found)
+
+
 def _version_lines(path):
     text = _read_host_text(path, 4096)
     return "\n".join(
@@ -658,16 +696,16 @@ def _version_lines(path):
 
 
 def _resource_limits():
-    limits = {"rlim_infinity": None, "ulimit_nofile_soft": None, "ulimit_memlock_bytes": None}
     if os.name != "posix":
-        return limits
+        return {"rlim_infinity": None, "ulimit_nofile_soft": None, "ulimit_memlock_bytes": None}
 
     import resource
 
-    limits["rlim_infinity"] = resource.RLIM_INFINITY
-    limits["ulimit_nofile_soft"] = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-    limits["ulimit_memlock_bytes"] = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
-    return limits
+    return {
+        "rlim_infinity": resource.RLIM_INFINITY,
+        "ulimit_nofile_soft": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+        "ulimit_memlock_bytes": resource.getrlimit(resource.RLIMIT_MEMLOCK)[0],
+    }
 
 
 def _host_observations(env, shm_dir):
@@ -804,6 +842,10 @@ def run(args):
         'schema': 'mindie-remote-env-probe/2',
         'env': env,
         'env_truncated': truncated,
+        'mapped_op_api_dirs': (
+            _mapped_op_api_dirs(pid, env.get('ASCEND_CUSTOM_OPP_PATH', ''))
+            if pid is not None and args.get('observe_custom_ops') else []
+        ),
         'host_probe': _host_observations(env, shm_dir if args.get('observe_shm_capacity', True) else None),
         'network_inventory': _network_inventory() if args.get('check_network') else None,
         'shm_rows': rows,
@@ -827,7 +869,10 @@ def build_remote_env_script() -> str:
         f"DENY_KEY_PATTERN = {SECRET_ENV_KEY_RE.pattern!r}\n"
         f"DENY_FLAGS = {int(SECRET_ENV_KEY_RE.flags)}\n"
     )
-    host_functions = (_read_host_text, _version_lines, _resource_limits, _host_observations, _network_inventory)
+    host_functions = (
+        _read_host_text, _mapped_op_api_dirs, _version_lines,
+        _resource_limits, _host_observations, _network_inventory,
+    )
     source = "\n".join(inspect.getsource(fn) for fn in host_functions)
     return "import json, os, re, sys, time\n" + filter_constants + source + _REMOTE_ENV_COLLECTION_SOURCE
 
@@ -853,11 +898,14 @@ def _normalize_remote_host_observations(raw: object, env: Mapping[str, str]) -> 
         return None
     device_paths = raw.get("davinci_devices")
     capacity = raw.get("shm_statvfs")
-    valid_capacity = (
+    total_mb = free_mb = None
+    if (
         isinstance(capacity, list) and len(capacity) == 3
         and all(type(value) is int and value >= 0 for value in capacity)
         and capacity[0] > 0 and capacity[2] <= capacity[1]
-    )
+    ):
+        total_mb = capacity[0] * capacity[1] // (1024 * 1024)
+        free_mb = capacity[0] * capacity[2] // (1024 * 1024)
     infinity, nofile, memlock = (
         raw.get(key) for key in ("rlim_infinity", "ulimit_nofile_soft", "ulimit_memlock_bytes")
     )
@@ -874,21 +922,22 @@ def _normalize_remote_host_observations(raw: object, env: Mapping[str, str]) -> 
         "davinci_devices": device_paths if isinstance(device_paths, list) else [],
         "davinci_status": "ok" if isinstance(device_paths, list) else "failed",
         "visible_devices_env": env.get("ASCEND_RT_VISIBLE_DEVICES"),
-        "shm_capacity_status": "ok" if valid_capacity else "failed",
-        "shm_total_mb": capacity[0] * capacity[1] // (1024 * 1024) if valid_capacity else None,
-        "shm_free_mb": capacity[0] * capacity[2] // (1024 * 1024) if valid_capacity else None,
+        "shm_capacity_status": "ok" if total_mb is not None else "failed",
+        "shm_total_mb": total_mb,
+        "shm_free_mb": free_mb,
         "ulimit_nofile_soft": (-1 if nofile == infinity else nofile) if type(nofile) is int else None,
         "ulimit_memlock_kb": (-1 if memlock == infinity else memlock // 1024) if type(memlock) is int else None,
     }
 
 
+def _valid_timestamp(value: object) -> TypeGuard[int | float]:
+    return (type(value) is int or type(value) is float) and -(1 << 63) < value < (1 << 63)
+
+
 def _normalize_remote_shm_rows(
     raw: object, observed_at: object, *, shm_dir: str, stale_after_sec: int, max_entries: int,
 ) -> list[dict[str, Any]] | None:
-    if (
-        not isinstance(raw, list) or len(raw) > max_entries
-        or type(observed_at) not in (int, float) or not -(1 << 63) < observed_at < (1 << 63)
-    ):
+    if not isinstance(raw, list) or len(raw) > max_entries or not _valid_timestamp(observed_at):
         return None
     entries = []
     for row in raw:
@@ -898,7 +947,7 @@ def _normalize_remote_shm_rows(
         if (
             not isinstance(name, str) or not name.lower().startswith("hccl") or "/" in name or "\x00" in name
             or type(size) is not int or size < 0
-            or type(mtime) not in (int, float) or not -(1 << 63) < mtime < (1 << 63)
+            or not _valid_timestamp(mtime)
         ):
             return None
         age = max(0, int(observed_at - mtime))
@@ -926,14 +975,14 @@ def _resolve_default_remote_runner() -> RemoteEnvRunner | None:
 def _remote_observations(target: str, runner: RemoteEnvRunner, payload: dict[str, Any]) -> Mapping[str, Any]:
     data = runner(target, build_remote_env_script(), payload)
     if data.get("_payload_schema") == "mindie-remote-payload/1":
-        data = data.get("data") if data.get("_payload_ok") is True else None
+        body = data.get("data")
+        if data.get("_payload_ok") is not True or not isinstance(body, Mapping):
+            return {}
+        data = body
     pid = payload["pid"]
-    if (
-        isinstance(data, Mapping) and data.get("schema") == "mindie-remote-env-probe/2"
-        and pid is not None and data.get("pid_unavailable") == pid
-    ):
+    if data.get("schema") == "mindie-remote-env-probe/2" and pid is not None and data.get("pid_unavailable") == pid:
         raise _pid_unavailable(pid)
-    return data if isinstance(data, Mapping) else {}
+    return data
 
 
 def check_env(
@@ -967,6 +1016,7 @@ def check_env(
     executed_remotely = False
     collected_env: Mapping[str, str]
     env_truncated = False
+    mapped_op_api_dirs: tuple[str, ...] = ()
     stale_entries: tuple[StaleShmEntry, ...] = ()
     shm_scanned = 0
     shm_truncated = False
@@ -1007,6 +1057,7 @@ def check_env(
 
         payload = {
             "pid": pid,
+            "observe_custom_ops": pid is not None,
             "check_shm": True,
             "shm_dir": str(shm_dir),
             "stale_after_sec": stale_after_sec,
@@ -1020,6 +1071,8 @@ def check_env(
         ):
             remote_data = {}
         raw_observations = remote_data.get("schema") == "mindie-remote-env-probe/2"
+        if pid is not None and raw_observations:
+            mapped_op_api_dirs = _reported_names(remote_data.get("mapped_op_api_dirs")) or ()
         raw_env = remote_data.get("env")
         if (
             not isinstance(raw_env, Mapping)
@@ -1040,7 +1093,7 @@ def check_env(
         if raw_observations:
             raw_probe = _normalize_remote_host_observations(raw_probe, collected_env)
         host_probe = _parse_host_env_probe(raw_probe)
-        if host_probe is None:
+        if host_probe is None or not isinstance(raw_probe, Mapping):
             extra_issues.append(PreflightIssue(
                 code="remote_host_probe_unavailable", severity="error",
                 detail="Remote helper did not return a valid host probe.",
@@ -1114,6 +1167,9 @@ def check_env(
     else:
         if pid is not None:
             collected_env, env_truncated = read_proc_environ(pid, proc_root=proc_root)
+            mapped_op_api_dirs = tuple(_mapped_op_api_dirs(
+                pid, collected_env.get("ASCEND_CUSTOM_OPP_PATH", ""), str(proc_root),
+            ))
         elif env is not None:
             collected_env = env
         else:
@@ -1146,6 +1202,7 @@ def check_env(
         collected_env,
         enforce_eager=enforce_eager,
         enable_custom_ops=enable_custom_ops,
+        mapped_op_api_dirs=mapped_op_api_dirs,
         multi_node=multi_node,
         enable_sleep_mode=enable_sleep_mode,
         dynamic_shape_or_moe=dynamic_shape_or_moe,
@@ -1203,7 +1260,7 @@ def check_env(
     conflicts = tuple(item for item in all_issues if item.severity == "error")
     warnings = tuple(item for item in all_issues if item.severity == "warning")
     valid = len(conflicts) == 0
-    status = "invalid" if conflicts else ("warning" if warnings else "ok")
+    status: Literal["ok", "warning", "invalid"] = "invalid" if conflicts else ("warning" if warnings else "ok")
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     return EnvCheckReport(
@@ -1345,18 +1402,18 @@ def _device_observation(host: HostEnvProbe | None, local_rank: int | None) -> Co
     if host is None:
         return CommObservation("devices", "unavailable", ("Ascend device inventory is unavailable.",))
     devices = host.davinci_devices
-    indices = tuple(phy_id for device in devices if (phy_id := match_davinci_device(device)) is not None)
+    indices = _runtime_device_ids(host)
     visible = indices
     visibility = host.visible_devices_env
     try:
         if visibility is not None:
             visible = parse_visible_devices(visibility) if visibility.strip() else ()
         if not set(visible).issubset(indices):
-            raise ValueError("ASCEND_RT_VISIBLE_DEVICES refers to devices absent from /dev.")
+            raise ValueError("ASCEND_RT_VISIBLE_DEVICES refers to unavailable logical device IDs.")
         if devices and local_rank is not None and local_rank >= len(visible):
             raise ValueError("LOCAL_RANK exceeds the visible device count.")
     except ValueError as exc:
-        issue = _comm_conflict("invalid_device_mapping", str(exc), "Align LOCAL_RANK and ASCEND_RT_VISIBLE_DEVICES with mounted Ascend devices.")
+        issue = _comm_conflict("invalid_device_mapping", str(exc), "Align LOCAL_RANK and ASCEND_RT_VISIBLE_DEVICES with the runtime's logical device IDs.")
         return CommObservation("devices", "checked", (str(exc),), issue)
     if not devices:
         return CommObservation("devices", "unavailable", ("No Ascend device nodes were observed.",))
@@ -1432,21 +1489,26 @@ def check_comm(
             "pid": pid, "check_shm": check_shm, "shm_dir": str(shm_dir),
             "check_network": True, "observe_shm_capacity": check_shm,
         })
-        env = raw.get("env")
+        raw_env = raw.get("env")
         network = raw.get("network_inventory")
-        truncated = raw.get("env_truncated")
+        raw_truncated = raw.get("env_truncated")
+        raw_status = raw.get("shm_enumeration_status")
+        raw_scanned = raw.get("shm_entries_scanned")
+        expected_statuses = ("ok", "incomplete", "failed") if check_shm else ("not_requested",)
         if (
             raw.get("schema") != "mindie-remote-env-probe/2"
-            or not isinstance(env, dict) or any(type(k) is not str or type(v) is not str for k, v in env.items())
-            or not isinstance(network, dict) or type(truncated) is not bool
+            or not isinstance(raw_env, dict) or any(type(k) is not str or type(v) is not str for k, v in raw_env.items())
+            or not isinstance(network, dict) or type(raw_truncated) is not bool
+            or type(raw_status) is not str or raw_status not in expected_statuses
+            or type(raw_scanned) is not int or not 0 <= raw_scanned <= (DEFAULT_MAX_SHM_ENTRIES if check_shm else 0)
         ):
             raise PreconditionError(
                 "COMM_EVIDENCE_UNAVAILABLE", "The remote helper did not return valid communication evidence.",
                 "Verify access to the target and rerun check comm.",
             )
+        env, truncated = raw_env, raw_truncated
         raw_host = raw.get("host_probe")
-        scan_status = raw.get("shm_enumeration_status")
-        scanned = raw.get("shm_entries_scanned")
+        scan_status, scanned = raw_status, raw_scanned
     host = _parse_host_env_probe(_normalize_remote_host_observations(raw_host, env))
     if isinstance(raw_host, Mapping) and raw_host.get("davinci_devices") is None:
         device_host = None
@@ -1482,7 +1544,7 @@ def check_comm(
         _device_observation(device_host, local_rank), topology,
         CommObservation("connectivity", "skipped", ("Read-only preflight performs no peer connections or collectives.",)),
     )
-    status = (
+    status: Literal["ready", "incomplete", "invalid"] = (
         "invalid" if any(item.issue is not None for item in observations)
         else "incomplete" if any(item.status == "unavailable" for item in observations)
         else "ready"

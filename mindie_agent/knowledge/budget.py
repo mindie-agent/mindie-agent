@@ -17,8 +17,9 @@ whole closures. Usage accounts for the final envelope and its own counters.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import fields, replace
+from operator import attrgetter
 from typing import Any
 
 from mindie_agent.core.cli_kit import to_json_compatible
@@ -82,14 +83,18 @@ def assemble_query_response(
     matched = len(matched_set)
     admitted_refs = set(matched_set.intersection(known_ref_hits))
     admitted = len(admitted_refs)
+    # Stripped workflows are diagnostics. Reserve a bounded notice, never the
+    # potentially corpus-sized list of IDs, before admitting the leading hit.
+    diagnostics = (
+        (f"stripped_l3_ids_truncated(total={len(stripped_l3_ids)})",) if stripped_l3_ids else ()
+    )
     shell = KbQueryResponse(
         intent=intent,
         mode=mode,
         navigation_only=navigation_only,
         known_ref_hits=tuple(known_ref_hits),
-        stripped_l3_ids=tuple(stripped_l3_ids),
         matched_count=matched,
-        warnings=warnings,
+        warnings=warnings + diagnostics,
         remediation=remediation,
         usage=UsageStats(0, snapshot_digest),
     )
@@ -172,7 +177,17 @@ def assemble_query_response(
             pack_body(first_ref, body_targets[first_ref])
 
     budget_met = not matched or (first_ref in admitted_refs if first_ref is not None else admitted > 0)
+    kept_stripped: list[str] = []
     if budget_met:
+        # A diagnostic prefix uses at most a tenth of the output byte budget.
+        # Apply the same byte accounting as cards, including JSON punctuation.
+        stripped_bytes = 2
+        for unit_id in stripped_l3_ids:
+            delta = _json_bytes(unit_id) + int(bool(kept_stripped))
+            if (stripped_bytes + delta) * 10 > token_budget * 4 or not admit(delta):
+                break
+            kept_stripped.append(unit_id)
+            stripped_bytes += delta
         for ref, closure in body_targets.items():
             if ref not in admitted_refs or ref not in body_refs:
                 pack_body(ref, closure)
@@ -205,6 +220,8 @@ def assemble_query_response(
         navigation_only=navigation_only and not body_refs,
         cards=tuple(kept_cards),
         foundation_cards=tuple(kept_foundations),
+        stripped_l3_ids=tuple(kept_stripped),
+        warnings=warnings if len(kept_stripped) == len(stripped_l3_ids) else shell.warnings,
         reference_cards=tuple(kept_references),
         units=tuple(unit for unit in units if unit.ref in body_refs),
         conditional_avoid=tuple(kept_avoid),
@@ -220,8 +237,31 @@ def assemble_query_response(
     return replace(final, usage=UsageStats(actual_tokens, snapshot_digest))
 
 
+# The encoder already handles strings, numbers and tuples in C. Cache only
+# the schema accessors, never query contents or snapshot-dependent sizes.
+_NAVIGATION_FIELDS: dict[type[object], tuple[tuple[str, Callable[[object], object]], ...]] = {
+    cls: tuple((field.name, attrgetter(field.name)) for field in fields(cls))
+    for cls in (KbQueryResponse, NavigationCard, UsageStats)
+}
+
+
+def _budget_record(value: object) -> object:
+    accessors = _NAVIGATION_FIELDS.get(type(value))
+    if accessors is None:
+        return to_json_compatible(value)
+    record = {name: read(value) for name, read in accessors}
+    if isinstance(value, NavigationCard):
+        # Conditions may contain frozen mappings and non-primitive values.
+        mismatches = value.mismatched_conditions
+        record["mismatched_conditions"] = to_json_compatible(mismatches) if mismatches else {}
+    return record
+
+
+_BUDGET_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), default=_budget_record)
+
+
 def _json_bytes(value: Any) -> int:
-    return len(json.dumps(to_json_compatible(value), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return len(_BUDGET_ENCODER.encode(value).encode("utf-8"))
 
 
 def unit_view_bytes(unit: UnitBodyView) -> int:

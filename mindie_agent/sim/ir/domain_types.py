@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
 from math import isfinite
-from re import fullmatch
+from re import compile as compile_regex
 from types import MappingProxyType
 from typing import Generic, Self, TypeAlias, TypeVar
 
@@ -26,6 +26,7 @@ from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from .bindings import AxisName as AxisName
 from .bindings import BufferName as BufferName
 from .bindings import (
+    CanonicalBytesEncoder,
     CanonicalValueEncoder,
     DTypeCode,
     ModelingError,
@@ -91,12 +92,15 @@ def _table_order_key(key: Enum | int | ValidatedDomainId) -> _TableOrderKey:
     raise ValueError(f"invalid_canonical_table_key:{key!r}")
 
 
+_PARAM_SELECTOR_PATTERN = compile_regex(r"[A-Za-z0-9_.:/@+*\-]+")
+
+
 @dataclass(frozen=True, slots=True)
 class ParameterSelectorId(ValidatedDomainId):
     """Parameter identity with wildcard layer coordinates."""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.value, str) or fullmatch(r"[A-Za-z0-9_.:/@+*\-]+", self.value) is None:
+        if not isinstance(self.value, str) or _PARAM_SELECTOR_PATTERN.fullmatch(self.value) is None:
             raise ModelingError(f"invalid_parameter_selector_id:{self.value!r}")
 
 
@@ -160,6 +164,9 @@ class CannSymbolEntry:
     abi_ids: tuple[KernelId, ...] = ()
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {"symbol": encode(self.symbol), "abi_ids": encode(self.abi_ids)}
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.symbol), wire(self.abi_ids))
 
 
 @dataclass(frozen=True, slots=True)

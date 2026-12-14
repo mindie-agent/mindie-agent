@@ -26,7 +26,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     SparseIndexerKernelSpec,
     VectorNormKernelSpec,
 )
-from mindie_agent.sim.ir.logical_graph import ParallelTopology
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, ParallelTopology, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
     OpPortContract,
@@ -44,14 +44,15 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpMoeContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog
-from mindie_agent.sim.prediction.tensors import TensorLowering
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog_logical
+from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.public import api
 from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -68,7 +69,7 @@ def _compile_and_eval(
 
 def test_swiglu_private_l2_and_multi_output_l2_ledger_parity() -> None:
     """SwiGLU retains private L2 writeback and multi-output consumers keep live L2 transfers."""
-    _, receipt = _compile_and_eval(
+    kernels, receipt = _compile_and_eval(
         "qwen3-32b",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 1, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
@@ -82,16 +83,25 @@ def test_swiglu_private_l2_and_multi_output_l2_ledger_parity() -> None:
     attention = next(k for k in receipt.kernels if k.family == "attention")
     assert attention.aclnn_symbol == "aclnnFusedInferAttentionScore"
     assert attention.l2_hit_bytes > 0
-    # Wave 5D1 tracks exact port residency, reducing the step's HBM read and write cut.
-    assert abs(receipt.summary.l_star_step_us - 605.77648128) < 1e-4
+    # The next quantizer must consume this exact private SwiGLU allocation.
+    producer = next(op for op in kernels if op.occurrence_key == swiglu.occurrence_key)
+    consumer = next(op for op in kernels if op.occurrence_key[-1] == "s0.l0.down.quantize")
+    assert consumer.input_ports[0].producer_op_id == producer.occurrence_key[-1]
+    quantize = next(k for k in receipt.kernels if k.occurrence_key == consumer.occurrence_key)
+    assert quantize.hbm_read_bytes == 0
+    assert quantize.l2_hit_bytes == producer.output_ports[0].physical_bytes == consumer.input_ports[0].physical_bytes
+    assert swiglu.l2_hit_bytes == producer.input_ports[0].physical_bytes
 
 
 def test_rotary_preserves_multi_head_count_and_coefficient_dtype() -> None:
     """ROTARY_MUL_ABI coefficient binding must not overwrite num_heads with 1."""
     kernels, _ = _compile_and_eval(
-        "deepseek-v3.2",
-        "Ascend910B4",
-        {"quant": "w8a8", "tp": 4, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
+        "deepseek-v3",
+        "Ascend910_9362",
+        {
+            "quant": "w8a8", "tp": 1, "layers": 2,
+            "exclude_optimizations": ("mla_prolog_fusion",),
+        },
         StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     rotaries = [
@@ -118,20 +128,17 @@ def test_causal_conv_logical_attributes_fallback_from_recurrent_kernel() -> None
         state_history_slots=3,
         state_rows=8,
     )
-    op = OpSpec(
+    conv_tensor = TensorSpec("x", (8, 4096), DTypeCode.BF16, 8 * 4096 * 2)
+    node = LogicalOpNode(
         op_id="s0.l0.short_conv",
-        deps=(),
-        recipe="ascend_causal_conv1d_update",
-        family="short_convolution",
-        semantic_shape=(8, 4096),
-        local_shape=(8, 4096),
-        padded_shape=(8, 4096),
-        launch_shape=(8, 4096),
-        dtype="bf16",
-        phase="decode",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="short_convolution",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(conv_tensor,),
+        logical_outputs=(conv_tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="short_convolution",
         execution=OpExecutionContract(
             kernels=Slot.of(KernelExecutionDeclarations(
                 recurrent=Slot.of(RecurrentKernelSpec(
@@ -145,7 +152,7 @@ def test_causal_conv_logical_attributes_fallback_from_recurrent_kernel() -> None
         ),
     )
     attrs = _logical_attributes(
-        op,
+        node,
         CacheDtypeBinding(
             main_kv_dtype=DTypeCode.BF16,
             prefill_kv_handoff_dtype=EMPTY_SLOT,
@@ -191,23 +198,20 @@ def test_gdn_causal_conv_and_fla_cast_and_delta_gates_parity() -> None:
 
 def test_kv_cache_epilog_sets_direct_cache_write_and_mxfp8_cache_key_symbol() -> None:
     """kv_cache_epilog preserves direct_cache_write and GQA cache_key never flips to aclnnKvCompressEpilog."""
-    base = OpSpec(
+    kv_tensor = TensorSpec("x", (4, 512), DTypeCode.BF16, 4 * 512 * 2)
+    base = LogicalOpNode(
         op_id="s0.l0.kv_store",
-        deps=(),
-        recipe="kv_store",
-        family="cache_store",
-        semantic_shape=(4, 512),
-        local_shape=(4, 512),
-        padded_shape=(4, 512),
-        launch_shape=(4, 512),
-        dtype="bf16",
-        phase="decode",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="cache_store",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(kv_tensor,),
+        logical_outputs=(kv_tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="cache_store",
     )
     fmt = CacheFormat(dtype="int8", group_size=128, scale_dtype="fp16")
-    epilog = kv_cache_epilog(base, fmt, "mla_latent", native=True)
+    epilog = kv_cache_epilog_logical(base, fmt, "mla_latent", native=True)
     assert epilog.execution.attention.direct_cache_write == Slot.of(True)
 
     kernels, _ = _compile_and_eval(
@@ -223,48 +227,49 @@ def test_kv_cache_epilog_sets_direct_cache_write_and_mxfp8_cache_key_symbol() ->
 
 
 def test_materialization_reason_preserves_fla_bsn_to_bns() -> None:
-    """TensorLowering.contiguous retains fla_BSN_to_BNS instead of squashing to layout_conversion."""
-
-    class _StubBuilder:
-        prefix = "s0.l0"
-        ops: list[OpSpec]
-        common: dict[str, object]
-
-        def __init__(self) -> None:
-            self.ops = []
-            self.common = {"phase": "prefill", "stage": 0, "layer": 0, "requests": ()}
-
-        def add(self, op: OpSpec) -> str:
-            self.ops.append(op)
-            return op.op_id
-
-    builder = _StubBuilder()
-    lowering = TensorLowering(builder)
+    """LogicalTensorLowering._emit_materialization retains fla_BSN_to_BNS instead of squashing to layout_conversion."""
+    nodes: list[LogicalOpNode] = []
+    lowering = LogicalTensorLowering(
+        nodes,
+        prefix="s0.l0",
+        common={"phase": "prefill", "stage": 0, "layer": 0, "requests": ()},
+        activation_dtype="fp32",
+    )
     tensor = lowering.result("s0.l0.delta_gates", (1, 16, 48), dtype="fp32")
-    lowering.contiguous(tensor.permute((0, 2, 1)), "g_head_first", reason="fla_BSN_to_BNS")
-    assert len(builder.ops) == 1
-    assert builder.ops[0].ports.materialization_reason == Slot.of("fla_BSN_to_BNS")
+    permuted = tensor.permute((0, 2, 1))
+    op_id = lowering._emit_materialization(
+        "g_head_first",
+        (permuted,),
+        (1, 48, 16),
+        read=0.0,
+        write=0.0,
+        vector=0.0,
+        dtype=DTypeCode.FP32,
+        reason="fla_BSN_to_BNS",
+        target_layout=TensorLayout.contiguous((1, 48, 16)),
+    )
+    node = nodes[-1]
+    assert op_id == "s0.l0.g_head_first"
+    assert node.ports.materialization_reason == Slot.of("fla_BSN_to_BNS")
 
 
 def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> None:
     """Indexed MLA computes (q, q + ceil(history / dcp)) for single and batched requests."""
-    single_op = OpSpec(
+    single_tensor = TensorSpec("x", (1, 345, 128, 576, 512), DTypeCode.BF16, 2)
+    single_node = LogicalOpNode(
         op_id="s0.l0.latent_attention0",
-        deps=(),
-        recipe="latent_attention0",
-        family="attention",
-        semantic_shape=(1, 1375, 128, 576, 512),
-        local_shape=(1, 345, 128, 576, 512),
-        padded_shape=(1, 345, 128, 576, 512),
-        launch_shape=(1, 345, 128, 576, 512),
-        dtype="bf16",
-        phase="decode",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="attention",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(single_tensor,),
+        logical_outputs=(single_tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="attention",
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 sequences=(SequenceLengthPair(1, 1375),),
+                sequences_include_query=Slot.of(True),
                 indexed_attention_geometry=Slot.of(AttentionIndexGeometry(
                     query_rows=Slot.of(1),
                     context_rows=Slot.of(1374),
@@ -272,25 +277,23 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
             ),
         ),
     )
-    assert _attention_sequences(single_op, ParallelTopology(tp=4, dp=1, ep=1, pp=1, sp=False, dcp=4)) == ((1, 345),)
+    assert _attention_sequences(single_node, ParallelTopology(tp=4, dp=1, ep=1, pp=1, sp=False, dcp=4)) == ((1, 345),)
 
-    batched_op = OpSpec(
+    batched_tensor = TensorSpec("x", (4, 16, 621, 16, 576, 512), DTypeCode.BF16, 2)
+    batched_node = LogicalOpNode(
         op_id="s0.l0.latent_attention_batch",
-        deps=(),
-        recipe="latent_attention_batch",
-        family="attention",
-        semantic_shape=(4, 16, 621, 16, 576, 512),
-        local_shape=(4, 16, 621, 16, 576, 512),
-        padded_shape=(4, 16, 621, 16, 576, 512),
-        launch_shape=(4, 16, 621, 16, 576, 512),
-        dtype="bf16",
-        phase="draft",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="attention",
+        layer_idx=0,
+        role="draft",
+        logical_inputs=(batched_tensor,),
+        logical_outputs=(batched_tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="attention",
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 sequences=(SequenceLengthPair(4, 617),) * 4,
+                sequences_include_query=Slot.of(False),
                 indexed_attention_geometry=Slot.of(AttentionIndexGeometry(
                     query_rows=Slot.of(16),
                     context_rows=Slot.of(617),
@@ -298,7 +301,7 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
             ),
         ),
     )
-    assert _attention_sequences(batched_op, ParallelTopology(tp=8, dp=1, ep=1, pp=1, sp=False, dcp=1)) == ((4, 621),) * 4
+    assert _attention_sequences(batched_node, ParallelTopology(tp=8, dp=1, ep=1, pp=1, sp=False, dcp=1)) == ((4, 621),) * 4
 
 
 def test_pool_key_indexer_and_kda_prefill_initial_state_parity() -> None:
@@ -322,7 +325,7 @@ def test_pool_key_indexer_and_kda_prefill_initial_state_parity() -> None:
     pool_rec = next(k for k in receipt.kernels if k.occurrence_key[3].endswith(".cann_pool_key_indexer"))
     assert pool_rec.aclnn_symbol == "aclnnPoolKeyIndexer"
     assert pool_rec.core_type == "MIX"
-    assert pool_ops[0].declared_work.total_aic_flops > 0
+    assert kernel_work_totals(pool_ops[0])[0] > 0
 
     scan_ops = [op for op in kernels if op.occurrence_key[3].endswith(".recurrent_scan0")]
     assert scan_ops
@@ -334,8 +337,11 @@ def test_quant_lightning_indexer_defaults_and_sharded_port_guard() -> None:
     """Non-packed QuantLightningIndexerV2 keeps block_size=64, return_values=False, and unsharded 3-input ports."""
     kernels, _ = _compile_and_eval(
         "deepseek-v3.2",
-        "Ascend910B4",
-        {"quant": "w8a8", "tp": 4, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
+        "Ascend910_9362",
+        {
+            "quant": "w8a8", "indexer_kv_dtype": "int8", "tp": 4, "layers": 2,
+            "graph_capture_mode": "decode_only_graph_capture",
+        },
         StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     idx_ops = [
@@ -362,25 +368,22 @@ def test_grouped_gemm_routing_link_synthesizes_from_assignment_ledger() -> None:
         communication_assumption="uniform_peer_payload",
         rank_expert_rows=((1,) * 4,) * 8,
     )
-    op = OpSpec(
+    exp_tensor = TensorSpec("x", (4, 7168, 2048), DTypeCode.FP8_E4M3, 4 * 7168)
+    exp_node = LogicalOpNode(
         op_id="draft1.s0.l0.expert_down",
-        deps=(),
-        recipe="balanced_grouped_down",
-        family="grouped_gemm",
-        semantic_shape=(4, 7168, 2048),
-        local_shape=(4, 7168, 2048),
-        padded_shape=(4, 7168, 2048),
-        launch_shape=(4, 7168, 2048),
-        dtype="fp8_e4m3",
-        phase="draft",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="grouped_gemm",
+        layer_idx=0,
+        role="draft",
+        logical_inputs=(exp_tensor,),
+        logical_outputs=(exp_tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="grouped_gemm",
         execution=OpExecutionContract(
             moe=OpMoeContract(assignment_ledger=Slot.of(ledger), top_k=Slot.of(2)),
         ),
     )
-    routing = _routing_link(op, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
+    routing = _routing_link(exp_node, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
     assert routing.present
     assert routing.value.routing_policy == "balanced"
     assert routing.value.per_expert_token_counts == (1, 1, 1, 1)
@@ -402,26 +405,23 @@ def test_attention_tensor_view_precedes_padded_output_layout_in_produced_values(
             shape=Slot.of((1940, 64, 128)),
         )),
     )
-    op = OpSpec(
+    attn_tensor = TensorSpec("x", (1940, 1940, 64, 128), DTypeCode.BF16, 1940 * 64 * 128 * 2)
+    op = LogicalOpNode(
         op_id="s0.l0.attention",
-        deps=(),
-        recipe="flash_attention_prefill",
-        family="attention",
-        semantic_shape=(1940, 1940, 64, 128),
-        local_shape=(1940, 1940, 64, 128),
-        padded_shape=(1940, 1940, 64, 128),
-        launch_shape=(1940, 1940, 64, 128),
-        dtype="bf16",
-        phase="prefill",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="attention",
+        layer_idx=0,
+        role="prefill",
+        logical_inputs=(attn_tensor,),
+        logical_outputs=(),
+        data_deps=(),
+        control_deps=(),
+        quant_role="attention",
         ports=OpPortContract(output_layout=Slot.of(padded_layout)),
         execution=OpExecutionContract(
             attention=OpAttentionContract(attention_tensor_view=Slot.of(view)),
         ),
     )
-    values = produced_values(op)
+    values = produced_values_logical(op)
     assert len(values) == 1
     assert values[0]["logical_shape"] == [1940, 64, 128]
     assert values[0]["storage_shape"] == [1940, 64, 128]
@@ -449,32 +449,39 @@ def test_eagle3_draft_paged_gqa_attention_pads_query_and_output_ports() -> None:
 
 
 def test_dcp_prefill_quant_lightning_indexer_preserves_full_scanned_rows() -> None:
-    """DCP prefill QuantLightningIndexerV2 keeps full scanned_rows (5R1 parity) instead of decode chunk sharding."""
+    """DCP prefill LightningIndexer keeps full scanned_rows and L2-resident candidate outputs (Campaign I truth)."""
     kernels, receipt = _compile_and_eval(
         "deepseek-v3.2",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 4, "layers": 2, "dcp": 2, "graph_capture_mode": "piecewise"},
         StepRequest("prefill", 20, 512, 4, admission_mode=_PROBE, scope="model"),
     )
-    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_quant_lightning")
-    idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.index_quant_lightning")
-    cast = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_weights_fp16")
-    assert cast.output_ports[0].logical_shape == (80, 64)
-    assert cast.declared_work.total_aiv_ops == 80 * 64
+    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_lightning")
+    idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.index_lightning")
+    assert idx_op.abi_binding.aclnn_symbol == "aclnnLightningIndexer"
     assert isinstance(idx_op.spec, SparseIndexerKernelSpec)
     assert idx_op.spec.scanned_rows == 532
     assert idx_op.spec.return_values
     indices, scores = idx_op.output_ports
-    assert (indices.port_name, scores.port_name, scores.dtype) == ("sparse_indices", "candidate_scores", "bf16")
-    score_spill = 4 * sum(range(513, 533)) * 4
-    assert idx_rec.hbm_read_bytes == 948304 + score_spill
-    assert idx_rec.hbm_write_bytes == score_spill
-    assert idx_rec.l2_hit_bytes == 0
+    assert (indices.port_name, scores.port_name, scores.dtype) == ("sparse_indices", "candidate_scores", DTypeCode.FP32)
+    assert idx_rec.hbm_read_bytes == 1_865_808
+    assert idx_rec.hbm_write_bytes == 0
+    # Arch35 processes four queries per QK group with 128-key panels.
+    # K and head weights reload per group/panel. The GM handoff writes
+    # full score panels and then reads only the causal rows for sorting.
+    batch, query, history, heads, width = 4, 20, 512, 64, 128
+    groups = range(4, query + 1, 4)
+    k_reuse = batch * (sum(history + end for end in groups) - (history + query)) * width * 2
+    panels = (history + query + 127) // 128
+    weights_reuse = batch * query * (panels - 1) * heads * 2
+    score_stores = batch * query * panels * 128 * 4
+    score_loads = batch * sum(history + end for end in range(1, query + 1)) * 4
+    assert idx_rec.l2_hit_bytes == k_reuse + weights_reuse + score_stores + score_loads
     sort_prep_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.candidate_sort_prepare")
     assert sort_prep_rec.l2_hit_bytes == indices.physical_bytes + scores.physical_bytes
     assert sort_prep_rec.hbm_read_bytes == 0
     assert idx_rec.hbm_write_bytes + sort_prep_rec.l2_hit_bytes == (
-        indices.physical_bytes + scores.physical_bytes + score_spill
+        indices.physical_bytes + scores.physical_bytes
     )
 
 
@@ -504,23 +511,20 @@ def test_contiguous_and_explicit_assignment_ledger_routing_link() -> None:
         expert_placement="contiguous_ep",
         communication_assumption="uniform_peer_payload",
     )
-    op = OpSpec(
+    t16 = TensorSpec("x", (16, 1024), DTypeCode.BF16, 16 * 1024 * 2)
+    node = LogicalOpNode(
         op_id="s0.l0.experts",
-        deps=(),
-        recipe="grouped_matmul",
-        family="grouped_gemm",
-        semantic_shape=(16, 1024),
-        local_shape=(16, 1024),
-        padded_shape=(16, 1024),
-        launch_shape=(16, 1024),
-        dtype="bf16",
-        phase="decode",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="grouped_gemm",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(t16,),
+        logical_outputs=(t16,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="grouped_gemm",
         execution=OpExecutionContract(moe=OpMoeContract(assignment_ledger=Slot.of(contiguous_ledger))),
     )
-    routing = _routing_link(op, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
+    routing = _routing_link(node, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
     assert routing.present
     assert routing.value.max_rank_received_tokens == 16
     assert routing.value.local_received_tokens == 16
@@ -535,26 +539,23 @@ def test_contiguous_and_explicit_assignment_ledger_routing_link() -> None:
         expert_placement="explicit",
         communication_assumption="uniform_peer_payload",
     )
-    op_explicit = OpSpec(
+    t8 = TensorSpec("x", (8, 1024), DTypeCode.BF16, 8 * 1024 * 2)
+    node_explicit = LogicalOpNode(
         op_id="s0.l0.experts",
-        deps=(),
-        recipe="grouped_matmul",
-        family="grouped_gemm",
-        semantic_shape=(8, 1024),
-        local_shape=(8, 1024),
-        padded_shape=(8, 1024),
-        launch_shape=(8, 1024),
-        dtype="bf16",
-        phase="decode",
-        stage=0,
-        layer=0,
-        requests=(),
+        semantic_kind="grouped_gemm",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(t8,),
+        logical_outputs=(t8,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="grouped_gemm",
         execution=OpExecutionContract(
             moe=OpMoeContract(assignment_ledger=Slot.of(explicit_ledger), peer_rank=Slot.of(1)),
         ),
     )
     explicit_routing = _routing_link(
-        op_explicit, ParallelTopology(tp=2, dp=1, ep=2, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True,
+        node_explicit, ParallelTopology(tp=2, dp=1, ep=2, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True,
     )
     assert explicit_routing.present
     assert explicit_routing.value.local_received_tokens == 0
@@ -587,25 +588,22 @@ def test_auto_va_mla_cache_store_and_fp8_indexer_and_nd_output_layout() -> None:
             shape=Slot.of((1, 12, 512)),
         )),
     )
-    op = OpSpec(
+    lat_tensor = TensorSpec("x", (1, 12, 512), DTypeCode.BF16, 12 * 512 * 2)
+    op = LogicalOpNode(
         op_id="s0.l3.latent_attention_batch",
-        deps=(),
-        recipe="paired_mla_attention_analytic",
-        family="attention",
-        semantic_shape=(1, 12, 512),
-        local_shape=(1, 12, 512),
-        padded_shape=(1, 12, 512),
-        launch_shape=(1, 12, 512),
-        dtype="bf16",
-        phase="decode",
-        stage=0,
-        layer=3,
-        requests=(),
+        semantic_kind="attention",
+        layer_idx=3,
+        role="decode",
+        logical_inputs=(lat_tensor,),
+        logical_outputs=(lat_tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="attention",
         execution=OpExecutionContract(
             attention=OpAttentionContract(attention_tensor_view=Slot.of(view)),
         ),
     )
-    values = produced_values(op)
+    values = produced_values_logical(op)
     assert len(values) == 1
     assert values[0].get("layout_name", "") == ""
 

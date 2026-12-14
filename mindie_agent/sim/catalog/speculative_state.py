@@ -41,7 +41,7 @@ from dataclasses import dataclass, replace
 
 from mindie_agent.contracts.reconciliation import Qwen4ExpSyncEvidence
 from mindie_agent.sim.catalog.cache_sizes import _ceil_div, exact_element_bytes
-from mindie_agent.sim.catalog.config import _float, _int, config_mapping, entry_value
+from mindie_agent.sim.catalog.config import _float, _int, config_mapping
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.case import Software
@@ -51,8 +51,6 @@ from mindie_agent.sim.schema.json_wire import (
     JsonObject,
     JsonValue,
     is_wire_null,
-    parse_json,
-    wire_integer,
     wire_mapping,
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -114,7 +112,7 @@ def kda_state_shards(layer: LayerPlan, parallel: ParallelSpec, runtime: Software
     """Canonical extra KDA state shard multiplier (PCP unless the runtime selects TP)."""
     if layer.attention != "kda":
         return ONE
-    axis = str(entry_value(runtime.metadata, "kda_parallel_axis").value_or("")).strip().lower()
+    axis = runtime.sharding_overrides.kda_parallel_axis.strip().lower()
     return ONE if axis == KDA_TP_ONLY_AXIS else max(ONE, parallel.pcp)
 
 
@@ -165,8 +163,9 @@ def _conv_slice_width(layer: LayerPlan, total_shards: int, local_conv: int, kern
 
 def _configured_spec_proposals(runtime: Software) -> int:
     """Resolve declared speculative draft width matching KDA/scheduler precedence."""
-    spec_method = str(entry_value(runtime.metadata, "spec_method").value_or("") or "").strip().lower()
-    mode = str(entry_value(runtime.metadata, "draft_mode").value_or("") or "").strip().lower()
+    spec_in = runtime.speculative_input
+    spec_method = spec_in.spec_method.strip().lower()
+    mode = spec_in.draft_mode.strip().lower()
     if spec_method == "none" or mode == "none":
         return 0
     non_neural = spec_method in NON_NEURAL_SPEC_METHODS or mode in NON_NEURAL_SPEC_METHODS
@@ -177,30 +176,25 @@ def _configured_spec_proposals(runtime: Software) -> int:
         and (not spec_method or spec_method in {"dspark", "dflash"})
         and (not mode or mode in {"dspark", "dflash"})
     )
-    raw_spec = entry_value(runtime.metadata, "speculative").value_or(JsonNull.NULL)
     if allow_dspark:
         return max(0, int(dspark.value.step_spec().draft_len))
-    if not is_wire_null(raw_spec) and raw_spec:
-        from mindie_agent.sim.schema.speculative import SpeculativeSpec
-        spec_data = parse_json(raw_spec) if isinstance(raw_spec, str) else raw_spec
-        return max(0, int(SpeculativeSpec.from_mapping(wire_mapping(spec_data, "speculative")).draft_len))
+    if spec_in.speculative_spec.present:
+        return max(0, int(spec_in.speculative_spec.value.draft_len))
     pol_method, pol_k = _declared_speculative_policy(runtime)
     if pol_method == "none":
         return 0
-    raw_prop = entry_value(runtime.metadata, "draft_proposal_tokens").value_or(JsonNull.NULL)
-    if is_wire_null(raw_prop) or raw_prop == "":
-        raw_prop = entry_value(runtime.metadata, "num_speculative_tokens").value_or(JsonNull.NULL)
-    if not is_wire_null(raw_prop) and raw_prop != "":
-        return max(0, wire_integer(raw_prop, "draft_proposal_tokens"))
+    if spec_in.draft_proposal_count > 0:
+        return spec_in.draft_proposal_count
+    if spec_in.num_speculative_tokens > 0:
+        return spec_in.num_speculative_tokens
     return pol_k
 
 
 def _declared_kernel_record_stride(runtime: Software) -> Slot[int]:
-    """Read an explicit RecoverSSM ``record_stride`` override from runtime metadata or kernel options."""
+    """Read an explicit RecoverSSM ``record_stride`` override from typed runtime or kernel options."""
     candidates: list[JsonValue] = []
-    declared = entry_value(runtime.metadata, "record_stride").value_or(JsonNull.NULL)
-    if not is_wire_null(declared):
-        candidates.append(declared)
+    if runtime.speculative_input.record_stride.present:
+        candidates.append(runtime.speculative_input.record_stride.value)
     for section in ("lowerings", "families", "recipes"):
         table = config_mapping(runtime.kernels.get(section, JsonNull.NULL))
         for key in ("recurrent_scan", "kda_recurrent", "kda_decode", "linear_attention"):
@@ -241,9 +235,11 @@ def speculative_state_plan(
     if runtime.present and kind in {"gdn", "kda", "mamba"}:
         from .recurrent_cache import resolve_recurrent_dtypes
 
+        spec_in = runtime.value.speculative_input
         state_dtype, conv_dtype = resolve_recurrent_dtypes(
-            Slot.of(layer), mamba_cache_dtype=str(entry_value(runtime.value.metadata, "mamba_cache_dtype").value_or("") or "auto"),
-            mamba_ssm_cache_dtype=str(entry_value(runtime.value.metadata, "mamba_ssm_cache_dtype").value_or("") or "auto"),
+            Slot.of(layer),
+            mamba_cache_dtype=spec_in.mamba_cache_dtype or "auto",
+            mamba_ssm_cache_dtype=spec_in.mamba_ssm_cache_dtype or "auto",
         )
     if not state_dtype:
         raise ModelingError("linear_attention_recurrent_state_dtype_missing")
@@ -394,30 +390,28 @@ def resolve_qwen4_exp_sync_plan(raw: JsonValue) -> Slot[Qwen4ExpLengthSyncPlan]:
 
 def runtime_recover_ssm(runtime: Software) -> bool:
     """Whether the resolved runtime keeps compact RecoverSSM records."""
-    return runtime.recover_ssm or entry_value(runtime.metadata, "recover_ssm").value_or(False) is True
+    return runtime.recover_ssm
 
 
 def _declared_speculative_policy(runtime: Software) -> tuple[str, int]:
     """Extract canonical method and proposal count from runtime declarations."""
-    fields = runtime.metadata
-    contract = entry_value(fields, "speculative_contract").value_or(JsonNull.NULL)
-    if isinstance(contract, dict):
-        return str(contract.get("spec_method") or "").strip().lower(), max(
-            0, _int(contract, "num_speculative_tokens"),
-        )
-    spine = config_mapping(entry_value(fields, "single_spine").value_or(JsonNull.NULL))
-    scenario = config_mapping(spine.get("scenario_contract", JsonNull.NULL))
-    policy = config_mapping(scenario.get("speculative_policy", JsonNull.NULL))
-    method = str(policy.get("spec_method") or "").strip().lower()
-    count = _int(policy, "num_speculative_tokens")
-    if method or count > 0:
-        return method, max(0, count)
-    method = str(entry_value(fields, "spec_method").value_or("")
-                 or entry_value(fields, "draft_mode").value_or("")).strip().lower()
-    raw_count = entry_value(fields, "num_speculative_tokens").value_or(JsonNull.NULL)
-    if is_wire_null(raw_count):
-        raw_count = entry_value(fields, "draft_proposal_tokens").value_or(0)
-    return method, max(0, wire_integer(raw_count or 0, "num_speculative_tokens"))
+    spec_in = runtime.speculative_input
+    if spec_in.speculative_contract.present:
+        contract = spec_in.speculative_contract.value
+        return contract.spec_method.strip().lower(), max(0, contract.num_speculative_tokens)
+    if runtime.spine_contract.present:
+        spine = runtime.spine_contract.value
+        method = spine.speculative_policy_method.strip().lower()
+        count = spine.speculative_policy_tokens
+        if method or count > 0:
+            return method, max(0, count)
+    method = (spec_in.spec_method or spec_in.draft_mode).strip().lower()
+    count = (
+        spec_in.num_speculative_tokens
+        if spec_in.num_speculative_tokens > 0
+        else spec_in.draft_proposal_count
+    )
+    return method, max(0, count)
 
 
 def resolve_speculative_proposals(runtime: Software, *, phase: str = PHASE_DECODE) -> int:

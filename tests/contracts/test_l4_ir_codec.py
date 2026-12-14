@@ -231,7 +231,7 @@ def scenarios():
         index_vectors=(),
         source_variant="test",
     )
-    op = s.OpSpec(
+    op = s.SubgraphOpNode(
         op_id="n0",
         precision=p,
         tensor_slots=slots,

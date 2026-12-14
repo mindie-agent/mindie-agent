@@ -144,6 +144,10 @@ ZERO_NEURAL_DRAFT_METHODS = frozenset({"ngram", "ngram_gpu"})
 FULL_GRAPH_CUDAGRAPH_MODES = frozenset({"FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"})
 MRV2_SEPARATE_ROUTINE_MODES = frozenset({"FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"})
 KDA_DSPARK_ALLOWED_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
+GDN_RECOVERSSM_ALLOWED_PD_CONNECTORS = KDA_DSPARK_ALLOWED_PD_CONNECTORS | frozenset({
+    "MooncakeConnector",
+    "MooncakeConnectorV1",
+})
 KIMI_RECOVERSSM_SOURCE_REF = "vllm_ascend/models/kimi_k3/recoverssm_config.py"
 GDN_RECOVERSSM_SOURCE_REF = "vllm_ascend/models/qwen_gdn_recoverssm.py"
 RECOVER_SSM_ELIGIBLE_FAMILIES = frozenset({"kda", "gdn"})
@@ -371,12 +375,17 @@ _KIMI_SWA_DRAFT = "Inferact/Kimi-K3.1-Pro-DSpark"
 _KIMI_MLA_PREVIEW = "Inferact/Kimi-K3.1-Pro-DSpark-preview"
 _KIMI_SWA_MAX_K = 7
 _QWEN36_DFLASH = "rainney/AEON-DFlash-Qwen3.6-35B-A3B"
+_MINIMAX_M25_EAGLE3 = "thoughtworks/MiniMax-M2.5-Eagle3"
 
 # Published Hugging Face config.json geometry. EAGLE3's LM head uses draft_vocab_size.
 _COMPANION_DRAFT_GEOMETRY = {
     **COMPANION_DRAFTS,
     _QWEN3_8B_EAGLE3.casefold(): CompanionDraft(
         "eagle3", 1, 4096, 12288, 32, 8, 128, 32000, 40960,
+    ),
+    _MINIMAX_M25_EAGLE3.casefold(): CompanionDraft(
+        "eagle3", 1, 3072, 8192, 24, 8, 128, 32000, 196608,
+        target_layers=(1, 30, 58),
     ),
     _QWEN35_27B_DFLASH.casefold(): CompanionDraft(
         "dflash", 6, 5120, 17408, 32, 8, 128, 248320, 262144,
@@ -596,6 +605,12 @@ def _build_speculative_companions() -> dict[str, tuple[SpeculativeCompanion, ...
            k_min=DSPARK_MIN_K, k_max=DSPARK_LONG_K, draft_kv_on_fp8="bfloat16",
            pd_match=True, primary=False, doc=_DOC_SD),
     )
+    for model_key in ("minimax-m2", "minimax-m2.5", "minimax-m2.7"):
+        reg[model_key] = (
+            _c(model_key, "eagle3", _MINIMAX_M25_EAGLE3, EAGLE3_DEFAULT_K,
+               k_min=1, k_max=EAGLE3_MAX_K, draft_tp_policy="match_target",
+               doc="tutorials/models/MiniMax-M2.md"),
+        )
     for model_key in ("kimi-k2", "kimi-k2-thinking"):
         reg[model_key] = (
             _c(model_key, "eagle3", "lightseekorg/kimi-k2.6-eagle3", EAGLE3_DEFAULT_K,
@@ -1003,7 +1018,7 @@ def _infer_recover_ssm_policy_kind(
     spec_method: str,
 ) -> str:
     declared = (
-        _model_label(model.metadata, "recover_ssm_policy_kind")
+        model.cache_policy.recover_ssm_policy_kind
         or _model_label(model.catalog_facts, "recover_ssm_policy_kind")
     ).lower()
     if declared in {"kda_opt_in", "kda_dspark_mrv2", "gdn_v2", "none"}:
@@ -1095,10 +1110,15 @@ def _validate_gdn_recover_ssm(
     parallel: ParallelSpec,
     enable_prefix_caching: bool,
     mamba_cache_mode: str,
+    kv_transfer_config: Slot[RecoverSsmKvTransfer] = EMPTY_SLOT,
 ) -> str:
     expected = _expected_mamba_cache_mode(enable_prefix_caching)
     if mamba_cache_mode != expected:
         return f"mamba_cache_mode_mismatch:{mamba_cache_mode}!=expected_{expected}"
+    if kv_transfer_config.present:
+        conn = kv_transfer_config.value.connector.strip()
+        if conn not in GDN_RECOVERSSM_ALLOWED_PD_CONNECTORS:
+            return f"gdn_recoverssm_unsupported_kv_connector:{conn or 'unset'}"
     if (parallel.pp, parallel.dcp, parallel.pcp) != (1, 1, 1):
         return f"gdn_recoverssm_requires_pp1_dcp1_pcp1:pp={parallel.pp}:dcp={parallel.dcp}:pcp={parallel.pcp}"
     if model.activation_dtype != "bf16":
@@ -1213,7 +1233,7 @@ def validate_recover_ssm_eligibility(
         return RecoverSsmEligibility(True, True, policy_kind, kda_owners, gdn_owners, readiness=readiness, source_ref=ref)
     reason = _validate_gdn_recover_ssm(
         model, parallel=parallel, enable_prefix_caching=enable_prefix_caching,
-        mamba_cache_mode=eff_cache_mode,
+        mamba_cache_mode=eff_cache_mode, kv_transfer_config=kv_transfer_config,
     )
     if reason:
         if explicit:

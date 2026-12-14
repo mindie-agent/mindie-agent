@@ -33,7 +33,8 @@ from mindie_agent.contracts.fusion import (
 )
 from mindie_agent.sim.backends.abi_registry import registered_soc_archs
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
-from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.total_values import JsonNull, Slot
 from mindie_agent.sim.schema.abi import (
     CANN_PACKAGE_ABI_BACKENDS,
     OPERAND_LAYOUTS,
@@ -55,7 +56,6 @@ if TYPE_CHECKING:
         RankPlacement,
         SocArch,
     )
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.structure_native import WireValue
 
     _Wire: TypeAlias = (
@@ -348,140 +348,103 @@ def _derive_port_quant(dtype: str, *, is_weight: bool, group_size: int,
     return "dense", (), scale_dtype or "none"
 
 
+def _pick(sources: Sequence[_Fields], *keys: str) -> _Wire:
+    for src in sources:
+        for key in keys:
+            if (val := src.get(key)) is not None and val != "":
+                return val
+    return None
+
+
+def _wire_node_shape(op_fields: _Fields) -> Sequence[_Wire]:
+    for key in ("shape", "local_shape"):
+        if (raw := op_fields.get(key)):
+            return _sequence(raw)
+    outs = op_fields.get("logical_outputs")
+    return _sequence(outs[0]["shape"]) if isinstance(outs, Sequence) and outs and _is_dict(outs[0]) and outs[0].get("shape") else ()
+
+
 def _extract_subgraph_contract(declaration: _Fields, ordered_nodes: Sequence[_Fields]) -> _AbiContract:
-    view = _fields(declaration.get("tensor_view") or {})
-    impl = _fields(declaration.get("implementation") or {})
-    role = str(declaration.get("role") or "")
+    view, impl, role = _fields(declaration.get("tensor_view") or {}), _fields(declaration.get("implementation") or {}), str(declaration.get("role") or "")
     node_ops = [_fields(node.get("operator") or {}) for node in ordered_nodes]
     node_metas = [_fields(op.get("metadata") or {}) for op in node_ops]
-    first_meta = node_metas[0] if node_metas else {}
-    last_meta = node_metas[-1] if node_metas else {}
-
+    first_meta, last_meta = (node_metas[0], node_metas[-1]) if node_metas else ({}, {})
+    decl_sources = (view, declaration, impl)
     in_raw = _first_present(
-        view.get("input_dtype"), view.get("activation_dtype"), view.get("dtype"),
-        declaration.get("input_dtype"), declaration.get("activation_dtype"), declaration.get("dtype"),
-        impl.get("input_dtype"), impl.get("activation_dtype"), impl.get("dtype"),
-        first_meta.get("activation_format"), first_meta.get("input_dtype"),
-        first_meta.get("input_format"), first_meta.get("dtype"),
+        _pick(decl_sources, "input_dtype", "activation_dtype", "dtype"),
+        _pick((first_meta,), "activation_format", "input_dtype", "input_format", "dtype"),
         node_ops[0].get("dtype") if node_ops else None,
     )
     wt_raw = _first_present(
-        view.get("weight_dtype"), declaration.get("weight_dtype"), impl.get("weight_dtype"),
-        *(operator_fields.get("weight_format") for operator_fields in node_metas),
-        *(operator_fields.get("weight_dtype") for operator_fields in node_metas),
+        _pick(decl_sources, "weight_dtype"),
+        *(m.get("weight_format") for m in node_metas), *(m.get("weight_dtype") for m in node_metas),
     )
     out_raw = _first_present(
-        view.get("output_dtype"), declaration.get("output_dtype"), impl.get("output_dtype"),
-        view.get("dtype") if role == "router_selection" else None,
-        last_meta.get("output_format"), last_meta.get("output_dtype"),
-        node_ops[-1].get("dtype") if node_ops else None,
-        in_raw,
+        _pick(decl_sources, "output_dtype"), view.get("dtype") if role == "router_selection" else None,
+        _pick((last_meta,), "output_format", "output_dtype"), node_ops[-1].get("dtype") if node_ops else None, in_raw,
     )
-    in_dt = _norm_subgraph_dtype(in_raw)
-    wt_dt = _norm_subgraph_dtype(wt_raw if wt_raw is not None else in_raw)
-    out_dt = _norm_subgraph_dtype(out_raw)
-    state_dt = _norm_subgraph_dtype(_first_present(view.get("state_dtype"), first_meta.get("state_dtype")))
-
+    in_dt, wt_dt, out_dt = _norm_subgraph_dtype(in_raw), _norm_subgraph_dtype(wt_raw if wt_raw is not None else in_raw), _norm_subgraph_dtype(out_raw)
+    state_dt = _norm_subgraph_dtype(_pick((view, first_meta), "state_dtype"))
     group_raw = _first_present(
-        view.get("input_scale_group_size"), view.get("group_size"), view.get("activation_group_size"),
-        declaration.get("group_size"), impl.get("group_size"),
-        first_meta.get("activation_group_size"), first_meta.get("group_size"),
+        _pick((view,), "input_scale_group_size", "group_size", "activation_group_size"),
+        _pick((declaration, impl), "group_size"), _pick((first_meta,), "activation_group_size", "group_size"),
     )
     group_size = _int_value(group_raw) if group_raw is not None else 0
-    in_scale_raw = _first_present(
-        view.get("input_scale_dtype"), view.get("scale_dtype"), view.get("activation_scale_format"),
-        declaration.get("scale_dtype"), impl.get("scale_dtype"),
-        first_meta.get("activation_scale_format"), first_meta.get("scale_dtype"),
-    )
-    out_scale_raw = _first_present(
-        view.get("output_scale_dtype"), declaration.get("output_scale_dtype"),
-        last_meta.get("output_scale_dtype"), last_meta.get("activation_scale_format"),
-    )
-    in_scale = _norm_subgraph_dtype(in_scale_raw)
-    out_scale = _norm_subgraph_dtype(out_scale_raw)
-    qmode_raw = _first_present(
-        view.get("quant_mode"), declaration.get("quant_mode"),
-        impl.get("quant_mode"), first_meta.get("quant_mode"),
-    )
+    in_scale = _norm_subgraph_dtype(_first_present(
+        _pick((view,), "input_scale_dtype", "scale_dtype", "activation_scale_format"),
+        _pick((declaration, impl), "scale_dtype"), _pick((first_meta,), "activation_scale_format", "scale_dtype"),
+    ))
+    out_scale = _norm_subgraph_dtype(_first_present(
+        _pick((view, declaration), "output_scale_dtype"), _pick((last_meta,), "output_scale_dtype", "activation_scale_format"),
+    ))
+    qmode_raw = _pick((*decl_sources, first_meta), "quant_mode")
     in_qmode, in_grp, in_sc = _derive_port_quant(
-        in_dt, is_weight=False, group_size=group_size,
-        scale_dtype=in_scale, explicit_qmode=str(qmode_raw) if qmode_raw else None,
+        in_dt, is_weight=False, group_size=group_size, scale_dtype=in_scale, explicit_qmode=str(qmode_raw) if qmode_raw else None,
     )
-    weight_group = _first_present(view.get("weight_scale_group_size"), group_size)
-    weight_scale = _first_present(view.get("weight_scale_dtype"), in_scale)
+    wt_group = _int_value(_first_present(
+        view.get("weight_scale_group_size"), *(m.get("weight_group_size") for m in node_metas),
+        *(m.get("weight_scale_group_size") for m in node_metas), group_size,
+    ))
+    wt_scale = _norm_subgraph_dtype(_first_present(
+        view.get("weight_scale_dtype"), *(m.get("weight_scale_format") for m in node_metas),
+        *(m.get("weight_scale_dtype") for m in node_metas), in_scale,
+    ))
     wt_qmode, wt_grp, wt_sc = _derive_port_quant(
-        wt_dt, is_weight=True, group_size=_int_value(weight_group),
-        scale_dtype=_norm_subgraph_dtype(weight_scale), explicit_qmode=None,
+        wt_dt, is_weight=True, group_size=wt_group, scale_dtype=wt_scale, explicit_qmode=None,
     )
     act_raw = _first_present(
-        view.get("activation"), view.get("activation_kind"),
-        declaration.get("activation"), declaration.get("activation_kind"),
-        impl.get("activation"), impl.get("activation_kind"),
-        first_meta.get("activation"), first_meta.get("ffn_activation"),
-        _SUBGRAPH_ROLE_ACTIVATION.get(role),
+        _pick(decl_sources, "activation", "activation_kind"),
+        _pick((first_meta,), "activation", "ffn_activation"), _SUBGRAPH_ROLE_ACTIVATION.get(role),
     )
     if _is_dict(act_raw):
         act_raw = act_raw.get("activation_kind") or act_raw.get("kind")
     act_kind = str(act_raw or "none").strip().lower()
-    has_bias = bool(
-        view.get("has_bias") or declaration.get("has_bias") or impl.get("has_bias")
-        or any(operator_fields.get("has_bias") for operator_fields in node_metas)
-    )
-    shape0 = _sequence(node_ops[0].get("local_shape") or ()) if node_ops else ()
-    rows_raw = _first_present(
-        view.get("tokens"), shape0[0] if len(shape0) >= 2 else None,
-    )
-    in_w_raw = _first_present(
-        view.get("input_width"), view.get("hidden"), view.get("experts"), view.get("width"),
-        shape0[-1] if len(shape0) >= 2 else None,
-    )
-    out_w_raw = _first_present(
-        view.get("intermediate_width"), view.get("output_width"),
-        view.get("topk"), view.get("top_k"), in_w_raw,
-    )
+    has_bias = bool(any(src.get("has_bias") for src in (*decl_sources, *node_metas)))
+    shape0 = _wire_node_shape(node_ops[0]) if node_ops else ()
+    rows_raw = _first_present(view.get("tokens"), shape0[0] if len(shape0) >= 2 else None)
+    in_w_raw = _first_present(_pick((view,), "input_width", "hidden", "experts", "width"), shape0[-1] if len(shape0) >= 2 else None)
+    out_w_raw = _first_present(_pick((view,), "intermediate_width", "output_width", "topk", "top_k"), in_w_raw)
     rows = _int_value(rows_raw) if rows_raw is not None else _SUBGRAPH_DEFAULT_ROWS
     in_w = _int_value(in_w_raw) if in_w_raw is not None else _SUBGRAPH_DEFAULT_DIM
     out_w = _int_value(out_w_raw) if out_w_raw is not None else in_w
-    experts = max(1, _int_value(_first_present(
-        view.get("experts"), view.get("local_experts"),
-        first_meta.get("experts"), first_meta.get("local_experts"), 1,
-    )))
-    top_k = max(0, _int_value(_first_present(
-        view.get("topk"), view.get("top_k"),
-        first_meta.get("topk"), first_meta.get("top_k"), 0,
-    )))
-    world_size = max(1, _int_value(_first_present(
-        view.get("world_size"), declaration.get("world_size"),
-        first_meta.get("world_size"), 1,
-    )))
+    experts = max(1, _int_value(_first_present(_pick((view, first_meta), "experts", "local_experts"), 1)))
+    top_k = max(0, _int_value(_first_present(_pick((view, first_meta), "topk", "top_k"), 0)))
+    world_size = max(1, _int_value(_first_present(_pick((view, declaration, first_meta), "world_size"), 1)))
     is_draft = declaration.get("model_scope") == "draft" or any(_is_draft_node(n) for n in ordered_nodes)
     declared_passes = frozenset(_items(declaration.get("enabled_stack_passes") or ()))
     return {
-        "role": role,
-        "in_dt": in_dt, "wt_dt": wt_dt, "out_dt": out_dt, "state_dt": state_dt,
-        "in_layout": _first_present(view.get("input_layout"), view.get("layout"), declaration.get("layout"), impl.get("layout")),
-        "wt_layout": _first_present(view.get("weight_layout"), declaration.get("weight_layout"), impl.get("weight_layout")),
-        "out_layout": _first_present(view.get("output_layout"), declaration.get("output_layout")),
-        "in_qmode": in_qmode, "in_grp": in_grp, "in_sc": in_sc,
-        "wt_qmode": wt_qmode, "wt_grp": wt_grp, "wt_sc": wt_sc,
-        "out_scale": out_scale,
-        "act_kind": act_kind, "has_bias": has_bias,
-        "rows": rows, "in_w": in_w, "out_w": out_w, "experts": experts, "top_k": top_k,
-        "world_size": world_size,
-        "rank_placement": str(_first_present(
-            view.get("rank_placement"), declaration.get("rank_placement"), "local",
-        )),
+        "role": role, "in_dt": in_dt, "wt_dt": wt_dt, "out_dt": out_dt, "state_dt": state_dt,
+        "in_layout": _first_present(view.get("input_layout"), _pick(decl_sources, "layout")),
+        "wt_layout": _pick(decl_sources, "weight_layout"),
+        "out_layout": _pick((view, declaration), "output_layout"),
+        "in_qmode": in_qmode, "in_grp": in_grp, "in_sc": in_sc, "wt_qmode": wt_qmode, "wt_grp": wt_grp, "wt_sc": wt_sc,
+        "out_scale": out_scale, "act_kind": act_kind, "has_bias": has_bias,
+        "rows": rows, "in_w": in_w, "out_w": out_w, "experts": experts, "top_k": top_k, "world_size": world_size,
+        "rank_placement": str(_first_present(_pick((view, declaration), "rank_placement"), "local")),
         "model_scope": "draft" if is_draft else "target",
         "enabled_passes": frozenset(str(item) for item in declared_passes),
-        "sku_id": str(_first_present(
-            declaration.get("sku_id"), view.get("sku_id"), first_meta.get("sku_id"), "",
-        ) or "").strip(),
-        "stack_or_cann_version": str(_first_present(
-            declaration.get("stack_or_cann_version"),
-            view.get("stack_or_cann_version"),
-            first_meta.get("stack_or_cann_version"),
-            "",
-        ) or "").strip(),
+        "sku_id": str(_first_present(_pick((declaration, view, first_meta), "sku_id"), "") or "").strip(),
+        "stack_or_cann_version": str(_first_present(_pick((declaration, view, first_meta), "stack_or_cann_version"), "") or "").strip(),
     }
 
 
@@ -571,39 +534,17 @@ def _build_subgraph_abi_query(
     eff_sku = str(sku_id or contract.get("sku_id") or catalog.sku_id).strip()
     eff_ver = str(stack_or_cann_version or contract.get("stack_or_cann_version") or catalog.stack_or_cann_version).strip()
     return AbiQueryKey.create(
-        soc_arch=catalog.device_arch,
-        sku_id=eff_sku,
-        abi_id=entry.abi_id,
-        graph_motif=contract["role"] or "subgraph",
-        model_scope=contract["model_scope"],
-        draft_quant_mode="none",
-        pr_track="shipping",
-        operands=tuple(operands),
-        outputs=tuple(outputs),
-        rank_placement=_rank_placement(contract["rank_placement"]),
-        world_size=contract["world_size"],
-        comm_group_id="local",
-        comm_domain_width=1,
-        comm_dtype="none",
-        reduction_kind="none",
-        activation_kind=act_kind,
-        activation_params=(),
-        has_bias=contract["has_bias"],
-        has_active_mask=False,
-        dispatch_quant_mode=0,
-        shared_experts_per_rank=0,
-        top_k=contract["top_k"],
-        moe_expert_num=contract["experts"],
-        qk_rope_head_dim=0,
-        mla_variant="none",
-        sfa_dcp_active=False,
-        pcp_size=1,
-        kv_cache_dtype="none",
-        has_kpool_indexer=False,
-        dcp_size=1,
-        is_act_and_mul=True,
-        enabled_stack_passes=contract["enabled_passes"],
-        stack_or_cann_version=eff_ver,
+        soc_arch=catalog.device_arch, sku_id=eff_sku, abi_id=entry.abi_id,
+        graph_motif=contract["role"] or "subgraph", model_scope=contract["model_scope"],
+        draft_quant_mode="none", pr_track="shipping", operands=tuple(operands), outputs=tuple(outputs),
+        rank_placement=_rank_placement(contract["rank_placement"]), world_size=contract["world_size"],
+        comm_group_id="local", comm_domain_width=1, comm_dtype="none", reduction_kind="none",
+        activation_kind=act_kind, activation_params=(), has_bias=contract["has_bias"],
+        has_active_mask=False, dispatch_quant_mode=0, shared_experts_per_rank=0,
+        top_k=contract["top_k"], moe_expert_num=contract["experts"], qk_rope_head_dim=0,
+        mla_variant="none", sfa_dcp_active=False, pcp_size=1, kv_cache_dtype="none",
+        has_kpool_indexer=False, dcp_size=1, is_act_and_mul=True,
+        enabled_stack_passes=contract["enabled_passes"], stack_or_cann_version=eff_ver,
     )
 
 
@@ -704,13 +645,12 @@ def resolve_subgraph_fusion_status(
     return "unfused_decomposed", f"decomposed_{len(ordered_nodes)}_member_operators"
 
 
-def _is_draft_scope_op(op: OpSpec) -> bool:
+def _is_draft_scope_op(op: LogicalOpNode) -> bool:
     rewrite = op.execution.rewrite
-    return bool(
-        (rewrite.present and rewrite.value.model_scope.text_or("") == "draft")
-        or op.phase in {"draft", "draft_prefill"}
-        or op.op_id.startswith(("draft", "draft_prefill."))
-    )
+    is_draft_rewrite = rewrite.present and rewrite.value.model_scope.text_or("") == "draft"
+    if is_draft_rewrite or op.op_id.startswith(("draft", "draft_prefill.")):
+        return True
+    return op.role == "draft" or op.speculative_role == Slot.of("draft_step")
 
 
 def _is_draft_node(node: _Fields) -> bool:
@@ -742,7 +682,7 @@ def _draft_plans_from_model(model: _Fields, execution: _Fields | None = None) ->
 
 
 def layer_structure(
-    model: _Fields, layer: int, *, op: OpSpec | None = None, execution: _Fields | None = None,
+    model: _Fields, layer: int, *, op: LogicalOpNode | None = None, execution: _Fields | None = None,
 ) -> dict[str, _Wire]:
     if op is not None and _is_draft_scope_op(op):
         plans = _draft_plans_from_model(model, execution)
@@ -768,10 +708,40 @@ def layer_structure(
     }
 
 
+_SUBGRAPH_CONTRACT_VIEW_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "grouped_gate_up_situ_quant": frozenset({
+        "local_experts", "input_width", "intermediate_width", "activation",
+        "input_dtype", "weight_dtype", "output_dtype",
+    }),
+    "situ_quant": frozenset({"rows", "width", "input_dtype", "output_dtype", "scale_dtype", "scale_shape"}),
+    "router_selection": frozenset({"tokens", "experts", "topk", "dtype", "native_kind", "selection_mode"}),
+    "lightning_indexer": frozenset({
+        "tokens", "heads", "width", "query_dtype", "weight_dtype", "cache_dtype", "topk", "selection_output_dtype",
+    }),
+    "mla_prolog": frozenset({
+        "tokens", "hidden", "heads", "query_rank", "latent_rank", "nope_width", "rope_width",
+        "projection_weight_dtypes", "norm_dtype", "cache_dtype", "query_norm_dtype",
+        "query_norm_output", "token_dtype",
+    }),
+    "quant_lightning_indexer": frozenset({
+        "tokens", "heads", "width", "query_dtype", "weight_dtype", "scale_dtype",
+        "cache_dtype", "topk", "selection_output_dtype",
+    }),
+    "hc_pre": frozenset({"tokens", "hidden", "hc", "dtype"}),
+    "hc_post": frozenset({"tokens", "hidden", "hc", "dtype"}),
+    "compressor": frozenset({
+        "tokens", "hidden", "width", "coff", "weight_dtype", "norm_dtype", "dtype",
+        "state_dtype", "rope_width", "rope_dtype",
+    }),
+})
+
+
 def subgraph_contract(declaration: _Fields, *, arch: str | None = None) -> tuple[_Wire, ...] | None:
     if _fields(declaration.get("coverage", {})).get("kind") == "multi_launch_stage_unknown":
         return None
     view, role = _fields(declaration["tensor_view"]), declaration["role"]
+    if isinstance(role, str) and (req := _SUBGRAPH_CONTRACT_VIEW_KEYS.get(role)) is not None and not req <= view.keys():
+        return None
     width: _Wire
     rows: _Wire
     heads: _Wire
@@ -926,60 +896,60 @@ def subgraph_contract(declaration: _Fields, *, arch: str | None = None) -> tuple
     return None
 
 
+_HC_SCOPE = (
+    "active_hyper_connection_tensor_descriptors; leading_token_grouping_"
+    "epsilon_sinkhorn_scalar_optional_pre_coefficients_not_compared; no_dispatch_or_occurrence_proof"
+)
+_SUBGRAPH_SCOPES: Mapping[str, str] = MappingProxyType({
+    "situ_quant": (
+        "active_input_output_MX_scale_shape_dtype_layout; "
+        "beta_linear_beta_activate_left_axis_rounding_and_dispatch_not_observed; no_occurrence_proof"),
+    "router_selection": (
+        "active_logits_selected_weights_and_ids_shape_dtype_layout_and_hash_table_presence; "
+        "score_function_renorm_groups_bias_scaling_eps_and_table_values_not_observed; "
+        "logits_gemm_excluded; Hash_renorm_external_TopK_declared_renorm_internal; no_dispatch_or_occurrence_proof"),
+    "mla_prolog": (
+        "active_token_rows_logical_parameters_cache_heads_and_query_outputs; "
+        "query_norm_output_uses_actual_lowered_activation_format_and_quantization_boundary; "
+        "physical_parameter_storage_leading_axis_grouping_rope_inputs_scales_cache_capacity_"
+        "slots_and_scalar_flags_not_compared; no_dispatch_or_occurrence_proof"),
+    "lightning_indexer": (
+        "active_query_weights_cache_heads_and_selected_index_shape_dtype; "
+        "cache_capacity_page_size_sequence_lengths_index_values_scores_scales_"
+        "and_scalar_flags_not_compared; no_dispatch_or_occurrence_proof"),
+    "quant_lightning_indexer": (
+        "quantized_query_weights_scales_cache_head_and_indices_shape_dtype; "
+        "cache_capacity_blocksize_sequence_metadata_values_and_scalar_modes_not_compared; no_dispatch_or_occurrence_proof"),
+    "hc_pre": _HC_SCOPE,
+    "hc_post": _HC_SCOPE,
+    "compressor": (
+        "active_input_parameters_state_width_rope_width_output_width_dtype; "
+        "output_reserved_rows_state_capacity_page_size_slots_rope_values_sequence_"
+        "metadata_and_scalar_flags_not_compared; no_dispatch_or_occurrence_proof"),
+    "grouped_gate_up_activation_quant": (
+        "local_expert_parameter_geometry_and_operand_precision; "
+        "routed_rows_group_values_weight_packing_quant_scales_and_native_version_selection_"
+        "not_compared; no_dispatch_or_occurrence_proof"),
+    "kda_recurrent": (
+        "declared_in_kernel_gate_source_parameter_domain; "
+        "gate_beta_Alog_dtbias_descriptors_and_QKV_state_output_precision; "
+        "QKV_and_output_active_shapes_state_shapes_strides_indices_and_scalar_flags_"
+        "not_compared; no_dispatch_or_occurrence_proof"),
+})
+
+
 def subgraph_scope(role: _Wire) -> str | dict[str, _Wire]:
     if role == "grouped_gate_up_situ_quant":
         return {
             "kind": "source_verified_MX_A8W4_expert_bank_and_channel_precision",
-            "not_compared": ["routed_rows", "group_list_values", "beta", "linear_beta",
-                             "native_dispatch"],
+            "not_compared": ["routed_rows", "group_list_values", "beta", "linear_beta", "native_dispatch"],
             "work_assumption": "expected_routing_work_is_declared_not_measured",
-            "excluded_semantic_work": ["input_quantization", "routing",
-                                       "down_projection", "combine"],
+            "excluded_semantic_work": ["input_quantization", "routing", "down_projection", "combine"],
             "occurrence_identity": False,
             "prediction_coverage": mxfp4_reference_coverage(),
         }
-    if role == "situ_quant":
-        return ("active_input_output_MX_scale_shape_dtype_layout; "
-                "beta_linear_beta_activate_left_axis_rounding_and_dispatch_not_observed; "
-                "no_occurrence_proof")
-    if role == "router_selection":
-        return (
-            "active_logits_selected_weights_and_ids_shape_dtype_layout_and_hash_table_presence; "
-            "score_function_renorm_groups_bias_scaling_eps_and_table_values_not_observed; "
-            "logits_gemm_excluded; Hash_renorm_external_TopK_declared_renorm_internal; "
-            "no_dispatch_or_occurrence_proof")
-    if role == "mla_prolog":
-        return (
-            "active_token_rows_logical_parameters_cache_heads_and_query_outputs; "
-            "query_norm_output_uses_actual_lowered_activation_format_and_quantization_boundary; "
-            "physical_parameter_storage_leading_axis_grouping_rope_inputs_scales_cache_capacity_"
-            "slots_and_scalar_flags_not_compared; no_dispatch_or_occurrence_proof")
-    if role == "lightning_indexer":
-        return (
-            "active_query_weights_cache_heads_and_selected_index_shape_dtype; "
-            "cache_capacity_page_size_sequence_lengths_index_values_scores_scales_"
-            "and_scalar_flags_not_compared; no_dispatch_or_occurrence_proof")
-    if role == "quant_lightning_indexer":
-        return ("quantized_query_weights_scales_cache_head_and_indices_shape_dtype; "
-                "cache_capacity_blocksize_sequence_metadata_values_and_scalar_modes_not_compared; "
-                "no_dispatch_or_occurrence_proof")
-    if role in {"hc_pre", "hc_post"}:
-        return ("active_hyper_connection_tensor_descriptors; leading_token_grouping_"
-                "epsilon_sinkhorn_scalar_optional_pre_coefficients_not_compared; "
-                "no_dispatch_or_occurrence_proof")
-    if role == "compressor":
-        return ("active_input_parameters_state_width_rope_width_output_width_dtype; "
-                "output_reserved_rows_state_capacity_page_size_slots_rope_values_sequence_"
-                "metadata_and_scalar_flags_not_compared; no_dispatch_or_occurrence_proof")
-    if role == "grouped_gate_up_activation_quant":
-        return ("local_expert_parameter_geometry_and_operand_precision; "
-                "routed_rows_group_values_weight_packing_quant_scales_and_native_version_selection_"
-                "not_compared; no_dispatch_or_occurrence_proof")
-    if role == "kda_recurrent":
-        return ("declared_in_kernel_gate_source_parameter_domain; "
-                "gate_beta_Alog_dtbias_descriptors_and_QKV_state_output_precision; "
-                "QKV_and_output_active_shapes_state_shapes_strides_indices_and_scalar_flags_"
-                "not_compared; no_dispatch_or_occurrence_proof")
+    if isinstance(role, str) and role in _SUBGRAPH_SCOPES:
+        return _SUBGRAPH_SCOPES[role]
     return "declared_subgraph; no_observed_contract"
 
 
@@ -992,7 +962,6 @@ def subgraph_comparison_scope(
     partial = []
     msd = (
         role == "grouped_gate_up_activation_quant" and resource is not None
-        and resource["recipe"] == "ascend_w4a8_msd"
         and _fields(_fields(resource["operator"])["metadata"]).get("fusion_program_profile") == "ascend_w4a8_msd"
     )
     for item in scopes:

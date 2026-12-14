@@ -24,15 +24,17 @@ from typing import Protocol, TypedDict, runtime_checkable
 from mindie_agent.sim.catalog.weight_terms import term_bytes
 from mindie_agent.sim.catalog.weights import layer_weight_terms
 from mindie_agent.sim.ir.bindings import domain_id_text
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.runtime.contracts import Event
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.operators import OpSpec
 
 from .policy import _host_ddr_work, _OffloadExecution, _submit_offload_transfer
+
+_ROUTED_EXPERT_MEMBERS = frozenset({"grouped_gate_up", "balanced_grouped_gate_up", "grouped_expert_gemm"})
 
 
 class _ExpertLayer(TypedDict):
@@ -68,13 +70,11 @@ def _moe_geometry(parsed: CaseSpec, memory: Memory, batch_tokens: int) -> _MoeGe
         stage = memory.layer_stage[plan.index] if plan.index < len(memory.layer_stage) else 0
         stage_routed[stage] += routed_bytes
         layers.append({
-            "layer": int(plan.index), "stage": int(stage),
-            "num_experts": int(plan.num_experts), "top_k": int(plan.top_k),
-            "local_experts_per_rank": int(local_experts),
+            "layer": int(plan.index), "stage": int(stage), "num_experts": int(plan.num_experts),
+            "top_k": int(plan.top_k), "local_experts_per_rank": int(local_experts),
             "one_expert_bytes_per_rank": float(routed_bytes / local_experts),
             "routed_expert_bytes_per_rank": float(routed_bytes),
-            "active_experts_per_rank": _active_experts_per_rank(
-                int(plan.num_experts), int(plan.top_k), batch_tokens, parallel.ep),
+            "active_experts_per_rank": _active_experts_per_rank(int(plan.num_experts), int(plan.top_k), batch_tokens, parallel.ep),
             "ddr_bytes": 0.0,
         })
     return {"layers": layers, "stage_routed_bytes": stage_routed}
@@ -86,8 +86,7 @@ def _expected_active_experts(num_experts: int, batch_tokens: int, top_k: int) ->
     k = min(int(num_experts), int(top_k))
     if k >= num_experts:
         return float(num_experts)
-    miss_per_token = 1.0 - float(k) / float(num_experts)
-    expected = float(num_experts) * (1.0 - pow(miss_per_token, batch_tokens))
+    expected = float(num_experts) * (1.0 - pow(1.0 - float(k) / float(num_experts), batch_tokens))
     return min(float(num_experts), max(0.0, expected))
 
 
@@ -95,33 +94,33 @@ def _active_experts_per_rank(num_experts: int, top_k: int, batch_tokens: int, ep
     return _expected_active_experts(num_experts, batch_tokens, top_k) / float(max(1, ep))
 
 
-def is_routed_expert_entry_op(op: OpSpec) -> bool:
-    if op.layer < 0:
+def _is_routed_expert_entry_node(node: LogicalOpNode) -> bool:
+    if node.layer_idx < 0:
         return False
-    recipes = {"grouped_gate_up", "balanced_grouped_gate_up", "grouped_expert_gemm"}
-    matrix = op.execution.matrix
+    matrix = node.execution.matrix
     return (
-        op.family == "grouped_gemm" or op.recipe in recipes
-        or matrix.present and domain_id_text(matrix.value.quant_category) == "routed_expert"
-        or bool(recipes.intersection(op.execution.fusion.member_recipes))
-        or any(domain_id_text(phase.family) == "grouped_gemm" for phase in op.execution.fusion.fusion_phases)
+        node.semantic_kind == "grouped_gemm"
+        or (matrix.present and domain_id_text(matrix.value.quant_category) == "routed_expert")
+        or bool(_ROUTED_EXPERT_MEMBERS.intersection(node.execution.fusion.member_recipes))
+        or any(domain_id_text(phase.family) == "grouped_gemm" for phase in node.execution.fusion.fusion_phases)
     )
 
 
-def _resolve_active_experts_from_op(op: OpSpec | None) -> float | None:
+def is_routed_expert_entry_op(op: LogicalOpNode) -> bool:
+    return _is_routed_expert_entry_node(op)
+
+
+def _resolve_active_experts_from_op(op: LogicalOpNode | None) -> float | None:
     if op is None:
         return None
-    moe = op.execution.moe
-    lowering = op.execution.lowering
+    moe, lowering = op.execution.moe, op.execution.lowering
     if moe.expected_active_experts.present:
         return moe.expected_active_experts.value
     if lowering.matrix_groups.present:
         return float(lowering.matrix_groups.value)
     if lowering.matrix_group_rows:
         return float(sum(rows > 0 for rows in lowering.matrix_group_rows))
-    if moe.routing_realization.present:
-        return float(moe.routing_realization.value.active_experts_per_rank)
-    return None
+    return float(moe.routing_realization.value.active_experts_per_rank) if moe.routing_realization.present else None
 
 
 class _Groups(Protocol):
@@ -147,30 +146,25 @@ def _ep_rank_indices_for_stage(
 
 def _offloaded_experts(experts: tuple[int, ...], ratio: float) -> frozenset[int]:
     """Place the configured whole-expert quota evenly across the local bank."""
-    size = len(experts)
-    quota = round(size * ratio)
+    size, quota = len(experts), round(len(experts) * ratio)
     return frozenset(expert for index, expert in enumerate(experts)
                      if ((index + 1) * quota + size // 2) // size > (index * quota + size // 2) // size)
 
 
 def schedule_expert_layer_offload(
     execution: _OffloadExecution, prefix: str, replica: int, stage: int, layer: int,
-    valid_tokens: int, input_ready: Event, op: OpSpec | None = None,
+    valid_tokens: int, input_ready: Event, op: LogicalOpNode | None = None,
 ) -> Event | None:
     """Fetch whole missed experts from the worker-local offload placement."""
     policy = execution.offload_policy
-    if policy is None or policy.expert_ddr_ratio <= 0:
+    layers = execution.case.model.layer_plans
+    if policy is None or policy.expert_ddr_ratio <= 0 or not 0 <= layer < len(layers) or layers[layer].ffn != "moe":
         return None
-    case = execution.case
-    layers = case.model.layer_plans
-    if not 0 <= layer < len(layers) or layers[layer].ffn != "moe":
-        return None
-    plan = layers[layer]
+    case, plan = execution.case, layers[layer]
     expert_count = plan.num_experts
     if expert_count <= 0:
         return None
-    parallel = case.runtime.parallel
-    quant = case.model.quant.value_or(QuantSpec("bf16"))
+    parallel, quant = case.runtime.parallel, case.model.quant.value_or(QuantSpec("bf16"))
     terms = tuple(term for term in layer_weight_terms(plan, case.model) if term.category == "routed_expert")
     ledger = op.execution.moe.assignment_ledger if op is not None else Slot.empty()
     rows = ledger.value.rank_expert_rows if ledger.present else ()
@@ -181,9 +175,8 @@ def schedule_expert_layer_offload(
     placement = ledger.value.expert_placement if ledger.present else "strided_ep"
 
     def miss_bytes(rank: int) -> float:
-        experts: tuple[int, ...]
         if ep > expert_count:
-            experts = (rank % expert_count,)
+            experts: tuple[int, ...] = (rank % expert_count,)
         elif placement == "contiguous_ep":
             quotient, remainder = divmod(expert_count, ep)
             start = rank * quotient + min(rank, remainder)
@@ -191,27 +184,21 @@ def schedule_expert_layer_offload(
         else:
             experts = tuple(range(rank, expert_count, ep))
         offloaded = _offloaded_experts(experts, policy.expert_ddr_ratio)
-        active = (tuple(expert for expert, count in zip(experts, rows[rank], strict=True) if count > 0)
+        active = (tuple(e for e, c in zip(experts, rows[rank], strict=True) if c > 0)
                   if rank < len(rows) else experts[:active_count])
-        misses = tuple(expert for expert in active if expert in offloaded)
-        # A hit retains the entire expert in the local working set.
+        misses = tuple(e for e in active if e in offloaded)
         misses = misses[round(len(misses) * policy.mtp_ffn_hit_rate):]
-        return sum(
-            term_bytes(replace(term, resident_count=Slot.of(1), expert_ids=(expert,)),
-                       quant, parallel, case.machine.ranks_per_node)
-            for expert in misses for term in terms
-        )
+        return sum(term_bytes(replace(t, resident_count=Slot.of(1), expert_ids=(e,)), quant, parallel, case.machine.ranks_per_node)
+                   for e in misses for t in terms)
 
     stage_dies = execution.stage_dies.get((replica, stage), ())
     ranks = _ep_rank_indices_for_stage(execution, replica, stage, stage_dies, ep)
     by_ep = {rank: miss_bytes(rank) for rank in (set(ranks.values()) if ranks else {0})}
-    rank_ddr_bytes: dict[int | None, float] = {rank: by_ep[index] for rank, index in ranks.items()}
     ddr_bytes = max(by_ep.values())
     if ddr_bytes <= 0:
         return None
-    work = _host_ddr_work(
-        execution, replica, stage, "h2d", ddr_bytes, rank_ddr_bytes=rank_ddr_bytes,
-    )
+    rank_ddr_bytes: dict[int | None, float] = {rank: by_ep[index] for rank, index in ranks.items()}
+    work = _host_ddr_work(execution, replica, stage, "h2d", ddr_bytes, rank_ddr_bytes=rank_ddr_bytes)
     return _submit_offload_transfer(
         execution.engine, f"{prefix}:s{stage}.l{layer}:expert_ddr_offload", work,
         after=(input_ready,), latency_us=policy.ddr_startup_latency_us("h2d"),

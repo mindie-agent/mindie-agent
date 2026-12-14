@@ -19,8 +19,6 @@
 """
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Protocol, TypedDict
@@ -29,13 +27,20 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, J
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
     is_wire_null,
-    plain_json_object,
     wire_array,
     wire_integer,
     wire_number,
 )
 from mindie_agent.sim.schema.model import LayerPlan, MlaSpec, ModelSpec
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, QuantSpec, merge_source
+from mindie_agent.sim.schema.model_types import (
+    AuxiliarySpec,
+    DraftSpec,
+    ModelCoverageReport,
+    ModelLoweringHints,
+    QuantSpec,
+    hydrate_model_lowering_hints_bridge,
+    merge_source,
+)
 
 from .hf_config import (
     declared_context,
@@ -480,26 +485,35 @@ def _dit_config(c: Mapping[str, JsonValue]) -> Slot[Mapping[str, JsonValue]]:
     return Slot.of({**config, "double_stream_layers": dual, "single_stream_layers": single})
 
 
-def _composable_metadata(
-    c: Mapping[str, JsonValue], config: Mapping[str, JsonValue], gaps: Sequence[str],
-    unknown: Sequence[str], dit_config: Slot[Mapping[str, JsonValue]],
-) -> tuple[tuple[str, JsonValue], ...]:
+def _composable_typed_metadata(
+    c: Mapping[str, JsonValue],
+    gaps: Sequence[str],
+    unknown: Sequence[str],
+    dit_config: Slot[Mapping[str, JsonValue]],
+) -> tuple[str, int, ModelCoverageReport, ModelLoweringHints]:
     rope: JsonObject = declared_rope(c)
     context: JsonObject = declared_context(c)
-    fields: JsonObject = {
-        "model_coverage": "partial" if gaps else "complete",
-        "unmodeled_features": [*gaps],
-        "degraded_submodules": [
-            gap for gap in gaps
-            if "proxy" in gap or "unmodeled" in gap or "unresolved" in gap
-            or "_core" in gap or gap.startswith("core_")
-        ],
-        "unrecognized_config_fields": {field: c[field] for field in unknown},
-        "source_config_sha256": hashlib.sha256(json.dumps(
-            plain_json_object(dict(config)), sort_keys=True,
-            separators=(",", ":")).encode()).hexdigest(),
-        "source_model_type": str(c.get("model_type", "")),
-        "declared_quantization": c.get("quantization_config", {}),
+    degraded = tuple(
+        gap for gap in gaps
+        if "proxy" in gap or "unmodeled" in gap or "unresolved" in gap
+        or "_core" in gap or gap.startswith("core_")
+    )
+    source_model_type = str(c["model_type"]) if "model_type" in c else ""
+    max_pos = (
+        wire_integer(context["max_position_embeddings"], "invalid_max_position_embeddings")
+        if "max_position_embeddings" in context else 0
+    )
+    typed_coverage = ModelCoverageReport(
+        status="partial" if gaps else "complete",
+        unmodeled_features=tuple(gaps),
+        degraded_submodules=degraded,
+        unrecognized_config_fields=tuple(sorted(str(field) for field in unknown)),
+    )
+    declared_quant: JsonValue = {}
+    if "quantization_config" in c:
+        declared_quant = c["quantization_config"]
+    hint_fields: JsonObject = {
+        "declared_quantization": declared_quant,
         **({"dit_config": dict(dit_config.value)} if dit_config.present else {}),
         **({"routed_scaling_factor": c["routed_scaling_factor"]}
            if isinstance(c.get("routed_scaling_factor"), (int, float))
@@ -507,10 +521,9 @@ def _composable_metadata(
         **({"ngram_embedding": _config_section(c["ngram_embedding"])}
            if isinstance(c.get("ngram_embedding"), Mapping) else {}),
         **({"rope_parameters": rope} if rope else {}),
-        **({"max_position_embeddings": wire_integer(context["max_position_embeddings"], "invalid_max_position_embeddings")}
-           if "max_position_embeddings" in context else {}),
     }
-    return tuple(sorted(fields.items()))
+    typed_hints = hydrate_model_lowering_hints_bridge(tuple(sorted(hint_fields.items())))
+    return source_model_type, max_pos, typed_coverage, typed_hints
 
 
 def _composable_plans(
@@ -664,7 +677,6 @@ def build_composable(
         _language_model_only,
         _profile,
         _with_language_model_scope,
-        entry_value,
         flatten_config,
     )
 
@@ -695,11 +707,8 @@ def build_composable(
             declaration = dict(aux.value.mtp.value.source)["declaration"]
             gaps = [gap for gap in gaps if gap != f"optional_draft_structure_unresolved:{declaration}"]
     quant, quant_gaps = _resolve_composable_quant(c)
-    if family == "standard_deepseek" and any(p.owns_index_k for p in plans):
-        if not quant.index_dtype:
-            raise ModelingError("model_index_dtype_required")
-        if quant.index_dtype == "bf16" and quant.index_scale_dtype in {"", "none"}:
-            quant = replace(quant, index_dtype="int8", index_scale_dtype="fp16")
+    if family == "standard_deepseek" and any(p.owns_index_k for p in plans) and not quant.index_dtype:
+        raise ModelingError("model_index_dtype_required")
     gaps.extend(quant_gaps)
     if c.get("hidden_act", "silu") not in {"silu", "swiglu", "situ"}:
         gaps.append(f"ffn_activation:{c['hidden_act']}:silu_proxy")
@@ -742,7 +751,9 @@ def build_composable(
                    compress_ratio=mla_plan.compress_ratio,
                    sliding_window=mla_plan.window)
            if mla_plan else None)
-    metadata = _composable_metadata(c, config, gaps, unknown, dit_config)
+    source_model_type, max_pos, typed_coverage, typed_hints = _composable_typed_metadata(
+        c, gaps, unknown, dit_config,
+    )
     model = ModelSpec(
         name=key, layers=len(plans), body_layers=len(plans), hidden_size=h,
         num_heads=first.num_heads, num_kv_heads=first.num_kv_heads, head_dim=first.head_dim,
@@ -758,7 +769,11 @@ def build_composable(
         zero_expert_num=max((int(p.zero_expert_num or 0) for p in plans), default=0),
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
         expert_routing_source="uniform", layer_plans=tuple(plans), mla=Slot.of(mla) if mla is not None else EMPTY_SLOT,
-        auxiliary=aux, vision=vision_spec, metadata=metadata,
+        auxiliary=aux, vision=vision_spec,
+        source_model_type=source_model_type,
+        max_position_embeddings=max_pos,
+        coverage=typed_coverage,
+        lowering_hints=typed_hints,
         state_bytes_per_request=sum(p.state_bytes_total for p in plans),
     )
     from .model_facts import _model_weight_totals, with_catalog_facts
@@ -772,7 +787,7 @@ def build_composable(
         ("parameter_count_body", params), ("resident_weight_bytes_body", weights),
         ("parameter_count_optional_draft", draft_params), ("optional_draft_weight_bytes", draft_weights),
         ("cache_row_bytes_by_layer", [[layer, size] for layer, size in cache_row_bytes_by_layer(model)]),
-        ("model_coverage", entry_value(model.metadata, "model_coverage").value),
+        ("model_coverage", model.coverage.status),
         ("attention_types", {kind: sum(p.attention == kind for p in plans)
                              for kind in sorted({p.attention for p in plans})}),
         ("ffn_types", {kind: sum(p.ffn == kind for p in plans)

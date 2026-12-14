@@ -223,7 +223,6 @@ class MatrixExecutionDeclaration:
 
 @dataclass(frozen=True, slots=True)
 class Mc2RoutingDeclaration:
-    """Rank-local dispatch or combine protocol inputs and directed peer payloads."""
     width: Slot[int] = EMPTY_SLOT
     experts: Slot[int] = EMPTY_SLOT
     ep: Slot[int] = EMPTY_SLOT
@@ -247,6 +246,7 @@ class Mc2RoutingDeclaration:
     uniform_payload_bytes: Slot[float] = EMPTY_SLOT
     kind: Slot[Literal["dispatch", "combine"]] = EMPTY_SLOT
     dispatch_quant: Slot[Literal["none", "mx", "per_token_int8"]] = EMPTY_SLOT
+    comm_quant_mode: Slot[int] = EMPTY_SLOT
     route_matrix: tuple[tuple[int, ...], ...] = ()
     route_matrix_bytes: tuple[tuple[float, ...], ...] = ()
     source_token_mask: Slot[tuple[int, ...]] = EMPTY_SLOT
@@ -260,7 +260,8 @@ class Mc2RoutingDeclaration:
             "payload_basis": encode(self.payload_basis), "moe_expected_pairing": encode(self.moe_expected_pairing),
             "source_assignments": encode(self.source_assignments), "received_assignments": encode(self.received_assignments),
             "source_tokens": encode(self.source_tokens), "valid_source_tokens": encode(self.valid_source_tokens),
-            "uniform_payload_bytes": encode(self.uniform_payload_bytes), "kind": encode(self.kind), "dispatch_quant": encode(self.dispatch_quant),
+            "uniform_payload_bytes": encode(self.uniform_payload_bytes), "kind": encode(self.kind),
+            "dispatch_quant": encode(self.dispatch_quant), "comm_quant_mode": encode(self.comm_quant_mode),
             "route_matrix": encode(self.route_matrix), "route_matrix_bytes": encode(self.route_matrix_bytes), "source_token_mask": encode(self.source_token_mask),
         }
 
@@ -553,8 +554,9 @@ class RegionAddressRun:
     row_bytes: int
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {"base_byte": encode(self.base_byte), "stride_bytes": encode(self.stride_bytes),
-                "rows": encode(self.rows), "row_bytes": encode(self.row_bytes)}
+        return {"base_byte": encode(self.base_byte), "stride_bytes": encode(self.stride_bytes), "rows": encode(self.rows), "row_bytes": encode(self.row_bytes)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.base_byte), wire(self.stride_bytes), wire(self.rows), wire(self.row_bytes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,10 +571,9 @@ class RegionTensorObligation:
     required_final_visibility: Slot[Literal["owner", "die", "device", "host"]] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {"die": encode(self.die), "allocation_id": encode(self.allocation_id),
-                "tensor_version": encode(self.tensor_version), "ranges": encode(self.ranges),
-                "address_runs": encode(self.address_runs), "initial_residency": encode(self.initial_residency),
-                "required_final_visibility": encode(self.required_final_visibility)}
+        return {"die": encode(self.die), "allocation_id": encode(self.allocation_id), "tensor_version": encode(self.tensor_version), "ranges": encode(self.ranges), "address_runs": encode(self.address_runs), "initial_residency": encode(self.initial_residency), "required_final_visibility": encode(self.required_final_visibility)}
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.die), wire(self.allocation_id), wire(self.tensor_version), wire(self.ranges), wire(self.address_runs), wire(self.initial_residency), wire(self.required_final_visibility))
 
 
 @dataclass(frozen=True, slots=True)

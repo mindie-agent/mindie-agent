@@ -10,13 +10,11 @@
 
 """Regression tests for solver track selection and the authoritative roofline."""
 from shlex import split
-from zipfile import ZipFile
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import solve
 from mindie_agent.sim.public import sdk
-from mindie_agent.sim.rewrite.schema import Edit, OpRef, RewritePlan, SelectTemplate, plan_sha256
 from mindie_agent.sim.schema.common import ModelingError
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -58,7 +56,11 @@ def test_modeling_runs_the_target_sweep_and_committed_replay(entrypoint, kwargs,
     assert replay["phase"] == "prefill"
     assert replay["step_ms"] == pytest.approx(comparison["after"]["ttft_ms"])
     strict_replay = strict["iso_sla_comparison"]["after"]["replay"]
-    assert replay["execution_key_sha256"] != strict_replay["execution_key_sha256"]
+    bounds = comparison["after"]["modeling"]
+    assert bounds["origin_receipt_sha256"] == replay["origin_receipt_sha256"]
+    assert bounds["physical_plan_sha256"] == replay["plan_sha256"] == strict_replay["plan_sha256"]
+    assert bounds["t_sim_ns"] == pytest.approx(replay["step_ms"] * 1e6)
+    assert 0 < bounds["l_hw_global_ns"] <= bounds["l_arch_practical_ns"] <= bounds["t_sim_ns"]
 
 
 def test_bound_track_comparison_solves_both_tracks():
@@ -86,37 +88,15 @@ def test_simulation_compare_track_alone_uses_that_track():
     assert "--target-track" not in args
 
 
-def test_unbound_formula_requires_target_track_or_rewrite_plan():
-    with pytest.raises(ModelingError, match="unbound_formula_requires_target_track_or_rewrite_plan"):
+def test_unbound_formula_requires_target_track():
+    with pytest.raises(ModelingError, match="unbound_formula_requires_target_track"):
         solve.solve_deployment(
             _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="modeling", target_track="proposed", allow_unbound_formula=True,
         )
 
 
-def test_strict_rewrite_replays_supplied_plan_and_exports_comparison(tmp_path):
-    plan = RewritePlan()
-    workbook = tmp_path / "rewrite.xlsx"
-    result = sdk.solve_deployment(
-        _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation", rewrite_plan=plan, xlsx_path=workbook,
-    )
-
-    comparison = result["iso_sla_comparison"]
-    assert comparison["status"] == "compared"
-    assert comparison["allow_unbound_formula"] is False
-    assert comparison["after"]["prefill_sizing_basis"] == "composed_track_prefill_replay"
-    assert comparison["after"]["replay"]["plan_sha256"] == plan_sha256(plan)
-    assert result["exports"]["replay_basis"] == "canonical_hub_winner"
-    with ZipFile(workbook) as archive:
-        assert archive.testzip() is None
 
 
-def test_rewrite_with_wrong_graph_framing_reports_the_root_error():
-    edit = Edit("select", operation=SelectTemplate(OpRef("atom", "matmul"), "K1", "gemm"))
-    with pytest.raises(ModelingError, match="rewrite_digest_mismatch:base_graph_sha256"):
-        solve.solve_deployment(
-            _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation",
-            rewrite_plan=RewritePlan(base_graph_sha256="0" * 64, edits=(edit,)),
-        )
 
 
 def test_infeasible_target_preserves_sla_witness():
@@ -130,12 +110,20 @@ def test_infeasible_target_preserves_sla_witness():
     assert "replay" not in comparison["after"]
 
 
-def test_coupled_target_replay_surfaces_sweep_error():
-    with pytest.raises(ModelingError, match="coupled_target_replay_unavailable"):
-        solve.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **{
-            **_SCENARIO, "target_track": "target", "deployment_mode": "pd_disaggregated", "num_devices": 2, "output_tokens": 8,
-            "tpot_slo_ms": 50.0,
-        })
+def test_coupled_target_replays_the_selected_decode_role():
+    result = solve.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **{
+        **_SCENARIO, "target_track": "target", "deployment_mode": "pd_disaggregated", "num_devices": 2,
+        "output_tokens": 8, "tpot_slo_ms": 50.0,
+    })
+    after = result["iso_sla_comparison"]["after"]
+    assert after["winner_mode"] == "pd_disaggregated"
+    assert after["decode_sizing_basis"] == "composed_track_sla_ramp"
+    replay = after["replay"]
+    assert replay["phase"] == "decode"
+    assert replay["sla_dimension"]["metric"] == "tpot_ms"
+    assert replay["sla_dimension"]["observed"] == pytest.approx(replay["step_ms"])
+    assert replay["sla_dimension"]["status"] == "UNRESOLVED"
+    assert replay["origin_receipt_sha256"] == after["modeling"]["origin_receipt_sha256"]
 
 
 def test_ablation_and_export_preserve_hub_winner_roofline(tmp_path):

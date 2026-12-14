@@ -39,14 +39,13 @@ from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTrafficRow
 from mindie_agent.sim.ir.op_contracts import PeerTraffic as PeerTrafficDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import Link, MessageFlow
-from mindie_agent.sim.schema.operators import OpSpec
 
 from ..communication import CommunicationWork, RoutedMessage
 from .peer_traffic import PeerTraffic, _peer_totals_match
@@ -58,6 +57,10 @@ from .ring_pairwise import (
     PairwisePlan,
     RingGroup,
     RingPlan,
+    _accumulate_hop_resources,
+    _canonical_collective_family,
+    _collective_dtype,
+    _CollectiveOp,
 )
 from .transport import (
     DEFAULT_MAX_PHYSICAL_CHUNKS,
@@ -69,7 +72,19 @@ from .transport import (
     chunk_size_at,
     chunk_sizes,
 )
-from .waves import WaveGroup, WavePlan, _recipe_algorithm
+from .waves import (
+    WaveGroup,
+    WavePlan,
+    _collective_api_bytes,
+    _collective_axis_default,
+    _collective_is_megamoe,
+    _collective_link_bytes,
+    _collective_local_copy_bytes,
+    _collective_op_id,
+    _collective_sharding,
+    _collective_stage,
+    _recipe_algorithm,
+)
 from .waves import collective_family as collective_family
 
 if TYPE_CHECKING:
@@ -83,6 +98,7 @@ _JointPlan: TypeAlias = "RingPlan | PairwisePlan | OneShotPlan | DirectMeshPlan 
 _RankGroups: TypeAlias = tuple[tuple[int, ...], ...]
 _RankCapacities: TypeAlias = Mapping[int, float] | tuple[tuple[int, float], ...]
 _RankBuffers: TypeAlias = Mapping[int, str] | tuple[tuple[int, str], ...]
+_BindingValue = TypeVar("_BindingValue")
 
 MAX_TRANSPORT_BINDINGS = 8192
 MAX_BAND_COLLECTIVE_PLAN_CACHE = 4096
@@ -95,12 +111,6 @@ DIRECT_MESH_PHASES = MappingProxyType({
 DIRECT_MESH_MAX_PEERS = 8
 ONESHOT_FAMILIES = frozenset({
     "allreduce", "reduce_scatter", "allgather", "alltoall", "alltoallv",
-})
-_COLLECTIVE_FAMILY_ALIASES = MappingProxyType({
-    "all_reduce": "allreduce",
-    "all_gather": "allgather",
-    "all_to_all": "alltoall",
-    "all_to_all_v": "alltoallv",
 })
 
 
@@ -200,11 +210,11 @@ if TYPE_CHECKING:
         ) -> _RankGroups: ...
 
         def startup_descriptor(
-            self, op: OpSpec, group_size: int, *, startup_mode: Slot[str],
+            self, op: _CollectiveOp, group_size: int, *, startup_mode: Slot[str],
         ) -> CollectiveStartup: ...
 
         def messages(
-            self, op: OpSpec, replica: int, volume: float, *, rail_id: int | str | None,
+            self, op: _CollectiveOp, replica: int, volume: float, *, rail_id: int | str | None,
             planning: CollectivePlanningOptions,
         ) -> Iterator[tuple[MessageFlow, int]]: ...
 
@@ -212,13 +222,13 @@ if TYPE_CHECKING:
 
         def mesh_phase_startup_ms(self, links: Iterable[Link]) -> float: ...
 
-        def bound_mesh_plan(self, op: OpSpec, replica: int) -> DirectMeshPlan | None: ...
+        def bound_mesh_plan(self, op: _CollectiveOp, replica: int) -> DirectMeshPlan | None: ...
 
-        def bind_oneshot_plan(self, op: OpSpec, replica: int, plan: OneShotPlan, *, volume: float) -> None: ...
+        def bind_oneshot_plan(self, op: _CollectiveOp, replica: int, plan: OneShotPlan, *, volume: float) -> None: ...
 
-        def clear_oneshot_plan(self, op: OpSpec, replica: int) -> None: ...
+        def clear_oneshot_plan(self, op: _CollectiveOp, replica: int) -> None: ...
 
-        def bound_oneshot_plan(self, op: OpSpec, replica: int, *, volume: float | None) -> OneShotPlan | None: ...
+        def bound_oneshot_plan(self, op: _CollectiveOp, replica: int, *, volume: float | None) -> OneShotPlan | None: ...
 
 
 def _band_plan_cache_key(
@@ -253,6 +263,38 @@ def _retag_band_plan_communicator(plan: BandCollectivePlan | None, comm_id: str)
             for group in plan.groups
         ),
     )
+
+
+def _bind_uniform_peer_traffic(sharding: OpShardingContract, family: str, unique_groups: _RankGroups) -> PeerTraffic | None:
+    if family not in {"alltoall", "alltoallv"}:
+        raise ModelingError("peer_traffic_requires_peer_collective")
+    sizes = {len(ranks) for ranks in unique_groups}
+    if len(sizes) > 1:
+        raise ModelingError("peer_traffic_group_size_inconsistent")
+    return bind_peer_traffic(sharding.peer_traffic.value, next(iter(sizes))) if sizes else None
+
+
+def _record_replica_binding(
+    table: dict[_InvocationKey, _BindingValue], op: _CollectiveOp, op_id: str,
+    replicas: tuple[int, ...], value: _BindingValue,
+) -> None:
+    if len(table) >= MAX_TRANSPORT_BINDINGS:
+        table.clear()
+    for replica in replicas:
+        table[(id(op), replica)] = value
+        table[(op_id, replica)] = value
+
+
+def _parse_positive_chunk_bytes(chunk_bytes: float | None) -> float | None:
+    if chunk_bytes is None:
+        return None
+    try:
+        chunk = float(chunk_bytes)
+    except (TypeError, ValueError):
+        raise ModelingError(f"transport_chunk_bytes_invalid:{chunk_bytes}") from None
+    if not math.isfinite(chunk) or chunk <= 0:
+        raise ModelingError(f"transport_chunk_bytes_invalid:{chunk_bytes}")
+    return chunk
 
 
 class _TopologyPlansMixin:
@@ -295,16 +337,7 @@ class _TopologyPlansMixin:
                 or max_physical_chunks < 1):
             raise ModelingError(
                 f"transport_max_physical_chunks_invalid:{max_physical_chunks}")
-        if chunk_bytes is not None:
-            try:
-                chunk = float(chunk_bytes)
-            except (TypeError, ValueError):
-                raise ModelingError(
-                    f"transport_chunk_bytes_invalid:{chunk_bytes}") from None
-            if not math.isfinite(chunk) or chunk <= 0:
-                raise ModelingError(f"transport_chunk_bytes_invalid:{chunk_bytes}")
-        else:
-            chunk = None
+        chunk = _parse_positive_chunk_bytes(chunk_bytes)
         try:
             startup = float(hop_startup_us or 0.0)
         except (TypeError, ValueError):
@@ -408,15 +441,15 @@ class _TopologyPlansMixin:
             tuple(sorted(capacity)), tuple(buffer_ids), startup,
             tuple(unknowns))
 
-    def _joint_groups(self, op: OpSpec, participants: Mapping[int, float]) -> tuple[str, _RankGroups, dict[int, float]]:
+    def _joint_groups(self, op: _CollectiveOp, participants: Mapping[int, float]) -> tuple[str, _RankGroups, dict[int, float]]:
         """Resolve complete physical groups and one volume per source rank."""
         if TYPE_CHECKING:
             assert isinstance(self, _PlanningTopology)
         if not isinstance(participants, Mapping):
             raise ModelingError("joint_collective_participants_must_be_mapping")
-        sharding = op.sharding
+        sharding = _collective_sharding(op)
         axis = collective_group_axis(sharding)
-        stage = sharding.source_stage.value_or(op.stage)
+        stage = _collective_stage(op)
         if not 0 <= stage < self.parallel.pp:
             raise ModelingError(f"joint_collective_source_stage_invalid:{stage}")
         values = {}
@@ -473,7 +506,7 @@ class _TopologyPlansMixin:
         return collective_family(op), tuple(groups), volume_by_rank
 
     def joint_plan(
-        self, op: OpSpec, participants: Mapping[int, float], *, algorithm: str = "ring",
+        self, op: _CollectiveOp, participants: Mapping[int, float], *, algorithm: str = "ring",
         max_inflight_per_rank: int | None = 1, chunk_bytes: float | None = None,
         hop_startup_us: float = 0.0, receive_capacity_bytes: _RankCapacities | None = None,
         receive_buffer_ids: _RankBuffers | None = None,
@@ -486,7 +519,7 @@ class _TopologyPlansMixin:
         if TYPE_CHECKING:
             assert isinstance(self, _PlanningTopology)
         if transport is not None:
-            options = TransportOptions.from_mapping(transport)
+            resolved = TransportOptions.from_mapping(transport)
             if (chunk_bytes is not None or receive_capacity_bytes is not None
                     or receive_buffer_ids is not None
                     or receive_capacity_bytes_per_peer is not None
@@ -496,42 +529,28 @@ class _TopologyPlansMixin:
                     or max_physical_chunks != DEFAULT_MAX_PHYSICAL_CHUNKS
                     or rail_id is not None):
                 raise ModelingError("transport_options_conflict")
-            chunk_bytes = options.chunk_bytes.value if options.chunk_bytes.present else None
-            hop_startup_us = options.hop_startup_us
-            receive_capacity_bytes = options.receive_capacity_bytes
-            receive_buffer_ids = options.receive_buffer_ids
-            receive_capacity_bytes_per_peer = (
-                options.receive_capacity_bytes_per_peer.value if options.receive_capacity_bytes_per_peer.present else None)
-            receive_buffer_id = options.receive_buffer_id.value if options.receive_buffer_id.present else None
-            max_inflight_per_rank = options.max_inflight_per_rank.value if options.max_inflight_per_rank.present else None
-            max_physical_chunks = options.max_physical_chunks.value if options.max_physical_chunks.present else None
-            rail_id = options.rail_id.value if options.rail_id.present else None
         else:
-            if receive_capacity_bytes is None:
-                receive_capacity_bytes = ()
-            elif isinstance(receive_capacity_bytes, Mapping):
-                receive_capacity_bytes = tuple(sorted(
-                    (int(rank), float(val)) for rank, val in receive_capacity_bytes.items()))
-            else:
-                receive_capacity_bytes = tuple(sorted(
-                    (int(rank), float(val)) for rank, val in receive_capacity_bytes))
-            if receive_buffer_ids is None:
-                receive_buffer_ids = ()
-            elif isinstance(receive_buffer_ids, Mapping):
-                receive_buffer_ids = tuple(sorted(
-                    (int(rank), str(val)) for rank, val in receive_buffer_ids.items()))
-            else:
-                receive_buffer_ids = tuple(sorted(
-                    (int(rank), str(val)) for rank, val in receive_buffer_ids))
-        resolved = TransportOptions(
-            chunk_bytes=Slot.of(chunk_bytes) if chunk_bytes is not None else Slot(), hop_startup_us=hop_startup_us,
-            receive_capacity_bytes=receive_capacity_bytes,
-            receive_buffer_ids=receive_buffer_ids,
-            receive_capacity_bytes_per_peer=Slot.of(receive_capacity_bytes_per_peer) if receive_capacity_bytes_per_peer is not None else Slot(),
-            receive_buffer_id=Slot.of(receive_buffer_id) if receive_buffer_id is not None else Slot(),
-            max_inflight_per_rank=Slot.of(max_inflight_per_rank) if max_inflight_per_rank is not None else Slot(),
-            max_physical_chunks=Slot.of(max_physical_chunks) if max_physical_chunks is not None else Slot(),
-            rail_id=TransportOptions.from_mapping({"rail_id": rail_id if rail_id is not None else JsonNull.NULL}).rail_id)
+            cap_items = receive_capacity_bytes.items() if isinstance(receive_capacity_bytes, Mapping) else (receive_capacity_bytes if receive_capacity_bytes is not None else ())
+            buf_items = receive_buffer_ids.items() if isinstance(receive_buffer_ids, Mapping) else (receive_buffer_ids if receive_buffer_ids is not None else ())
+            resolved = TransportOptions(
+                chunk_bytes=Slot.of(chunk_bytes) if chunk_bytes is not None else Slot(),
+                hop_startup_us=hop_startup_us,
+                receive_capacity_bytes=tuple(sorted((int(rank), float(val)) for rank, val in cap_items)),
+                receive_buffer_ids=tuple(sorted((int(rank), str(val)) for rank, val in buf_items)),
+                receive_capacity_bytes_per_peer=Slot.of(receive_capacity_bytes_per_peer) if receive_capacity_bytes_per_peer is not None else Slot(),
+                receive_buffer_id=Slot.of(receive_buffer_id) if receive_buffer_id is not None else Slot(),
+                max_inflight_per_rank=Slot.of(max_inflight_per_rank) if max_inflight_per_rank is not None else Slot(),
+                max_physical_chunks=Slot.of(max_physical_chunks) if max_physical_chunks is not None else Slot(),
+                rail_id=TransportOptions.from_mapping({"rail_id": rail_id if rail_id is not None else JsonNull.NULL}).rail_id,
+            )
+        chunk_bytes = resolved.chunk_bytes.value if resolved.chunk_bytes.present else None
+        hop_startup_us = resolved.hop_startup_us
+        receive_capacity_bytes = resolved.receive_capacity_bytes
+        receive_buffer_ids = resolved.receive_buffer_ids
+        receive_capacity_bytes_per_peer = resolved.receive_capacity_bytes_per_peer.value if resolved.receive_capacity_bytes_per_peer.present else None
+        receive_buffer_id = resolved.receive_buffer_id.value if resolved.receive_buffer_id.present else None
+        max_inflight_per_rank = resolved.max_inflight_per_rank.value if resolved.max_inflight_per_rank.present else None
+        max_physical_chunks = resolved.max_physical_chunks.value if resolved.max_physical_chunks.present else None
         rail_id = resolved.rail_id.value if resolved.rail_id.present else None
         if algorithm not in {"ring", "pairwise", "oneshot", "direct_peer", "direct_mesh",
                              "startup_waves"}:
@@ -549,14 +568,10 @@ class _TopologyPlansMixin:
                 "startup_waves_collective_does_not_accept_per_rank_receive_capacity")
         family, unique_groups, volume_by_rank = self._joint_groups(
             op, participants)
-        sharding = op.sharding
-        op_id = op.op_id
+        sharding = _collective_sharding(op)
+        op_id = _collective_op_id(op)
         bound_replicas = tuple(sorted(int(replica) for replica in participants))
-        if len(self._transport_bindings) >= MAX_TRANSPORT_BINDINGS:
-            self._transport_bindings.clear()
-        for replica in bound_replicas:
-            self._transport_bindings[(id(op), replica)] = resolved
-            self._transport_bindings[(op_id, replica)] = resolved
+        _record_replica_binding(self._transport_bindings, op, op_id, bound_replicas, resolved)
         alltoall = str(family).strip().lower() in {"alltoall", "alltoallv"}
         startup = None
         if alltoall and unique_groups:
@@ -571,26 +586,21 @@ class _TopologyPlansMixin:
             return plan
         for replica in participants:
             self.clear_oneshot_plan(op, replica)
-        explicit_ops = self._explicit_joint_ops
-        if len(explicit_ops) >= MAX_TRANSPORT_BINDINGS:
-            explicit_ops.clear()
-        for replica in bound_replicas:
-            explicit_ops[(id(op), replica)] = algorithm
-            explicit_ops[(op_id, replica)] = algorithm
+        _record_replica_binding(self._explicit_joint_ops, op, op_id, bound_replicas, algorithm)
         if algorithm == "ring":
             if sharding.peer_traffic.present:
                 raise ModelingError(
                     "peer_traffic_ring_collective_unsupported")
-            phases = {"allreduce": 2, "reduce_scatter": 1, "allgather": 1}
-            if family not in phases:
+            if family not in DIRECT_MESH_PHASES:
                 raise ModelingError(f"ring_collective_family_unsupported:{family}")
             ring_groups: list[RingGroup] = []
+            phase_count = len(DIRECT_MESH_PHASES[family])
             for ranks in unique_groups:
                 volumes = {rank: volume_by_rank[rank] for rank in ranks}
                 if len(set(volumes.values())) > 1:
                     raise ModelingError(
                         "ring_collective_requires_equal_per_rank_volume")
-                rounds = max(phases[family] * (len(ranks) - 1), 0)
+                rounds = max(phase_count * (len(ranks) - 1), 0)
                 if sharding.steps.value_or(rounds) != rounds:
                     raise ModelingError(
                         "ring_collective_round_count_conflicts_with_algorithm")
@@ -606,20 +616,12 @@ class _TopologyPlansMixin:
 
         if not sharding.peer_traffic.present:
             if family == "alltoallv":
-                raise ModelingError(
-                    "pairwise_collective_alltoallv_requires_explicit_peer_matrix")
+                raise ModelingError("pairwise_collective_alltoallv_requires_explicit_peer_matrix")
             if family != "alltoall":
                 raise ModelingError(f"pairwise_collective_family_unsupported:{family}")
             peer = None
         else:
-            if family not in {"alltoall", "alltoallv"}:
-                raise ModelingError(
-                    "peer_traffic_requires_peer_collective")
-            sizes = {len(ranks) for ranks in unique_groups}
-            if len(sizes) > 1:
-                raise ModelingError("peer_traffic_group_size_inconsistent")
-            peer = (bind_peer_traffic(sharding.peer_traffic.value, next(iter(sizes)))
-                    if sizes else None)
+            peer = _bind_uniform_peer_traffic(sharding, family, unique_groups)
         peer_groups: list[PairwiseGroup] = []
         wave_groups: list[WaveGroup] = []
         for ranks in unique_groups:
@@ -685,7 +687,7 @@ class _TopologyPlansMixin:
 
     def _joint_oneshot_plan(
         self, family: str, unique_groups: _RankGroups, volume_by_rank: Mapping[int, float],
-        op: OpSpec, planning: CollectivePlanningOptions,
+        op: _CollectiveOp, planning: CollectivePlanningOptions,
     ) -> OneShotPlan:
         """Bind a single-round all-peer one-shot plan from hardware link + launch physics.
 
@@ -703,21 +705,15 @@ class _TopologyPlansMixin:
             assert isinstance(self, _PlanningTopology)
         from mindie_agent.sim.schema.hardware_links import api_bytes_from_link_volume
 
-        sharding = op.sharding
-        norm = _COLLECTIVE_FAMILY_ALIASES.get(str(family).strip().lower(), str(family).strip().lower())
+        sharding = _collective_sharding(op)
+        norm = _canonical_collective_family(family)
         if norm not in ONESHOT_FAMILIES:
             raise ModelingError(f"oneshot_collective_family_unsupported:{family}")
         peer = None
         if sharding.peer_traffic.present:
-            if norm not in {"alltoall", "alltoallv"}:
-                raise ModelingError("peer_traffic_requires_peer_collective")
-            sizes = {len(ranks) for ranks in unique_groups}
-            if len(sizes) > 1:
-                raise ModelingError("peer_traffic_group_size_inconsistent")
-            peer = bind_peer_traffic(sharding.peer_traffic.value, next(iter(sizes))) if sizes else None
+            peer = _bind_uniform_peer_traffic(sharding, norm, unique_groups)
         elif norm == "alltoallv":
-            raise ModelingError(
-                "oneshot_collective_alltoallv_requires_explicit_peer_matrix")
+            raise ModelingError("oneshot_collective_alltoallv_requires_explicit_peer_matrix")
         startup_ms = self._oneshot_startup_ms()
         groups = []
         for ranks in unique_groups:
@@ -744,25 +740,19 @@ class _TopologyPlansMixin:
                         payload = float(peer.payload(src_idx, dst_idx))
                         if payload > 0.0:
                             routed.append(self.route_message(MessageFlow(src, dst, payload)))
-            elif norm == "allreduce":
-                for src in ranks:
-                    vol = volumes[src]
-                    if vol <= 0.0:
-                        continue
-                    api_bytes = op.execution.memory.api_bytes_per_rank
-                    per_peer = float(api_bytes_from_link_volume(norm, count, vol, api_bytes))
-                    if per_peer <= 0.0:
-                        continue
-                    for dst in ranks:
-                        if dst != src:
-                            routed.append(self.route_message(MessageFlow(src, dst, per_peer)))
             else:
+                api_bytes = _collective_api_bytes(op) if norm == "allreduce" else EMPTY_SLOT
                 peers = float(count - 1)
                 for src in ranks:
                     vol = volumes[src]
                     if vol <= 0.0:
                         continue
-                    per_peer = vol / peers
+                    per_peer = (
+                        float(api_bytes_from_link_volume(norm, count, vol, api_bytes))
+                        if norm == "allreduce" else (vol / peers)
+                    )
+                    if per_peer <= 0.0:
+                        continue
                     for dst in ranks:
                         if dst != src:
                             routed.append(self.route_message(MessageFlow(src, dst, per_peer)))
@@ -770,14 +760,14 @@ class _TopologyPlansMixin:
         return OneShotPlan(norm, tuple(groups))
 
     def _joint_direct_mesh_plan(
-        self, family: str, unique_groups: _RankGroups, volume_by_rank: Mapping[int, float], op: OpSpec,
+        self, family: str, unique_groups: _RankGroups, volume_by_rank: Mapping[int, float], op: _CollectiveOp,
     ) -> DirectMeshPlan:
         if TYPE_CHECKING:
             assert isinstance(self, _PlanningTopology)
         from .direct_peer import DirectMeshGroup, DirectMeshPhase, DirectMeshPlan
 
-        sharding = op.sharding
-        family = {"all_reduce": "allreduce", "all_gather": "allgather"}.get(family, family)
+        sharding = _collective_sharding(op)
+        family = _canonical_collective_family(family)
         if family not in DIRECT_MESH_FAMILIES:
             raise ModelingError(
                 f"direct_mesh_collective_family_unsupported:{family}")
@@ -829,7 +819,7 @@ class _TopologyPlansMixin:
                 select_band,
             )
             if _candidate_bands(ranks, self, _infer_group_scope(ranks, self)):
-                api_bytes = op.execution.memory.api_bytes_per_rank
+                api_bytes = _collective_api_bytes(op)
                 api_b = api_bytes_from_link_volume(family, len(ranks), volume, api_bytes)
                 band = select_band(family, ranks, self, api_b)
                 band_ms = float(band.startup_us) / _MS_PER_S
@@ -844,40 +834,37 @@ class _TopologyPlansMixin:
                     for name, p_ms in zip(names, phase_startups, strict=True)), self))
         return DirectMeshPlan(family, tuple(groups))
 
-    def ring_plan(self, op: OpSpec, replica: int, *, volume: float | None = None) -> RingPlan:
-        """Bind a uniform-chunk local ring; no vendor algorithm is inferred."""
-        volume = op.link_bytes if volume is None else volume
+    def _local_joint_plan(
+        self, op: _CollectiveOp, replica: int, volume: float | None, *,
+        algorithm: str, error_code: str, planning: CollectivePlanningOptions = _DEFAULT_PLANNING_OPTIONS,
+    ) -> _JointPlan:
+        resolved_volume = _collective_link_bytes(op) if volume is None else volume
         try:
-            plan = self.joint_plan(op, {replica: volume}, algorithm="ring")
+            return self.joint_plan(op, {replica: resolved_volume}, algorithm=algorithm, planning=planning)
         except ModelingError as error:
             if str(error).startswith("joint_collective_group_membership"):
-                raise ModelingError(
-                    "ring_collective_requires_complete_local_group") from None
+                raise ModelingError(error_code) from None
             raise
+
+    def ring_plan(self, op: _CollectiveOp, replica: int, *, volume: float | None = None) -> RingPlan:
+        """Bind a uniform-chunk local ring; no vendor algorithm is inferred."""
+        plan = self._local_joint_plan(op, replica, volume, algorithm="ring", error_code="ring_collective_requires_complete_local_group")
         if TYPE_CHECKING:
             assert isinstance(plan, RingPlan)
-        return RingPlan(plan.family, tuple(
-            group for group in plan.groups
-            if len(group.ranks) > 1 and group.rounds and group.messages))
+        return RingPlan(plan.family, tuple(g for g in plan.groups if len(g.ranks) > 1 and g.rounds and g.messages))
 
     def oneshot_plan(
-        self, op: OpSpec, replica: int, *, volume: float | None = None,
+        self, op: _CollectiveOp, replica: int, *, volume: float | None = None,
         planning: CollectivePlanningOptions = _DEFAULT_PLANNING_OPTIONS,
     ) -> OneShotPlan:
         """Bind a single-round concurrent local one-shot collective."""
-        volume = op.link_bytes if volume is None else volume
-        try:
-            plan = self.joint_plan(op, {replica: volume}, algorithm="oneshot", planning=planning)
-        except ModelingError as error:
-            if str(error).startswith("joint_collective_group_membership"):
-                raise ModelingError(
-                    "oneshot_collective_requires_complete_local_group") from None
-            raise
+        plan = self._local_joint_plan(
+            op, replica, volume, algorithm="oneshot",
+            error_code="oneshot_collective_requires_complete_local_group", planning=planning,
+        )
         if TYPE_CHECKING:
             assert isinstance(plan, OneShotPlan)
-        return OneShotPlan(plan.family, tuple(
-            group for group in plan.groups
-            if len(group.ranks) > 1 and group.messages))
+        return OneShotPlan(plan.family, tuple(g for g in plan.groups if len(g.ranks) > 1 and g.messages))
 
     def _accounting_flows(
         self, flow: MessageFlow, chunk_bytes: float | None,
@@ -896,7 +883,7 @@ class _TopologyPlansMixin:
         return plan.accounting(source_ranks=source_ranks)
 
     def accounting(
-        self, op: OpSpec, replica: int, *, volume: float | None = None,
+        self, op: _CollectiveOp, replica: int, *, volume: float | None = None,
         transport: TransportOptions | JsonValue | None = None,
         recipe: Recipe | None = None, band_plan: BandCollectivePlan | None = None,
         planning: CollectivePlanningOptions = _DEFAULT_PLANNING_OPTIONS,
@@ -911,15 +898,14 @@ class _TopologyPlansMixin:
         oneshot = self.bound_oneshot_plan(op, replica, volume=volume) if recipe_algo in (None, "oneshot") else None
         if oneshot is None and recipe_algo == "oneshot":
             oneshot = self.oneshot_plan(op, replica, volume=volume, planning=planning)
+        source_stage = _collective_stage(op)
         if oneshot is not None:
-            source_stage = op.sharding.source_stage.value_or(op.stage)
             return self._work_with_capacity(oneshot.accounting(source_ranks=self.ranks(replica, source_stage)))
         if band_plan is not None:
-            source_stage = op.sharding.source_stage.value_or(op.stage)
             return self._band_plan_accounting(
                 band_plan, source_ranks=frozenset(self.ranks(replica, source_stage)),
             )
-        op_id = op.op_id
+        op_id = _collective_op_id(op)
         replica_idx = int(replica)
         lookup_keys: tuple[_InvocationKey, ...] = ((id(op), replica_idx), (op_id, replica_idx), id(op), op_id)
         if transport is None and recipe is not None:
@@ -930,17 +916,17 @@ class _TopologyPlansMixin:
                 (self._transport_bindings[k] for k in lookup_keys if k in self._transport_bindings),
                 None,
             )
-        resolved_volume = op.link_bytes if volume is None else volume
-        sharding = op.sharding
+        resolved_volume = _collective_link_bytes(op) if volume is None else volume
+        sharding = _collective_sharding(op)
         explicit_ops = self._explicit_joint_ops
         has_explicit_joint = bool(explicit_ops and any(k in explicit_ops for k in lookup_keys))
         if (recipe is not None and resolved_volume and not has_explicit_joint
-                and not op.execution.moe.megamoe_geometry.present):
+                and not _collective_is_megamoe(op)):
             from mindie_agent.sim.prediction.collectives.ring_pairwise import (
                 plan_options as collective_plan_options,
             )
 
-            plan_algo = recipe_algo or "auto"
+            plan_algo = recipe_algo if recipe_algo else "auto"
             if (plan_algo in {"ring", "pairwise", "auto"}
                     and not collective_plan_options(recipe, op)):
                 resolved_band = None
@@ -953,7 +939,6 @@ class _TopologyPlansMixin:
                     if not str(exc).startswith("joint_collective_group_membership"):
                         raise
                 if resolved_band is not None:
-                    source_stage = sharding.source_stage.value_or(op.stage)
                     return self._band_plan_accounting(
                         resolved_band,
                         source_ranks=frozenset(self.ranks(replica, source_stage)),
@@ -968,15 +953,7 @@ class _TopologyPlansMixin:
             max_physical_chunks = DEFAULT_MAX_PHYSICAL_CHUNKS
             transport_rail_id = None
         volume = resolved_volume
-        if chunk is not None:
-            try:
-                chunk = float(chunk)
-            except (TypeError, ValueError):
-                raise ModelingError(
-                    f"transport_chunk_bytes_invalid:{chunk}") from None
-            if not math.isfinite(chunk) or chunk <= 0:
-                raise ModelingError(
-                    f"transport_chunk_bytes_invalid:{chunk}")
+        chunk = _parse_positive_chunk_bytes(chunk)
         useful_by_rank: dict[int, float] = {}
         useful: dict[str, float] = {}
         wire: dict[str, float] = {}
@@ -1003,18 +980,7 @@ class _TopologyPlansMixin:
                 for hop in self.route_message(physical).hops:
                     routed_useful += hop.useful_bytes
                     physical_wire += hop.wire_bytes
-                    for resource in hop.demand:
-                        useful[resource] = useful.get(resource, 0) + hop.useful_bytes
-                        wire[resource] = wire.get(resource, 0) + hop.wire_bytes
-                        previous_tx = transactions.get(resource, 0)
-                        if hop.transactions is None or previous_tx is None:
-                            transactions[resource] = None
-                        else:
-                            transactions[resource] = previous_tx + hop.transactions
-                        if resource not in transaction_frames:
-                            transaction_frames[resource] = hop.transaction_frame
-                        elif transaction_frames[resource] != hop.transaction_frame:
-                            transaction_frames[resource] = None
+                    _accumulate_hop_resources(hop, useful, wire, transactions, transaction_frames)
                     path_latency += hop.latency_ms
                 max_path_latency = max(max_path_latency, path_latency)
                 latency = max(latency, path_latency * rounds)
@@ -1045,7 +1011,7 @@ class _TopologyPlansMixin:
         plan_cache[cache_key] = plan
 
     def band_collective_plan(
-        self, op: OpSpec, participants: Mapping[int, float], *, algorithm: str = "ring",
+        self, op: _CollectiveOp, participants: Mapping[int, float], *, algorithm: str = "ring",
         transport: TransportOptions | JsonValue | None = None,
         expansion_mode: str | None = None, stack: str = "default",
         planning: CollectivePlanningOptions = _DEFAULT_PLANNING_OPTIONS,
@@ -1077,14 +1043,12 @@ class _TopologyPlansMixin:
         from .band_plan import build_band_collective_plan
         from .protocol import SUPPORTED_COLLECTIVES, _candidate_bands, _infer_group_scope
 
-        sharding = op.sharding
+        sharding = _collective_sharding(op)
         raw_family = collective_family(op).strip().lower()
-        aliases = {"all_reduce": "allreduce", "all_gather": "allgather",
-                   "all_to_all": "alltoall", "all_to_all_v": "alltoallv"}
-        norm_family = aliases.get(raw_family, raw_family)
+        norm_family = _canonical_collective_family(raw_family)
         if norm_family not in SUPPORTED_COLLECTIVES:
             return None
-        raw_axis = collective_group_axis(sharding, op.link_scope)
+        raw_axis = collective_group_axis(sharding, _collective_axis_default(op))
         if raw_axis == "pp":
             return None
 
@@ -1099,7 +1063,7 @@ class _TopologyPlansMixin:
                 raise
             replica = next(iter(participants))
             vol = float(participants[replica])
-            source_stage = sharding.source_stage.value_or(op.stage)
+            source_stage = _collective_stage(op)
             axis = collective_group_axis(sharding)
             groups = tuple(self.groups(axis, replica, source_stage, sharding=sharding))
             if not groups or all(len(ranks) <= 1 for ranks in groups):
@@ -1107,7 +1071,7 @@ class _TopologyPlansMixin:
             family = raw_family
             unique_groups = _unique(groups)
             volume_by_rank = {rank: vol for ranks in unique_groups for rank in ranks}
-        norm_family = aliases.get(str(family).strip().lower(), str(family).strip().lower())
+        norm_family = _canonical_collective_family(family)
         if norm_family not in SUPPORTED_COLLECTIVES:
             return None
         if not unique_groups or all(len(ranks) <= 1 for ranks in unique_groups):
@@ -1126,34 +1090,26 @@ class _TopologyPlansMixin:
                     f"group={len(first_group)}:expansion={exp}"
                 )
             return None
-        if algorithm == "ring":
-            if sharding.peer_traffic.present:
+        if algorithm == "ring" and sharding.peer_traffic.present:
+            return None
+        if algorithm == "auto" and (sharding.peer_traffic.present or norm_family == "alltoallv"):
+            has_superpod_band = any(
+                band.protocol.startswith(("hccs_optical", "ub_superpod"))
+                for ranks in unique_groups if len(ranks) > 1
+                for band in _candidate_bands(ranks, self, _infer_group_scope(ranks, self))
+            )
+            if not has_superpod_band:
                 return None
-            phases = {"allreduce": 2, "reduce_scatter": 1, "allgather": 1}
-            if norm_family in phases:
-                for ranks in unique_groups:
-                    rounds = max(phases[norm_family] * (len(ranks) - 1), 0)
-                    if sharding.steps.value_or(rounds) != rounds:
-                        return None
-            elif norm_family != "alltoall":
-                return None
-        elif algorithm == "auto":
-            if sharding.peer_traffic.present or norm_family == "alltoallv":
-                has_superpod_band = any(
-                    band.protocol.startswith(("hccs_optical", "ub_superpod"))
+        if algorithm in {"ring", "auto"} and not sharding.peer_traffic.present:
+            phase_names = DIRECT_MESH_PHASES.get(norm_family)
+            if phase_names is not None:
+                phase_count = len(phase_names)
+                if any(
+                    sharding.steps.value_or(max(phase_count * (len(ranks) - 1), 0)) != max(phase_count * (len(ranks) - 1), 0)
                     for ranks in unique_groups
-                    if len(ranks) > 1
-                    for band in _candidate_bands(ranks, self, _infer_group_scope(ranks, self))
-                )
-                if not has_superpod_band:
+                ):
                     return None
-            phases = {"allreduce": 2, "reduce_scatter": 1, "allgather": 1}
-            if norm_family in phases and not sharding.peer_traffic.present:
-                for ranks in unique_groups:
-                    rounds = max(phases[norm_family] * (len(ranks) - 1), 0)
-                    if sharding.steps.value_or(rounds) != rounds:
-                        return None
-            elif not sharding.peer_traffic.present and norm_family not in {"alltoall", "alltoallv"}:
+            elif norm_family not in ({"alltoall"} if algorithm == "ring" else {"alltoall", "alltoallv"}):
                 return None
         peer = None
         if sharding.peer_traffic.present:
@@ -1171,17 +1127,17 @@ class _TopologyPlansMixin:
                         return None
         elif norm_family == "alltoallv":
             return None
-        stack_id = stack or "default"
-        dtype = op.quant.comm_dtype if op.quant.comm_dtype.present else op.quant.payload_dtype
-        op_dtype = dtype.value.value if dtype.present else op.dtype or None
+        stack_id = stack if stack else "default"
+        op_dtype = _collective_dtype(op)
         axis = collective_group_axis(sharding, "")
         comm_id = sharding.collective_id.value.value if sharding.collective_id.present else ""
-        memory = op.execution.memory
+        api_override = _collective_api_bytes(op)
+        local_copy = _collective_local_copy_bytes(op)
         cache_key = _band_plan_cache_key(
             norm_family, unique_groups, volume_by_rank,
             peer=peer, stack=stack_id, expansion_mode=exp, dtype=op_dtype,
-            axis=axis, api_override=memory.api_bytes_per_rank,
-            local_copy=memory.local_copy_bytes, planning=planning,
+            axis=axis, api_override=api_override,
+            local_copy=local_copy, planning=planning,
         )
         plan_cache = self._band_collective_plans
         if cache_key in plan_cache:
@@ -1191,8 +1147,8 @@ class _TopologyPlansMixin:
             plan = build_band_collective_plan(
                 self, norm_family, unique_groups, volume_by_rank,
                 peer=peer, stack=stack_id, expansion_mode=exp, dtype=op_dtype,
-                group_axis=axis, communicator_id=comm_id, api_override=memory.api_bytes_per_rank,
-                local_copy_bytes=memory.local_copy_bytes, local_copy_by_rank=planning.local_copy_by_rank,
+                group_axis=axis, communicator_id=comm_id, api_override=api_override,
+                local_copy_bytes=local_copy, local_copy_by_rank=planning.local_copy_by_rank,
                 collective_algorithm=planning.collective_algorithm.value if planning.collective_algorithm.present else None,
             )
         except ModelingError as exc:
@@ -1204,7 +1160,7 @@ class _TopologyPlansMixin:
         return plan
 
     def demand(
-        self, op: OpSpec, replica: int, *, volume: float | None = None,
+        self, op: _CollectiveOp, replica: int, *, volume: float | None = None,
         transport: TransportOptions | JsonValue | None = None, recipe: Recipe | None = None,
     ) -> tuple[Mapping[str, float], float]:
         work = self.accounting(

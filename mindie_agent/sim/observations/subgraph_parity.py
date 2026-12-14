@@ -50,11 +50,9 @@ from types import MappingProxyType
 from typing import (
     Literal,
     NotRequired,
-    Protocol,
     TypeAlias,
     TypedDict,
     TypeGuard,
-    runtime_checkable,
 )
 
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
@@ -65,7 +63,8 @@ from mindie_agent.sim.catalog.implementation_evidence import (
 )
 from mindie_agent.sim.compose import compose_case, resolve_hardware_sku
 from mindie_agent.sim.hub.abi_resolver import ProbedAbiRegistry, resolve_abi_registry
-from mindie_agent.sim.ir.op_semantics import RecurrentSemantics
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics, RecurrentSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.observations.captures import (
     _iter_json_events,
@@ -74,6 +73,11 @@ from mindie_agent.sim.observations.captures import (
     is_registered_host_api,
 )
 from mindie_agent.sim.prediction.collectives.topology import Topology
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_matrix_shape,
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.spine import PreparedStep
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.case import Case
@@ -86,9 +90,6 @@ from mindie_agent.sim.schema.json_wire import (
     decode_json_object,
     normalize_json_object,
     plain_json_value,
-)
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
 )
 from mindie_agent.sim.schema.step import LoweringRequest, StepRequest
 from mindie_agent.sim.schema.structure_native import WireMap
@@ -2599,68 +2600,26 @@ _TP_PAIR = 2
 _TP_QUAD = 4
 _VALID_TOPO_AXES: frozenset[str] = frozenset({"tp", "dp", "ep", "pp", "cp", "dcp", "pcp"})
 _SUBKERNEL_TASK_TYPE_OVERRIDES = MappingProxyType({
-    "MemSet": "AI_VECTOR_CORE",
-    "ZerosLike": "AI_VECTOR_CORE",
-    "ConcatD": "AI_VECTOR_CORE",
-    "Slice": "AI_VECTOR_CORE",
-    "ViewCopy": "AI_VECTOR_CORE",
-    "ClipByValueV2": "AI_VECTOR_CORE",
-    "ClipByValue": "AI_VECTOR_CORE",
-    "IndexCheck": "AI_VECTOR_CORE",
-    "Index": "AI_VECTOR_CORE",
-    "Cast": "AI_VECTOR_CORE",
-    "Sort": "AI_VECTOR_CORE",
-    "GatherElements": "AI_VECTOR_CORE",
-    "GatherElementsV2": "AI_VECTOR_CORE",
+    **dict.fromkeys((
+        "MemSet", "ZerosLike", "ConcatD", "Slice", "ViewCopy", "ClipByValueV2", "ClipByValue",
+        "IndexCheck", "Index", "Cast", "Sort", "GatherElements", "GatherElementsV2",
+    ), "AI_VECTOR_CORE"),
     "TransposeBatchMatMul": "AI_CORE",
-    "ChunkKdaFwdPrepare": "MIX_AIC",
-    "ChunkFwdH": "MIX_AIC",
     "ChunkKdaFwdFinalize": "AI_CORE",
-    "ChunkGatedDeltaRuleFwdPrepare": "MIX_AIC",
-    "ChunkFwdO": "MIX_AIC",
+    **dict.fromkeys(("ChunkKdaFwdPrepare", "ChunkFwdH", "ChunkGatedDeltaRuleFwdPrepare", "ChunkFwdO"), "MIX_AIC"),
 })
 _COMM_FAMILIES: frozenset[str] = frozenset({
-    "allreduce",
-    "allgather",
-    "reduce_scatter",
-    "reducescatter",
-    "alltoall",
-    "alltoallv",
-    "mc2",
-    "mc2_dispatch",
-    "mc2_combine",
-    "p2p",
+    "allreduce", "allgather", "reduce_scatter", "reducescatter", "alltoall",
+    "alltoallv", "mc2", "mc2_dispatch", "mc2_combine", "p2p",
 })
 _MATRIX_FAMILIES: frozenset[str] = frozenset({
-    "qkv_projection",
-    "output_projection",
-    "gate_up_projection",
-    "down_projection",
-    "dense_gemm",
-    "gemm",
-    "grouped_gemm",
-    "linear",
-    "router",
-    "attention",
-    "mla",
-    "mla_prolog",
-    "sparse_attention",
-    "sparse_indexer",
-    "linear_attention",
+    "qkv_projection", "output_projection", "gate_up_projection", "down_projection",
+    "dense_gemm", "gemm", "grouped_gemm", "linear", "router",
+    "attention", "mla", "mla_prolog", "sparse_attention", "sparse_indexer", "linear_attention",
 })
 _SKIP_LOGICAL_FAMILIES: frozenset[str] = frozenset({
-    "boundary",
-    "input",
-    "output",
-    "barrier",
-    "event",
-    "release",
-    "tensor_view",
-    "attention_metadata",
-    "state_publication",
-    "state_publish",
-    "host_sync",
-    "noop",
+    "boundary", "input", "output", "barrier", "event", "release", "tensor_view",
+    "attention_metadata", "state_publication", "state_publish", "host_sync", "noop",
 })
 _PAD_MULTI_KERNEL = ("MemSet", "PadV3")
 
@@ -2729,181 +2688,102 @@ def _resolve_live_target_device(
     return arch, sku
 
 
-def _stream_lane_for_op(op: OpSpec) -> str:
-    stream = str(op.stream or "").strip().lower()
+_PACK_CANDIDATE_KERNELS: frozenset[str] = frozenset({"_pack_candidates", "_pack_sorted_candidates"})
+_OfflineSubmoduleKind: TypeAlias = Literal["", "c2_compressor", "dcp_sharded_candidate"]
+
+
+def _node_family(node: LogicalOpNode) -> str:
+    sf = node.execution.lowering.semantic_family
+    return (sf.value.value if sf.present else "") or node.semantic_kind
+
+
+def _stream_lane_for_op(node: LogicalOpNode) -> str:
+    stream = str(node.stream or "").strip().lower()
     if "shared" in stream:
         return "shared_expert"
-    if "comm" in stream or op.family in _COMM_FAMILIES:
+    if "comm" in stream or _node_family(node) in _COMM_FAMILIES:
         return "comm"
     if "aux" in stream:
         return "auxiliary"
     return "main"
 
 
-def _task_type_for_op(op: OpSpec, *, is_ai_cpu: bool, expected_kernels: tuple[str, ...]) -> str:
-    if is_ai_cpu or op.family == "ai_cpu_metadata":
+def _task_type_for_op(
+    node: LogicalOpNode, *, is_ai_cpu: bool, expected_kernels: tuple[str, ...],
+) -> str:
+    fam = _node_family(node)
+    if is_ai_cpu or fam == "ai_cpu_metadata":
         return AI_CPU_TASK_TYPE
-    if op.family in _COMM_FAMILIES or any(k.startswith("hcom_") for k in expected_kernels):
+    if fam in _COMM_FAMILIES or any(k.startswith("hcom_") for k in expected_kernels):
         return "COMMUNICATION"
-    if op.family in {"attention", "mla", "sparse_attention", "sparse_indexer", "mla_prolog", "indexer"}:
+    if fam in {"attention", "mla", "sparse_attention", "sparse_indexer", "mla_prolog", "indexer"}:
         return "MIX_AIC"
-    if op.family in _MATRIX_FAMILIES:
+    if fam in _MATRIX_FAMILIES:
         return "AI_CORE"
     return "AI_VECTOR_CORE"
 
 
 def _expected_task_types_for_kernels(
-    expected_kernels: tuple[str, ...],
-    *,
-    default_task_type: str,
-    device_arch: str,
+    expected_kernels: tuple[str, ...], *, default_task_type: str, device_arch: str,
 ) -> tuple[str, ...]:
     """Derive exact per-subkernel Ascend task types grounded in A3/A5 captures."""
-    out: list[str] = []
-    for kernel in expected_kernels:
-        if kernel == "PadV3":
-            out.append("AI_VECTOR_CORE" if device_arch == "A5" else "MIX_AIV")
-        elif kernel.startswith("hcom_"):
-            out.append("COMMUNICATION")
-        elif kernel in _SUBKERNEL_TASK_TYPE_OVERRIDES:
-            out.append(_SUBKERNEL_TASK_TYPE_OVERRIDES[kernel])
-        else:
-            out.append(default_task_type)
-    return tuple(out)
-
-
-@dataclass(frozen=True, slots=True)
-class _ParityOpFields:
-    """Typed occurrence facts used by capture parity."""
-    lengths: tuple[int, ...]
-    heads: int
-    key_heads: int
-    head_dim_k: int
-    head_dim_v: int
-    chunk: int
-    weight_scale_format: str
-    weight_scale_shape: tuple[int, ...] | None
-    activation_scale_shape: tuple[int, ...] | None
-    bias_shape: tuple[int, ...] | None
-    bias: bool
-    weight_shape: tuple[int, ...] | None
-    matrix_weight_bank_groups: int
-    matrix_groups: int
-    weight_layout: str
-    weight_dtype: str
-    operand_shapes: tuple[tuple[int, ...], ...]
-    input_shape: tuple[int, ...]
-    program_kind: str
-    abi_id: str
-    native_kinds: tuple[str, ...]
-    native_kind: str
-    kernel: str
-    transpose_a: bool | None
-    transpose_b: bool | None
-
-    @classmethod
-    def from_op(cls, op: OpSpec) -> _ParityOpFields:
-        quant, execution = op.quant, op.execution
-        lowering, recurrent = execution.lowering, execution.recurrent
-        semantics = op.semantics.value if op.semantics.present else None
-        recurrent_semantics = semantics if isinstance(semantics, RecurrentSemantics) else None
-        geometry = lowering.prepared_mx32_matrix
-        if not geometry.present:
-            geometry = lowering.prologue
-        inputs = op.ports.tensor_inputs
-        native = lowering.native_call
-        return cls(
-            lengths=execution.attention.sequence_tokens,
-            heads=recurrent_semantics.v_heads_local if recurrent_semantics else execution.attention.heads.value_or(0),
-            key_heads=recurrent_semantics.k_heads_local if recurrent_semantics else 0,
-            head_dim_k=recurrent_semantics.head_k_dim if recurrent_semantics else recurrent.dk.value_or(0),
-            head_dim_v=recurrent_semantics.head_v_dim if recurrent_semantics else recurrent.dv.value_or(0),
-            chunk=recurrent.chunk.value_or(_GDN_CHUNK_SIZE),
-            weight_scale_format=quant.weight_scale_format.text_or(""),
-            weight_scale_shape=quant.weight_scale_shape.value if quant.weight_scale_shape.present else None,
-            activation_scale_shape=quant.activation_scale_shape.value if quant.activation_scale_shape.present else None,
-            bias_shape=next((tensor.shape.value for tensor in inputs
-                             if tensor.port.value == "bias" and tensor.shape.present), None),
-            bias=execution.pointwise.bias.value_or(False),
-            weight_shape=next((tensor.shape.value for tensor in inputs
-                               if tensor.port.value in {"weight", "x2"} and tensor.shape.present), None),
-            matrix_weight_bank_groups=lowering.matrix_weight_bank_groups.value_or(0),
-            matrix_groups=lowering.matrix_groups.value_or(0),
-            weight_layout=quant.weight_layout.text_or(""),
-            weight_dtype=quant.weight_dtype.value.value if quant.weight_dtype.present else "",
-            operand_shapes=tuple(tensor.shape.value for tensor in inputs if tensor.shape.present),
-            input_shape=op.ports.input_shape.value_or(()),
-            program_kind=lowering.program_kind.text_or(""),
-            abi_id=(lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else
-                    lowering.abi_id.value_or(native.value.abi_id.value_or("") if native.present else "")),
-            native_kinds=tuple(symbol.value for symbol in lowering.native_kinds)
-                         or (native.value.native_kinds if native.present else ()),
-            native_kind=lowering.native_kind.value.value if lowering.native_kind.present else "",
-            kernel=lowering.kernel.value.value if lowering.kernel.present else "",
-            transpose_a=geometry.value.transpose_a.value if geometry.present and geometry.value.transpose_a.present else None,
-            transpose_b=geometry.value.transpose_b.value if geometry.present and geometry.value.transpose_b.present else None,
-        )
+    return tuple(
+        ("AI_VECTOR_CORE" if device_arch == "A5" else "MIX_AIV") if k == "PadV3"
+        else "COMMUNICATION" if k.startswith("hcom_")
+        else (tt if (tt := _SUBKERNEL_TASK_TYPE_OVERRIDES.get(k)) is not None else default_task_type)
+        for k in expected_kernels
+    )
 
 
 def _format_shape_tuple(shape: tuple[int, ...]) -> str:
     return ",".join(map(str, shape))
 
 
-def _gdn_stage_operand_shapes(op: OpSpec, fields: _ParityOpFields) -> str:
+def _gdn_stage_operand_shapes(node: LogicalOpNode) -> str:
     """Build 7-operand CANN input descriptor for lowered prefill ``gdn_{prepare,state,output}`` ops."""
-    lengths = fields.lengths
+    attention, recurrent = node.execution.attention, node.execution.recurrent
+    lengths = attention.sequence_tokens
     if not lengths:
         return ""
-    hv_dim = _capture_int(fields.heads or 0)
-    hk_dim = _capture_int(fields.key_heads or hv_dim)
-    k_dim = _capture_int(fields.head_dim_k or (op.local_shape[-1] if op.local_shape else 0))
-    v_dim = _capture_int(fields.head_dim_v or k_dim)
+    sem = node.semantics.value if node.semantics.present and isinstance(node.semantics.value, RecurrentSemantics) else None
+    hv_dim = _capture_int((sem.v_heads_local if sem else attention.heads.value_or(0)) or 0)
+    hk_dim = _capture_int((sem.k_heads_local if sem else 0) or hv_dim)
+    primary = node_primary_shape(node)
+    k_dim = _capture_int((sem.head_k_dim if sem else recurrent.dk.value_or(0)) or (primary[-1] if primary else 0))
+    v_dim = _capture_int((sem.head_v_dim if sem else recurrent.dv.value_or(0)) or k_dim)
     if hv_dim <= 0 or hk_dim <= 0 or k_dim <= 0 or v_dim <= 0:
         return ""
-    t_dim = sum(lengths)
-    seq_num = len(lengths)
-    chunk = max(1, _capture_int(fields.chunk or _GDN_CHUNK_SIZE))
+    t_dim, seq_num = sum(lengths), len(lengths)
+    chunk = max(1, _capture_int(recurrent.chunk.value_or(_GDN_CHUNK_SIZE)))
     num_chunks = sum((ln + chunk - 1) // chunk for ln in lengths)
-    cu_seq = (seq_num + 1,)
-    chunk_idx = (num_chunks * 2,)
+    cu_seq, chunk_idx = (seq_num + 1,), (num_chunks * 2,)
     b_dim = 1
-    q_shp = (b_dim, hk_dim, t_dim, k_dim)
-    v_shp = (b_dim, hv_dim, t_dim, v_dim)
-    g_shp = (b_dim, hv_dim, t_dim)
-    if op.family == "gdn_prepare":
+    q_shp, v_shp, g_shp = (b_dim, hk_dim, t_dim, k_dim), (b_dim, hv_dim, t_dim, v_dim), (b_dim, hv_dim, t_dim)
+    if node.semantic_kind == "gdn_prepare":
         return _format_operand_shapes((q_shp, q_shp, v_shp, g_shp, g_shp, cu_seq, chunk_idx))
-    if op.family == "gdn_state":
-        return _format_operand_shapes((
-            q_shp, (b_dim, hv_dim, t_dim, k_dim), v_shp, g_shp,
-            (seq_num, hv_dim, k_dim, v_dim), cu_seq, chunk_idx,
-        ))
-    if op.family == "gdn_output":
-        return _format_operand_shapes((
-            q_shp, q_shp, v_shp, (b_dim, hv_dim, num_chunks, k_dim, v_dim),
-            g_shp, cu_seq, chunk_idx,
-        ))
+    if node.semantic_kind == "gdn_state":
+        return _format_operand_shapes((q_shp, (b_dim, hv_dim, t_dim, k_dim), v_shp, g_shp, (seq_num, hv_dim, k_dim, v_dim), cu_seq, chunk_idx))
+    if node.semantic_kind == "gdn_output":
+        return _format_operand_shapes((q_shp, q_shp, v_shp, (b_dim, hv_dim, num_chunks, k_dim, v_dim), g_shp, cu_seq, chunk_idx))
     return ""
 
 
 def _gemm_scale_shapes(
-    op: OpSpec,
-    fields: _ParityOpFields,
+    node: LogicalOpNode,
     *,
     n_dim: int,
     k_dim: int,
     groups: int,
     raw_tb: bool | None,
 ) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
-    abi = op.precision_abi
-    w_scale_dtype = str(
-        fields.weight_scale_format
-        or (abi.value.weight_scale_dtype if abi.present else "")
-        or ""
-    ).strip().lower()
-    w_scale_shape = fields.weight_scale_shape
+    quant, matrix = node.quant, node.execution.matrix
+    w_scale_dtype = str(quant.weight_scale_format.text_or("") or "").strip().lower()
+    w_scale_shape = quant.weight_scale_shape.value if quant.weight_scale_shape.present else None
     if w_scale_shape is None and w_scale_dtype:
-        w_block = abi.value.weight_block if abi.present else ()
-        act_pack = str(abi.value.act_scale_pack if abi.present else "").strip().lower()
+        w_block = quant.weight_block.value if quant.weight_block.present else ()
+        act_pack = (
+            matrix.value.activation_scale_pack.text_or("") if matrix.present else ""
+        ).strip().lower()
         if w_scale_dtype == "fp8_e8m0" and len(w_block) >= 2 and w_block[-1] > 1:
             k_groups = (k_dim + w_block[-1] - 1) // w_block[-1]
             if act_pack == "pack2" or w_scale_dtype == "fp8_e8m0":
@@ -2914,45 +2794,40 @@ def _gemm_scale_shapes(
             w_scale_shape = (groups, *inner_s) if groups > 0 else inner_s
         else:
             w_scale_shape = (groups, n_dim) if groups > 0 else (n_dim,)
-    a_scale_shape = fields.activation_scale_shape
+    a_scale_shape = quant.activation_scale_shape.value if quant.activation_scale_shape.present else None
     return w_scale_shape, a_scale_shape
 
 
-def _gemm_bias_shape(fields: _ParityOpFields, n_dim: int) -> tuple[int, ...] | None:
-    explicit = fields.bias_shape
+def _gemm_bias_shape(node: LogicalOpNode, n_dim: int) -> tuple[int, ...] | None:
+    explicit = next((t.shape.value for t in node.ports.tensor_inputs if t.port.value == "bias" and t.shape.present), None)
     if explicit is not None:
         return explicit
-    if fields.bias:
-        return (n_dim,)
-    return None
+    return (n_dim,) if node.execution.pointwise.bias.value_or(False) else None
 
 
-def _gemm_operand_shapes(op: OpSpec, fields: _ParityOpFields) -> str:
-    geom = op.local_shape or op.launch_shape or op.semantic_shape
+def _gemm_operand_shapes(node: LogicalOpNode) -> str:
+    geom = node_matrix_shape(node) or node_primary_shape(node)
     if len(geom) not in (_RANK_3D, _RANK_4D):
         return ""
-    explicit_weight = fields.weight_shape
-    trans_a = bool(fields.transpose_a)
-    raw_tb = fields.transpose_b
+    lowering, inputs = node.execution.lowering, node.ports.tensor_inputs
+    geo_decl = lowering.prepared_mx32_matrix if lowering.prepared_mx32_matrix.present else lowering.prologue
+    explicit_weight = next((t.shape.value for t in inputs if t.port.value in {"weight", "x2"} and t.shape.present), None)
+    trans_a = bool(geo_decl.value.transpose_a.value) if geo_decl.present and geo_decl.value.transpose_a.present else False
+    raw_tb = geo_decl.value.transpose_b.value if geo_decl.present and geo_decl.value.transpose_b.present else None
     if len(geom) == _RANK_4D:
         batch, m_dim, n_dim, k_dim = (int(d) for d in geom)
         trans_b = True if raw_tb is None else bool(raw_tb)
         a_shape: tuple[int, ...] = (batch, k_dim, m_dim) if trans_a else (batch, m_dim, k_dim)
-        b_shape: tuple[int, ...] = (
-            explicit_weight
-            if explicit_weight is not None
-            else ((batch, n_dim, k_dim) if trans_b else (batch, k_dim, n_dim))
-        )
+        b_shape: tuple[int, ...] = explicit_weight if explicit_weight is not None else ((batch, n_dim, k_dim) if trans_b else (batch, k_dim, n_dim))
         operands: list[tuple[int, ...]] = [a_shape, b_shape]
-        bias_shp = _gemm_bias_shape(fields, n_dim)
-        if bias_shp is not None:
+        if (bias_shp := _gemm_bias_shape(node, n_dim)) is not None:
             operands.append(bias_shp)
         return _format_operand_shapes(operands)
 
     m_dim, n_dim, k_dim = (int(d) for d in geom)
     a_shape = (k_dim, m_dim) if trans_a else (m_dim, k_dim)
-    is_grouped = op.family == "grouped_gemm"
-    groups = _capture_int(fields.matrix_weight_bank_groups or fields.matrix_groups or 0) if is_grouped else 0
+    is_grouped = _node_family(node) == "grouped_gemm"
+    groups = _capture_int(lowering.matrix_weight_bank_groups.value_or(0) or lowering.matrix_groups.value_or(0)) if is_grouped else 0
     if explicit_weight is not None:
         b_shape = explicit_weight
     elif is_grouped:
@@ -2961,16 +2836,11 @@ def _gemm_operand_shapes(op: OpSpec, fields: _ParityOpFields) -> str:
         b_shape = (groups, *inner) if groups > 0 else inner
     else:
         trans_b = True if raw_tb is None else bool(raw_tb)
-        w_layout = str(
-            fields.weight_layout
-            or (op.precision_abi.value.weight_layout if op.precision_abi.present else "")
-            or ""
-        ).strip().upper()
+        w_layout = str(node.quant.weight_layout.text_or("") or "").strip().upper()
         w_dtype = str(
-            fields.weight_dtype
-            or (op.precision_abi.value.weight_dtype if op.precision_abi.present else "")
-            or op.dtype
-            or ""
+            (node.quant.weight_dtype.value.value if node.quant.weight_dtype.present else "")
+            or node.quant.weight_format.text_or("")
+            or node_primary_dtype(node).value
         ).strip().lower()
         if w_layout.startswith("FRACTAL_NZ"):
             c0_match = _NZ_C0_LABEL_RE.search(w_layout)
@@ -2992,55 +2862,43 @@ def _gemm_operand_shapes(op: OpSpec, fields: _ParityOpFields) -> str:
         else:
             b_shape = (n_dim, k_dim) if trans_b else (k_dim, n_dim)
 
-    bias_shp = _gemm_bias_shape(fields, n_dim)
+    bias_shp = _gemm_bias_shape(node, n_dim)
     w_scale_shp, a_scale_shp = _gemm_scale_shapes(
-        op, fields, n_dim=n_dim, k_dim=k_dim, groups=groups, raw_tb=raw_tb,
+        node, n_dim=n_dim, k_dim=k_dim, groups=groups, raw_tb=raw_tb,
     )
     if is_grouped and groups > 0:
         slots: list[tuple[int, ...]] = [() for _ in range(_GROUPED_MATMUL_FIXED_SLOTS)]
-        slots[0] = a_shape
-        slots[1] = b_shape
+        slots[0], slots[1], slots[_GROUPED_MATMUL_GROUP_LIST_SLOT] = a_shape, b_shape, (groups,)
         if bias_shp is not None:
             slots[_GROUPED_MATMUL_BIAS_SLOT] = bias_shp
         if w_scale_shp is not None:
             slots[_GROUPED_MATMUL_WEIGHT_SCALE_SLOT] = w_scale_shp
-        slots[_GROUPED_MATMUL_GROUP_LIST_SLOT] = (groups,)
         if a_scale_shp is not None:
             slots.append(a_scale_shp)
         return _format_operand_shapes(slots)
 
     operands = [a_shape, b_shape]
-    if bias_shp is not None:
-        operands.append(bias_shp)
-    if w_scale_shp is not None:
-        operands.append(w_scale_shp)
-    if a_scale_shp is not None:
-        operands.append(a_scale_shp)
+    for opt_shp in (bias_shp, w_scale_shp, a_scale_shp):
+        if opt_shp is not None:
+            operands.append(opt_shp)
     return _format_operand_shapes(operands)
 
 
-def _format_input_shapes(op: OpSpec, fields: _ParityOpFields) -> str:
-    if fields.operand_shapes:
-        return _format_operand_shapes(fields.operand_shapes)
-    if fields.input_shape:
-        return _format_shape_tuple(fields.input_shape)
-    if op.family in {"gdn_prepare", "gdn_state", "gdn_output"}:
-        gdn_shapes = _gdn_stage_operand_shapes(op, fields)
-        if gdn_shapes:
-            return gdn_shapes
-    if fields.program_kind == "matmul" or op.family in _GEMM_OP_FAMILIES:
-        gemm_shapes = _gemm_operand_shapes(op, fields)
-        if gemm_shapes:
-            return gemm_shapes
-    for candidate in (
-        op.local_shape,
-        op.padded_shape,
-        op.semantic_shape,
+def _format_input_shapes(node: LogicalOpNode) -> str:
+    operand_shapes = tuple(t.shape.value for t in node.ports.tensor_inputs if t.shape.present)
+    if operand_shapes:
+        return _format_operand_shapes(operand_shapes)
+    if node.ports.input_shape.present and node.ports.input_shape.value:
+        return _format_shape_tuple(node.ports.input_shape.value)
+    fam = _node_family(node)
+    if fam in {"gdn_prepare", "gdn_state", "gdn_output"} and (gdn_shapes := _gdn_stage_operand_shapes(node)):
+        return gdn_shapes
+    if (node.execution.lowering.program_kind == Slot.of("matmul") or fam in _GEMM_OP_FAMILIES) and (
+        gemm_shapes := _gemm_operand_shapes(node)
     ):
-        text = _format_shape_tuple(candidate)
-        if text:
-            return text
-    return ""
+        return gemm_shapes
+    primary = node_primary_shape(node)
+    return _format_shape_tuple(primary) if primary else ""
 
 
 def _expand_symbols(
@@ -3068,16 +2926,18 @@ def _expand_symbols(
 def _select_soc_variant(
     variants: tuple[str, ...],
     *,
-    op: OpSpec,
+    op: LogicalOpNode,
     device_arch: str,
     registry: ProbedAbiRegistry,
     version: str,
 ) -> str:
-    """Resolve a declared SoC/phase variant set to the exact kernel for ``(device_arch, op.phase)``."""
+    """Resolve a declared SoC/phase variant set to the exact kernel for ``(device_arch, role)``."""
     if len(variants) == 1:
         return variants[0]
     is_a5 = device_arch == "A5"
-    is_decode = str(op.phase or "").strip().lower() == "decode"
+    node = op
+    is_decode = node.role == "decode"
+    err_tag = f"{node.semantic_kind}:{node.quant_role}"
     soc_pairs: tuple[tuple[str, str, str], ...] = (
         ("MatMulV3", "MatMulV2", "MatMulV3" if is_a5 else "MatMulV2"),
         ("MoeDistributeDispatchV3", "MoeDistributeDispatchV2", "MoeDistributeDispatchV3" if is_a5 else "MoeDistributeDispatchV2"),
@@ -3107,38 +2967,36 @@ def _select_soc_variant(
     for cand in _VARIANT_DEFAULTS:
         if cand in variants:
             return cand
-    raise ModelingError(
-        f"unresolved_variant_set:{op.family}:{op.recipe}:{device_arch}:{variants}"
-    )
+    raise ModelingError(f"unresolved_variant_set:{err_tag}:{device_arch}:{variants}")
 
 
 def _resolve_op_kernels(
-    op: OpSpec,
+    node: LogicalOpNode,
     *,
-    fields: _ParityOpFields,
     device_arch: str,
     registry: ProbedAbiRegistry,
     version: str,
 ) -> tuple[str, tuple[str, ...]]:
     """Resolve full ordered device kernel tuple with ZERO whitelists and ZERO truncation."""
-    raw_abi = fields.abi_id
-    explicit_abi = str(raw_abi).strip() if raw_abi else ""
-    if not explicit_abi and op.kernel_binding.present:
-        explicit_abi = op.kernel_binding.value.kernel_id.strip()
+    lowering = node.execution.lowering
+    native = lowering.native_call
+    explicit_abi = (
+        lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present
+        else lowering.abi_id.value_or(native.value.abi_id.value_or("") if native.present else "")
+    ).strip()
+    if explicit_abi and (abi_exp := registry.device_kernel_expansion(explicit_abi, device_arch, version=version)):
+        return explicit_abi, abi_exp
 
-    if explicit_abi:
-        abi_exp = registry.device_kernel_expansion(explicit_abi, device_arch, version=version)
-        if abi_exp:
-            return explicit_abi, abi_exp
-
-    raw_native = fields.native_kinds
+    raw_native = tuple(symbol.value for symbol in lowering.native_kinds) or (native.value.native_kinds if native.present else ())
     if raw_native:
         native_seq = tuple(str(k).strip() for k in raw_native if str(k).strip())
         if native_seq:
-            expanded = _expand_symbols(native_seq, device_arch, registry, version=version)
-            return (explicit_abi or native_seq[0]), expanded
+            return (explicit_abi or native_seq[0]), _expand_symbols(native_seq, device_arch, registry, version=version)
 
-    raw_single = str(fields.native_kind or fields.kernel or "").strip()
+    raw_single = (
+        lowering.native_kind.value.value if lowering.native_kind.present
+        else (lowering.kernel.value.value if lowering.kernel.present else "")
+    ).strip()
     if raw_single:
         sym = explicit_abi or raw_single
         exp = _expand_symbols((explicit_abi,) if explicit_abi else (raw_single,), device_arch, registry, version=version)
@@ -3148,65 +3006,137 @@ def _resolve_op_kernels(
         exp = _expand_symbols((explicit_abi,), device_arch, registry, version=version)
         return explicit_abi, (exp if exp else (explicit_abi,))
 
-    recipe_name = str(op.recipe or "").strip()
-    if recipe_name or op.family:
+    fam = _node_family(node)
+    if fam:
+        shape = node_primary_shape(node)
         op_dict: WireMap = {
-            "op_id": op.op_id,
-            "family": op.family,
-            "recipe": recipe_name,
-            "phase": op.phase,
-            "stage": op.stage,
-            "local_shape": tuple(op.local_shape),
-            "padded_shape": tuple(op.padded_shape),
-            "launch_shape": tuple(op.launch_shape),
-            "dtype": op.dtype,
-            "layout": op.layout,
-            "source_boundary": op.source_boundary,
-            "metadata": operator_contract_wire(op),
+            "op_id": node.op_id, "family": fam, "recipe": "", "phase": node.role, "stage": node.stage,
+            "local_shape": shape, "padded_shape": shape, "launch_shape": shape, "dtype": node_primary_dtype(node).value,
+            "layout": "strided" if node.logical_attrs.view.value_or(False) else "contiguous",
+            "source_boundary": node.source_boundary, "metadata": operator_contract_wire(node),
         }
         cert = operator_birth_certificate(op_dict)
         if cert.backend_stack == "unmodeled" or not cert.native_kinds:
-            raise ModelingError(
-                f"unmodeled_operator_recipe:{op.family}:{recipe_name}"
-            )
+            raise ModelingError(f"unmodeled_operator_recipe:{fam}:")
         if cert.is_variant_set and len(cert.native_kinds) > 1:
             chosen = _select_soc_variant(
-                cert.native_kinds, op=op, device_arch=device_arch, registry=registry, version=version,
+                cert.native_kinds, op=node, device_arch=device_arch, registry=registry, version=version,
             )
             exp = _expand_symbols((chosen,), device_arch, registry, version=version)
             return chosen, (exp if exp else (chosen,))
         expanded = _expand_symbols(cert.native_kinds, device_arch, registry, version=version)
         return cert.native_kinds[0], (expanded if expanded else tuple(cert.native_kinds))
 
-    raise ModelingError(f"unmodeled_operator_recipe:{op.family}:{recipe_name}")
+    raise ModelingError(f"unmodeled_operator_recipe:{fam}:")
 
 
 def _collective_group_and_ranks(
-    op: OpSpec,
+    node: LogicalOpNode,
     *,
     topo: Topology | None,
     replica: int,
     rank_id: int,
 ) -> tuple[str, tuple[int, ...]]:
-    sharding = op.sharding
-    axis = sharding.group_axis.value.value if sharding.group_axis.present else ""
+    sharding = node.sharding
+    axis = (
+        sharding.group_axis.value.value if sharding.group_axis.present
+        else sharding.comm_axis.value.value if sharding.comm_axis.present
+        else (node.semantics.value.comm_domain if node.semantics.present and isinstance(node.semantics.value, CollectiveSemantics) else "")
+    )
     if sharding.group_ranks:
-        return axis or op.link_scope.strip(), sharding.group_ranks
+        return axis, sharding.group_ranks
     if topo is not None and axis in _VALID_TOPO_AXES:
-        for group in topo.groups(axis, replica, op.stage, sharding=sharding):
+        for group in topo.groups(axis, replica, node.stage, sharding=sharding):
             if rank_id in group:
                 return axis, group
     if axis and axis != "local":
         return axis, ()
-    if float(op.link_bytes or 0.0) > 0.0:
-        return str(op.link_scope or "").strip(), ()
+    has_wire = sharding.wire_bytes.value_or(0.0) > 0.0 or sharding.peer_traffic.present or sharding.destination_stage.present
+    if has_wire:
+        return ("pp" if sharding.destination_stage.present else ""), ()
     return "", ()
 
 
-@runtime_checkable
-class _RankedEntry(Protocol):
-    @property
-    def rank(self) -> int | None: ...
+def _matches_offline_submodule(node: LogicalOpNode, kind: _OfflineSubmoduleKind) -> bool:
+    if kind == "c2_compressor":
+        return bool(
+            (node.execution.kernels.present and node.execution.kernels.value.compression_pool.present)
+            or node.semantic_kind == "kv_compress_epilog"
+            or node.execution.attention.cache_epilog.present
+            or (node.semantic_kind == "cache_store" and node.execution.attention.cache_kind == Slot.of("latent"))
+        )
+    if kind == "dcp_sharded_candidate":
+        low = node.execution.lowering
+        return bool(
+            (node.execution.kernels.present and node.execution.kernels.value.candidate_merge.present)
+            or (low.kernel.present and low.kernel.value.value in _PACK_CANDIDATE_KERNELS)
+            or any(sym.value in _PACK_CANDIDATE_KERNELS for sym in low.native_kinds)
+        )
+    return True
+
+
+def _build_predicted_nodes_from_logical_ranks(
+    rank_entries: Sequence[tuple[int, int | None, Sequence[LogicalOpNode]]],
+    *,
+    topo: Topology,
+    device_arch: str,
+    registry: ProbedAbiRegistry,
+    abi_version: str,
+) -> tuple[PredictedKernelNode, ...]:
+    """Core pure-SSA derivation of per-physical-rank ``PredictedKernelNode`` DAGs."""
+    out: list[PredictedKernelNode] = []
+    for replica, explicit_rank, ops in rank_entries:
+        stage_ops_by_rank: dict[int, list[tuple[LogicalOpNode, str, tuple[str, ...], bool]]] = {}
+        all_op_deps: dict[str, tuple[str, ...]] = {}
+        for node in ops:
+            all_op_deps[node.op_id] = node.data_deps
+            fam = _node_family(node)
+            if fam in _SKIP_LOGICAL_FAMILIES:
+                continue
+            lowering = node.execution.lowering
+            is_ai_cpu = (
+                fam == "ai_cpu_metadata"
+                or _normalize_task_type(lowering.execution_core.text_or("")) == AI_CPU_TASK_TYPE
+                or _normalize_task_type(lowering.invocation_class.text_or("")) == AI_CPU_TASK_TYPE
+            )
+            api_sym, expected_kernels = _resolve_op_kernels(
+                node, device_arch=device_arch, registry=registry, version=abi_version,
+            )
+            phys_ranks = (int(explicit_rank),) if explicit_rank is not None else (topo.ranks(replica, int(node.stage)) or (replica,))
+            for phys_rank in phys_ranks:
+                stage_ops_by_rank.setdefault(int(phys_rank), []).append(
+                    (node, api_sym, expected_kernels, is_ai_cpu)
+                )
+
+        for phys_rank in sorted(stage_ops_by_rank):
+            rank_ops = stage_ops_by_rank[phys_rank]
+            emitted_ids = {row[0].op_id for row in rank_ops}
+            for node, api_sym, expected_kernels, is_ai_cpu in rank_ops:
+                resolved_preds: list[str] = []
+                seen_walk: set[str] = set()
+                stack = list(reversed(node.data_deps))
+                while stack:
+                    dep_id = stack.pop()
+                    if dep_id in seen_walk:
+                        continue
+                    seen_walk.add(dep_id)
+                    if dep_id in emitted_ids:
+                        resolved_preds.append(dep_id)
+                    elif dep_id in all_op_deps:
+                        stack.extend(reversed(all_op_deps[dep_id]))
+                group_label, comm_ranks = _collective_group_and_ranks(
+                    node, topo=topo, replica=replica, rank_id=phys_rank,
+                )
+                default_tt = _task_type_for_op(node, is_ai_cpu=is_ai_cpu, expected_kernels=expected_kernels)
+                out.append(PredictedKernelNode(
+                    node_id=node.op_id, rank_id=phys_rank, stream_lane=_stream_lane_for_op(node),
+                    task_type=default_tt, api_or_symbol=api_sym, expected_kernels=expected_kernels,
+                    expected_task_types=_expected_task_types_for_kernels(expected_kernels, default_task_type=default_tt, device_arch=device_arch),
+                    input_shapes=_format_input_shapes(node),
+                    predecessors=tuple(resolved_preds), collective_group=group_label, comm_ranks=comm_ranks,
+                    stack_scope=node.op_id, is_ai_cpu_metadata=is_ai_cpu, min_count=1,
+                ))
+    return tuple(out)
 
 
 def build_predicted_nodes_from_prepared_step(
@@ -3221,76 +3151,8 @@ def build_predicted_nodes_from_prepared_step(
     arch = device_arch or _infer_arch_from_case(prepared.case)
     eff_ver = str(abi_version or reg.get_snapshot(arch).stack_or_cann_version).strip()
     topo = Topology(prepared.case.machine, prepared.case.runtime.parallel)
-    out: list[PredictedKernelNode] = []
-
-    for entry in prepared.graph.executable:
-        replica = int(entry.replica)
-        explicit_rank = entry.rank if isinstance(entry, _RankedEntry) else None
-        stage_ops_by_rank: dict[int, list[tuple[OpSpec, _ParityOpFields, str, tuple[str, ...], bool]]] = {}
-        for op in entry.ops:
-            if op.family in _SKIP_LOGICAL_FAMILIES:
-                continue
-            fields = _ParityOpFields.from_op(op)
-            lowering = op.execution.lowering
-            is_ai_cpu = (
-                op.family == "ai_cpu_metadata"
-                or _normalize_task_type(lowering.execution_core.text_or("")) == AI_CPU_TASK_TYPE
-                or _normalize_task_type(lowering.invocation_class.text_or("")) == AI_CPU_TASK_TYPE
-            )
-            api_sym, expected_kernels = _resolve_op_kernels(
-                op, fields=fields, device_arch=arch, registry=reg, version=eff_ver,
-            )
-            phys_ranks = (
-                (int(explicit_rank),)
-                if explicit_rank is not None
-                else (topo.ranks(replica, int(op.stage)) or (replica,))
-            )
-            for phys_rank in phys_ranks:
-                stage_ops_by_rank.setdefault(int(phys_rank), []).append(
-                    (op, fields, api_sym, expected_kernels, is_ai_cpu)
-                )
-
-        all_op_deps = {op.op_id: tuple(op.deps) for op in entry.ops}
-        for phys_rank in sorted(stage_ops_by_rank):
-            rank_ops = stage_ops_by_rank[phys_rank]
-            emitted_ids = {row[0].op_id for row in rank_ops}
-            for op, fields, api_sym, expected_kernels, is_ai_cpu in rank_ops:
-                resolved_preds: list[str] = []
-                seen_walk: set[str] = set()
-                stack = list(reversed(op.deps))
-                while stack:
-                    dep_id = stack.pop()
-                    if dep_id in seen_walk:
-                        continue
-                    seen_walk.add(dep_id)
-                    if dep_id in emitted_ids:
-                        resolved_preds.append(dep_id)
-                    elif dep_id in all_op_deps:
-                        stack.extend(reversed(all_op_deps[dep_id]))
-                preds = tuple(resolved_preds)
-                group_label, comm_ranks = _collective_group_and_ranks(
-                    op, topo=topo, replica=replica, rank_id=phys_rank,
-                )
-                default_tt = _task_type_for_op(op, is_ai_cpu=is_ai_cpu, expected_kernels=expected_kernels)
-                out.append(PredictedKernelNode(
-                    node_id=op.op_id,
-                    rank_id=phys_rank,
-                    stream_lane=_stream_lane_for_op(op),
-                    task_type=default_tt,
-                    api_or_symbol=api_sym,
-                    expected_kernels=expected_kernels,
-                    expected_task_types=_expected_task_types_for_kernels(
-                        expected_kernels, default_task_type=default_tt, device_arch=arch,
-                    ),
-                    input_shapes=_format_input_shapes(op, fields),
-                    predecessors=preds,
-                    collective_group=group_label,
-                    comm_ranks=comm_ranks,
-                    stack_scope=op.op_id,
-                    is_ai_cpu_metadata=is_ai_cpu,
-                    min_count=1,
-                ))
-    return tuple(out)
+    entries = tuple((int(rep), None, nodes) for rep, nodes in prepared.graph.executable_nodes)
+    return _build_predicted_nodes_from_logical_ranks(entries, topo=topo, device_arch=arch, registry=reg, abi_version=eff_ver)
 
 
 def _read_case_file(case_path: Path) -> _PlainRecord:
@@ -3356,7 +3218,7 @@ class OfflineCaptureCaseConfig:
     mtp_proposal_tokens: int = 0
     enable_sfa_dcp_sharded_indexer: bool = False
     enable_flashcomm1: bool = False
-    submodule_recipes: tuple[str, ...] = ()
+    submodule_kind: _OfflineSubmoduleKind = ""
     step_count_upper_bound: int = 1
 
 
@@ -3449,7 +3311,7 @@ _OFFLINE_A5_TAG_CONFIGS = MappingProxyType({
     "deepseek_v41_c2_compressor_submod": OfflineCaptureCaseConfig(
         "deepseek-v4.1-flash", layers=_SUBMOD_LAYERS, tp=_TP_SINGLE, ep=_TP_SINGLE,
         quant="bf16", sequences=_A5_DEFAULT_BATCH,
-        submodule_recipes=("compressed_store", "compress_pool", "index_compress_pool"),
+        submodule_kind="c2_compressor",
     ),
     "gemma4_26b_a4b": OfflineCaptureCaseConfig(
         "gemma-4-26b-a4b", layers=_DEFAULT_LAYERS_DENSE, tp=_TP_SINGLE, ep=_TP_SINGLE,
@@ -3490,7 +3352,7 @@ _OFFLINE_A5_TAG_CONFIGS = MappingProxyType({
     "kimi_k31_sharded_dcp_submod": OfflineCaptureCaseConfig(
         "kimi-k3.1", layers=_SUBMOD_LAYERS, tp=_TP_PAIR, ep=_TP_PAIR, dcp=_TP_PAIR,
         quant="bf16", enable_sfa_dcp_sharded_indexer=True,
-        submodule_recipes=("candidate_pack", "candidate_merge"),
+        submodule_kind="dcp_sharded_candidate",
     ),
     "kimi_k3_dense_mla": OfflineCaptureCaseConfig(
         "kimi-k3", layers=_DEFAULT_LAYERS_MOE, tp=_TP_PAIR, ep=_TP_PAIR, dcp=_TP_PAIR,
@@ -3729,18 +3591,16 @@ def build_offline_expected_nodes(
         device_arch=device_arch,
         registry=reg,
     )
-    if cfg.submodule_recipes:
+    if cfg.submodule_kind:
         keep_ids = {
-            op.op_id
-            for entry in prepared.graph.executable
-            for op in entry.ops
-            if op.recipe in cfg.submodule_recipes
+            node.op_id
+            for _rep, nodes in prepared.graph.executable_nodes
+            for node in nodes
+            if _matches_offline_submodule(node, cfg.submodule_kind)
         }
         full_preds = tuple(p for p in full_preds if p.node_id in keep_ids)
         if not full_preds:
-            raise ModelingError(
-                f"offline_parity_submodule_filter_empty:{tag}:{cfg.submodule_recipes}"
-            )
+            raise ModelingError(f"offline_parity_submodule_filter_empty:{tag}:{cfg.submodule_kind}")
     return _aggregate_step_nodes_for_offline_audit(
         full_preds,
         tag=tag,

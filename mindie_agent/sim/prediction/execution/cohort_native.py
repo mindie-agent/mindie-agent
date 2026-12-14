@@ -30,19 +30,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from fractions import Fraction
-from typing import (
-    TYPE_CHECKING,
-    Protocol,
-    TypeAlias,
-    TypedDict,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, runtime_checkable
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
-)
 
 from ..runtime.contracts import Event
 
@@ -241,8 +233,9 @@ class _NativeGroupSummary(_LaunchIdentity):
     partial: list[_PartialTransport]
 
 
-def _source_stage(op: OpSpec) -> int:
-    return op.sharding.source_stage.value_or(op.stage)
+def _source_stage_logical(node: LogicalOpNode) -> int:
+    return node.sharding.source_stage.value_or(node.stage)
+
 
 def _is_native(program: Program | NativeProgram) -> TypeIs[NativeProgram]:
     from ..program.stages import NativeProgram
@@ -359,32 +352,27 @@ class _CohortNativeMixin:
     if TYPE_CHECKING:
         def destination_window_resource(self, destination_rank: int, stage: int) -> str | None: ...
 
-    def native_transport(self, op: OpSpec, replica: int) -> _NativeTransport:
-        """Whole actual EP membership and source cells for this launch."""
-        source_stage = _source_stage(op)
+    def native_transport_logical(self, node: LogicalOpNode, replica: int) -> _NativeTransport:
+        """Whole actual EP membership and source cells for this SSA launch."""
+        source_stage = _source_stage_logical(node)
         local_ranks = tuple(self.topology.ranks(replica, source_stage))
         groups = tuple(self.topology.groups("ep", replica, source_stage))
-        group = next(
-            (members for members in groups
-             if set(members) & set(local_ranks)), ())
-        if not group:
-            group = local_ranks
-        sources = tuple(index for index, rank in enumerate(group)
-                        if rank in local_ranks)
-        destination_memory = {
-            int(rank): self.destination_window_resource(int(rank), source_stage)
-            for rank in group}
+        group = next((members for members in groups if set(members) & set(local_ranks)), ()) or local_ranks
+        sources = tuple(index for index, rank in enumerate(group) if rank in local_ranks)
+        destination_memory = {int(rank): self.destination_window_resource(int(rank), source_stage) for rank in group}
         return {"group": tuple(group), "sources": sources,
-                "route": self.topology.route_message,
-                "destination_memory": destination_memory}
+                "route": self.topology.route_message, "destination_memory": destination_memory}
+
+    def native_transport(self, op: LogicalOpNode, replica: int) -> _NativeTransport:
+        """Whole actual EP membership and source cells for this SSA launch."""
+        return self.native_transport_logical(op, replica)
 
     def native_resource_names(
         self, context: RecipeContext | None, program: Program | NativeProgram, *,
         rank: int | None = None, replica: int | None = None,
     ) -> dict[str, str]:
         """Public launch-resource binding for canonical cohort drivers."""
-        return self._native_resource_names(
-            context, program, rank=rank, replica=replica)
+        return self._native_resource_names(context, program, rank=rank, replica=replica)
 
     def _native_resource_names(
         self, context: RecipeContext | None, program: Program | NativeProgram, *,
@@ -539,15 +527,16 @@ class _CohortNativeMixin:
         inner: Program = program.program
         if not isinstance(inner, _LaunchHandles):
             return
-        op = context.op
-        if not isinstance(op, OpSpec):
+        raw_op = context.op
+        if not isinstance(raw_op, LogicalOpNode):
             raise TypeError("native_launch_context_requires_operator_declaration")
-        key = op.op_id
+        node = raw_op
+        key = node.op_id
         if key in self.native_group_launches:
             return
-        transport_declaration = op.execution.transport
+        transport_declaration = node.execution.transport
         phase = transport_declaration.value.mc2_phase if transport_declaration.present else EMPTY_SLOT
-        source_stage = _source_stage(op)
+        source_stage = _source_stage_logical(node)
         rank = (self.participant_rank_index(replica, source_stage)
                 if replica is not None else None)
         if rank is None:
@@ -592,33 +581,21 @@ class _CohortNativeMixin:
         count_edges = int(count_details["edges"]) if count_details is not None else 0
         self.native_group_launches[key] = {
             "op_id": key, "kind": phase.value.kind.value if phase.present and phase.value.kind.present else "",
-            "launch_mode": "single_program",
-            "ranks": (rank,),
-            "payload_basis": {name: str(basis)},
-            "payload_packet_bytes": {name: packet},
+            "launch_mode": "single_program", "ranks": (rank,),
+            "payload_basis": {name: str(basis)}, "payload_packet_bytes": {name: packet},
             "payload_frames": {name: dict(frames)},
             "link_by_phase_by_rank": {
-                name: {phase: {str(pipe): float(amount)
-                               for pipe, amount in values.items()}
-                       for phase, values in links.items()}},
+                name: {p: {str(pipe): float(amount) for pipe, amount in values.items()} for p, values in links.items()}},
             "work_by_rank": {name: tuple(sorted(work.items()))},
-            "transport_by_rank": {name: transport_details},
-            "transport_work_by_rank": {name: transport_work},
-            "transport_tx_bytes": sum(
-                item["tx_bytes"] for item in transport_details.values()),
-            "transport_rx_bytes": sum(
-                item["rx_bytes"] for item in transport_details.values()),
-            "transport_frames": transport_frames,
-            "transport_edges": payload_edges,
-            "total_edges": total_edges,
-            "payload_edges": payload_edges,
-            "count_edges": count_edges,
+            "transport_by_rank": {name: transport_details}, "transport_work_by_rank": {name: transport_work},
+            "transport_tx_bytes": sum(item["tx_bytes"] for item in transport_details.values()),
+            "transport_rx_bytes": sum(item["rx_bytes"] for item in transport_details.values()),
+            "transport_frames": transport_frames, "transport_edges": payload_edges,
+            "total_edges": total_edges, "payload_edges": payload_edges, "count_edges": count_edges,
             "directed_edges": (payload_edges or len(frames)),
             "directed_frames": ((payload_details["frames"] if payload_details is not None else 0)
                                 or sum(int(count) for _peer, count in frames)),
-            "protocol_edges": 0,
-            "unresolved_edges": 0,
-            "partial": (),
+            "protocol_edges": 0, "unresolved_edges": 0, "partial": (),
         }
 
     def native_group_summary(self) -> list[_NativeGroupSummary]:
@@ -627,46 +604,30 @@ class _CohortNativeMixin:
         for key in sorted(self.native_group_launches):
             item = self.native_group_launches[key]
             groups.append({
-                "op_id": item["op_id"], "kind": item["kind"],
-                "launch_mode": item.get("launch_mode", ""),
+                "op_id": item["op_id"], "kind": item["kind"], "launch_mode": item.get("launch_mode", ""),
                 "ranks": list(item["ranks"]),
                 "payload_basis": dict(sorted(item["payload_basis"].items())),
-                "payload_packet_bytes": dict(sorted(
-                    item["payload_packet_bytes"].items())),
-                "payload_frames": {
-                    name: dict(sorted(frames.items()))
-                    for name, frames in sorted(item["payload_frames"].items())},
+                "payload_packet_bytes": dict(sorted(item["payload_packet_bytes"].items())),
+                "payload_frames": {n: dict(sorted(f.items())) for n, f in sorted(item["payload_frames"].items())},
                 "link_by_phase_by_rank": {
-                    name: {phase: {pipe: float(amount)
-                                   for pipe, amount in values.items()}
-                           for phase, values in sorted(phases.items())}
-                    for name, phases in sorted(
-                        item["link_by_phase_by_rank"].items())},
+                    n: {p: {pipe: float(a) for pipe, a in vals.items()} for p, vals in sorted(phases.items())}
+                    for n, phases in sorted(item["link_by_phase_by_rank"].items())},
                 "work_by_rank": {
-                    name: [[str(pipe), float(amount)] for pipe, amount in work]
-                    for name, work in sorted(item["work_by_rank"].items())},
+                    n: [[str(pipe), float(a)] for pipe, a in work] for n, work in sorted(item["work_by_rank"].items())},
                 "transport_by_rank": {
-                    name: {phase: details.copy()
-                           for phase, details in sorted(phases.items())}
-                    for name, phases in sorted(
-                        item.get("transport_by_rank", {}).items())},
+                    n: {p: details.copy() for p, details in sorted(phases.items())}
+                    for n, phases in sorted(item.get("transport_by_rank", {}).items())},
                 "transport_work_by_rank": {
-                    name: [[str(pipe), float(amount)]
-                           for pipe, amount in sorted(work.items())]
-                    for name, work in sorted(
-                        item.get("transport_work_by_rank", {}).items())},
+                    n: [[str(pipe), float(a)] for pipe, a in sorted(work.items())]
+                    for n, work in sorted(item.get("transport_work_by_rank", {}).items())},
                 "transport_tx_bytes": float(item.get("transport_tx_bytes", 0.0)),
                 "transport_rx_bytes": float(item.get("transport_rx_bytes", 0.0)),
                 "transport_frames": int(item.get("transport_frames", 0)),
                 "transport_edges": int(item.get("transport_edges", 0)),
-                "total_edges": int(item.get("total_edges", 0)),
-                "payload_edges": int(item.get("payload_edges", 0)),
-                "count_edges": int(item.get("count_edges", 0)),
-                "directed_edges": item["directed_edges"],
-                "directed_frames": item["directed_frames"],
-                "protocol_edges": item["protocol_edges"],
-                "unresolved_edges": item["unresolved_edges"],
-                "partial": list(item["partial"]),
+                "total_edges": int(item.get("total_edges", 0)), "payload_edges": int(item.get("payload_edges", 0)),
+                "count_edges": int(item.get("count_edges", 0)), "directed_edges": item["directed_edges"],
+                "directed_frames": item["directed_frames"], "protocol_edges": item["protocol_edges"],
+                "unresolved_edges": item["unresolved_edges"], "partial": list(item["partial"]),
             })
             if len(groups) >= NATIVE_GROUP_SUMMARY_LIMIT:
                 break

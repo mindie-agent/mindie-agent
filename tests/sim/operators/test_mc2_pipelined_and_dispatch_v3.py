@@ -26,7 +26,7 @@ from mindie_agent.sim.ir.leaf_linkage import (
     RoutingRealizationContract,
     TensorPortContract,
 )
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms, SyncEdge
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, SyncEdge
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -36,7 +36,6 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
 )
 from mindie_agent.sim.prediction.operators.mc2 import MC2_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.mc2.ep_dispatch_combine import (
-    FRAME_PAYLOAD_BYTES,
     FRAME_WIRE_BYTES,
     wire_row_geometry,
 )
@@ -160,8 +159,12 @@ def _megamoe_op(
 
 def test_megamoe_a5_pipelined_dag_strictly_overlaps_in_real_engine() -> None:
     hw = _hw(_SKU_A5, with_ops_transformer=True)
-    # 1280 tokens * top_k=4 = 5120 routed rows >= 4096 triggers gmm2_lag=1 and multi-wave ring depth=3!
-    op = _megamoe_op(hw, tokens=1280, local_experts=64, top_k=4, with_shared=True)
+    # mega_moe_wave_a8w8.h gates GMM2 lag on the local source
+    # token count. Expanding 1280 by top-k still takes the zero-lag path.
+    below = _megamoe_op(hw, tokens=1280, local_experts=64, top_k=4, with_shared=True)
+    below_edges = MC2_LEAF_DESCRIPTOR.kernel.build_program(below, hw).sync_edges
+    assert ("gmm2_0", "gmm1_1") in {(e.src_stage, e.dst_stage) for e in below_edges}
+    op = _megamoe_op(hw, tokens=4096, local_experts=64, top_k=4, with_shared=True)
     program = MC2_LEAF_DESCRIPTOR.kernel.build_program(op, hw)
     _assert_directional_ports_only(program)
 
@@ -180,6 +183,8 @@ def test_megamoe_a5_pipelined_dag_strictly_overlaps_in_real_engine() -> None:
     # Shared expert stages present and overlapping prologue/dispatch_0.
     assert {"shared_gmm1", "shared_act", "shared_gmm2"} <= stage_ids
     assert ("issue_done", "shared_gmm1", "control") in edge_set
+    assert ("shared_gmm1", "gmm1_0", "barrier_aic") in edge_set
+    assert (f"gmm2_{w_count - 1}", "shared_gmm2", "barrier_aic") in edge_set
     assert ("shared_gmm2", "drain_done", "control") in edge_set
 
     # Verify paired 2:1 AIV0 vs AIV1 placement across all 3 AIV/MTE pipes.
@@ -288,21 +293,24 @@ def test_a5_dispatch_v3_serial_vs_parallel_status_space_and_combine_late_recv() 
     # Verify STATUS_SPACE write bytes >= totalExpertNum * 32.
     assert par_by_id["dispatch_count_cumsum"].work.hbm_write_bytes >= 128 * 32
 
-    # CombineV3 late receiver join when batch tokens exceed early recvAivNum.
-    comb_prog = MC2_LEAF_DESCRIPTOR.kernel.build_program(_a5_v3_op(hw, combine=True, tokens=64, ep=4), hw)
+    # LocalWindowSplitCoreCal rounds up to full early rounds (32 cores).
+    # 64 rows all fit the two early rounds. At 96 rows 32 remain late.
+    two = MC2_LEAF_DESCRIPTOR.kernel.build_program(_a5_v3_op(hw, combine=True, tokens=64, ep=4), hw)
+    assert all(s.stage_id != "combine_late_recv" for s in two.stages)
+    comb_prog = MC2_LEAF_DESCRIPTOR.kernel.build_program(_a5_v3_op(hw, combine=True, tokens=96, ep=4), hw)
     comb_ids = {s.stage_id for s in comb_prog.stages}
     assert "combine_late_recv" in comb_ids
     comb_edges = {(e.src_stage, e.dst_stage, e.kind) for e in comb_prog.sync_edges}
     assert ("combine_send", "combine_late_recv", "control") in comb_edges
 
     # CombineV3 MXFP8 480B+32B=512B framing: mxScalesInFlag_ active when maxBs < N_aiv.
-    mx_small = MoeDispatchKernelSpec(variant="mc2_combine", stage="combine", tokens=8, hidden_size=2048,
-                                     dtype=DTypeCode.BF16, combine_dtype=DTypeCode.MXFP8, comm_quant_mode=4)
+    mx_small = MoeDispatchKernelSpec(variant="mc2_combine", stage="combine", tokens=8, hidden_size=7168,
+                                     dtype=DTypeCode.BF16, combine_dtype=DTypeCode.BF16, comm_quant_mode=4)
     mx_large = replace(mx_small, tokens=128)
     small_wire, small_blk = wire_row_geometry(mx_small, hw, 4, combine=True, framed=True, aiv_count=64)
     large_wire, large_blk = wire_row_geometry(mx_large, hw, 4, combine=True, framed=True, aiv_count=64)
-    assert small_wire == small_blk * FRAME_WIRE_BYTES and small_blk == (2048 + FRAME_PAYLOAD_BYTES - 1) // FRAME_PAYLOAD_BYTES
-    assert large_wire == large_blk * FRAME_WIRE_BYTES and large_wire >= small_wire
+    assert small_wire == small_blk * FRAME_WIRE_BYTES and small_blk == 15
+    assert large_wire == large_blk * FRAME_WIRE_BYTES and large_blk == 16
 
 
 @pytest.mark.parametrize(("variant", "symbol", "x1_shape", "x2_shape", "y_shape", "expect_prologue"), (
@@ -343,15 +351,11 @@ def test_tp_mc2_zero_declared_work_dependence_and_pipelined_overlap(
     with pytest.raises(ModelingError, match="mc2_tp_requires_typed_tensor_ports"):
         MC2_LEAF_DESCRIPTOR.kernel.build_program(replace(base_op, input_ports=(), output_ports=()), hw)
 
-    # Zero declared_work dependence: empty vs bogus declared_work yield identical programs.
+    # PhysicalKernelOp.declared_work is physically deleted; leaf derives work purely from spec/ports.
     prog_clean = MC2_LEAF_DESCRIPTOR.kernel.build_program(base_op, hw)
-    prog_bogus = MC2_LEAF_DESCRIPTOR.kernel.build_program(
-        replace(base_op, declared_work=ResourceWorkTerms(aic_flops=(("fp32", 999_999_999.0),), hccl_bytes=999_999_999.0)),
-        hw,
-    )
-    assert prog_clean.stages == prog_bogus.stages
-    assert prog_clean.sync_edges == prog_bogus.sync_edges
-    assert prog_clean.total_work == prog_bogus.total_work
+    assert not hasattr(base_op, "declared_work")
+    assert prog_clean.total_work.total_aic_flops > 0
+    assert prog_clean.total_work.hccl_bytes > 0
     _assert_directional_ports_only(prog_clean)
 
     # Exact FLOPs = 2 * M_full * N_eff * K_eff and L2 weight reuse on later waves.
@@ -469,7 +473,7 @@ def test_tp_mc2_3d_and_head_reshaped_x1_ports_preserve_exact_flops_and_fixpipe()
 
 
 @pytest.mark.parametrize("capture_mode", ("eager", "aclgraph_full"))
-def test_megamoe_a3_aicpu_mode_preserves_wire_traffic_and_eager_launch(capture_mode: str) -> None:
+def test_megamoe_a3_aicpu_preserves_device_launch_and_wire_traffic(capture_mode: str) -> None:
     hw = _hw(_SKU_A3, with_ops_transformer=True)
     base = _megamoe_op(hw, tokens=64, ep=4, local_experts=16, top_k=4, fused_mode=2, dispatch_dtype=DTypeCode.BF16)
     abi = replace(base.abi_binding, hccl_expansion_mode=Slot.of("AI_CPU"))
@@ -484,13 +488,21 @@ def test_megamoe_a3_aicpu_mode_preserves_wire_traffic_and_eager_launch(capture_m
     assert "dispatch_0" in by_id and any(t.fabric.present for t in by_id["dispatch_0"].work.extended)
     assert "combine_0" in by_id and any(t.fabric.present for t in by_id["combine_0"].work.extended)
     edge_set = {(e.src_stage, e.dst_stage, e.kind) for e in program.sync_edges}
+    # Graph capture removes host orchestration. AICPU still runs its
+    # device metadata task, once for this fused invocation.
+    floor = hw.primitive_band("P17_aicpu_metadata_launch", "aicpu_base_ns").value / 1e6
+    launch_ms = by_id["dispatch_aicpu_launch"].work.aicpu_ms
+    assert floor > 0
+    assert ("dispatch_aicpu_launch", "dispatch_0_rendezvous", "control") in edge_set
+    assert ("dispatch_0_rendezvous", "dispatch_0", "control") in edge_set
+    assert program.total_work.aicpu_ms == launch_ms
     if capture_mode == "eager":
-        assert "dispatch_aicpu_launch" in by_id
-        assert by_id["dispatch_aicpu_launch"].work.aicpu_ms > 0.0
-        assert ("dispatch_aicpu_launch", "dispatch_0", "control") in edge_set
+        assert launch_ms > floor
     else:
-        assert "dispatch_aicpu_launch" not in by_id
-        assert "aicpu_launch" not in by_id
+        assert launch_ms == pytest.approx(floor)
+    per_wave = [st for st in program.stages if any(t.fabric.present for t in st.work.extended)]
+    assert all(st.coupled and {cap.pipe_name for cap in st.caps} >= {"sdma", "hccl"} for st in per_wave)
+    assert sum(t.amount for t in program.total_work.extended if t.pipe == "sdma") > 0
     assert _run_engine_ms(hw, op, program) > 0.0
 
 
@@ -586,10 +598,18 @@ def test_a3_9382_and_9362_mc2_arch22_parity_without_p18_eager_leakage(combine: b
     hw_9362 = _hw(_SKU_A3_9362)
     route_9382 = resolve_fabric_route(hw_9382, _comm_group(hw_9382, ranks=(0, 1, 2, 3)), local_die=0)
     route_9362 = resolve_fabric_route(hw_9362, _comm_group(hw_9362, ranks=(0, 1, 2, 3)), local_die=0)
-    # Captured blocked startup never inherits raw eager P18 host startup on 9382.
-    assert route_9382.startup_eager_us > 100.0
-    assert 0.0 < route_9382.startup_blocked_us < 15.0 < route_9382.startup_eager_us
-    assert 0.0 < route_9362.startup_blocked_us < 15.0
+    # P18 measured the two-die package. A four-die call over the
+    # intra-node switch cannot borrow its measured eager startup.
+    p18 = "P18_hccl_collective_band"
+    package_us = hw_9382.primitive_band(p18, "startup_ns", mode="d2d_intra_package").value / 1000
+    assert package_us == pytest.approx(119.900312275)
+    assert not hw_9382.primitive_band(p18, "startup_ns", mode="d2d_intra_node").found
+    assert route_9382.startup_blocked_us == route_9362.startup_blocked_us
+    for hw, route in ((hw_9382, route_9382), (hw_9362, route_9362)):
+        env = hw.dispatch_envelope.value
+        floor = max(1000 * max(env.host_submit_ms, env.issue_interval_ms),
+                    2 * route.physical_hop_us + route.aiv_barrier_us + route.event_us)
+        assert floor < route.startup_blocked_us == route.startup_eager_us < package_us
 
     op_9382 = _a3_v2_op(hw_9382, combine=combine, capture_mode=capture_mode)
     op_9362 = _a3_v2_op(hw_9362, combine=combine, capture_mode=capture_mode)
@@ -602,11 +622,14 @@ def test_a3_9382_and_9362_mc2_arch22_parity_without_p18_eager_leakage(combine: b
     assert prog_9382.total_work.hccl_bytes == prog_9362.total_work.hccl_bytes
     ex_9382 = next(s for s in prog_9382.stages if s.stage_id == "peer_transfer.exchange")
     ex_9362 = next(s for s in prog_9362.stages if s.stage_id == "peer_transfer.exchange")
-    ratio = ex_9382.latency_ms / ex_9362.latency_ms
-    assert 0.85 <= ratio <= 1.15
-    assert ex_9382.latency_ms * 1_000.0 < 35.0 < route_9382.startup_eager_us
-
-    ms_9382 = _run_engine_ms(hw_9382, op_9382, prog_9382)
-    ms_9362 = _run_engine_ms(hw_9362, op_9362, prog_9362)
-    assert 0.85 <= (ms_9382 / ms_9362) <= 1.15
-    assert ms_9382 * 1_000.0 < 40.0 < route_9382.startup_eager_us
+    for hw, op, prog, stage, route in (
+        (hw_9382, op_9382, prog_9382, ex_9382, route_9382),
+        (hw_9362, op_9362, prog_9362, ex_9362, route_9362),
+    ):
+        rendezvous = max(route.startup_blocked_us, 2 * (route.status_sync_us + route.aiv_barrier_us + route.event_us))
+        rend_stage = next(s for s in prog.stages if s.stage_id == "aiv_rendezvous")
+        status_extra = route.status_sync_us if not combine else 0.0
+        assert rend_stage.latency_ms * 1000 == pytest.approx(rendezvous + route.aiv_barrier_us)
+        assert stage.latency_ms * 1000 == pytest.approx(route.physical_hop_us + status_extra)
+        expected = rendezvous + route.aiv_barrier_us + route.physical_hop_us + status_extra
+        assert expected <= _run_engine_ms(hw, op, prog) * 1000 + 1e-9 < package_us

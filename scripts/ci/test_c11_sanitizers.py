@@ -123,7 +123,9 @@ def _test(argv: list[str], env: dict[str, str], *, timeout: float) -> tuple[str,
     return ("failed" if failed else "passed", round(run.elapsed_ms / 1000, 3))
 
 
-def _exercise(cc: str, directory: Path, summary: dict, *, standalone_only: bool) -> None:
+def _exercise(
+    cc: str, directory: Path, summary: dict, *, standalone_only: bool, pytest_timeout: int,
+) -> None:
     version = _run([cc, "--version"], timeout=15, env={"LC_ALL": "C"})
     if version.exit_code != 0 or not version.stdout.strip():
         _show(version)
@@ -166,7 +168,7 @@ def _exercise(cc: str, directory: Path, summary: dict, *, standalone_only: bool)
              "UBSAN_OPTIONS": UBSAN, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
              "PYTHONDONTWRITEBYTECODE": "1", "MINDIE_SIM_ACCEL_EPOCH": "1",
              "MINDIE_C11_SANITIZER_LIBRARY": str(cached), "MINDIE_C11_SANITIZER_CC": cc},
-            timeout=300,
+            timeout=pytest_timeout,
         )
 
 
@@ -275,7 +277,11 @@ def main() -> int:
     parser.add_argument("-o", "--output", type=Path, help="Write the Markdown report")
     parser.add_argument("--standalone-only", action="store_true",
                         help="Exercise the compiled C harness without invoking pytest")
+    parser.add_argument("--pytest-timeout", type=int, default=300, metavar="SECONDS",
+                        help="Time limit for the instrumented Python stress suite (default 300s)")
     args = parser.parse_args()
+    if args.pytest_timeout <= 0:
+        parser.error("--pytest-timeout must be positive")
     summary = dict.fromkeys(
         ("shared_build", "standalone_build", "standalone_asan_ubsan_lsan", "python_asan_ubsan"),
         "not_run",
@@ -290,7 +296,8 @@ def main() -> int:
         if compiler is None:
             raise RuntimeError("Requested C compiler unavailable")
         with TemporaryDirectory(prefix="mindie-c11-sanitizers-") as temp:
-            _exercise(compiler, Path(temp).resolve(), summary, standalone_only=args.standalone_only)
+            _exercise(compiler, Path(temp).resolve(), summary,
+                      standalone_only=args.standalone_only, pytest_timeout=args.pytest_timeout)
     except TimeoutError:
         raise
     except (OSError, RuntimeError) as error:

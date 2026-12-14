@@ -37,12 +37,20 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, TypeVar, overload, runtime_checkable
 
-from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.domain_types import AxisName, CommunicatorId
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import (
+    EMPTY_OP_SHARDING_CONTRACT,
+    OpShardingContract,
+    PeerTrafficRow,
+)
+from mindie_agent.sim.ir.op_contracts import PeerTraffic as PeerTrafficDeclaration
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.engine_types import (
     Event,
@@ -52,9 +60,17 @@ from mindie_agent.sim.prediction.runtime.engine_types import (
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
 from mindie_agent.sim.schema.json_wire import normalize_json
-from mindie_agent.sim.schema.operators import OpSpec
 
 from .peer_traffic import PeerTraffic
+from .ring_pairwise import (
+    _collective_family_of,
+    _collective_semantics,
+    _CollectiveOp,
+    _joint_complete,
+    _physical_collective_spec,
+    _ready_by_rank,
+    _start_plan_groups,
+)
 from .transport import (
     DEFAULT_MAX_PHYSICAL_CHUNKS,
     CollectiveTopologySpec,
@@ -78,13 +94,142 @@ OFFSET_FIRST = 1
 DEFAULT_MAX_INFLIGHT: int | None = None
 ALLTOALL_FAMILIES = frozenset({"alltoall", "alltoallv"})
 NONLEGACY_STARTUP_MODES = frozenset({"ring", "log2", "concurrent", "topology"})
+_BOUND_STATES = frozenset({"bound_measured", "bound_implementation"})
 
 
-def collective_family(op: OpSpec) -> str:
-    semantics = op.semantics.value if op.semantics.present else None
-    if isinstance(semantics, CollectiveSemantics):
-        return semantics.collective_kind
-    return op.sharding.collective.value if op.sharding.collective.present else op.family
+def _physical_peer_matrix(op: PhysicalKernelOp) -> Sequence[Sequence[float]]:
+    spec = _physical_collective_spec(op)
+    if spec is not None and spec.payload_matrix_bytes:
+        return spec.payload_matrix_bytes
+    sem = _collective_semantics(op)
+    return sem.peer_bytes_matrix if (sem is not None and sem.peer_bytes_matrix) else ()
+
+
+def collective_family(op: _CollectiveOp) -> str:
+    return _collective_family_of(op)
+
+
+def _collective_op_id(op: _CollectiveOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        return op.occurrence_key[3]
+    return op.op_id
+
+
+def _collective_stage(op: _CollectiveOp) -> int:
+    if isinstance(op, PhysicalKernelOp):
+        return op.occurrence_key[1]
+    return op.sharding.source_stage.value_or(op.stage)
+
+
+def _physical_sharding(op: PhysicalKernelOp) -> OpShardingContract:
+    sem, spec = _collective_semantics(op), _physical_collective_spec(op)
+    if sem is None and spec is None and not op.hccl_group.present:
+        return EMPTY_OP_SHARDING_CONTRACT
+    axis_name = spec.comm_axis if spec is not None else (sem.comm_domain if sem is not None else "")
+    axis_slot = Slot.of(AxisName(axis_name)) if axis_name else EMPTY_SLOT
+    coll_slot = (
+        Slot.of(sem.collective_kind) if sem is not None
+        else (Slot.of(spec.collective) if spec is not None else EMPTY_SLOT)
+    )
+    ranks = op.hccl_group.value.ranks if op.hccl_group.present else (sem.ordered_group_ranks if sem is not None else ())
+    comm_id = (
+        Slot.of(CommunicatorId(op.hccl_group.value.group_id))
+        if op.hccl_group.present and op.hccl_group.value.group_id
+        else EMPTY_SLOT
+    )
+    raw_matrix = _physical_peer_matrix(op)
+    peer_slot = Slot.of(PeerTrafficDeclaration(
+        model=Slot.of("matrix"),
+        rows=tuple(
+            PeerTrafficRow(r_idx, tuple(0.0 if c_idx == r_idx else float(v) for c_idx, v in enumerate(row)))
+            for r_idx, row in enumerate(raw_matrix)
+        ),
+    )) if raw_matrix else EMPTY_SLOT
+    return OpShardingContract(
+        comm_axis=axis_slot, group_axis=axis_slot, collective=coll_slot,
+        collective_id=comm_id, source_stage=Slot.of(op.occurrence_key[1]),
+        group_ranks=ranks, peer_traffic=peer_slot,
+    )
+
+
+def _collective_sharding(op: _CollectiveOp) -> OpShardingContract:
+    if isinstance(op, PhysicalKernelOp):
+        return _physical_sharding(op)
+    return op.sharding
+
+
+def _physical_link_bytes(op: PhysicalKernelOp) -> float:
+    raw_matrix = _physical_peer_matrix(op)
+    if raw_matrix:
+        return max((math.fsum(float(v) for c, v in enumerate(row) if c != r) for r, row in enumerate(raw_matrix)), default=0.0)
+    spec = _physical_collective_spec(op)
+    if spec is None:
+        return 0.0
+    api = float(spec.payload_bytes)
+    if api <= 0.0:
+        return float(max(spec.send_counts)) if (spec.collective == "alltoallv" and spec.send_counts) else 0.0
+    sem = _collective_semantics(op)
+    group_len = len(op.hccl_group.value.ranks) if op.hccl_group.present else (len(sem.ordered_group_ranks) if sem is not None else 0)
+    if spec.collective == "allreduce":
+        return (api * 2.0 * float(group_len - 1) / float(group_len)) if group_len > 1 else 0.0
+    if spec.collective in {"reduce_scatter", "alltoall"}:
+        return (api * float(group_len - 1) / float(group_len)) if group_len > 1 else 0.0
+    if spec.collective == "allgather":
+        return (api * float(group_len - 1)) if group_len > 1 else 0.0
+    return api
+
+
+def _logical_link_bytes(op: LogicalOpNode) -> float:
+    if op.sharding.wire_bytes.present:
+        return float(op.sharding.wire_bytes.value)
+    rw = op.execution.lowering.resource_work
+    return float(rw.value.hccl_bytes) if rw.present else 0.0
+
+
+def _collective_link_bytes(op: _CollectiveOp) -> float:
+    if isinstance(op, PhysicalKernelOp):
+        return _physical_link_bytes(op)
+    return _logical_link_bytes(op)
+
+
+def _collective_api_bytes(op: _CollectiveOp) -> Slot[float]:
+    if isinstance(op, PhysicalKernelOp):
+        spec = _physical_collective_spec(op)
+        return Slot.of(float(spec.payload_bytes)) if (spec is not None and spec.payload_bytes > 0) else EMPTY_SLOT
+    return op.execution.memory.api_bytes_per_rank
+
+
+def _physical_local_copy_bytes(op: PhysicalKernelOp) -> Slot[float]:
+    raw_matrix = _physical_peer_matrix(op)
+    diags = {float(row[i]) for i, row in enumerate(raw_matrix) if i < len(row)}
+    if len(diags) == 1:
+        val = next(iter(diags))
+        if val > 0.0:
+            return Slot.of(val)
+    return EMPTY_SLOT
+
+
+def _collective_local_copy_bytes(op: _CollectiveOp) -> Slot[float]:
+    if isinstance(op, PhysicalKernelOp):
+        return _physical_local_copy_bytes(op)
+    return op.execution.memory.local_copy_bytes
+
+
+def _collective_axis_default(op: _CollectiveOp) -> str:
+    if isinstance(op, PhysicalKernelOp):
+        spec = _physical_collective_spec(op)
+        if spec is not None:
+            return spec.comm_axis
+        sem = _collective_semantics(op)
+        return sem.comm_domain if sem is not None else ""
+    sem = _collective_semantics(op)
+    return sem.comm_domain if sem is not None else ("pp" if op.sharding.destination_stage.present else "")
+
+
+def _collective_is_megamoe(op: _CollectiveOp) -> bool:
+    if isinstance(op, PhysicalKernelOp):
+        return op.fused_expert_geometry.present
+    return op.execution.moe.megamoe_geometry.present
 
 
 def validate_wave_rounds(group_size: int, rounds: int) -> int:
@@ -147,14 +292,14 @@ def _recipe_algorithm(recipe: _RecipeValue) -> str | None:
 
 
 @overload
-def startup_waves_recipe(op: OpSpec, recipe: Recipe, runtime_mode: str) -> Recipe: ...
+def startup_waves_recipe(op: _CollectiveOp, recipe: Recipe, runtime_mode: str) -> Recipe: ...
 
 
 @overload
-def startup_waves_recipe(op: OpSpec, recipe: Recipe | None, runtime_mode: str) -> Recipe | None: ...
+def startup_waves_recipe(op: _CollectiveOp, recipe: Recipe | None, runtime_mode: str) -> Recipe | None: ...
 
 
-def startup_waves_recipe(op: OpSpec, recipe: Recipe | None, runtime_mode: str) -> Recipe | None:
+def startup_waves_recipe(op: _CollectiveOp, recipe: Recipe | None, runtime_mode: str) -> Recipe | None:
     """Resolve the same generic replacement before and after preparation."""
     if (not _source_bound(recipe)
             and not _is_native(recipe)
@@ -164,11 +309,21 @@ def startup_waves_recipe(op: OpSpec, recipe: Recipe | None, runtime_mode: str) -
     return recipe
 
 
-def startup_waves_selected(op: OpSpec, runtime_mode: str) -> bool:
-    """True for an unbound generic all-to-all in a wave startup mode."""
+def _is_bound_collective(op: _CollectiveOp) -> bool:
+    if isinstance(op, PhysicalKernelOp):
+        return op.abi_binding.binding_origin != "ideal_hardware_primitive"
     lowering = op.execution.lowering
-    if (op.source_boundary or lowering.implementation.value_or("") or lowering.selection.present
-            or op.kernel_binding.present):
+    if op.source_boundary or lowering.implementation.value_or("") or lowering.selection.present:
+        return True
+    return bool(
+        lowering.abi_id.value_or("")
+        or (lowering.binding_state.present and lowering.binding_state.value in _BOUND_STATES)
+    )
+
+
+def startup_waves_selected(op: _CollectiveOp, runtime_mode: str) -> bool:
+    """True for an unbound generic all-to-all in a wave startup mode."""
+    if _is_bound_collective(op):
         return False
     if collective_family(op).strip().lower() not in ALLTOALL_FAMILIES:
         return False
@@ -269,8 +424,6 @@ class WaveGroup(_WaveGroupFields):
     def start_participants(
         self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        from mindie_agent.sim.prediction.collectives.ring_pairwise import _ready_by_rank
-
         initial = _ready_by_rank(self.ranks, ready_by_rank)
         count = len(self.ranks)
         if count <= 1 or not any(dict(self.volumes).values()):
@@ -364,30 +517,24 @@ class WaveGroup(_WaveGroupFields):
                 )
                 return
             received_after = []
+            no_hops = True
             if payload:
-                message = self.topology.route_message(MessageFlow(
-                    source, destination, payload))
+                message = self.topology.route_message(MessageFlow(source, destination, payload))
                 previous = ready
                 for hop_index, hop in enumerate(message.hops):
                     completion: _OnCompletion = {"on_complete": dispatched} if hop_index == 0 else {}
                     service = engine.submit(
                         f"{prefix}:hop{hop_index}:service", hop.demand,
                         after=(previous,), owner=owner, coupled=True,
-                        native_hook=hop_index == 0,
-                        **completion,
+                        native_hook=hop_index == 0, **completion,
                     )
                     previous = engine.submit(
                         f"{prefix}:hop{hop_index}:arrival", after=(service,),
                         latency=hop.latency_ms, owner=owner)
                 received_after.append(previous)
-                if not message.hops:
-                    engine.submit(prefix + ":done", after=(ready,), owner=owner,
-                                  on_complete=dispatched,
-                                  native_hook=True)
-            else:
-                engine.submit(prefix + ":done", after=(ready,), owner=owner,
-                              on_complete=dispatched,
-                              native_hook=True)
+                no_hops = not message.hops
+            if no_hops:
+                engine.submit(prefix + ":done", after=(ready,), owner=owner, on_complete=dispatched, native_hook=True)
             engine.submit(
                 prefix + ":received",
                 after=tuple(received_after) + (initial[destination],),
@@ -425,8 +572,6 @@ class WavePlan:
         return tuple(sorted({rank for group in self.groups for rank in group.ranks}))
 
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
-        from .ring_pairwise import _joint_complete
-
         if TYPE_CHECKING:
             assert isinstance(engine, Engine)
 
@@ -437,25 +582,7 @@ class WavePlan:
     def start_participants(
         self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
     ) -> dict[int, Event]:
-        from .ring_pairwise import _ready_by_rank
-
-        _ready_by_rank(self.ranks, ready_by_rank)
-        events: dict[int, Event] = {}
-        for index, group in enumerate(self.groups):
-            part = group.start_participants(
-                engine, f"{name}:group{index}",
-                {rank: ready_by_rank[rank] for rank in group.ranks},
-                owner=owner,
-            )
-            overlap = set(events) & set(part)
-            if overlap:
-                raise ModelingError(
-                    "startup_waves_rank_accounted_twice:"
-                    + ",".join(map(str, sorted(overlap))))
-            events.update(part)
-        if set(events) != set(self.ranks):
-            raise ModelingError("startup_waves_group_completion_missing")
-        return events
+        return _start_plan_groups(self.groups, self.ranks, engine, name, ready_by_rank, owner=owner, error_prefix="startup_waves")
 
     def validate_path_model(self, path_model: str | None) -> None:
         if path_model is not None:

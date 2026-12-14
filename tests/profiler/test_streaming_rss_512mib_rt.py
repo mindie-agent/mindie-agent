@@ -13,11 +13,12 @@
 from __future__ import annotations
 
 import json
-import resource
 import sys
 from pathlib import Path
 
 import pytest
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.analyze.segment import iter_chrome_rows
@@ -26,14 +27,34 @@ from mindie_agent.profiler.sim_export.sim_bridge import export_sim_case
 
 
 def _rss_mib() -> float:
-    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if sys.platform == "darwin":
-        return usage / (1024.0 * 1024.0)
-    return usage / 1024.0
+    if sys.platform == "linux":
+        # Measure this executable since exec, without a forked parent's peak.
+        status = Path("/proc/self/status").read_text().splitlines()
+        return int(next(row.split()[1] for row in status if row.startswith("VmHWM:"))) / 1024
+    import resource
+
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="requires Linux or macOS peak RSS")
 def test_large_csv_trace_and_sim_export_stay_within_512mib_rss(tmp_path: Path) -> None:
+    # A reused pytest worker may already exceed the ceiling before opening the
+    # first CSV. Measure all imports, generation, analysis and export together.
+    script = Path(__file__).resolve()
+    root = script.parents[2]
+    run = run_owned(ProcessSpec(
+        argv=(sys.executable, "-B", str(script), str(tmp_path)),
+        cwd=root,
+        env_overrides=(("PYTHONPATH", str(root)),),
+        env_unset=("PYTHONOPTIMIZE",),
+        deadline=Deadline.from_timeout(28),
+    ))
+    assert run.exit_code == 0, run.stderr.decode(errors="replace")
+    assert 0 < json.loads(run.stdout)["peak_mib"] <= 512.0
+
+
+def _exercise_streaming(tmp_path: Path) -> None:
     csv_dir = tmp_path / "csv_run" / "rank_0" / "ASCEND_PROFILER_OUTPUT"
     csv_dir.mkdir(parents=True)
     csv_path = csv_dir / "kernel_details.csv"
@@ -73,4 +94,8 @@ def test_large_csv_trace_and_sim_export_stay_within_512mib_rss(tmp_path: Path) -
 
     seen = sum(1 for _ in iter_chrome_rows(trace_path, max_rows=50_000, timeout_s=10.0))
     assert seen == 30_000
-    assert _rss_mib() <= 512.0
+
+
+if __name__ == "__main__":
+    _exercise_streaming(Path(sys.argv[1]))
+    print(json.dumps({"peak_mib": _rss_mib()}))

@@ -53,6 +53,7 @@ from .cann_abi import build_cann_runtime_env, discover_cann9, resolve_msprof
 
 DEFAULT_EXPORT_TIMEOUT_S = 120.0
 _MAX_DIRS = 4096
+_EXPORT_ERROR_TAIL = 640  # Leave space for the tool and rank path in the bounded child error.
 _OUTPUT_DIRS = ("ASCEND_PROFILER_OUTPUT", "mindstudio_profiler_output")
 _ARTIFACT_PATTERNS = {
     "csv": ("kernel_details.csv*", "op_summary_*.csv", "task_time_*.csv"),
@@ -69,7 +70,7 @@ module = import_module("torch_npu.profiler.profiler")
 analyse = getattr(module, "analyse", None)
 if not callable(analyse):
     raise RuntimeError("torch_npu.profiler.profiler.analyse is unavailable")
-analyse(profiler_path=sys.argv[1], max_process_number=int(sys.argv[2]), export_type=["text", "db"])
+analyse(profiler_path=sys.argv[1], max_process_number=int(sys.argv[2]), export_type=sys.argv[3:])
 """
 
 
@@ -221,7 +222,7 @@ def _export_directory(
             if any(coverage.values()):
                 return coverage
         failure = f"failed (exit {result.exit_code})" if result.exit_code != 0 else "produced no parsed artifacts"
-        detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()[-4096:]
+        detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()[-_EXPORT_ERROR_TAIL:]
         message = f"{tool} {failure} for {directory}"
         raise ProfilerError(f"{message}: {detail}" if detail else message)
     except BaseException as exc:
@@ -275,6 +276,8 @@ def export_raw_trace_dirs(
     timeout_s: float = DEFAULT_EXPORT_TIMEOUT_S,
     max_process_number: int = 4,
     jobs: int | None = None,
+    db_only: bool = False,
+    cpu_only: bool = False,
 ) -> dict[str, Any]:
     """Export unparsed captures in parallel and report artifacts for every discovered rank."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -284,18 +287,26 @@ def export_raw_trace_dirs(
     if jobs is not None and (isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1):
         raise ProfilerUsageError("jobs must be a positive integer")
     found, coverage_by_dir = _discover_trace_dirs(root)
+    if db_only and found["prof"]:
+        raise ProfilerUsageError("--db-only requires torch_npu captures. Use the matching msprof for standalone PROF_*.")
+    if db_only and any(not coverage["db"] and any(coverage.values()) for coverage in coverage_by_dir.values()):
+        raise ProfilerUsageError("Existing non-DB outputs found. Select a raw torch_npu directory or an existing DB.")
     targets = []
     if any(found.values()):
         try:
             install = discover_cann9()
         except ProfilerUsageError as exc:
+            if cpu_only:
+                raise ProfilerUsageError(f"--cpu-only requires the CANN development toolkit: {exc}") from exc
             logging.getLogger(__name__).info(
                 "Using the configured vendor environment after CANN discovery failed: %s", exc,
             )
             install = None
-        env = tuple(build_cann_runtime_env(install).items()) if install is not None else ()
+        runtime = build_cann_runtime_env(install, cpu_only=cpu_only) if install is not None else {}
+        env = tuple(runtime.items())
+        formats = ("db",) if db_only else ("text", "db")
         targets.extend(
-            (directory, "ascend_pt", (sys.executable, "-c", _ANALYSE, str(directory), str(max_process_number)))
+            (directory, "ascend_pt", (sys.executable, "-c", _ANALYSE, str(directory), str(max_process_number), *formats))
             for directory in found["ascend_pt"]
         )
         if found["prof"]:
@@ -310,6 +321,8 @@ def export_raw_trace_dirs(
             )
         workers = max(1, min(jobs, len(targets), 64)) if jobs is not None else max(1, min(len(targets), max_process_number, 64))
         coverage_by_dir.update(_export_targets(targets, timeout_s, env, workers))
+    if db_only and (not coverage_by_dir or not all(row["db"] for row in coverage_by_dir.values())):
+        raise ProfilerError("No complete set of torch_npu profiling DBs found after --db-only export")
 
     return {
         "offline_exported_dirs": [str(directory) for directory, _, _ in targets],

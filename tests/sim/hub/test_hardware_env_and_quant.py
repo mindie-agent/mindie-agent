@@ -177,9 +177,20 @@ def test_fabric_and_task_queue_are_projected_from_runtime_semantics():
     assert base.fabric.value.host_channel_service_gbps("h2d", 16) < base.fabric.value.host_channel_service_gbps("h2d")
 
 
-def test_quarantined_driver_cannot_admit_a_direct_fabric_fit():
-    with pytest.raises(ModelingError, match="CALIBRATION_DRIVER_QUARANTINED"):
+def test_direct_fabric_fit_requires_qualification_and_driver_continuity():
+    with pytest.raises(ModelingError, match="fabric_fit_unqualified"):
         resolve_hardware_env("a3", driver_version="26.1.1", fabric_profile=Slot.of({"status": "calibrated"}))
+    profile = {
+        "status": "calibrated", "usable_for_link_override": True, "driver_version": "26.1.1",
+        "tiers": {"d2d_intra_node": {"operations": {"allreduce": {
+            "qualified": True, "timing_mode": "eager", "beta_ns_per_byte": 0.02, "alpha_us": 1,
+        }}}},
+    }
+    env = resolve_hardware_env("a3", driver_version="26.1.1", fabric_profile=Slot.of(profile))
+    assert env.fabric.value.tier("d2d_intra_node").value.service_bw_gbps == 50
+    assert env.calibration_receipt.value.driver_version == "26.1.1"
+    with pytest.raises(ModelingError, match="CALIBRATION_ENVIRONMENT_CHANGED:driver_version"):
+        resolve_hardware_env("a3", driver_version="26.2.rc1", fabric_profile=Slot.of(profile))
 
 
 def test_split_weight_and_cache_resolution_preserves_roles():
@@ -201,6 +212,11 @@ def test_split_weight_and_cache_resolution_preserves_roles():
     assert consumer.cache_state_abi.main_kv_dtype == "int8"
     assert consumer.layer_bindings == weights.layer_bindings
     assert weights.layer_bindings[0].post_load_weight_abi.value.physical_matrix_bytes(17, 33, 8) == (561, 1487, 136)
+    with pytest.raises(ModelingError, match="step_concrete_deployment_role_required"):
+        resolve_cache_state_abi(
+            model, hw=Slot.of(hw), weight_quant=weights,
+            feature_plan=Slot.of(replace(features, role="pd_disaggregated")), kv_cache_dtype="c8",
+        )
 
 
 def test_mxfp_cache_and_weight_layout():

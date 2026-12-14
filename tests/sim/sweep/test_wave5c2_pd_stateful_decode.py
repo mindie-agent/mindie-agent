@@ -24,6 +24,7 @@ from mindie_agent.sim.sweep.pd import (
     _DecodeRegime,
     _DecodeTransition,
     _sum_decode_prefix,
+    solve_optimal_deployment,
     sweep_pd_disaggregation_ratios,
 )
 
@@ -209,3 +210,44 @@ def test_public_sweep_drains_long_decode_on_shared_engine() -> None:
     assert row["replay_completed_requests"] == 1
     assert row["first_decode_itl_ms"] > 0
     assert row["effective_tpot_ms"] > 0
+
+
+def test_auto_dcp_preserves_legal_candidate_and_accounts_for_stack_rejection() -> None:
+    report = solve_optimal_deployment(
+        "qwen3-32b", "Ascend910_9392", num_devices=2, deployment_mode="pd_decode",
+        quant="bf16", layers=1, raw_eager=True, prompt_tokens=8, output_tokens=2,
+        tpot_sla_ms=1000, max_sequences_per_dp=1, granted_workers=1,
+        pinned_parallel={"tp": 2, "dp": 1, "ep": 1, "pp": 1}, admission_mode=_PROBE,
+    )
+    coverage = report["search_coverage"]
+    assert coverage["total_candidates"] == 2
+    assert coverage["static_rejected"] == coverage["exact_evaluated"] == 1
+    assert coverage["unresolved_candidates"] == 0
+    assert report["best_configuration"]["parallel"]["cp"] == 1
+    assert {row["parallel"]["cp"]: row["feasible"] for row in report["candidates"]} == {1: True, 2: False}
+    rejected, = (row for row in report["candidates"] if not row["feasible"])
+    assert "dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp" in rejected["infeasible_reason"]
+
+
+@pytest.mark.parametrize("axis", ["dcp", "cp"])
+@pytest.mark.parametrize("role", ["colocated", "pd_prefill", "pd_decode"])
+def test_explicit_dcp_pin_propagates_the_backend_rejection(role: str, axis: str) -> None:
+    with pytest.raises(ModelingError, match="dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp"):
+        solve_optimal_deployment(
+            "qwen3-32b", "Ascend910_9392", num_devices=2, deployment_mode=role,
+            quant="bf16", layers=1, raw_eager=True, prompt_tokens=8, output_tokens=2,
+            ttft_sla_ms=None if role == "pd_decode" else 2000,
+            tpot_sla_ms=None if role == "pd_prefill" else 1000,
+            max_sequences_per_dp=1, granted_workers=1, admission_mode=_PROBE,
+            pinned_parallel={"tp": 2, "dp": 1, "ep": 1, "pp": 1, axis: 2},
+        )
+
+
+def test_explicit_decode_axis_overrides_an_automatic_common_width() -> None:
+    with pytest.raises(ModelingError, match="dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp"):
+        solve_optimal_deployment(
+            "qwen3-32b", "Ascend910_9392", num_devices=2, deployment_mode="pd_decode",
+            quant="bf16", layers=1, raw_eager=True, prompt_tokens=8, output_tokens=2,
+            tpot_sla_ms=1000, max_sequences_per_dp=1, granted_workers=1, admission_mode=_PROBE,
+            pinned_parallel={"tp": 2}, pinned_decode_parallel={"tp": 2, "dcp": 2},
+        )

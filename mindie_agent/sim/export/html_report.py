@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
 from html import escape
 from math import isfinite, log10
@@ -46,7 +46,6 @@ from mindie_agent.sim.schema.report import (
 from .kernel_catalog import classify_macro_module
 from .public_view import (
     ExportContractError,
-    _is_mapping,
     _plain_record,
     _Stringifiable,
     project_export_summary,
@@ -60,7 +59,7 @@ _TECH_LABELS = ("prefill", "decode", "ttft", "tpot", "mfu", "mbu", "hbm", "cube"
 _COLORS = ("#54c6aa", "#75aafa", "#f6b96c", "#ae9af6", "#77d4e7", "#eea0b8", "#8b9da9")
 _WORKBENCH_TEXT = {
     "workbench": "Sim Workbench", "step": "Step Latency", "panels": "Execution analysis",
-    "exposed": "L1/L2 Exposed Latency", "ladder": "5-Level Ceiling Ladder & Waterfall",
+    "exposed": "L1/L2 Exposed Latency", "bounds": "Step bounds and gaps",
     "roofline": "Ascend Log-Log Roofline", "memory": "Per-Die HBM Budget & Concurrency Wall",
     "schedule": "Multi-Stream Schedule & SubgraphRegion", "ramp": "Concurrency Throughput & SLA",
     "operators": "Per-Op Workbench", "filter": "Filter operators", "unavailable": "Unavailable",
@@ -68,7 +67,7 @@ _WORKBENCH_TEXT = {
     "close": "Close", "copy": "Copy repro-op", "copied": "Copied", "sort": "Sort operators",
 }
 _WORKBENCH_ZH = dict(zip(_WORKBENCH_TEXT, (
-    "Sim 工作台", "Step Latency", "执行分析", "L1/L2 暴露耗时", "五级上界与瀑布图",
+    "Sim 工作台", "Step Latency", "执行分析", "L1/L2 暴露耗时", "单步下界与差距",
     "Ascend 双对数 Roofline", "单 Die HBM 预算与并发上限", "多流调度与 SubgraphRegion",
     "并发吞吐量与 SLA", "算子工作台", "筛选算子", "暂无数据", "评估前判定不可行",
     "测量对账", "关闭", "复制 repro-op", "已复制", "排序算子",
@@ -85,9 +84,9 @@ _CHART_ZH = {
     "Schedule order": "调度顺序", "Exposure, descending": "按暴露耗时降序", "Operator name": "算子名称",
     "Inspect": "查看", "Ratio": "比率", "PMU metric": "PMU 指标",
     "L1/L2 exposed and masked latency": "L1/L2 暴露与掩盖耗时", "Exposed / Masked (µs)": "暴露与掩盖耗时 (µs)",
-    "Ceiling ladder and waterfall": "性能上限与耗时瀑布图", "Waterfall delta": "耗时差值",
-    "L1 · Mainline": "L1 · 主线实现", "L2 · Framework": "L2 · 框架", "L3 · Operator DSL": "L3 · 算子 DSL",
-    "L4 · Physical Sol": "L4 · 物理下界", "L5 · Hardware ceiling": "L5 · 硬件上限",
+    "Step bounds and gaps": "单步下界与差距", "Gap": "差距", "Hardware bound": "硬件下界",
+    "Practical bound": "实际架构下界", "Capacity": "容量", "Dependencies": "依赖",
+    "Contention": "争用", "Wait": "等待", "Step bound": "单步下界",
     "Communication": "通信", "Host Bubble": "主机空档", "Idle or Wait": "空闲或等待",
     "Per-die HBM budget by stage": "各阶段单卡 HBM 预算", "Concurrency wall": "并发上限",
     "Fits HBM": "满足 HBM 预算", "Exceeds HBM": "超出 HBM 预算", "Batch per DP": "每 DP 批量",
@@ -99,7 +98,6 @@ _CHART_ZH = {
     "Exposed": "暴露耗时", "Masked": "掩盖耗时", "Unresolved": "未证实",
     "Observed reconciliation receipt unavailable.": "无测量对账凭据。",
     "SLA ramp receipt unavailable.": "无 SLA 扫描凭据。",
-    "Five-level ladder receipt unavailable.": "无五级上限凭据。",
     "Representative archetype schedule unavailable.": "无代表性层调度数据。",
     "PMU ratios unavailable.": "无 PMU 比率数据。",
     "The step has no recorded latency.": "此步无耗时记录。",
@@ -244,40 +242,28 @@ def _exposed_chart(bundle: ExportBundle, kpis: StepKpiReceipt) -> str:
     return _svg("L1/L2 exposed and masked latency", "".join(elements), 31 * len(rows) + 10) + '<p class="legend">Exposed / Masked (µs)</p>'
 
 
-def _ladder_chart(bundle: ExportBundle) -> str:
-    if not bundle.five_level_ladder.present:
-        return _status("ladder_unavailable", "Five-level ladder receipt unavailable.")
-    ladder = bundle.five_level_ladder.value
-    measured = bundle.dual_track_bounds
-    levels = [
-        ("L1 · Mainline", ladder.m_mainline_ns), ("L2 · Framework", ladder.a_star_framework_ns),
-        ("L3 · Operator DSL", ladder.a_star_dsl_ns), ("L4 · Physical Sol", ladder.l_star_hw_ns),
-        ("L5 · Hardware ceiling", ladder.l_global_ns),
-    ]
-    if measured.present and measured.value.t_obs_ns.status == "present":
-        levels.append(("T_obs", measured.value.t_obs_ns.value))
+def _bounds_chart(bundle: ExportBundle, kpis: StepKpiReceipt) -> str:
+    levels = [("Step Span", kpis.step_span_ns)]
+    waterfall = ""
+    if bundle.modeling_report.present:
+        bounds = bundle.modeling_report.value.bounds
+        levels.extend((("Practical bound", bounds.l_arch_practical_ns), ("Hardware bound", bounds.l_hw_global_ns)))
+        gaps = bounds.gaps
+        waterfall = _table(("Gap", "ns"), (
+            ("Capacity", gaps.capacity_ns), ("Dependencies", gaps.dependency_ns),
+            ("Contention", gaps.contention_ns), ("Wait", gaps.wait_ns),
+        ))
+    elif bundle.step_certificate_valid:
+        levels.append(("Step bound", kpis.step_l_star_ns))
     scale = max(ns for _, ns in levels) or 1
     elements = []
     for index, (name, ns) in enumerate(levels):
         y = 10 + 32 * index
         elements.append(_svg_text(10, y + 15, name))
         if ns > 0:
-            elements.append(_rect(180, y, 385 * ns / scale, 19, _COLORS[index], f"{name}: {ns} ns"))
+            elements.append(_rect(180, y, 385 * ns / scale, 19, _COLORS[index], f"{name} {ns} ns"))
         elements.append(_svg_text(577, y + 15, f"{_number(ns_to_ms_exact(ns))} ms"))
-    waterfall = _table(("Waterfall delta", "ns"), (
-        ("Shipping", ladder.delta_shipping_ns), ("Framework", ladder.delta_framework_ns),
-        ("Operator DSL", ladder.delta_operator_dsl_ns), ("Optimality gap", ladder.delta_optimality_gap_ns),
-    ))
-    deltas = (ladder.delta_shipping_ns, ladder.delta_framework_ns, ladder.delta_operator_dsl_ns,
-              ladder.delta_optimality_gap_ns)
-    for index, delta in enumerate(deltas):
-        upper = levels[index][1]
-        if delta:
-            x = 180 + 385 * min(upper, upper - delta) / scale
-            y = 31 + 32 * index
-            elements.append(_rect(x, y, 385 * abs(delta) / scale, 7, _COLORS[index],
-                                  f"Waterfall delta: {delta} ns", masked=True))
-    return _svg("Ceiling ladder and waterfall", "".join(elements), 32 * len(levels) + 10) + waterfall
+    return _svg("Step bounds and gaps", "".join(elements), 32 * len(levels) + 10) + waterfall
 
 
 def _log_axis(values: Sequence[float], start: float, span: float) -> tuple[float, ...]:
@@ -423,7 +409,7 @@ def _ramp_chart(bundle: ExportBundle, kpis: StepKpiReceipt) -> str:
         ("Goodput", (point.goodput_tps_per_allocated_die for point in points), goodput_scale, _COLORS[0]),
         (metric_name, iter(latencies), latency_scale, _COLORS[1]),
     ):
-        previous = None
+        previous: tuple[float, float, int] | None = None
         for point, value in zip(points, values, strict=True):
             if value is None:
                 previous = None
@@ -641,7 +627,7 @@ def _render_html(bundle: ExportBundle, lang: Literal["en", "zh"], comparison_bef
         if sides:
             body += _table(("Side", "Goodput / Die", "SLA verdict", "Qualified matches"), (
                 (role.title(), arm["serving_output_tps_per_die"], arm["sla_verdict"],
-                 observation["qualified_matches"] if _is_mapping(observation := arm["observation"]) and observation else None)
+                 observation.get("qualified_matches") if isinstance(observation := arm["observation"], Mapping) else None)
                 for role, arm in sides.items()
             ))
         if delivery is not None:
@@ -662,7 +648,7 @@ def _render_html(bundle: ExportBundle, lang: Literal["en", "zh"], comparison_bef
         if bundle.phase == "denoise_step":
             body += _status("denoise_step", "denoise_step · Step Latency and diffusion step metrics")
         charts = (
-            ("exposed", _exposed_chart(bundle, kpis)), ("ladder", _ladder_chart(bundle)),
+            ("exposed", _exposed_chart(bundle, kpis)), ("bounds", _bounds_chart(bundle, kpis)),
             ("roofline", _roofline_chart(bundle)), ("memory", _memory_chart(bundle, kpis)),
             ("schedule", _schedule_chart(bundle)), ("ramp", _ramp_chart(bundle, kpis)),
         )

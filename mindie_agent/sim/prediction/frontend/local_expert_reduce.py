@@ -20,9 +20,16 @@ from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.catalog.quant import projection_quant
-from mindie_agent.sim.ir.logical_graph import LogicalRole
+from mindie_agent.sim.ir.bindings import NodeId, PortName
+from mindie_agent.sim.ir.domain_types import OpFamilyId
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
+from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import (
     EplbSlotLedger,
     RoutingPolicy,
@@ -41,9 +48,9 @@ from mindie_agent.sim.prediction.sharding.routing import (
     RoutingRealization,
     SourceForceEplb,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.runtime_features import split_routing_features
 
 if TYPE_CHECKING:
@@ -52,9 +59,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
-    from mindie_agent.sim.schema.stack import StackPairs
 
     _RoutingRecord = dict[str, _RoutingValue | None]
     _LocalRoutingFields = tuple[tuple[str, _RoutingValue], ...]
@@ -96,8 +101,12 @@ def ssa_logical_role(phase: str) -> LogicalRole:
             return phase
         case "draft_prefill":
             return "draft"
+        case "denoise_step":
+            return "denoise"
         case _:
             raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 _CAST_EXPERT_COUNT_BYTES = int(dtype_bytes("int64"))
 
 
@@ -148,37 +157,25 @@ def _expert_path(model: ModelSpec, plan: LayerPlan | None = None) -> Literal["fl
     if not has_shared:
         if routed_f is not None:
             if routed_f != activation:
-                raise ModelingError(
-                    "local_expert_reduce_rejects_mixed_expert_format:"
-                    f"routed_expert:{routed_f}!={activation}")
+                raise ModelingError(f"local_expert_reduce_rejects_mixed_expert_format:routed_expert:{routed_f}!={activation}")
             return "float"
         if routed_w8a8:
             return "w8a8"
-        raise ModelingError(
-            "local_expert_reduce_rejects_quantized_expert_format:"
-            f"routed_expert:{routed_shown}")
+        raise ModelingError(f"local_expert_reduce_rejects_quantized_expert_format:routed_expert:{routed_shown}")
     shared_shown = _category_format(quant, "shared_expert")
     shared_f = _FLOAT_EXPERT_FORMATS.get(str(shared_shown).strip().lower())
     shared_w8a8 = quant.linear_method("shared_expert") == "w8a8"
     if routed_f is not None and shared_f is not None:
         if routed_f != activation:
-            raise ModelingError(
-                "local_expert_reduce_rejects_mixed_expert_format:"
-                f"routed_expert:{routed_f}!={activation}")
+            raise ModelingError(f"local_expert_reduce_rejects_mixed_expert_format:routed_expert:{routed_f}!={activation}")
         if shared_f != activation:
-            raise ModelingError(
-                "local_expert_reduce_rejects_mixed_expert_format:"
-                f"shared_expert:{shared_f}!={activation}")
+            raise ModelingError(f"local_expert_reduce_rejects_mixed_expert_format:shared_expert:{shared_f}!={activation}")
         return "float"
     if routed_w8a8 and (shared_f == activation or shared_w8a8):
         return "w8a8"
     if routed_f is None:
-        raise ModelingError(
-            "local_expert_reduce_rejects_quantized_expert_format:"
-            f"routed_expert:{routed_shown}")
-    raise ModelingError(
-        "local_expert_reduce_rejects_quantized_expert_format:"
-        f"shared_expert:{shared_shown}")
+        raise ModelingError(f"local_expert_reduce_rejects_quantized_expert_format:routed_expert:{routed_shown}")
+    raise ModelingError(f"local_expert_reduce_rejects_quantized_expert_format:shared_expert:{shared_shown}")
 
 
 # Source identities describe the selected branch. They are never a timing input.
@@ -598,16 +595,6 @@ class LocalExpertReduce:
                  + allocation * weight_bytes + bank * (_RAW_EXPERT_COUNT_BYTES + _CAST_EXPERT_COUNT_BYTES))
         return read, write, 2 * allocation + bank
 
-    def pack_metadata(self, local_rows: float) -> StackPairs:
-        return (
-            ("assignment_scan_rows", self.allocated_rows),
-            ("expert_mask_rows", self.allocated_rows),
-            ("topk_weight_mask_rows", self.allocated_rows),
-            ("payload_write_rows", local_rows),
-            ("local_count_rows", self.local_bank),
-            ("count_cast_dtype", "int64"),
-        )
-
     def unpack_work(
         self, *, tokens: int, latent: int, local_rows: float, weight_bytes: int, act_bytes: float,
     ) -> tuple[float, float, float]:
@@ -623,30 +610,22 @@ class LocalExpertReduce:
             include_inverse_index=True,
         )
 
-    def unpack_metadata(self, local_rows: float, weight_dtype: str) -> StackPairs:
-        return (
-            ("assignment_scan_rows", self.allocated_rows),
-            ("payload_read_rows", local_rows),
-            ("payload_slot_basis", "defined_valid_local_payload_slots"),
-            ("inverse_index_dtype", "int32"),
-            ("topk_weight_dtype", weight_dtype),
-        )
-
-    def tag_activation(self, op: OpSpec, local_rows: float) -> OpSpec:
-        execution = op.execution
-        return op.with_execution(replace(
+    def tag_activation_logical(self, node: LogicalOpNode, local_rows: float) -> LogicalOpNode:
+        """Attach local-expert-reduce caller metadata onto one pure SSA activation node."""
+        execution = node.execution
+        return replace(node, execution=replace(
             execution, lowering=replace(execution.lowering, caller=Slot.of(LOCAL_EXPERT_REDUCE)),
             token_work=replace(execution.token_work, expected_rows=Slot.of(local_rows)),
             kernels=Slot.of(replace(
                 execution.kernels.value_or(KernelExecutionDeclarations()),
-                full_allocation_shape=Slot.of((self.allocated_rows, *op.local_shape[1:])),
+                full_allocation_shape=Slot.of((self.allocated_rows, *node_primary_shape(node)[1:])),
             )),
         ))
 
-    def tag_reduce(self, op: OpSpec) -> OpSpec:
-        execution = op.execution
-        return op.with_execution(replace(
-            execution, lowering=replace(execution.lowering, caller=Slot.of(LOCAL_EXPERT_REDUCE)),
+    def tag_reduce_logical(self, node: LogicalOpNode) -> LogicalOpNode:
+        """Attach local-expert-reduce caller metadata onto one pure SSA reduction node."""
+        return replace(node, execution=replace(
+            node.execution, lowering=replace(node.execution.lowering, caller=Slot.of(LOCAL_EXPERT_REDUCE)),
         ))
 
 
@@ -665,36 +644,58 @@ class AllGatherExpertCaller(LocalExpertReduce):
         self, routing: RoutingPolicy, model: ModelSpec, layer: LayerPlan, parallel: ParallelSpec,
         tokens: int, realization: _RoutingLedger | None, *, runtime: Software | None = None,
     ) -> LocalCallerInput:
-        if isinstance(realization, SourceForceEplb):
-            return self._gathered_input(realization)
-        if isinstance(realization, ExplicitTokenRouting):
+        if isinstance(realization, (SourceForceEplb, ExplicitTokenRouting)):
             return self._gathered_input(realization)
         return super(AllGatherExpertCaller, self).prepare(
             routing, model, layer, parallel, tokens, realization, runtime=runtime,
         )
 
-    def tag_activation(self, op: OpSpec, local_rows: float) -> OpSpec:
-        allocated, width = op.local_shape
+    def tag_activation_logical(self, node: LogicalOpNode, local_rows: float) -> LogicalOpNode:
+        """Narrow an AllGather-backed activation node to its valid local rows via pure SSA."""
+        allocated, width = node_primary_shape(node)
         rows = math.ceil(local_rows)
         if not allocated or rows == allocated:
-            return op
+            return node
         ratio = local_rows / allocated
-        shape = (rows, width)
-        scale = op.quant.activation_scale_shape
-        scale_bytes = op.quant.activation_scale_bytes
+        scale, scale_bytes = node.quant.activation_scale_shape, node.quant.activation_scale_bytes
+        dtype_code = node_primary_dtype(node)
+        builder = LogicalGraphBuilder(
+            layer_idx=node.layer_idx, role=node.role, stage=node.stage, requests=node.requests,
+        )
+        src_val = builder.input(
+            "x", (allocated, width), dtype_code,
+            producer=NodeId(node.data_deps[0]) if node.data_deps else None,
+        )
+        narrowed = builder.narrow(src_val, axis=0, start=0, length=rows)
+        builder.native_vector(
+            ((PortName("x"), narrowed),), family=OpFamilyId(node.semantic_kind),
+            output_dtype=Slot.of(dtype_code), name=node.op_id,
+            accepts_strided=True, stream=node.stream, capture=node.capture,
+        )
+        (emitted,) = builder.emit_logical_nodes(stage=node.stage, requests=node.requests)
+        ports = replace(
+            emitted.ports, input_bindings=node.ports.input_bindings, control_edges=node.ports.control_edges,
+            activation_producer=node.ports.activation_producer, payload_producer=node.ports.payload_producer,
+            primary_output=node.ports.primary_output,
+            output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of((rows, width))))
+            if node.ports.output_layout.present else EMPTY_SLOT,
+            tensor_inputs=node.ports.tensor_inputs or emitted.ports.tensor_inputs,
+            tensor_outputs=emitted.ports.tensor_outputs if node.ports.tensor_outputs else (),
+            affine_realizations=node.ports.affine_realizations,
+        )
         return replace(
-            op, semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-            vector_ops=op.vector_ops * ratio, mte2_bytes=op.mte2_bytes * ratio,
-            mte3_bytes=op.mte3_bytes * ratio, hbm_bytes=op.hbm_bytes * ratio,
-            ports=replace(op.ports, output_shape=Slot.of(shape)),
+            emitted, data_deps=node.data_deps, logical_outputs=(emitted.logical_outputs[0], *node.logical_outputs[1:]),
+            source_boundary=node.source_boundary, ports=ports, sharding=node.sharding,
+            execution=node.execution, semantics=node.semantics, provenance=node.provenance,
             quant=replace(
-                op.quant, activation_scale_shape=Slot.of((rows, *scale.value[1:])) if scale.present else scale,
+                node.quant,
+                activation_scale_shape=Slot.of((rows, *scale.value[1:])) if scale.present else scale,
                 activation_scale_bytes=Slot.of(scale_bytes.value * ratio) if scale_bytes.present else scale_bytes,
             ),
         )
 
-    def tag_reduce(self, op: OpSpec) -> OpSpec:
-        return op
+    def tag_reduce_logical(self, node: LogicalOpNode) -> LogicalOpNode:
+        return node
 
 
 def select(
@@ -715,37 +716,31 @@ def select(
     if sp is not None:
         layout = sp.get("shared_expert_layout") if isinstance(sp, dict) else None
         if layout not in (None, "tp_sharded", "TENSOR_PARALLEL"):
-            raise ModelingError(
-                "local_expert_reduce_rejects_shared_expert_data_parallel_layout")
+            raise ModelingError("local_expert_reduce_rejects_shared_expert_data_parallel_layout")
         raise ModelingError("local_expert_reduce_rejects_sequence_parallel_declaration")
     if runtime.engine_feature_essence.present and runtime.engine_feature_essence.value.expert_placement.shared_expert_dp:
         raise ModelingError("local_expert_reduce_rejects_shared_expert_data_parallel_layout")
-    declarations = runtime.metadata
-    layouts = ("tp_sharded", "tensor_parallel", "TENSOR_PARALLEL")
-    for key in ("shared_expert_layout", "shared_expert_parallel_mode"):
-        layout_field = declared_field(declarations, key)
-        if layout_field.present and layout_field.value not in layouts:
-            raise ModelingError(
-                "local_expert_reduce_rejects_shared_expert_data_parallel_layout")
-    if declared_field(declarations, "enable_shared_expert_dp").value_or(False):
+    sharding = runtime.sharding_overrides
+    if sharding.enable_shared_expert_dp:
         raise ModelingError("local_expert_reduce_rejects_shared_expert_data_parallel_layout")
-    if declared_field(declarations, "moe_dispatch_quantization").value_or(False):
+    layouts = ("tp_sharded", "tensor_parallel", "TENSOR_PARALLEL")
+    for layout_field in (sharding.shared_expert_layout, sharding.shared_expert_parallel_mode):
+        if layout_field and layout_field not in layouts:
+            raise ModelingError("local_expert_reduce_rejects_shared_expert_data_parallel_layout")
+    if sharding.moe_dispatch_quantization:
         raise ModelingError("local_expert_reduce_rejects_dispatch_transport_metadata")
+    grouped_rows_slot = sharding.moe_grouped_gemm_rows
     if parallel.dp != 1:
         raise ModelingError(f"local_expert_reduce_requires_dp1:{parallel.dp}")
     if parallel.ep < 2 or parallel.ep != parallel.tp:
-        raise ModelingError(
-            f"local_expert_reduce_requires_ep_equals_tp:{parallel.ep}!={parallel.tp}")
+        raise ModelingError(f"local_expert_reduce_requires_ep_equals_tp:{parallel.ep}!={parallel.tp}")
     if parallel.etp != 1:
         raise ModelingError(f"local_expert_reduce_requires_etp1:{parallel.etp}")
     if plan.num_experts % parallel.ep:
-        raise ModelingError(
-            f"local_expert_reduce_requires_divisible_expert_banks:"
-            f"{plan.num_experts}%{parallel.ep}")
+        raise ModelingError(f"local_expert_reduce_requires_divisible_expert_banks:{plan.num_experts}%{parallel.ep}")
     # CP and PCP shard context/prompt tokens across collectives not emitted by this caller.
     if parallel.cp != 1 or parallel.pcp != 1 or parallel.pp < 1:
-        raise ModelingError(
-            f"local_expert_reduce_requires_cp_pcp1:{parallel.cp},{parallel.pcp}")
+        raise ModelingError(f"local_expert_reduce_requires_cp_pcp1:{parallel.cp},{parallel.pcp}")
     if sequence_plan is not None:
         raise ModelingError("local_expert_reduce_rejects_sequence_parallel")
     if plan.expert_latent_size not in (0, None, model.hidden_size):
@@ -757,7 +752,7 @@ def select(
     # caller that does not declare it keeps the heaviest contiguous bank.
     full_buffer = (
         path == "w8a8"
-        and declared_field(declarations, "moe_grouped_gemm_rows").value_or("") == _FULL_EAGER_GROUPED
+        and grouped_rows_slot.present and grouped_rows_slot.value == _FULL_EAGER_GROUPED
     )
     slots = _resolve_slot_plan(model, plan, parallel, runtime) if eplb_slots_active(parallel, runtime) else None
     policy = LocalExpertReduce(tokens=tokens, top_k=plan.top_k,

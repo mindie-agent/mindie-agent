@@ -15,6 +15,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.network.analysis import (
     _export_occurrence_dag,
@@ -42,7 +43,6 @@ from mindie_agent.sim.prediction.runtime.contracts import Event
 from mindie_agent.sim.prediction.runtime.host_submission import ScheduledIteration
 from mindie_agent.sim.prediction.runtime.stage import Stage
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import MS_PER_SECOND
 
 _SKU = "Ascend950DT_9582"
@@ -139,7 +139,10 @@ def test_occurrence_bounds_and_executed_attribution_use_distinct_rates(hardware)
 
 
 def test_cost_ledger_and_fixed_plan_geometry(case):
-    barrier = OpSpec("barrier", "barrier", "decode", 0, 0, (), (), (), (), (), dtype="bf16")
+    barrier = LogicalOpNode(
+        op_id="barrier", semantic_kind="barrier", layer_idx=0, role="decode",
+        logical_inputs=(), logical_outputs=(), data_deps=(), control_deps=(), quant_role="barrier",
+    )
     cost = CostModel(case)
     assert cost.price(barrier, "none").work == {}
     cost.record_mapping({"implementation": "barrier"})
@@ -212,3 +215,265 @@ def test_step_summary_counts_declared_fallback_and_incomplete_events():
     }
     assert result["groups"][0]["graph_bucket"] == 4
     assert result["implementation_selections"] == [{**decision, "steps": 1, "calls": 2}]
+
+
+def test_cost_pricing_and_primitive_key_on_logical_and_physical_ops() -> None:
+    from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, MatrixKernelSpec
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, OpShardingContract
+    from mindie_agent.sim.ir.op_domain_contracts import TensorLayoutDeclaration
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpExecutionContract,
+        OpLoweringContract,
+        OpMemoryContract,
+    )
+    from mindie_agent.sim.ir.physical_plan import (
+        HcclCommGroup,
+        PhysicalKernelOp,
+        PhysicalTensorLayout,
+    )
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT
+    from mindie_agent.sim.observations.bench_packets import PRIMITIVE_KEY_FIELDS
+    from mindie_agent.sim.prediction.network.cost import primitive_key
+
+    parsed = api.compose_case("qwen3-32b", _SKU, options={
+        "tp": 1, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
+    })
+    cost = CostModel(parsed)
+    dedup_node = LogicalOpNode(
+        op_id="s0.l7.qkv_proj",
+        semantic_kind="matmul",
+        layer_idx=7,
+        role="decode",
+        logical_inputs=(TensorSpec("x", (4, 64), DTypeCode.BF16, 512),),
+        logical_outputs=(TensorSpec("y", (4, 128), DTypeCode.BF16, 1024),),
+        data_deps=(),
+        control_deps=(),
+        quant_role="matmul",
+        quant=OpQuantContract(fixpipe_bytes=Slot.of(256.0)),
+        sharding=OpShardingContract(wire_bytes=Slot.of(128.0)),
+        ports=OpPortContract(output_layout=Slot.of(TensorLayoutDeclaration(format="ND"))),
+        execution=OpExecutionContract(
+            memory=OpMemoryContract(mte1_bytes=Slot.of(512.0), cert_hbm_bytes=Slot.of(64.0)),
+            lowering=OpLoweringContract(
+                implementation=Slot.of("dense_gemm"),
+                resource_work=Slot.of(ResourceWorkTerms(
+                    aic_flops=(("bf16", 1024.0),),
+                    mte1_bytes=512.0,
+                    fixpipe_bytes=256.0,
+                    hbm_read_bytes=64.0,
+                    hccl_bytes=128.0,
+                )),
+            ),
+        ),
+        stage=0,
+    )
+    priced = cost.price(dedup_node, "none")
+    assert priced.work["cube"] == pytest.approx(1024.0)
+    assert priced.work["mte1"] == pytest.approx(512.0)
+    assert priced.work["fixpipe"] == pytest.approx(256.0)
+    assert priced.work["hbm"] == pytest.approx(64.0)
+    assert priced.work["link"] == pytest.approx(128.0)
+
+    fallback_free_node = LogicalOpNode(
+        op_id="s0.l7.mem_only",
+        semantic_kind="copy",
+        layer_idx=7,
+        role="decode",
+        logical_inputs=(),
+        logical_outputs=(),
+        data_deps=(),
+        control_deps=(),
+        quant_role="copy",
+        quant=OpQuantContract(fixpipe_bytes=Slot.of(16.0)),
+        sharding=OpShardingContract(wire_bytes=Slot.of(32.0)),
+        execution=OpExecutionContract(
+            memory=OpMemoryContract(mte1_bytes=Slot.of(48.0), cert_hbm_bytes=Slot.of(64.0)),
+        ),
+        stage=0,
+    )
+    fb_priced = cost.price(fallback_free_node, "none")
+    assert fb_priced.work == {"mte1": 48.0, "fixpipe": 16.0, "hbm": 64.0, "link": 32.0}
+
+    logical_key = primitive_key(parsed, dedup_node, "none")
+    for field in PRIMITIVE_KEY_FIELDS:
+        assert f'"{field}":' in logical_key.document
+    assert '"layout":"ND"' in logical_key.document
+
+    in_layout = PhysicalTensorLayout("x", (16, 64), (16, 64), "ND", DTypeCode.BF16, 2048, 2048)
+    out_layout = PhysicalTensorLayout("y", (16, 32), (16, 32), "ND", DTypeCode.BF16, 1024, 1024)
+    mm_abi = ResolvedAbiCapability("gemm_v1", "aclnnMm", True, EMPTY_SLOT, "aclnn", "stack_policy", EMPTY_SLOT, abi_id="gemm_v1")
+    mm_phys = PhysicalKernelOp(
+        occurrence_key=(0, 0, 0, "s0.l7.qkv_proj"),
+        source_logical_ids=("s0.l7.qkv_proj",),
+        family="matmul",
+        abi_binding=mm_abi,
+        inputs=(in_layout,),
+        outputs=(out_layout,),
+        spec=MatrixKernelSpec(m=16, n=32, k=64),
+        workspace_bytes=0,
+        hccl_group=EMPTY_SLOT,
+        stream_id=0,
+        capture_mode="eager",
+        data_deps=(),
+        control_deps=(),
+    )
+    mm_work = cost.price(mm_phys, "none").work
+    assert mm_work["cube"] == pytest.approx(2.0 * 16 * 32 * 64)
+    assert mm_work["hbm"] == pytest.approx(3072.0)
+    phys_key = primitive_key(parsed, mm_phys, "none")
+    for field in PRIMITIVE_KEY_FIELDS:
+        assert f'"{field}":' in phys_key.document
+
+    ar_abi = ResolvedAbiCapability("hccl_ar", "HcclAllReduce", True, EMPTY_SLOT, "hccl", "stack_policy", EMPTY_SLOT, abi_id="hccl_ar")
+    ar_g4 = PhysicalKernelOp(
+        occurrence_key=(0, 0, 0, "s0.l7.ar"),
+        source_logical_ids=("s0.l7.ar",),
+        family="allreduce",
+        abi_binding=ar_abi,
+        inputs=(out_layout,),
+        outputs=(out_layout,),
+        spec=CollectiveKernelSpec(collective="allreduce", payload_bytes=4096, dtype=DTypeCode.BF16),
+        workspace_bytes=0,
+        hccl_group=Slot.of(HcclCommGroup("tp4", (0, 1, 2, 3), "HCCS")),
+        stream_id=1,
+        capture_mode="eager",
+        data_deps=(),
+        control_deps=(),
+    )
+    ar_g1 = replace(ar_g4, hccl_group=Slot.of(HcclCommGroup("tp1", (0,), "HCCS")))
+    rs_g4 = replace(ar_g4, family="reduce_scatter", spec=CollectiveKernelSpec(collective="reduce_scatter", payload_bytes=4096, dtype=DTypeCode.BF16))
+    assert cost.price(ar_g4, "none").work["link"] == pytest.approx(6144.0)
+    assert cost.price(ar_g1, "none").work["link"] == pytest.approx(4096.0)
+    assert cost.price(rs_g4, "none").work["link"] == pytest.approx(3072.0)
+
+
+def test_analysis_receipt_row_and_attribution_plan_on_native_ir() -> None:
+    from mindie_agent.sim.ir.bindings import (
+        DTypeCode,
+        ResolvedAbiCapability,
+        cached_canonical_sha256,
+    )
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+    from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt
+    from mindie_agent.sim.ir.physical_plan import (
+        PhysicalKernelOp,
+        PhysicalTensorLayout,
+    )
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT
+    from mindie_agent.sim.prediction.network.analysis import _receipt_operator_row
+    from mindie_agent.sim.prediction.network.attribution import _declared_plan_work
+
+    parsed = api.compose_case("qwen3-32b", _SKU, options={
+        "tp": 1, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
+    })
+    logical_node = LogicalOpNode(
+        op_id="s0.l7.qkv_proj",
+        semantic_kind="matmul",
+        layer_idx=7,
+        role="decode",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("y", (4, 128), DTypeCode.BF16, 1024),),
+        data_deps=(),
+        control_deps=(),
+        quant_role="matmul",
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                implementation=Slot.of("dense_gemm"),
+                resource_work=Slot.of(ResourceWorkTerms(aic_flops=(("bf16", 2048.0),), hbm_read_bytes=1024.0)),
+            ),
+        ),
+        stage=0,
+    )
+    out_layout = PhysicalTensorLayout("y", (16, 32), (16, 32), "ND", DTypeCode.BF16, 1024, 1024)
+    abi = ResolvedAbiCapability("gemm_v1", "aclnnMm", True, EMPTY_SLOT, "aclnn", "stack_policy", EMPTY_SLOT, abi_id="gemm_v1")
+    phys_op = PhysicalKernelOp(
+        occurrence_key=(0, 0, 0, "s0.l7.qkv_proj"),
+        source_logical_ids=("s0.l7.qkv_proj",),
+        family="matmul",
+        abi_binding=abi,
+        inputs=(),
+        outputs=(out_layout,),
+        spec=MatrixKernelSpec(m=16, n=32, k=64),
+        workspace_bytes=0,
+        hccl_group=EMPTY_SLOT,
+        stream_id=0,
+        capture_mode="eager",
+        data_deps=(),
+        control_deps=(),
+    )
+    kernel_receipt = EvaluatedKernelReceipt(
+        occurrence_key=(0, 0, 0, "s0.l7.qkv_proj"),
+        aclnn_symbol="aclnnMm",
+        family="matmul",
+        stream_id=0,
+        core_type="AIC",
+        start_us=0.0,
+        duration_us=100.0,
+        l_star_us=50.0,
+        gap_vs_l_star_us=50.0,
+        compute_ops=2048.0,
+        hbm_read_bytes=1024,
+        hbm_write_bytes=0,
+        hbm_total_bytes=1024,
+        link_bytes=0,
+        mfu=0.5,
+        mbu=0.25,
+        link_util=0.0,
+        bound_type="aic",
+        implementation_id="dense_gemm",
+    )
+    logical_row = _receipt_operator_row(kernel_receipt, logical_node, parsed, "decode", {}, {})
+    assert logical_row["layer"] == 7
+    assert logical_row["physical_id"] == cached_canonical_sha256(logical_node)
+    assert logical_row["local_shape"] == (4, 128)
+
+    phys_row = _receipt_operator_row(kernel_receipt, phys_op, parsed, "decode", {}, {})
+    assert phys_row["layer"] == 7
+    assert phys_row["physical_id"] == phys_op.kernel_sha256
+    assert phys_row["local_shape"] == (16, 32, 64)
+
+    totals = _declared_plan_work({0: (logical_node, phys_op)})
+    assert totals["total_flops"] == pytest.approx(2048.0 + 2.0 * 16 * 32 * 64)
+    assert totals["total_hbm_bytes"] == pytest.approx(2048.0)
+
+    barrier_node = LogicalOpNode(
+        op_id="s0.l0.barrier",
+        semantic_kind="barrier",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(),
+        logical_outputs=(),
+        data_deps=(),
+        control_deps=(),
+        quant_role="barrier",
+        stage=0,
+    )
+    cf = evaluate_resource_counterfactual(
+        parsed,
+        plan={
+            "graphs": {0: (barrier_node,)},
+            "selection": "ssa_plan",
+            "geometry": {"phase": "decode", "tokens": 1, "context": 128, "sequences": 1, "scope": "model"},
+        },
+        resource="hbm",
+        factor=0.5,
+        context=128,
+        include_capacity=False,
+    )
+    from collections.abc import Mapping
+
+    plan_meta = cf["plan"]
+    assert isinstance(plan_meta, Mapping)
+    assert plan_meta["selection"] == "ssa_plan"
+    wc = cf["work_conservation"]
+    assert isinstance(wc, Mapping)
+    assert wc["conserved"] is True
+    consistency = cf["evaluation_consistency"]
+    assert isinstance(consistency, Mapping)
+    assert consistency["same_plan"] is True

@@ -13,23 +13,21 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
-from mindie_agent.sim.ir.domain_types import DTypeFlops, NodeId, SymbolName
+from mindie_agent.sim.ir.bindings import parse_dtype_code
+from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     ContextParallelParams,
     PagedAttentionParams,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_domain_contracts import FragmentRequestSpans, IntSpan
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
     NativeAttentionPanelPlan,
-    OpAttentionContract,
-    OpExecutionContract,
-    OpLoweringContract,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.attention.leaf import (
@@ -43,17 +41,15 @@ from mindie_agent.sim.prediction.operators.attention.leaf import (
     MINDIE_V3_ABI,
     NOPE_ABI,
     QUANT_MODE_FP8_C8,
-    QUANT_MODE_INT8_C8,
     QUANT_MODE_MINDIE_FP8,
     QUANT_MODE_MXFP4_CX,
     QUANT_MODE_MXFP4_OCP,
     QUANT_MODE_MXFP8,
-    QUANT_MODE_TQ4,
     SFA_V1_ABI,
     AttentionContract,
 )
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.schema.common import ModelingError
 
 FIA_RECIPE = "fused_infer_attention_score"
 
@@ -74,117 +70,8 @@ RECIPE_BY_ABI = MappingProxyType({
 })
 
 
-FP8_ELEMENT_BYTES = 1.0
-
-
-INT8_ELEMENT_BYTES = 1.0
-
-
-MXFP4_ELEMENT_BYTES = 0.5
-
-
-C8_SCALE_BYTES_PER_ROW = 16
-
-
-SOFTMAX_OPS = 5
-TQ4_ROW_BYTES = 386
-
-
 def _is_gbsa_fp8_quant(contract: AttentionContract) -> bool:
     return contract.abi == GBSA_ABI and contract.quant_mode in {QUANT_MODE_FP8_C8, QUANT_MODE_MXFP8}
-
-
-def _merged_interval_len(intervals: list[tuple[int, int]]) -> int:
-    """Count distinct integer positions across possibly overlapping [lo, hi) spans."""
-    ordered = sorted((lo, hi) for lo, hi in intervals if hi > lo)
-    if not ordered:
-        return 0
-    total = 0
-    cur_lo, cur_hi = ordered[0]
-    for lo, hi in ordered[1:]:
-        if lo <= cur_hi:
-            cur_hi = max(cur_hi, hi)
-        else:
-            total += cur_hi - cur_lo
-            cur_lo, cur_hi = lo, hi
-    return total + (cur_hi - cur_lo)
-
-
-def _contract_io_seq_vis(contract: AttentionContract) -> list[int]:
-    seq_vis: list[int] = []
-    for idx, (q, kv) in enumerate(contract.sequences):
-        if q <= 0 or kv <= 0:
-            continue
-        selected = kv if contract.selected_tokens is None else contract.selected_tokens
-        spans = (
-            contract.sequence_query_spans[idx]
-            if idx < len(contract.sequence_query_spans) else ()
-        )
-        eff_kv = (
-            min(kv, max((hi for _, hi in spans), default=0))
-            if (contract.causal and spans) else kv
-        )
-        if contract.window_size:
-            if spans:
-                if contract.causal:
-                    clipped = [
-                        (max(0, lo + 1 - contract.window_size), min(eff_kv, hi))
-                        for lo, hi in spans
-                    ]
-                else:
-                    radius = contract.window_size - 1
-                    clipped = [
-                        (max(0, lo - radius), min(kv, hi + radius))
-                        for lo, hi in spans
-                    ]
-                win_vis = min(eff_kv, _merged_interval_len(clipped))
-            else:
-                win_vis = contract.window_size + max(0, q - 1)
-            seq_vis.append(min(eff_kv, selected, win_vis))
-        else:
-            seq_vis.append(min(eff_kv, selected))
-    return seq_vis
-
-
-def _minimum_contract_io(contract: AttentionContract, dtype: str) -> tuple[float, float, float, float]:
-    """Conservative physical lower bound on (hbm, mte2, mte3, vector_ops) for L* soundness."""
-    out_elem = float(dtype_bytes(dtype))
-    if contract.abi == MINDIE_V3_ABI and contract.quant_mode in {QUANT_MODE_MXFP4_OCP, QUANT_MODE_MXFP4_CX}:
-        q_elem = kv_elem = MXFP4_ELEMENT_BYTES
-    elif contract.quant_mode == QUANT_MODE_MXFP8 or _is_gbsa_fp8_quant(contract) or (
-        contract.abi in MINDIE_ABIS and contract.quant_mode == QUANT_MODE_MINDIE_FP8
-    ):
-        q_elem = kv_elem = FP8_ELEMENT_BYTES
-    elif contract.abi == GBSA_ABI and contract.quant_mode == QUANT_MODE_INT8_C8:
-        q_elem = out_elem
-        kv_elem = INT8_ELEMENT_BYTES
-    else:
-        q_elem = kv_elem = out_elem
-    q_bytes = float(contract.query_tokens * contract.num_heads * contract.head_dim) * q_elem
-    o_bytes = float(contract.query_tokens * contract.num_heads * contract.v_head_dim) * out_elem
-    vector_ops = float(SOFTMAX_OPS * contract.num_heads * contract.total_row_counts())
-    if contract.selection_lists:
-        unique_rows = len({addr for rows in contract.selection_lists for addr in rows})
-    elif contract.sequences:
-        seq_vis = _contract_io_seq_vis(contract)
-        unique_rows = (max(seq_vis, default=0)
-                       if (contract.shared_prefix or contract.block_table)
-                       else sum(seq_vis))
-    else:
-        unique_rows = contract.max_row_count()
-    if contract.abi in {C8_ABI, C8_V1_ABI} and contract.quant_mode == QUANT_MODE_TQ4:
-        kv_row_b = float(TQ4_ROW_BYTES)
-    elif contract.abi in {C8_ABI, C8_V1_ABI, C8_CANN_OPERATOR_ABI}:
-        rope_dim = max(0, contract.head_dim - contract.v_head_dim)
-        kv_row_b = float(contract.v_head_dim + C8_SCALE_BYTES_PER_ROW + rope_dim * BF16_BYTES)
-    elif contract.abi in {NOPE_ABI, SFA_V1_ABI} and contract.num_kv_heads == 1:
-        kv_row_b = float(contract.head_dim) * kv_elem
-    else:
-        kv_row_b = float(contract.num_kv_heads * (contract.head_dim + contract.v_head_dim)) * kv_elem
-    kv_read = float(unique_rows) * kv_row_b
-    # Warm external L2 backing (kv_tensor_id) may absorb KV HBM reads; Q/O remain live.
-    kv_hbm = 0.0 if contract.kv_tensor_id else kv_read
-    return q_bytes + kv_hbm + o_bytes, q_bytes + kv_read, o_bytes, vector_ops
 
 
 def _native_attention(
@@ -245,41 +132,55 @@ def _native_attention(
     )
 
 
-def make_attention_op(
-    contract: AttentionContract, *, op_id: str, deps: tuple[str, ...] = (), stage: int = 0,
-    layer: int = 0, requests: tuple[str, ...] = (), dtype: str = "bf16",
-) -> OpSpec:
-    """Create a source kernel declaration from the typed contract."""
-    return_lse = contract.return_lse
-    contract = history_decode_contract(contract)
-    shape = history_output_shape(contract)
-    family = "mla" if contract.abi in {C8_ABI, C8_V1_ABI, C8_CANN_OPERATOR_ABI, NOPE_ABI} else "attention"
-    matrix_dtype = dtype
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
+def _matrix_dtype_for_contract(contract: AttentionContract, dtype: str) -> str:
+    if contract.abi == MINDIE_V3_ABI and contract.quant_mode in {QUANT_MODE_MXFP4_OCP, QUANT_MODE_MXFP4_CX}:
+        return "mxfp4"
     if contract.quant_mode == QUANT_MODE_MXFP8 or _is_gbsa_fp8_quant(contract) or (
         contract.abi in MINDIE_ABIS and contract.quant_mode == QUANT_MODE_MINDIE_FP8
     ):
-        matrix_dtype = "fp8_e4m3"
-    if contract.abi == MINDIE_V3_ABI and contract.quant_mode in {QUANT_MODE_MXFP4_OCP, QUANT_MODE_MXFP4_CX}:
-        matrix_dtype = "mxfp4"
-    hbm_bytes, mte2_bytes, mte3_bytes, vector_ops = _minimum_contract_io(contract, dtype)
-    return OpSpec(
-        op_id=op_id, deps=deps, stage=stage, layer=layer, requests=requests,
-        family=family, phase=contract.phase, recipe=RECIPE_BY_ABI[contract.abi],
-        semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-        dtype=dtype, layout=contract.kv_layout, precision_abi=EMPTY_SLOT,
-        source_boundary="call" if contract.cp_plan else "kernel",
-        flops=contract.useful_flops, matrix_flops_typed=(DTypeFlops(DTypeCode(matrix_dtype), contract.useful_flops),),
-        vector_ops=vector_ops, hbm_bytes=hbm_bytes, mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes,
-        returns=("lse",) if return_lse else (),
-        execution=OpExecutionContract(
-            attention=OpAttentionContract(
-                attention_contract=Slot.of(_native_attention(
-                    contract, family=family, dtype=dtype, matrix_dtype=matrix_dtype,
-                )),
-                kv_layout=Slot.of(op_enums.parse_tensor_layout(contract.kv_layout)),
-            ),
-            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(contract.abi))),
-        ),
+        return "fp8_e4m3"
+    return dtype
+
+
+def make_attention_node_logical(
+    contract: AttentionContract, *, op_id: str, deps: tuple[str, ...] = (), stage: int = 0,
+    layer: int = 0, requests: tuple[str, ...] = (), dtype: str = "bf16",
+) -> LogicalOpNode:
+    """Create a pure SSA ``LogicalOpNode`` kernel declaration from ``contract``."""
+    return_lse = contract.return_lse
+    resolved = history_decode_contract(contract)
+    shape = history_output_shape(resolved)
+    family: Literal["mla", "attention"] = (
+        "mla" if resolved.abi in {C8_ABI, C8_V1_ABI, C8_CANN_OPERATOR_ABI, NOPE_ABI} else "attention"
+    )
+    matrix_dtype = _matrix_dtype_for_contract(resolved, dtype)
+    native_attn = _native_attention(resolved, family=family, dtype=dtype, matrix_dtype=matrix_dtype)
+    kv_layout = op_enums.parse_tensor_layout(resolved.kv_layout)
+    local_q, local_heads, _ = shape
+    ssa = LogicalGraphBuilder(
+        layer_idx=layer, role=_logical_role(resolved.phase), stage=stage, requests=requests,
+    )
+    q_val = ssa.input("q", (local_q, local_heads, resolved.head_dim), parse_dtype_code(matrix_dtype))
+    ssa.attention(
+        q_val, kind=family, v_head_dim=resolved.v_head_dim,
+        output_dtype=Slot.of(parse_dtype_code(dtype)), return_lse=return_lse,
+        kv_layout=kv_layout, attention_contract=Slot.of(native_attn), name=op_id,
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return replace(
+        node, data_deps=deps, source_boundary="call" if resolved.cp_plan else "kernel",
     )
 
 
@@ -305,6 +206,7 @@ class _HistoryBinding(Protocol):
 
     @property
     def dcp_size(self) -> int: ...
+
 
 @runtime_checkable
 class _HistoryTensors(Protocol):
@@ -338,7 +240,6 @@ def _history_binding(contract: AttentionContract) -> _HistoryBinding | None:
     plans = contract.cp_plan
     if plans is None:
         return None
-    # AttentionContract normalizes both accepted input forms to a tuple.
     if not isinstance(plans, tuple):
         raise TypeError(f"'{type(plans).__name__}' object is not iterable")
     for plan in plans:
@@ -394,6 +295,3 @@ def history_decode_contract(contract: AttentionContract) -> AttentionContract:
     if contract.num_heads not in {shape[1], heads}:
         raise ModelingError("attention_cp_history_decode_head_count_invalid")
     return replace(contract, num_heads=heads, return_lse=True)
-
-
-BF16_BYTES = 2

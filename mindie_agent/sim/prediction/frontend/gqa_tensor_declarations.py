@@ -24,13 +24,14 @@ from mindie_agent.sim.catalog.npu_checkpoints import (
     declared_kv_quant_tag,
     dense_c8_channel_quantization,
 )
-from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import AttentionTensorView, OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
+    NativeSelection,
     TensorGeometry,
     TensorLayoutDeclaration,
 )
@@ -38,22 +39,33 @@ from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLo
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.cache_representation import store as representation_store
 from mindie_agent.sim.prediction.frontend.gqa_fia_geometry import paged_fia_plan
+from mindie_agent.sim.prediction.frontend.indexer_call_geometry import is_qsa_pooled_indexer
+from mindie_agent.sim.prediction.frontend.partial_attention_builders import (
+    _vector_node_logical,
+)
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.memory_traffic import require_machine_memory_hierarchy
-from mindie_agent.sim.prediction.structure_groups import declare_group
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    build_affine_realization,
+)
+from mindie_agent.sim.prediction.structure_groups import _DeclaredSubgraph
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
-from mindie_agent.sim.schema.json_wire import project_json
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.json_codec import freeze_json
 from mindie_agent.sim.schema.stack import StackValue
 from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
+    from mindie_agent.sim.ir.logical_graph import LogicalRole
     from mindie_agent.sim.prediction.operators.attention.leaf import AttentionPolicy
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
-    from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
+    from mindie_agent.sim.schema.model_types import CacheRegionFormatSpec, LayerPlan, QuantSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.tensors import TensorLayoutFields
@@ -65,6 +77,7 @@ if TYPE_CHECKING:
         input_views: dict[str, TensorLayoutFields]
         output_shapes: dict[str, tuple[int, int]]
         required_output_slots: int | tuple[str, ...]
+
 
 class _FiaPort(TypedDict, total=False):
     role: str
@@ -86,7 +99,9 @@ _GqaFields = tuple[tuple[str, _GqaField], ...]
 _CALLER_ASCEND_CALLER_REPOSITORY = SourceRef('vllm-ascend', '', '', '')
 
 
-_CALLER_OPS_TRITON_LINEARNORM_SPLIT_QKV_RMSNORM_MROPE_PY = SourceRef('', '', 'vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py', '')
+_CALLER_OPS_TRITON_LINEARNORM_SPLIT_QKV_RMSNORM_MROPE_PY = SourceRef(
+    '', '', 'vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py', '',
+)
 
 
 QKV_OUTPUT_SLOTS: int = 4
@@ -112,12 +127,7 @@ def _memory_hierarchy(
 
 
 def uses_mrope_qkv_kernel(model: ModelSpec | None, plan: LayerPlan | None) -> bool:
-    """True only when the layer uses AscendMRotaryEmbedding (split_qkv_rmsnorm_mrope).
-
-    Ordinary text RoPE models (e.g. Qwen3-32B, Qwen3-30B-A3B, Qwen3-235B-A22B,
-    Gemma-4, MiniMax) split QKV into zero-copy views and invoke Q/K RMSNorm
-    separately rather than the Triton MRoPE fused kernel.
-    """
+    """True only when the layer uses AscendMRotaryEmbedding (split_qkv_rmsnorm_mrope)."""
     if (plan.q_output_gate if plan is not None else False) and not (plan.q_gate_separate if plan is not None else False):
         return True
     facts = dict((model.catalog_facts if model is not None else ()) or {})
@@ -128,29 +138,74 @@ def uses_mrope_qkv_kernel(model: ModelSpec | None, plan: LayerPlan | None) -> bo
         rope_params.get("mrope_section") or rope_params.get("mrope_interleaved"))
 
 
-def _declare_ordinary_qk_norm_rope(
-    ops: list[OpSpec], qkv: OpSpec, norm_ids: Sequence[str], rope: OpSpec,
-    views: Mapping[str, TensorLayout], dtype: str,
+def _declare_group_logical(
+    nodes: list[LogicalOpNode], *, key: str, role: str, family: str,
+    members: Sequence[str], entries: Sequence[str], anchor: str,
+    output_shapes: Mapping[str, tuple[int, ...]], native_kind: str,
+    fusion_status: str = "declared", fusion_reason: str = "",
+    native_fusion_eligible: bool = True,
 ) -> None:
-    """Declare the text Q/K outputs consumed by the compiled norm/RoPE pass."""
-    members = (*norm_ids, rope.op_id)
-    entries = tuple(norm_ids)
-    view: _NormRopeView = {
-        "input_shape": views["query"].storage_shape, "dtype": dtype,
-        "input_views": {name: layout.to_dict() for name, layout in views.items()},
-        "output_shapes": {name: (views[name].shape[0], math.prod(views[name].shape[1:]))
-                          for name in ("query", "key")},
-        "required_output_slots": ("query", "key"),
-    }
-    implementation: JsonObject = {
-        "native_kind": "RmsNorm+Rotary",
-        "selection": {"kind": "fx_graph_fusion", "pass_id": "qkv_norm_rope"},
-        "conditions": {"qk_norm": True, "mrope_fused_kernel": False},
-    }
-    declare_group(
-        ops, key=qkv.op_id + ".norm_rope", role="qkv_norm_rope",
-        family="qkv_preprocess", members=members, entries=entries, anchor=rope.op_id,
-        view=freeze_json(project_json(view)), implementation=freeze_json(project_json(implementation)), source=freeze_json(project_json(_QKV_NORM_ROPE_SOURCE)),
+    """Attach typed ``_DeclaredSubgraph`` membership directly onto SSA ``LogicalOpNode``s."""
+    selected = set(members)
+    outputs = tuple(
+        TensorGeometry(PortName(name), shape=Slot.of(tuple(dims)))
+        for name, dims in output_shapes.items()
+    )
+    selection = NativeSelection(
+        implementation=native_kind,
+        selector_label=fusion_status if native_fusion_eligible else "ineligible",
+        reason=fusion_reason,
+    )
+    group_source = Slot.of(DeclarationSource(
+        name=key,
+        repository=_QKV_NORM_ROPE_SOURCE["repository"],
+        revision=_QKV_NORM_ROPE_SOURCE["revision"],
+        path="",
+        symbol=_QKV_NORM_ROPE_SOURCE["symbol"],
+        sha256="",
+    ))
+    membership = _DeclaredSubgraph(
+        key=key,
+        role=Slot.of(op_enums.parse_structure_role(role)),
+        block=Slot.of(op_enums.parse_structure_block("attention")),
+        kind=Slot.of(op_enums.parse_structure_kind(family)),
+        member_ids=tuple(NodeId(member) for member in members),
+        output_ports=tuple(output.port for output in outputs),
+        entry_ids=tuple(NodeId(entry) for entry in entries),
+        outputs=outputs,
+        selection=Slot.of(selection),
+        source=group_source,
+        native_fusion_eligible=native_fusion_eligible,
+    )
+    for index, node in enumerate(nodes):
+        if node.op_id not in selected:
+            continue
+        lowering = node.execution.lowering
+        updated_lowering = replace(
+            lowering,
+            structure_block=Slot.of(op_enums.parse_structure_block("attention")),
+            structure_subgraph_memberships=(*lowering.structure_subgraph_memberships, membership),
+            structure_subgraph_entries=(*lowering.structure_subgraph_entries, membership)
+            if node.op_id in entries else lowering.structure_subgraph_entries,
+            structure_subgraphs=(*lowering.structure_subgraphs, membership)
+            if node.op_id == anchor else lowering.structure_subgraphs,
+        )
+        nodes[index] = replace(node, execution=replace(node.execution, lowering=updated_lowering))
+
+
+def _declare_ordinary_qk_norm_rope_logical(
+    nodes: list[LogicalOpNode], qkv: LogicalOpNode, norm_ids: Sequence[str], rope: LogicalOpNode,
+    views: Mapping[str, TensorLayout],
+) -> None:
+    """Declare the text Q/K outputs consumed by the compiled norm/RoPE pass on ``LogicalOpNode``."""
+    _declare_group_logical(
+        nodes, key=qkv.op_id + ".norm_rope", role="qkv_norm_rope", family="qkv_preprocess",
+        members=(*norm_ids, rope.op_id), entries=tuple(norm_ids), anchor=rope.op_id,
+        output_shapes={
+            name: (views[name].shape[0], math.prod(views[name].shape[1:]))
+            for name in ("query", "key")
+        },
+        native_kind="RmsNorm+Rotary",
         fusion_status="fused_existing",
         fusion_reason="ordinary_text_qkv_norm_rope_fx_pass",
         native_fusion_eligible=True,
@@ -189,6 +244,46 @@ def _qkv_views(
     return views
 
 
+def _qkv_affine_realization(
+    *, ready: str, port: str, suffix: str, prefix: str, layout: TensorLayout,
+    dtype: str, stage: int, layer: int, requests: tuple[str, ...], role: LogicalRole,
+    force_slice: bool,
+) -> tuple[AffinePortRealization, ...]:
+    """Bind one packed QKV operand view via SSA narrow/reshape for affine legalization."""
+    if layout.elements <= 0 or not layout.storage_shape:
+        return ()
+    dtype_code = parse_dtype_code(dtype)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=layer, role=role, stage=stage, requests=requests,
+    )
+    packed = builder.input("packed", layout.storage_shape, dtype_code, producer=NodeId(ready))
+    tokens, head_count, head_dim = layout.shape
+    head_stride = layout.strides[1]
+    temporary = f"{prefix}.{suffix}_slice"
+    if head_stride == head_dim:
+        pitch = layout.storage_shape[1]
+        if (not force_slice and head_count > 1
+                and pitch % head_dim == 0 and layout.offset % head_dim == 0):
+            reshaped = builder.reshape(packed, (tokens, pitch // head_dim, head_dim))
+            view = builder.narrow(
+                reshaped, axis=1, start=layout.offset // head_dim, length=head_count,
+                shared_temporary=temporary,
+            )
+        else:
+            view = builder.narrow(
+                packed, axis=1, start=layout.offset, length=head_count * head_dim,
+                shared_temporary=temporary,
+            )
+    else:
+        grouped = builder.narrow(packed, axis=1, start=layout.offset, length=head_count * head_stride)
+        reshaped = builder.reshape(grouped, (tokens, head_count, head_stride))
+        view = builder.narrow(reshaped, axis=2, start=0, length=head_dim, shared_temporary=temporary)
+    realization = build_affine_realization(view, PortName(port), shared_temporary=temporary)
+    if force_slice:
+        realization = replace(realization, intent="slice")
+    return (realization,)
+
+
 def _tensor_layout(layout: TensorLayout) -> TensorLayoutDeclaration:
     return TensorLayoutDeclaration(
         shape=Slot.of(layout.shape), strides=layout.strides,
@@ -196,17 +291,19 @@ def _tensor_layout(layout: TensorLayout) -> TensorLayoutDeclaration:
     )
 
 
-def _materialize_qkv_output(qkv: OpSpec, layout: TensorLayout, output: str, dtype: str) -> OpSpec:
-    """The native wrapper allocates V/gate outputs and writes the selected values."""
-    return vector_op(
+def _materialize_qkv_output_logical(
+    qkv: LogicalOpNode, layout: TensorLayout, output: str, dtype: str,
+) -> LogicalOpNode:
+    """Build a pure SSA ``tensor_copy`` ``LogicalOpNode`` for native V/gate split outputs."""
+    return _vector_node_logical(
         op_id=qkv.op_id + "." + output, deps=(qkv.op_id,), stage=qkv.stage,
-        layer=qkv.layer, requests=qkv.requests, elements=layout.elements,
-        ops_per_element=0, dtype=dtype, family="tensor_copy", phase=qkv.phase,
-        recipe="qkv_split_materialize", shape=Slot.of(layout.shape),
+        layer=qkv.layer_idx, requests=qkv.requests, phase=qkv.role, family="tensor_copy",
+        dtype=dtype, shape=layout.shape,
         ports=OpPortContract(
             source_layout=Slot.of(_tensor_layout(layout)),
             target_layout=Slot.of(_tensor_layout(TensorLayout.contiguous(layout.shape))),
-            source_output=Slot.of(PortName(output)), materialization_reason=Slot.of("split_qkv_native_output"),
+            source_output=Slot.of(PortName(output)),
+            materialization_reason=Slot.of("split_qkv_native_output"),
         ),
         execution=OpExecutionContract(lowering=OpLoweringContract(native_source=Slot.of(DeclarationSource(
             name=_QKV_NORM_ROPE_SOURCE["symbol"], repository=_QKV_NORM_ROPE_SOURCE["repository"],
@@ -216,48 +313,24 @@ def _materialize_qkv_output(qkv: OpSpec, layout: TensorLayout, output: str, dtyp
     )
 
 
-# Keep the builder name imported by gqa_projections.
-_qkv_output_copy = _materialize_qkv_output
-
-
-def _declare_qkv_norm_rope(
-    ops: list[OpSpec], qkv: OpSpec, normalized: OpSpec, rope: OpSpec,
-    copies: Sequence[OpSpec], views: Mapping[str, TensorLayout], dtype: str,
+def _declare_qkv_norm_rope_logical(
+    nodes: list[LogicalOpNode], qkv: LogicalOpNode, normalized: LogicalOpNode, rope: LogicalOpNode,
+    copies: Sequence[LogicalOpNode], views: Mapping[str, TensorLayout],
 ) -> None:
-    """The projected tensor is an input; its GEMM and later attention stay outside."""
-    members = (normalized.op_id, rope.op_id, *(op.op_id for op in copies))
-    entries = (normalized.op_id, *(op.op_id for op in copies))
-    view: _NormRopeView = {
-        "input_shape": views["query"].storage_shape, "dtype": dtype,
-        "input_views": {name: layout.to_dict() for name, layout in views.items()},
-        "output_shapes": {
+    """Declare the MRoPE split_qkv_rmsnorm_mrope subgraph directly on ``LogicalOpNode``."""
+    _declare_group_logical(
+        nodes, key=qkv.op_id + ".norm_rope", role="qkv_norm_rope", family="qkv_preprocess",
+        members=(normalized.op_id, rope.op_id, *(node.op_id for node in copies)),
+        entries=(normalized.op_id, *(node.op_id for node in copies)),
+        anchor=rope.op_id,
+        output_shapes={
             name: (layout.shape[0], math.prod(layout.shape[1:]))
             for name, layout in views.items()
         },
-        "required_output_slots": QKV_OUTPUT_SLOTS,
-    }
-    conditions: dict[str, bool | str | dict[str, TensorLayoutFields]] = {
-        "qk_norm": True, "gate_present": "gate" in views,
-        "boundary_input": "projected_qkv",
-        "boundary_views": {name: layout.to_dict() for name, layout in views.items()},
-    }
-    implementation: dict[str, str | None | Mapping[str, bool | str | dict[str, TensorLayoutFields]]] = {
-        "native_kind": "split_qkv_rmsnorm_mrope_kernel", "selection": None,
-        "conditions": conditions,
-    }
-    coverage: JsonObject = {
-        "kind": "complete_subgraph", "required_output_slots": QKV_OUTPUT_SLOTS,
-        "limitations": [
-            "retained_capture_exposes_only_one_of_q_k_v_gate_output_descriptors",
-            "mrope_sections_partial_rotary_width_epsilon_bias_and_weight_shift_not_declared",
-            "semantic_work_is_not_a_selected_native_dispatch_or_measured_duration",
-        ],
-    }
-    declare_group(
-        ops, key=qkv.op_id + ".norm_rope", role="qkv_norm_rope",
-        family="qkv_preprocess", members=members, entries=entries, anchor=rope.op_id,
-        view=freeze_json(project_json(view)), implementation=freeze_json(project_json(implementation)), source=freeze_json(project_json(_QKV_NORM_ROPE_SOURCE)),
-        coverage=coverage,
+        native_kind="split_qkv_rmsnorm_mrope_kernel",
+        fusion_status="declared",
+        fusion_reason="",
+        native_fusion_eligible=True,
     )
 
 
@@ -273,7 +346,9 @@ def _format_dict(fmt: CacheFormat) -> JsonObject:
     }
 
 
-def _resolved_cache_regions(key_fmt: CacheFormat, value_fmt: CacheFormat, shared: bool, regions: StackValue) -> JsonObject:
+def _resolved_cache_regions(
+    key_fmt: CacheFormat, value_fmt: CacheFormat, shared: bool, regions: Sequence[CacheRegionFormatSpec],
+) -> JsonObject:
     """Emit layer/phase-resolved cache representations without losing scoped overrides."""
     has_nondefault = any(
         fmt.group_size or fmt.suffix_elements or fmt.packed_elements > 1
@@ -288,9 +363,9 @@ def _resolved_cache_regions(key_fmt: CacheFormat, value_fmt: CacheFormat, shared
 
 def _gqa_formats(
     model: ModelSpec, *, plan: LayerPlan | None = None, phase: str | None = None,
-) -> tuple[CacheFormat, CacheFormat, StackValue, bool]:
+) -> tuple[CacheFormat, CacheFormat, tuple[CacheRegionFormatSpec, ...], bool]:
     """Resolve shared or independent K/V cache formats once."""
-    regions = declared_field(model.metadata, "cache_representations").value_or([])
+    regions = model.cache_policy.cache_representations
     owner = Slot.of(plan) if plan is not None else EMPTY_SLOT
     key_fmt, value_fmt, shared = gqa_kv_formats(model, plan=owner, phase=phase or "")
     return key_fmt, value_fmt, regions, shared
@@ -426,7 +501,7 @@ def _attention_tensor_view(
             c8_meta = (("channel_quantization", tuple(freeze_json(plane.to_dict()) for plane in channel_quant)),)
         elif all(view.phase == "prefill" for view in active_views):
             c8_meta = (("prefix_tokens", max(view.context for view in active_views)),)
-    residency = str(declared_field(model.metadata, "cache_source_residency").value_or("unresolved"))
+    residency = model.cache_policy.cache_source_residency or "unresolved"
     resolved_regions = _resolved_cache_regions(key_fmt, value_fmt, _shared, regions)
     tensor_view: dict[str, StackValue | _FiaPlan] = {
         "kind": "paged_gqa", "logical_layout": "BNSD" if kv_layout == "PA_NZ" else "TND", "kv_storage": "paged",
@@ -500,32 +575,6 @@ def _typed_attention_view(
     )
 
 
-def _decode_contract(
-    views: Sequence[RequestView], heads: int, kv_heads: int, width: int,
-    model: ModelSpec, quant: QuantSpec, parallel: ParallelSpec, plan: LayerPlan,
-    mode: str, *, window: int | None = None, cp: int | None = None,
-) -> _GqaFields:
-    if plan.cache_kind == "none" or mode not in {"decode", "draft"}:
-        return ()
-    requests = tuple(
-        (int(view.logical_q_len), int(view.context) if int(view.logical_q_len) > 0 else 0)
-        for view in views
-    )
-    queries = {query for query, _ in requests}
-    contexts = {context for _, context in requests}
-    eff_win = int(plan.window or 0) if window is None else int(window)
-    eff_cp = int(parallel.cp) if cp is None else int(cp)
-    v_width = int(plan.v_head_dim or width)
-    return (("gqa_decode", {
-        "requests": requests,
-        **({"uniform_query_tokens": next(iter(queries))} if len(queries) == 1 else {}),
-        **({"uniform_context_tokens": next(iter(contexts))} if len(contexts) == 1 else {}),
-        "query_heads": heads, "kv_heads": kv_heads, "head_dim": width, "v_head_dim": v_width,
-        "query_dtype": model.activation_dtype, "kv_dtype": quant.kv_dtype,
-        "causal": not plan.noncausal_attention, "window": eff_win, "cp": eff_cp,
-    }),)
-
-
 def _prefill_request_spans(views: Sequence[RequestView]) -> tuple[tuple[int, int], ...]:
     """Expand per-view PCP ``query_ranges`` into ``(q_span, global_context)`` pairs."""
     spans: list[tuple[int, int]] = []
@@ -548,77 +597,78 @@ def _prefill_request_spans(views: Sequence[RequestView]) -> tuple[tuple[int, int
     return tuple(spans)
 
 
-def _prefill_contract(
-    views: Sequence[RequestView], heads: int, kv_heads: int, width: int,
-    model: ModelSpec, quant: QuantSpec, parallel: ParallelSpec, plan: LayerPlan,
-    mode: str, *, window: int | None = None, cp: int | None = None,
-) -> _GqaFields:
-    """Declare per-request prefill geometry; the explicit recipe validates it."""
-    if plan.cache_kind != "none" and mode not in {"prefill", "draft_prefill"}:
-        return ()
-    eff_win = int(plan.window or 0) if window is None else int(window)
-    eff_cp = int(parallel.cp) if cp is None else int(cp)
-    v_width = int(plan.v_head_dim or width)
-    return (("gqa_prefill", {
-        "requests": _prefill_request_spans(views),
-        "query_heads": heads, "kv_heads": kv_heads, "head_dim": width, "v_head_dim": v_width,
-        "query_dtype": model.activation_dtype, "kv_dtype": quant.kv_dtype,
-        "causal": not plan.noncausal_attention, "window": eff_win, "cp": eff_cp,
-    }),)
-
-
 class _CacheProducer:
-    """Minimal existing-builder view for T07 cache representation producers."""
+    """Pure SSA producer adapter for ``cache_representation.store``."""
 
     def __init__(
-        self, ops: list[OpSpec], *, prefix: str, stage: int, layer: int,
+        self, nodes: list[LogicalOpNode], *, prefix: str, stage: int, layer: int,
         requests: tuple[str, ...], phase: str, model: ModelSpec, plan: LayerPlan | None = None,
     ) -> None:
-        self.ops, self.prefix, self.model, self.plan = ops, prefix, model, plan
+        self.nodes, self.prefix, self.model, self.plan = nodes, prefix, model, plan
         self.common: dict[str, int | str | tuple[str, ...]] = {
             "stage": stage, "layer": layer, "requests": requests, "phase": phase,
         }
 
-    def add(self, op: OpSpec) -> None:
-        self.ops.append(op)
+    def add_logical(self, node: LogicalOpNode, /) -> str:
+        self.nodes.append(node)
+        return node.op_id
 
 
-def _store_cache(
-    ops: list[OpSpec], *, prefix: str, deps: Iterable[str], rows: int, width: int,
+def _store_cache_logical(
+    nodes: list[LogicalOpNode], *, prefix: str, deps: Iterable[str], rows: int, width: int,
     region: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
     model: ModelSpec, views: Sequence[RequestView], kv_heads: int, head_width: int,
     parallel: ParallelSpec, quant: QuantSpec, key_fmt: CacheFormat, value_fmt: CacheFormat,
     shared_format: bool, name: str = "cache", v_head_width: int | None = None,
     plan: LayerPlan | None = None,
 ) -> str:
-    """Use T07 store: BF16 source and packed output are separate ledgers."""
+    """Emit T07 cache store onto ``nodes`` as strongly-typed pure SSA ``LogicalOpNode``."""
     producer = _CacheProducer(
-        ops, prefix=prefix, stage=stage, layer=layer,
+        nodes, prefix=prefix, stage=stage, layer=layer,
         requests=requests, phase=phase, model=model, plan=plan,
     )
     stored = representation_store(producer, name, deps, rows, width, region)
     if (shared_format and region == "gqa_kv" and key_fmt == value_fmt
             and key_fmt.dtype == model.activation_dtype == "bf16" and not key_fmt.group_size):
-        op = ops[-1]
-        ops[-1] = replace(op, execution=replace(op.execution, lowering=replace(
-            op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.ScatterPaKvCache)),
+        node = nodes[-1]
+        cache_symbol = "_store_qsa_rows_kernel" if is_qsa_pooled_indexer(plan) else cann_symbols.ScatterPaKvCache
+        nodes[-1] = replace(node, execution=replace(node.execution, lowering=replace(
+            node.execution.lowering, native_kind=Slot.of(SymbolName(cache_symbol)),
         )))
     if (plan is not None and plan.attention == "gqa" and not plan.indexer
             and parallel.cp == parallel.pcp == 1 and key_fmt == value_fmt
             and key_fmt.dtype == "int8" and not key_fmt.group_size and shared_format and kv_heads
             and declared_kv_quant_tag(quant, plan).casefold() in {"c8", "kv_c8"}
             and head_width % DENSE_C8_NZ_D0 == (v_head_width or head_width) % DENSE_C8_NZ_D0 == 0):
-        op = ops[-1]
-        ops[-1] = replace(
-            op,
-            ports=replace(op.ports, tensor_outputs=(TensorGeometry(
-                PortName("output"), Slot.of(DTypeCode.INT8), Slot.of(op.local_shape),
+        node = nodes[-1]
+        nodes[-1] = replace(
+            node,
+            ports=replace(node.ports, tensor_outputs=(TensorGeometry(
+                PortName("output"), Slot.of(DTypeCode.INT8), Slot.of(node_primary_shape(node)),
                 data_version=_cache_write_version(views),
             ),)),
             execution=replace(
-                op.execution,
-                attention=replace(op.execution.attention, kv_layout=Slot.of("PA_NZ")),
-                lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.ScatterPaKvCache))),
+                node.execution,
+                attention=replace(node.execution.attention, kv_layout=Slot.of("PA_NZ")),
+                lowering=replace(node.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.ScatterPaKvCache))),
             ),
         )
     return stored
+
+
+def _store_cache(
+    nodes: list[LogicalOpNode], *, prefix: str, deps: Iterable[str], rows: int, width: int,
+    region: str, stage: int, layer: int, requests: tuple[str, ...], phase: str,
+    model: ModelSpec, views: Sequence[RequestView], kv_heads: int, head_width: int,
+    parallel: ParallelSpec, quant: QuantSpec, key_fmt: CacheFormat, value_fmt: CacheFormat,
+    shared_format: bool, name: str = "cache", v_head_width: int | None = None,
+    plan: LayerPlan | None = None,
+) -> str:
+    """Emit T07 cache store directly onto ``nodes`` via ``_store_cache_logical`` (pure SSA)."""
+    return _store_cache_logical(
+        nodes, prefix=prefix, deps=deps, rows=rows, width=width, region=region,
+        stage=stage, layer=layer, requests=requests, phase=phase, model=model, views=views,
+        kv_heads=kv_heads, head_width=head_width, parallel=parallel, quant=quant,
+        key_fmt=key_fmt, value_fmt=value_fmt, shared_format=shared_format,
+        name=name, v_head_width=v_head_width, plan=plan,
+    )

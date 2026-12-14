@@ -29,9 +29,10 @@ from mindie_agent.sim.ir.bindings import (
     SortedLabels,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpMoeContract
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
@@ -99,7 +100,8 @@ def _resolve(env: ResolvedStepEnvironment, node: LogicalOpNode, query: AbiQueryK
     ("fp32", 64, 7168, "MatMulV3"),
 ])
 def test_a3_dense_launch_uses_joint_output_tuple(a3, dtype_out, width, inner, launch):
-    query = _query(a3, symbols.Matmul, (
+    abi = symbols.Mm if dtype_out == "fp32" else symbols.Matmul
+    query = _query(a3, abi, (
         _port("x1", "bf16", (1, inner), mode="dense"),
         replace(_port("x2", "bf16", (width, inner), mode="dense"), transposed=True),
     ), (_port("y", dtype_out, (1, width)),))
@@ -229,7 +231,8 @@ def test_a2_dp2_tp2_ep4_decode_gathers_eight_rows() -> None:
                   if op.occurrence_key[-1] == "s0.l0.moe_hidden_gather")
     assert gather.hccl_group.value.ranks == (0, 1, 2, 3)
     assert gather.abi_binding.aclnn_symbol == "HcclAllGather"
-    assert gather.output_ports[0].logical_shape == (8, 2048)
+    # moe_flashcomm1_only keeps 4 replica-full attention rows per rank; EP=4 gathers 4 * 4 = 16 rows.
+    assert gather.output_ports[0].logical_shape == (16, 2048)
 
 
 @pytest.mark.parametrize(("kind", "symbol"), [("allgather", "HcclAllGather"), ("reduce_scatter", "HcclReduceScatter")])
@@ -264,8 +267,12 @@ def test_a2_collective_shape_follows_actual_group(
 
 
 @pytest.mark.parametrize(("dp", "ep", "proposals"), [
-    (2, 4, 0), (4, 8, 0), (2, 4, 3), (2, 4, 7),
-], ids=["ep4", "ep8", "mtp-spec3", "mtp-spec7"])
+    pytest.param(2, 4, 0, id="ep4"),
+    pytest.param(4, 8, 0, id="ep8"),
+    pytest.param(2, 4, 3, id="mtp-spec3"),
+    # 7-proposal MTP across EP4 takes ~6.2s locally and can exceed 15s tier0 budget under loaded xdist.
+    pytest.param(2, 4, 7, marks=pytest.mark.case_timeout(45), id="mtp-spec7"),
+])
 def test_a3_w4a8_mla_absorption_uses_dense_kv_b_slices(dp: int, ep: int, proposals: int) -> None:
     options: dict[str, str | int | float | bool] = {
         "dp": dp, "tp": 2, "ep": ep, "quant": "w4a8", "layers": 4,
@@ -287,6 +294,7 @@ def test_a3_w4a8_mla_absorption_uses_dense_kv_b_slices(dp: int, ep: int, proposa
         assert tuple(port.dtype for port in op.output_ports) == ("bf16",)
 
 
+@pytest.mark.case_timeout(45)  # Full DP2/TP4/EP8/PP2 MTP compile; exceeds 15s default under -n 64 A3 contention.
 def test_a3_pipeline_mtp_sends_packed_int64_proposal_ids() -> None:
     proposals, concurrency = 3, 4
     case = compose_case("deepseek-v3.2", "Ascend910_9362", options={
@@ -313,8 +321,7 @@ def test_a3_pipeline_mtp_sends_packed_int64_proposal_ids() -> None:
 def test_a3_w4a8_q_a_uses_quant_matmul_v5_nz_weight(a3: ResolvedStepEnvironment) -> None:
     node = LogicalOpNode(
         "s0.l0.q_a", "gemm", 0, "decode", (), (), (), (), "attention",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("q_a"),
-                                          abi=Slot.of(SourceLogicalAbi(linear_method=Slot.of("w4a8")))),
+        logical_attrs=LogicalOpAttributes(abi=Slot.of(SourceLogicalAbi(linear_method=Slot.of("w4a8")))),
     )
     activation = replace(_port("x1", "int8", (4, 7168), mode="per_token_int8"), scale_dtype="fp32", scale_shape=(4,))
     weight = replace(_port("x2", "int4", (1536, 7168), mode="w4a8_int"), scale_dtype="fp32", transposed=True)
@@ -329,10 +336,7 @@ def test_a3_w4a8_q_a_uses_quant_matmul_v5_nz_weight(a3: ResolvedStepEnvironment)
 
 
 def test_a3_w8a8_pack_orders_scale_and_inverse_outputs_by_role(a3: ResolvedStepEnvironment) -> None:
-    node = LogicalOpNode(
-        "s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("route_pack")),
-    )
+    node = LogicalOpNode("s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe")
     activation = _port("x", "bf16", (4, 2048), mode="dense")
     ids = _port("expert_idx", "int32", (4, 8), mode="dense")
     packed = _port("expanded_x", "bf16", (32, 2048))
@@ -347,10 +351,7 @@ def test_a3_w8a8_pack_orders_scale_and_inverse_outputs_by_role(a3: ResolvedStepE
 
 
 def test_a3_int8_routing_payload_requires_a_sealed_int8_output_tuple(a3: ResolvedStepEnvironment) -> None:
-    node = LogicalOpNode(
-        "s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("moe_init_routing_v3")),
-    )
+    node = LogicalOpNode("s0.l0.pack", "routing", 0, "decode", (), (), (), (), "moe")
     activation = _port("x", "bf16", (8, 2048), mode="dense")
     ids = _port("expert_idx", "int32", (8, 8), mode="dense")
     packed = replace(_port("expanded_x", "int8", (19, 2048), mode="absorbed_dispatch_expert_input"),
@@ -370,7 +371,8 @@ def test_route_normalize_uses_div_for_backbone_and_mtp_draft(
 ) -> None:
     node = LogicalOpNode(
         f"{prefix}s0.l0.route_normalize", "elementwise", 0, role, (), (), (), (), "moe",
-        logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("route_normalize")),
+        logical_attrs=LogicalOpAttributes(native_kind=Slot.of(SymbolName("RealDiv"))),
+        execution=OpExecutionContract(moe=OpMoeContract(ffn_role=Slot.of("route_normalize"))),
     )
     scores = _port("weights", "fp32", (8, 8))
     query = replace(_query(a3, "elementwise", (scores,), (replace(scores, role="output"),)), model_scope=scope)

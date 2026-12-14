@@ -71,6 +71,9 @@ DbHealthState = Literal["ok", "missing", "locked", "corrupt", "drvfs_blocked"]
 UNIT_SCHEMA_VERSION = "mindie-graded-unit/1"
 CORPUS_SCHEMA_VERSION = "mindie-corpus/3"
 INDEX_SCHEMA_VERSION = "mindie-graded-index/3"
+MAX_QUERY_TOKEN_BUDGET = 64_000
+MAX_EXPLAIN_TOKEN_BUDGET = 128_000
+MCP_MIN_TOKEN_BUDGET = 256
 QUERY_RESULT_SCHEMA = "mindie-kb-query-result/3"
 EXPLAIN_RESULT_SCHEMA = "mindie-kb-explain-result/3"
 STAGED_CONTRIBUTION_SCHEMA = "mindie-staged-contribution/1"
@@ -396,6 +399,8 @@ class DistillProposal:
     replaced_by: tuple[str, ...] = ()
     affected_components: tuple[str, ...] = ()
     action: Literal["create", "update", "deprecate"] = "create"
+    id_policy: Literal["explicit", "from_title", "force_new"] = "explicit"
+    expected_revision: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,8 +507,8 @@ _FIELD_JSON_TYPES: Mapping[str, Mapping[str, Any]] = MappingProxyType(
         "query": {"type": "string"},
         "conditions": {"type": "object"},
         "node_prefix": {"type": "string"},
-        "intent": {"type": "string", "enum": ["apply", "reference"]},
-        "mode": {"type": "string", "enum": ["reuse", "explore"]},
+        "intent": {"enum": ["apply", "reference"]},
+        "mode": {"enum": ["reuse", "explore"]},
         "navigation_only": {"type": "boolean"},
         "known_refs": {"type": "array", "items": {"type": "string"}},
         "token_budget": {"type": "integer"},
@@ -520,6 +525,15 @@ def _schema_from_dataclass(
     required: Sequence[str],
 ) -> dict[str, Any]:
     props = {f.name: dict(_FIELD_JSON_TYPES[f.name]) for f in fields(dc_type)}
+    is_query = dc_type is KbQueryRequest
+    props["token_budget"].update(
+        minimum=MCP_MIN_TOKEN_BUDGET,
+        maximum=MAX_QUERY_TOKEN_BUDGET if is_query else MAX_EXPLAIN_TOKEN_BUDGET,
+    )
+    if is_query:
+        props["conditions"]["description"] = "soc/cann"
+    else:
+        props["refs"]["description"] = "id@REV"
     return {
         "name": name,
         "description": description,
@@ -541,13 +555,13 @@ def generate_mcp_tool_schemas() -> tuple[dict[str, Any], dict[str, Any]]:
         _schema_from_dataclass(
             KbQueryRequest,
             name="kb_query",
-            description="Search Ascend knowledge tree; defaults to full-tree navigation cards.",
+            description="KB search. Set mode=explore to omit workflows.",
             required=("query",),
         ),
         _schema_from_dataclass(
             KbExplainRequest,
             name="kb_explain",
-            description="Read full unit bodies and prerequisite closure by ref.",
+            description="KB read by @REV.",
             required=("refs",),
         ),
     )

@@ -8,14 +8,16 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Typed graph and port rewrites for physical replacements.
+"""SSA LogicalOpNode graph and port rewrites backed by ``ir/graph_rewriter.py``.
 
 [Role] Preserve graph placement, value identities and consumer access plans
-  when a lowering or transform replaces operators.
-[Invariants] Replacement mappings cover dependencies and named ports together.
-  Unrelated consumer edges and source provenance are preserved.
+  when a lowering or transform replaces operators, using one pure SSA
+  ``LogicalOpNode`` core delegated to ``ir/graph_rewriter.py``.
+[Invariants] Replacement mappings cover dependencies, named ports, control
+  edges, operand slots, and affine realizations together. Unrelated consumer
+  edges and source provenance are preserved. Only one SSA rewrite engine exists.
 [Timeouts & Locks] No blocking operations or locks.
-[Side-Effect Policy] Build replacement operators and edit local metadata copies.
+[Side-Effect Policy] Return new immutable nodes and local metadata copies.
 """
 from __future__ import annotations
 
@@ -24,68 +26,38 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, TypeAlias
 
 from mindie_agent.sim.ir.bindings import NodeId, PortName
-from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, PortBindingRecord
-from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.graph_rewriter import (
+    PortRef,
+    replace_all_uses_with,
+    rewire_port_contract,
+)
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import (
+    ControlEdgeKind,
+    ControlEdgeRecord,
+    OpPortContract,
+    PortBindingRecord,
+)
 from mindie_agent.sim.ir.op_extended_contracts import PortByteCount
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.program.implementation_audit import (
-    add_input_ports as add_input_ports,
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
+from mindie_agent.sim.prediction.values.uses import (
+    _node_input_ports,
+    consumer_value_uses_logical,
 )
-from mindie_agent.sim.prediction.values.typed import produced_values
-from mindie_agent.sim.prediction.values.uses import consumer_value_uses
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import (
-    declared_control_order,
-    input_port_entries,
-    replace_input_ports,
-    rewritten_control_edges,
-)
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.values.typed import LoweringValue
     from mindie_agent.sim.prediction.values.uses import _ValueName, _ValuesById, _ValueUse
-    from mindie_agent.sim.schema.operators import OpSpec
 
     _PortTarget: TypeAlias = tuple[str, _ValueName] | tuple[str, _ValueName, LoweringValue]
     _PortMap: TypeAlias = Mapping[_ValueUse, _PortTarget]
 
 
-
-
-def preserve_graph(source: OpSpec, semantic: OpSpec) -> OpSpec:
-    """Keep semantic identity, graph placement and the declared result contract."""
-    source_ports = source.ports
-    semantic_ports = semantic.ports
-    ports = replace(
-        source_ports,
-        control_edges=semantic_ports.control_edges if semantic_ports.control_edges.present else source_ports.control_edges,
-        input_bindings=source_ports.input_bindings if source_ports.input_bindings.present else semantic_ports.input_bindings,
-        retained_ports=source_ports.retained_ports if source_ports.retained_ports.present else semantic_ports.retained_ports,
-        tensor_outputs=source_ports.tensor_outputs or semantic_ports.tensor_outputs,
-        request_shapes=semantic_ports.request_shapes,
-        primary_output=source_ports.primary_output if source_ports.primary_output.present else semantic_ports.primary_output,
-    )
-    source_lowering = source.execution.lowering
-    semantic_lowering = semantic.execution.lowering
-    lowering = replace(
-        source_lowering,
-        structure_block=semantic_lowering.structure_block if semantic_lowering.structure_block.present else source_lowering.structure_block,
-        structure_role=semantic_lowering.structure_role if semantic_lowering.structure_role.present else source_lowering.structure_role,
-    )
-    return replace(
-        source, op_id=semantic.op_id, family=semantic.family, phase=semantic.phase,
-        stage=semantic.stage, layer=semantic.layer, requests=semantic.requests,
-        deps=semantic.deps, stream=semantic.stream, semantic_shape=semantic.semantic_shape,
-        semantics=semantic.semantics if semantic.semantics.present else source.semantics,
-        capture=semantic.capture if semantic.capture.present else source.capture,
-        ports=ports, execution=replace(source.execution, lowering=lowering),
-        notes=semantic.notes + source.notes,
-    )
-
-
-def set_input_ports(op: OpSpec, entries: Iterable[Mapping[str, str | int]]) -> OpSpec:
-    """Replace named consumer ports, including removal of revoked producers."""
-    bindings = []
+def set_input_ports_logical(node: LogicalOpNode, entries: Iterable[Mapping[str, str | int]]) -> LogicalOpNode:
+    """Replace named consumer ports on a ``LogicalOpNode``, including revoking producers."""
+    bindings: list[PortBindingRecord] = []
     for entry in entries:
         if not entry:
             continue
@@ -96,39 +68,47 @@ def set_input_ports(op: OpSpec, entries: Iterable[Mapping[str, str | int]]) -> O
         binding = PortBindingRecord(NodeId(producer), PortName(str(output)))
         if binding not in bindings:
             bindings.append(binding)
-    return replace_input_ports(op, tuple(bindings))
+    ports = replace(node.ports, input_bindings=Slot.of(tuple(bindings)))
+    producers = (
+        tuple((idx, b.producer.value, b.port.value) for idx, b in enumerate(bindings))
+        if node.input_producers else node.input_producers
+    )
+    return replace(node, ports=ports, input_producers=producers)
 
 
-def attach_quantized_ports(ops: Iterable[OpSpec], replacements: Mapping[str, OpSpec]) -> list[OpSpec]:
-    """Name payload and scale ports for matrix consumers of a fused quantizer.
-
-    A matrix consumer reads both the low-precision payload and its scale.  A
-    producer of scales (``add_rmsnorm_quant``) is not a consumer of them, and a
-    reader that already owns a named ``residual`` port keeps that edge.
-    """
-    result = list(ops)
-    for index, op in enumerate(result):
-        if op.execution.lowering.program_kind.text_or("") != "matmul":
+def _attach_quantized_ports_logical(
+    nodes: Iterable[LogicalOpNode], replacements: Mapping[str, LogicalOpNode], *,
+    _payload_ids: Collection[str] | None = None,
+) -> list[LogicalOpNode]:
+    """Name payload and scale ports for matrix ``LogicalOpNode`` consumers of a fused quantizer."""
+    result = list(nodes)
+    for index, node in enumerate(result):
+        if node.execution.lowering.program_kind.text_or("") != "matmul":
             continue
-        operands = op.execution.operands
+        operands = node.execution.operands
         scales_in_read = operands.present and operands.value.activation_scale_in_mte2.value_or(False)
-        if not (op.quant.activation_scale_bytes.value_or(0.0) or scales_in_read):
+        if not (node.quant.activation_scale_bytes.value_or(0.0) or scales_in_read):
             continue
-        existing = dict(input_port_entries(op))
-        entries: list[dict[str, str]] = []
-        for dep in op.deps:
+        existing_ports = dict(_node_input_ports(node))
+        new_bindings: list[PortBindingRecord] = []
+        for dep in node.data_deps:
             fused = replacements.get(dep)
-            if fused is None or existing.get(dep) == "residual":
+            if fused is None or existing_ports.get(dep) == "residual":
                 continue
-            if not any(value["output"] == "payload"
-                       for value in produced_values(fused)):
+            has_payload = (
+                dep in _payload_ids if _payload_ids is not None
+                else any(val["output"] == "payload" for val in produced_values_logical(fused))
+            )
+            if not has_payload:
                 continue
-            entries.extend((
-                {"op": dep, "output": "payload", "source_op": dep},
-                {"op": dep, "output": "activation_scales", "source_op": dep},
+            new_bindings.extend((
+                PortBindingRecord(NodeId(dep), PortName("payload")),
+                PortBindingRecord(NodeId(dep), PortName("activation_scales")),
             ))
-        if entries:
-            result[index] = add_input_ports(op, entries)
+        if new_bindings:
+            merged = tuple({b: None for b in (*node.ports.input_bindings.value_or(()), *new_bindings)})
+            if merged != node.ports.input_bindings.value_or(()):
+                result[index] = replace(node, ports=replace(node.ports, input_bindings=Slot.of(merged)))
     return result
 
 
@@ -153,68 +133,97 @@ def _move_access_slots(
     return Slot.of(tuple(named.values()))
 
 
-def rewire_value_graph(
-    ops: Iterable[OpSpec], *, replacements: Mapping[str, OpSpec], aliases: Mapping[str, str],
-    removed: Collection[str], port_map: _PortMap, values_by_id: _ValuesById | None,
-) -> list[OpSpec]:
-    """One replacement result for ordinary nodes and replacement nodes.
+def _dedup_control_edges(edges: tuple[ControlEdgeRecord, ...]) -> tuple[ControlEdgeRecord, ...]:
+    deduped: dict[tuple[ControlEdgeKind, str], ControlEdgeRecord] = {}
+    for edge in edges:
+        key = (edge.kind, edge.predecessor.value)
+        if key not in deduped:
+            deduped[key] = edge
+    return tuple(deduped.values())
 
-    ``port_map`` maps ``(old producer, output)`` to ``(new producer, port,
-    value)``.  The same pass rewrites deps, named ports, producer references
-    and unrelated ports; a bare primary edge is implicit only when it is the
-    sole old-primary edge folded into one replacement.
+
+def _rewire_value_graph_logical(
+    nodes: Iterable[LogicalOpNode], *, replacements: Mapping[str, LogicalOpNode],
+    aliases: Mapping[str, str], removed: Collection[str], port_map: _PortMap,
+    values_by_id: _ValuesById | None,
+) -> list[LogicalOpNode]:
+    """Single SSA def-use value-graph rewriter backed by ``ir/graph_rewriter.py``.
+
+    Redirects deps, named ports, control edges, tensor views/affine realizations,
+    SSA ``input_producers``/``source_bindings``, and operand producer/byte slots.
     """
     member_ids = set(aliases)
     values = values_by_id or {}
     replacement_ports: dict[str, set[_ValueName]] = {}
-    for target in port_map.values():
+    port_redirects: dict[PortRef, PortRef] = {}
+    for (old_op, old_out), target in port_map.items():
         replacement_ports.setdefault(target[0], set()).add(target[1])
+        port_redirects[PortRef(NodeId(old_op), PortName(str(old_out)))] = PortRef(NodeId(target[0]), PortName(str(target[1])))
+    control_redirects: dict[NodeId, NodeId] = {
+        NodeId(src): NodeId(dst) for src, dst in aliases.items() if src != dst
+    }
 
-    def rewire_node(op: OpSpec) -> OpSpec:
-        ports = op.ports
-        operands = op.execution.operands
-        old_ports = input_port_entries(op)
+    def rewire_node(node: LogicalOpNode) -> LogicalOpNode:
+        ports = node.ports
+        operands = node.execution.operands
+        old_ports = _node_input_ports(node)
         producer_slots: tuple[Slot[NodeId], ...] = (ports.activation_producer, ports.payload_producer, ports.topk_ids_producer)
         if operands.present:
-            producer_slots += (operands.value.activation_scale_producer, operands.value.group_list_producer,
-                               operands.value.inverse_index_producer)
+            producer_slots += (
+                operands.value.activation_scale_producer,
+                operands.value.group_list_producer,
+                operands.value.inverse_index_producer,
+            )
         producer_fields = {slot.value.value for slot in producer_slots if slot.present}
-        controls = declared_control_order(ports)
+        controls = tuple(dict.fromkeys((e.predecessor.value for e in ports.control_edges.value_or(())), True))
+        all_controls = tuple(dict.fromkeys((*controls, *node.control_deps), True))
         if not (
-            any(dep in aliases for dep in (*op.deps, *controls))
+            any(dep in aliases for dep in (*node.data_deps, *all_controls))
             or any(producer in aliases for producer, _ in old_ports)
             or producer_fields.intersection(aliases)
         ):
-            dedup = tuple(dict.fromkeys(op.deps, False))
-            return replace(op, deps=dedup) if dedup != op.deps else op
-        deps = tuple(dict.fromkeys((aliases.get(dep, dep) for dep in (*op.deps, *controls)), False))
-        control_edges = rewritten_control_edges(
-            ports.control_edges.value_or(tuple(ControlEdgeRecord(NodeId(dep)) for dep in controls)),
-            {source: (target,) for source, target in aliases.items()},
-        )
-        uses = consumer_value_uses(op, member_ids, values)
-        existing = [PortBindingRecord(NodeId(producer), PortName(port))
-                    for producer, port in old_ports if producer not in aliases]
+            dedup = tuple(dict.fromkeys(node.data_deps, False))
+            return replace(node, data_deps=dedup) if dedup != node.data_deps else node
+
+        def _remap(dep: str) -> str:
+            mapped = aliases.get(dep)
+            return dep if mapped is None else mapped
+
+        data_deps = tuple(dict.fromkeys((_remap(d) for d in (*node.data_deps, *controls)), False))
+        control_deps = tuple(dict.fromkeys((_remap(d) for d in node.control_deps), False))
+        raw_ctrl = ports.control_edges.value_or(tuple(ControlEdgeRecord(NodeId(dep)) for dep in controls))
+        if raw_ctrl and control_redirects:
+            ctrl_rewired = rewire_port_contract(
+                OpPortContract(control_edges=Slot.of(raw_ctrl)), control_redirects,
+                preserve_shape=False, preserve_dtype=False,
+            ).control_edges.value_or(())
+            control_edges = _dedup_control_edges(ctrl_rewired)
+        else:
+            control_edges = raw_ctrl
+
+        uses = consumer_value_uses_logical(node, member_ids, values)
+        existing = [PortBindingRecord(NodeId(producer), PortName(port)) for producer, port in old_ports if producer not in aliases]
         explicit_old = {producer for producer, _ in old_ports}
         target_counts: dict[str, int] = {}
         for use in uses:
             target = port_map.get(use)
             if target is not None:
-                target_counts[target[0]] = target_counts.get(target[0], 0) + 1
+                prev = target_counts.get(target[0])
+                target_counts[target[0]] = 1 if prev is None else prev + 1
         for member, output in uses:
             target = port_map.get((member, output))
             if target is None:
                 continue
             available = values.get(member)
             primary = available[0].get("output") if available else None
-            folded = (target_counts[target[0]] > 1 or len(replacement_ports[target[0]]) > 1)
+            folded = target_counts[target[0]] > 1 or len(replacement_ports[target[0]]) > 1
             if output == primary and member not in explicit_old and member not in producer_fields and not folded:
                 continue
             binding = PortBindingRecord(NodeId(target[0]), PortName(str(target[1])))
             if binding not in existing:
                 existing.append(binding)
 
-        def redirect(producer: Slot[NodeId], output: _ValueName | None = None) -> Slot[NodeId]:
+        def redirect_slot(producer: Slot[NodeId], output: _ValueName | None = None) -> Slot[NodeId]:
             if not producer.present or producer.value.value not in aliases:
                 return producer
             name = producer.value.value
@@ -223,109 +232,93 @@ def rewire_value_graph(
             target = port_map.get((name, port)) if port is not None else None
             return Slot.of(NodeId(target[0])) if target is not None else producer
 
-        def redirect_geometry(geometry: TensorGeometry) -> TensorGeometry:
-            if not geometry.producer.present or not geometry.producer_port.present:
-                return geometry
-            target = port_map.get((geometry.producer.value.value, geometry.producer_port.value.value))
-            return replace(geometry, producer=Slot.of(NodeId(target[0])),
-                           producer_port=Slot.of(PortName(str(target[1])))) if target is not None else geometry
-
-        ports = replace(
-            ports,
-            activation_producer=redirect(ports.activation_producer),
-            payload_producer=redirect(ports.payload_producer),
-            topk_ids_producer=redirect(ports.topk_ids_producer, "topk_ids"),
+        rewired_ports = (
+            rewire_port_contract(ports, port_redirects, preserve_shape=False, preserve_dtype=False)
+            if port_redirects else ports
+        )
+        updated_ports = replace(
+            rewired_ports,
+            activation_producer=redirect_slot(ports.activation_producer),
+            payload_producer=redirect_slot(ports.payload_producer),
+            topk_ids_producer=redirect_slot(ports.topk_ids_producer, "topk_ids"),
             control_edges=Slot.of(control_edges) if control_edges else ports.control_edges,
-            tensor_inputs=tuple(redirect_geometry(item) for item in ports.tensor_inputs),
-            input_port_versions=tuple(redirect_geometry(item) for item in ports.input_port_versions),
             input_bindings=Slot.of(tuple(existing)) if old_ports or existing else ports.input_bindings,
         )
+        updated_operands = operands
         if operands.present:
             old = operands.value
-            operands = Slot.of(replace(
+            updated_operands = Slot.of(replace(
                 old,
-                activation_scale_producer=redirect(old.activation_scale_producer, "activation_scales"),
-                group_list_producer=redirect(old.group_list_producer, "group_list"),
-                inverse_index_producer=redirect(old.inverse_index_producer, "inverse_index"),
+                activation_scale_producer=redirect_slot(old.activation_scale_producer, "activation_scales"),
+                group_list_producer=redirect_slot(old.group_list_producer, "group_list"),
+                inverse_index_producer=redirect_slot(old.inverse_index_producer, "inverse_index"),
                 operand_read_bytes=_move_access_slots(old.operand_read_bytes, uses, port_map),
             ))
-        return replace(op, deps=deps, ports=ports, execution=replace(op.execution, operands=operands))
+        updated_node = node
+        if node.input_producers or node.logical_attrs.source_views:
+            for old_ref, new_ref in port_redirects.items():
+                if old_ref != new_ref:
+                    (updated_node,) = replace_all_uses_with(
+                        (updated_node,), old_ref, new_ref, preserve_shape=False, preserve_dtype=False,
+                    )
+        if node.source_bindings:
+            for old_nid, new_nid in control_redirects.items():
+                (updated_node,) = replace_all_uses_with(
+                    (updated_node,), old_nid, new_nid, preserve_shape=False, preserve_dtype=False,
+                )
+        return replace(
+            updated_node,
+            data_deps=data_deps, control_deps=control_deps, ports=updated_ports,
+            execution=replace(node.execution, operands=updated_operands),
+        )
 
-    result = []
-    for op in ops:
-        if op.op_id in replacements:
-            result.append(rewire_node(replacements[op.op_id]))
+    result: list[LogicalOpNode] = []
+    for node in nodes:
+        if node.op_id in replacements:
+            result.append(rewire_node(replacements[node.op_id]))
             continue
-        if op.op_id in removed:
+        if node.op_id in removed:
             continue
-        result.append(rewire_node(op))
+        result.append(rewire_node(node))
     return result
 
 
-def rewire_replacements(
-    ops: Iterable[OpSpec], *, replacements: Mapping[str, OpSpec], aliases: Mapping[str, str],
-    removed: Iterable[str], ports: Mapping[str, _ValueName | Mapping[_ValueName, _ValueName]],
-) -> list[OpSpec]:
-    """Apply one shared value map to any number of generic replacements."""
-    values_by_id: dict[str, tuple[LoweringValue, ...]] = {}
-    for candidate in ops:
-        try:
-            values_by_id[candidate.op_id] = produced_values(candidate)
-        except ModelingError:
-            values_by_id[candidate.op_id] = ()
+def _rewire_replacements_logical(
+    nodes: Iterable[LogicalOpNode], *, replacements: Mapping[str, LogicalOpNode],
+    aliases: Mapping[str, str], removed: Iterable[str],
+    ports: Mapping[str, _ValueName | Mapping[_ValueName, _ValueName]],
+    _values_by_id: _ValuesById | None = None,
+    _replacement_values: _ValuesById | None = None,
+) -> list[LogicalOpNode]:
+    """Apply one shared SSA value map to any number of ``LogicalOpNode`` replacements."""
+    seq = tuple(nodes)
+    removed_set = set(removed)
+    affected = set(replacements) | removed_set | set(aliases)
+    values_by_id: dict[str, tuple[LoweringValue, ...]] = (
+        {k: tuple(v) for k, v in _values_by_id.items()}
+        if _values_by_id is not None
+        else {candidate.op_id: produced_values_logical(candidate) for candidate in seq if candidate.op_id in affected}
+    )
     port_map: dict[_ValueUse, _PortTarget] = {}
-    for old_id in set(replacements) | set(removed):
+    for old_id in set(replacements) | removed_set:
         fused = replacements.get(old_id)
-        if fused is None:
-            replacement_id = aliases.get(old_id)
-            if replacement_id is not None:
-                fused = replacements.get(replacement_id)
+        if fused is None and (rep_id := aliases.get(old_id)) is not None:
+            fused = replacements.get(rep_id)
         if fused is None:
             continue
-        fused_values = {value["output"]: value for value in produced_values(fused)}
+        fused_seq = _replacement_values[fused.op_id] if _replacement_values is not None and fused.op_id in _replacement_values else produced_values_logical(fused)
+        fused_values = {val["output"]: val for val in fused_seq}
         requested = ports.get(old_id)
-        for value in values_by_id.get(old_id, ()):
-            if isinstance(requested, dict):
-                target_name = requested.get(value["output"], value["output"])
+        for val in values_by_id.get(old_id) or ():
+            if isinstance(requested, Mapping):
+                mapped_req = requested.get(val["output"])
+                target_name = val["output"] if mapped_req is None else mapped_req
             else:
-                target_name = requested or value["output"]
+                target_name = requested or val["output"]
             target = fused_values.get(target_name)
             if target is not None:
-                port_map[(old_id, value["output"])] = (
-                    fused.op_id, target["output"], target)
-    return rewire_value_graph(
-        ops, replacements=replacements, aliases=aliases,
-        removed=set(removed), port_map=port_map, values_by_id=values_by_id)
-
-
-def rewire_replacement(
-    ops: Iterable[OpSpec], *, replacement_key: str, fused: OpSpec,
-    removed: Iterable[str], ports: Mapping[str, _ValueName],
-) -> list[OpSpec]:
-    """Generic-transform adapter for the shared replacement mapping."""
-    removed = set(removed)
-    aliases = {key: replacement_key for key in removed}
-    aliases[replacement_key] = replacement_key
-    values_by_id: dict[str, tuple[LoweringValue, ...]] = {}
-    for candidate in ops:
-        try:
-            values_by_id[candidate.op_id] = produced_values(candidate)
-        except ModelingError:
-            values_by_id[candidate.op_id] = ()
-    fused_values = {value["output"]: value for value in produced_values(fused)}
-    port_map: dict[_ValueUse, _PortTarget] = {}
-    for old in ops:
-        if old.op_id != replacement_key and old.op_id not in removed:
-            continue
-        requested = ports.get(old.op_id)
-        for value in values_by_id.get(old.op_id, ()):
-            target_name = requested or value["output"]
-            target = fused_values.get(target_name)
-            if target is None and requested is None:
-                target = next(iter(fused_values.values()), None)
-            if target is not None:
-                port_map[(old.op_id, value["output"])] = (
-                    fused.op_id, target["output"], target)
-    return rewire_value_graph(
-        ops, replacements={replacement_key: fused}, aliases=aliases,
-        removed=removed, port_map=port_map, values_by_id=values_by_id)
+                port_map[(old_id, val["output"])] = (fused.op_id, target["output"], target)
+    return _rewire_value_graph_logical(
+        seq, replacements=replacements, aliases=aliases, removed=removed_set,
+        port_map=port_map, values_by_id=values_by_id,
+    )

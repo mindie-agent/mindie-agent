@@ -17,10 +17,15 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from mindie_agent.sim.hub.abi_resolver import is_shipping_abi_available
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
+from mindie_agent.sim.ir.domain_types import NodeId, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttnResParams, HyperConnKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    NativeCallDeclaration,
+    TensorGeometry,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeProgramExecution,
     OpExecutionContract,
@@ -29,12 +34,11 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.structure_groups import declare_group
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
-from mindie_agent.sim.schema.json_wire import project_json
-from mindie_agent.sim.schema.operators import OpSpec
+
+_DEFAULT_OUTPUT_PORT = PortName("output")
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -46,9 +50,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
-
-    _AttnResSource = dict[str, str | bool | dict[str, str]]
-    _PointView = dict[str, int | str | Mapping[str, int | str | tuple[int, ...] | tuple[str, ...] | None]]
 
     class _AttnResContext(TypedDict):
         prefix: str
@@ -64,34 +65,13 @@ if TYPE_CHECKING:
 
 # Caller citations used when projecting source evidence.
 _CALLER_ASCEND_CALLER_REPOSITORY = SourceRef('vllm-ascend', '', '', '')
-_CALLER_CSRC_ATTENTION_ATTN_RES_FWD = SourceRef('', '', 'vllm_ascend/csrc/attention/attn_res_fwd', '')
 _CALLER_MODELS_KIMI_K3_PY = SourceRef('', '', 'vllm_ascend/models/kimi_k3.py', '')
 
 IMPLEMENTATION = "ascend_attn_res_prefix"
-RECIPE = "attn_res_fwd"
 NATIVE_KIND = "AttnResFwd"
 SHIPPING_ARCH_KEY = "attnres_shipping_arch"
-GROUP_ROLE = "attn_res_prefix_point"
 
 CALLER_SHA256 = "be9adc792774f919f443caf483eb2e04e4453617465381f47a482dd4736ec63f"
-SOURCE: _AttnResSource = {
-    "repository": _CALLER_ASCEND_CALLER_REPOSITORY.repository,
-    "caller_sha256": CALLER_SHA256,
-    "caller": {
-        "path": _CALLER_MODELS_KIMI_K3_PY.relative_path,
-        "lines": "650-830,1030-1150",
-        "sha256": CALLER_SHA256,
-    },
-    "operator": {
-        "common_sha256": "f8abf2be43c0e0a70a19df4d4d1cdab518dc939fee6612aabcaf1f6e090e53a2",
-        "tiling_sha256": "3249e4f252af0c68187b8caa7a00f63592a42c231fefecc28b7b1e7609b60669",
-        "resident_sha256": "bb5a40a14e3d5637ab9deff26b77e8e3a305500f9c582a3274d7bf0b23840d94",
-        "reload_sha256": "e346cd0db6eeedcfffaf911a07f6ddf4e34475c69677f73cb9e279f39641f070",
-        "path": _CALLER_CSRC_ATTENTION_ATTN_RES_FWD.relative_path,
-    },
-    "scope": "source_compatible_declaration; not_capture_binary_identity",
-    "capture_flags_proven": False,
-}
 
 LIMITATIONS = (
     "capture_library_and_scalar_flags_not_proven",
@@ -147,15 +127,17 @@ def is_excluded(
             "attn_res_prefix_fusion" in feature_plan.disabled_feature_ids
             or (automatic and (feature_plan.capture.raw_eager_baseline or not feature_plan.fusions.attn_res_prefix))
         )
-    entries = runtime.metadata if runtime is not None else ()
-    report_field = declared_field(entries, "feature_track_report").value_or({})
-    report: Mapping[str, JsonValue] = report_field if isinstance(report_field, dict) else {}
-    excluded = report["explicit_excluded"] if "explicit_excluded" in report and report["explicit_excluded"] else ()
-    if "attn_res_prefix_fusion" in _kernel_names(excluded, for_membership=True):
+    if runtime is None:
+        return False
+    report_slot = runtime.stack_context.feature_track_report
+    if report_slot.present and "attn_res_prefix_fusion" in report_slot.value.explicit_excluded.value_or(()):
         return True
-    policy_field = declared_field(entries, "execution_policy").value_or({})
-    policy: Mapping[str, JsonValue] = policy_field if isinstance(policy_field, dict) else {}
-    return automatic and ("automatic_optional_fusions" in policy and policy["automatic_optional_fusions"] is False)
+    policy_slot = runtime.execution_overrides.execution_policy
+    return (
+        automatic
+        and policy_slot.present
+        and policy_slot.value.automatic_optional_fusions == Slot.of(False)
+    )
 
 
 def _kernel_names(
@@ -267,20 +249,20 @@ def _validate_bank(
         raise ModelingError("attn_res_mixture_requires_written_valid_slots")
 
 
-class AttnResPointResult(NamedTuple):
-    ops: tuple[OpSpec, ...]
+class AttnResPointLogicalResult(NamedTuple):
+    nodes: tuple[LogicalOpNode, ...]
     hidden_id: str
     raw_prefix_id: str
     materialized_id: str
     bank_ids: tuple[str | None, ...]
+    raw_prefix_port: PortName
 
 
-def _point_view(
+def _validate_point(
     context: _AttnResContext, *, prefix_id: str, addend_id: str | None,
     bank_ids: Iterable[str | None], valid_blocks: int, write_slot: int | None,
-    output_norm: bool, mix: bool, materialize: bool, tokens_local_value: int,
-    capacity: int, stride: int, optimize_prefill: bool,
-) -> tuple[_PointView, tuple[str | None, ...]]:
+    output_norm: bool, mix: bool, tokens_local_value: int, capacity: int, stride: int,
+) -> tuple[str, tuple[str | None, ...]]:
     model = context["model"]
     if model.activation_dtype != "bf16":
         raise ModelingError("attn_res_source_requires_bf16")
@@ -291,7 +273,8 @@ def _point_view(
         raise ModelingError("attn_res_token_stride_smaller_than_capacity_rows")
     if not prefix_id:
         raise ModelingError("attn_res_point_requires_prefix")
-    source_prefix_width = context.get("source_prefix_width", hidden)
+    raw_width = context.get("source_prefix_width")
+    source_prefix_width = hidden if raw_width is None else raw_width
     validate_source_shapes(
         hidden=hidden, prefix_width=source_prefix_width,
         blocks_width=capacity * hidden, proj_width=hidden, norm_width=hidden,
@@ -299,80 +282,38 @@ def _point_view(
         output_norm_width=hidden if output_norm else None)
     banks = tuple(bank_ids)
     _validate_bank(banks, capacity, valid_blocks, write_slot, mix)
-    view: _PointView = {
-        "tokens": context.get("tokens", tokens_local_value),
-        "tokens_local": tokens_local_value,
-        "hidden": hidden,
-        "valid_blocks": valid_blocks,
-        "bank_capacity": capacity,
-        "block_token_stride": stride,
-        "fuse_add": addend_id is not None,
-        "block_write_idx": -1 if write_slot is None else write_slot,
-        "mix": bool(mix),
-        "output_norm": bool(output_norm),
-        "save_materialized": bool(materialize),
-        "optimize_prefill": bool(optimize_prefill),
-        "phase": context.get("mode", "prefill"),
-        "requested_optimize_prefill": bool(optimize_prefill),
-        "system_workspace_bytes": SYSTEM_WORKSPACE_BYTES,
-        "user_fp32_workspace_bytes": 0,
-        "stored_dtype": model.activation_dtype,
-        "working_dtype": "fp32",
-        "rounding": "bf16_after_add_and_mix",
-        "dtype": model.activation_dtype,
-        "attn_res_source_abi": {
-            "prefix_sum": (tokens_local_value, hidden),
-            "block_residual": (tokens_local_value, capacity, hidden),
-            "proj_weight": (1, hidden),
-            "norm_weight": (hidden,),
-            "addend": (tokens_local_value, hidden) if addend_id is not None else None,
-            "output_norm": (hidden,) if output_norm else None,
-            "returns": ("hidden_states", "prefix_out", "materialized"),
-            "prefix_width": hidden,
-            "dynamic_prefix_width_supported": False,
-            "dtype": "bf16",
-        },
-    }
-    return view, banks
+    raw_mode = context.get("mode")
+    phase = "prefill" if raw_mode is None else raw_mode
+    return phase, banks
 
 
-def _attnres_work(
-    op: OpSpec, *, rows: int, hidden: int, history: int, fuse_add: bool,
-    output_norm: bool, bank_write: bool, save_materialized: bool,
-) -> OpSpec:
-    """Count compulsory tensor traffic and owner-independent vector work."""
-    if not rows:
-        return op
-    row = int(dtype_bytes(op.dtype)) * hidden
-    weights = (2 * bool(history) + output_norm) * row
-    reads = rows * (1 + fuse_add + history) * row + weights
-    writes = rows * (1 + fuse_add + bank_write + save_materialized) * row
-    work = AttnResParams(history, history, fuse_add=fuse_add, output_norm=output_norm).arithmetic(rows, hidden)
-    return replace(op, hbm_bytes=float(reads + writes), mte2_bytes=float(reads),
-                   mte3_bytes=float(writes), vector_ops=float(sum(work)))
+def _logical_role(phase: str) -> LogicalRole:
+    match phase:
+        case "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify":
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case "denoise_step":
+            return "denoise"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
-def attn_res_point(
+def attn_res_point_logical(
     context: _AttnResContext, *, prefix_id: str, addend_id: str | None,
     bank_ids: Iterable[str | None], valid_blocks: int, write_slot: int | None,
     output_norm: bool, mix: bool, materialize: bool, tokens_local: int,
     bank_capacity: int, block_token_stride: int, optimize_prefill: bool = False,
-) -> AttnResPointResult:
-    """Build one native AttnResFwd call and its explicit bank transition.
-
-    ``bank_ids`` is one entry per physical capacity slot. Only ``valid_blocks``
-    older rows feed the mixture; the current prefix is the extra row. The
-    returned raw-prefix/materialized ids alias input/output exactly when the
-    source does (no addend, or no save_materialized).
-    """
-    view, banks = _point_view(
+    prefix_port: PortName = _DEFAULT_OUTPUT_PORT,
+) -> AttnResPointLogicalResult:
+    """Build one native AttnResFwd call and its explicit bank transition as pure SSA LogicalOpNode."""
+    mode, banks = _validate_point(
         context, prefix_id=prefix_id, addend_id=addend_id, bank_ids=bank_ids,
         valid_blocks=valid_blocks, write_slot=write_slot,
-        output_norm=output_norm, mix=mix, materialize=materialize,
+        output_norm=output_norm, mix=mix,
         tokens_local_value=tokens_local, capacity=bank_capacity,
-        stride=block_token_stride, optimize_prefill=optimize_prefill)
+        stride=block_token_stride)
     bank_rows: tuple[str | None, ...] = tuple(banks[index] for index in range(valid_blocks)) if mix else ()
-    # _validate_bank verifies that every referenced bank row has been written.
     dep_ids: tuple[str | None, ...] = (
         prefix_id, *((addend_id,) if addend_id is not None else ()), *bank_rows,
     )
@@ -380,6 +321,7 @@ def attn_res_point(
     deps = tuple(unique_deps)
     op_id = context["prefix"] + ".attn_res_fwd"
     raw_id = op_id if addend_id is not None else prefix_id
+    raw_port = PortName("prefix_out") if addend_id is not None else prefix_port
     materialized_id = op_id
     hidden = context["model"].hidden_size
     output_shape = (tokens_local, hidden)
@@ -387,6 +329,7 @@ def attn_res_point(
     inputs = [
         TensorGeometry(
             PortName("prefix_sum"), dtype, Slot.of(output_shape), producer=Slot.of(NodeId(prefix_id)),
+            producer_port=Slot.of(prefix_port),
         ),
         TensorGeometry(PortName("block_residual"), dtype, Slot.of((tokens_local, bank_capacity, hidden))),
         TensorGeometry(PortName("proj_weight"), dtype, Slot.of((1, hidden))),
@@ -402,6 +345,7 @@ def attn_res_point(
         TensorGeometry(PortName("hidden_states"), dtype, Slot.of(output_shape)),
         TensorGeometry(
             PortName("prefix_out"), dtype, Slot.of(output_shape), producer=Slot.of(NodeId(raw_id)),
+            producer_port=Slot.of(raw_port),
         ),
         TensorGeometry(
             PortName("materialized"), dtype, Slot.of(output_shape),
@@ -413,40 +357,61 @@ def attn_res_point(
             PortName("block_residual"), dtype, Slot.of((tokens_local, bank_capacity, hidden)),
             data_version=Slot.of(write_slot),
         ))
-    mode = str(view["phase"])
     requests = tuple(context["requests"]) if "requests" in context else ()
     raw_shipping_arch = context.get("attnres_shipping_arch")
     shipping_arch = raw_shipping_arch if raw_shipping_arch is not None else ""
-    op = OpSpec(
-        op_id=op_id, family="attn_res_prefix",
-        phase=mode, stage=context["stage"],
-        layer=context["layer"], requests=requests,
-        semantic_shape=output_shape,
-        local_shape=output_shape,
-        padded_shape=output_shape,
-        launch_shape=output_shape,
-        deps=deps, recipe=RECIPE, source_boundary="kernel",
-        dtype=context["model"].activation_dtype, precision_abi=EMPTY_SLOT,
-        layout="contiguous",
-        coverage="complete_source_call",
-        returns=("hidden_states", "prefix_out", "materialized"),
-        ports=OpPortContract(tensor_inputs=tuple(inputs), tensor_outputs=tuple(outputs)),
+    source_decl = DeclarationSource(
+        name=NATIVE_KIND, repository=_CALLER_ASCEND_CALLER_REPOSITORY.repository,
+        path=_CALLER_MODELS_KIMI_K3_PY.relative_path, sha256=CALLER_SHA256,
+        symbol="AttnResFwd",
+    )
+    ssa = LogicalGraphBuilder(
+        layer_idx=context["layer"], role=_logical_role(mode),
+        stage=context["stage"], requests=requests,
+    )
+    ssa_inputs = tuple(
+        (
+            geom.port,
+            ssa.input(
+                geom.port.value, geom.shape.value, geom.dtype.value,
+                producer=geom.producer.value if geom.producer.present else None,
+                port=geom.producer_port.value_or(_DEFAULT_OUTPUT_PORT),
+            ),
+        )
+        for geom in inputs
+    )
+    ssa_call = NativeCallDeclaration(
+        abi_id=Slot.of(NATIVE_KIND), implementation=Slot.of(IMPLEMENTATION),
+        source=Slot.of(source_decl), inputs=tuple(inputs), outputs=tuple(outputs),
+        native_kinds=(NATIVE_KIND,),
+    )
+    ssa.native_vector(
+        ssa_inputs, family=OpFamilyId("attn_res_prefix"),
+        native_call=Slot.of(ssa_call), extra_deps=tuple(NodeId(dep) for dep in deps),
+        name=op_id,
+    )
+    (raw_node,) = ssa.emit_logical_nodes()
+    node = replace(
+        raw_node,
+        data_deps=deps,
+        source_boundary="kernel",
+        ports=OpPortContract(
+            tensor_inputs=tuple(inputs), tensor_outputs=tuple(outputs),
+            primary_output=Slot.of(PortName("hidden_states")),
+        ),
         execution=OpExecutionContract(
             lowering=OpLoweringContract(
                 native_kind=Slot.of(SymbolName(NATIVE_KIND)),
                 implementation=Slot.of(IMPLEMENTATION),
-                source=Slot.of(DeclarationSource(
-                    name=NATIVE_KIND, repository=_CALLER_ASCEND_CALLER_REPOSITORY.repository,
-                    path=_CALLER_MODELS_KIMI_K3_PY.relative_path, sha256=CALLER_SHA256,
-                    symbol="AttnResFwd",
-                )),
+                source=Slot.of(source_decl),
                 program_execution=Slot.of(NativeProgramExecution(submitted_kernels=Slot.of(1))),
             ),
             kernels=Slot.of(KernelExecutionDeclarations(hyper_connection=Slot.of(HyperConnKernelSpec(
                 variant="attn_res_prefix", tokens=tokens_local, hidden_size=hidden,
                 attn_res=Slot.of(AttnResParams(
                     bank_capacity, valid_blocks if mix else 0, block_token_stride,
-                    fuse_add=addend_id is not None, output_norm=output_norm,
+                    fuse_add=addend_id is not None, output_norm=output_norm, fused_chain=True,
+                    save_materialized=materialize, optimize_prefill=optimize_prefill,
                 )),
             )))),
         ),
@@ -454,33 +419,11 @@ def attn_res_point(
             (SHIPPING_ARCH_KEY, shipping_arch),
             *(("limitation", limitation) for limitation in LIMITATIONS),
         )),
-        notes=(
-            "source: retained AttnResFwd caller and AIV-only arch35 kernel",
-            "one native point launch; no cube GEMM and no FP32-v user workspace",
-            "serial per-owner load/compute/store phases, shared-rate contention",
-        ),
-    )
-    op = _attnres_work(
-        op, rows=tokens_local, hidden=context["model"].hidden_size,
-        history=valid_blocks if mix else 0, fuse_add=addend_id is not None,
-        output_norm=output_norm, bank_write=write_slot is not None,
-        save_materialized=materialize,
-    )
-    ops = [op]
-    declare_group(
-        ops, key=op_id + ".group", role=GROUP_ROLE, family="attn_res_prefix",
-        members=(op_id,), entries=(op_id,), anchor=op_id, view=freeze_json(project_json(view)),
-        implementation={"native_kind": NATIVE_KIND,
-                        "conditions": {"scope": "full_source_call"}},
-        source=freeze_json(project_json(SOURCE)), block=context.get("structure_block"),
-        scope_role="residual",
-        coverage={"kind": "complete_subgraph", "limitations": list(LIMITATIONS)},
     )
     bank_outputs = list(banks)
     if write_slot is not None:
         bank_outputs[write_slot] = op_id
-    return AttnResPointResult(tuple(ops), op_id, raw_id, materialized_id,
-                       tuple(bank_outputs))
+    return AttnResPointLogicalResult((node,), op_id, raw_id, materialized_id, tuple(bank_outputs), raw_port)
 
 
 @dataclass
@@ -499,6 +442,7 @@ class AttnResFrontendState:
     block_size: int
     prefix_id: str
     bank_ids: tuple[str | None, ...]
+    prefix_port: PortName = _DEFAULT_OUTPUT_PORT
     pending_mlp_id: str | None = None
     clear_before_attention: bool = False
     shipping_arch: str = ""
@@ -525,9 +469,7 @@ class AttnResFrontendState:
             if _attnres_arch_supported(arch, shipping_available=is_shipping_abi_available):
                 shipping_arch = arch
         else:
-            raw_arch = declared_field(runtime.metadata, SHIPPING_ARCH_KEY).value_or("")
-            if isinstance(raw_arch, str):
-                shipping_arch = raw_arch
+            shipping_arch = runtime.execution_overrides.attnres_shipping_arch
         return cls(model, runtime, tokens, tokens, mode,
                    tuple(requests), bool(optimize_prefill and mode == "prefill"), capacity,
                    block_token_stride(model, capacity), block, ready,
@@ -544,44 +486,49 @@ class AttnResFrontendState:
             "attnres_shipping_arch": self.shipping_arch,
         }
 
-    def prepare(
+    def prepare_logical(
         self, *, prefix: str, layer: LayerPlan, stage: int, materialize: bool = False,
-    ) -> AttnResPointResult:
+    ) -> AttnResPointLogicalResult:
+        """Emit pure SSA pre-attention residual point and advance bank state."""
         block = self.block_size
         boundary = layer.index == 0 or layer.index % self.block_size == 0
         valid = _ceil_div(layer.index, block)
         slot = layer.index // block if boundary else None
-        result = attn_res_point(
+        result = attn_res_point_logical(
             self._context(prefix, layer, stage, "attention"),
-            prefix_id=self.prefix_id, addend_id=self.pending_mlp_id,
+            prefix_id=self.prefix_id, prefix_port=self.prefix_port, addend_id=self.pending_mlp_id,
             bank_ids=self.bank_ids, valid_blocks=valid, write_slot=slot,
             output_norm=True, mix=True, materialize=materialize,
             tokens_local=self.tokens_local, bank_capacity=self.capacity,
-            block_token_stride=self.stride,
-            optimize_prefill=self.optimize_prefill)
+            block_token_stride=self.stride, optimize_prefill=self.optimize_prefill,
+        )
         self.prefix_id = result.raw_prefix_id
+        self.prefix_port = result.raw_prefix_port
         self.bank_ids = result.bank_ids
         self.pending_mlp_id = None
         self.clear_before_attention = boundary
         return result
 
-    def attention_added(
+    def attention_added_logical(
         self, *, prefix: str, layer: LayerPlan, stage: int, attention_id: str,
         materialize: bool = False,
-    ) -> AttnResPointResult:
+    ) -> AttnResPointLogicalResult:
+        """Emit pure SSA post-attention residual point and advance bank state."""
         block = self.block_size
         boundary = self.clear_before_attention
         valid = _ceil_div(layer.index, block) + int(boundary)
-        result = attn_res_point(
+        result = attn_res_point_logical(
             self._context(prefix, layer, stage, "ffn"),
             prefix_id=attention_id if boundary else self.prefix_id,
+            prefix_port=_DEFAULT_OUTPUT_PORT if boundary else self.prefix_port,
             addend_id=None if boundary else attention_id,
             bank_ids=self.bank_ids, valid_blocks=valid, write_slot=None,
             output_norm=True, mix=True, materialize=materialize,
             tokens_local=self.tokens_local, bank_capacity=self.capacity,
-            block_token_stride=self.stride,
-            optimize_prefill=self.optimize_prefill)
+            block_token_stride=self.stride, optimize_prefill=self.optimize_prefill,
+        )
         self.prefix_id = result.raw_prefix_id
+        self.prefix_port = result.raw_prefix_port
         self.bank_ids = result.bank_ids
         self.clear_before_attention = False
         return result
@@ -591,13 +538,18 @@ class AttnResFrontendState:
             raise ModelingError("attn_res_pending_mlp_must_be_absorbed_once")
         self.pending_mlp_id = mlp_id
 
-    def final(self, *, prefix: str, last_layer: LayerPlan, stage: int) -> AttnResPointResult:
-        return attn_res_point(
+    def set_transferred_prefix(self, prefix_id: str) -> None:
+        self.prefix_id = prefix_id
+        self.prefix_port = _DEFAULT_OUTPUT_PORT
+
+    def final_logical(self, *, prefix: str, last_layer: LayerPlan, stage: int) -> AttnResPointLogicalResult:
+        """Emit pure SSA final residual merge point."""
+        return attn_res_point_logical(
             self._context(prefix, last_layer, stage, "ffn"),
-            prefix_id=self.prefix_id, addend_id=self.pending_mlp_id,
+            prefix_id=self.prefix_id, prefix_port=self.prefix_port, addend_id=self.pending_mlp_id,
             bank_ids=self.bank_ids,
             valid_blocks=_ceil_div(last_layer.index + 1, self.block_size),
             write_slot=None, output_norm=False, mix=True, materialize=False,
             tokens_local=self.tokens_local, bank_capacity=self.capacity,
-            block_token_stride=self.stride,
-            optimize_prefill=self.optimize_prefill)
+            block_token_stride=self.stride, optimize_prefill=self.optimize_prefill,
+        )

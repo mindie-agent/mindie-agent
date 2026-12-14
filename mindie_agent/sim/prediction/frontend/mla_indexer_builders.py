@@ -25,25 +25,37 @@ from mindie_agent.sim.catalog.context_parallel import (
 from mindie_agent.sim.catalog.ops import compute_dtype_for
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
-from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.leaf_specs import ROTARY_MULTIPLY_ADD_PASSES, rotary_lane_work
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.op_contracts import (
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PortBindingRecord,
+)
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
-from mindie_agent.sim.ir.op_execution_contracts import OpAttentionContract, OpExecutionContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpLoweringContract,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.index_pool_builders import _represent_index
+from mindie_agent.sim.prediction.frontend.index_representation import index_representation_logical
 from mindie_agent.sim.prediction.frontend.mla_candidate_merge import (
-    _bind_mxfp4_indexer_ports,
-    _emit_sharded_candidate_merge,
+    bind_mxfp4_indexer_ports_logical,
+    emit_sharded_candidate_merge_logical,
+)
+from mindie_agent.sim.prediction.frontend.mla_compression_builders import (
+    resolve_quant_matmul_contracts_logical,
 )
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
-    CANDIDATE_BLOCK_OPS,
     FP32_WEIGHT_DTYPE,
     INT32_BYTES,
     NATIVE_KEYPOOL_IMPLEMENTATION,
     _is_a5_runtime,
-    _selection_reference,
+    _selection_reference_logical,
+    native_fusion_active,
     native_indexer_active,
 )
 from mindie_agent.sim.prediction.frontend.mla_index_cache_builders import (
@@ -54,6 +66,7 @@ from mindie_agent.sim.prediction.frontend.mla_index_operand_builders import (
     _indexer_matrix_category,
     _indexer_rotates_basis,
 )
+from mindie_agent.sim.prediction.frontend.mla_indexer_declaration import declare_indexer_logical
 from mindie_agent.sim.prediction.frontend.mla_indexer_geometry import (
     _index_k_owner_plan,
     _resolve_index_phase,
@@ -63,191 +76,338 @@ from mindie_agent.sim.prediction.frontend.mla_indexer_geometry import (
     index_operands_quantized,
     sharded_index_visible_rows,
 )
-from mindie_agent.sim.prediction.frontend.mla_indexer_selection import semantic_index_selection
+from mindie_agent.sim.prediction.frontend.mla_indexer_selection import (
+    build_semantic_index_selection_logical,
+)
 from mindie_agent.sim.prediction.frontend.mla_view_geometry import (
     FOLDED_INDEX_GROUP_ROWS,
     FOLDED_INDEX_RECORD_BYTES,
     owned_completed_rows,
 )
 from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    parse_bridge_phase,
     uses_v41_partial_rotary,
 )
+from mindie_agent.sim.prediction.frontend.rotary_builders import text_rotary_logical
 from mindie_agent.sim.prediction.frontend.software_bindings import select
-from mindie_agent.sim.prediction.projections import packed_slice_realization
-from mindie_agent.sim.prediction.values.rewrite import set_input_ports
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaBridgePhase
+from mindie_agent.sim.prediction.tensors import affine_index
+from mindie_agent.sim.prediction.values.rewrite import set_input_ports_logical
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.tensors import TensorLayout
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.frontend.index_pool_builders import (
-        _PoolBuilder,
-    )
-    from mindie_agent.sim.prediction.frontend.index_pool_builders import (
-        _PoolBuilder as _IndexBuilder,
-    )
+    from mindie_agent.sim.prediction.frontend.mla_head_builders import LogicalMlaBuilder
     from mindie_agent.sim.prediction.frontend.software_bindings import Selection
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.workload import RequestView
 
-    class _IndexPathBuilder(_PoolBuilder, Protocol):
-        def communicate(
-            self, name: str, deps: tuple[str, ...], volume: float, family: str, axis: str, *,
-            dtype: str | None = ..., shape: tuple[int, ...] | None = ...,
-            sharding: OpShardingContract = ..., source_stage: int | None = ...,
-            destination_stage: int | None = ..., pcp_peer_rows: int | None = ...,
-        ) -> str: ...
-
     class _CacheIsPacked(Protocol):
         def __call__(self, model: ModelSpec, /, *, plan: LayerPlan, phase: str) -> bool: ...
 
+    class _DeclareRotaryLogical(Protocol):
+        def __call__(
+            self, *, prefix: str, stage: int, layer: int, requests: tuple[str, ...],
+            phase: SsaBridgePhase, dtype: str, name: str, deps: Iterable[str],
+            tokens: int, heads: int, head_dim: int, rotary_width: int, inverse: bool = False,
+        ) -> LogicalOpNode: ...
 
 
-def _weight_vector(
-    builder: _IndexBuilder, name: str, producer: str, *, shape: tuple[int, int],
-    input_dtype: str, output_dtype: str, family: str,
-) -> str:
-    elements = math.prod(shape)
-    op_id = builder.vector(
-        name, (producer,), elements, 1, family=family, dtype=output_dtype,
-        shape=Slot.of(shape),
-        read_bytes_override=Slot.of(elements * dtype_bytes(input_dtype)),
-        write_bytes_override=Slot.of(elements * dtype_bytes(output_dtype)),
+def _pool_weights_slice_realization(
+    nodes: Sequence[LogicalOpNode], producer: str, target_dtype: DTypeCode,
+) -> tuple[AffinePortRealization, ...]:
+    node = next((item for item in reversed(nodes) if item.op_id == producer), None)
+    if node is None:
+        return ()
+    columns = tuple(
+        item.columns for item in node.ports.packed_projection_slices if item.port.value == "index_weights"
     )
-    op = builder.ops[-1]
-    builder.ops[-1] = op.with_quant(replace(
-        op.quant, input_format=Slot.of(op_enums.parse_numeric_format(input_dtype)), output_format=Slot.of(op_enums.parse_numeric_format(output_dtype)),
-    ))
-    return op_id
+    if not columns:
+        return ()
+    start = offset = columns[0].start
+    for span in columns:
+        if span.start != offset:
+            raise ValueError("packed_projection_slice_requires_adjacent_source_roles")
+        offset = span.stop
+    rows, total_width = node_primary_shape(node)[:2]
+    outputs = produced_values_logical(node)
+    if not outputs:
+        return ()
+    source_dtype = parse_dtype_code(str(outputs[0]["dtype"]))
+    layout = TensorLayout.contiguous((rows, total_width)).narrow(1, start, offset - start)
+    return (AffinePortRealization(
+        str(outputs[0]["output"]), Slot.of(affine_index(layout, source_dtype.value)),
+        required_dtype=target_dtype, accepts_strided=False,
+    ),)
 
 
-def _dep_output_port(builder: _IndexPathBuilder, producer: str) -> str:
-    op = next((item for item in reversed(builder.ops) if item.op_id == producer), None)
-    outputs = produced_values(op) if op is not None else ()
+
+def _logical_role(phase: SsaBridgePhase) -> LogicalRole:
+    return "draft" if phase == "draft_prefill" else "denoise" if phase == "denoise_step" else phase
+
+
+def _dep_output_port_logical(nodes: Sequence[LogicalOpNode], producer: str) -> str:
+    node = next((item for item in reversed(nodes) if item.op_id == producer), None)
+    outputs = produced_values_logical(node) if node is not None else ()
     if outputs:
         return str(outputs[0]["output"])
-    return "norm" if producer.endswith((".norm1", "_norm")) else "output"
+    return "output"
 
 
-def index_head_weights(
-    builder: _IndexPathBuilder, *, plan: LayerPlan, model: ModelSpec, quant: QuantSpec,
-    deps: str, pool_weights: str | None, tokens: int, active_tokens: int, native: bool,
-) -> str:
-    """Project indexer head weights and legalize required dtype/slice conversions."""
-    # The per-layer resolved projection format is the operand contract; the
-    # model-level preset may still be W8A8 while indexer head weights stay BF16.
-    weights_dtype = compute_dtype_for(builder.quant, "indexer.weights")[1]
-    weights = pool_weights or builder.matrix(
-        "index_weights", (deps,), tokens, plan.index_heads, model.hidden_size,
-        category="indexer.weights")
-    if (pool_weights is None and weights_dtype in {"fp32", "fp16", "bf16"}
-            and weights_dtype != model.activation_dtype):
-        input_realization = AffinePortRealization(
-            _dep_output_port(builder, deps), required_dtype=DTypeCode(weights_dtype), accepts_strided=False,
-        )
-        builder.ops[-1] = builder.ops[-1].with_ports(replace(
-            builder.ops[-1].ports, affine_realizations=(input_realization,),
-        ))
-    w_op = next((item for item in reversed(builder.ops) if item.op_id == weights), None)
-    w_out_dtype = (
-        str(w_op.quant.output_format.text_or("") or w_op.dtype or weights_dtype).strip().lower()
-        if w_op is not None else weights_dtype
+def build_index_head_weights_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, stage: int, layer: int,
+    requests: tuple[str, ...], phase: SsaBridgePhase, builder_quant: QuantSpec,
+    plan: LayerPlan, model: ModelSpec, quant: QuantSpec, deps: str,
+    pool_weights: str | None, tokens: int, active_tokens: int, native: bool,
+    pool_slice_realizations: tuple[AffinePortRealization, ...] = (),
+) -> tuple[tuple[LogicalOpNode, ...], str]:
+    """Emit pure SSA indexer head-weight projection and cast/scale ``LogicalOpNode`` sequence."""
+    weights_dtype = compute_dtype_for(builder_quant, "indexer.weights")[1]
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    phase = builder.placement["phase"]
+    patches: dict[str, tuple[tuple[str, ...], OpPortContract, OpQuantContract, OpExecutionContract]] = {}
+    if pool_weights is None:
+        dep_port = _dep_output_port_logical(nodes, deps)
+        act_dt, w_dt, out_dt, comp_dt, mm_quant, mm_exec = resolve_quant_matmul_contracts_logical(
+            builder_quant, "indexer.weights", tokens, plan.index_heads, model.hidden_size,
+        )
+        x_val = ssa.input("x", (tokens, model.hidden_size), act_dt, producer=NodeId(deps), port=PortName(dep_port))
+        mm_val = ssa.matmul(
+            x_val, weight_shape=(plan.index_heads, model.hidden_size), transpose_b=True,
+            output_dtype=Slot.of(out_dt), weight_dtype=Slot.of(w_dt), compute_dtype=Slot.of(comp_dt),
+            name="index_weights",
+        )
+        weights = mm_val.producer
+        if weights_dtype in {"fp32", "fp16", "bf16"} and weights_dtype != model.activation_dtype:
+            formal_port = "norm" if deps.endswith((".norm1", "_norm")) else dep_port
+            mm_ports = OpPortContract(
+                input_bindings=Slot.of((PortBindingRecord(NodeId(deps), PortName(dep_port)),)),
+                affine_realizations=(AffinePortRealization(
+                    formal_port,
+                    required_dtype=DTypeCode(weights_dtype),
+                    accepts_strided=False,
+                    operand_port="" if dep_port == formal_port else dep_port,
+                ),),
+            )
+        else:
+            mm_ports = OpPortContract()
+        patches[weights] = ((deps,), mm_ports, mm_quant, mm_exec)
+        w_out_dtype = str(mm_quant.output_format.text_or("") or comp_dt.value or weights_dtype).strip().lower()
+    else:
+        weights = pool_weights
+        w_node = next((item for item in reversed(nodes) if item.op_id == weights), None)
+        w_out_dtype = (
+            str(w_node.quant.output_format.text_or("") or node_primary_dtype(w_node).value or weights_dtype).strip().lower()
+            if w_node is not None else weights_dtype
+        )
+
+    def _emit_vec(
+        name: str, src: str, *, shape: tuple[int, int], in_dt: str, out_dt_str: str,
+        family: str, ports: OpPortContract | None = None,
+        execution: OpExecutionContract | None = None,
+    ) -> str:
+        in_code = parse_dtype_code(in_dt or out_dt_str)
+        out_code = parse_dtype_code(out_dt_str)
+        x_val = ssa.input(f"{name}_x", shape, in_code, producer=NodeId(src))
+        (v_val,) = ssa.native_vector(
+            ((PortName("x"), x_val),), family=OpFamilyId(family), output_dtype=Slot.of(out_code),
+            extra_deps=(NodeId(src),), name=name,
+        )
+        patches[v_val.producer] = (
+            (src,), ports if ports is not None else OpPortContract(),
+            OpQuantContract(
+                input_format=Slot.of(op_enums.parse_numeric_format(in_dt)),
+                output_format=Slot.of(op_enums.parse_numeric_format(out_dt_str)),
+            ) if in_dt else OpQuantContract(),
+            execution if execution is not None else OpExecutionContract(),
+        )
+        return v_val.producer
+
     owner_plan: LayerPlan | None = _index_k_owner_plan(model, plan)
     eff_index_dtype: str = index_arithmetic_dtype(model, quant, plan=owner_plan, phase=phase)
     operands_quantized: bool = index_operands_quantized(quant, model, plan=owner_plan, phase=phase)
     mode1 = native and plan.index_kpool == 1 and operands_quantized and eff_index_dtype in {"fp8", "fp8_e4m3"}
     packed_fp32: bool = index_cache_is_packed(model, plan=owner_plan, phase=phase)
-    int8_qli_fp16 = (
-        plan.index_kpool <= 1 and operands_quantized and eff_index_dtype == "int8" and not packed_fp32
-    )
-    target_weight_dtype = (
-        quant.index_dtype if quant.index_dtype in {"bf16", "fp16"} else model.activation_dtype
-    )
+    int8_qli_fp16 = plan.index_kpool <= 1 and operands_quantized and eff_index_dtype == "int8" and not packed_fp32
+    target_weight_dtype = quant.index_dtype if quant.index_dtype in {"bf16", "fp16"} else model.activation_dtype
     kpool_cast_scale = plan.index_kpool > 1 and w_out_dtype != target_weight_dtype
-    if native and not mode1 and not packed_fp32 and not int8_qli_fp16 and not kpool_cast_scale:
-        # ``aclnnPoolKeyIndexer`` and BF16/FP8 non-mode1 consumers consume the
-        # checkpoint head-weight projection directly.
-        return weights
-    if mode1 or packed_fp32:
-        weight_rows = min(tokens, active_tokens)
-        if w_out_dtype != FP32_WEIGHT_DTYPE:
-            weights = _weight_vector(
-                builder, "index_weights_fp32", weights, shape=(weight_rows, plan.index_heads),
-                input_dtype=w_out_dtype, output_dtype=FP32_WEIGHT_DTYPE, family="cast",
-            )
-        if packed_fp32:
-            # deepseek_v41/indexer.py:184: self._output(weights_proj, hidden).float() * self.weights_scale
-            weights = _weight_vector(
-                builder, "index_weights_scale", weights, shape=(weight_rows, plan.index_heads),
-                input_dtype=FP32_WEIGHT_DTYPE, output_dtype=FP32_WEIGHT_DTYPE, family="elementwise",
-            )
-        return weights
-    if operands_quantized and eff_index_dtype == "int8":
-        if w_out_dtype == "fp16":
-            return weights
-        return _weight_vector(
-            builder, "index_weights_fp16", weights, shape=(min(tokens, active_tokens), plan.index_heads),
-            input_dtype=w_out_dtype, output_dtype="fp16", family="cast",
-        )
-    if plan.index_kpool > 1:
-        scale_realizations: tuple[AffinePortRealization, ...] = ()
-        if w_out_dtype != target_weight_dtype:
-            if pool_weights is not None and (
-                resolved := packed_slice_realization(
-                    builder, weights, ("index_weights",),
-                    required_dtype=DTypeCode(target_weight_dtype), accepts_strided=False,
+    if not (native and not mode1 and not packed_fp32 and not int8_qli_fp16 and not kpool_cast_scale):
+        if mode1 or packed_fp32:
+            weight_rows = min(tokens, active_tokens)
+            if w_out_dtype != FP32_WEIGHT_DTYPE:
+                weights = _emit_vec(
+                    "index_weights_fp32", weights, shape=(weight_rows, plan.index_heads),
+                    in_dt=w_out_dtype, out_dt_str=FP32_WEIGHT_DTYPE, family="cast",
                 )
-            ) is not None:
-                scale_realizations = (resolved[2],)
-            else:
+            if packed_fp32:
+                weights = _emit_vec(
+                    "index_weights_scale", weights, shape=(weight_rows, plan.index_heads),
+                    in_dt=FP32_WEIGHT_DTYPE, out_dt_str=FP32_WEIGHT_DTYPE, family="elementwise",
+                    execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Mul")))),
+                )
+        elif operands_quantized and eff_index_dtype == "int8":
+            if w_out_dtype != "fp16":
+                weights = _emit_vec(
+                    "index_weights_fp16", weights, shape=(min(tokens, active_tokens), plan.index_heads),
+                    in_dt=w_out_dtype, out_dt_str="fp16", family="cast",
+                )
+        elif plan.index_kpool > 1:
+            scale_realizations = pool_slice_realizations
+            if w_out_dtype != target_weight_dtype and not scale_realizations:
                 scale_realizations = (AffinePortRealization(
-                    _dep_output_port(builder, weights),
+                    _dep_output_port_logical(nodes, weights),
                     required_dtype=DTypeCode(target_weight_dtype), accepts_strided=False,
                 ),)
-        scaled = builder.vector(
-            "index_weights_scale", (weights,), tokens * plan.index_heads, 1,
-            dtype=target_weight_dtype, shape=Slot.of((tokens, plan.index_heads)),
-        )
-        if scale_realizations:
-            builder.ops[-1] = builder.ops[-1].with_ports(replace(
-                builder.ops[-1].ports, affine_realizations=scale_realizations,
-            ))
-        return scaled
-    return weights
+            weights = _emit_vec(
+                "index_weights_scale", weights, shape=(tokens, plan.index_heads),
+                in_dt="", out_dt_str=target_weight_dtype, family="elementwise",
+                ports=OpPortContract(affine_realizations=scale_realizations) if scale_realizations else OpPortContract(),
+                execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("Mul")))),
+            )
+    emitted: list[LogicalOpNode] = []
+    for node in ssa.emit_logical_nodes():
+        p_deps, p_ports, p_quant, p_exec = patches[node.op_id]
+        emitted.append(replace(node, data_deps=p_deps, ports=p_ports, quant=p_quant, execution=p_exec))
+    return tuple(emitted), weights
 
 
-def _fold_index_cache(b: _IndexBuilder, index_store: str, rows: int) -> str:
-    """Publish the 64-byte keys and 4-byte scales in eight-row PA_BBND records."""
-    row_bytes = FOLDED_INDEX_RECORD_BYTES // FOLDED_INDEX_GROUP_ROWS
+def fold_index_cache_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    index_store: str, rows: int,
+) -> LogicalOpNode:
+    """Publish 64-byte keys and 4-byte scales in eight-row PA_BBND records as a pure SSA node."""
     groups = math.ceil(rows / FOLDED_INDEX_GROUP_ROWS)
     shape = (groups, 1, FOLDED_INDEX_RECORD_BYTES)
-    op_id = b.work(
-        "index_cache_fold", (index_store,), shape,
-        read=rows * (row_bytes + 2 * INT32_BYTES), write=rows * row_bytes,
-        family="kv_cache_write" if rows else "view", dtype="uint8",
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
     )
-    op = b.ops[-1]
+    x_val = ssa.input("x", shape, DTypeCode.UINT8, producer=NodeId(index_store))
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("kv_cache_write" if rows else "view"),
+        output_dtype=Slot.of(DTypeCode.UINT8), extra_deps=(NodeId(index_store),), name="index_cache_fold",
+    )
+    (node,) = ssa.emit_logical_nodes()
     layout = TensorLayoutDeclaration(shape=Slot.of(shape), format="PA_BBND")
-    b.ops[-1] = replace(
-        op, ports=replace(op.ports, output_layout=Slot.of(layout)),
-        execution=replace(
-            op.execution,
-            lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName("fold_indexer_cache_rows"))),
-            attention=replace(op.execution.attention, valid_store_rows=Slot.of(rows)),
+    return replace(
+        node, data_deps=(index_store,), ports=OpPortContract(output_layout=Slot.of(layout)),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("fold_indexer_cache_rows"))),
+            attention=OpAttentionContract(valid_store_rows=Slot.of(rows)),
         ),
     )
-    return op_id
+
+
+def build_pcp_index_gather_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    index_store: str, per_peer_idx_rows: int, pcp_deg: int, wire_dtype: str, wire_width: int,
+    wire_bytes: float = 0.0,
+) -> LogicalOpNode:
+    """Emit PCP index allgather as a pure SSA ``LogicalOpNode``."""
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    x_val = ssa.input("x", (per_peer_idx_rows, wire_width), parse_dtype_code(wire_dtype), producer=NodeId(index_store))
+    ssa.collective(
+        x_val, kind="allgather", axis="pcp", group_size=pcp_deg,
+        output_layout=Slot.of(TensorLayout.contiguous((per_peer_idx_rows * pcp_deg, wire_width))),
+        name="pcp_index_gather",
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return replace(
+        node, data_deps=(index_store,), ports=OpPortContract(),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("pcp")), pcp_peer_rows=Slot.of(per_peer_idx_rows),
+            wire_bytes=Slot.of(float(max(0.0, wire_bytes))) if wire_bytes > 0.0 else EMPTY_SLOT,
+        ),
+    )
+
+
+def build_index_q_proj_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    q_norm: str, rows: int, index_heads: int, index_dim: int, q_lora_rank: int,
+    quant: QuantSpec, category: str, q_norm_port: str = "output",
+) -> LogicalOpNode:
+    """Emit pure SSA ``index_q`` matmul ``LogicalOpNode``."""
+    n_dim = index_heads * index_dim
+    act_dt, w_dt, out_dt, comp_dt, mm_quant, mm_exec = resolve_quant_matmul_contracts_logical(
+        quant, category, rows, n_dim, q_lora_rank,
+    )
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    x_val = ssa.input("x", (rows, q_lora_rank), act_dt, producer=NodeId(q_norm), port=PortName(q_norm_port))
+    ssa.matmul(
+        x_val, weight_shape=(n_dim, q_lora_rank), transpose_b=True,
+        output_dtype=Slot.of(out_dt), weight_dtype=Slot.of(w_dt), compute_dtype=Slot.of(comp_dt), name="index_q",
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return replace(node, data_deps=(q_norm,), ports=OpPortContract(), quant=mm_quant, execution=mm_exec)
+
+
+def build_index_q_rotary_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    q_index: str, valid: int, index_heads: int, index_dim: int, index_rope: int, act_dtype: str,
+) -> LogicalOpNode:
+    """Emit pure SSA ``index_query_rotary`` ``LogicalOpNode``."""
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    act_code = parse_dtype_code(act_dtype)
+    x_val = ssa.input("x", (valid, index_heads, index_dim), act_code, producer=NodeId(q_index))
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("rotary"), output_dtype=Slot.of(act_code),
+        extra_deps=(NodeId(q_index),), name="index_query_rotary",
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return replace(
+        node, data_deps=(q_index,), ports=OpPortContract(),
+        execution=OpExecutionContract(attention=OpAttentionContract(rotary_dim=Slot.of(index_rope))),
+    )
+
+
+def build_candidate_blocks_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    selection: str, valid: int, candidate_topk_blocks: int,
+) -> LogicalOpNode:
+    """Emit pure SSA ``candidate_blocks`` ``LogicalOpNode`` with typed output + length ports."""
+    ssa = LogicalGraphBuilder(
+        prefix=prefix, layer_idx=layer, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    x_val = ssa.input("x", (valid, candidate_topk_blocks), DTypeCode.INT32, producer=NodeId(selection))
+    ssa.native_vector(
+        ((PortName("x"), x_val),), family=OpFamilyId("elementwise"), output_dtype=Slot.of(DTypeCode.INT32),
+        extra_deps=(NodeId(selection),), name="candidate_blocks",
+    )
+    (node,) = ssa.emit_logical_nodes()
+    return replace(
+        node, data_deps=(selection,),
+        logical_outputs=(
+            node.logical_outputs[0],
+            TensorSpec("candidate_lengths", (valid,), DTypeCode.INT32, valid * INT32_BYTES),
+        ),
+        ports=OpPortContract(tensor_outputs=(
+            TensorGeometry(PortName("output"), Slot.of(DTypeCode.INT32), Slot.of((valid, candidate_topk_blocks))),
+            TensorGeometry(
+                PortName("candidate_lengths"), Slot.of(DTypeCode.INT32), Slot.of((valid,)),
+                storage_bytes=Slot.of(valid * INT32_BYTES),
+            ),
+        )),
+    )
 
 
 def lower_index_path(
-    builder: _IndexPathBuilder, *, plan: LayerPlan, model: ModelSpec, quant: QuantSpec,
+    builder: LogicalMlaBuilder, *, plan: LayerPlan, model: ModelSpec, quant: QuantSpec,
     parallel: ParallelSpec, views: tuple[RequestView, ...], deps: str, runtime: Software | None,
     padded_tokens: int, valid: int, cp: int, own_block: int, long_store: str | None,
     compressed_latent: str | None, cache_ids: Mapping[int, str], index_cache_ids: Mapping[int, str],
@@ -272,14 +432,17 @@ def lower_index_path(
     topk: str | None = None
     candidate: str | None = None
 
-    def owner(mapping: Mapping[int, str], layer: int, name: str, volume: float) -> str:
+    def owner(
+        mapping: Mapping[int, str], layer: int, name: str, volume: float, *,
+        dtype: str | None = None, shape: tuple[int, ...] | None = None,
+    ) -> str:
         if layer not in mapping:
             raise ModelingError(f"producer_missing:{b.prefix}:{name}:{layer}")
         ready = mapping[layer]
         producer_stage = stage_of(layer)
         if producer_stage != stage:
             ready = b.communicate(name + "_transfer", (ready,), volume,
-                                  "cache_transfer", "pp",
+                                  "cache_transfer", "pp", dtype=dtype, shape=shape,
                                   source_stage=producer_stage, destination_stage=stage)
         return ready
 
@@ -318,17 +481,24 @@ def lower_index_path(
         wire_width = int(row_bytes / dtype_bytes(wire_dtype))
         if wire_width * dtype_bytes(wire_dtype) != row_bytes:
             wire_dtype, wire_width = "uint8", int(row_bytes)
-        index_store = b.communicate(
-            "pcp_index_gather", (index_store,),
-            per_peer_idx_rows * row_bytes * (pcp_deg - 1),
-            "allgather", "pcp", dtype=wire_dtype,
-            shape=(per_peer_idx_rows * pcp_deg, wire_width), pcp_peer_rows=per_peer_idx_rows)
+        phase_b = parse_bridge_phase(b.placement["phase"])
+        index_store = b.add(build_pcp_index_gather_logical(
+            prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+            requests=b.placement["requests"], phase=phase_b, index_store=index_store,
+            per_peer_idx_rows=per_peer_idx_rows, pcp_deg=pcp_deg,
+            wire_dtype=wire_dtype, wire_width=wire_width,
+            wire_bytes=float(per_peer_idx_rows * row_bytes * (pcp_deg - 1)),
+        ))
     cache_is_packed: _CacheIsPacked = index_cache_is_packed
     folded_store: str | None = None
     if (index_store is not None and plan.owns_candidate_blocks and prod_valid
             and _is_a5_runtime(runtime, machine)
             and cache_is_packed(model, plan=plan, phase=b.placement["phase"])):
-        folded_store = _fold_index_cache(b, index_store, sum(owned_completed_rows(view, ratio) for view in prod_views))
+        folded_store = b.add(fold_index_cache_logical(
+            prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+            requests=b.placement["requests"], phase=parse_bridge_phase(b.placement["phase"]),
+            index_store=index_store, rows=sum(owned_completed_rows(view, ratio) for view in prod_views),
+        ))
     if reuse_selection:
         if shared_topk is None or plan.index not in shared_topk:
             raise ModelingError("mtp_shared_topk_selection_missing")
@@ -363,12 +533,15 @@ def lower_index_path(
                         parallel=parallel, machine=machine,
                     )
                     score_q = shard_sizes[shard_rank]
-        q_index: str = b.matrix(
-            "index_q", (q_norm,), score_q,
-            plan.index_heads * plan.index_dim,
-            plan.q_lora_rank,
-            category=_indexer_matrix_category(b.quant, "indexer.wq"),
-        )
+        phase_q = parse_bridge_phase(b.placement["phase"])
+        wq_cat = _indexer_matrix_category(b.quant, "indexer.wq")
+        q_index: str = b.add(build_index_q_proj_logical(
+            prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+            requests=b.placement["requests"], phase=phase_q, q_norm=q_norm,
+            q_norm_port=_dep_output_port_logical(b.nodes, q_norm),
+            rows=score_q, index_heads=plan.index_heads, index_dim=plan.index_dim,
+            q_lora_rank=plan.q_lora_rank, quant=b.quant, category=wq_cat,
+        ))
         if plan.index_kpool == 1 and index_rope:
             partial_rotary = (
                 select(runtime.kernels["lowerings"], "v41_rotary")
@@ -376,24 +549,47 @@ def lower_index_path(
                 else None
             )
             if partial_rotary is not None:
-                q_index = partial_rotary.module.declare(
-                    b, name="index_query_rotary", deps=(q_index,), tokens=valid,
+                declare_rotary: _DeclareRotaryLogical = partial_rotary.module.declare_logical
+                q_index = b.add(declare_rotary(
+                    prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+                    requests=b.placement["requests"], phase=phase_q, dtype=model.activation_dtype,
+                    name="index_query_rotary", deps=(q_index,), tokens=valid,
                     heads=plan.index_heads, head_dim=plan.index_dim, rotary_width=index_rope,
-                )
+                ))
             else:
-                q_index = b.vector(
-                    "index_query_rotary", (q_index,),
-                    rotary_lane_work(ROTARY_MULTIPLY_ADD_PASSES, valid * plan.index_heads, index_rope, valid, index_rope // 2), 1,
-                    family="rotary", shape=Slot.of((valid, plan.index_heads, plan.index_dim)),
-                    execution=OpExecutionContract(attention=OpAttentionContract(rotary_dim=Slot.of(index_rope))),
+                q_rot_node = build_index_q_rotary_logical(
+                    prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+                    requests=b.placement["requests"], phase=phase_q, q_index=q_index,
+                    valid=valid, index_heads=plan.index_heads, index_dim=plan.index_dim,
+                    index_rope=index_rope, act_dtype=model.activation_dtype,
                 )
-        q_index = _represent_index(
-            b, "index_query", q_index,
-            (score_q if plan.index_kpool > 1 else valid) * plan.index_heads, plan.index_dim,
-            quant=quant, model=model, rotate_basis=_indexer_rotates_basis(plan, model))
-        weights = index_head_weights(
-            b, plan=plan, model=model, quant=quant, deps=deps,
-            pool_weights=pool_weights, tokens=score_q, active_tokens=valid, native=native_indexer)
+                if native_fusion_active(runtime, machine):
+                    q_rot_node = text_rotary_logical(q_rot_node, index_rope, fused=False)
+                q_index = b.add(q_rot_node)
+        q_prod = next((node for node in reversed(b.nodes) if node.op_id == q_index), None)
+        q_rep_nodes, q_index = index_representation_logical(
+            prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+            requests=b.placement["requests"], phase=b.placement["phase"],
+            name="index_query", value=q_index,
+            rows=(score_q if plan.index_kpool > 1 else valid) * plan.index_heads,
+            width=plan.index_dim, quant=quant, model=model, plan=plan,
+            rotate_basis=_indexer_rotates_basis(plan, model),
+            producer_node=q_prod, matmul_quant=b.quant,
+        )
+        b.extend(q_rep_nodes)
+        target_weight_dtype = quant.index_dtype if quant.index_dtype in {"bf16", "fp16"} else model.activation_dtype
+        pool_realizations = (
+            _pool_weights_slice_realization(b.nodes, pool_weights, DTypeCode(target_weight_dtype))
+            if pool_weights is not None and plan.index_kpool > 1 else ()
+        )
+        weight_nodes, weights = build_index_head_weights_logical(
+            b.nodes, prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+            requests=b.placement["requests"], phase=phase_q, builder_quant=b.quant,
+            plan=plan, model=model, quant=quant, deps=deps, pool_weights=pool_weights,
+            tokens=score_q, active_tokens=valid, native=native_indexer,
+            pool_slice_realizations=pool_realizations,
+        )
+        b.extend(weight_nodes)
         selection_deps = [q_index, weights, index_store]
         folded_candidates = (plan.candidate_filter and plan.candidate_source_layer_id >= 0
                              and _is_a5_runtime(runtime, machine)
@@ -422,18 +618,22 @@ def lower_index_path(
             )
         selection: str
         if folded_candidates:
-            selection_inputs: tuple[str, ...] = tuple(selection_deps)
-            selection = semantic_index_selection(
-                b, deps=selection_inputs, views=views, plan=plan, model=model,
-                quant=quant, parallel=parallel, shard=shard, prefix=b.prefix,
-                padded_tokens=q, runtime=runtime, score_rows=score_rows, machine=machine,
+            sel_nodes, scores_id, selection, selection_quant = build_semantic_index_selection_logical(
+                b.nodes, prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+                requests=b.placement["requests"], phase=phase_q, deps=tuple(selection_deps),
+                views=views, plan=plan, model=model, quant=quant, parallel=parallel, shard=shard,
+                runtime=runtime, score_rows=score_rows, machine=machine,
                 cp_interleave_size=score_interleave, rank_candidates=store_rank_candidates,
                 sharded_dcp=eff_dcp, folded_candidates=True,
             )
-            position = next(i for i, item in enumerate(b.ops) if item.op_id == selection)
+            b.extend(sel_nodes)
+            declare_indexer_logical(
+                b.nodes, prefix=b.prefix, plan=plan, parallel=parallel, model=model,
+                quant=selection_quant, views=views, padded_tokens=q, scores=scores_id, topk=selection,
+            )
+            position = next(i for i, item in enumerate(b.nodes) if item.op_id == selection)
             folded, candidates = selection_deps[2:]
-            replace_ports: Callable[[OpSpec, Iterable[Mapping[str, str]]], OpSpec] = set_input_ports
-            b.ops[position] = replace_ports(b.ops[position], (
+            b.nodes[position] = set_input_ports_logical(b.nodes[position], (
                 {"op": folded, "output": "output", "source_op": folded},
                 {"op": candidates, "output": "output", "source_op": candidates},
                 {"op": candidates, "output": "candidate_lengths", "source_op": candidates},
@@ -447,35 +647,32 @@ def lower_index_path(
                 rank_candidates=(store_rank_candidates if sharded_index else None),
                 sharded_dcp=(eff_dcp if sharded_index else None))
             if cache_is_packed(model, plan=plan, phase=b.placement["phase"]):
-                _bind_mxfp4_indexer_ports(b, selection, q_index, index_store, valid, plan.index_topk)
+                b.nodes[:] = bind_mxfp4_indexer_ports_logical(
+                    b.nodes, selection, q_index, index_store, valid, plan.index_topk,
+                )
         if shard > 1 and not dsa_prefill:
             return_local = int((parallel.pcp if parallel is not None else 1) or 1) <= 1 or not any(
                 v.phase == "prefill" for v in views
             )
-            selection = _emit_sharded_candidate_merge(
-                b, selection, valid=valid, index_topk=plan.index_topk,
-                eff_dcp=eff_dcp, runtime=runtime, machine=machine,
-                score_rows=score_rows, return_local=return_local,
+            merge_nodes, updated_topk, selection = emit_sharded_candidate_merge_logical(
+                b.nodes, selection, prefix=b.prefix, stage=b.placement["stage"],
+                layer=b.placement["layer"], requests=b.placement["requests"], phase=phase_q,
+                valid=valid, index_topk=plan.index_topk, eff_dcp=eff_dcp,
+                runtime=runtime, machine=machine, score_rows=score_rows, return_local=return_local,
             )
+            if updated_topk is not None:
+                b.nodes[:] = [updated_topk if item.op_id == updated_topk.op_id else item for item in b.nodes]
+            b.extend(merge_nodes)
         if plan.owns_candidate_blocks:
-            candidate = b.work(
-                "candidate_blocks", (selection,), (valid, plan.candidate_topk_blocks),
-                vector=valid * plan.index_topk * CANDIDATE_BLOCK_OPS,
-                read=valid * plan.index_topk * INT32_BYTES,
-                write=valid * (plan.candidate_topk_blocks + 1) * INT32_BYTES,
-                family="elementwise", dtype="int32",
-            )
-            op = b.ops[-1]
-            b.ops[-1] = replace(
-                op, returns=("candidate_lengths",),
-                ports=OpPortContract(tensor_outputs=(TensorGeometry(
-                    PortName("candidate_lengths"), Slot.of(DTypeCode.INT32), Slot.of((valid,)),
-                    storage_bytes=Slot.of(valid * INT32_BYTES),
-                ),)),
-            )
+            candidate = b.add(build_candidate_blocks_logical(
+                prefix=b.prefix, stage=b.placement["stage"], layer=b.placement["layer"],
+                requests=b.placement["requests"], phase=phase_q, selection=selection,
+                valid=valid, candidate_topk_blocks=plan.candidate_topk_blocks,
+            ))
         topk = selection
     elif plan.topk_owner_layer_id >= 0:
         topk = owner(topk_ids, plan.topk_owner_layer_id, "topk",
-                     valid * plan.index_topk * INT32_BYTES)
-    return (folded_store or index_store, _selection_reference(b, topk) if topk is not None else None,
+                     valid * plan.index_topk * INT32_BYTES,
+                     dtype="int32", shape=(max(1, valid * plan.index_topk),))
+    return (folded_store or index_store, _selection_reference_logical(b.nodes, topk) if topk is not None else None,
             candidate, pool_weights)

@@ -183,3 +183,123 @@ def test_parallel_and_directional_contracts():
     assert intent.directed_cells == (cell,)
     with pytest.raises(ValueError, match="cell_outside_group"):
         CommIntent("all_to_all", "ep", "ep", (2, 4), 0, DTypeCode.INT8, (cell,))
+
+
+def test_b4_schema_misc_ssa_slots_wire_isolation_and_ast_locks() -> None:
+    import ast
+    from pathlib import Path
+
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+    from mindie_agent.sim.schema.common import ModelingError
+    from mindie_agent.sim.schema.json_wire import project_json
+    from mindie_agent.sim.schema.report import OperatorExportRow
+    from mindie_agent.sim.schema.step import (
+        LoweringRequest,
+        OperatorSequenceRow,
+        OpOccurrence,
+        StepRequest,
+    )
+
+    tensor = TensorSpec("x", (1, 16), DTypeCode.BF16, 32)
+    node = LogicalOpNode(
+        op_id="l0.q_proj",
+        semantic_kind="matmul",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(tensor,),
+        logical_outputs=(tensor,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="none",
+    )
+    occ = OpOccurrence(0, 0, Slot.of(0), node.op_id)
+    seq_row = OperatorSequenceRow(
+        occurrence=occ,
+        ordinal=0,
+        family="matmul",
+        implementation="aclnnMatmul",
+        predecessors=(),
+        stream="main",
+        shape=(1, 16),
+        dtype="bf16",
+        work=(),
+        ready_ms=Metric.present(0.0),
+        start_ms=Metric.present(0.0),
+        end_ms=Metric.present(1.0),
+        logical_op=Slot.of(node),
+    )
+    assert seq_row.logical_op == Slot.of(node)
+    seq_wire = project_json(seq_row)
+    assert isinstance(seq_wire, dict)
+    assert "logical_op" not in seq_wire
+    assert "op_spec" not in seq_wire
+
+    req = LoweringRequest(declared_logical_ops=((0, (node,)),))
+    assert req.declared_logical_ops == ((0, (node,)),)
+    with pytest.raises(ModelingError, match="lowering_request_requires_exactly_one_input:0"):
+        LoweringRequest()
+    with pytest.raises(ModelingError, match="lowering_request_requires_exactly_one_input:2"):
+        LoweringRequest(step=Slot.of(StepRequest("decode")), declared_logical_ops=((0, (node,)),))
+
+    export_row = OperatorExportRow(
+        ordinal=0,
+        occurrence=occ,
+        op_id=node.op_id,
+        layer=Slot.of(0),
+        layer_label="0",
+        submodule="attention",
+        family="matmul",
+        recipe="",
+        implementation="aclnnMatmul",
+        stream="compute",
+        stream_index=0,
+        task_type="kernel",
+        shape=(1, 16),
+        dtype="bf16",
+        predecessors=(),
+        start_us=0.0,
+        end_us=1.0,
+        dur_us=1.0,
+        flops=1024.0,
+        vector_ops=0.0,
+        hbm_read_bytes=64.0,
+        hbm_write_bytes=32.0,
+        hbm_total_bytes=96.0,
+        mte2_bytes=64.0,
+        mte3_bytes=32.0,
+        fixpipe_bytes=32.0,
+        link_bytes=0.0,
+        l2_hit_pct=0.0,
+        dominant_bound="cube",
+        l_star_lean_us=1.0,
+        gap_us=0.0,
+        gap_ratio=Metric.unobserved(),
+        gap_radar_rank=0,
+        roofline_efficiency=Metric.unobserved(),
+        absorbed_source_ops=(),
+        logical_op=Slot.of(node),
+    )
+    assert export_row.logical_op == Slot.of(node)
+    assert not export_row.physical_kernel.present
+    export_wire = project_json(export_row)
+    assert isinstance(export_wire, dict)
+    assert "op_spec" not in export_wire
+    assert "logical_op" not in export_wire
+    assert "physical_kernel" not in export_wire
+
+    root = Path(__file__).resolve().parents[3]
+    for rel in ("mindie_agent/sim/schema/abi.py", "mindie_agent/sim/schema/subgraphs.py", "mindie_agent/sim/sweep/pd.py"):
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "schema.operators" not in src, f"stale legacy operators import found in {rel}"
+    report_tree = ast.parse((root / "mindie_agent/sim/schema/report.py").read_text(encoding="utf-8"))
+    export_cls = next(
+        n for n in report_tree.body if isinstance(n, ast.ClassDef) and n.name == "OperatorExportRow"
+    )
+    wire_fn = next(
+        n for n in export_cls.body if isinstance(n, ast.FunctionDef) and n.name == "wire_fields"
+    )
+    wire_keys = {
+        k.value for d in ast.walk(wire_fn) if isinstance(d, ast.Dict)
+        for k in d.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)
+    }
+    assert "op_spec" not in wire_keys

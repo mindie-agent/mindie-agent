@@ -83,6 +83,8 @@ def _compose(model_name: str, sku: str, **options: object):
     )
 
 
+# Full DSpark 7-proposal compile + evaluate exceeds the 15s tier0 budget under farm contention.
+@pytest.mark.case_timeout(45)
 @pytest.mark.parametrize(
     ("model_name", "sku", "tp_ep", "quant_recipe", "feature_track"),
     [
@@ -296,7 +298,7 @@ def test_dsv41_mhc_direct_collapse_and_engram_host_gather_dedup() -> None:
     assert [op_id for op_id in kernel_ids if any(tok in op_id for tok in _PHANTOM_HC_HEAD_OPS)] == []
     assert [name for name in kernel_names if name in _PHANTOM_HC_HEAD_OPS] == []
 
-    offload_ops = CanonicalOriginSpine(offload_case).resolve_invocation(req).graphs[0]
+    offload_ops = CanonicalOriginSpine(offload_case).resolve_invocation(req).logical_graphs[0]
     logical_ids = [op.op_id for op in offload_ops]
     assert "s0.l1.engram_host_t0" in logical_ids
     assert [op_id for op_id in logical_ids if "engram_gather_t" in op_id] == []
@@ -313,6 +315,6 @@ def test_dsv41_mhc_direct_collapse_and_engram_host_gather_dedup() -> None:
         sp=False,
         engram_cpu_offload=False,
     )
-    hbm_ops = [op.op_id for op in CanonicalOriginSpine(hbm_case).resolve_invocation(req).graphs[0]]
+    hbm_ops = [op.op_id for op in CanonicalOriginSpine(hbm_case).resolve_invocation(req).logical_graphs[0]]
     assert "s0.l1.engram_gather_t0" in hbm_ops
     assert [op_id for op_id in hbm_ops if "engram_host_t" in op_id] == []

@@ -144,12 +144,32 @@ def test_microarch_seals_scoped_pipe_rates(hardware):
         replace(arch, pipe_rate_contracts=(*arch.pipe_rate_contracts, contract))
 
 
-def test_bundled_overlay_supplies_fixpipe_upper_and_evidence(hardware):
-    overlay = hardware.rate_overlay.value
-    rate = dict(overlay.rates)["fixpipe"]
-    assert rate > _NOMINAL_FIXPIPE
-    assert hardware.chip_physical_upper_rate("fixpipe") == rate
+def test_bundled_overlay_uses_fixpipe_output_and_preserves_physical_upper(hardware):
+    rates = dict(hardware.rate_overlay.value.rates)
+    aic = hardware.microarch.value.aic_count
+    assert rates["fixpipe"] == rates["fixpipe_out"] == (
+        hardware.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic").value * aic
+    )
+    assert rates["fixpipe_in"] == hardware.primitive_band(
+        "P03_fixpipe", "fixpipe_in_bytes_per_s_per_aic",
+    ).value * aic
+    assert rates["fixpipe"] < _NOMINAL_FIXPIPE < rates["fixpipe_in"]
+    assert hardware.chip_physical_upper_rate("fixpipe") == _NOMINAL_FIXPIPE
     assert hardware.pipe_rate_contract("fixpipe").value == PipeRateContract(
+        _FIXPIPE, rates["fixpipe"], _NOMINAL_FIXPIPE, "sku:Ascend950DT_9582:fixpipe",
+    )
+
+
+def test_explicit_overlay_above_nominal_retains_upper_evidence(hardware):
+    original = hardware.rate_overlay.value
+    rate = dict(original.rates)["fixpipe_in"]
+    overlay = CalibratedRateOverlay(
+        original.sku, original.cann_version, original.envelope_sha256, (("fixpipe", rate),),
+    )
+    env = replace(hardware, rate_overlay=Slot.of(overlay))
+    assert rate > _NOMINAL_FIXPIPE
+    assert env.chip_physical_upper_rate("fixpipe") == rate
+    assert env.pipe_rate_contract("fixpipe").value == PipeRateContract(
         _FIXPIPE, rate, rate, f"overlay:{overlay.sku}:{overlay.cann_version}:{overlay.envelope_sha256}:fixpipe",
     )
 

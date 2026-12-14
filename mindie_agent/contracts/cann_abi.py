@@ -56,8 +56,12 @@ class CannVersionSpec:
         return self._order_key < other._order_key
 
     @property
+    def _release_key(self) -> tuple[int, int, bool, int]:
+        return self.timeline_rank, self.patch, self.rc is None, self.rc or 0
+
+    @property
     def _order_key(self) -> tuple[int, int, bool, int, int]:
-        return self.timeline_rank, self.patch, self.rc is None, self.rc or 0, self.build_patch or 0
+        return (*self._release_key, self.build_patch or 0)
 
     def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
         return {
@@ -113,7 +117,7 @@ def cann_version_in_window(
         max_ok = True
     elif maximum.build_patch is None:
         # An unpatched upper bound like ``9.3.0`` covers all ``9.3.0.P*`` build patches.
-        max_ok = current._order_key[:4] <= maximum._order_key[:4]
+        max_ok = current._release_key <= maximum._release_key
     else:
         max_ok = current._order_key <= maximum._order_key
     return min_ok and max_ok

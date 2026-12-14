@@ -41,7 +41,9 @@ from mindie_agent.sim.prediction.collectives import band_plan
 from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.prediction.engine import Engine
 from mindie_agent.sim.prediction.frontend import ports
-from mindie_agent.sim.prediction.frontend.ports import project_directed_transport_obligations
+from mindie_agent.sim.prediction.frontend.ports import (
+    project_directed_transport_obligations_logical,
+)
 from mindie_agent.sim.prediction.network.peaks import occurrence_transport_bound_ms
 from mindie_agent.sim.prediction.runtime.accel_build import build_accel
 from mindie_agent.sim.public.api_support import (
@@ -384,7 +386,7 @@ def test_periodic_fastpath_latency_and_scaling(ep: int) -> None:
 def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest.MonkeyPatch) -> None:
     sample = replace(_ep_minimum(16).base, layers=2)
     case, request = sample.case(_FULL), sample.request()
-    spine, environment, _, plan = compile_origin_step(case, request)
+    spine, environment, logical_graph, plan = compile_origin_step(case, request)
     assert plan.physical_plan_sha256 == canonical_sha256(plan)
     reuse = evaluator._replica_replay_sources
 
@@ -409,15 +411,18 @@ def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest
         lowerings.append(action.op_id)
         return lower_transport(topology, action, **kwargs)
 
-    @wraps(project_directed_transport_obligations)
-    def observe(ops, *, topology, replica=0, ep_projections=None):
-        projections.extend((replica, op.op_id) for op in ops)
-        return project_directed_transport_obligations(
-            ops, topology=topology, replica=replica, ep_projections=ep_projections,
+    @wraps(project_directed_transport_obligations_logical)
+    def observe(nodes, *, topology, replica=0, source_rank=None, stack="default",
+                scope_to_replica=False, bound_plan=None, ep_projections=None):
+        projections.extend((replica, node.op_id) for node in nodes)
+        return project_directed_transport_obligations_logical(
+            nodes, topology=topology, replica=replica, source_rank=source_rank,
+            stack=stack, scope_to_replica=scope_to_replica,
+            bound_plan=bound_plan, ep_projections=ep_projections,
         )
 
     with monkeypatch.context() as probe:
-        probe.setattr(ports, "project_directed_transport_obligations", observe)
+        probe.setattr(ports, "project_directed_transport_obligations_logical", observe)
         probe.setattr(band_plan, "build_band_collective_plan_from_reshard", observe_lowering)
         step = project_origin_step(case, request, environment, plan, receipt,
                                    rewritten=plan.execution, primitive_table=spine.primitive_table)
@@ -426,22 +431,25 @@ def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest
     rows = {(row.occurrence.replica, row.occurrence.op_id): row for row in step.operators}
     cuts = _directed_cuts(case, plan.execution, rows)
     topology = Topology(case.machine, case.runtime.parallel)
+    nodes_by_rep = dict(logical_graph.nodes_by_rank)
     for replica in (0, 8):
-        entry = next(entry for entry in plan.execution.executable if entry.replica == replica)
-        ops = tuple(op for op in entry.ops if op.link_bytes > 0)
-        assert len(ops) == 4
-        reference = project_directed_transport_obligations(ops, topology=topology, replica=replica)
-        for op in ops:
-            key = replica, op.op_id
+        nodes = tuple(
+            node for node in nodes_by_rep[replica]
+            if node.sharding.wire_bytes.present and node.sharding.wire_bytes.value > 0
+        )
+        assert len(nodes) == 4
+        reference = project_directed_transport_obligations_logical(nodes, topology=topology, replica=replica)
+        for node in nodes:
+            key = replica, node.op_id
             row = rows[key]
-            raw = reference[op.op_id]
+            raw = reference[node.op_id]
             assert len(raw["receipt"]["participants"]) == 16
             assert len(raw["receipt"]["source_resource_demands"]) > 2
             assert row.transport_obligations == freeze_json(raw["receipt"])
-            assert row.reshard_action.op_id == op.op_id
+            assert row.reshard_action.op_id == node.op_id
             expected = occurrence_transport_bound_ms(raw)
             assert expected is not None
-            _same_float(op.op_id, cuts[key], expected[0] * 1000)
+            _same_float(node.op_id, cuts[key], expected[0] * 1000)
 
 
 @pytest.fixture

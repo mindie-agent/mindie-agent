@@ -31,7 +31,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
-from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.catalog.hardware_family import (
     resolve_sku_host_dma_rates as resolve_sku_host_dma_rates,
 )
@@ -59,9 +58,10 @@ from mindie_agent.sim.prediction.runtime.engine_types import (
     TaskSubmissionFields,
 )
 from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.case import RuntimeOffloadSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Device, Hardware
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue, PlainJsonValue, plain_json_value
+from mindie_agent.sim.schema.json_wire import JsonValue, PlainJsonValue
 from mindie_agent.sim.schema.scenario import missing_scenario_error
 
 if TYPE_CHECKING:
@@ -314,12 +314,43 @@ def _hardware_number(rows: Mapping[str, JsonValue], name: str) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _offload_spec_fields(spec: RuntimeOffloadSpec) -> dict[str, PlainJsonValue]:
+    fields: dict[str, PlainJsonValue] = {
+        "expert_offload_enabled": spec.expert_offload_enabled,
+        "force_expert_offload": spec.force_expert_offload,
+        "expert_ddr_ratio": spec.expert_ddr_ratio,
+        "kvc_ddr_ratio": spec.kvc_ddr_ratio,
+        "kvc_ssd_ratio": spec.kvc_ssd_ratio,
+        "mtp_ffn_hit_rate": spec.mtp_ffn_hit_rate,
+        "mtp_kvc_hit_rate": spec.mtp_kvc_hit_rate,
+    }
+    if spec.kvc_prefetch_version:
+        fields["kvc_prefetch_version"] = spec.kvc_prefetch_version
+    for name, slot in (
+        ("ddr_bw_gbps", spec.ddr_bw_gbps),
+        ("ddr_bw_util", spec.ddr_bw_util),
+        ("ddr_latency_us", spec.ddr_latency_us),
+        ("ssd_bw_gbps", spec.ssd_bw_gbps),
+        ("ssd_bw_util", spec.ssd_bw_util),
+        ("ssd_latency_us", spec.ssd_latency_us),
+        ("ddr_h2d_bw_gbps", spec.ddr_h2d_bw_gbps),
+        ("ddr_d2h_bw_gbps", spec.ddr_d2h_bw_gbps),
+        ("ddr_h2d_bw_util", spec.ddr_h2d_bw_util),
+        ("ddr_d2h_bw_util", spec.ddr_d2h_bw_util),
+        ("ddr_h2d_latency_us", spec.ddr_h2d_latency_us),
+        ("ddr_d2h_latency_us", spec.ddr_d2h_latency_us),
+    ):
+        if slot.present:
+            fields[name] = slot.value
+    return fields
+
+
 def resolve_case_offload_policy(case: CaseSpec, memory_policy: MemoryPolicy | None = None) -> OffloadPolicy | None:
     """Resolve active offload policy bound to the SKU's calibrated PCIe/DDR rates."""
-    declaration = plain_json_value(entry_value(case.runtime.metadata, "offload").value_or(JsonNull.NULL))
-    if declaration is not None and not isinstance(declaration, dict):
-        raise ValueError("memory_offload_metadata_mapping_required")
-    merged = declaration or {}
+    offload_slot = case.runtime.execution_overrides.offload
+    merged: dict[str, PlainJsonValue] = (
+        _offload_spec_fields(offload_slot.value) if offload_slot.present else {}
+    )
     overrides = (
         ("expert_ddr_ratio", memory_policy.expert_ddr_ratio if memory_policy is not None else None),
         ("kvc_ddr_ratio", memory_policy.kvc_ddr_ratio if memory_policy is not None else None),

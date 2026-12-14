@@ -56,6 +56,7 @@ from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline, EffectState, ExitCode, MindieCoreError, OutcomeState
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
+from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.integrations import profiler_adapter as profiler_bridge
 from mindie_agent.integrations.api import HttpCaptureReceipt
 from mindie_agent.workflows.api import (
@@ -567,14 +568,14 @@ def parse_profile_capture_spec(
             f"Unsupported capture mode {raw_mode!r}; expected one of {CAPTURE_MODES}"
         )
 
-    host = str(
+    requested_host = (
         overrides.get("host")
         or overrides.get("target")
         or target_cfg.get("host")
         or raw.get("host")
-        or raw.get("target")
-        or "local"
-    ).strip() or "local"
+        or (None if isinstance(raw.get("target"), Mapping) else raw.get("target"))
+    )
+    host = resolve_task_target(str(requested_host).strip() if requested_host is not None else None) or "local"
 
     cards = _positive_int(
         overrides.get("cards") if "cards" in overrides else (target_cfg.get("cards") or raw.get("cards")),
@@ -774,6 +775,9 @@ def parse_profile_capture_spec(
 
     # Validate mode-specific required inputs BEFORE campaign setup (including --dry-run!).
     if mode == "online_http":
+        for field, parse in (("delay_iterations", _nonneg_int), ("max_iterations", _positive_int)):
+            if http_cfg.get(field) is not None:
+                http_cfg[field] = parse(http_cfg[field], field_name=f"capture.online_http.{field}", default=1)
         http_cfg["duration_s"] = _finite_nonneg_float(
             http_cfg.get("duration_s", http_cfg.get("window_s")),
             field_name="capture.online_http.duration_s", default=timeouts["capture_s"],
@@ -1521,6 +1525,23 @@ class _CtxCancellationToken:
         self._local.set()
 
 
+def _host_queue_target(host: str) -> tuple[str, str | None]:
+    """Use the transport's registered container binding for host-scoped leases."""
+    endpoint, slash, _ = host.partition("/")
+    if not slash or "@" in endpoint or ":" in endpoint:
+        return host, None
+
+    from mindie_agent.remote.target import resolve_target
+
+    target = resolve_target(host)
+    if target.source != "machines_json" or not target.alias or not target.container_name:
+        raise ProfileCaptureUsageError(
+            f"HostQueue requires a registered host and named container for {host!r}",
+            error_code="INVALID_CAPTURE_LEASE_TARGET",
+        )
+    return target.alias, target.container_name
+
+
 class _LeaseLifecycle:
     """Campaign-scoped HostQueue / custom lease lifecycle with background renewal & RT-22 release."""
 
@@ -1535,6 +1556,7 @@ class _LeaseLifecycle:
         "_hb_thread",
         "_host",
         "_hq_client",
+        "_hq_host",
         "_lease_id",
         "_lease_manager",
         "_lease_required",
@@ -1570,6 +1592,7 @@ class _LeaseLifecycle:
         self._coordination_epoch: str | None = None
         self._phy_ids: tuple[int, ...] = ()
         self._hq_client: Any = None
+        self._hq_host = host
         self._stop_event: threading.Event | None = None
         self._hb_thread: threading.Thread | None = None
         self._hb_error: ProfileCaptureUsageError | None = None
@@ -1708,8 +1731,10 @@ class _LeaseLifecycle:
         from mindie_agent.coord.identity import resolve_owner
 
         hq = HostQueueClient()
+        host_alias, container_name = _host_queue_target(self._host)
         req = LeaseRequest(
-            host_alias=self._host,
+            host_alias=host_alias,
+            container_name=container_name,
             owner=resolve_owner(None),
             mode="exclusive",
             requested_count=0 if self._devices else self._cards,
@@ -1730,7 +1755,7 @@ class _LeaseLifecycle:
 
         def _renew_host_queue() -> None:
             hq.heartbeat(
-                self._host,
+                receipt.host_alias,
                 lease_id=lease_id,
                 coordination_epoch=coord_epoch,
                 fence_token=fence_token,
@@ -1747,6 +1772,7 @@ class _LeaseLifecycle:
         with self._lock:
             self._active = True
             self._hq_client = hq
+            self._hq_host = receipt.host_alias
             self._lease_id = lease_id
             self._fence_token = fence_token
             self._coordination_epoch = coord_epoch
@@ -1766,6 +1792,7 @@ class _LeaseLifecycle:
             stop_ev = self._stop_event
             hb_thread = self._hb_thread
             hq = self._hq_client
+            hq_host = self._hq_host
             mgr = self._lease_manager
             self._stop_event = None
             self._hb_thread = None
@@ -1797,7 +1824,7 @@ class _LeaseLifecycle:
         if hq is not None:
             try:
                 hq.release(
-                    self._host,
+                    hq_host,
                     lease_id=lease_id,
                     coordination_epoch=coord_epoch,
                     fence_token=fence_token,
@@ -1955,6 +1982,8 @@ def _execute_online_capture(
         execution_id=exec_id,
         framework=str(spec["framework"]),
         profiler_config_json=options.get("profiler_config_json"),
+        delay_iterations=options.get("delay_iterations"),
+        max_iterations=options.get("max_iterations"),
         receipt_path=receipt,
         timeout_s=max(0.01, float(timeouts["warmup_s"])),
         export_timeout_s=max(0.01, float(timeouts["export_s"])),

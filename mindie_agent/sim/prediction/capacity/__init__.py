@@ -43,7 +43,6 @@ from mindie_agent.sim.catalog.cache_pages import (
     CachePageGroup,
     CachePages,
 )
-from mindie_agent.sim.catalog.config import entry_value, replace_declarations
 from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
 from mindie_agent.sim.catalog.weight_terms import term_bytes, term_payload_bytes
 from mindie_agent.sim.catalog.weights import (
@@ -52,14 +51,12 @@ from mindie_agent.sim.catalog.weights import (
     stage_weight_terms,
 )
 from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, CacheDtypeBinding, StoragePoolId
-from mindie_agent.sim.ir.feature_plan import (
-    ParallelShardingFeatureConfig,
-)
 from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier
 from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec
 from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.case import SparseKvOffloadBudgetSpec
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.hardware import PhysicalRankMap
 from mindie_agent.sim.schema.json_wire import (
@@ -75,7 +72,10 @@ from mindie_agent.sim.schema.memory import (
     ResidentGrantEntry,
     ResidentMemoryReceipt,
 )
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.model_types import (
+    CacheRegionFormatSpec,
+    QuantSpec,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
 from ..runtime.contracts import (
@@ -311,6 +311,53 @@ class _StaticMemoryTemplate:
     weight_placements: tuple[tuple[tuple[int | None, int, bool], tuple[_PlacedStageWeights, ...]], ...]
 
 
+def _sparse_offload_budget_dict(budget: SparseKvOffloadBudgetSpec, pp: int) -> JsonObject:
+    raw_opts = budget.options.value.to_wire_value() if budget.options.present else {}
+    opts_obj: JsonObject = raw_opts if isinstance(raw_opts, dict) else {}
+    static_stage: list[JsonValue] = (
+        list(budget.static_npu_bytes_per_stage_rank.value)
+        if budget.static_npu_bytes_per_stage_rank.present
+        else [0.0] * pp
+    )
+    return {
+        "implementation": budget.implementation,
+        "options": opts_obj,
+        "tp": budget.tp,
+        "tp_groups": [list(group) for group in budget.tp_groups],
+        "offload_layers": list(budget.offload_layers),
+        "offload_layers_by_stage": [list(group) for group in budget.offload_layers_by_stage],
+        "full_indexer_layers": list(budget.full_indexer_layers),
+        "shared_indexer_layers": list(budget.shared_indexer_layers),
+        "kv_row_bytes": budget.kv_row_bytes,
+        "index_row_bytes": budget.index_row_bytes,
+        "kv_row_bytes_by_layer": {str(e.layer_index): e.value for e in budget.kv_row_bytes_by_layer},
+        "index_row_bytes_by_layer": {str(e.layer_index): e.value for e in budget.index_row_bytes_by_layer},
+        "block_size": budget.block_size,
+        "topk_buffer_size": budget.topk_buffer_size,
+        "copy_sfa_pool_capacity": budget.copy_sfa_pool_capacity,
+        "topk_buffer_rows": budget.topk_buffer_rows,
+        "topk_buffer_width": budget.topk_buffer_width,
+        "topk_buffer_bytes_per_layer": budget.topk_buffer_bytes_per_layer,
+        "lru_table_bytes_per_layer": budget.lru_table_bytes_per_layer,
+        "slot_map_bytes_per_layer": budget.slot_map_bytes_per_layer,
+        "static_npu_bytes_per_offload_layer": budget.static_npu_bytes_per_offload_layer,
+        "static_npu_bytes_per_stage_rank": static_stage,
+        "dram_pool_bytes_per_dp": budget.dram_pool_bytes_per_dp,
+        "dram_alignment_reserve_bytes": budget.dram_alignment_reserve_bytes,
+        "usable_dram_bytes_per_dp": budget.usable_dram_bytes_per_dp,
+        "usable_dram_bytes_per_layer": budget.usable_dram_bytes_per_layer,
+        "dram_block_bytes": budget.dram_block_bytes,
+        "dram_limit_blocks": budget.dram_limit_blocks,
+        "dram_max_tokens_per_dp": budget.dram_max_tokens_per_dp,
+        "workload_limit_blocks": budget.workload_limit_blocks,
+        "active_npu_kv_layers": budget.active_npu_kv_layers,
+        "h2d_effective_bw_gbps": budget.h2d_effective_bw_gbps,
+        "d2h_effective_bw_gbps": budget.d2h_effective_bw_gbps,
+        "h2d_alpha_us": budget.h2d_alpha_us,
+        "d2h_alpha_us": budget.d2h_alpha_us,
+    }
+
+
 class Memory(_MemoryLedgerMixin):
     """Placement-aware memory model and allocation ledger for one prediction."""
 
@@ -326,10 +373,6 @@ class Memory(_MemoryLedgerMixin):
     ) -> None:
         self.sharding_policy = self._declared_sharding_policy(case)
         self.speculative_policy = _speculative_execution_policy(case.runtime)
-        legacy_owners = entry_value(case.runtime.metadata, "cache_ownership")
-        legacy_rows = legacy_owners.value_or(JsonNull.NULL)
-        if cache_ownership is None and isinstance(legacy_rows, (list, tuple)) and legacy_rows:
-            raise ValueError("cache_ownership_requires_typed_specs")
         owners = tuple(cache_ownership) if cache_ownership is not None else ()
         snapshot_pools: dict[tuple[str, int, int, int], int] = {}
         parallel = case.runtime.parallel
@@ -356,11 +399,13 @@ class Memory(_MemoryLedgerMixin):
             self._snapshot_pool_bytes[rank] = self._snapshot_pool_bytes.get(rank, 0) + size
         self.cache_state_abi = cache_state_abi
         if cache_state_abi is not None and cache_state_abi.prefill_kv_handoff_dtype.present:
-            representations = entry_value(case.model.metadata, "cache_representations").value_or(JsonNull.NULL)
-            formats = dict(representations) if isinstance(representations, dict) else {}
-            formats["gqa_kv:prefill"] = {"dtype": cache_state_abi.main_kv_dtype.value}
-            fields = replace_declarations(case.model.metadata, {"cache_representations": formats})
-            case = replace(case, model=replace(case.model, metadata=fields))
+            prefill_spec = CacheRegionFormatSpec(
+                region_key="gqa_kv:prefill",
+                dtype=cache_state_abi.main_kv_dtype.value,
+            )
+            updated_policy = case.model.cache_policy.with_region(prefill_spec)
+            updated_model = replace(case.model, cache_policy=updated_policy)
+            case = replace(case, model=updated_model)
         self.case = case
         self._cached_placement = None
         self.policy = policy if policy is not None else _memory_policy(case.runtime.memory)
@@ -375,13 +420,13 @@ class Memory(_MemoryLedgerMixin):
         ))
         self.layer_stage = tuple(stage for stage, count in enumerate(self.layers) for _ in range(count))
         from mindie_agent.sim.catalog.speculative_state import resolve_speculative_query_tokens
-        declared = _wire_int(entry_value(case.runtime.metadata, "draft_proposal_tokens").value_or(0))
+        declared = case.runtime.speculative_input.draft_proposal_count
         self.query_tokens = (
             self.speculative_policy.verify_query_tokens if self.speculative_policy is not None
             else resolve_speculative_query_tokens(case.runtime)
         )
         if (self.speculative_policy is None
-                and entry_value(case.model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+                and case.model.cache_policy.cache_allocator == "paired_sfa"
                 and declared > 0):
             self.query_tokens = declared + 1
         from mindie_agent.sim.catalog.paired_sfa import page_groups
@@ -505,13 +550,9 @@ class Memory(_MemoryLedgerMixin):
         return clone
 
     def _init_weights(self, case: CaseSpec, p: ParallelSpec) -> None:
-        fields = case.runtime.metadata
-        shared_expert_dp = bool(entry_value(fields, "enable_shared_expert_dp").value_or(False))
-        sharding = entry_value(fields, "parallel_sharding").value_or(JsonNull.NULL)
-        pcp_o_proj_shard = (
-            sharding.pcp_o_proj_weight_sharding if isinstance(sharding, ParallelShardingFeatureConfig)
-            else bool(entry_value(fields, "enable_pcp_o_proj_weight_sharding").value_or(False))
-        )
+        sharding_ov = case.runtime.sharding_overrides
+        shared_expert_dp = sharding_ov.enable_shared_expert_dp
+        pcp_o_proj_shard = sharding_ov.enable_pcp_o_proj_weight_sharding
         from mindie_agent.sim.catalog.context_parallel import dcp_q_replicate_enabled
         has_sparse_mla = any(
             lp.indexer or lp.owns_topk or lp.topk_owner_layer_id >= 0 or lp.index_k_owner_layer_id >= 0
@@ -551,8 +592,10 @@ class Memory(_MemoryLedgerMixin):
                         plan, p, routing=slot_routing)
                     for plan in moe_plans
                 })
-        self.vision_accounting = str(
-            entry_value(fields, "vision_accounting").value_or("")
+        vis_ov = case.runtime.execution_overrides.vision_accounting
+        declared_vis = vis_ov.value.mode if vis_ov.present else ""
+        self.vision_accounting = (
+            declared_vis
             or (
                 "full_checkpoint"
                 if (case.model.vision.present and (
@@ -789,7 +832,7 @@ class Memory(_MemoryLedgerMixin):
         is_faquant = _declared_kv_tag(model).upper().replace("-", "_") == FAQUANT_KV_TAG
         allowed_freq = {"checkpoint", "layer"} if is_faquant else {"checkpoint"}
         block = max(1, int(case.runtime.kv_block_size or DEFAULT_CACHE_BLOCK_SIZE))
-        declared_scale = entry_value(model.metadata, "kv_scale_dtype").value_or("")
+        declared_scale = model.cache_policy.kv_scale_dtype
         scale_options = {"scale_dtype": str(declared_scale).strip().lower()} if declared_scale else {}
         for plan in model.layer_plans:
             if plan.attention not in {"gqa", "projection_only"}:
@@ -865,18 +908,18 @@ class Memory(_MemoryLedgerMixin):
         staging_workspace = (self.expert_staging_workspace if self.policy.derive_workspace
                              else [0.0] * p.pp)
         self.workspace_expert_staging = list(staging_workspace)
-        sparse = entry_value(case.runtime.metadata, "sparse_kv_offload").value_or(JsonNull.NULL)
-        self.sparse_offload = None if sparse is JsonNull.NULL else wire_mapping(sparse, "memory_sparse_offload")
+        budget_slot = case.runtime.execution_overrides.sparse_kv_offload_budget
+        self.sparse_offload = _sparse_offload_budget_dict(budget_slot.value, p.pp) if budget_slot.present else None
         self._memfabric_host_rows = (0, 0)
-        if self.sparse_offload:
-            options = wire_mapping(self.sparse_offload.get("options", {}), "memory_sparse_offload_options")
-            if (options.get("use_fused_copy_sfa") and case.model.activation_dtype == "bf16"
+        if budget_slot.present:
+            budget = budget_slot.value
+            use_copy_sfa = budget.options.present and budget.options.value.use_fused_copy_sfa.value_or(False)
+            if (use_copy_sfa and case.model.activation_dtype == "bf16"
                     and case.machine.arch_family.upper() == "A3"):
-                row_sizes = wire_mapping(self.sparse_offload["kv_row_bytes_by_layer"], "memory_sparse_offload_rows")
-                indices = wire_array(self.sparse_offload["offload_layers"], "memory_sparse_offload_layers")
-                layers = [case.model.layer_plans[_wire_int(index)] for index in indices]
+                row_sizes = {entry.layer_index: entry.value for entry in budget.kv_row_bytes_by_layer}
+                layers = [case.model.layer_plans[index] for index in budget.offload_layers]
                 if all(
-                    row_sizes.get(str(layer.index))
+                    row_sizes.get(layer.index)
                     == 2 * (layer.kv_lora_rank + layer.qk_rope_head_dim)
                     for layer in layers
                 ):
@@ -884,13 +927,13 @@ class Memory(_MemoryLedgerMixin):
                         sum(2 * layer.kv_lora_rank for layer in layers),
                         sum(2 * layer.qk_rope_head_dim for layer in layers),
                     )
-        static_offload = (
-            [_wire_int(value) for value in wire_array(
-                self.sparse_offload.get("static_npu_bytes_per_stage_rank", [0] * p.pp),
-                "memory_sparse_offload_static_bytes",
-            )]
-            if self.sparse_offload else [0.0] * p.pp
-        )
+            static_offload: list[float] = (
+                list(budget.static_npu_bytes_per_stage_rank.value)
+                if budget.static_npu_bytes_per_stage_rank.present
+                else [0.0] * p.pp
+            )
+        else:
+            static_offload = [0.0] * p.pp
         self.workspace_static_offload = list(static_offload)
         self.workspace = [
             base + extra + stage_buf + offload
@@ -902,11 +945,13 @@ class Memory(_MemoryLedgerMixin):
         self.width = max(1, int(width))
         owner_placement = self.policy.rank_token_owners
         if owner_placement is None:
-            fields = case.runtime.metadata
-            declared_owners = (entry_value(fields, "rank_token_owners").value_or(JsonNull.NULL)
-                               or entry_value(fields, "token_owner_partition").value_or(JsonNull.NULL))
-            if declared_owners is not JsonNull.NULL:
-                owner_placement = _rank_owners(declared_owners)
+            owners_slot = case.runtime.execution_overrides.rank_token_owners
+            if owners_slot.present:
+                partition = owners_slot.value
+                if partition.spans:
+                    owner_placement = partition.spans
+                elif partition.counts:
+                    owner_placement = _rank_owners(list(partition.counts))
         self.rank_token_owners = _normalise_owner_spans(
             owner_placement, self.width)
         fixed_per_rank = [

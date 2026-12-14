@@ -37,6 +37,9 @@ from mindie_agent.core.api import (
     spawn_owned,
     trace_operation,
 )
+from mindie_agent.core.cli_kit import AGENT_TEXT_MAX_BYTES
+from mindie_agent.knowledge.api import KbExplainRequest
+from mindie_agent.knowledge.query_engine import create_read_engine
 from mindie_agent.mcp.api import (
     KbQueryOp,
     KbResult,
@@ -619,6 +622,7 @@ def test_h1_mcp_ctx02_real_506_unit_corpus_four_turns_and_budgets(
 
     monkeypatch.setenv("MINDIE_KB_HOME", str(tmp_path / "kb_home"))
     monkeypatch.setenv("MINDIE_KB_FEEDS_ROOT", str(corpora_root))
+    reference = create_read_engine(feeds_root=corpora_root)
 
     scenarios: tuple[tuple[str, dict[str, Any], str, dict[str, Any] | None], ...] = (
         (
@@ -685,12 +689,41 @@ def test_h1_mcp_ctx02_real_506_unit_corpus_four_turns_and_budgets(
             exp_args: dict[str, Any] = {"refs": [r1_refs[0]], "token_budget": 64_000}
             if explain_cond is not None:
                 exp_args["conditions"] = explain_cond
-            t4_resp = router.call_tool("kb_explain", exp_args)
-            assert t4_resp["isError"] is False
-            t4_payload = json.loads(t4_resp["content"][0]["text"])
+            # The SDK provides the full closure. MCP can deliver it across several
+            # bounded messages, but each nonterminal page must make progress.
+            full = reference.kb_explain(KbExplainRequest(
+                refs=(r1_refs[0],), conditions=explain_cond, token_budget=exp_args["token_budget"],
+            ))
+            assert full.budget_met and [u.ref for u in full.units] == exp_args["refs"]
+            required = {u.ref: u.body for u in full.requires}
+            delivered = {
+                u["ref"]: u["body"] for result in (t1_payload, t3_payload)
+                for u in result["units"] if u["ref"] in required
+            }
+            for _ in range(len(required) - len(delivered) + 1):
+                t4_resp = router.call_tool("kb_explain", exp_args)
+                assert t4_resp["isError"] is False
+                text = t4_resp["content"][0]["text"]
+                assert len(text.encode("utf-8")) <= AGENT_TEXT_MAX_BYTES
+                t4_payload = json.loads(text)
+                assert t4_payload["usage"]["snapshot_digest"] == full.usage.snapshot_digest
+                assert set(t4_payload["known_ref_hits"]) == delivered.keys()
+                for dep in t4_payload["requires"]:
+                    assert dep["ref"] not in delivered
+                    assert dep["body"] and dep["body"] == required[dep["ref"]]
+                    delivered[dep["ref"]] = dep["body"]
+                if t4_payload["budget_met"]:
+                    break
+                assert t4_payload["truncated"] and not t4_payload["ready_to_apply"]
+                assert t4_payload["requires"] and not t4_payload["units"]
+                assert all(not dep["ready_to_apply"] for dep in t4_payload["requires"])
+                assert t4_payload["budget_excluded"] == exp_args["refs"]
+                assert "kb_explain" in t4_payload["continuation_hint"]
             assert t4_payload["budget_met"] is True
             [unit] = t4_payload["units"]
             assert unit["ref"] == r1_refs[0] and len(unit["body"]) > 100
+            assert delivered == required and unit["body"] == full.units[0].body
+            assert t4_payload["ready_to_apply"] == full.ready_to_apply
 
         # Default MCP surface exposes zero workflow tools.
         all_tools = build_tool_schemas(

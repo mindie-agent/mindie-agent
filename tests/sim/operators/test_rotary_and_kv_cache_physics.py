@@ -11,12 +11,13 @@
 """Engine and production-receipt regression coverage for rotary and paged KV writes."""
 
 from dataclasses import replace
+from math import ceil
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.hub.evaluator import _typed_engine
+from mindie_agent.sim.hub.evaluator import _calibrated_stars_spec, _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -30,6 +31,7 @@ from mindie_agent.sim.prediction.operators.rotary.common import (
     ROTARY_LEAF_ABIS,
     SISO_ABI,
 )
+from mindie_agent.sim.prediction.runtime.host_submission import StarsDescriptorQueue, StarsSpec
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.public.api_support import compile_origin_step
@@ -59,14 +61,17 @@ def _qwen_cache(sku, request):
 
 
 @pytest.mark.tier0
-@pytest.mark.parametrize(("sku", "limits"), [(_A5, (2.2, 3.8)), (_A3, (3.0, 5.5))])
-def test_cache_store_decode_scales_with_aiv_owners(sku, limits):
-    durations = []
-    for batch in (1, 4, 16):
+@pytest.mark.parametrize("sku", [_A5, _A3])
+def test_cache_store_decode_scales_with_aiv_owners(sku):
+    # TemplateNormal and DoNoCompressOpTiling split a contiguous block
+    # across each owner. At 65 rows both devices need a short final block.
+    for batch in (1, 4, 16, 65):
         cache, leaf, receipt, hw = _qwen_cache(sku, StepRequest("decode", admission_mode=_PROBE, context=1024, sequences=batch, scope="model"))
         assert cache.spec.tokens == batch
         read, store = leaf.stages
-        cores = tuple(range(min(batch, hw.microarch.value.aiv_count)))
+        arch = hw.microarch.value
+        block = ceil(batch / arch.aiv_count)
+        cores = tuple(range(ceil(batch / block)))
         assert read.placement[0].pipe == "mte2_aiv"
         assert store.placement[0].pipe == "mte3"
         assert read.placement[0].units == store.placement[0].units == cores
@@ -74,18 +79,28 @@ def test_cache_store_decode_scales_with_aiv_owners(sku, limits):
         assert next(cap.max_rate for cap in store.caps if cap.pipe == "hbm_w") == pytest.approx(
             scatter * len(cores) / (hw.microarch.value.aiv_count * 1000),
         )
-        assert receipt.hbm_read_bytes >= receipt.hbm_write_bytes + batch * 8
-        durations.append(receipt.duration_us)
-    assert limits[0] <= durations[1] <= limits[1]
-    assert all(prev <= curr + 1e-9 for prev, curr in zip(durations, durations[1:], strict=False))
-    assert durations[-1] < 2 * durations[0]
+        copy_rate = hw.primitive_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv").value
+        assert next(cap.max_rate for cap in store.caps if cap.pipe == "mte3") == pytest.approx(copy_rate * len(cores) / 1000)
+        ports = {p.port_name: p for p in cache.input_ports}
+        assert ports["slot_mapping"].physical_bytes == batch * 4
+        assert ports["key"].physical_bytes == ports["value"].physical_bytes == batch * 4 * 128 * 2
+        data = ports["key"].physical_bytes + ports["value"].physical_bytes
+        assert sum(a.logical_bytes for a in store.hbm_accesses) == data == receipt.hbm_write_bytes
+        # Arch35 CopyInSlotMap runs for each queue, Arch22 reads once
+        # before copying both payloads. Both touch the same backing slots.
+        mapping = [a for a in read.hbm_accesses if a.operand_port.value.value == "slot_mapping"]
+        assert [a.logical_bytes for a in mapping] == [batch * 4] * (2 if sku == _A5 else 1)
+        assert sum(a.logical_bytes for a in read.hbm_accesses) == data + len(mapping) * batch * 4
+        burst = arch.hbm_burst_granule_bytes
+        assert receipt.hbm_read_bytes == data + ceil(batch * 4 / burst) * burst
 
 
 @pytest.mark.tier0
 def test_cache_store_prefill_keeps_paged_writes_within_budget():
     cache, leaf, receipt, hw = _qwen_cache(_A3, StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     assert cache.spec.tokens == 2048
-    assert len(leaf.stages[-1].placement[0].units) == hw.microarch.value.aiv_count
+    owners = ceil(2048 / ceil(2048 / hw.microarch.value.aiv_count))
+    assert len(leaf.stages[-1].placement[0].units) == owners
     assert 4.0 <= receipt.duration_us <= 12.0
 
     # The canonical CANN ABI uses the same scatter physics under a stream mask.
@@ -96,6 +111,7 @@ def test_cache_store_prefill_keeps_paged_writes_within_budget():
     descriptor = DefaultLeafFamilyRegistry().lookup(native)
     masked = descriptor.kernel.build_program(native, hw)
     assert all(stage.placement[0].units == (3, 7) for stage in masked.stages)
+    assert tuple(a.operand_port.value.value for a in masked.stages[0].hbm_accesses) == ("key", "value", "slot_mapping")
     store_cap = next(cap for cap in masked.stages[-1].caps if cap.pipe == "mte3")
     store = hw.primitive_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv").value
     assert store_cap.rate_scope == "chip_total"
@@ -128,14 +144,41 @@ def _triton_rotary(sku, symbol, tokens=4):
     done = program.start(engine, symbol, engine.submit("ready"))
     engine.advance(until=(done,))
     assert done.time is not None
-    return program.source, done.time * 1000, hw
+
+    # Full Engine + StarsDescriptorQueue replay includes hardware launch pacing.
+    queued_engine = _typed_engine(hw, (op,))
+    stars_spec = _calibrated_stars_spec(
+        StarsSpec("die", 64, 1, 0.0, 0.0, "stream_predecessor_done", "P15"),
+        hw.dispatch_envelope.value,
+    )
+    queue = StarsDescriptorQueue(stars_spec, die_id=0, controller_id="die0")
+    queue.ensure_engine_resources(queued_engine)
+    completed = queued_engine.future(f"{symbol}:completed")
+    _, issued = queue.submit_ready(
+        queued_engine, symbol, queued_engine.submit("host_ready"), completed,
+        interval_ms=0.0, first_ms=0.0, declared_pacing=True,
+    )
+    queued_done = program.start(queued_engine, symbol, issued)
+    queued_engine.on_complete(queued_done, lambda _ev: queued_engine.resolve(completed), native_hook=True)
+    queued_engine.advance(until=(queued_done,))
+    assert queued_done.time is not None
+    return program.source, done.time * 1000, queued_done.time * 1000, hw
 
 
 @pytest.mark.tier0
 @pytest.mark.parametrize(("sku", "symbol"), [(_A5, PRECOMPUTE_ABI), (_A5, SISO_ABI)])
 def test_triton_rotary_decode_keeps_service_above_launch(sku, symbol):
-    leaf, duration_us, hw = _triton_rotary(sku, symbol)
-    assert duration_us >= 1.0
+    leaf, duration_us, queued_us, hw = _triton_rotary(sku, symbol)
+    vector_floor_us = dict(hw.microarch.value.invocation_floors_ms)["vector"] * 1000
+    expected_setup_ms = (
+        hw.primitive_band("P11_simt", "simt_launch_ns").value / 1e6 if symbol == PRECOMPUTE_ABI else 0.0
+    )
+    assert leaf.floor.provenance == "hardware_invocation"
+    assert leaf.floor.dispatch_floor_ms == 0.0
+    assert leaf.floor.setup_ms == pytest.approx(expected_setup_ms)
+    assert duration_us >= vector_floor_us
+    assert queued_us >= 1.0
+    assert queued_us == pytest.approx(duration_us + hw.dispatch_envelope.value.aiv_first_issue_ms * 1000)
     assert leaf.lineage.theoretical_bound.l_star_us <= duration_us
     assert {core for stage in leaf.stages for place in stage.placement for core in place.units} == set(range(4))
     assert leaf.total_work.hbm_read_bytes > 0

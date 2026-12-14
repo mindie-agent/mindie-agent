@@ -29,8 +29,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal, Protocol, TypedDict, Unpack, runtime_checkable
+from typing import Literal, Protocol, TypeAlias, TypedDict, Unpack, runtime_checkable
 
+from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import (
@@ -41,7 +44,8 @@ from mindie_agent.sim.schema.datapath import (
 from mindie_agent.sim.schema.device_input import SubtileWaveSpec as HardwareSubtileWaveSpec
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.json_wire import WireEncoder
-from mindie_agent.sim.schema.operators import OpSpec
+
+_TileOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
 _EmptyPoolMap: Mapping[str, int] = MappingProxyType({})
 _PoolEntries = Mapping[str, int] | Sequence[tuple[str, int]]
@@ -801,88 +805,96 @@ def matrix_tail_issued_flops(
     return 2 * pad_m * pad_n * pad_k
 
 
-def _op_problem_groups(op: OpSpec, m: int, k: int) -> tuple[tuple[int, ...], str]:
-    lowering = op.execution.lowering
+def _node_problem_groups(node: LogicalOpNode, m: int, k: int) -> tuple[tuple[int, ...], str]:
+    lowering = node.execution.lowering
     axis = "k" if lowering.matrix_mapping_domain.text_or("") == "k" else "m"
     axis_total = k if axis == "k" else m
-    for groups in (lowering.matrix_group_rows, op.sharding.group_rows):
+    for groups in (lowering.matrix_group_rows, node.sharding.group_rows):
         if groups and sum(groups) == axis_total:
             return groups, axis
-    if op.family != "grouped_gemm":
+    if node.semantic_kind != "grouped_gemm":
         batch_groups = lowering.matrix_groups.value_or(1)
         if batch_groups > 1 and m > 0 and m % batch_groups == 0:
             return (m // batch_groups,) * batch_groups, "m"
     return (), "m"
 
-def _resolve_problem_geometry(
-    candidate: TileCandidate, op: Slot[OpSpec],
-) -> Slot[_ProblemGeometry]:
+
+def _resolve_logical_problem_geometry(candidate: TileCandidate, node: LogicalOpNode) -> Slot[_ProblemGeometry]:
+    dims: tuple[int, int, int] | None = None
+    if node.logical_attrs.matrix_geometry.present:
+        geo = node.logical_attrs.matrix_geometry.value
+        dims = (geo.m, geo.n, geo.k)
+    elif node.execution.matrix.present and node.execution.matrix.value.matrix_shape.present and len(node.execution.matrix.value.matrix_shape.value) == 3:
+        m0, n0, k0 = node.execution.matrix.value.matrix_shape.value
+        dims = (int(m0), int(n0), int(k0))
+    if dims is None:
+        return EMPTY_SLOT
+    m, n, k = dims
+    expected_logical = 2 * m * n * k
+    rw = node.execution.lowering.resource_work
+    node_flops = int(rw.value.total_aic_flops) if rw.present else 0
+    if m >= 0 and n >= 0 and k >= 0 and expected_logical > 0 and (
+        candidate.logical_flops == expected_logical or (candidate.logical_flops == 0 and node_flops == expected_logical)
+    ):
+        groups, axis = _node_problem_groups(node, m, k)
+        return Slot.of((m, n, k, groups, axis))
+    return EMPTY_SLOT
+
+
+def _resolve_problem_geometry(candidate: TileCandidate, op: Slot[_TileOp]) -> Slot[_ProblemGeometry]:
     if candidate.problem_shape is not False and candidate.problem_shape is not None:
         ps = candidate.problem_shape
         return Slot.of((ps.m, ps.n, ps.k, candidate.problem_groups, candidate.problem_group_axis))
-    local_shape = op.value.local_shape if op.present else ()
-    if len(local_shape) == 3:
-        m, n, k = (int(dim) for dim in local_shape)
-        expected_logical = 2 * m * n * k
-        op_flops = int(op.value.flops)
-        if m >= 0 and n >= 0 and k >= 0 and expected_logical > 0 and (
-            candidate.logical_flops == expected_logical
-            or (candidate.logical_flops == 0 and op_flops == expected_logical)
-        ):
-            groups, axis = _op_problem_groups(op.value, m, k)
-            return Slot.of((m, n, k, groups, axis))
-    return EMPTY_SLOT
+    if not op.present:
+        return EMPTY_SLOT
+    match op.value:
+        case LogicalOpNode() as node:
+            return _resolve_logical_problem_geometry(candidate, node)
+        case PhysicalKernelOp() as phys:
+            if not isinstance(phys.spec, MatrixKernelSpec):
+                return EMPTY_SLOT
+            m, n, k = phys.spec.m, phys.spec.n, phys.spec.k
+            expected_logical = 2 * m * n * k
+            if m < 0 or n < 0 or k < 0 or expected_logical <= 0 or candidate.logical_flops not in {0, expected_logical}:
+                return EMPTY_SLOT
+            rows = phys.spec.grouped.value.group_rows if phys.spec.grouped.present else ()
+            groups = rows if rows and sum(rows) == m else ()
+            return Slot.of((m, n, k, groups, "m"))
 
 
 def _issued_flops_for(
     candidate: TileCandidate,
     subtile_spec: Slot[SubtileWaveSpec | HardwareSubtileWaveSpec],
     *,
-    op: Slot[OpSpec] = EMPTY_SLOT,
+    op: Slot[_TileOp] = EMPTY_SLOT,
 ) -> tuple[int, int, int]:
     """Return ``(issued_flops, independently_issuable_m, subtile_wave_count)``."""
     shape = candidate.tile_shape
     if subtile_spec.present:
-        bm = subtile_spec.value.independently_issuable_m
-        bn = subtile_spec.value.tile_n
-        bk = subtile_spec.value.tile_k
-        issuable_m = subtile_spec.value.independently_issuable_m
-        subtile_waves = (
-            _ceil_div(shape.m, issuable_m) if shape.m > 0 else 0
-        )
+        bm, bn, bk = subtile_spec.value.independently_issuable_m, subtile_spec.value.tile_n, subtile_spec.value.tile_k
     else:
         bm, bn, bk = candidate.instruction_block
-        issuable_m = bm
-        subtile_waves = _ceil_div(shape.m, bm) if shape.m > 0 else 0
-
+    subtile_waves = _ceil_div(shape.m, bm) if shape.m > 0 else 0
     if candidate.issued_flops is not False and candidate.issued_flops is not None:
-        return int(candidate.issued_flops), issuable_m, subtile_waves
+        return int(candidate.issued_flops), bm, subtile_waves
     if candidate.work_items == 0 and candidate.logical_flops == 0:
-        return 0, issuable_m, 0
+        return 0, bm, 0
     if shape.m == 0 or shape.n == 0 or shape.k == 0:
-        return int(candidate.logical_flops), issuable_m, subtile_waves
+        return int(candidate.logical_flops), bm, subtile_waves
     problem = _resolve_problem_geometry(candidate, op)
     if problem.present:
         prob_m, prob_n, prob_k, prob_groups, prob_axis = problem.value
         issued = matrix_tail_issued_flops(
-            prob_m, prob_n, prob_k, shape, (bm, bn, bk),
-            groups=prob_groups, group_axis=prob_axis,
+            prob_m, prob_n, prob_k, shape, (bm, bn, bk), groups=prob_groups, group_axis=prob_axis,
         )
-        return max(int(candidate.logical_flops), issued), issuable_m, subtile_waves
-    pad_m = _align_up(shape.m, bm)
-    pad_n = _align_up(shape.n, bn)
-    pad_k = _align_up(shape.k, bk)
+        return max(int(candidate.logical_flops), issued), bm, subtile_waves
     per_tile_logical = 2 * shape.m * shape.n * shape.k
-    per_tile_issued = 2 * pad_m * pad_n * pad_k
-    if candidate.logical_flops > 0 and per_tile_logical > 0:
-        scale_tiles = _ceil_div(candidate.logical_flops, per_tile_logical)
-        issued = scale_tiles * per_tile_issued
-    else:
-        issued = per_tile_issued * candidate.work_items
-    return max(int(candidate.logical_flops), issued), issuable_m, subtile_waves
+    per_tile_issued = 2 * _align_up(shape.m, bm) * _align_up(shape.n, bn) * _align_up(shape.k, bk)
+    scale_tiles = _ceil_div(candidate.logical_flops, per_tile_logical) if candidate.logical_flops > 0 and per_tile_logical > 0 else candidate.work_items
+    return max(int(candidate.logical_flops), scale_tiles * per_tile_issued), bm, subtile_waves
 
 
-def solve(spec: TilePipelineSpec, op: Slot[OpSpec], hw: _TileHardware) -> TileSolution:
+def solve(spec: TilePipelineSpec, op: Slot[_TileOp], hw: _TileHardware) -> TileSolution:
     """Select the first source-declared candidate fitting every on-chip and L2 pool."""
     if not spec.candidates:
         raise TileInfeasibleError(spec.family, ())
@@ -904,20 +916,13 @@ def solve(spec: TilePipelineSpec, op: Slot[OpSpec], hw: _TileHardware) -> TileSo
     def candidate_rank(candidate: TileCandidate) -> int:
         return ALGORITHM_LADDER_RANK[candidate.algorithm]
 
-    ordered_candidates = sorted(spec.candidates, key=candidate_rank)
-
-    for candidate in ordered_candidates:
-        avail_aic = _effective_owners(hw, "aic", datapath=datapath)
-        avail_aiv = _effective_owners(hw, "aiv", datapath=datapath)
+    for candidate in sorted(spec.candidates, key=candidate_rank):
+        avail_aic, avail_aiv = _effective_owners(hw, "aic", datapath=datapath), _effective_owners(hw, "aiv", datapath=datapath)
         avail_owners = avail_aic if candidate.owner_axis == "aic" else avail_aiv
         if avail_owners <= 0:
             rejections.append(TileRejection(
-                algorithm=candidate.algorithm,
-                pool=candidate.owner_axis,
-                owner_kind=candidate.owner_axis,
-                required_bytes=1,
-                available_bytes=0,
-                source_guard=candidate.source_guard or "zero_stream_owners",
+                algorithm=candidate.algorithm, pool=candidate.owner_axis, owner_kind=candidate.owner_axis,
+                required_bytes=1, available_bytes=0, source_guard=candidate.source_guard or "zero_stream_owners",
             ))
             continue
 
@@ -930,36 +935,21 @@ def solve(spec: TilePipelineSpec, op: Slot[OpSpec], hw: _TileHardware) -> TileSo
         active_owners = min(u_c, total_owners) if u_c > 0 else 0
         tail_owners = (u_c - (waves - 1) * total_owners) if waves > 0 else 0
         if u_c == 0:
-            active_aic = 0
-            active_aiv = 0
+            active_aic, active_aiv = 0, 0
         elif candidate.owner_axis == "aic":
             active_aic = active_owners
-            active_aiv = _active_paired_aivs(
-                datapath, stream_owners, active_aic, total_aic, total_aiv, u_c,
-            )
+            active_aiv = _active_paired_aivs(datapath, stream_owners, active_aic, total_aic, total_aiv, u_c)
         else:
-            active_aiv = active_owners
-            active_aic = min(u_c, total_aic)
+            active_aiv, active_aic = active_owners, min(u_c, total_aic)
         active_by_kind = {"aic": active_aic, "aiv": active_aiv, "die": 1}
 
         peaks, overflow = _evaluate_buffer_peaks(
-            candidate.buffers,
-            hw,
-            datapath=datapath,
-            algorithm=candidate.algorithm,
-            buffers=buffers,
-            pool_granules=pool_granules,
-            l2_granule=l2_granule,
-            active_l2_streams=spec.active_l2_streams,
-            l2_reserved_bytes=spec.l2_reserved_bytes,
-            simt_ub_carveout_bytes=spec.simt_ub_carveout_bytes,
-            uses_simt=candidate.uses_simt,
-            fused=bool(candidate.fused or spec.fused),
-            kernel_abi=candidate.kernel_abi or spec.kernel_abi,
-            active_by_kind=active_by_kind,
-            avail_aic=avail_aic,
-            avail_aiv=avail_aiv,
-            source_guard=candidate.source_guard,
+            candidate.buffers, hw, datapath=datapath, algorithm=candidate.algorithm, buffers=buffers,
+            pool_granules=pool_granules, l2_granule=l2_granule, active_l2_streams=spec.active_l2_streams,
+            l2_reserved_bytes=spec.l2_reserved_bytes, simt_ub_carveout_bytes=spec.simt_ub_carveout_bytes,
+            uses_simt=candidate.uses_simt, fused=bool(candidate.fused or spec.fused),
+            kernel_abi=candidate.kernel_abi or spec.kernel_abi, active_by_kind=active_by_kind,
+            avail_aic=avail_aic, avail_aiv=avail_aiv, source_guard=candidate.source_guard,
         )
         if overflow.present:
             rejections.append(overflow.value)
@@ -967,52 +957,25 @@ def solve(spec: TilePipelineSpec, op: Slot[OpSpec], hw: _TileHardware) -> TileSo
 
         sw = subtile_by_mode.get(candidate.native_mode) if candidate.native_mode else None
         issued_flops, issuable_m, subtile_waves = _issued_flops_for(
-            candidate, Slot.of(sw) if sw is not None else EMPTY_SLOT,
-            op=op,
+            candidate, Slot.of(sw) if sw is not None else EMPTY_SLOT, op=op,
         )
         return TileSolution(
-            algorithm=candidate.algorithm,
-            tile_shape=candidate.tile_shape,
-            depth=candidate.depth,
-            owner_partition=candidate.owner_partition,
-            waves=waves,
-            active_owners=active_owners,
-            total_owners=total_owners,
-            tail_owners=tail_owners,
-            tiles_per_owner=candidate.tiles_per_owner,
-            logical_flops=int(candidate.logical_flops),
-            issued_flops=issued_flops,
-            independently_issuable_m=issuable_m,
-            subtile_wave_count=subtile_waves,
-            read_bytes=int(candidate.read_bytes),
-            write_bytes=int(candidate.write_bytes),
-            carry_bytes=int(candidate.carry_bytes),
-            pool_peaks=tuple(peaks),
-            rejections=tuple(rejections),
+            algorithm=candidate.algorithm, tile_shape=candidate.tile_shape, depth=candidate.depth,
+            owner_partition=candidate.owner_partition, waves=waves, active_owners=active_owners,
+            total_owners=total_owners, tail_owners=tail_owners, tiles_per_owner=candidate.tiles_per_owner,
+            logical_flops=int(candidate.logical_flops), issued_flops=issued_flops,
+            independently_issuable_m=issuable_m, subtile_wave_count=subtile_waves,
+            read_bytes=int(candidate.read_bytes), write_bytes=int(candidate.write_bytes),
+            carry_bytes=int(candidate.carry_bytes), pool_peaks=tuple(peaks), rejections=tuple(rejections),
         )
 
     raise TileInfeasibleError(spec.family, tuple(rejections))
 
 
 __all__ = (
-    "AIV_UPCAST_BYTES_PER_ELEM",
-    "ALGORITHM_LADDER_RANK",
-    "AlgorithmKind",
-    "CHECKED_POOLS",
-    "DEFAULT_INST_BLOCK_DIM",
-    "DEFAULT_POOL_GRANULE_BYTES",
-    "LiveBufferSpec",
-    "OwnerPoolPeak",
-    "SubtileWaveSpec",
-    "TileCandidate",
-    "TileInfeasibleError",
-    "TilePipelineSpec",
-    "TileRejection",
-    "TileShape",
-    "TileSolution",
-    "check_live_buffers",
-    "matrix_tail_issued_flops",
-    "pool_peak_bytes",
-    "solve",
-    "ub_working_bytes",
+    "AIV_UPCAST_BYTES_PER_ELEM", "ALGORITHM_LADDER_RANK", "AlgorithmKind", "CHECKED_POOLS",
+    "DEFAULT_INST_BLOCK_DIM", "DEFAULT_POOL_GRANULE_BYTES", "LiveBufferSpec", "OwnerPoolPeak",
+    "SubtileWaveSpec", "TileCandidate", "TileInfeasibleError", "TilePipelineSpec", "TileRejection",
+    "TileShape", "TileSolution", "check_live_buffers", "matrix_tail_issued_flops", "pool_peak_bytes",
+    "solve", "ub_working_bytes",
 )

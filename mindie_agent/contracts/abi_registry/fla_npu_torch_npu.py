@@ -87,22 +87,6 @@ def _fixed(
 
 TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
     AbiSignatureTemplate(
-        abi_id="torch_npu.npu_reshape_and_cache",
-        family="cache_store",
-        ecosystem="torch_npu",
-        aliases=("torch_npu._npu_reshape_and_cache", "torch.ops.atb._npu_reshape_and_cache"),
-        inputs=(
-            _in("key"), _in("value"), _in("key_cache", "kv_cache"),
-            _in("value_cache", "kv_cache"), _in("slot_indices", "index"),
-        ),
-        outputs=(_out("key_cache", "kv_cache"), _out("value_cache", "kv_cache")),
-        notes=(
-            "op-plugin:op_plugin/ops/atb/ReshapeAndCachAtb.cpp#L44 declares the two in-place cache outputs. "
-            "The torch schema at #L58 registers the ATB wrapper used by 310P at "
-            "vllm-ascend:vllm_ascend/device/device_op.py#L2206."
-        ),
-    ),
-    AbiSignatureTemplate(
         abi_id="fla_npu_stable.npu_chunk_kda_fwd",
         family="linear_attention",
         ecosystem="fla_npu",
@@ -388,6 +372,31 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
             AbiAttrTemplate("head_v_dim", "int"),
             AbiAttrTemplate("chunk_size", "int"),
             AbiAttrTemplate("scale", "float"),
+        ),
+    ),
+    AbiSignatureTemplate(
+        abi_id="aclnnRecurrentGatedDeltaRuleV2",
+        family="linear_attention",
+        ecosystem="fla_npu",
+        aliases=("fla_npu_stable::npu_recurrent_gated_delta_rule",),
+        inputs=(
+            _in("query"), _in("key"), _in("value"), _in("beta"), _in("state", "kv_cache"),
+            _in("actual_seq_lengths", "seq_lens"), _in("ssm_state_indices", "index"),
+            _in("g", optional=True), _in("gk", optional=True),
+            _in("num_accepted_tokens", "seq_lens", optional=True),
+            _in("A_log", "weight", optional=True), _in("dt_bias", "weight", optional=True),
+        ),
+        outputs=(_out("out"),),
+        attrs=(
+            AbiAttrTemplate("scale", "float", required=True),
+            AbiAttrTemplate("use_qk_l2norm_in_kernel", "bool"),
+            AbiAttrTemplate("use_gate_in_kernel", "bool"),
+            AbiAttrTemplate("use_beta_sigmoid_in_kernel", "bool"),
+            AbiAttrTemplate("allow_neg_eigval", "bool"),
+        ),
+        notes=(
+            "flashserve/flash-linear-attention-npu@7b0b1b7, stable_recurrent_gated_delta_rule.cpp:81-100. "
+            "The state is mutable. The V2 host rejects a non-null gk."
         ),
     ),
     AbiSignatureTemplate(

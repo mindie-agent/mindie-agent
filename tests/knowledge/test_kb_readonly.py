@@ -18,17 +18,21 @@ import os
 import statistics
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 import yaml
+from mindie_agent.core.cli_kit import to_json_compatible
 from mindie_agent.core.outcome import Deadline, OutcomeState
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.knowledge.api import (
     INDEX_SCHEMA_VERSION,
     UNIT_SCHEMA_VERSION,
     ConditionalAvoidEntry,
+    GradedUnit,
     KbExplainRequest,
     KbQueryRequest,
     KbQueryResponse,
@@ -37,6 +41,7 @@ from mindie_agent.knowledge.api import (
 from mindie_agent.knowledge.budget import (
     KnowledgeBudgetError,
     assemble_query_response,
+    measure_response_tokens,
 )
 from mindie_agent.knowledge.conditions import (
     combine_applicability,
@@ -46,6 +51,7 @@ from mindie_agent.knowledge.index import (
     BoundedBodyCache,
     DependencyGraphError,
     FrozenKnowledgeSnapshot,
+    IndexIntegrityError,
     build_frozen_snapshot,
     collect_common_chain,
 )
@@ -67,6 +73,7 @@ from mindie_agent.knowledge.snapshot import (
     write_snapshot,
 )
 from mindie_agent.knowledge.tokenizer import (
+    build_vocab_bundle,
     default_vocab_bundle,
     load_vocab,
     tokenize_counts,
@@ -552,6 +559,50 @@ def test_tokenizer_external_vocab_subwords_and_cjk_en_bridge(tmp_path: Path) -> 
     en_q = tokenize_query_weights("aclgraph capture", vocab)
     assert "静态图" in en_q and en_q["静态图"] == pytest.approx(0.7)
     assert "图模式" in en_q
+
+
+@pytest.mark.tier0
+def test_tokenizer_mixed_aliases_match_declared_literals_without_double_counting() -> None:
+    vocab = build_vocab_bundle(
+        version="1", compounds={}, stopwords=[],
+        alias_groups=[["互联", "跨PCIe"], ["共享缓存", "L2共享"], ["硬件回读", "DMA回读V2"]],
+        directions={"启用压缩": ["开启ZIP"]},
+    )
+    for mixed, chinese in (("跨PCIe", "互联"), ("L2共享", "共享缓存"), ("DMA回读V2", "硬件回读")):
+        text = f"请检查{mixed.swapcase()}，确认完成。"
+        assert tokenize_counts(text, vocab)[mixed.lower()] == 1
+        assert tokenize_query_weights(text, vocab)[chinese] == pytest.approx(0.7)
+        assert tokenize_query_weights(chinese, vocab)[mixed.lower()] == pytest.approx(0.7)
+    counts = tokenize_counts("跨PCIe 跨pcie", vocab)
+    assert counts["跨pcie"] == counts["pcie"] == 2
+    query = tokenize_query_weights("跨pcie 互联 跨PCIE", vocab)
+    assert query["跨pcie"] == 1.0 and query["互联"] == pytest.approx(0.7)
+    assert tokenize_counts("开启ZIP", vocab)["开启zip"] == 1
+    assert "开启zip" in tokenize_query_weights("启用压缩", vocab)
+    assert "启用压缩" not in tokenize_query_weights("开启ZIP", vocab)
+    for text in ("跨 PCIe", "跨-PCIe", "跨PCIe3", "跨PCIe_debug", "fooL2共享", "DMA回读V20", "DMA回读V2.foo"):
+        weights = tokenize_query_weights(text, vocab)
+        assert {"互联", "共享缓存", "硬件回读"}.isdisjoint(weights)
+
+
+@pytest.mark.tier0
+def test_mixed_alias_search_uses_complete_terms_and_rejects_stale_vocabulary() -> None:
+    vocab = build_vocab_bundle(
+        version="1", compounds={}, stopwords=[], alias_groups=[["双端互联", "双Link"]]
+    )
+    units = [
+        parse_unit_text(_make_unit_md(uid, body=body), node_path="hardware")
+        for uid, body in (("unit-pair", "检查双LINK。"), ("unit-other", "Check Link status."))
+    ]
+    snapshot = build_frozen_snapshot(units, vocab=vocab, keep_inline_bodies=True)
+    engine = create_read_engine(snapshot=snapshot)
+    response = engine.kb_query(KbQueryRequest("双端互联", navigation_only=True))
+    assert [card.unit_id for card in response.cards] == ["unit-pair"]
+    raw = serialize_snapshot(snapshot)
+    restored = deserialize_snapshot(raw, vocab=vocab)
+    assert restored.inverted == snapshot.inverted
+    with pytest.raises(IndexIntegrityError, match="mindie kb index"):
+        deserialize_snapshot(raw, vocab=default_vocab_bundle())
 
 
 # ---------------------------------------------------------------------------
@@ -1246,6 +1297,99 @@ def test_ascend_topic_queries_rank_ahead_of_generic_agent_engineering() -> None:
     assert scoped.cards[0].unit_id == "unit-superpowers-claim-evidence-scope"
 
 
+@pytest.mark.tier0
+def test_numeric_parameters_do_not_filter_out_relevant_knowledge() -> None:
+    def unit(uid: str, title: str, body: str) -> GradedUnit:
+        return parse_unit_text(
+            _make_unit_md(uid, title=title, summary=title, body=body),
+            node_path="operators/attention",
+        )
+
+    snapshot = build_frozen_snapshot(
+        [
+            unit("unit-mask", "Causal attention masks", "Check the mask before starting attention."),
+            unit("unit-shapes", "Context 123456", "Benchmark length 234567 and tolerance 0.062500."),
+            unit("unit-fault", "Runtime error 507015", "Diagnose a failed kernel before retrying."),
+        ],
+        keep_inline_bodies=True,
+    )
+    engine = create_read_engine(snapshot=snapshot)
+
+    def ids(text: str) -> list[str]:
+        result = engine.kb_query(KbQueryRequest(query=text, navigation_only=True))
+        return [card.unit_id for card in result.cards]
+
+    for parameter in (
+        "--max-model-len 123456", "tokens=234567", "tolerance=0.062500",
+        "tokens=507015", "tolerance=0.507015", "CANN 123456",
+    ):
+        assert "unit-mask" in ids(f"Causal attention masks {parameter}")
+    for error in (
+        "ErrCode=507015", "error code: 507015", "错误码：507015", "错误码为507015",
+        "CANN 507015", "HCCL 507015", "算子报错 507015", "CANN error 507015",
+    ):
+        assert ids(f"attention masks {error} tokens=234567") == ["unit-fault"]
+    assert ids("507015") == ["unit-fault"]
+
+
+@pytest.mark.tier0
+def test_unqualified_number_does_not_promote_unrelated_body_mentions() -> None:
+    number = str(2**18)
+    scope = "operators/layout"
+
+    def unit(uid: str, title: str, body: str, path: str = scope) -> GradedUnit:
+        return parse_unit_text(
+            _make_unit_md(uid, title=title, summary="Read the local procedure.", body=body),
+            node_path=path,
+        )
+
+    def scores(in_title: bool, *, prefix: str | None = None) -> dict[str, float]:
+        # Keep document frequencies and lengths constant when moving the number.
+        heading, detail = (number, "record") if in_title else ("record", number)
+        snapshot = build_frozen_snapshot(
+            [
+                unit("unit-layout", "Window partitioning", "Check tile alignment."),
+                unit("unit-related", "Window partitioning", f"See trace {number}."),
+                unit("unit-trace", "Troubleshooting", f"Window trace {number}."),
+                unit("unit-other", "Transport queues", f"See trace {number}."),
+                unit("unit-runtime", f"Runtime fault {heading}", f"Inspect {detail}.", "runtime/errors"),
+            ],
+            keep_inline_bodies=True,
+        )
+        engine = create_read_engine(snapshot=snapshot, enable_session_dedup=False)
+        result = engine.kb_query(
+            KbQueryRequest(query=f"Window {number}", node_prefix=prefix, navigation_only=True)
+        )
+        return {card.unit_id: card.score for card in result.cards}
+
+    plain, named = scores(False), scores(True)
+    assert named["unit-other"] == plain["unit-other"]
+    assert named["unit-runtime"] > plain["unit-runtime"]
+    assert named["unit-related"] > plain["unit-related"]
+    assert named["unit-trace"] > plain["unit-trace"]
+    assert named["unit-layout"] > named["unit-other"]
+    assert scores(False, prefix=scope) == scores(True, prefix=scope)
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("active_mention", [False, True])
+def test_deprecated_header_does_not_turn_a_number_into_a_runtime_filter(active_mention: bool) -> None:
+    number = str(2**18)
+    topic = _make_unit_md("unit-layout", title="Window partitioning")
+    other = _make_unit_md("unit-transfer", title="Transfer queues", body=number if active_mention else "Queues.")
+    retired = _make_unit_md(
+        "unit-archived", title=f"Runtime fault {number}", status="deprecated", replaced_by=["unit-layout"]
+    )
+    snapshot = build_frozen_snapshot(
+        [parse_unit_text(text, node_path="operators/layout") for text in (topic, other, retired)],
+        keep_inline_bodies=True,
+    )
+    engine = create_read_engine(snapshot=snapshot)
+    result = engine.kb_query(KbQueryRequest(query=f"Window CANN {number}", navigation_only=True))
+    assert result.cards[0].unit_id == "unit-layout"
+    assert all(card.unit_id != "unit-archived" for card in result.cards)
+
+
 @pytest.fixture
 def large_snapshot() -> FrozenKnowledgeSnapshot:
     subtrees = (
@@ -1403,6 +1547,32 @@ def test_large_snapshot_round_trip_and_query_token_budget(large_snapshot: Frozen
     assert trimmed.budget_met
     assert trimmed.usage.estimated_tokens <= exact_budget - 1
     assert len(trimmed.cards) + len(trimmed.foundation_cards) < len(assembled.cards) + len(assembled.foundation_cards)
+
+
+@pytest.mark.tier1
+def test_query_budget_matches_wire_for_nested_conditions_and_mixed_cards(
+    large_snapshot: FrozenKnowledgeSnapshot,
+) -> None:
+    engine = KnowledgeEngine(SnapshotManager.from_snapshot(large_snapshot))
+    req = KbQueryRequest(query="aclgraph 静态图 capture stream", navigation_only=True)
+    response = engine.kb_query(req)
+    card = replace(
+        response.cards[0],
+        title='切换"流"\\检查\nΔ',
+        mismatched_conditions=MappingProxyType({
+            "device": MappingProxyType({"expected": ("卡一", "卡二"), "observed": None}),
+        }),
+    )
+    mixed = replace(response, cards=(card,), reference_cards=response.cards[1:3])
+    complete = _assemble_navigation_cards(mixed, 8_000)
+    assert complete.cards == (card,) and complete.reference_cards == mixed.reference_cards
+    for result in (
+        response, complete,
+        _assemble_navigation_cards(mixed, complete.usage.estimated_tokens - 1),
+        engine.kb_query(replace(req, navigation_only=False)),
+    ):
+        wire = json.dumps(to_json_compatible(result), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        assert result.usage.estimated_tokens == measure_response_tokens(result) == (len(wire) + 3) // 4
 
 
 @pytest.mark.skipif(

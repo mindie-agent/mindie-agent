@@ -13,24 +13,24 @@
 [Role] Bind explicit typed work and executable programs as one operator extension.
 [Invariants] Precision changes service demand on the same matrix resource.
   A plan owns physical work, including workspace traffic; semantic input shape
-  remains on OpSpec. Calibration and observations are not planner arguments.
+  remains on LogicalOpNode. Calibration and observations are not planner arguments.
 [Timeouts & Locks] Pure metadata operations; planners must stay bounded.
 [Side-Effect Policy] No imports of device runtimes, measurements or external I/O.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import InitVar, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from mindie_agent.sim.ir.leaf_program import ComputePrecision, ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_execution_contracts import NativeProgramExecution
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, datapath_for_devices
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.operators import Work as Work
 
 from .program.binding import RecipeContext
@@ -49,6 +49,56 @@ if TYPE_CHECKING:
 
     from .runtime.tile_solver import TilePipelineSpec
     from .streams import StreamOwners
+
+
+@runtime_checkable
+class _L2HierarchyHolder(Protocol):
+    @property
+    def l2_capacity_bytes(self) -> int: ...
+
+
+@runtime_checkable
+class _MemoryHierarchyHolder(Protocol):
+    @property
+    def memory_hierarchy(self) -> _L2HierarchyHolder: ...
+
+
+_COMPUTE_PRECISION_MAP: Mapping[str, ComputePrecision] = {
+    "bf16": "bf16", "bfloat16": "bf16", "fp16": "fp16", "float16": "fp16",
+    "fp32": "fp32", "float32": "fp32", "hf32": "hf32", "int8": "int8",
+    "int4": "int4", "fp8": "fp8_e4m3", "fp8_e4m3": "fp8_e4m3", "fp8_e5m2": "fp8_e5m2",
+    "hifloat8": "hifloat8", "mxfp8": "mxfp8", "mxfp4": "mxfp4", "fp4": "fp4_e2m1", "fp4_e2m1": "fp4_e2m1",
+}
+
+
+def _apply_work_logical(work: Work, node: LogicalOpNode) -> LogicalOpNode:
+    """Project typed ``Work`` onto ``LogicalOpNode.execution.lowering.resource_work``."""
+    res = dict(work.resources)
+    hbm, mte2, mte3 = res.pop("hbm", 0.0), res.pop("mte2", 0.0), res.pop("mte3", 0.0)
+    vector, link, mte1 = res.pop("vector", 0.0), res.pop("link", 0.0), res.pop("mte1", 0.0)
+    mte2_aic, mte2_aiv = res.pop("mte2_aic", 0.0), res.pop("mte2_aiv", 0.0)
+    fixpipe, l2, aicpu = res.pop("fixpipe", 0.0), res.pop("l2", 0.0), res.pop("aicpu", 0.0)
+    declared = node.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+    extended = tuple(replace(t, amount=res.pop(t.pipe)) for t in declared.extended if t.pipe in res)
+    if any(res.values()):
+        raise ModelingError(f"unsupported_operator_work_roles:{','.join(sorted(res))}")
+    aic_flops: list[tuple[ComputePrecision, float]] = []
+    for raw_dt, amount in sorted(work.matrix.items()):
+        if raw_dt and amount:
+            if (prec := _COMPUTE_PRECISION_MAP.get(raw_dt.strip().lower())) is None:
+                raise ModelingError(f"unsupported_matrix_precision:{raw_dt}")
+            aic_flops.append((prec, float(amount)))
+    terms = ResourceWorkTerms(
+        aic_flops=tuple(aic_flops), aiv_ops=vector, mte1_bytes=mte1,
+        mte2_aic_bytes=mte2_aic, mte2_aiv_bytes=mte2_aiv or mte2, mte3_bytes=mte3,
+        fixpipe_bytes=fixpipe, hbm_read_bytes=max(0.0, hbm - mte3), hbm_write_bytes=min(hbm, mte3),
+        l2_bytes=l2, hccl_bytes=link, aicpu_ms=aicpu, extended=extended,
+    )
+    execution = replace(
+        node.execution, memory=replace(node.execution.memory, mte1_bytes=EMPTY_SLOT),
+        lowering=replace(node.execution.lowering, resource_work=Slot.of(terms) if terms != ResourceWorkTerms() else EMPTY_SLOT),
+    )
+    return replace(node, execution=execution, quant=replace(node.quant, fixpipe_bytes=EMPTY_SLOT))
 
 
 @dataclass(frozen=True)
@@ -84,10 +134,8 @@ class Geometry:
             dp_buffers = dict(self.datapath.buffers)
             if "l2" in dp_buffers:
                 return RawDieL2Bytes(max(0, int(dp_buffers["l2"])))
-        if self.physical_mechanisms is not None:
-            with suppress(AttributeError):
-                capacity = self.physical_mechanisms.memory_hierarchy.l2_capacity_bytes
-                return RawDieL2Bytes(max(0, int(capacity)))
+        if isinstance(self.physical_mechanisms, _MemoryHierarchyHolder):
+            return RawDieL2Bytes(max(0, int(self.physical_mechanisms.memory_hierarchy.l2_capacity_bytes)))
         return RawDieL2Bytes(0)
 
     def usable_l2_bytes(self, die: int | None = None) -> UsableL2Bytes:
@@ -125,12 +173,6 @@ class Geometry:
         )
 
 
-class _LegacyPlannerOptions(TypedDict, total=False):
-    """Constructor compatibility for the optimizer's former audit flag."""
-
-    optimizer_prefetch: bool
-
-
 @runtime_checkable
 class _ProgramWork(Protocol):
     @property
@@ -154,7 +196,6 @@ def _recipe_program(program: Program | NativeProgram) -> Program:
 class OperatorPlan:
     work: Work
     program: Callable[[RecipeContext], Program]
-    metadata: InitVar[_LegacyPlannerOptions | None] = None
     #: A native peer program owns its own phase events and launch handles. The
     #: common Execution launches it through launch_native_cohort instead of
     #: wrapping it in a synthetic KernelProgram stage.
@@ -175,11 +216,7 @@ class OperatorPlan:
     def lower(self, context: RecipeContext) -> Program:
         if self.native:
             inner = self.program(replace(context, setup_ms=0, minimum_ms=0))
-            if TYPE_CHECKING:
-                assert isinstance(inner, _ProgramWork)
-            work: Iterable[tuple[str, Fraction]] | None = ()
-            with suppress(AttributeError):
-                work = inner.work
+            work = inner.work if isinstance(inner, _ProgramWork) else ()
             return _recipe_program(NativeProgram(inner, tuple(work or ())))
         return KernelProgram((
             Stage("setup", latency=context.setup_ms),
@@ -188,34 +225,39 @@ class OperatorPlan:
         ), minimum_ms=context.minimum_ms)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PlannedRecipe:
     """A scoped module supplies a planner; registry ownership stays with the caller."""
 
-    build: Callable[[OpSpec, Geometry], OperatorPlan]
-    kernels: Callable[[OpSpec], tuple[OpSpec, ...]] | None = None
+    build_logical: Callable[[LogicalOpNode, Geometry], OperatorPlan] | None = None
+    kernels_logical: Callable[[LogicalOpNode], tuple[LogicalOpNode, ...]] | None = None
     traffic_rewrite_capable: bool = False
 
-    @staticmethod
-    def declared_work(op: OpSpec) -> Work:
-        """Capture canonical typed work from ``op`` before ``prepare()`` mutates work fields."""
-        return Work.from_op(op)
+    @classmethod
+    def from_logical(
+        cls, build: Callable[[LogicalOpNode, Geometry], OperatorPlan], *,
+        kernels: Callable[[LogicalOpNode], tuple[LogicalOpNode, ...]] | None = None,
+        traffic_rewrite_capable: bool = False,
+    ) -> PlannedRecipe:
+        return cls(
+            build_logical=build,
+            kernels_logical=kernels,
+            traffic_rewrite_capable=traffic_rewrite_capable,
+        )
 
     def lower(self, context: RecipeContext) -> Program:
         raise ModelingError("planned_recipe_requires_preparation")
 
-    def prepare(self, op: OpSpec, geometry: Geometry) -> tuple[OpSpec, OperatorPlan]:
-        plan = self.build(op, geometry)
-        prepared = plan.work.apply(op)
+    def prepare_logical(self, node: LogicalOpNode, geometry: Geometry) -> tuple[LogicalOpNode, OperatorPlan]:
+        if self.build_logical is None:
+            raise ModelingError("planned_recipe_builder_missing")
+        plan = self.build_logical(node, geometry)
+        prepared = _apply_work_logical(plan.work, node)
         if plan.program_execution.present:
-            execution = prepared.execution
-            prepared = prepared.with_execution(replace(
-                execution, lowering=replace(execution.lowering, program_execution=plan.program_execution),
+            prepared = replace(prepared, execution=replace(
+                prepared.execution, lowering=replace(prepared.execution.lowering, program_execution=plan.program_execution),
             ))
         return prepared, plan
 
-    def prepare_with_declared_work(self, op: OpSpec, geometry: Geometry) -> tuple[Work, OpSpec, OperatorPlan]:
-        """Capture canonical pre-``prepare()`` typed work alongside ``(prepared, plan)``."""
-        floor = Work.from_op(op)
-        prepared, plan = self.prepare(op, geometry)
-        return floor, prepared, plan
+    def prepare(self, op: LogicalOpNode, geometry: Geometry) -> tuple[LogicalOpNode, OperatorPlan]:
+        return self.prepare_logical(op, geometry)

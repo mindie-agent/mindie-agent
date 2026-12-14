@@ -50,7 +50,6 @@ from mindie_agent.sim.schema.common import (
     UnmodeledCapabilityError,
 )
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
     PlainJsonValue,
@@ -269,7 +268,7 @@ def _resolve_sweep_scenario_inputs(
     """Enforce Domain-1 fail-fast on sweep SLA/context/output_budget inputs."""
     resolved_output = output_budget
     if resolved_output is None:
-        declared = declared_field(parsed.runtime.metadata, "scenario_declared").value_or(True) is not False
+        declared = parsed.runtime.stack_context.scenario_declared.value_or(True) is not False
         reqs = tuple(parsed.workload.requests or ())
         if declared and reqs and reqs[0].request_id != "__structure_probe__":
             resolved_output = int(reqs[0].output_tokens)
@@ -300,13 +299,20 @@ def _resolve_sweep_scenario_inputs(
     return float(resolved_sla), int(context), int(resolved_output)
 
 
+def _hardware_derivation_base(machine: Hardware) -> str:
+    return next((val for key, val in reversed(machine.assumptions) if key == "derivation.base"), "")
+
+
 def _derivation_row(machine: Hardware) -> SweepRow:
     die = machine.dies[0] if machine.dies else None
-    vector_units = declared_field(die.resource_units, "vector") if die is not None else None
+    vector_units = (
+        next((count for name, count in reversed(die.resource_units) if name == "vector"), None)
+        if die is not None else None
+    )
     return {
         "sku": machine.sku,
         "aic_count": die.compute_units if die is not None else None,
-        "aiv_count": vector_units.value if vector_units is not None and vector_units.present else None,
+        "aiv_count": vector_units,
         "memory_bytes": die.memory_bytes if die is not None else None,
         "assumptions": dict(machine.assumptions),
     }
@@ -637,7 +643,7 @@ def _parallel_batch_eval(
             "two_stage": bool(two_stage),
             "parallel_signature": str(fixed_parallel or {}),
         }
-        if declared_field(parsed.machine.assumptions, "derivation.base").value_or(""):
+        if _hardware_derivation_base(parsed.machine):
             sweep_info["derived_row_fields"] = {
                 "derived_sku": parsed.machine.sku, "derivation": _derivation_row(parsed.machine),
             }
@@ -751,7 +757,7 @@ def _sweep_candidate_description(
         "two_stage": bool(two_stage),
         "parallel_signature": str(fixed_parallel or {}),
     }
-    if declared_field(parsed.machine.assumptions, "derivation.base").value_or(""):
+    if _hardware_derivation_base(parsed.machine):
         sweep_info["derived_row_fields"] = {
             "derived_sku": parsed.machine.sku, "derivation": _derivation_row(parsed.machine),
         }

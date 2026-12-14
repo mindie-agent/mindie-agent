@@ -21,6 +21,7 @@ from typing import Literal
 from mindie_agent.contracts.stage_e_admission import FiveTupleKey, ProvenanceTier
 
 from .bindings import (
+    CanonicalBytesEncoder,
     CanonicalValueEncoder,
     DTypeCode,
     ModelingError,
@@ -136,10 +137,18 @@ class SemanticWorkItem:
             "pp_stage": encode(self.pp_stage),
         }
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.work_id), wire(self.kind), wire(self.dtype), wire(self.logical_ops),
+            wire(self.admitted_engines), wire(self.admissible_schedulers), wire(self.inline_epilogue_absorbable),
+            wire(self.die), wire(self.replica), wire(self.pp_stage),
+        )
+
 
 def _require_nonnegative_ints(values: tuple[int, ...], reason: str) -> None:
-    if any(type(value) is not int or value < 0 for value in values):
-        raise ModelingError(reason)
+    for value in values:
+        if type(value) is not int or value < 0:
+            raise ModelingError(reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +166,9 @@ class SubgraphOwnerKey:
             "pp_stage": encode(self.pp_stage),
             "die": encode(self.die),
         }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.replica), wire(self.pp_stage), wire(self.die))
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +203,13 @@ class SubgraphScaleDemand:
             "pack_multiple": encode(self.pack_multiple),
         }
 
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.role), wire(self.format_id), wire(self.binding), wire(self.address_runs),
+            wire(self.scale_domain), wire(self.required_logical_scale_bytes), wire(self.required_physical_scale_bytes),
+            wire(self.group_size), wire(self.pack_multiple),
+        )
+
 
 def active_group_scale_runs(rows: tuple[int, ...], scale_bytes: int) -> tuple[RegionAddressRun, ...]:
     active = tuple(index for index, count in enumerate(rows) if count > 0)
@@ -213,6 +232,9 @@ class PrecisionTransition:
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {"src_dtype": encode(self.src_dtype), "dst_dtype": encode(self.dst_dtype)}
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.src_dtype), wire(self.dst_dtype))
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +306,15 @@ class SubgraphDemandEntry:
             "bound_output_port": encode(self.bound_output_port),
             "payload_prefix_view": encode(self.payload_prefix_view),
         }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.replica), wire(self.pp_stage), wire(self.die), wire(self.source_id), wire(self.semantic_role),
+            wire(self.required_aic_flops), wire(self.required_aiv_ops), wire(self.required_payload_bytes),
+            wire(self.required_scale_bytes), wire(self.scale_demands), wire(self.address_runs),
+            wire(self.precision_transitions), wire(self.semantic_work), wire(self.payload_dtype),
+            wire(self.payload_shape), wire(self.bound_output_port), wire(self.payload_prefix_view),
+        )
 
 
 _CONSTRUCTING_DEMAND: ContextVar[

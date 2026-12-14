@@ -161,6 +161,14 @@ EXPERT_OFFLOAD_DSPARK_ARCHITECTURES: tuple[str, ...] = ("DSparkDraftModel",)
 EXPERT_OFFLOAD_GLM_TARGET_TYPES: frozenset[str] = frozenset({"glm5_next_text"})
 EXPERT_OFFLOAD_GLM_DRAFT_TYPES: frozenset[str] = frozenset({"glm5_next_mtp"})
 EXPERT_OFFLOAD_GLM_DRAFT_ARCHITECTURES: tuple[str, ...] = ("Glm5NextMTPModel",)
+# vLLM v0.34.0rc1 qwen3_5.py:249 and qwen3_next.py construct their
+# input VocabParallelEmbedding without a module prefix. Both causal LM
+# and conditional wrappers delegate to that same constructor.
+RC1_UNPREFIXED_EMBEDDING_ARCHITECTURES: frozenset[str] = frozenset({
+    "Qwen3NextForCausalLM",
+    "Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM",
+    "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration",
+})
 QKV_IPROJ_TP_MODEL_TYPES: frozenset[str] = frozenset({"glm5_next", "glm5_next_text"})
 
 
@@ -178,6 +186,7 @@ __all__ = [
     "QWEN4_EXP_ARCHITECTURES",
     "QWEN4_EXP_MODEL_NAMES",
     "QWEN4_EXP_MODEL_TYPES",
+    "RC1_UNPREFIXED_EMBEDDING_ARCHITECTURES",
     "UNIVERSAL_CHECKPOINT_PREFIX_REWRITES",
     "UNIVERSAL_CHECKPOINT_SUBSTR_REWRITES",
     "expand_checkpoint_tensor_paths",

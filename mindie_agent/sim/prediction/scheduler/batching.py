@@ -21,10 +21,10 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum, auto
-from operator import itemgetter
 from typing import Protocol, runtime_checkable
 
-from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.ir.feature_plan import SpeculativeDraftMode
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
@@ -890,10 +890,45 @@ class Scheduler:
         modes = {draft.mode for draft in self.drafts.values() if draft.mode}
         if not modes:
             return self.case.runtime
-        draft_settings: tuple[tuple[str, JsonValue], ...] = (
-            ("draft_mode", min(modes)),
-            ("draft_proposal_tokens", str(max(d.proposal for d in self.drafts.values()))),
+        selected_mode = min(modes)
+        proposal = max(d.proposal for d in self.drafts.values())
+        base_rt = self.case.runtime
+        typed_spec = replace(
+            base_rt.speculative_input,
+            draft_mode=_as_speculative_draft_mode(selected_mode),
+            draft_proposal_tokens=proposal,
+            draft_proposal_tokens_declared=True,
         )
-        overridden = {name for name, _ in draft_settings}
-        retained = tuple((name, value) for name, value in self.case.runtime.metadata if name not in overridden)
-        return replace(self.case.runtime, metadata=tuple(sorted((*retained, *draft_settings), key=itemgetter(0))))
+        return replace(base_rt, speculative_input=typed_spec)
+
+
+def _as_speculative_draft_mode(mode: str) -> SpeculativeDraftMode:
+    match mode.strip().lower():
+        case "none":
+            return "none"
+        case "mtp":
+            return "mtp"
+        case "eagle":
+            return "eagle"
+        case "eagle3":
+            return "eagle3"
+        case "dflash":
+            return "dflash"
+        case "dflash2":
+            return "dflash2"
+        case "dspark":
+            return "dspark"
+        case "ngram":
+            return "ngram"
+        case "ngram_gpu":
+            return "ngram_gpu"
+        case "draft_model":
+            return "draft_model"
+        case "verify":
+            return "verify"
+        case "draft_verify":
+            return "draft_verify"
+        case "custom":
+            return "custom"
+        case _:
+            return ""

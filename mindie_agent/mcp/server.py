@@ -110,6 +110,7 @@ from mindie_agent.mcp.host_detect import (
     resolve_host_session,
     surface_includes_workflow,
 )
+from mindie_agent.mcp.knowledge_delivery import guide_oversize_knowledge
 from mindie_agent.mcp.router import MCPRouter, expose_admin_enabled
 from mindie_agent.mcp.schemas import (
     FORBIDDEN_HOST_CONTROLS,
@@ -1032,6 +1033,8 @@ def _bound_mcp_result(
                 if bounded.full_output_path is not None else "Use a narrower request for more detail."
             ),
         )
+        if payload is not None:
+            guide_oversize_knowledge(payload, summary)
         if bounded.spill is not None:
             summary["spill"] = to_json_compatible(bounded.spill)
             summary["spill"].update(preview_fields=fields, threshold_bytes=max_bytes)

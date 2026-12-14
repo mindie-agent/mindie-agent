@@ -121,12 +121,13 @@ class TensorGeometry:
     data_version: Slot[int | str] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
-        return {
-            "data_version": encode(self.data_version), "port": encode(self.port),
-            "dtype": encode(self.dtype), "shape": encode(self.shape), "layout": encode(self.layout),
-            "storage_bytes": encode(self.storage_bytes), "producer": encode(self.producer),
-            "producer_port": encode(self.producer_port),
-        }
+        return {"data_version": encode(self.data_version), "port": encode(self.port), "dtype": encode(self.dtype),
+                "shape": encode(self.shape), "layout": encode(self.layout), "storage_bytes": encode(self.storage_bytes),
+                "producer": encode(self.producer), "producer_port": encode(self.producer_port)}
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (wire(self.data_version), wire(self.port), wire(self.dtype), wire(self.shape),
+                wire(self.layout), wire(self.storage_bytes), wire(self.producer), wire(self.producer_port))
 
 @dataclass(frozen=True, slots=True)
 class DeclarationSource:
@@ -245,6 +246,9 @@ class LogicalOpAttributes:
     abi_role: Slot[op_enums.AbiRole] = EMPTY_SLOT
     activation_kind: Slot[op_enums.ActivationKind] = EMPTY_SLOT
     cache_kind: Slot[op_enums.CacheKind] = EMPTY_SLOT
+    cache_store_kind: Slot[op_enums.CacheStoreKind] = EMPTY_SLOT
+    barrier_role: Slot[op_enums.BarrierRole] = EMPTY_SLOT
+    state_obligation_planes: tuple[op_enums.StateObligationPlane, ...] = ()
     channel_quantization_sha256: Slot[str] = EMPTY_SLOT
     comm_quant_mode: Slot[int] = EMPTY_SLOT
     draft_quant_mode: Slot[op_enums.LinearQuantMethod] = EMPTY_SLOT
@@ -262,7 +266,6 @@ class LogicalOpAttributes:
     program_kind: Slot[op_enums.ProgramKind] = EMPTY_SLOT
     reduction_kind: Slot[op_enums.ReductionKind] = EMPTY_SLOT
     shape_basis: Slot[op_enums.ShapeBasis] = EMPTY_SLOT
-    source_recipe: Slot[str] = EMPTY_SLOT
     norm_caller_weight_offset: Slot[float] = EMPTY_SLOT
     norm_weight_offset: Slot[float] = EMPTY_SLOT
     comm_dtype: Slot[DTypeCode] = EMPTY_SLOT
@@ -330,11 +333,10 @@ class LogicalOpAttributes:
             "view": encode(self.view), "transpose_a": encode(self.transpose_a),
             "transpose_b": encode(self.transpose_b), "expert_bank": encode(self.expert_bank),
             "abi_role": encode(self.abi_role), "activation_kind": encode(self.activation_kind),
-            "cache_kind": encode(self.cache_kind),
-            "channel_quantization_sha256": encode(self.channel_quantization_sha256),
-            "comm_quant_mode": encode(self.comm_quant_mode),
-            "draft_quant_mode": encode(self.draft_quant_mode),
-            "dispatch_quant_mode": encode(self.dispatch_quant_mode),
+            "cache_kind": encode(self.cache_kind), "cache_store_kind": encode(self.cache_store_kind),
+            "barrier_role": encode(self.barrier_role), "state_obligation_planes": encode(self.state_obligation_planes),
+            "channel_quantization_sha256": encode(self.channel_quantization_sha256), "comm_quant_mode": encode(self.comm_quant_mode),
+            "draft_quant_mode": encode(self.draft_quant_mode), "dispatch_quant_mode": encode(self.dispatch_quant_mode),
             "fa_quant_mode": encode(self.fa_quant_mode), "group": encode(self.group),
             "input_layout": encode(self.input_layout), "layout_source": encode(self.layout_source),
             "linear_role": encode(self.linear_role),
@@ -343,7 +345,7 @@ class LogicalOpAttributes:
             "norm_gamma_runtime_format": encode(self.norm_gamma_runtime_format),
             "parameter": encode(self.parameter), "producer_basis": encode(self.producer_basis),
             "program_kind": encode(self.program_kind), "reduction_kind": encode(self.reduction_kind),
-            "shape_basis": encode(self.shape_basis), "source_recipe": encode(self.source_recipe),
+            "shape_basis": encode(self.shape_basis),
             "norm_caller_weight_offset": encode(self.norm_caller_weight_offset),
             "norm_weight_offset": encode(self.norm_weight_offset), "comm_dtype": encode(self.comm_dtype),
             "norm_weight_dtype": encode(self.norm_weight_dtype),
@@ -353,8 +355,7 @@ class LogicalOpAttributes:
             "declared_contract": encode(self.declared_contract),
             "matrix_geometry": encode(self.matrix_geometry), "source_views": encode(self.source_views),
             "input_names": encode(self.input_names), "commit_versions": encode(self.commit_versions),
-            "root_storage_shape": encode(self.root_storage_shape),
-            "vocab_size": encode(self.vocab_size),
+            "root_storage_shape": encode(self.root_storage_shape), "vocab_size": encode(self.vocab_size),
             "attention_local_pairs": encode(self.attention_local_pairs),
         }
 
@@ -372,16 +373,16 @@ class LogicalOpAttributes:
             wire(self.external), wire(self.has_active_mask), wire(self.has_atten_mask), wire(self.has_bias), wire(self.has_kpool_indexer),
             wire(self.hbm_materialized), wire(self.is_act_and_mul), wire(self.not_a_payload_value), wire(self.out_int32),
             wire(self.producer_unresolved), wire(self.sfa_dcp_active), wire(self.state), wire(self.view), wire(self.transpose_a),
-            wire(self.transpose_b), wire(self.expert_bank), wire(self.abi_role), wire(self.activation_kind), wire(self.cache_kind),
+            wire(self.transpose_b), wire(self.expert_bank), wire(self.abi_role), wire(self.activation_kind),
+            wire(self.cache_kind), wire(self.cache_store_kind), wire(self.barrier_role), wire(self.state_obligation_planes),
             wire(self.channel_quantization_sha256), wire(self.comm_quant_mode), wire(self.draft_quant_mode), wire(self.dispatch_quant_mode),
             wire(self.fa_quant_mode), wire(self.group), wire(self.input_layout), wire(self.layout_source), wire(self.linear_role),
             wire(self.materialization_reason), wire(self.native_kind), wire(self.norm_gamma_runtime_format), wire(self.parameter),
-            wire(self.producer_basis), wire(self.program_kind), wire(self.reduction_kind), wire(self.shape_basis), wire(self.source_recipe),
+            wire(self.producer_basis), wire(self.program_kind), wire(self.reduction_kind), wire(self.shape_basis),
             wire(self.norm_caller_weight_offset), wire(self.norm_weight_offset), wire(self.comm_dtype), wire(self.norm_weight_dtype),
             wire(self.prefill_kv_handoff_dtype), wire(self.weight_dtype), wire(self.speculative_role), wire(self.kv_pointwise_kind),
             wire(self.source), wire(self.declared_contract), wire(self.matrix_geometry), wire(self.source_views), wire(self.input_names),
-            wire(self.commit_versions), wire(self.root_storage_shape), wire(self.vocab_size),
-            wire(self.attention_local_pairs),
+            wire(self.commit_versions), wire(self.root_storage_shape), wire(self.vocab_size), wire(self.attention_local_pairs),
         )
 
 

@@ -5,13 +5,17 @@ description: On-demand resumable Ascend NPU workflows (profile-capture, calibrat
 
 # MindIE-Agent Resumable Workflows (On-Demand Skill)
 
+Each agent binds `MINDIE_TASK_TARGET` on the coordinator to its task server or host/container. Invoke the installed CLI on the coordinator for stages with remote placement, including Profiler analysis. Verify the actual host. Keep companion CPU work, Sim, modeling and retries there. For stages without placement support run the command inside the task server's checkout. Unbound `auto` can choose local execution. Never retry heavy work on the workstation.
+
+In a team, designate one operator to start or resume a workflow. Let the workflow acquire its own lease when supported. Avoid an outer lease for the same devices. Independent reviewers use existing artifacts and read-only status or inspect commands. Request any new run from the coordinator.
+
 > Resident prompt cost: **0 tokens** (load this skill only when running or resuming multi-stage Ascend NPU capture, calibration, deployment sizing, or ceiling analysis workflows). All campaign state lives under `$MINDIE_DATA_HOME/campaigns/<campaign_id>/` (override via `--state-dir`); installed package `_data/` is strictly immutable.
 
 ## 1. Four Resumable Workflows (CLI-First: `mindie[-agent] workflow ... --json`)
 
 1. **Profiling Capture (`profile-capture`)**
    - Offline `msprof`, `framework_torch_npu`, CANN 9.x `cann9_mspti_fast` / `cann9_aclprof_deep`, and `online_http` (`/start_profile`..`/stop_profile`) sweeps with monotone OOM-dominance pruning, campaign/attempt-isolated trace directories, and Zero-Raw-Pull post-capture anomaly analysis.
-   - For a one-shot capture, use `mindie profiler capture`.
+   - For a single decode wave, see `mindie-optimize` for the streaming trigger. An `online_http` sweep assumes the caller maintains traffic. On supported vLLM workers, use `capture.online_http.delay_iterations` and `max_iterations` for a bounded start. Check the resulting DB with `mindie profiler inventory --phases --root "$trace"` on its host.
    - Mode-specific inputs (`--command` for `msprof`/`framework_torch_npu`, `--endpoint` for `online_http`) are validated upfront, including under `--dry-run`.
    - Example:
      `mindie workflow profile-capture --mode msprof --target <alias> --command "<cmd>" --shapes "1x1024,4x2048" --max-failures 3 --json`

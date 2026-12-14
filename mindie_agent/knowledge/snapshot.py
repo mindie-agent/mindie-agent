@@ -1419,10 +1419,12 @@ def deserialize_snapshot(
         or doc_freq != {term: len(postings) for term, postings in snapshot.inverted.items()}
     ):
         raise IndexIntegrityError("Snapshot 'doc_freq' does not match the postings used to compute IDF")
+    if payload.get("vocab_digest") != snapshot.vocab_digest:
+        raise IndexIntegrityError(
+            "Snapshot vocabulary digest does not match the loaded vocabulary. Rebuild with `mindie kb index`."
+        )
     if payload.get("snapshot_digest") != snapshot.snapshot_digest:
         raise IndexIntegrityError("Snapshot SHA-256 digest does not match the reconstructed index")
-    if payload.get("vocab_digest") != snapshot.vocab_digest:
-        raise IndexIntegrityError("Snapshot vocabulary digest does not match the loaded vocabulary")
     return snapshot
 
 

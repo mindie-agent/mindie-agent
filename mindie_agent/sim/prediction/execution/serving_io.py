@@ -38,11 +38,11 @@ from mindie_agent.sim.schema.json_wire import (
 from mindie_agent.sim.schema.subgraphs import EventPortSpec, PortSet
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
     from mindie_agent.sim.prediction.runtime.engine import Engine
     from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.hardware import Device
     from mindie_agent.sim.schema.model import RequestSpec
-    from mindie_agent.sim.schema.operators import IterationWork
 
 
 class _TransferOptions(TypedDict, total=False):
@@ -331,7 +331,7 @@ class ServingIO:
 
     def input(
         self, execution: _ServingExecution, prefix: str, replica: int,
-        schedule: Event, work: IterationWork,
+        schedule: Event, work: LogicalIterationWork,
     ) -> tuple[Event, Event]:
         if not self.enabled or not work.plan.requests:
             return schedule, schedule
@@ -358,7 +358,8 @@ class ServingIO:
         return prepared, copied
 
     def output(
-        self, execution: _ServingExecution, prefix: str, replica: int, work: IterationWork,
+        self, execution: _ServingExecution, prefix: str, replica: int,
+        work: LogicalIterationWork,
         commits: Mapping[str, Event], body_complete: Event, emitted: Mapping[str, int],
     ) -> tuple[dict[str, Event], dict[str, Event], Event]:
         if not self.enabled:

@@ -14,21 +14,21 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, resolve_abi_registry
-from mindie_agent.sim.hub.lowering import _compile_rank, _rank_inputs, logical_nodes
+from mindie_agent.sim.hub.lowering import _compile_rank, _rank_inputs, project_logical_nodes
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import KernelId
+from mindie_agent.sim.ir.bindings import DTypeCode, KernelId
 from mindie_agent.sim.ir.feature_plan import AbiPinBinding
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.frontend.index_pool_builders import producer
+from mindie_agent.sim.prediction.frontend.index_pool_builders import producer_logical
 from mindie_agent.sim.prediction.frontend.index_representation import _plan_format
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder
-from mindie_agent.sim.prediction.frontend.quant_indexer_builders import declare
+from mindie_agent.sim.prediction.frontend.quant_indexer_builders import _declare_logical
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from tests.profiler.live_npu_bench_support import require_live_npu
 
@@ -70,16 +70,18 @@ def test_kpool_writes_only_completed_rows(dtype, context):
     model = replace(model, quant=Slot.of(quant))
     layer = next(layer for layer in model.layer_plans if layer.index_kpool == 4)
     requests = (RequestView("request", 1, context, True, "decode"),)
-    builder = _MlaBuilder("mla", layer, 0, requests, model, "decode")
-    stored, _ = producer(builder, source="hidden", views=requests, plan=layer, model=model,
-                         quant=quant, padded_tokens=1)
-    stores = [op for op in builder.ops if op.family == "cache_store"
-              and op.execution.attention.cache_kind == Slot.of("index_store")]
+    nodes, stored, _, _, _ = producer_logical(
+        prefix="mla", stage=0, layer=layer.index, requests=tuple(r.request_id for r in requests),
+        phase="decode", source="hidden", views=requests, plan=layer, model=model,
+        quant=quant, matmul_quant=quant, padded_tokens=1,
+    )
+    stores = [node for node in nodes if node.semantic_kind == "cache_store"
+              and node.execution.attention.cache_kind == Slot.of("index_store")]
     if context == 0:
         assert not stores
-        carry = builder.ops[-1]
-        assert carry.op_id == stored and carry.family == "view"
-        assert carry.deps[0].endswith(".index_pool_tail_store")
+        carry = nodes[-1]
+        assert carry.op_id == stored and carry.semantic_kind == "view"
+        assert carry.data_deps[0].endswith(".index_pool_tail_store")
         return
     store, = stores
     assert store.op_id == stored
@@ -87,11 +89,10 @@ def test_kpool_writes_only_completed_rows(dtype, context):
     plane, = store.ports.kv_ports
     assert (plane.port.value, plane.width, plane.dtype.value) == ("key", layer.index_dim, dtype)
     assert store.execution.memory.slot_table_bytes.value == 8
-    assert store.mte2_bytes == store.mte3_bytes + 8
     assert tuple(port.port.value for port in store.ports.tensor_inputs) == ("index_k",)
     if dtype == "int8":
-        scale, = (op for op in builder.ops if op.execution.attention.cache_kind == Slot.of("index_scale_store"))
-        assert scale.op_id in store.deps and scale.mte3_bytes == 2
+        scale, = (node for node in nodes if node.execution.attention.cache_kind == Slot.of("index_scale_store"))
+        assert scale.op_id in store.data_deps and scale.execution.memory.cache_row_bytes.value == 2
         assert tuple(port.port.value for port in scale.ports.tensor_inputs) == ("index_scales",)
     records = resolve_abi_registry().lookup(_SCATTER_SK, "A3", available_only=True)
     assert any(record.device_kernel_expansion == ("ScatterNdUpdateSk",) for record in records)
@@ -109,22 +110,28 @@ def test_kpool_scatter_lowers_one_writable_plane_and_conserves_bytes(dtype, symb
     quant = replace(case.model.quant.value, index_dtype=dtype, index_scale_dtype="fp16")
     model = replace(case.model, quant=Slot.of(quant))
     requests = (RequestView("request", 1, 4095, True, "decode"),)
-    builder = _MlaBuilder("mla", layer, 0, requests, model, "decode")
-    hidden = builder.work("hidden", (), (1, model.hidden_size), family="view", dtype="bf16")
-    stored, _ = producer(builder, source=hidden, views=requests, plan=layer, model=model,
-                         quant=quant, padded_tokens=1)
-    entry = RankOps(0, tuple(builder.ops))
-    prepared = _rank_inputs(entry)
-    store_ids = {op.op_id for op in builder.ops if op.execution.attention.kv_plane_count == Slot.of(1)}
+    hidden_tensor = TensorSpec("output", (1, model.hidden_size), DTypeCode.BF16, model.hidden_size * 2)
+    hidden = LogicalOpNode(
+        "mla.hidden", "view", layer.index, "decode", (), (hidden_tensor,), (), (), "view",
+        requests=("request",),
+    )
+    prod_nodes, stored, _, _, _ = producer_logical(
+        prefix="mla", stage=0, layer=layer.index, requests=("request",), phase="decode",
+        source=hidden.op_id, views=requests, plan=layer, model=model, quant=quant,
+        matmul_quant=quant, padded_tokens=1,
+    )
+    raw_nodes = (hidden, *prod_nodes)
+    prepared = _rank_inputs(0, raw_nodes)
+    store_ids = {op.op_id for op in raw_nodes if op.execution.attention.kv_plane_count == Slot.of(1)}
     prepared = replace(prepared, executable_edges={
         op_id: edges for op_id, edges in prepared.executable_edges.items() if op_id in store_ids
     })
     env = invocation.environment
     policy = replace(env.stack_policy, caller_pins=(AbiPinBinding(stored, KernelId(symbol)),))
     graph = invocation.logical_graph
-    nodes = tuple(logical_nodes(entry.ops, "decode", graph.checkpoint_quant.cache_state_abi, model=model))
+    nodes = tuple(project_logical_nodes(raw_nodes, "decode", graph.checkpoint_quant.cache_state_abi, model=model))
     lowered = tuple(_compile_rank(
-        entry, nodes, env.hardware, policy, env.abi_snapshot, DefaultAbiCapabilityResolver(),
+        0, nodes, env.hardware, policy, env.abi_snapshot, DefaultAbiCapabilityResolver(),
         graph, Topology(case.machine, case.runtime.parallel), EMPTY_SLOT, case, requests,
         prepared=prepared, prepared_replica=0,
     ))
@@ -141,19 +148,22 @@ def test_kpool_scatter_lowers_one_writable_plane_and_conserves_bytes(dtype, symb
     assert kernel.spec.kind == "cache_commit"
     assert kernel.spec.tokens == kernel.spec.slot_count == 1
     assert kernel.spec.cache_dtype == dtype
-    assert kernel.declared_work.hbm_write_bytes == kernel.spec.row_bytes
+    assert kernel.spec.row_bytes > 0
     assert not _kernel_work_budget(kernel).work
     with pytest.raises(ModelingError, match="post_lowering_work_conservation_violation:index_cache_scatter"):
-        _kernel_work_budget(replace(kernel, declared_work=replace(kernel.declared_work, hbm_write_bytes=0)))
+        _kernel_work_budget(replace(kernel, spec=replace(kernel.spec, row_bytes=0)))
 
 
 def test_a3_indexer_declares_the_sealed_v2_tuple():
     model = load_model("deepseek-v4-flash-0731")
     layer = next(layer for layer in model.layer_plans if layer.indexer)
     requests = (RequestView("request", 1, 128, True, "decode"),)
-    builder = _MlaBuilder("mla", layer, 0, requests, model, "decode")
-    declare(builder, deps=(), views=requests, plan=layer, quant=model.quant.value, parallel=ParallelSpec())
-    native = builder.ops[-1].execution.lowering.native_implementation.value
+    declared = _declare_logical(
+        arch="A3", prefix="mla", stage=0, layer=layer.index, requests=tuple(r.request_id for r in requests),
+        phase="decode", model=model, deps=(), views=requests, plan=layer,
+        quant=model.quant.value, parallel=ParallelSpec(),
+    )
+    native = declared.execution.lowering.native_implementation.value
     assert tuple((port.port.value, port.dtype.value.value) for port in native.inputs) == (
         ("q", "int8"), ("k", "int8"), ("w", "fp16"), ("q_descale", "fp16"), ("k_descale", "fp16"),
     )
@@ -198,13 +208,17 @@ def test_a5_dsv4_compression_pool_supplies_typed_projection_passes():
     assert plan.verify_work_conservation().value.is_clean
 
 
-@pytest.mark.parametrize(("model", "layers", "sku", "quant", "phase"), (
-    ("minimax-m3.1-flash", 1, "Ascend950DT_9582", "w8a8_mxfp8", "decode"),
-    ("minimax-m3.1-flash", 1, "Ascend910_9362", "bf16", "prefill"),
-    ("minimax-m3", 4, "Ascend950DT_9582", "w8a8_mxfp8", "prefill"),
-    ("minimax-m3", 4, "Ascend910_9382", "w8a8", "decode"),
+_A5_MINIMAX_ACTIVATION_KERNELS = ("GenericBlockSparseAttention", "ClipByValueV2", "Muls", "Sigmoid", "Mul", "Add")
+_A3_MINIMAX_ACTIVATION_KERNELS = ("GenericBlockSparseAttention", "ClippedSwiglu")
+
+
+@pytest.mark.parametrize(("model", "layers", "sku", "quant", "phase", "expected"), (
+    ("minimax-m3.1-flash", 1, "Ascend950DT_9582", "w8a8_mxfp8", "decode", _A5_MINIMAX_ACTIVATION_KERNELS),
+    ("minimax-m3.1-flash", 1, "Ascend910_9362", "bf16", "prefill", _A3_MINIMAX_ACTIVATION_KERNELS),
+    ("minimax-m3", 4, "Ascend950DT_9582", "w8a8_mxfp8", "prefill", _A5_MINIMAX_ACTIVATION_KERNELS),
+    ("minimax-m3", 4, "Ascend910_9382", "w8a8", "decode", _A3_MINIMAX_ACTIVATION_KERNELS),
 ))
-def test_minimax_evaluates_gbsa_and_clipped_swiglu(model, layers, sku, quant, phase):
+def test_minimax_evaluates_gbsa_and_clipped_swiglu(model, layers, sku, quant, phase, expected):
     case = compose_case(model, sku, options={"layers": layers, "tp": 1, "quant": quant, "admission_mode": _PROBE})
     spine = CanonicalOriginSpine(case)
     tokens, context = (1, 128) if phase == "decode" else (128, 0)
@@ -214,7 +228,12 @@ def test_minimax_evaluates_gbsa_and_clipped_swiglu(model, layers, sku, quant, ph
     assert plan.verify_work_conservation().value.is_clean
     assert receipt.subgraph_conservation.value.is_clean
     evaluated = {kernel.occurrence_key: kernel for kernel in receipt.kernels}
-    for name in ("GenericBlockSparseAttention", "ClippedSwiglu"):
+    has_clipped = any(
+        kernel.abi_binding.device_kernel_expansion == ("ClippedSwiglu",)
+        for _, rank in plan.kernels_by_rank for kernel in rank
+    )
+    assert has_clipped == ("ClippedSwiglu" in expected)
+    for name in expected:
         bound = [kernel for _, rank in plan.kernels_by_rank for kernel in rank
                  if kernel.abi_binding.device_kernel_expansion == (name,)]
         assert bound

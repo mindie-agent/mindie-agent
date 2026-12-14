@@ -52,6 +52,7 @@ from typing import Any, Literal, cast
 from mindie_agent.contracts.ascend_identity import detect_chip_family
 from mindie_agent.contracts.ascend_smi import (
     SmiInfo,
+    parse_npu_smi_driver_version,
     parse_npu_smi_info,
     parse_npu_smi_mapping,
 )
@@ -763,7 +764,6 @@ def validate_capture_lease(
 
 
 NPU_SMI_RELEASE_RECEIPT_SCHEMA = "mindie-npu-smi-release-receipt/1"
-_SMI_DRIVER = re.compile(r"\bVersion:\s*([^\s|]+)", re.IGNORECASE)
 _SMI_IDLE = re.compile(r"no running processes found in npu (\d+)(?:\s*(?:\.\.|-)\s*(\d+))?", re.I)
 _HEALTHY = frozenset({"ok", "healthy"})
 
@@ -812,13 +812,6 @@ def _needs_physical_map(info: SmiInfo) -> bool:
         not row.has_explicit_phy_id and detect_chip_family(row.soc_name) != "A5"
         for row in info.devices
     )
-
-
-def _smi_driver_version(raw_info: str) -> str | None:
-    for line in raw_info.splitlines():
-        if "npu-smi" in line.casefold() and (match := _SMI_DRIVER.search(line)):
-            return match[1]
-    return None
 
 
 def evaluate_die_occupancy(
@@ -884,7 +877,7 @@ def evaluate_die_occupancy(
             phy_id, row.npu_id, row.chip_id, row.health, idle,
             row.aicore_util_pct, used, total, blocking,
         ))
-    return tuple(checks), _smi_driver_version(raw_info)
+    return tuple(checks), parse_npu_smi_driver_version(raw_info)
 
 
 def _smi_occupancy_receipt(

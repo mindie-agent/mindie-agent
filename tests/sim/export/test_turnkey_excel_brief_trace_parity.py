@@ -14,7 +14,7 @@
 import json
 import re
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import replace
 from zipfile import ZipFile
 
 import pytest
@@ -25,6 +25,7 @@ from mindie_agent.sim.export.agent_brief import (
     _compact_agent_brief_to_budget,
     _wire_bytes,
     build_agent_brief,
+    encode_agent_brief,
     export_agent_brief,
     format_executive_digest_markdown,
 )
@@ -49,7 +50,7 @@ from mindie_agent.sim.schema.report import (
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
 from openpyxl import load_workbook
 from test_export_visual_and_trace_truth import seal_synthetic_bundle
-from test_html_json_brief2_parity import bundle as bundle
+from test_html_json_brief2_parity import build_export_fixture
 
 pytestmark = pytest.mark.tier0
 _HAN = re.compile(r"[\u3400-\u9fff]")
@@ -62,17 +63,16 @@ _ZH_OLD_LABELS = {
     "TTFT P50 (ms)", "TTFT P95 (ms)", "Binding State", "UNCONSTRAINED", "tail_status",
     "step_conservation_err_ns", "Bound", "优化前 Bound", "优化后 Bound", "SubgraphRegion",
 }
-_TIERS = {
-    "L1": {"step_span_ns": 101_000},
-    "L2": {"step_span_ns": 91_000},
-    "L3": {"step_span_ns": 81_000},
-    "L4": {"step_span_ns": 71_000},
-    "L5": {"step_span_ns": 61_000},
-}
+
+
+@pytest.fixture(name="synthetic_bundle")
+def _export_fixture():
+    return build_export_fixture()
 
 
 @pytest.fixture
-def modeled_arms(bundle):
+def modeled_arms(synthetic_bundle):
+    bundle = synthetic_bundle
     before_op = replace(
         bundle.operators[0], ascend_kernel="aclnnDynamicBlockQuantV2", is_shipping_abi=True,
         kernel_status=KERNEL_STATUS_EXISTING, exposed_ns=90_000, exposed_dur_us=90, dur_ns=90_000, dur_us=90,
@@ -95,7 +95,6 @@ def modeled_arms(bundle):
     after = replace(
         before, operators=(after_op,), graph_capture_mode="full", feature_track="target", origin_receipt_sha256="b" * 64,
         kpi_receipt=Slot.of(replace(kpis, step_span_ns=24_000, exposed_cube_ns=20_000, exposed_host_bubble_ns=3_000)),
-        tiered_optimization_ladder=Slot.of(_TIERS),
     )
     return before, after
 
@@ -145,10 +144,7 @@ def test_xlsx_bubble_and_localization(modeled_arms, tmp_path):
                     assert _row(breakdown, bubble)[12:15] == (10_000, 3_000, 7_000)
                     assert _row(breakdown, error)[12:14] == (0, 0)
                     assert _row(breakdown, "TOTAL" if lang == "en" else "合计")[12:15] == (101_000, 24_000, 77_000)
-                    for sheet in (summary, pending):
-                        levels = [row[0:2] for row in sheet.iter_rows(values_only=True)
-                                  if str(row[0]).startswith(tuple(f"L{i} · " for i in range(1, 6)))][:5]
-                        assert [value for _, value in levels] == [v["step_span_ns"] for v in _TIERS.values()]
+                    assert not any(str(row[0]).startswith("L5 · ") for row in pending.iter_rows(values_only=True))
             finally:
                 book.close()
 
@@ -161,21 +157,17 @@ def test_xlsx_bubble_and_localization(modeled_arms, tmp_path):
         book.close()
 
 
-def test_standalone_card_uses_physical_target(modeled_arms):
-    before, _ = modeled_arms
-    en, = build_comparison_plan(before, None).pending_items
-    zh, = build_comparison_plan(before, None, lang="zh").pending_items
-    assert "Before 0.090 ms -> L* 0.010 ms" in en.kernel_action
-    assert "Δamortized=" in en.default_acceptance_slot
-    assert "优化前 0.090 ms -> L* 0.010 ms" in zh.kernel_action
-    assert "Δ摊薄=" in zh.default_acceptance_slot
-    assert (en.status, zh.status) == ("Existing CANN/HCCL", "现成可用 (CANN/HCCL)")
+def test_standalone_gap_does_not_promise_a_kernel_gain(modeled_arms):
+    before, _ = map(seal_synthetic_bundle, modeled_arms)
+    for lang in ("en", "zh"):
+        plan = build_comparison_plan(before, None, lang=lang)
+        assert plan.pending_items == ()
+        assert not plan.verified_actions
+        assert plan.waterfall.before_step_ns == plan.waterfall.after_step_ns == 101_000
 
 
-def test_agent_brief_keeps_physics_in_t2(modeled_arms, tmp_path):
-    before, after = modeled_arms
-    opportunities = ({"opportunity_id": "ub-reuse", "kind": "mega_fusion",
-                      "mega_fusion": {"region_op_ids": ["cube"], "gain_expected_ms": 0.07}},)
+def test_agent_brief_keeps_verified_clocks_separate_from_replays(modeled_arms, tmp_path):
+    before, after = map(seal_synthetic_bundle, modeled_arms)
     attrs = tuple(
         EngineeringAttributionRecord(
             region_id=f"fusion_{i}", category="framework_integration", attributed_gain_ns=1,
@@ -188,35 +180,26 @@ def test_agent_brief_keeps_physics_in_t2(modeled_arms, tmp_path):
         l_cur_fused_ns=10_000, u_cur_ns=24_000, u_fused_ns=23_988,
         bound_scope="global_pre_lowering", attributions=attrs,
     )
-    after = replace(after, co_design_opportunities=opportunities, dual_track_bounds=Slot.of(bounds))
+    after = replace(after, dual_track_bounds=Slot.of(bounds))
     plan = build_comparison_plan(before, after)
-    card, = plan.pending_items
+    assert not plan.pending_items
+    assert plan.waterfall.reconciliation_error_ns == 0
+    assert plan.waterfall.residual_saved_ms == pytest.approx(0.077)
     brief = build_agent_brief(before, after, comparison_plan=plan)
-    assert brief["compaction_receipt"]["tier_applied"] == "T2"
-    assert brief["delivery_comparison"]["after_origin_sha256"] == "b" * 64
-    action, = brief["kernel_actions"]
-    assert action == {
-        "card_id": card.card_id, "kernel": card.target_kernel, "category": "tune_existing_kernel",
-        "tier": "L3", "engineering_cost_tier": "medium", "replaces_chain": card.replaces_chain,
-        "replaces_op_ids": ["cube"], "before_model_ms": 0.09, "after_model_ms": 0.02,
-        "expected_gain_ms": 0.07, "lstar_model_ms": 0.01, "eliminated_hbm_bytes": 384,
-        "saved_kernel_launches": 0, "sram_residency_summary": card.sram_residency_summary,
-        "feasibility": [asdict(card.feasibility[0])],
-    }
-    assert action["feasibility"][0]["sram_verified"] is True
-    assert action["feasibility"][0]["ub_budget_bytes"] == 512
-    assert brief["codesign_opportunities"][0]["mega_fusion"]["gain_expected_ms"] == 0.07
-    assert brief["tiered_optimization_ladder"] == _TIERS
+    assert brief["delivery_comparison"]["after_origin_sha256"] == after.origin_receipt_sha256
+    assert not brief.get("kernel_actions")
+    assert "tiered_optimization_ladder" not in brief
+    assert "codesign_opportunities" not in brief
+    assert len(encode_agent_brief(brief)) <= 8192
     assert _HAN.search(format_executive_digest_markdown(brief)) is None
 
     path = tmp_path / "agent_brief.json"
     export_agent_brief(brief, path, lang="zh")
     on_disk = json.loads(path.read_bytes())
-    assert on_disk["kernel_actions"] == brief["kernel_actions"]
-    assert on_disk["codesign_opportunities"] == brief["codesign_opportunities"]
-    assert on_disk["tiered_optimization_ladder"] == _TIERS
+    assert not on_disk.get("kernel_actions")
+    assert on_disk["delivery_comparison"] == brief["delivery_comparison"]
     digest = format_executive_digest_markdown(on_disk)
-    assert "执行摘要" in digest and "单步延迟" in digest and "调优现有内核" in digest
+    assert "执行摘要" in digest and "单步延迟" in digest
     assert not {"Executive Digest", "Step Latency", "Dual-Track Bounds", "Reproduce"} & set(
         re.findall(r"^- ([^·(]+?)\s+[·(]", digest, re.MULTILINE)
     )
@@ -255,7 +238,8 @@ def test_doctor_json_recognizes_verified_native_host(monkeypatch, capsys):
     assert (guidance["offload_recommended"], guidance["severity"], guidance["reasons"]) == (False, "ok", [])
 
 
-def test_trace_exact_target_intervals_and_service_lanes(bundle, tmp_path):
+def test_trace_exact_target_intervals_and_service_lanes(synthetic_bundle, tmp_path):
+    bundle = synthetic_bundle
     main, vector, dma, collective = bundle.operators
     main = replace(main, stream="main", start_ns=1_000, end_ns=2_001, exposed_ns=1_001, host_submit_ns=200,
                    descriptor_issue_ns=1_000)
@@ -304,7 +288,8 @@ def test_trace_exact_target_intervals_and_service_lanes(bundle, tmp_path):
     ]
 
 
-def test_folded_trace_retains_distinct_die_timestamps(bundle, tmp_path):
+def test_folded_trace_retains_distinct_die_timestamps(synthetic_bundle, tmp_path):
+    bundle = synthetic_bundle
     op = replace(bundle.operators[0], archetype_id="gdn", repeat_count=2)
     other = replace(op, occurrence=replace(op.occurrence, rank=Slot.of(1)))
     target = replace(

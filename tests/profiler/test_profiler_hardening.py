@@ -23,6 +23,7 @@ import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
+from pathlib import Path
 
 import pytest
 from mindie_agent import profiler
@@ -111,8 +112,10 @@ def test_worker_enforces_rollup_budget_and_output_receipt_keeps_hotspots(tmp_pat
     hotspot = saved["top_hotspot_kernels"][0]
     assert hotspot["name"] == hotspot["kernel_name"]
     assert hotspot["total_ms"] == hotspot["measured_device_ms_total"]
+    assert hotspot["call_count"] == 1
     assert receipt["top_kernels"] == [{
         "name": hotspot["name"], "kernel_name": hotspot["name"],
+        "call_count": hotspot["call_count"],
         "total_ms": hotspot["total_ms"], "measured_device_ms_total": hotspot["total_ms"],
         "share_pct": hotspot["share_of_busy_pct"], "pct": hotspot["share_of_busy_pct"],
     }]
@@ -527,15 +530,15 @@ def test_capture_clock_ignores_empty_ranges_and_interrupts_an_expired_scan(tmp_p
         assert clock_range["min_ns"] == base + 20
         assert clock_range["active_step_observations"][0]["task_overlap_count"] == 0
 
-        # Expose a sizable TASK relation with a compact on-disk fixture. The
-        # real SQLite progress handler must interrupt the VM inside the scan.
+        # Ten million logical rows, without recursion. A recursive view would
+        # be denied at prepare time, before SQLite can interrupt the scan.
         con.executescript(f"""
             ALTER TABLE TASK RENAME TO sample;
             CREATE VIEW TASK(startNs, endNs) AS
-            WITH RECURSIVE seq(i) AS (
-                VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 10000000
-            )
-            SELECT {base} + i, {base} + i + 1 FROM seq;
+            WITH digits(i) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9))
+            SELECT {base} + a.i, {base} + a.i + 1
+            FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d
+            CROSS JOIN digits e CROSS JOIN digits f CROSS JOIN digits g;
         """)
     finally:
         con.close()
@@ -546,6 +549,26 @@ def test_capture_clock_ignores_empty_ranges_and_interrupts_an_expired_scan(tmp_p
     assert isinstance(error.value.__cause__, TimeoutError)
     interrupted = error.value.__cause__.__cause__
     assert interrupted.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+
+
+def test_capture_clock_keeps_recursive_view_denial_distinct_from_timeout(tmp_path):
+    db = tmp_path / "recursive.db"
+    con = open_database(db)
+    assert con is not None
+    try:
+        con.execute("""
+            CREATE VIEW TASK(startNs, endNs) AS
+            WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM seq WHERE i < 2)
+            SELECT i, i+1 FROM seq
+        """)
+    finally:
+        con.close()
+
+    with pytest.raises(collector_evidence.CollectorEvidenceError) as error:
+        collector_evidence.inspect_kernel_db_clock_range(db)
+    assert error.value.code == "db_clock_query_failed"
+    assert isinstance(error.value.__cause__, sqlite3.DatabaseError)
+    assert error.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_AUTH
 
 
 def test_profiler_public_exports_keep_analyze_as_a_subpackage():
@@ -566,6 +589,22 @@ def test_graph_comparison_requires_finite_timings(measured):
     assert result["status"] == "unavailable"
     assert result["predicted_over_measured"] is None
     assert result["reason"]
+
+
+def test_report_writer_streams_without_buffering_encoded_report(tmp_path):
+    trace_dir = Path(__file__).parent / "fixtures" / "trace_structure" / "speculative"
+    report = json.loads(_analyze("--root", str(trace_dir), "--auto-step", "--full-report"))
+    # Repeat real measurements to grow the serialized data without retaining a large input.
+    report["window_accounting"] *= 256
+    path = tmp_path / "large.json"
+    tracemalloc.start()
+    try:
+        write_report(report, path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < path.stat().st_size
+    assert path.read_text(encoding="utf-8") == json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="write failure uses POSIX RLIMIT_FSIZE")

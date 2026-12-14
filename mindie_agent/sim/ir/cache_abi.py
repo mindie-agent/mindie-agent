@@ -18,7 +18,7 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Literal, TypeVar, get_args
+from typing import Literal, TypeVar
 
 from mindie_agent.contracts.ir.types import DeploymentRole, MeshAxisName
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
@@ -32,12 +32,12 @@ from .bindings import (
     parse_optional_dtype_code,
 )
 from .bindings import CacheStorageBinding as CacheStorageBinding
-from .leaf_linkage import StorageFormat
+from .leaf_linkage import STORAGE_FORMATS, StorageFormat
 from .op_enums import ExecutionPhase
 from .total_values import JsonNull, JsonObject, JsonValue, Slot
 
 CachePlaneLayout = StorageFormat | Literal["PA_NZ_SCALE", "packed_row"]
-CACHE_PLANE_LAYOUTS: tuple[CachePlaneLayout, ...] = (*get_args(StorageFormat), "PA_NZ_SCALE", "packed_row")
+CACHE_PLANE_LAYOUTS: tuple[CachePlaneLayout, ...] = (*STORAGE_FORMATS, "PA_NZ_SCALE", "packed_row")
 
 PAIRED_SFA_FLOAT_RECIPE = "paired_mla_attention_analytic"
 KvPointwiseKind = Literal["mul_inverse_scale", "add_offset", "round", "clamp", "cast_int8"]

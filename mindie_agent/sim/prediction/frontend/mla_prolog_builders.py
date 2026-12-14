@@ -11,15 +11,23 @@
 """Emit native and decomposed MLA prolog declarations."""
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
-from mindie_agent.sim.catalog.ops import compute_dtype_for
-from mindie_agent.sim.ir.bindings import parse_dtype_code
+from mindie_agent.sim.catalog.ops import CUBE_TILE_ALIGN, compute_dtype_for
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaPrologParams
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_QUANT_CONTRACT
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    NativeCallDeclaration,
+    NativeSelection,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_execution_contracts import NativeAttentionContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import (
@@ -30,19 +38,40 @@ from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import (
     WEIGHT_QUANT_INT8,
     WEIGHT_QUANT_MXFP8,
 )
-from mindie_agent.sim.prediction.structure_groups import declare_group
+from mindie_agent.sim.prediction.structure_groups import (
+    _DeclaredSubgraph,
+    _MlaPrologView,
+    _PackedCacheDeclaration,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field, freeze_json
 from mindie_agent.sim.schema.json_wire import project_json
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.lowering import Builder
+    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
+    from mindie_agent.sim.prediction.ssa_builder import SsaBridgePhase
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
+
+    class _DeclarePrologLogical(Protocol):
+        def __call__(
+            self, nodes: Sequence[LogicalOpNode], /, *, prefix: str, plan: LayerPlan,
+            model: ModelSpec, parallel: ParallelSpec, quant: QuantSpec, tokens: int,
+            members: Sequence[str], q_a: str | None, q_b: str | None, kv_a: str | None,
+            q_absorb: str | None = ..., **options: JsonValue,
+        ) -> tuple[LogicalOpNode, ...]: ...
+
+    class _PrologModule(Protocol):
+        @property
+        def declare_prolog_logical(self) -> _DeclarePrologLogical: ...
+
+    class _PrologDispatchSelection(Protocol):
+        @property
+        def module(self) -> _PrologModule: ...
+        @property
+        def options(self) -> Mapping[str, JsonValue]: ...
 
     class _PrologOptions(TypedDict, total=False):
         cache_layout: str | None
@@ -72,10 +101,7 @@ if TYPE_CHECKING:
 
 LEGACY_V3_IMPLEMENTATION = "ascend_mla_prolog_v3"
 
-_MLAPO_SOURCE = SourceRef(
-    "vllm-project/vllm-ascend", "f76408ca5744871adfe43a15a31a458d973b45fd",
-    "vllm_ascend/attention/sfa_v1.py", "59ae03ec5debed9714a565ad1439df298f5c40681cfde91c37b737d0f5375e44",
-)
+_MLAPO_SOURCE = SourceRef("vllm-project/vllm-ascend", "f76408ca5744871adfe43a15a31a458d973b45fd", "vllm_ascend/attention/sfa_v1.py", "59ae03ec5debed9714a565ad1439df298f5c40681cfde91c37b737d0f5375e44")
 
 
 DEFAULT_PROLOG_HIDDEN = 7168
@@ -144,13 +170,11 @@ SOURCE = {
 
 
 def _resolve_arch(*, runtime: Software | None = None, model: ModelSpec | None = None, arch: str | None = None) -> str:
+    del model
     if arch:
         return str(arch).strip().upper()
-    for carrier in (runtime, model):
-        entries = carrier.metadata if carrier is not None else ()
-        raw = declared_field(entries, "arch_family").value_or("")
-        if raw:
-            return str(raw).strip().upper()
+    if runtime is not None and runtime.stack_context.target_arch:
+        return runtime.stack_context.target_arch.strip().upper()
     return ""
 
 
@@ -158,11 +182,20 @@ def prepare_model(model: ModelSpec, runtime: Software, selection: _PrologSelecti
     from mindie_agent.sim.catalog.quant import projection_quant
     options = selection.options
     arch = _resolve_arch(runtime=runtime, model=model)
+    is_mlapo = (
+        arch == "A3"
+        and not options.get("cache_layout")
+        and all(
+            runtime.tensor_layouts.get(f"static_act_quant.{r}") == "static_per_tensor"
+            for r in ("mla.q_a_proj", "mla.kv_a_proj_with_mqa", "mla.q_b_proj")
+        )
+    )
     for plan in model.layer_plans:
         if plan.attention == "mla":
             validate(plan=plan, parallel=runtime.parallel, model=model,
                      quant=projection_quant(model.quant.value, plan),
-                     lowering_passes=runtime.lowering_passes, arch=arch, **options)
+                     lowering_passes=runtime.lowering_passes, arch=arch,
+                     mlapo=is_mlapo, **options)
     if options.get("cache_layout"):
         from mindie_agent.sim.catalog.cache_format import with_packed_mla_cache
         rope = max((int(plan.qk_rope_head_dim) for plan in model.layer_plans
@@ -219,6 +252,7 @@ def validate(
     *, plan: LayerPlan, parallel: ParallelSpec, model: ModelSpec, quant: QuantSpec,
     lowering_passes: Collection[str], cache_layout: str | None = None,
     cache_group_size: int = CACHE_GROUP_SIZE, arch: str | None = None,
+    mlapo: bool = False,
 ) -> None:
     from mindie_agent.sim.prediction.frontend.packed_prolog import (
         LAYOUT,
@@ -268,7 +302,7 @@ def validate(
         if "activation_quantization" not in lowering_passes:
             raise ModelingError("mla_prolog_v3_quantized_operands_require_activation_quantization")
         idx_q_cat = _indexer_q_category(quant)
-        if ((plan.indexer or plan.owns_topk or plan.index_query_per_layer)
+        if (not mlapo and (plan.indexer or plan.owns_topk or plan.index_query_per_layer)
                 and compute_dtype_for(quant, idx_q_cat)[1] != proj_act):
             # The selected source exposes the same quantized normalized query
             # and scales to q_b and index_q. A BF16 indexer needs a different
@@ -308,12 +342,141 @@ def _native_kind(packed: bool, quant: QuantSpec, *, do_rope: bool = True) -> str
     return NATIVE_KIND_V3
 
 
-def declare(
-    ops: list[OpSpec], *, prefix: str, plan: LayerPlan, model: ModelSpec,
+_NZ_INT8_C0 = 32
+
+
+def _mlapo_native_call(
+    tokens: int, hidden: int, heads: int, q_rank: int, kv_rank: int, nope: int, rope: int,
+) -> NativeCallDeclaration:
+    """A3 SFA csrc call, in aclnnMlaPreprocess order, with inner_out enabled."""
+    bf16, i8, i32, f32 = DTypeCode.BF16, DTypeCode.INT8, DTypeCode.INT32, DTypeCode.FP32
+    nz, dqkv_w, uq_w = Slot.of(TensorLayoutDeclaration(format="FRACTAL_NZ")), q_rank + kv_rank + rope, heads * (nope + rope)
+
+    def nz_view(rows: int, cols: int) -> tuple[int, ...]:
+        # _process_weights_for_fused_mlapo applies transdata(N,K) and adds
+        # a leading singleton. KV+RoPE precede Q within a single weight.
+        n_blocks = -(-cols // _NZ_INT8_C0)
+        m_cubed = -(-rows // CUBE_TILE_ALIGN) * CUBE_TILE_ALIGN
+        return (1, n_blocks, m_cubed, _NZ_INT8_C0)
+
+    ins: tuple[tuple[str, DTypeCode, tuple[int, ...]], ...] = (
+        ("input", bf16, (tokens, hidden)), ("quant_scale_0", bf16, (1,)), ("quant_offset_0", i8, (1,)),
+        ("wdqkv", i8, nz_view(dqkv_w, hidden)), ("bias_0", i32, (dqkv_w,)),
+        ("gamma_1", bf16, (q_rank,)), ("beta_1", bf16, (q_rank,)), ("quant_scale_1", bf16, (1,)),
+        ("quant_offset_1", i8, (1,)), ("gamma_2", bf16, (kv_rank,)),
+        ("sin", bf16, (tokens, rope)), ("cos", bf16, (tokens, rope)),
+        ("sin_2", bf16, (tokens, rope)), ("cos_2", bf16, (tokens, rope)),
+        ("kv_cache", bf16, (tokens, 1, kv_rank)), ("slot_mapping", i32, (tokens,)),
+        ("wuq", i8, nz_view(uq_w, q_rank)), ("bias_1", i32, (uq_w,)), ("wuk", bf16, (heads, nope, kv_rank)),
+        ("descale_0", f32, (dqkv_w,)), ("descale_1", f32, (uq_w,)),
+        ("ctkv_scale", bf16, (1,)), ("q_nope_scale", bf16, (1,)),
+    )
+    outs: tuple[tuple[str, DTypeCode, tuple[int, ...]], ...] = (
+        ("q_out", bf16, (tokens, heads, kv_rank)), ("kv_cache_out", bf16, (tokens, 1, kv_rank)),
+        ("q_rope_out", bf16, (tokens, heads, rope)), ("kr_cache_out", bf16, (tokens, 1, rope)),
+        ("norm", bf16, (tokens, q_rank)),
+    )
+    return NativeCallDeclaration(
+        inputs=tuple(TensorGeometry(PortName(n), Slot.of(dt), Slot.of(sh), layout=nz if n in {"wdqkv", "wuq"} else EMPTY_SLOT) for n, dt, sh in ins),
+        outputs=tuple(TensorGeometry(PortName(n), Slot.of(dt), Slot.of(sh)) for n, dt, sh in outs),
+        native_kinds=("MlaPreprocess",),
+    )
+
+
+def _attach_prolog_group_logical(
+    nodes: Sequence[LogicalOpNode], *, key: str, members: Sequence[str], entries: Sequence[str],
+    anchor: str, native_kind: str, source_fields: Mapping[str, JsonValue] | None,
+    fusion_status: str, fusion_reason: str, native_fusion_eligible: bool,
+    prolog_view: _MlaPrologView,
+) -> tuple[LogicalOpNode, ...]:
+    selected, entry_set = frozenset(members), frozenset(entries)
+    selection = NativeSelection(
+        implementation=native_kind,
+        selector_label=(fusion_status or "declared") if native_fusion_eligible else "ineligible",
+        reason=fusion_reason,
+    )
+    group_source = (
+        Slot.of(DeclarationSource(
+            name=key,
+            repository=str(source_fields.get("repository") or ""),
+            revision=str(source_fields.get("revision") or ""),
+            path=str(source_fields.get("relative_path") or ""),
+            symbol=str(source_fields.get("symbol") or ""),
+            sha256=str(source_fields.get("source_sha256") or ""),
+        )) if source_fields else EMPTY_SLOT
+    )
+    membership = _DeclaredSubgraph(
+        key=key, role=Slot.of("mla_prolog"), block=Slot.of("attention"), kind=Slot.of("mla"),
+        member_ids=tuple(NodeId(m) for m in members), output_ports=(),
+        entry_ids=tuple(NodeId(e) for e in entries), outputs=(),
+        selection=Slot.of(selection), source=group_source,
+        native_fusion_eligible=native_fusion_eligible,
+        mla_prolog=Slot.of(prolog_view),
+    )
+    updated: list[LogicalOpNode] = []
+    for node in nodes:
+        if node.op_id not in selected:
+            updated.append(node)
+            continue
+        low = node.execution.lowering
+        updated.append(replace(
+            node,
+            execution=replace(node.execution, lowering=replace(
+                low,
+                structure_block=Slot.of("attention"),
+                structure_subgraph_memberships=(*low.structure_subgraph_memberships, membership),
+                structure_subgraph_entries=(*low.structure_subgraph_entries, membership)
+                if node.op_id in entry_set else low.structure_subgraph_entries,
+                structure_subgraphs=(*low.structure_subgraphs, membership)
+                if node.op_id == anchor else low.structure_subgraphs,
+            )),
+        ))
+    return tuple(updated)
+
+
+def declare_prolog_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, plan: LayerPlan, model: ModelSpec,
     parallel: ParallelSpec, quant: QuantSpec, tokens: int, members: Sequence[str],
-    q_a: str, q_b: str, kv_a: str, q_absorb: str, cache_layout: str | None = None,
-    cache_group_size: int = CACHE_GROUP_SIZE,
-) -> None:
+    q_a: str | None, q_b: str | None, kv_a: str | None, q_absorb: str | None = None,
+    anchor: str | None = None, cache_layout: str | None = None,
+    cache_group_size: int = CACHE_GROUP_SIZE, mlapo: bool = False,
+    fused: bool = True, reason: str = "mla_prolog_unfused",
+) -> tuple[LogicalOpNode, ...]:
+    """Attach fused or semantic ``mla_prolog`` subgraph membership on pure SSA ``LogicalOpNode``s."""
+    by_id = {node.op_id: node for node in nodes}
+    do_rope = bool(plan.mla_do_rope)
+    query_norm_output = bool(plan.indexer or plan.owns_topk or plan.index_query_per_layer)
+    if not fused:
+        filtered = tuple({op_id: None for op_id in members if op_id in by_id})
+        if not filtered:
+            return tuple(nodes)
+        entries = tuple({op_id: None for op_id in (q_a, kv_a) if op_id in by_id}) or (filtered[0],)
+        target_anchor = anchor if anchor is not None and anchor in by_id else filtered[-1]
+        qa = by_id[q_a].quant if q_a is not None and q_a in by_id else EMPTY_OP_QUANT_CONTRACT
+        qb = by_id[q_b].quant if q_b is not None and q_b in by_id else EMPTY_OP_QUANT_CONTRACT
+        kva = by_id[kv_a].quant if kv_a is not None and kv_a in by_id else EMPTY_OP_QUANT_CONTRACT
+        absorb = by_id[q_absorb].quant if q_absorb is not None and q_absorb in by_id else EMPTY_OP_QUANT_CONTRACT
+        native_kind = _native_kind(False, quant, do_rope=do_rope)
+        default_fmt = quant.format_for("mla")
+        prolog_view = _MlaPrologView(
+            plan.kv_lora_rank, plan.qk_rope_head_dim,
+            qa.activation_format.value.value if qa.activation_format.present else model.activation_dtype,
+            quant.kv_dtype,
+            (qa.weight_format.text_or(default_fmt), qb.weight_format.text_or(default_fmt), kva.weight_format.text_or(default_fmt)),
+            absorb.weight_format.value if absorb.weight_format.present else "",
+            model.activation_dtype,
+            qb.activation_format.value.value if qb.activation_format.present else model.activation_dtype,
+            False,
+        )
+        return _attach_prolog_group_logical(
+            nodes, key=prefix + ".mla_prolog_semantic", members=filtered, entries=entries,
+            anchor=target_anchor, native_kind=native_kind,
+            source_fields={"kind": "semantic_builder", "module": __name__},
+            fusion_status="unfused_decomposed", fusion_reason=reason,
+            native_fusion_eligible=False, prolog_view=prolog_view,
+        )
+    if q_a is None or q_b is None or kv_a is None or q_absorb is None:
+        raise ModelingError("mla_prolog_fused_members_required")
     from mindie_agent.sim.prediction.frontend.packed_prolog import (
         LAYOUT,
         SOURCE_V4,
@@ -327,197 +490,184 @@ def declare(
     )
     cache_layout = _effective_cache_layout(plan, quant, cache_layout)
     packed = cache_layout == LAYOUT
-    by_id = {op.op_id: op for op in ops}
     qa, qb, kva, absorb = (by_id[key].quant for key in (q_a, q_b, kv_a, q_absorb))
     proj_w, proj_act = _resolved_projection_format(quant)
     local_heads = plan.num_heads // parallel.tp
     cache: _PackedCacheView | None = None
-    tok_s_dt = proj_s_dt = ""
-    tok_s_sh: Slot[tuple[int, ...]] = EMPTY_SLOT
-    proj_s_sh: tuple[tuple[int, int], ...] = ()
+    packed_decl: Slot[_PackedCacheDeclaration] = EMPTY_SLOT
     if packed:
-        packed_cache: _PackedCacheView = packed_view(plan.kv_lora_rank, plan.qk_rope_head_dim, cache_group_size,
-                            query_format=proj_act, cache_dtype=quant.kv_dtype)
+        packed_cache: _PackedCacheView = packed_view(
+            plan.kv_lora_rank, plan.qk_rope_head_dim, cache_group_size,
+            query_format=proj_act, cache_dtype=quant.kv_dtype,
+        )
         cache = packed_cache
-        tok_s_dt, token_scale_shape, proj_s_dt, proj_s_sh = packed_operand_scales(
+        packed_operand_scales(
             tokens=tokens, hidden=model.hidden_size, local_heads=local_heads,
             q_lora_rank=plan.q_lora_rank, kv_lora_rank=plan.kv_lora_rank,
             qk_nope_head_dim=plan.qk_nope_head_dim, qk_rope_head_dim=plan.qk_rope_head_dim,
             query_format=proj_act,
         )
-        tok_s_sh = Slot.of(token_scale_shape)
-    do_rope = bool(plan.mla_do_rope)
-    native_kind = _native_kind(packed, quant, do_rope=do_rope)
+        packed_decl = Slot.of(_PackedCacheDeclaration(
+            cache["layout"], cache["latent_dtype"], cache["rope_dtype"], cache["scale_dtype"],
+            cache["group_size"], cache["payload_bytes"], cache["rope_bytes"], cache["scale_bytes"],
+            cache["row_bytes"], cache["cache_mode"], cache["kv_cache_quant_mode"],
+            cache["ckvkr_repo_mode"], cache["quant_scale_repo_mode"],
+        ))
+    native_kind = "MlaPreprocess" if mlapo else _native_kind(packed, quant, do_rope=do_rope)
     is_v4 = native_kind.endswith("V4WeightNz")
     mxfp8_query = _is_mxfp8_projection(quant)
-    query_norm_output = bool(
-        plan.indexer or plan.owns_topk or plan.index_query_per_layer)
-    # MXFP8 quantizes the normalized query with group-32 E8M0 scales; INT8/BF16
-    # keeps one FP32 scale per row (or no scale at all without an index consumer).
-    query_norm_scale_dtype = "fp8_e8m0" if mxfp8_query else "fp32"
-    query_norm_scale_shape = (
-        () if not query_norm_output
-        else (tokens, plan.q_lora_rank // E8M0_GROUP_SIZE) if mxfp8_query
-        else (tokens, 1))
-    source = project_json(SOURCE_V4 if is_v4 else PACKED_SOURCE if packed else SOURCE)
-    declare_group(
-        ops, key=prefix + ".mla_prolog", role="mla_prolog", family="mla",
-        members=members, entries=(q_a, kv_a), anchor=q_absorb,
-        view=freeze_json(project_json({
-            "tokens": tokens, "hidden": model.hidden_size,
-            "heads": local_heads,
-            "query_rank": plan.q_lora_rank, "latent_rank": plan.kv_lora_rank,
-            "nope_width": plan.qk_nope_head_dim, "rope_width": plan.qk_rope_head_dim,
-            "token_dtype": qa.activation_format.value.value,
-            "projection_weight_dtypes": (
-                qa.weight_format.value, qb.weight_format.value, kva.weight_format.value),
-            "absorbed_weight_dtype": absorb.weight_format.value,
-            "norm_dtype": model.activation_dtype, "cache_dtype": quant.kv_dtype,
-            **({
-                "packed_cache": cache,
-                "token_scale_dtype": tok_s_dt, "token_scale_shape": tok_s_sh.value_or(()),
-                "projection_scale_dtype": proj_s_dt, "projection_scale_shapes": proj_s_sh,
-                "query_norm_scale_dtype": query_norm_scale_dtype,
-                "query_norm_scale_shape": query_norm_scale_shape,
-                "query_nope_scale_shape": (), "rope_cache_output_shape": (),
-                } if packed else {}),
-            "query_norm_dtype": qb.activation_format.value.value,
-            "query_norm_output": query_norm_output,
-            "do_rope": do_rope,
-            "parallel_cp": int(parallel.cp),
-            "query_quant_mode": BF16_QUERY_QUANT_MODE,
-        })),
-        implementation=freeze_json(project_json({
-            "native_kind": native_kind,
-            "native_kinds": (
-                (native_kind, "MlaPrologV4WeightNz", "MlaPrologV4")
-                if is_v4
-                else (native_kind, "MlaPrologV3")
+    work = list(nodes)
+    if mlapo:
+        idx = next(i for i, node in enumerate(work) if node.op_id == q_absorb)
+        ex = work[idx].execution
+        call = _mlapo_native_call(
+            tokens, model.hidden_size, local_heads, plan.q_lora_rank,
+            plan.kv_lora_rank, plan.qk_nope_head_dim, plan.qk_rope_head_dim,
+        )
+        work[idx] = replace(
+            work[idx],
+            execution=replace(
+                ex, attention=replace(ex.attention, rotary_dim=Slot.of(plan.qk_rope_head_dim)),
+                lowering=replace(ex.lowering, native_call=Slot.of(call)),
             ),
-            "selection": IMPLEMENTATION,
-            "conditions": {
-                "cache_mode": "PA_BSND", "quantized_kv_cache": packed,
-                **({"packed_cache": cache} if packed else {}),
-                **({"mxfp8_query": True, "e8m0_group": E8M0_GROUP_SIZE}
-                   if mxfp8_query else {}),
-                "do_rope": do_rope,
-                "query_rope_member": do_rope,
-                "data_parallel_context": int(parallel.cp),
-                "checkpoint_absorbed_weight_dtype": "bf16",
-                "query_norm_output": bool(plan.indexer or plan.owns_topk or plan.index_query_per_layer),
-                "timing_boundary": "expanded_semantic_operators; no_fused_timing_claim",
-            },
-        })),
-        source=source,
-        attention_call=Slot.of(NativeAttentionContract(
-            SymbolName(native_kind),
-            AttentionKernelSpec(
-                variant="mla_prolog", phase="decode" if by_id[q_a].phase == "decode" else "prefill",
-                query_tokens=tokens, num_q_heads=local_heads, head_dim=plan.kv_lora_rank,
-                v_head_dim=plan.kv_lora_rank, query_dtype=qa.activation_format.value,
-                kv_dtype=parse_dtype_code(quant.kv_dtype), output_dtype=parse_dtype_code(model.activation_dtype),
-                prolog=Slot.of(MlaPrologParams(
-                    model.hidden_size, plan.q_lora_rank, plan.kv_lora_rank,
-                    plan.qk_nope_head_dim, plan.qk_rope_head_dim,
-                    weight_quant_mode=WEIGHT_QUANT_MXFP8 if mxfp8_query
-                    else WEIGHT_QUANT_FP8 if proj_w == MXFP8_FORMAT
-                    else WEIGHT_QUANT_INT8 if proj_w == "int8" else WEIGHT_QUANT_BF16,
-                    kv_cache_quant_mode=cache["kv_cache_quant_mode"] if cache is not None else 0,
-                    cache_mode="packed_latent" if packed else "paged",
-                    do_rope=do_rope, emit_query_norm_out=query_norm_output,
-                )),
-            ),
-        )),
-        fusion_status="fused_framework_enable",
-        fusion_reason=("mla_prolog_v4_selected_lowering"
-                       if is_v4 else "mla_prolog_v3_selected_lowering"),
+        )
+    raw_source = project_json(_MLAPO_SOURCE.to_dict() if mlapo else SOURCE_V4 if is_v4 else PACKED_SOURCE if packed else SOURCE)
+    source_fields = raw_source if isinstance(raw_source, Mapping) else None
+    attention_call = Slot.of(NativeAttentionContract(
+        SymbolName(native_kind),
+        AttentionKernelSpec(
+            variant="mla_prolog", phase="decode" if by_id[q_a].role == "decode" else "prefill",
+            query_tokens=tokens, num_q_heads=local_heads, head_dim=plan.kv_lora_rank,
+            v_head_dim=plan.kv_lora_rank, query_dtype=qa.activation_format.value,
+            kv_dtype=parse_dtype_code(quant.kv_dtype), output_dtype=parse_dtype_code(model.activation_dtype),
+            prolog=Slot.of(MlaPrologParams(
+                model.hidden_size, plan.q_lora_rank, plan.kv_lora_rank,
+                plan.qk_nope_head_dim, plan.qk_rope_head_dim,
+                weight_quant_mode=WEIGHT_QUANT_MXFP8 if mxfp8_query
+                else WEIGHT_QUANT_FP8 if proj_w == MXFP8_FORMAT
+                else WEIGHT_QUANT_INT8 if proj_w == "int8" else WEIGHT_QUANT_BF16,
+                kv_cache_quant_mode=cache["kv_cache_quant_mode"] if cache is not None else 0,
+                cache_mode="packed_latent" if packed else "paged",
+                do_rope=do_rope, emit_query_norm_out=query_norm_output,
+            )),
+        ),
+    ))
+    prolog_view = _MlaPrologView(
+        plan.kv_lora_rank, plan.qk_rope_head_dim,
+        qa.activation_format.value.value, quant.kv_dtype,
+        (str(qa.weight_format.value), str(qb.weight_format.value), str(kva.weight_format.value)),
+        str(absorb.weight_format.value), model.activation_dtype,
+        qb.activation_format.value.value, packed_decl.present,
+        attention_call, packed_decl,
+    )
+    fusion_reason = (
+        "mlapo_selected" if mlapo
+        else ("mla_prolog_v4_selected_lowering" if is_v4 else "mla_prolog_v3_selected_lowering")
+    )
+    return _attach_prolog_group_logical(
+        work, key=prefix + ".mla_prolog", members=members, entries=(q_a, kv_a), anchor=q_absorb,
+        native_kind=native_kind, source_fields=source_fields,
+        fusion_status="fused_framework_enable", fusion_reason=fusion_reason,
+        native_fusion_eligible=True, prolog_view=prolog_view,
     )
 
 
-def declare_semantic(
-    ops: list[OpSpec], *, prefix: str, plan: LayerPlan, model: ModelSpec,
+def declare_semantic_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, plan: LayerPlan, model: ModelSpec,
     parallel: ParallelSpec, quant: QuantSpec, tokens: int, members: Sequence[str],
     q_a: str | None, q_b: str | None, kv_a: str | None, q_absorb: str | None = None,
     anchor: str | None = None, reason: str = "mla_prolog_unfused",
-) -> None:
-    """Declare semantic ``mla_prolog`` subgraph even when V3/V4 fusion is not selected."""
-    by_id = {op.op_id: op for op in ops}
-    filtered = tuple({op_id: None for op_id in members if op_id in by_id})
-    if not filtered:
-        return
-    entries = tuple({op_id: None for op_id in (q_a, kv_a) if op_id in by_id})
-    if not entries:
-        entries = (filtered[0],)
-    target_anchor = anchor if anchor is not None and anchor in by_id else filtered[-1]
-    qa = by_id[q_a].quant if q_a in by_id else EMPTY_OP_QUANT_CONTRACT
-    qb = by_id[q_b].quant if q_b in by_id else EMPTY_OP_QUANT_CONTRACT
-    kva = by_id[kv_a].quant if kv_a in by_id else EMPTY_OP_QUANT_CONTRACT
-    absorb = by_id[q_absorb].quant if q_absorb in by_id else EMPTY_OP_QUANT_CONTRACT
-    do_rope = bool(plan.mla_do_rope)
-    mlapo_selected = reason == "mlapo_selected"
-    native_kinds: tuple[str, ...]
-    if mlapo_selected:
-        native_kind, native_kinds = "MlaPreprocess", ("MlaPreprocess",)
-    else:
-        native_kind = _native_kind(False, quant, do_rope=do_rope)
-        native_kinds = ((native_kind, "MlaPrologV4WeightNz", "MlaPrologV4")
-                        if native_kind.endswith("V4WeightNz") else (native_kind, "MlaPrologV3"))
-    query_norm_output = bool(
-        plan.indexer or plan.owns_topk or plan.index_query_per_layer)
-    default_fmt = quant.format_for("mla")
-    declare_group(
-        ops, key=prefix + ".mla_prolog_semantic", role="mla_prolog", family="mla",
-        members=filtered, entries=entries, anchor=target_anchor,
-        view=freeze_json(project_json({
-            "tokens": tokens, "hidden": model.hidden_size,
-            "heads": max(1, plan.num_heads // max(1, parallel.tp)),
-            "query_rank": plan.q_lora_rank, "latent_rank": plan.kv_lora_rank,
-            "nope_width": plan.qk_nope_head_dim, "rope_width": plan.qk_rope_head_dim,
-            "token_dtype": qa.activation_format.value.value if qa.activation_format.present else model.activation_dtype,
-            "projection_weight_dtypes": (
-                qa.weight_format.text_or(default_fmt),
-                qb.weight_format.text_or(default_fmt),
-                kva.weight_format.text_or(default_fmt),
-            ),
-            "absorbed_weight_dtype": absorb.weight_format.value if absorb.weight_format.present else None,
-            "norm_dtype": model.activation_dtype, "cache_dtype": quant.kv_dtype,
-            "query_norm_dtype": qb.activation_format.value.value if qb.activation_format.present else model.activation_dtype,
-            "query_norm_output": query_norm_output,
-            "do_rope": bool(plan.mla_do_rope),
-            "parallel_cp": int(parallel.cp),
-            "query_quant_mode": BF16_QUERY_QUANT_MODE,
-        })),
-        implementation=freeze_json(project_json({
-            "native_kind": native_kind,
-            "native_kinds": native_kinds,
-            "selection": None,
-            "conditions": {
-                "cache_mode": plan.cache_kind,
-                "mla_variant": plan.mla_variant,
-                "do_rope": bool(plan.mla_do_rope),
-                "data_parallel_context": int(parallel.cp),
-                "query_norm_output": query_norm_output,
-                "timing_boundary": "unfused_semantic_mla_prolog_decomposition",
-            },
-        })),
-        source=project_json(_MLAPO_SOURCE.to_dict()) if mlapo_selected
-        else {"kind": "semantic_builder", "module": __name__},
-        fusion_status="unfused_decomposed",
-        fusion_reason=reason,
-        native_fusion_eligible=False,
+) -> tuple[LogicalOpNode, ...]:
+    """Declare semantic ``mla_prolog`` subgraph on pure SSA ``LogicalOpNode``s."""
+    return declare_prolog_logical(
+        nodes, prefix=prefix, plan=plan, model=model, parallel=parallel, quant=quant,
+        tokens=tokens, members=members, q_a=q_a, q_b=q_b, kv_a=kv_a, q_absorb=q_absorb,
+        anchor=anchor, fused=False, reason=reason,
     )
 
 
-def cache_store(
-    builder: Builder, *, deps: Sequence[str], rows: int, plan: LayerPlan,
+def _parse_bridge_phase(phase: str) -> SsaBridgePhase:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise" | "text_encode" | "vae_decode"
+            | "vision_encode" | "draft" | "verify" | "denoise_step" | "draft_prefill"
+        ):
+            return phase
+        case _:
+            raise ModelingError(f"unsupported_ssa_bridge_phase:{phase}")
+
+
+def cache_store_logical(
+    *, prefix: str, common: BuilderCoordinates, quant: QuantSpec,
+    deps: Sequence[str], rows: int, plan: LayerPlan,
     cache_layout: str | None = None, cache_group_size: int = CACHE_GROUP_SIZE,
-) -> str | None:
-    from mindie_agent.sim.prediction.frontend.packed_prolog import LAYOUT, store
-    quant: QuantSpec = builder.quant
-    cache_layout = _effective_cache_layout(plan, quant, cache_layout)
-    if cache_layout == LAYOUT:
-        _, proj_act = _resolved_projection_format(quant)
-        stored: str = store(builder, "kv_store", deps, rows, plan,
-                            query_format=proj_act, cache_dtype=quant.kv_dtype)
-        return stored
-    return None
+    mlapo: bool = False,
+) -> LogicalOpNode | None:
+    """Emit packed MLA prolog KV cache store strictly as a pure SSA ``LogicalOpNode``."""
+    del cache_group_size, mlapo
+    from mindie_agent.sim.prediction.frontend.packed_prolog import LAYOUT, store_logical
+
+    resolved_layout = _effective_cache_layout(plan, quant, cache_layout)
+    if resolved_layout != LAYOUT:
+        return None
+    _, proj_act = _resolved_projection_format(quant)
+    return store_logical(
+        prefix=prefix, name="kv_store", deps=tuple(deps), rows=rows, plan=plan,
+        stage=common["stage"], layer=common["layer"], requests=common["requests"],
+        phase=_parse_bridge_phase(common["phase"]),
+        query_format=proj_act, cache_dtype=quant.kv_dtype,
+    )
+
+
+def declare_mla_prolog_or_semantic_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, prolog: _PrologDispatchSelection | None, plan: LayerPlan,
+    model: ModelSpec, parallel: ParallelSpec, quant: QuantSpec, runtime: Software | None,
+    arch: str, q: int, q_a: str, q_norm: str, q_b: str, kv_a: str, kv: str, rotary: str,
+    produced: str | None, q_ready: str, latent: bool,
+    preprocess_mode: str | None = None, unabsorbed_prefill: bool = False,
+) -> tuple[LogicalOpNode, ...]:
+    """Attach fused prolog or semantic unfused prolog metadata onto pure SSA ``LogicalOpNode``s."""
+    if prolog:
+        declare_fn = prolog.module.declare_prolog_logical
+        members = tuple(
+            member for member in dict.fromkeys((q_a, q_norm, q_b, kv_a, kv, rotary, produced, q_ready), False)
+            if member is not None
+        )
+        return declare_fn(
+            nodes, prefix=prefix, plan=plan, model=model, parallel=parallel, quant=quant,
+            tokens=q, members=members, q_a=q_a, q_b=q_b, kv_a=kv_a, q_absorb=q_ready, **prolog.options,
+        )
+    if not plan.q_lora_rank:
+        return tuple(nodes)
+    nested_track = (
+        runtime.spine_contract.value.stack_track
+        if runtime is not None and runtime.spine_contract.present else ""
+    )
+    track = (
+        (runtime.stack_context.stack_track if runtime is not None else "")
+        or nested_track
+    ).strip().lower()
+    if unabsorbed_prefill:
+        reason = "unabsorbed_mla_prefill"
+    elif track == "eager":
+        reason = "eager_unfused_mla_prolog"
+    elif preprocess_mode == "mlapo" and arch == "A3":
+        reason = "mlapo_selected"
+    elif preprocess_mode == "strided_kv_adapter":
+        reason = "strided_kv_adapter_selected"
+    elif plan.mla_variant != "latent_mla":
+        reason = f"mla_variant_{plan.mla_variant}_unfused"
+    elif plan.cache_kind != "dense":
+        reason = f"cache_kind_{plan.cache_kind}_unfused"
+    elif plan.q_lora_rank not in MLA_PROLOG_QUERY_LORA_RANKS:
+        reason = f"query_lora_rank_{plan.q_lora_rank}_outside_v3_v4_domain"
+    else:
+        reason = "mla_prolog_lowering_not_selected"
+    return declare_semantic_logical(
+        nodes, prefix=prefix, plan=plan, model=model, parallel=parallel, quant=quant,
+        tokens=q,
+        members=tuple(m for m in (q_a, q_norm, q_b, kv_a, kv, rotary, produced, q_ready) if m is not None),
+        q_a=q_a, q_b=q_b, kv_a=kv_a,
+        q_absorb=q_ready if (latent and not unabsorbed_prefill) else None,
+        anchor=q_ready, reason=reason,
+    )

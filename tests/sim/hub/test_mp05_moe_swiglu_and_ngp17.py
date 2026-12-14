@@ -25,7 +25,7 @@ from mindie_agent.sim.hub.abi_resolver import (
 )
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
+from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, kernel_work_totals
 from mindie_agent.sim.ir.subgraph_conservation import PrecisionTransition
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
@@ -130,7 +130,7 @@ def test_shared_160_lowers_on_rc1_and_nightly():
     for _, kernels in plan.kernels_by_rank:
         shared = _shared_kernel(kernels)
         assert shared.spec.n == 320 and shared.spec.k == 0
-        assert shared.declared_work.total_aic_flops == 0
+        assert kernel_work_totals(shared)[0] == 0
         assert tuple(port.dtype for port in shared.input_ports) == ("int32", "fp32", "fp32")
         assert tuple(port.dtype for port in shared.output_ports) == ("int8", "fp32")
         assert shared.input_ports[0].logical_shape == (shared.spec.m, 320)
@@ -143,7 +143,7 @@ def test_shared_160_lowers_on_rc1_and_nightly():
             ("vector_reduce", "fp32"): shared.spec.m * 159,
             ("vector_sfu", "fp32"): shared.spec.m * 160,
         }
-        assert sum(budget.work.values()) == shared.declared_work.total_aiv_ops
+        assert sum(budget.work.values()) == kernel_work_totals(shared)[1]
         assert budget.transitions == {
             PrecisionTransition(DTypeCode.INT32, DTypeCode.FP32),
             PrecisionTransition(DTypeCode.FP32, DTypeCode.INT8),
@@ -153,7 +153,7 @@ def test_shared_160_lowers_on_rc1_and_nightly():
         assert gate.abi_binding.abi_verification_basis == "range_inferred_shipping"
         scale = next(port for port in gate.input_ports if port.port_name == "x2_scale")
         assert scale.dtype in {"bf16", "fp32"} and scale.logical_shape == (320,)
-        assert gate.declared_work.hbm_read_bytes == gate.spec.m * gate.spec.k + 320 * gate.spec.k + scale.payload_bytes
+        assert sum(port.physical_bytes for port in gate.input_ports) == gate.spec.m * gate.spec.k + 320 * gate.spec.k + scale.payload_bytes
         down = next(kernel for kernel in kernels if kernel.occurrence_key[-1].endswith(".shared.down"))
         assert {port.producer_port_name for port in down.input_ports
                 if port.producer_op_id == shared.occurrence_key[-1]} == {"output", "activation_scales"}
@@ -172,7 +172,7 @@ def test_shared_int32_gate_requires_documented_x2_scale(arch, sku):
     snapshot = load_cann_abi_snapshot(arch)
     rows = resolve_abi_registry().lookup(symbols.QuantMatmulV5, arch)
     assert rows
-    assert {entry for row in rows for outputs in row.allowed_output_tuples for entry in outputs} == {"y:bf16:ND"}
+    assert {entry for row in rows for outputs in row.allowed_output_tuples for entry in outputs} == {"y:bf16:ND", "y:fp16:ND"}
     activation = OperandPortSig.create("x1", "int8", "ND", False, (2, 128), "none", (), "none", ())
     weight = OperandPortSig.create("x2", "int8", "FRACTAL_NZ", True, (320, 128), "none", (), "none", ())
     scale = OperandPortSig.create("x2_scale", "fp32", "ND", False, (320,), "none", (), "none", ())

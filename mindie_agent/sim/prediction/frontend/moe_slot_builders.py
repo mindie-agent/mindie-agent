@@ -13,20 +13,24 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    lookup_or,
+    node_primary_dtype,
+)
 from mindie_agent.sim.prediction.operators.moe_routing.leaf import (
     PhysicalSlotWork,
     physical_slot_work,
 )
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import (
     AxisPartition,
     ReshardAction,
@@ -73,20 +77,17 @@ if TYPE_CHECKING:
         def ep(self) -> int: ...
 
 
-def bind_transport_gate(
-    gate: OpSpec, down: OpSpec, *, transport: _Transport, latent: int,
+def bind_transport_gate_logical(
+    gate: LogicalOpNode, down: LogicalOpNode, *, transport: _Transport, latent: int,
     local_rows: float, payload: str, scale: str,
-) -> OpSpec:
-    """Bind one routed-expert matrix to its declared transport representation.
-
-    The receive-side conversion must publish exactly the payload and scale
-    representation the expert gate-up matrix reads, and the first expert
-    branch must return BF16 rows for the declared combine.
-    """
+    gate_abi_input_dtype: str = "", down_abi_output_dtype: str = "",
+) -> LogicalOpNode:
+    """Bind one routed-expert SSA ``LogicalOpNode`` to its declared transport representation."""
+    del scale
     quant = gate.quant
-    abi = gate.precision_abi
-    input_dtype = str(quant.activation_format.value) if quant.activation_format.present else (
-        abi.value.input_dtype if abi.present else ""
+    input_dtype = (
+        str(quant.activation_format.value) if quant.activation_format.present
+        else gate_abi_input_dtype or (node_primary_dtype(gate).value if gate.logical_inputs else "")
     )
     expected_rows = math.ceil(local_rows)
     shape = quant.activation_scale_shape.value_or(())
@@ -101,12 +102,12 @@ def bind_transport_gate(
             input_dtype == transport.payload_dtype
             and (shape == () or (
                 shape == (expected_rows,)
-                and quant.activation_scale_format.value_or("fp32") in {"fp32", "float32"}
+                and quant.activation_scale_format.value_or(DTypeCode.FP32) == DTypeCode.FP32
                 and quant.activation_group_size.value_or(latent) >= latent)))
     elif transport.quantized:
         payload_ok = (
             input_dtype == transport.payload_dtype
-            and quant.activation_scale_format.value_or("fp32") in {"fp32", "float32"}
+            and quant.activation_scale_format.value_or(DTypeCode.FP32) == DTypeCode.FP32
             and quant.activation_group_size.value_or(latent) >= latent
             and shape == (expected_rows,))
     else:
@@ -119,7 +120,10 @@ def bind_transport_gate(
             and tail >= needed)
     if not payload_ok:
         raise ModelingError("moe_transport_gate_requires_matching_quantized_payload")
-    if down.quant.output_format.text_or(down.precision_abi.value.output_dtype if down.precision_abi.present else "") != "bf16":
+    down_out = down.quant.output_format.text_or(
+        down_abi_output_dtype or (down.logical_outputs[0].dtype.value if down.logical_outputs else ""),
+    )
+    if down_out != "bf16":
         raise ModelingError("moe_transport_initial_branch_requires_bf16_expert_output")
     return replace(
         gate,
@@ -127,7 +131,10 @@ def bind_transport_gate(
             gate.ports, activation_producer=Slot.of(NodeId("explicit_transport_quantization")),
             payload_producer=Slot.of(NodeId(payload)) if payload else EMPTY_SLOT,
         ),
-        execution=replace(gate.execution, moe=replace(gate.execution.moe, moe_transport_kind=Slot.of(op_enums.parse_moe_transport_kind(transport.kind)))),
+        execution=replace(
+            gate.execution,
+            moe=replace(gate.execution.moe, moe_transport_kind=Slot.of(op_enums.parse_moe_transport_kind(transport.kind))),
+        ),
         quant=replace(gate.quant, dispatch_dtype=Slot.of(DTypeCode(transport.dispatch_dtype))),
     )
 
@@ -210,108 +217,87 @@ def _exact_slot_realization(
     return {expert: int(count) for expert, count in enumerate(declared)}
 
 
-def bind_expert_slot_work(
-    ops: Sequence[OpSpec],
-    *,
-    slot_work: PhysicalSlotWork,
-    barrier: bool | str = False,
-) -> tuple[OpSpec, ...]:
-    """Attach resolved physical-slot reads to routed grouped-GEMM records.
-
-    Per-rank physical operators bind additive ``weight_read_bytes(rank)`` so
-    summing across EP ranks conserves total routed cold weight reads; multi-rank
-    stochastic cohorts pass ``barrier="rank"`` to bind per-owner order-statistic
-    reads ``rank_barrier_weight_read_bytes(rank)``; single-rank barrier callers
-    pass ``barrier=True`` to bind ``critical_rank_weight_read_bytes()``.
-    """
-    result = []
+def bind_expert_slot_work_logical(
+    nodes: Sequence[LogicalOpNode], *, slot_work: PhysicalSlotWork, barrier: bool | str = False,
+) -> tuple[LogicalOpNode, ...]:
+    """Attach resolved physical-slot reads to routed grouped-GEMM SSA ``LogicalOpNode`` records."""
+    result: list[LogicalOpNode] = []
     barrier_bytes = slot_work.critical_rank_weight_read_bytes()
-    for op in ops:
-        moe = op.execution.moe
-        rank_slot = op.sharding.ep_rank
+    for node in nodes:
+        moe = node.execution.moe
+        rank_slot = node.sharding.ep_rank
         if not rank_slot.present or not (
-            moe.routed_weight_read_bytes.present or op.execution.lowering.matrix_weight_bank_groups.present
+            moe.routed_weight_read_bytes.present or node.execution.lowering.matrix_weight_bank_groups.present
         ):
-            result.append(op)
+            result.append(node)
             continue
         rank = rank_slot.value
         if rank < 0 or rank >= len(slot_work.per_rank_slot_rows):
             raise ModelingError(f"expert_slot_work_rank_invalid:{rank}")
-        mean_bytes = slot_work.weight_read_bytes(rank)
         if barrier == "rank":
             active_bytes = slot_work.rank_barrier_weight_read_bytes(rank)
         elif barrier:
             active_bytes = barrier_bytes
         else:
-            active_bytes = mean_bytes
-        previous = moe.routed_weight_read_bytes.value_or(0.0)
+            active_bytes = slot_work.weight_read_bytes(rank)
         result.append(replace(
-            op,
-            mte2_bytes=max(0.0, float(op.mte2_bytes)
-                           - previous + active_bytes),
-            hbm_bytes=max(0.0, float(op.hbm_bytes)
-                          - previous + active_bytes),
-            quant=replace(op.quant, packed_weight_bytes=Slot.of(int(active_bytes)) if active_bytes.is_integer() else EMPTY_SLOT),
-            execution=replace(op.execution, moe=replace(moe, routed_weight_read_bytes=Slot.of(active_bytes))),
+            node,
+            quant=replace(
+                node.quant,
+                packed_weight_bytes=Slot.of(int(active_bytes)) if active_bytes.is_integer() else EMPTY_SLOT,
+            ),
+            execution=replace(node.execution, moe=replace(moe, routed_weight_read_bytes=Slot.of(active_bytes))),
         ))
     return tuple(result)
 
 
-def bind_expert_slots(
-    ops: Sequence[OpSpec], *, model: ModelSpec, plan: LayerPlan, parallel: ParallelSpec,
+def bind_expert_slots_logical(
+    nodes: Sequence[LogicalOpNode], *, model: ModelSpec, plan: LayerPlan, parallel: ParallelSpec,
     routing: RoutingPolicy, runtime_routing: Mapping[str, JsonValue],
     routing_realization: _SlotRoutingRealization | None, group_tokens: int,
     expert_width: int, latent: int, barrier: bool | str = False,
-) -> list[OpSpec]:
-    """Bind each routed matrix's active weight read to its physical slot plan."""
+) -> tuple[LogicalOpNode, ...]:
+    """Bind each routed SSA matrix's active weight read to its physical slot plan."""
     _, slot_routing = split_routing_features(runtime_routing)
     slot_plan = expert_slot_plan(plan, parallel, routing=slot_routing)
-    exact_realization = _exact_slot_realization(
-        routing_realization, slot_plan, int(plan.num_experts),
-    )
+    exact_realization = _exact_slot_realization(routing_realization, slot_plan, int(plan.num_experts))
     declared = routing_realization.expert_rows if routing_realization is not None else ()
     if declared and len(declared) == int(plan.num_experts):
         assignments = sum(float(value) for value in declared)
         denominator = assignments / max(1, int(plan.top_k))
-        inclusions = tuple(
-            float(value) / denominator if denominator > 0.0 else 0.0
-            for value in declared)
+        inclusions = tuple(float(value) / denominator if denominator > 0.0 else 0.0 for value in declared)
     else:
         rows, _active = routing.expert_moments(model, plan, int(group_tokens))
         denominator = float(group_tokens)
-        inclusions = tuple(
-            float(value) / denominator if denominator > 0.0 else 0.0
-            for value in rows)
+        inclusions = tuple(float(value) / denominator if denominator > 0.0 else 0.0 for value in rows)
     experts = max(1, int(plan.num_experts))
-    gate_unit = float(model.quant.value.matrix_bytes(
-        2 * expert_width, latent, "routed_expert"))
-    down_unit = float(model.quant.value.matrix_bytes(
-        latent, expert_width, "routed_expert"))
+    gate_unit = float(model.quant.value.matrix_bytes(2 * expert_width, latent, "routed_expert"))
+    down_unit = float(model.quant.value.matrix_bytes(latent, expert_width, "routed_expert"))
     gate_work = physical_slot_work(
-        slot_plan=slot_plan, logical_inclusions=inclusions,
-        global_tokens=int(group_tokens),
-        packed_weight_bytes=tuple([gate_unit] * experts),
-        routing_realization=exact_realization)
+        slot_plan=slot_plan, logical_inclusions=inclusions, global_tokens=int(group_tokens),
+        packed_weight_bytes=tuple([gate_unit] * experts), routing_realization=exact_realization,
+    )
     down_work = physical_slot_work(
-        slot_plan=slot_plan, logical_inclusions=inclusions,
-        global_tokens=int(group_tokens),
-        packed_weight_bytes=tuple([down_unit] * experts),
-        routing_realization=exact_realization)
-    kinds = {
-        op.op_id: op.execution.moe.expert_slot_weight_kind.text_or("")
-        for op in ops
-    }
+        slot_plan=slot_plan, logical_inclusions=inclusions, global_tokens=int(group_tokens),
+        packed_weight_bytes=tuple([down_unit] * experts), routing_realization=exact_realization,
+    )
+    kinds = {node.op_id: node.execution.moe.expert_slot_weight_kind.text_or("") for node in nodes}
     gate_bound = {
-        op.op_id: op for op in bind_expert_slot_work(
-            tuple(op for op in ops if kinds[op.op_id] == "gate_up"),
-            slot_work=gate_work, barrier=barrier)
+        node.op_id: node for node in bind_expert_slot_work_logical(
+            tuple(node for node in nodes if kinds[node.op_id] == "gate_up"),
+            slot_work=gate_work, barrier=barrier,
+        )
     }
     down_bound = {
-        op.op_id: op for op in bind_expert_slot_work(
-            tuple(op for op in ops if kinds[op.op_id] == "down"),
-            slot_work=down_work, barrier=barrier)
+        node.op_id: node for node in bind_expert_slot_work_logical(
+            tuple(node for node in nodes if kinds[node.op_id] == "down"),
+            slot_work=down_work, barrier=barrier,
+        )
     }
-    return [gate_bound.get(op.op_id, down_bound.get(op.op_id, op)) for op in ops]
+    return tuple(
+        lookup_or(gate_bound, node.op_id, lookup_or(down_bound, node.op_id, node))
+        for node in nodes
+    )
 
 
 _MOE_ROUTE_FAMILIES = frozenset({
@@ -362,20 +348,22 @@ def derive_ep_alltoall_reshard(
     )
 
 
-def _moe_ancestors_and_descendants(ops: Sequence[OpSpec]) -> tuple[set[str], set[str], set[str]]:
-    """Compute structural ancestor/descendant sets around ``grouped_gemm`` ops."""
-    local_ids = {op.op_id for op in ops}
-    preds = {op.op_id: tuple(d for d in op.deps if d in local_ids) for op in ops}
-    succs: dict[str, list[str]] = {op.op_id: [] for op in ops}
-    for op in ops:
-        for dep in preds[op.op_id]:
-            succs[dep].append(op.op_id)
-    gmm_ids = {op.op_id for op in ops if op.family == "grouped_gemm"}
+def _moe_ancestors_and_descendants_logical(
+    nodes: Sequence[LogicalOpNode],
+) -> tuple[set[str], set[str], set[str]]:
+    """Compute structural ancestor/descendant sets around ``grouped_gemm`` SSA nodes."""
+    local_ids = {node.op_id for node in nodes}
+    preds = {node.op_id: tuple(d for d in node.data_deps if d in local_ids) for node in nodes}
+    succs: dict[str, list[str]] = {node.op_id: [] for node in nodes}
+    for node in nodes:
+        for dep in preds[node.op_id]:
+            succs[dep].append(node.op_id)
+    gmm_ids = {node.op_id for node in nodes if node.semantic_kind == "grouped_gemm"}
     ancestors: set[str] = set()
     stack = list(gmm_ids)
     while stack:
         cur = stack.pop()
-        for dep in preds.get(cur, ()):
+        for dep in lookup_or(preds, cur, ()):
             if dep not in ancestors:
                 ancestors.add(dep)
                 stack.append(dep)
@@ -383,33 +371,39 @@ def _moe_ancestors_and_descendants(ops: Sequence[OpSpec]) -> tuple[set[str], set
     stack = list(gmm_ids)
     while stack:
         cur = stack.pop()
-        for nxt in succs.get(cur, ()):
+        for nxt in lookup_or(succs, cur, ()):
             if nxt not in descendants:
                 descendants.add(nxt)
                 stack.append(nxt)
     return gmm_ids, ancestors, descendants
 
 
-def _classify_moe_op_phases(
-    op: OpSpec, *, gmm_ids: set[str], ancestors: set[str], descendants: set[str],
+def _classify_moe_node_phases_logical(
+    node: LogicalOpNode, *, gmm_ids: set[str], ancestors: set[str], descendants: set[str],
+    has_ep_transport: bool = False, has_fused_work: bool = False,
 ) -> tuple[str, ...]:
-    """Classify one MoE op into its pure mathematical phase(s) (zero recipe strings)."""
-    if op.execution.moe.ffn_category.text_or("") == "shared_expert":
+    """Classify one MoE SSA ``LogicalOpNode`` into its pure mathematical phase(s)."""
+    if node.execution.moe.ffn_category.text_or("") == "shared_expert":
         return ()
-    effects = set(op.execution.fusion.semantic_effects)
-    if op.family == "grouped_gemm":
+    effects = set(node.execution.fusion.semantic_effects)
+    family = node.semantic_kind
+    if family == "grouped_gemm":
+        mega = node.execution.moe.megamoe_geometry
+        mega_comm = mega.present and (mega.value.dispatch_link_bytes > 0.0 or mega.value.combine_link_bytes > 0.0)
         has_ep_exchange = (
-            float(op.link_bytes) > 0.0
-            or op.sharding.comm_group_size.value_or(1) > 1
-            or op.sharding.peer_traffic.present
+            has_ep_transport
+            or mega_comm
+            or node.sharding.comm_group_size.value_or(1) > 1
+            or node.sharding.peer_traffic.present
         )
         is_fused_moe = (
             has_ep_exchange
-            or op.sharding.collective.present
+            or node.sharding.collective.present
+            or mega.present
             or (
-                not op.execution.moe.expert_slot_weight_kind.present
+                not node.execution.moe.expert_slot_weight_kind.present
                 and len(gmm_ids) == 1
-                and float(op.vector_ops) > 0.0
+                and has_fused_work
             )
         )
         if is_fused_moe:
@@ -417,40 +411,43 @@ def _classify_moe_op_phases(
             if has_ep_exchange:
                 phases.insert(0, "cross_rank_dispatch")
             return tuple(phases)
-        w_kind = op.execution.moe.expert_slot_weight_kind.text_or("")
-        if w_kind == "down" or (w_kind != "gate_up" and op.op_id in descendants):
+        w_kind = node.execution.moe.expert_slot_weight_kind.text_or("")
+        if w_kind == "down" or (w_kind != "gate_up" and node.op_id in descendants):
             return ("grouped_expert_gemm_down",)
         return ("grouped_expert_gemm_up",)
-    if op.family in _MOE_ACTIVATION_FAMILIES:
+    if family in _MOE_ACTIVATION_FAMILIES:
         return ("gated_activation",)
-    if op.family == "quantize" and (
-        bool({"swiglu", "situ"} & set(op.execution.fusion.member_recipes))
-        or (op.op_id in descendants and op.op_id in ancestors)
+    if family == "quantize" and (
+        bool({"swiglu", "situ"} & set(node.execution.fusion.member_recipes))
+        or (node.op_id in descendants and node.op_id in ancestors)
     ):
         return ("gated_activation",)
     if "moe_weighted_unpermute" in effects:
         return ("cross_rank_combine",)
-    if op.family in _MOE_COLLECTIVE_FAMILIES:
-        return ("cross_rank_combine",) if op.op_id in descendants else ("cross_rank_dispatch",)
-    if op.family in _MOE_ROUTE_FAMILIES or (op.family == "routing" and op.op_id not in descendants):
+    if family in _MOE_COLLECTIVE_FAMILIES:
+        return ("cross_rank_combine",) if node.op_id in descendants else ("cross_rank_dispatch",)
+    if family in _MOE_ROUTE_FAMILIES or (family == "routing" and node.op_id not in descendants):
         return ("moe_route",)
-    if op.family == "routing" and op.op_id in descendants:
+    if family == "routing" and node.op_id in descendants:
         return ("cross_rank_combine",)
-    if op.op_id in descendants and op.op_id in ancestors:
+    if node.op_id in descendants and node.op_id in ancestors:
         return ("gated_activation",)
-    if gmm_ids and op.op_id in ancestors and op.family in {"elementwise", "cast", "tensor_select"}:
+    if gmm_ids and node.op_id in ancestors and family in {"elementwise", "cast", "tensor_select"}:
         return ("moe_route",)
     return ()
 
 
-def derive_moe_phase_op_ids(ops: Sequence[OpSpec]) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Map MoE block ops into the 6 pure mathematical MoE phases (zero recipe matching)."""
-    gmm_ids, ancestors, descendants = _moe_ancestors_and_descendants(ops)
+def derive_moe_phase_op_ids_logical(
+    nodes: Sequence[LogicalOpNode], *, ep_transport_ids: Collection[str] = (), fused_work_ids: Collection[str] = (),
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Map MoE block SSA nodes into the 6 pure mathematical MoE phases."""
+    gmm_ids, ancestors, descendants = _moe_ancestors_and_descendants_logical(nodes)
+    ep_set, work_set = frozenset(ep_transport_ids), frozenset(fused_work_ids)
     buckets: dict[str, list[str]] = {phase: [] for phase in MOE_PHASE_NAMES}
-    for op in ops:
-        for phase in _classify_moe_op_phases(
-            op,
-            gmm_ids=gmm_ids, ancestors=ancestors, descendants=descendants,
+    for node in nodes:
+        for phase in _classify_moe_node_phases_logical(
+            node, gmm_ids=gmm_ids, ancestors=ancestors, descendants=descendants,
+            has_ep_transport=node.op_id in ep_set, has_fused_work=node.op_id in work_set,
         ):
-            buckets[phase].append(op.op_id)
+            buckets[phase].append(node.op_id)
     return tuple((phase, tuple(buckets[phase])) for phase in MOE_PHASE_NAMES if buckets[phase])

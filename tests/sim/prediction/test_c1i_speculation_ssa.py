@@ -12,8 +12,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
@@ -21,10 +23,8 @@ from mindie_agent.contracts.ir.spine import LinearShardingPlan, LinearShardingRo
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.catalog import load_model
-from mindie_agent.sim.catalog.attention_common import comm_op
 from mindie_agent.sim.catalog.draft import optional_draft_spec
-from mindie_agent.sim.catalog.ops import vector_op
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.graph_rewrite import prepare_affine_ports_logical
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, ResolvedInvocation
 from mindie_agent.sim.ir.affine_legalize import (
     AuthorizedBitRegion,
@@ -41,6 +41,7 @@ from mindie_agent.sim.ir.feature_plan import (
     SpeculativeExecutionPolicy,
 )
 from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     ControlEdgeRecord,
     OpPortContract,
@@ -59,7 +60,6 @@ from mindie_agent.sim.ir.physical_plan import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.speculation import (
-    _build_fused_eh_norm_op,
     _configured_draft_proposal_tokens,
     _declared_draft_mode,
     _draft_sp_enabled,
@@ -67,15 +67,23 @@ from mindie_agent.sim.prediction.frontend.speculation import (
     _explicit_spec_method,
     _lmhead_tp_pad_rows,
     _resolve_draft_c8_arch,
-    _rewrite_mtp_sp_exit,
     _spec_method,
+    build_fused_eh_norm_logical,
+    rewrite_mtp_sp_exit_logical,
 )
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.prediction.values.typed import LoweringValue, produced_values_logical
+from mindie_agent.sim.prediction.values.uses import producer_input_values_logical
+from mindie_agent.sim.schema.case import (
+    Case,
+    RuntimeShardingOverrides,
+    RuntimeSpeculativeInput,
+    RuntimeStackContext,
+    Software,
+)
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from scripts.ci.sim._arch_governance_ratchet import _scan_ag023, _scan_ag025
 
@@ -131,35 +139,32 @@ def _make_mtp_sp_tail(
     global_rows: int,
     hidden_size: int,
     rows: int,
-    trim_family: str | None = None,
-) -> tuple[list[OpSpec], str]:
+    trim_family: Literal["tensor_view", "barrier"] | None = None,
+) -> tuple[tuple[LogicalOpNode, ...], str]:
     tp = global_rows // local_rows
     requests = ("req0",)
-    ffn_out = vector_op(
-        op_id="draft0.s0.l0.join", deps=("draft0.s0.l0.norm2",), stage=0, layer=0,
-        requests=requests, elements=local_rows * hidden_size, ops_per_element=1,
-        dtype="bf16", family="add", phase="draft", recipe="join",
-        shape=Slot.of((local_rows, hidden_size)),
+    local_bytes = local_rows * hidden_size * int(dtype_bytes("bf16"))
+    global_bytes = global_rows * hidden_size * int(dtype_bytes("bf16"))
+    res_src = LogicalOpNode(
+        op_id="draft0.s0.l0.norm2", semantic_kind="add_rmsnorm", layer_idx=0, role="draft",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (local_rows, hidden_size), DTypeCode.BF16, local_bytes),),
+        data_deps=("draft0.s0.l0.o_proj",), control_deps=(), quant_role="norm",
+        stage=0, requests=requests,
     )
-    res_src = vector_op(
-        op_id="draft0.s0.l0.norm2", deps=("draft0.s0.l0.o_proj",), stage=0, layer=0,
-        requests=requests, elements=local_rows * hidden_size, ops_per_element=5,
-        dtype="bf16", family="add_rmsnorm", phase="draft", recipe="add_rmsnorm",
-        shape=Slot.of((local_rows, hidden_size)),
+    ffn_out = LogicalOpNode(
+        op_id="draft0.s0.l0.join", semantic_kind="add", layer_idx=0, role="draft",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (local_rows, hidden_size), DTypeCode.BF16, local_bytes),),
+        data_deps=("draft0.s0.l0.norm2",), control_deps=(), quant_role="vector",
+        stage=0, requests=requests,
     )
-    residual_op = vector_op(
-        op_id="draft0.s0.l0.ffn_residual",
-        deps=(ffn_out.op_id, res_src.op_id),
-        stage=0,
-        layer=0,
-        requests=requests,
-        elements=local_rows * hidden_size,
-        ops_per_element=1,
-        dtype="bf16",
-        family="add",
-        phase="draft",
-        recipe="residual_add",
-        shape=Slot.of((local_rows, hidden_size)),
+    residual_op = LogicalOpNode(
+        op_id="draft0.s0.l0.ffn_residual", semantic_kind="add", layer_idx=0, role="draft",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (local_rows, hidden_size), DTypeCode.BF16, local_bytes),),
+        data_deps=(ffn_out.op_id, res_src.op_id), control_deps=(), quant_role="vector",
+        stage=0, requests=requests,
         ports=OpPortContract(
             input_bindings=Slot.of((
                 PortBindingRecord(NodeId(ffn_out.op_id), PortName("output")),
@@ -173,18 +178,12 @@ def _make_mtp_sp_tail(
             ),
         ),
     )
-    gather_op = comm_op(
-        op_id="draft0.sp_output_gather",
-        deps=(residual_op.op_id,),
-        stage=0,
-        layer=-1,
-        requests=requests,
-        family="allgather",
-        phase="draft",
-        recipe="sp_output_gather",
-        dtype="bf16",
-        link_bytes=global_rows * hidden_size * dtype_bytes("bf16") * (tp - 1) / tp,
-        shape=(global_rows, hidden_size),
+    gather_op = LogicalOpNode(
+        op_id="draft0.sp_output_gather", semantic_kind="allgather", layer_idx=-1, role="draft",
+        logical_inputs=(TensorSpec("x", (local_rows, hidden_size), DTypeCode.BF16, local_bytes),),
+        logical_outputs=(TensorSpec("output", (global_rows, hidden_size), DTypeCode.BF16, global_bytes),),
+        data_deps=(residual_op.op_id,), control_deps=(residual_op.op_id,), quant_role="collective",
+        stage=0, requests=requests,
         ports=OpPortContract(
             input_shape=Slot.of((local_rows, hidden_size)),
             output_shape=Slot.of((global_rows, hidden_size)),
@@ -193,34 +192,29 @@ def _make_mtp_sp_tail(
         ),
         sharding=OpShardingContract(
             group_axis=Slot.of(AxisName("tp")),
+            wire_bytes=Slot.of(global_rows * hidden_size * dtype_bytes("bf16") * (tp - 1) / tp),
             sequence_parallel=Slot.of(SequenceParallelDeclaration(
                 enabled=True, axis=Slot.of(AxisName("tp")), degree=Slot.of(tp), gathered=Slot.of(True),
             )),
         ),
     )
-    ops: list[OpSpec] = [res_src, ffn_out, residual_op, gather_op]
+    nodes: list[LogicalOpNode] = [res_src, ffn_out, residual_op, gather_op]
     previous = gather_op.op_id
     if trim_family is not None:
-        trim_op = vector_op(
-            op_id="draft0.sp_output_trim",
-            deps=(gather_op.op_id,),
-            stage=0,
-            layer=-1,
-            requests=requests,
-            elements=rows * hidden_size,
-            ops_per_element=0,
-            dtype="bf16",
-            family=trim_family,
-            phase="draft",
-            recipe="sp_output_trim",
-            shape=Slot.of((rows, hidden_size)),
+        trim_bytes = rows * hidden_size * int(dtype_bytes("bf16"))
+        trim_op = LogicalOpNode(
+            op_id="draft0.sp_output_trim", semantic_kind=trim_family, layer_idx=-1, role="draft",
+            logical_inputs=(TensorSpec("x", (global_rows, hidden_size), DTypeCode.BF16, global_bytes),),
+            logical_outputs=(TensorSpec("output", (rows, hidden_size), DTypeCode.BF16, trim_bytes),),
+            data_deps=(gather_op.op_id,), control_deps=("draft0.sp_guard",), quant_role="vector",
+            stage=0, requests=requests,
             ports=OpPortContract(
                 control_edges=Slot.of((ControlEdgeRecord(NodeId("draft0.sp_guard")),)),
             ),
         )
-        ops.append(trim_op)
+        nodes.append(trim_op)
         previous = trim_op.op_id
-    return ops, previous
+    return tuple(nodes), previous
 
 
 def test_c1i_global_ag023_zero_and_speculation_ag025_zero() -> None:
@@ -246,7 +240,7 @@ def test_c1i_fused_eh_norm_emits_true_ssa_vector_and_preserves_deps() -> None:
         ("draft0.embedding", "target.hidden"),
         ("draft0.embedding", "draft0.features_from12", "target.hidden"),
     ):
-        op = _build_fused_eh_norm_op(
+        (op,) = build_fused_eh_norm_logical(
             op_id="draft0.eh_norm",
             deps=deps,
             stage=0,
@@ -257,9 +251,8 @@ def test_c1i_fused_eh_norm_emits_true_ssa_vector_and_preserves_deps() -> None:
             phase="draft",
         )
         expected_out = (_BATCH_4, _DUAL_FACTOR * _HIDDEN_4096)
-        assert op.family == "rmsnorm"
-        assert op.recipe == "draft_eh_norm"
-        assert op.deps == deps
+        assert op.semantic_kind == "rmsnorm"
+        assert op.data_deps == deps
         assert op.semantics.present and isinstance(op.semantics.value, VectorSemantics)
         assert op.semantics.value.independent_rows == _BATCH_4
         assert tuple(port.port.value for port in op.ports.tensor_inputs) == (
@@ -269,7 +262,7 @@ def test_c1i_fused_eh_norm_emits_true_ssa_vector_and_preserves_deps() -> None:
         assert op.ports.output_layout.present
         assert op.ports.output_layout.value.shape == Slot.of(expected_out)
         assert op.ports.output_layout.value.storage_shape == Slot.of(expected_out)
-        assert op.ports.output_shape == Slot.of(expected_out)
+        assert op.logical_outputs[0].shape == expected_out
         assert op.execution.lowering.native_kind.value.value == "_fused_eh_norm_kernel"
         assert op.execution.lowering.native_call.value.abi_id.value == "_fused_eh_norm_kernel"
 
@@ -286,7 +279,7 @@ def test_c1i_mtp_sp_exit_emits_ssa_chain_and_legalizes_to_two_aclnn_slices(
     local_rows: int,
     global_rows: int,
     rows: int,
-    trim_family: str | None,
+    trim_family: Literal["tensor_view", "barrier"] | None,
 ) -> None:
     body_ops, previous = _make_mtp_sp_tail(
         local_rows=local_rows,
@@ -295,7 +288,7 @@ def test_c1i_mtp_sp_exit_emits_ssa_chain_and_legalizes_to_two_aclnn_slices(
         rows=rows,
         trim_family=trim_family,
     )
-    rewritten, tail_id, normalized = _rewrite_mtp_sp_exit(
+    rewritten, tail_id, normalized = rewrite_mtp_sp_exit_logical(
         body_ops,
         previous,
         prefix="draft0.",
@@ -321,15 +314,13 @@ def test_c1i_mtp_sp_exit_emits_ssa_chain_and_legalizes_to_two_aclnn_slices(
 
     concat_width = _DUAL_FACTOR * _HIDDEN_4096
     assert concat_op.semantics.present and isinstance(concat_op.semantics.value, VectorSemantics)
-    assert concat_op.ports.output_layout.value.storage_shape == Slot.of((local_rows, concat_width))
-    assert concat_op.ports.output_shape == Slot.of((local_rows, concat_width))
+    assert concat_op.logical_outputs[0].shape == (local_rows, concat_width)
     assert concat_op.execution.lowering.aclnn_symbol.value.value == cann_symbols.Cat
     bindings = {b.producer.value: b.port.value for b in concat_op.ports.input_bindings.value}
     assert bindings == {"draft0.s0.l0.join": "output", "draft0.s0.l0.norm2": "residual"}
 
-    assert gathered_op.deps == ("draft0.sp_residual_concat",)
-    assert gathered_op.ports.output_layout.value.storage_shape == Slot.of((global_rows, concat_width))
-    assert gathered_op.ports.output_shape == Slot.of((global_rows, concat_width))
+    assert gathered_op.data_deps == ("draft0.sp_residual_concat",)
+    assert gathered_op.logical_outputs[0].shape == (global_rows, concat_width)
     assert gathered_op.ports.materialization_reason == Slot.of("materialize")
     assert gathered_op.ports.control_edges == Slot.of((
         ControlEdgeRecord(
@@ -339,9 +330,8 @@ def test_c1i_mtp_sp_exit_emits_ssa_chain_and_legalizes_to_two_aclnn_slices(
     ))
 
     assert final_norm.semantics.present and isinstance(final_norm.semantics.value, NormPointwiseSemantics)
-    assert final_norm.ports.output_layout.value.storage_shape == Slot.of((rows, _HIDDEN_4096))
-    assert final_norm.ports.output_shape == Slot.of((rows, _HIDDEN_4096))
-    assert tuple(p.port.value for p in final_norm.ports.tensor_outputs) == ("norm", "residual", "rstd")
+    assert final_norm.logical_outputs[0].shape == (rows, _HIDDEN_4096)
+    assert tuple(o.name for o in final_norm.logical_outputs) == ("norm", "residual", "rstd")
     expected_controls = (
         Slot.of((ControlEdgeRecord(NodeId("draft0.sp_guard")),))
         if trim_family is not None
@@ -405,7 +395,7 @@ def test_c1i_mtp_sp_exit_ignores_barrier_trim_guard() -> None:
         rows=_TRIM_ROWS_12,
         trim_family="barrier",
     )
-    rewritten, tail_id, normalized = _rewrite_mtp_sp_exit(
+    rewritten, tail_id, normalized = rewrite_mtp_sp_exit_logical(
         body_ops,
         previous,
         prefix="draft0.",
@@ -438,12 +428,13 @@ def test_c1i_typed_feature_essence_and_software_fields_take_precedence() -> None
             ep=_EP4,
             linear_sharding=LinearShardingPlan(((LinearShardingRole.LOGITS, _TP4),)),
         ),
-        metadata=(
-            ("spec_method", "mtp"),
-            ("draft_mode", "mtp"),
-            ("draft_proposal_tokens", 1),
-            ("sequence_parallel", {"implementation": "legacy_sp"}),
+        speculative_input=RuntimeSpeculativeInput(
+            spec_method="mtp",
+            draft_mode="mtp",
+            draft_proposal_tokens=1,
+            draft_proposal_tokens_declared=True,
         ),
+        sharding_overrides=RuntimeShardingOverrides(sp_enabled=Slot.of(True)),
         engine_feature_essence=Slot.of(essence),
     )
     assert _explicit_spec_method(runtime) == "dspark"
@@ -454,16 +445,16 @@ def test_c1i_typed_feature_essence_and_software_fields_take_precedence() -> None
 
     hw_a5 = Hardware(name=_A5, dies=(), arch_family="A5")
     assert _resolve_draft_c8_arch(
-        Software(metadata=(("arch_family", "a3"),)),
+        Software(stack_context=RuntimeStackContext(target_arch="A3")),
         hw_a5,
     ) == "a5"
     hw_generic = Hardware(name="generic_npu", dies=(), arch_family="generic")
     assert _resolve_draft_c8_arch(
-        Software(metadata=(("arch_family", "a5"),)),
+        Software(stack_context=RuntimeStackContext(target_arch="A5")),
         hw_generic,
     ) == ""
 
-    # Explicit draft_mode="none" disables speculation even when stale runtime.metadata is present.
+    # Explicit draft_mode="none" disables speculation even when stale speculative_input is present.
     disabled_essence = EngineFeatureEssenceIR(
         speculative=SpeculativeExecutionPolicy(
             method="none",
@@ -472,11 +463,13 @@ def test_c1i_typed_feature_essence_and_software_fields_take_precedence() -> None
         ),
     )
     disabled_runtime = Software(
-        metadata=(
-            ("spec_method", "mtp"),
-            ("draft_mode", "mtp"),
-            ("draft_proposal_tokens", _MTP_STEPS_3),
-            ("num_speculative_tokens", _MTP_STEPS_3),
+        speculative_input=RuntimeSpeculativeInput(
+            spec_method="mtp",
+            draft_mode="mtp",
+            draft_proposal_tokens=_MTP_STEPS_3,
+            draft_proposal_tokens_declared=True,
+            num_speculative_tokens=_MTP_STEPS_3,
+            num_speculative_tokens_declared=True,
         ),
         engine_feature_essence=Slot.of(disabled_essence),
     )
@@ -490,7 +483,7 @@ def test_c1i_typed_feature_essence_and_software_fields_take_precedence() -> None
     assert draft is not None
     assert _draft_sp_enabled(runtime, draft, is_dspark=True) is True
 
-    # Stripping SP for a draft step synchronizes kernels, metadata, AND engine_feature_essence.
+    # Stripping SP for a draft step synchronizes kernels, sharding_overrides, AND engine_feature_essence.
     view = RequestView("req0", 1, _CONTEXT_512, True, "decode")
     stripped, _, _ = _draft_step_runtime(
         replace(runtime, kernels={"sequence_parallel": {"implementation": "sp"}}),
@@ -503,10 +496,12 @@ def test_c1i_typed_feature_essence_and_software_fields_take_precedence() -> None
         keep_draft_sp=False,
     )
     assert "sequence_parallel" not in stripped.kernels
-    assert all(key != "sequence_parallel" for key, _ in stripped.metadata)
+    assert not stripped.sharding_overrides.sp_enabled.value_or(False)
     assert stripped.engine_feature_essence.value.sequence_parallel.enabled is False
 
 
+# Compiles both A5+A3 16L MTP3+SP plans (~10s local / >15s tier0 budget under A3 farm concurrency).
+@pytest.mark.case_timeout(60)
 def test_c1i_glm53_a5_and_a3_mtp3_sp_affine_legalization_and_work_conservation() -> None:
     a5_case = api.compose_case("glm-5.3-flash", _A5, options={
         "admission_mode": _PROBE,
@@ -564,11 +559,26 @@ def test_c1i_glm53_a5_and_a3_mtp3_sp_affine_legalization_and_work_conservation()
         assert spec.affine_transfer.present
         assert spec.affine_transfer.value.kind == "Slice"
 
-    # Confirm _rank_inputs records both Slice MaterializeGlueOpWitnesses on draft0.final_norm.
-    rank_entry = RankOps(0, invocation.graphs[0])
-    rank_info = _rank_inputs(rank_entry)
+    # Confirm prepare_affine_ports_logical records both Slice MaterializeGlueOpWitnesses on draft0.final_norm.
+    rank0_nodes = invocation.logical_graph.nodes_by_rank[0][1]
+    by_id = {node.op_id: node for node in rank0_nodes}
+    values = {node.op_id: produced_values_logical(node) for node in rank0_nodes}
+    edges = {
+        node.op_id: (tuple(d for d in node.data_deps if d not in node.control_deps), node.control_deps)
+        for node in rank0_nodes
+    }
+
+    def _bind(
+        node: LogicalOpNode,
+        deps: tuple[str, ...],
+        vals: Mapping[str, tuple[LoweringValue, ...]],
+        _by_id: Mapping[str, LogicalOpNode],
+    ) -> tuple[LoweringValue, ...]:
+        return producer_input_values_logical(replace(node, data_deps=deps), vals)
+
+    affine_info = prepare_affine_ports_logical(rank0_nodes, 0, by_id, values, edges, _bind, frozenset(), {})
     for port_name in ("x", "residual"):
-        verdict = rank_info.affine.verdicts[("draft0.final_norm", port_name)]
+        verdict = affine_info.verdicts[("draft0.final_norm", port_name)]
         assert isinstance(verdict, MaterializeGlueOpWitness)
         assert verdict.kind == "Slice"
 

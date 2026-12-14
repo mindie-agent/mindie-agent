@@ -18,14 +18,13 @@ from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.cache import layer_cache_components
 from mindie_agent.sim.catalog.speculative_state import speculative_state_plan
 from mindie_agent.sim.compose.runtime import resolve_case_contracts
-from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
+from mindie_agent.sim.primitives import load_tilelang_calibration
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.stacks.vllm_ascend.adapter import _GDN_A5_MAX_QUERY_TOKENS
 from mindie_agent.sim.stacks.vllm_ascend.speculative import (
     A2_GDN_STRIDED_RECURRENT_MIN_VERIFY_TOKENS,
     resolve_speculative_companion,
 )
-from mindie_agent.sim.templates.fuse_region import resolve_tilelang_profile
 
 DT = "Ascend950DT_9582"
 PR = "Ascend950PR_9579"
@@ -161,12 +160,9 @@ def test_a5_sku_quant_isa_and_tilelang_calibration():
             else:
                 raise AssertionError(f"{sku} accepted a native FP8 cache")
     dt = sim.parse_case(balanced_case(hardware=DT)).machine.dies[0]
-    lowering, calibration_slot = resolve_tilelang_profile(datapath_for_die(dt), calibration_source=SEALED_TILELANG_CALIBRATION, backend="tilelang_simd")
-    assert calibration_slot.present
-    calibration = calibration_slot.value
-    assert lowering.api_tier == "tilelang_simd" and lowering.ub_ceiling_bytes > 0, lowering
-    assert calibration.arch_preset == "npu_arch_3510", "Ascend950DT_tilelang architecture"
-    assert lowering.calibration_sha256 == calibration.envelope_sha256, "Ascend950DT_tilelang provenance"
+    calibration = load_tilelang_calibration(datapath_for_die(dt).arch_id)
+    assert calibration.observed_silicon == dt.sku
+    assert 0 < calibration.ub_ceiling_bytes(uses_simt=False) <= dict(dt.buffers)["ub"]
     assert 0 < calibration.cube_attainment("bf16") <= 1, "Ascend950DT_tilelang BF16 calibration"
 
 

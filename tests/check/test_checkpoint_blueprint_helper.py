@@ -24,7 +24,10 @@ from typing import Any
 
 import pytest
 from mindie_agent.check.checkpoint import (
+    MAX_REMOTE_CHECKPOINT_SCRIPT_BYTES,
     build_remote_checkpoint_scan_script,
+    build_remote_checkpoint_script,
+    check_checkpoint,
     scan_checkpoint_headers,
 )
 from mindie_agent.core.outcome import Deadline
@@ -58,6 +61,143 @@ def _write_safetensors_shard(
         if offset > 0:
             fh.write(payload_fill * offset)
     return path, 8 + len(header_bytes)
+
+
+@pytest.mark.tier1
+def test_checkpoint_preflight_worker_runs_isolated_with_packaged_sources(tmp_path: Path) -> None:
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"hidden_size": 64, "num_attention_heads": 1, "torch_dtype": "bfloat16"}),
+        encoding="utf-8",
+    )
+    _write_safetensors_shard(
+        model / "model.safetensors",
+        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [64, 64], 64 * 64 * 2)},
+    )
+    worker = tmp_path / "checkpoint.py"
+    worker.write_bytes(build_remote_checkpoint_script().encode("utf-8"))
+    assert worker.stat().st_size <= MAX_REMOTE_CHECKPOINT_SCRIPT_BYTES
+    payload = {
+        "model_dir": str(model), "tp_size": 1, "ep_size": 1,
+        "dtype": None, "per_die_hbm_gb": 103.079215104,
+    }
+    proc = run_owned(ProcessSpec(
+        (sys.executable, "-I", "-S", str(worker)), Deadline.from_timeout(20),
+        stdin_bytes=json.dumps(payload).encode("utf-8"),
+    ))
+    assert proc.exit_code == 0, proc.stderr.decode("utf-8", errors="replace")
+    report = json.loads(proc.stdout)
+    assert report["valid"] and report["executed_remotely"]
+    assert report["total_weight_bytes"] == 64 * 64 * 2
+    assert report["head_dim"] == 64 and report["ub_32b_aligned"]
+    assert report["fits_hbm"] and report["hbm_weight_limit_bytes"] == 103_079_215_104 * 95 // 100
+
+
+def _indexed_checkpoint(
+    root: Path, *, projection: str = "q_proj", rows: int = 64,
+    index_layer: int = 0, index_rows: int = 48, declare_index: bool = True,
+) -> tuple[Path, int]:
+    config = {
+        "hidden_size": 32, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 16, "dtype": "bfloat16", "output_gate_type": "sigmoid",
+    }
+    if declare_index:
+        config.update(indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16)
+    (root / "config.json").write_text(json.dumps({"text_config": config}), encoding="utf-8")
+    return _write_safetensors_shard(
+        root / "model.safetensors",
+        {
+            f"layers.0.self_attn.{projection}.weight": ("BF16", [rows, 32], rows * 32 * 2),
+            f"layers.{index_layer}.self_attn.indexer.index_qk_proj.weight": (
+                "BF16", [index_rows, 32], index_rows * 32 * 2,
+            ),
+        },
+        payload_fill=b"\x3d",
+    )
+
+
+@pytest.mark.parametrize(("projection", "rows", "valid"), [
+    ("q_proj", 64, True), ("q_proj", 32, False), ("q_proj", 96, False),
+    ("qkv_proj", 96, True), ("qkv_proj", 64, False),
+    ("k_proj", 16, True), ("v_proj", 32, False),
+])
+def test_indexed_gate_preserves_projection_checks(tmp_path: Path, projection: str, rows: int, valid: bool) -> None:
+    _indexed_checkpoint(tmp_path, projection=projection, rows=rows)
+    report = check_checkpoint(tmp_path)
+    assert report.valid is valid
+    if valid:
+        assert report.head_dim == 16 and report.ub_32b_aligned
+    else:
+        assert any(issue.code == "attention_projection_shape_mismatch" for issue in report.issues)
+
+
+def test_gate_requires_the_same_layers_index_geometry(tmp_path: Path) -> None:
+    _indexed_checkpoint(tmp_path, index_layer=1)
+    assert not check_checkpoint(tmp_path).valid
+    _indexed_checkpoint(tmp_path, declare_index=False)
+    assert not check_checkpoint(tmp_path).valid
+    _indexed_checkpoint(tmp_path, index_rows=47)
+    report = check_checkpoint(tmp_path)
+    assert not report.valid and any(issue.code == "invalid_attention_geometry" for issue in report.issues)
+
+
+@pytest.mark.parametrize("declaration", ["FLOAT", "float", "W4A8_MXFP", None])
+def test_modelslim_float_requires_exact_tensor_declaration(tmp_path: Path, declaration: str | None) -> None:
+    floating = "layers.1.mlp.experts.0.gate_proj.weight"
+    packed = "layers.0.mlp.experts.0.gate_proj.weight"
+    description = {"model_quant_type": "W4A8_MXFP", packed: "W4A8_MXFP", floating + "_scale": "FLOAT"}
+    if declaration is not None:
+        description[floating] = declaration
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(description), encoding="utf-8")
+    (tmp_path / "config.json").write_text('{"head_dim": 16, "dtype": "bfloat16"}', encoding="utf-8")
+    _write_safetensors_shard(tmp_path / "part1.safetensors", {packed: ("U8", [16, 8], 128)})
+    _write_safetensors_shard(tmp_path / "part2.safetensors", {floating: ("BF16", [16, 16], 512)})
+    report = check_checkpoint(tmp_path)
+    assert report.total_weight_bytes == report.estimated_per_die_weight_bytes == 640
+    assert report.valid is (declaration == "FLOAT")
+    if declaration == "FLOAT":
+        limited = check_checkpoint(tmp_path, per_die_hbm_gb=0.0000005)
+        assert limited.fits_hbm is False
+        assert [i.code for i in limited.issues] == ["hbm_weight_overflow"]
+    else:
+        assert [(i.code, i.affected_shards) for i in report.issues] == [
+            ("moe_fake_quant_oom_risk", ("part2.safetensors",))
+        ]
+
+
+@pytest.mark.live_npu
+@pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="Set MINDIE_LIVE_NPU=1 on Ascend")
+def test_checkpoint_indexed_gate_live_npu(tmp_path: Path) -> None:
+    """Execute the accepted projection bytes on the assigned NPU and check measured capacity."""
+    shard, header_end = _indexed_checkpoint(tmp_path)
+    assert check_checkpoint(tmp_path).valid
+    capacity_file = tmp_path / "hbm-bytes"
+    program = """
+import pathlib, sys, torch, torch_npu
+device = torch.device("npu", torch.npu.current_device())
+with open(sys.argv[1], "rb") as weights:
+    weights.seek(int(sys.argv[2]))
+    raw = bytearray(weights.read(64 * 32 * 2))
+weight = torch.frombuffer(raw, dtype=torch.bfloat16).view(64, 32)
+hidden = torch.ones((1, 32), dtype=torch.bfloat16, device=device)
+projected = torch.nn.functional.linear(hidden, weight.to(device))
+q, gate = projected.view(1, 2, 32).chunk(2, dim=-1)
+result = (q * gate.sigmoid()).float().cpu()
+ref = weight.float().sum(dim=1).view(1, 2, 32)
+ref_q, ref_gate = ref.chunk(2, dim=-1)
+torch.testing.assert_close(result, ref_q * ref_gate.sigmoid(), rtol=0.01, atol=0.001)
+pathlib.Path(sys.argv[3]).write_text(str(torch.npu.mem_get_info()[1]))
+"""
+    proc = run_owned(ProcessSpec(
+        (sys.executable, "-c", program, str(shard), str(header_end), str(capacity_file)),
+        Deadline.from_timeout(75),
+    ))
+    assert proc.exit_code == 0, proc.stderr.decode("utf-8", errors="replace")
+    hbm_bytes = int(capacity_file.read_text())
+    report = check_checkpoint(tmp_path, per_die_hbm_gb=hbm_bytes / 1_000_000_000)
+    assert report.valid and report.fits_hbm
+    assert report.hbm_weight_limit_bytes == hbm_bytes * 95 // 100
 
 
 @pytest.mark.tier0
@@ -428,6 +568,7 @@ def test_scan_checkpoint_headers_mocked_163_shard_ssh_under_200kib_and_zero_payl
 
         def read(self, size: int = -1) -> bytes:
             data = self._inner.read(size)
+            assert data is not None
             pos = self._inner.tell()
             if pos > self._max_pos:
                 self._max_pos = pos
@@ -450,6 +591,7 @@ def test_scan_checkpoint_headers_mocked_163_shard_ssh_under_200kib_and_zero_payl
         fh = real_open(file, mode, buffering, *args, **kwargs)
         if "b" in mode and resolved in shard_header_bounds:
             assert buffering == 0, f"Remote header reader must use buffering=0 on shard {resolved}"
+            assert isinstance(fh, io.RawIOBase)
             return _AuditedFile(fh, resolved)
         return fh
 

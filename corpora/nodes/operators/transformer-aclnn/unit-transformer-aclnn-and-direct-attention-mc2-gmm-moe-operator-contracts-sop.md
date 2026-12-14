@@ -28,6 +28,7 @@ provenance:
   attribution: Adapted from CANNBot-Knowledge ops/ascendc/operators/aclnn/transformer
     and operators/direct/transformer documentation
   evidence_refs:
+  - https://gitcode.com/cann/ops-transformer/blob/4891cf6a210bf08a4a9bb26f7c1e2277ed43c860/attention/fused_infer_attention_score/docs/aclnnFusedInferAttentionScoreV5.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/ops/ascendc/operators/aclnn/transformer/attention/fused_infer_attention_score_950.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/ops/ascendc/operators/aclnn/transformer/attention/flash_attention_score_950.md
   - https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/ops/ascendc/operators/aclnn/transformer/attention/block_sparse_attention_950.md
@@ -42,7 +43,7 @@ related:
 - unit-moe-dispatch-gmm-combine-and-alltoallv-routing-sop
 - unit-mhc-pre-post-sinkhorn-knopp-and-engram-gate-fusion-sop
 - unit-ascendc-shmem-symmetric-memory-and-hccl-communication-sop
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 status: active
 summary: Standard operating procedure and operator contract guide for the CANN Transformer
@@ -92,10 +93,10 @@ Apply this SOP when selecting, integrating, or customizing CANN `ops-transformer
 ### Step 1: Attention ACLNN & Direct Contract Compliance
 1. **Layout & `actualSeqLengths` / `actualSeqLengthsKv` Representation**:
    - Match the `inputLayout` string (`"BNSD"`, `"BSND"`, `"BSH"`, `"TND"`, `"NTD"`) to the exact tensor dimension order.
-   - In `"TND"` varlen mode, pass cumulative prefix-sum sequence lengths (`cu_seqlens`, shape `[B]` or `[B+1]` per operator contract) in `actualSeqLengths` / `actualSeqLengthsKv`; in non-`"TND"` padded modes, pass per-batch valid lengths.
+   - For FIA, select lengths from the storage of each input. Packed TND query ends in `actualSeqLengths` are cumulative. Packed non-paged TND KV uses cumulative ends in `actualSeqLengthsKv`. Paged KV requires per-request valid lengths even with a TND query. Padded inputs use per-batch lengths. Check each interface before converting an upstream `cu_seqlens` array that includes a leading zero.
 2. **Sparse Mode & Causal Mask Alignment (`sparseMode` $\in \{0..4\}$)**:
    - `sparseMode = 0`: default mask using full `attenMask` shape.
-   - `sparseMode = 2` (left-up causal) vs `sparseMode = 3` (right-down causal, required for decode/chunked prefill with KV cache) vs `sparseMode = 4` (band/sliding window between `preTokens` and `nextTokens`): pass the compressed `2048 x 2048` boolean/uint8 lower-triangular mask tensor rather than materializing a full `[B, N, S_q, S_kv]` mask in GM.
+   - Check the supported modes before choosing causal alignment. Mode 2 aligns upper left, mode 3 aligns lower right for queries at the tail of a longer KV sequence, and mode 4 uses a band. For FIA paths supporting these modes, pass the required compressed mask with trailing dimensions `2048 x 2048`. Check single-token decode separately.
 3. **Split-KV & `AttentionUpdate` Merge**:
    - When `FusedInferAttentionScore` runs in split-KV FlashDecode mode (or multi-source KV mode), combine partial attention outputs $\{O^{(s)}\}$ and log-sum-exp states $\{\text{LSE}^{(s)}\}$ via `aclnnAttentionUpdate` in FP32.
 

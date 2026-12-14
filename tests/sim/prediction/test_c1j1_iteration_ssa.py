@@ -20,38 +20,37 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog import load_model
-from mindie_agent.sim.catalog.ops import barrier_op
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.feature_plan import (
     DiffusionExecutionPolicy,
     EngineFeatureEssenceIR,
     SpeculativeExecutionPolicy,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import RequestTokenCount, TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpRecurrentContract
 from mindie_agent.sim.ir.op_extended_contracts import RewriteExecutionDeclaration
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.iteration import (
-    _append_non_neural_ngram_propose,
+    _append_non_neural_ngram_propose_logical,
     _async_recover_ssm_commit,
-    _emit_layer_publish_barriers,
-    _has_following_speculative_draft,
+    _emit_layer_publish_barriers_logical,
+    _has_following_speculative_draft_logical,
     _is_non_neural_spec,
-    _LayerPublication,
+    _LayerPublicationLogical,
     _recover_ssm_active,
     _resolve_semantic_context,
     _spec_method,
-    bind_recover_ssm_commits,
+    bind_recover_ssm_commits_logical,
 )
 from mindie_agent.sim.prediction.operators.recurrent.leaf import (
     ASYNC_COMMIT_STREAM,
     COMMIT_INTENT_STAGE,
 )
 from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Software
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.case import RuntimeSpeculativeInput, RuntimeStackContext, Software
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from scripts.ci.check_sim_feature_truth import source_findings
@@ -77,9 +76,9 @@ _LAYERS_4 = 4
 _DECODE_BATCH_4 = 4
 _OUTPUT_TOKENS_48 = 48
 _MTP_ACCEPTANCE_2 = 2.0
-_EXPECTED_AG025_SHAPES = 16
-_EXPECTED_AG025_OPSPECS = 4
-_EXPECTED_RTMETA_COUNT = 2
+_EXPECTED_AG025_SHAPES = 0
+_EXPECTED_AG025_OPSPECS = 0
+_EXPECTED_RTMETA_COUNT = 0
 _EXPECTED_PUBLISH_BARRIERS_4L = 3
 
 
@@ -90,23 +89,21 @@ def _pending_commit_intent(
     layer: int,
     family_kind: str,
     requests: tuple[str, ...],
-) -> OpSpec:
+) -> LogicalOpNode:
     shape = (len(requests), _STATE_HEADS, _STATE_DK, _STATE_DV)
-    return OpSpec(
+    state_bytes = len(requests) * _STATE_HEADS * _STATE_DK * _STATE_DV * 2
+    return LogicalOpNode(
         op_id=op_id,
-        family="elementwise",
-        phase="decode",
+        semantic_kind="elementwise",
+        layer_idx=layer,
+        role="decode",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", shape, DTypeCode.BF16, state_bytes),),
+        data_deps=(dep,),
+        control_deps=(),
+        quant_role="vector",
         stage=0,
-        layer=layer,
         requests=requests,
-        semantic_shape=shape,
-        local_shape=shape,
-        padded_shape=shape,
-        launch_shape=shape,
-        deps=(dep,),
-        recipe="recover_ssm_commit",
-        dtype="bf16",
-        precision_abi=EMPTY_SLOT,
         ports=OpPortContract(
             tensor_inputs=(TensorGeometry(PortName("state"), data_version=Slot.of(f"layer{layer}:v0")),),
         ),
@@ -144,7 +141,7 @@ def test_emit_layer_publish_barriers_uses_barrier_op_contract(
     )
     state_in = (TensorGeometry(PortName("state"), data_version=Slot.of("layer0:v0")),)
     state_out = (TensorGeometry(PortName("state"), data_version=Slot.of("layer0:v1")),)
-    publication = _LayerPublication(
+    publication = _LayerPublicationLogical(
         intent=intent,
         owner="layer0",
         lengths=(_SPEC_VERIFY_QLEN, _SPEC_VERIFY_QLEN),
@@ -154,7 +151,7 @@ def test_emit_layer_publish_barriers_uses_barrier_op_contract(
     )
     deps = ("s0.recover_ssm_commit",)
 
-    (barrier,) = _emit_layer_publish_barriers(
+    (barrier,) = _emit_layer_publish_barriers_logical(
         (publication,),
         family_kind=family_kind,
         phys_dep_tuple=deps,
@@ -162,23 +159,14 @@ def test_emit_layer_publish_barriers_uses_barrier_op_contract(
     )
 
     assert barrier.op_id == "s0.l0.recover_ssm_commit"
-    assert barrier.family == "barrier"
-    assert barrier.recipe == "recover_ssm_state_publish"
-    assert barrier.dtype == "int32"
+    assert barrier.semantic_kind == "barrier"
+    assert barrier.logical_outputs[0].dtype == DTypeCode.INT32
+    assert barrier.logical_outputs[0].shape == (len(selected),)
     assert barrier.stream == barrier_stream
     assert barrier.source_boundary == ""
-    assert not barrier.precision_abi.present
-    assert barrier.deps == deps
-    assert barrier.semantic_shape == (len(selected),)
-    assert barrier.local_shape == (len(selected),)
-    assert barrier.padded_shape == (len(selected),)
-    assert barrier.launch_shape == (len(selected),)
-    assert barrier.flops == 0.0
-    assert barrier.vector_ops == 0.0
-    assert barrier.hbm_bytes == 0.0
-    assert barrier.mte2_bytes == 0.0
-    assert barrier.mte3_bytes == 0.0
-    assert barrier.link_bytes == 0.0
+    assert barrier.data_deps == deps
+    assert barrier.control_deps == deps
+    assert not barrier.execution.lowering.resource_work.present
     assert barrier.ports.component_exit == Slot.of(True)
     assert barrier.ports.control_edges == Slot.of((ControlEdgeRecord(NodeId("s0.recover_ssm_commit")),))
     assert barrier.ports.tensor_inputs == state_in
@@ -188,12 +176,13 @@ def test_emit_layer_publish_barriers_uses_barrier_op_contract(
     assert barrier.execution.rewrite.value.owner_id == Slot.of(NodeId("layer0"))
     assert barrier.execution.rewrite.value.state_effect == Slot.of(True)
     assert barrier.execution.token_work.selected_tokens_by_request == selected
-    assert barrier.notes == ("recover_ssm_logical_layer_state_publish",)
 
 
 def test_typed_speculative_and_diffusion_policies_short_circuit_metadata() -> None:
     assert not _recover_ssm_active(None)
-    assert not _recover_ssm_active(Software(recover_ssm=False, metadata=(("recover_ssm", True),)))
+    assert not _recover_ssm_active(
+        Software(recover_ssm=False, speculative_input=RuntimeSpeculativeInput(async_recover_ssm_commit=True)),
+    )
     assert _recover_ssm_active(Software(recover_ssm=True))
 
     typed_recover_rt = Software(
@@ -215,13 +204,15 @@ def test_typed_speculative_and_diffusion_policies_short_circuit_metadata() -> No
     assert _async_recover_ssm_commit(typed_recover_rt)
     assert not _async_recover_ssm_commit(None)
     assert not _async_recover_ssm_commit(Software())
-    assert _async_recover_ssm_commit(Software(metadata=(("async_recover_ssm_commit", True),)))
+    assert _async_recover_ssm_commit(
+        Software(speculative_input=RuntimeSpeculativeInput(async_recover_ssm_commit=True)),
+    )
 
     assert _spec_method(typed_recover_rt) == "mtp"
     assert not _is_non_neural_spec(typed_recover_rt)
 
     typed_disabled_rt = Software(
-        metadata=(("spec_method", "mtp"),),
+        speculative_input=RuntimeSpeculativeInput(spec_method="mtp"),
         engine_feature_essence=Slot.of(
             EngineFeatureEssenceIR(
                 speculative=SpeculativeExecutionPolicy(method="none", draft_mode="none"),
@@ -257,15 +248,16 @@ def test_typed_speculative_and_diffusion_policies_short_circuit_metadata() -> No
         "req0", _SPEC_VERIFY_QLEN, _CONTEXT_256, True, "decode",
         draft_proposal_tokens=_SPEC_PROPOSALS, draft_advanced_tokens=_SPEC_ACCEPTED,
     )
-    assert not _has_following_speculative_draft((intent,), (view,), typed_ngram_rt)
-    assert _has_following_speculative_draft((intent,), (view,), typed_recover_rt)
+    assert not _has_following_speculative_draft_logical((intent,), (view,), typed_ngram_rt)
+    assert _has_following_speculative_draft_logical((intent,), (view,), typed_recover_rt)
 
-    committed = barrier_op(
-        op_id="token_commit", deps=("accept",), stage=0, layer=-1,
-        requests=("req0",), phase="decode", recipe="token_commit", shape=(1,),
+    committed = LogicalOpNode(
+        op_id="token_commit", semantic_kind="barrier", layer_idx=-1, role="decode",
+        logical_inputs=(), logical_outputs=(TensorSpec("output", (1,), DTypeCode.INT32, 4),),
+        data_deps=("accept",), control_deps=(), quant_role="barrier", stage=0, requests=("req0",),
     )
-    gpu_ops = _append_non_neural_ngram_propose(
-        [committed],
+    gpu_ops = _append_non_neural_ngram_propose_logical(
+        (committed,),
         spec_method="ngram",
         declared_runtime=typed_ngram_rt,
         runtime=typed_ngram_rt,
@@ -281,11 +273,11 @@ def test_typed_speculative_and_diffusion_policies_short_circuit_metadata() -> No
     assert gpu_ops[2].execution.speculation.prompt_lookup_max == Slot.of(_PROMPT_LOOKUP_MAX)
 
     host_ngram_rt = Software(
-        metadata=(("model_runner_v2", False),),
+        stack_context=RuntimeStackContext(model_runner_v2=Slot.of(False)),
         engine_feature_essence=typed_ngram_rt.engine_feature_essence,
     )
-    host_ops = _append_non_neural_ngram_propose(
-        [committed],
+    host_ops = _append_non_neural_ngram_propose_logical(
+        (committed,),
         spec_method="ngram",
         declared_runtime=host_ngram_rt,
         runtime=host_ngram_rt,
@@ -319,7 +311,7 @@ def test_path_b_retained_kda_and_gdn_commit_kernels_preserve_4d_shapes_and_bindi
     )
     typed_async_rt = Software(
         recover_ssm=True,
-        metadata=(("recover_ssm_readiness", "shipping"),),
+        speculative_input=RuntimeSpeculativeInput(recover_ssm_readiness="shipping"),
         engine_feature_essence=Slot.of(
             EngineFeatureEssenceIR(
                 speculative=SpeculativeExecutionPolicy(
@@ -344,7 +336,7 @@ def test_path_b_retained_kda_and_gdn_commit_kernels_preserve_4d_shapes_and_bindi
             layer=1, family_kind="kda", requests=("req0",),
         ),
     )
-    kda_bound = bind_recover_ssm_commits(
+    kda_bound = bind_recover_ssm_commits_logical(
         kda_intents,
         views=(view,),
         acceptance_events={"req0": "accept"},
@@ -364,24 +356,23 @@ def test_path_b_retained_kda_and_gdn_commit_kernels_preserve_4d_shapes_and_bindi
     plan_op = kda_by_id["s0.kda_prepare_commit_plan"]
     conv_op = kda_by_id["s0.kda_compact_conv_state"]
     commit_op = kda_by_id["s0.recover_ssm_commit"]
-    assert plan_op.local_shape == plan_op.padded_shape == plan_op.launch_shape == (1,)
-    assert plan_op.kernel_binding.value.kernel_id == "_prepare_commit_plan_kernel"
+    assert plan_op.logical_outputs[0].shape == (1,)
+    assert plan_op.execution.lowering.native_kind.value.value == "_prepare_commit_plan_kernel"
     assert plan_op.stream == ASYNC_COMMIT_STREAM
-    assert len(conv_op.local_shape) == 4
-    assert conv_op.local_shape == conv_op.padded_shape == conv_op.launch_shape
-    assert conv_op.kernel_binding.value.kernel_id == "_compact_conv_state_kernel"
+    assert len(conv_op.logical_outputs[0].shape) == 4
+    assert conv_op.execution.lowering.native_kind.value.value == "_compact_conv_state_kernel"
     assert conv_op.stream == ASYNC_COMMIT_STREAM
-    assert commit_op.local_shape == (1, 2, _STATE_HEADS, _STATE_DV)
-    assert commit_op.padded_shape == commit_op.launch_shape == commit_op.local_shape
+    assert commit_op.logical_outputs[0].shape == (1, 2, _STATE_HEADS, _STATE_DV)
     assert commit_op.source_boundary == "kernel"
-    assert commit_op.owner_schedule.present
+    assert commit_op.execution.lowering.active_aivs.present
+    assert commit_op.execution.lowering.launched_blocks.present
+    assert commit_op.execution.lowering.native_call.present
     assert commit_op.stream == ASYNC_COMMIT_STREAM
     for layer_id in ("s0.l0.recover_ssm_commit", "s0.l1.recover_ssm_commit"):
         pub = kda_by_id[layer_id]
-        assert pub.family == "barrier"
-        assert pub.recipe == "recover_ssm_state_publish"
+        assert pub.semantic_kind == "barrier"
         assert pub.stream == ASYNC_COMMIT_STREAM
-        assert pub.hbm_bytes == 0.0 and pub.vector_ops == 0.0
+        assert not pub.execution.lowering.resource_work.present
 
     gdn_intents = (
         _pending_commit_intent(
@@ -393,7 +384,7 @@ def test_path_b_retained_kda_and_gdn_commit_kernels_preserve_4d_shapes_and_bindi
             layer=1, family_kind="gdn", requests=("req0",),
         ),
     )
-    gdn_bound = bind_recover_ssm_commits(
+    gdn_bound = bind_recover_ssm_commits_logical(
         gdn_intents,
         views=(view,),
         acceptance_events={"req0": "accept"},
@@ -403,13 +394,14 @@ def test_path_b_retained_kda_and_gdn_commit_kernels_preserve_4d_shapes_and_bindi
     )
     gdn_by_id = {op.op_id: op for op in gdn_bound}
     gdn_commit = gdn_by_id["s0.recover_ssm_commit"]
-    assert gdn_commit.local_shape == (1, 2, _STATE_HEADS, _STATE_DV)
-    assert gdn_commit.padded_shape == gdn_commit.launch_shape == gdn_commit.local_shape
+    assert gdn_commit.logical_outputs[0].shape == (1, 2, _STATE_HEADS, _STATE_DV)
     assert gdn_commit.source_boundary == "kernel"
-    assert gdn_commit.owner_schedule.present
+    assert gdn_commit.execution.lowering.active_aivs.present
+    assert gdn_commit.execution.lowering.launched_blocks.present
+    assert gdn_commit.execution.lowering.native_call.present
     assert gdn_commit.stream == ASYNC_COMMIT_STREAM
-    assert gdn_by_id["s0.l0.recover_ssm_commit"].family == "barrier"
-    assert gdn_by_id["s0.l1.recover_ssm_commit"].family == "barrier"
+    assert gdn_by_id["s0.l0.recover_ssm_commit"].semantic_kind == "barrier"
+    assert gdn_by_id["s0.l1.recover_ssm_commit"].semantic_kind == "barrier"
 
 
 @pytest.mark.parametrize(("model_id", "sku", "options", "request_spec", "expected_barriers"), [
@@ -479,10 +471,16 @@ def test_live_models_compile_and_conserve_work(
     plan.validate_executable_abis()
     conservation = plan.verify_work_conservation()
     assert conservation.present and conservation.value.is_clean
-    barriers = [op for op in inv.graphs[0] if op.recipe == "recover_ssm_state_publish"]
+    barriers = [
+        op for op in inv.logical_graphs[0]
+        if op.execution.recurrent.state_contract == Slot.of("state_publish")
+    ]
     assert len(barriers) == expected_barriers
     assert all(
-        b.family == "barrier" and b.hbm_bytes == 0.0 and b.vector_ops == 0.0 and b.dtype == "int32"
+        b.semantic_kind == "barrier"
+        and not b.execution.lowering.resource_work.present
+        and b.logical_outputs[0].logical_bytes == 0
+        and b.logical_outputs[0].dtype == DTypeCode.INT32
         for b in barriers
     )
 

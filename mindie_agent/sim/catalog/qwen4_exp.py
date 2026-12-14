@@ -13,7 +13,7 @@
 [Role]
   Normalize per-layer n-gram conv PLE tables (1-based ``ple_layer_ids``, prime
   head layouts, conv kernel), low-rank gated hyper-connection matrices, QSA
-  indexer weight terms, pure L1 PLE ``OpSpec`` lowering, and shared-slab pool
+  indexer weight terms, pure L1 PLE ``LogicalOpNode`` lowering, and shared-slab pool
   breakdown delegation to canonical ``catalog.cache_pools.evaluate_hybrid_pool_receipt``.
 
 [Invariants]
@@ -33,7 +33,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindie_agent.sim.catalog.cache_pools import (
@@ -49,7 +48,12 @@ from mindie_agent.sim.catalog.draft_weights import (
     lowrank_hc_draft_terms,
 )
 from mindie_agent.sim.catalog.hf_value_formats import native_dtype
-from mindie_agent.sim.catalog.ops import comm_op, gemm_op, vector_op, with_host_staging
+from mindie_agent.sim.catalog.ops import (
+    comm_logical,
+    gemm_logical,
+    vector_logical,
+    with_host_staging_logical,
+)
 from mindie_agent.sim.catalog.speculative_state import (
     PHASE_DECODE,
 )
@@ -61,8 +65,10 @@ from mindie_agent.sim.ir.bindings import (
     PortName,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.leaf_linkage import SpeculativeStepContract
 from mindie_agent.sim.ir.leaf_specs import CausalConvParams, RecurrentKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract, PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
@@ -75,16 +81,9 @@ from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import wire_array, wire_integer
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import EngramSpec, EngramTableSpec, merge_source
-from mindie_agent.sim.schema.operators import (
-    OpSpec,
-    OwnerMemoryResidency,
-    OwnerScheduleSpec,
-    SerialPhaseSpec,
-)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.tensors import TensorLayout
 
@@ -121,20 +120,15 @@ INT8_SCALE_BYTES = 4
 MXFP8_SCALE_BYTES = 1
 PLE_HBM_SECTOR_BYTES = 128
 PLE_OWNER_CAPACITY_DEFAULT = 64
-PLE_UVA_RECIPE = "ple_host_uva_lookup"
 PLE_QUANTIZED_FORMATS = frozenset({"int8", "mxfp8"})
 PLE_FLOAT_FORMATS = frozenset({"bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
 DEFAULT_PLE_DIVISOR = 128
-PLE_GATE_OPS_PER_ELEM = 6.0
 PLE_LOOKUP_OPS_PER_ELEM = 2.0
-PLE_ALLREDUCE_TRAFFIC_FACTOR = 2
-PLE_RESIDENCY_DOUBLE_BUFFER = 2
-PLE_GATE_READ_HC_FACTOR = 2
 PLE_GATE_WRITE_HC_FACTOR = 2
-PLE_CONV_OPS_FACTOR = 2
-PLE_CONV_BIAS_OPS = 2
-PLE_GATE_NORM_OPS_PER_ELEM = 4.0
-PLE_GATE_BLEND_OPS_PER_ELEM = 2.0
+PLE_NGRAM_IDS_KERNEL = "_ple_ngram_ids_kernel"
+PLE_GATE_KERNEL = "_ple_gate_kernel"
+PLE_CONV_DECODE_KERNEL = "_ple_conv_decode_kernel"
+PLE_CONV_SPEC_KERNEL = "_ple_conv_spec_kernel"
 
 QWEN4_EXP_PLE_SOURCE: dict[str, str] = SourceRef(
     repository="vllm-project/vllm-ascend",
@@ -283,13 +277,7 @@ def ple_lookup_format(model: ModelSpec, runtime: Slot[Software] = EMPTY_SLOT) ->
     marker_fmt = _table_marker_format(model.quant.value) if model.quant.present else ""
     if marker_fmt in PLE_FLOAT_FORMATS:
         return marker_fmt
-    fields = runtime.value.metadata if runtime.present else ()
-    declared = str(declared_field(fields, "ple_lookup_format").value_or("") or "").strip().lower()
     pass_active = runtime.present and "ple_quantized_lookup" in runtime.value.lowering_passes
-    if declared:
-        if declared in PLE_QUANTIZED_FORMATS or declared in PLE_FLOAT_FORMATS:
-            return _normalize_float_format(declared)
-        raise ModelingError(f"ple_lookup_format_unsupported:{declared}")
     if marker_fmt in PLE_QUANTIZED_FORMATS:
         return marker_fmt
     if pass_active:
@@ -324,324 +312,173 @@ def _ple_read_bytes(
     return float(int(hits_local) * row_bytes)
 
 
-def _runtime_aiv_capacity(runtime: Slot[Software]) -> int:
-    """Optional hardware AIV core ceiling from runtime metadata; 0 means hardware-unbound."""
-    if not runtime.present:
-        return 0
-    fields = runtime.value.metadata if runtime.present else ()
-    raw = declared_field(fields, "aiv_cores").value_or(0) or declared_field(fields, "die_aiv_cores").value_or(0) or 0
-    return max(0, wire_integer(raw or 0, "catalog_numeric_value_invalid"))
-
-
-def _ple_lookup_owner_schedule(
-    hits_local: int,
-    read_bytes: float,
-    write_bytes: float,
-    index_ops: float,
-    dequant_ops: float,
-    row_bytes: int,
-    *,
-    aiv_capacity: int = 0,
-) -> OwnerScheduleSpec:
+def _ple_owners(tiles: int, aiv_capacity: int) -> int:
     cap = aiv_capacity if aiv_capacity > 0 else PLE_OWNER_CAPACITY_DEFAULT
-    tiles = max(1, int(hits_local))
-    owners = max(1, min(cap, tiles))
-    max_tiles = _ceil_div(tiles, owners)
-    owner_share = float(max_tiles) / float(tiles)
-    per_owner_read = read_bytes * owner_share
-    per_owner_write = write_bytes * owner_share
-    phases = [
-        SerialPhaseSpec("index_address", "vec_alu", index_ops * owner_share, "op"),
-        SerialPhaseSpec("table_gather", "mte2", per_owner_read, "bytes"),
-    ]
-    if dequant_ops > 0.0:
-        phases.append(SerialPhaseSpec("table_dequant", "vec_alu", dequant_ops * owner_share, "op"))
-    phases.append(SerialPhaseSpec("activation_publish", "mte3", per_owner_write, "bytes"))
-    return OwnerScheduleSpec(
-        owner_kind="aiv",
-        tiling_strategy="lookup_row_owners",
-        parallel_axis="lookup_rows",
-        work_tiles=tiles,
-        launched_owners=owners,
-        active_owners=owners,
-        total_owners=cap,
-        max_tiles_per_owner=max_tiles,
-        residency=OwnerMemoryResidency(
-            ub_live_bytes=max(
-                PLE_HBM_SECTOR_BYTES,
-                max_tiles * max(1, row_bytes) * PLE_RESIDENCY_DOUBLE_BUFFER,
-            ),
-            ub_capacity_bytes=0,
-            owner_mte2_bytes=per_owner_read,
-            owner_mte3_bytes=per_owner_write,
-            shared_hbm_read_bytes=read_bytes,
-            shared_hbm_write_bytes=write_bytes,
-            l2_admission_mode="bypass",
-        ),
-        serial_phases=tuple(phases),
-        dispatch_envelope_source="L1_structural_ple",
-    )
+    return max(1, min(cap, max(1, int(tiles))))
 
 
-def _ple_gate_owner_schedule(
-    padded_tokens: int,
-    hc_mult: int,
-    hidden: int,
-    act_bytes: int,
-    read_bytes: float,
-    write_bytes: float,
-    *,
-    aiv_capacity: int = 0,
-) -> OwnerScheduleSpec:
-    cap = aiv_capacity if aiv_capacity > 0 else PLE_OWNER_CAPACITY_DEFAULT
-    rows = max(1, int(padded_tokens))
-    owners = max(1, min(cap, rows))
-    max_tiles = _ceil_div(rows, owners)
-    owner_share = float(max_tiles) / float(rows)
-    per_owner_read = read_bytes * owner_share
-    per_owner_write = write_bytes * owner_share
-    elems_per_owner = float(max_tiles * hc_mult * hidden)
-    return OwnerScheduleSpec(
-        owner_kind="aiv",
-        tiling_strategy="token_row_reduction",
-        parallel_axis="token_rows",
-        work_tiles=rows,
-        launched_owners=owners,
-        active_owners=owners,
-        total_owners=cap,
-        max_tiles_per_owner=max_tiles,
-        residency=OwnerMemoryResidency(
-            ub_live_bytes=max(PLE_HBM_SECTOR_BYTES, int(hc_mult * hidden * act_bytes)),
-            ub_capacity_bytes=0,
-            owner_mte2_bytes=per_owner_read,
-            owner_mte3_bytes=per_owner_write,
-            shared_hbm_read_bytes=read_bytes,
-            shared_hbm_write_bytes=write_bytes,
-            l2_admission_mode="reuse",
-        ),
-        serial_phases=(
-            SerialPhaseSpec("kv_query_load", "mte2", per_owner_read, "bytes"),
-            SerialPhaseSpec("rms_norm_dot", "vec_alu", elems_per_owner * PLE_GATE_NORM_OPS_PER_ELEM, "op"),
-            SerialPhaseSpec("gate_blend", "vec_alu", elems_per_owner * PLE_GATE_BLEND_OPS_PER_ELEM, "op"),
-            SerialPhaseSpec("gated_store", "mte3", per_owner_write, "bytes"),
-        ),
-        dispatch_envelope_source="L1_structural_ple",
-    )
+def _ple_conv_lengths(views: Sequence[RequestView], padded_tokens: int, mode: str) -> tuple[int, ...]:
+    """Preserve per-request sequence lengths for PLE short-conv instead of folding B>1 into batch=1."""
+    lengths = tuple(max(1, int(v.q_len)) for v in views if int(v.q_len) > 0)
+    if not lengths:
+        return (padded_tokens,) if padded_tokens > 0 else ()
+    total = sum(lengths)
+    if total < padded_tokens:
+        pad = padded_tokens - total
+        return (*lengths, pad) if mode == "prefill" else (*lengths, *(1,) * pad)
+    return lengths
 
 
-def _build_ple_table_lookup_op(
+def _build_ple_table_lookup_logical(
     *, prefix: str, table: EngramTableSpec, query_id: str, stage: int, layer: int,
-    requests: tuple[str, ...], mode: str, padded_tokens: int, embed: int,
-    width: int, lookups: int, hits_local: int, lookup_format: str,
-    act_dtype: str, read_bytes: float, activation_bytes: float, dequant_ops: float,
-    tp: int, has_host: bool, aiv_capacity: int,
-) -> OpSpec:
+    requests: tuple[str, ...], mode: str, padded_tokens: int, embed: int, width: int,
+    lookups: int, hits_local: int, act_dtype: str, read_bytes: float, tp: int, has_host: bool, aiv_capacity: int,
+) -> LogicalOpNode:
+    """Emit pure SSA PLE table lookup ``LogicalOpNode``."""
     token_work = OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups))
-    sharding = OpShardingContract(tp=Slot.of(tp))
-    provenance = OpaqueProvenance.from_diagnostic("columns_per_table", str(embed // width))
+    sharding, provenance = OpShardingContract(tp=Slot.of(tp)), OpaqueProvenance.from_diagnostic("columns_per_table", str(embed // width))
     if has_host:
-        host = vector_op(
-            op_id=f"{prefix}.ple_host_uva_t{table.table_id}", deps=(query_id,),
-            stage=stage, layer=layer, requests=requests,
-            elements=0, ops_per_element=0.0,
-            dtype=act_dtype, family="engram_rh2d", phase=mode,
-            recipe=PLE_UVA_RECIPE, shape=Slot.of((padded_tokens, embed)),
-            read_bytes_override=Slot.of(0.0), write_bytes_override=Slot.of(0.0),
-            sharding=sharding, provenance=provenance,
-            execution=OpExecutionContract(token_work=token_work),
+        host = vector_logical(
+            op_id=f"{prefix}.ple_host_uva_t{table.table_id}", deps=(query_id,), stage=stage, layer=layer,
+            requests=requests, dtype=act_dtype, family="engram_rh2d", phase=mode, shape=(padded_tokens, embed),
+            sharding=sharding, provenance=provenance, execution=OpExecutionContract(token_work=token_work),
         )
-        return with_host_staging(
-            host, host_read_bytes=read_bytes, transfer_bytes=read_bytes,
-            host_vector_ops=float(lookups * PLE_LOOKUP_OPS_PER_ELEM),
-        )
-    sector_read = _ple_read_bytes(hits_local, width, lookup_format, sector_aligned=True)
-    index_pack_ops = float(lookups * PLE_LOOKUP_OPS_PER_ELEM + hits_local * width)
-    sched = _ple_lookup_owner_schedule(
-        hits_local, sector_read, activation_bytes, index_pack_ops, dequant_ops,
-        _ple_row_bytes(width, lookup_format), aiv_capacity=aiv_capacity,
-    )
-    lookup = vector_op(
-        op_id=f"{prefix}.ple_device_lookup_t{table.table_id}", deps=(query_id,),
-        stage=stage, layer=layer, requests=requests,
-        elements=max(1, padded_tokens * embed),
-        ops_per_element=PLE_LOOKUP_OPS_PER_ELEM, dtype=act_dtype,
-        family="engram_gather", phase=mode, recipe="ple_device_lookup",
-        shape=Slot.of((padded_tokens, embed)),
-        read_bytes_override=Slot.of(sector_read),
-        write_bytes_override=Slot.of(activation_bytes),
-        vector_ops_override=Slot.of(index_pack_ops + dequant_ops),
+        return with_host_staging_logical(host, host_read_bytes=read_bytes, transfer_bytes=read_bytes, host_vector_ops=float(lookups * PLE_LOOKUP_OPS_PER_ELEM))
+    owners = _ple_owners(hits_local, aiv_capacity)
+    return vector_logical(
+        op_id=f"{prefix}.ple_device_lookup_t{table.table_id}", deps=(query_id,), stage=stage, layer=layer,
+        requests=requests, dtype=act_dtype, family="engram_gather", phase=mode, shape=(padded_tokens, embed),
         sharding=sharding, provenance=provenance,
         execution=OpExecutionContract(
             token_work=token_work,
-            lowering=OpLoweringContract(
-                invocation_class=Slot.of("vector"), vector_submode=Slot.of("outer_axis_reduction"),
-                launched_blocks=Slot.of(sched.launched_owners), active_aivs=Slot.of(sched.active_owners),
-            ),
+            lowering=OpLoweringContract(invocation_class=Slot.of("vector"), vector_submode=Slot.of("outer_axis_reduction"), launched_blocks=Slot.of(owners), active_aivs=Slot.of(owners)),
         ),
     )
-    return replace(lookup, owner_schedule=Slot.of(sched))
 
 
-def lower_ple(
-    *, prefix: str, plan: LayerPlan, stage: int, deps: str, model: ModelSpec,
-    parallel: ParallelSpec, quant: QuantSpec, mode: str, padded_tokens: int,
-    views: Sequence[RequestView], runtime: Slot[Software],
-) -> tuple[list[OpSpec], str]:
-    """Emit pure L1 PLE ``OpSpec``s (hardware-agnostic; zero L1->L3 imports)."""
+def _lower_ple_logical(
+    *, prefix: str, plan: LayerPlan, stage: int, deps: str, model: ModelSpec, parallel: ParallelSpec,
+    quant: QuantSpec, mode: str, padded_tokens: int, views: Sequence[RequestView], runtime: Slot[Software],
+    aiv_capacity: int = 0,
+) -> tuple[list[LogicalOpNode], str]:
+    """Emit pure L1 SSA PLE ``LogicalOpNode``s (hardware-agnostic; zero L1->L3 imports)."""
     if not model.engram.present or not is_ple_engram(model.engram.value):
         raise ModelingError(f"catalog_ple_missing:layer{plan.index}")
     engram = model.engram.value
     engram.validate()
-    requests = tuple(view.request_id for view in views)
-    h = int(model.hidden_size)
-    hc_mult = int(plan.hc_mult or 1)
-    columns = int(engram.columns_per_table)
-    width = int(engram.width)
-    embed = columns * width
-    act_dtype = str(model.activation_dtype or "").strip()
-    act_bytes = exact_element_bytes(1, act_dtype)
-    lookups = max(1, int(padded_tokens) * int(engram.lookups_per_token_per_table))
-    lookup_format = ple_lookup_format(model, runtime)
-    hits_local = _ple_owned_hits(lookups, parallel.tp)
-    read_bytes = _ple_read_bytes(hits_local, width, lookup_format)
-    aiv_capacity = _runtime_aiv_capacity(runtime)
-    conv_k = ple_conv_kernel_size(engram)
-    state_bytes = ple_conv_state_bytes(model, runtime) * max(1, len(views))
-    conv_input = float(padded_tokens * hc_mult * h * act_bytes)
-    gated_output = float(padded_tokens * hc_mult * h * act_bytes)
-    outer_residual = float(padded_tokens * hc_mult * h * act_bytes)
-    activation_bytes = float(int(padded_tokens) * columns * width * act_bytes)
-    dequant_ops = float(hits_local * width) if lookup_format in PLE_QUANTIZED_FORMATS else 0.0
+    requests, h, hc_mult = tuple(view.request_id for view in views), int(model.hidden_size), int(plan.hc_mult or 1)
+    columns, width = int(engram.columns_per_table), int(engram.width)
+    embed, act_dtype = columns * width, str(model.activation_dtype or "").strip()
+    act_bytes, lookups = exact_element_bytes(1, act_dtype), max(1, int(padded_tokens) * int(engram.lookups_per_token_per_table))
+    lookup_format, hits_local = ple_lookup_format(model, runtime), _ple_owned_hits(lookups, parallel.tp)
+    read_bytes, conv_k = _ple_read_bytes(hits_local, width, lookup_format), ple_conv_kernel_size(engram)
     has_host = bool(runtime.value.engram_cpu_offload if runtime.present else False)
-    prefill_lengths = tuple(view.logical_q_len for view in views
-                            if view.phase == "prefill" and view.logical_q_len > 0)
-    ops: list[OpSpec] = []
-    last = ""
+    prefill_lengths = tuple(v.logical_q_len for v in views if v.phase == "prefill" and v.logical_q_len > 0)
+    gate_owners = _ple_owners(padded_tokens, aiv_capacity)
+    is_spec_decode = mode == "verify" or any(not v.padding and v.phase in {"decode", "verify"} and int(v.q_len) > 1 for v in views)
+    nodes, last = list[LogicalOpNode](), ""
     for table in engram.tables:
         if table.layer_id != plan.index:
             continue
-        query = vector_op(
-            op_id=f"{prefix}.ple_ngram_ids_t{table.table_id}", deps=(deps,),
-            stage=stage, layer=plan.index, requests=requests,
-            elements=lookups, ops_per_element=PLE_LOOKUP_OPS_PER_ELEM,
-            dtype="fp32", family="engram_query", phase=mode, recipe="ple_ngram_ids",
-            shape=Slot.of((padded_tokens, engram.lookups_per_token_per_table)),
+        query = vector_logical(
+            op_id=f"{prefix}.ple_ngram_ids_t{table.table_id}", deps=(deps,), stage=stage, layer=plan.index,
+            requests=requests, dtype="fp32", family="engram_query", phase=mode, shape=(padded_tokens, engram.lookups_per_token_per_table),
             provenance=OpaqueProvenance.from_pairs((("columns_per_table", str(columns)),)),
-            execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups))),
+            execution=OpExecutionContract(
+                token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups)),
+                lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(PLE_NGRAM_IDS_KERNEL))),
+            ),
         )
-        ops.append(query)
-        lookup = _build_ple_table_lookup_op(
-            prefix=prefix, table=table, query_id=query.op_id, stage=stage,
-            layer=plan.index, requests=requests, mode=mode,
-            padded_tokens=padded_tokens, embed=embed, width=width,
-            lookups=lookups, hits_local=hits_local, lookup_format=lookup_format,
-            act_dtype=act_dtype, read_bytes=read_bytes, activation_bytes=activation_bytes,
-            dequant_ops=dequant_ops, tp=parallel.tp, has_host=has_host,
-            aiv_capacity=aiv_capacity,
+        lookup = _build_ple_table_lookup_logical(
+            prefix=prefix, table=table, query_id=query.op_id, stage=stage, layer=plan.index, requests=requests,
+            mode=mode, padded_tokens=padded_tokens, embed=embed, width=width, lookups=lookups, hits_local=hits_local,
+            act_dtype=act_dtype, read_bytes=read_bytes, tp=parallel.tp, has_host=has_host, aiv_capacity=aiv_capacity,
         )
-        ops.append(lookup)
+        nodes.extend((query, lookup))
         gathered = lookup.op_id
         if parallel.tp > 1:
-            reduce = comm_op(
-                op_id=f"{prefix}.ple_allreduce_t{table.table_id}", deps=(gathered,),
-                stage=stage, layer=plan.index, requests=requests,
-                family="tp_allreduce", phase=mode, recipe="ple_tp_allreduce",
-                dtype=act_dtype,
-                link_bytes=float(
-                    PLE_ALLREDUCE_TRAFFIC_FACTOR * padded_tokens * embed * act_bytes
-                    * (parallel.tp - 1) / parallel.tp
-                ),
-                shape=(padded_tokens, embed),
+            reduce = comm_logical(
+                op_id=f"{prefix}.ple_allreduce_t{table.table_id}", deps=(gathered,), stage=stage,
+                layer=plan.index, requests=requests, family="tp_allreduce", phase=mode,
+                dtype=act_dtype, shape=(padded_tokens, embed),
             )
-            ops.append(reduce)
+            nodes.append(reduce)
             gathered = reduce.op_id
-        kv = gemm_op(
-            op_id=f"{prefix}.ple_kv_proj_t{table.table_id}", deps=(gathered,),
-            stage=stage, layer=plan.index, requests=requests, m=padded_tokens,
-            n=(hc_mult + 1) * h, k=embed, quant=quant, category="ple_proj",
-            phase=mode, family="gemm", recipe="ple_kv_proj",
+        kv = gemm_logical(
+            op_id=f"{prefix}.ple_kv_proj_t{table.table_id}", deps=(gathered,), stage=stage, layer=plan.index,
+            requests=requests, m=padded_tokens, n=(hc_mult + 1) * h, k=embed, quant=quant, category="ple_proj", phase=mode, family="gemm",
             execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id))),
         )
-        gate_read = float((PLE_GATE_READ_HC_FACTOR * hc_mult + 1) * h * padded_tokens * act_bytes)
-        gate_write = float(PLE_GATE_WRITE_HC_FACTOR * hc_mult * h * padded_tokens * act_bytes)
-        gate_sched = _ple_gate_owner_schedule(
-            padded_tokens, hc_mult, h, act_bytes, gate_read, gate_write,
-            aiv_capacity=aiv_capacity,
-        )
-        gate = vector_op(
-            op_id=f"{prefix}.ple_gate_t{table.table_id}", deps=(kv.op_id,),
-            stage=stage, layer=plan.index, requests=requests,
-            elements=max(1, padded_tokens * hc_mult * h),
-            ops_per_element=PLE_GATE_OPS_PER_ELEM, dtype=act_dtype,
-            family="engram_apply", phase=mode, recipe="ple_gate",
-            shape=Slot.of((padded_tokens, PLE_GATE_WRITE_HC_FACTOR * hc_mult * h)),
-            read_bytes_override=Slot.of(gate_read),
-            write_bytes_override=Slot.of(gate_write),
-            execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id)), lowering=OpLoweringContract(invocation_class=Slot.of('vector'), vector_submode=Slot.of('outer_axis_reduction'), launched_blocks=Slot.of(gate_sched.launched_owners), active_aivs=Slot.of(gate_sched.active_owners))),
-        )
-        gate = replace(gate, owner_schedule=Slot.of(gate_sched))
-        conv_ports = OpPortContract()
+        gate_ports, conv_ports, gate_id = OpPortContract(), OpPortContract(), f"{prefix}.ple_gate_t{table.table_id}"
         if mode == "prefill" and prefill_lengths:
             channels = hc_mult * h
-            packed = TensorLayout.contiguous((len(prefill_lengths), max(prefill_lengths), channels))
-            port = PortName("conv_input")
-            gate = gate.with_ports(replace(gate.ports, tensor_outputs=(
+            packed, port = TensorLayout.contiguous((len(prefill_lengths), max(prefill_lengths), channels)), PortName("conv_input")
+            gate_ports = OpPortContract(tensor_outputs=(
                 TensorGeometry(port, Slot.of(DTypeCode(act_dtype)), Slot.of(packed.shape)),
-                TensorGeometry(PortName("gate_residual"), Slot.of(DTypeCode(act_dtype)),
-                               Slot.of((padded_tokens, channels))),
-            )))
-            permuted = packed.permute((0, 2, 1))
-            bits = int(BITS_PER_BYTE * act_bytes)
+                TensorGeometry(PortName("gate_residual"), Slot.of(DTypeCode(act_dtype)), Slot.of((padded_tokens, channels))),
+            ))
+            permuted, bits = packed.permute((0, 2, 1)), int(BITS_PER_BYTE * act_bytes)
             conv_ports = OpPortContract(
-                input_bindings=Slot.of((PortBindingRecord(NodeId(gate.op_id), port),)),
-                affine_realizations=(AffinePortRealization(
-                    port.value, Slot.of(BitAffineIndexMap(permuted.shape, 0,
-                                                         tuple(stride * bits for stride in permuted.strides), bits)),
-                ),),
+                input_bindings=Slot.of((PortBindingRecord(NodeId(gate_id), port),)),
+                affine_realizations=(AffinePortRealization(port.value, Slot.of(BitAffineIndexMap(permuted.shape, 0, tuple(s * bits for s in permuted.strides), bits))),),
             )
-        conv = vector_op(
-            op_id=f"{prefix}.ple_short_conv_t{table.table_id}",
-            deps=(gate.op_id, deps), stage=stage, layer=plan.index,
-            requests=requests, elements=max(1, padded_tokens * hc_mult * h),
-            ops_per_element=float(PLE_CONV_OPS_FACTOR * conv_k + PLE_CONV_BIAS_OPS),
-            dtype=act_dtype, family="conv1d", phase=mode,
-            recipe="ple_short_conv", shape=Slot.of((padded_tokens, hc_mult * h)),
-            read_bytes_override=Slot.of(conv_input + outer_residual + state_bytes),
-            write_bytes_override=Slot.of(gated_output + state_bytes),
-            ports=conv_ports,
-            execution=OpExecutionContract(kernels=Slot.of(KernelExecutionDeclarations(
-                recurrent=Slot.of(RecurrentKernelSpec(
+        gate = vector_logical(
+            op_id=gate_id, deps=(kv.op_id,), stage=stage, layer=plan.index, requests=requests, dtype=act_dtype,
+            family="engram_apply", phase=mode, shape=(padded_tokens, PLE_GATE_WRITE_HC_FACTOR * hc_mult * h), ports=gate_ports,
+            execution=OpExecutionContract(
+                token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id)),
+                lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(PLE_GATE_KERNEL)), invocation_class=Slot.of("vector"), vector_submode=Slot.of("outer_axis_reduction"), launched_blocks=Slot.of(gate_owners), active_aivs=Slot.of(gate_owners)),
+            ),
+        )
+        conv_lengths = _ple_conv_lengths(views, padded_tokens, mode)
+        max_q = max(conv_lengths, default=1)
+        ple_spec = mode != "prefill" and is_spec_decode
+        state_slots = (conv_k - 1) + (max(0, max_q - 1) if ple_spec else 0)
+        spec_contract = (
+            Slot.of(SpeculativeStepContract(
+                method="mtp", step_role="target_verify",
+                num_speculative_tokens=max(1, max_q - 1), verify_width=max_q,
+                accepted_tokens_expected=float(max_q), transient_slots_per_req=max_q,
+                rollback_slots_expected=0.0,
+            ))
+            if ple_spec
+            else EMPTY_SLOT
+        )
+        conv_lowering = OpLoweringContract() if mode == "prefill" else OpLoweringContract(native_kind=Slot.of(SymbolName(PLE_CONV_SPEC_KERNEL if is_spec_decode else PLE_CONV_DECODE_KERNEL)))
+        conv = vector_logical(
+            op_id=f"{prefix}.ple_short_conv_t{table.table_id}", deps=(gate.op_id, deps), stage=stage, layer=plan.index,
+            requests=requests, dtype=act_dtype, family="conv1d", phase=mode, shape=(padded_tokens, hc_mult * h), ports=conv_ports,
+            execution=OpExecutionContract(
+                lowering=conv_lowering,
+                kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(RecurrentKernelSpec(
                     variant="causal_conv_prefill" if mode == "prefill" else "causal_conv_update",
-                    lengths=(padded_tokens,), dtype=parse_dtype_code(act_dtype), state_dtype=parse_dtype_code(act_dtype),
+                    lengths=conv_lengths, dtype=parse_dtype_code(act_dtype), state_dtype=parse_dtype_code(act_dtype),
+                    speculative=spec_contract,
                     causal_conv=Slot.of(CausalConvParams(
                         hc_mult * h, conv_k, "varlen" if mode == "prefill" else "incremental",
-                        activation="none", state_history_slots=conv_k - 1, has_residual_add=True,
+                        activation="silu", state_history_slots=state_slots,
+                        seq_lengths=conv_lengths, has_residual_add=True,
                     )),
-                )),
-            ))),
+                )))),
+            ),
         )
-        ops.extend([kv, gate, conv])
+        nodes.extend((kv, gate, conv))
         last = conv.op_id
         if parallel.pcp > 1 and conv_k > 1 and any(v.phase == "prefill" for v in views):
             prefill_reqs = sum(1 for v in views if v.phase == "prefill")
-            pcp_conv_bytes = float(
-                prefill_reqs * (conv_k - 1) * hc_mult * h * act_bytes
-                * (2 * parallel.pcp - 1) / parallel.pcp
+            pcp_conv = comm_logical(
+                op_id=f"{prefix}.pcp_ple_conv_state_t{table.table_id}", deps=(last,), stage=stage, layer=plan.index,
+                requests=requests, family="allgather", phase=mode, dtype=act_dtype,
+                shape=(prefill_reqs * (conv_k - 1), hc_mult * h), sharding=OpShardingContract(group_axis=Slot.of(AxisName("pcp"))),
             )
-            pcp_conv = comm_op(
-                op_id=f"{prefix}.pcp_ple_conv_state_t{table.table_id}",
-                deps=(last,), stage=stage, layer=plan.index, requests=requests,
-                family="allgather", phase=mode, recipe="pcp_ple_conv_state_step",
-                dtype=act_dtype,
-                link_bytes=pcp_conv_bytes,
-                shape=(prefill_reqs * (conv_k - 1), hc_mult * h),
-                sharding=OpShardingContract(group_axis=Slot.of(AxisName('pcp'))),
-            )
-            ops.append(pcp_conv)
+            nodes.append(pcp_conv)
             last = pcp_conv.op_id
     if not last:
         raise ModelingError(f"catalog_engram_table_not_at_layer:{plan.index}")
-    return ops, last
+    return nodes, last
+
+
+lower_ple_logical = _lower_ple_logical
 
 
 def qwen4_exp_pool_breakdown(
@@ -683,7 +520,7 @@ def qwen4_exp_pool_breakdown(
 __all__ = (
     "build_ple_spec",
     "is_qwen4_exp_ple",
-    "lower_ple",
+    "lower_ple_logical",
     "ple_lookup_format",
     "ple_table_terms",
     "ple_gate_terms_by_layer",

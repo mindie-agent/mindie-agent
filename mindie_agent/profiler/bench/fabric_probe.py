@@ -319,17 +319,15 @@ def _timing_modes(size: int, requested: Any) -> list[str]:
     return modes
 
 
-def _hccl_driver_caps(sku: str | None, driver_version: str | None) -> dict[str, int]:
+def _hccl_hardware_caps(sku: str | None) -> dict[str, int]:
     from .l0_presets import evaluate_hardware_guards
 
-    affected_driver = "25.6.rc1"
-    if not ((sku is not None and (sku.upper() == "A5" or detect_chip_family(sku) == "A5"))
-            or (driver_version is not None and affected_driver in driver_version)):
+    if sku is None or (sku.upper() != "A5" and detect_chip_family(sku) != "A5"):
         return {}
     caps = {
         op: guard.max_bytes
         for op in ("reduce_scatter", "all_gather")
-        for guard in evaluate_hardware_guards("A5", op, driver_version=affected_driver)
+        for guard in evaluate_hardware_guards("A5", op)
         if guard.max_bytes is not None
     }
     caps.update(all_to_all=64 * 1024 * 1024, all_to_all_v=64 * 1024 * 1024)
@@ -390,7 +388,7 @@ def build_fabric_probe_plan(
         raise ProfilerUsageError("fabric probe needs at least one size >= 4 KiB")
     default_ops = (LOCAL_COPY,) if world_size == 1 else ("all_reduce",) if world_size == 2 and topology is None else DEFAULT_OPS
     op_list = list(bounded_sequence(default_ops if ops is None else ops, "ops", len(SUPPORTED_OPS)))
-    caps = _hccl_driver_caps(sku, driver_version)
+    caps = _hccl_hardware_caps(sku)
     applied_caps = {op: caps[op] for op in op_list if op in caps}
     unknown = [op for op in op_list if op not in SUPPORTED_OPS]
     if unknown:
@@ -450,7 +448,7 @@ def build_fabric_probe_plan(
             for size in size_list:
                 if op in caps and size > caps[op]:
                     unmeasured.append({"tier": tier["tier"], "op": op, "bytes": size,
-                                       "reason": "driver_size_cap", "max_bytes": caps[op]})
+                                       "reason": "hardware_size_cap", "max_bytes": caps[op]})
                     continue
                 if op == "all_to_all" and max(1, int(size) // FP32_ELEMENT_BYTES) % len(tier["ranks"]) != 0:
                     unmeasured.append({"tier": tier["tier"], "op": op, "bytes": size,
@@ -566,7 +564,7 @@ def build_fabric_probe_plan(
         run_id = plan_id
     return {
         "schema": PLAN_SCHEMA,
-        **({"driver_caps_applied": applied_caps} if applied_caps else {}),
+        **({"hardware_caps_applied": applied_caps} if applied_caps else {}),
         **({"driver_version": driver_version} if driver_version is not None else {}),
         **({"aicpu_isolation": True, "aic_metrics": "PipeUtilization"} if aicpu_isolation else {}),
         "run_id": run_id,
@@ -1155,7 +1153,7 @@ def build_fabric_probe_parser() -> AgentArgumentParser:
     parser.add_argument(
         "--driver-version",
         default=None,
-        help="declared HDK driver version for hardware capability caps (e.g. 25.6.rc1)",
+        help="declared HDK driver version for the probe environment",
     )
     parser.add_argument("--nnodes", type=int, default=None)
     parser.add_argument("--node-rank", type=int, default=None)

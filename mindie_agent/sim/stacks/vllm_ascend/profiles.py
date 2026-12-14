@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping
 from functools import cache
 from pathlib import Path
 
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.expert_slots import (
     NGP18_REASON,
     a5_w8a8_dynamic_level3,
@@ -57,6 +58,7 @@ from mindie_agent.sim.feature_mechanisms import (
 )
 from mindie_agent.sim.hub.abi_resolver import is_shipping_abi_available
 from mindie_agent.sim.hub.feature_resolver import FeatureMechanismResolver
+from mindie_agent.sim.hub.hardware_env import decode_hccl_expansion_mode
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
@@ -88,6 +90,8 @@ from mindie_agent.sim.schema.stack import (
 
 from .checkpoint_registry import (
     DEFAULT_CHECKPOINTS_BY_MODEL_HW,
+    QWEN4_EXP_ARCHITECTURES,
+    QWEN4_EXP_MODEL_TYPES,
     lookup_default_checkpoint_repo,
     normalize_checkpoint_model_key,
 )
@@ -139,9 +143,7 @@ def normalize_canonical_model(model_or_name: ModelSpec | str) -> str:
 
 def resolve_model_type(model: ModelSpec) -> str:
     """Extract declared HF ``model_type`` metadata without model-name heuristics."""
-    catalog_type = _model_label(model.catalog_facts, "model_type")
-    source_type = _model_label(model.metadata, "source_model_type")
-    return (catalog_type or source_type or _model_label(model.metadata, "model_type")).strip().lower()
+    return (model.fact_model_type or model.source_model_type).strip().lower()
 
 
 def _model_label(entries: tuple[tuple[str, JsonValue], ...], field: str) -> str:
@@ -280,6 +282,7 @@ def shipping_collective_policy(
             "executor": "ccu_sched",
             "fabric": "ub_direct",
             "oneshot_active": True,
+            "provenance": "stack_policy",
         })
     if arch_norm == "a3":
         return Slot.of({
@@ -289,6 +292,7 @@ def shipping_collective_policy(
             "executor": "aiv",
             "fabric": "hccs_sw",
             "oneshot_active": True,
+            "provenance": "stack_policy",
         })
     if arch_norm == "a2":
         return Slot.of({
@@ -298,6 +302,7 @@ def shipping_collective_policy(
             "executor": "aiv",
             "fabric": "hccs_8p_roce",
             "oneshot_active": True,
+            "provenance": "stack_policy",
         })
     return Slot()
 
@@ -376,6 +381,7 @@ def simulation_config(
     *,
     role: Slot[str] = EMPTY_SLOT,
     model: Slot[ModelSpec] = EMPTY_SLOT,
+    hccl_op_expansion_mode: Slot[str | int] = EMPTY_SLOT,
 ) -> JsonObject:
     """Derive vLLM-Ascend runtime defaults purely from structural ``ModelSpec``, hardware, and role."""
     if not str(sku or "").strip():
@@ -390,9 +396,21 @@ def simulation_config(
     spec = model if model.present else _load_structural_model(Slot.of(model_or_key))
     caps = extract_model_capabilities(spec.value if spec.present else None, arch=hw)
     coll = shipping_collective_policy(hw, role=Slot.of(role_norm), model=spec)
+    coll_obj: JsonObject = dict(coll.value) if coll.present else {}
+    if hccl_op_expansion_mode.present:
+        raw_exp = hccl_op_expansion_mode.value
+        if str(raw_exp).strip().upper() not in {"", "UNSPECIFIED", "0"}:
+            mode_val, forced_only = decode_hccl_expansion_mode(raw_exp, hw)
+            coll_obj.update(
+                process_env_mode=mode_val,
+                executor=mode_val.lower(),
+                oneshot_active=mode_val in {"AIV", "CCU_SCHED", "CCU_MS"},
+                provenance="env_explicit",
+                forced_only=forced_only,
+            )
     env: JsonObject = {"VLLM_USE_V1": "1"}
-    if coll.present and coll.value.get("process_env_mode"):
-        env["HCCL_OP_EXPANSION_MODE"] = str(coll.value["process_env_mode"])
+    if coll_obj.get("process_env_mode"):
+        env["HCCL_OP_EXPANSION_MODE"] = str(coll_obj["process_env_mode"])
 
     has_latent_mla_rope = bool(
         spec.present and any(
@@ -421,7 +439,7 @@ def simulation_config(
         tutorial_flags["kv_cache_dtype"] = "int8"
     mso = bool(caps["has_moe"] and caps["has_shared_expert"])
     engram_offload = spec.present and spec.value.engram.present
-    allocator = _model_label(spec.value.metadata, "cache_allocator") if spec.present else ""
+    allocator = spec.value.cache_policy.cache_allocator if spec.present else ""
     kv_block_size: Slot[int] = EMPTY_SLOT
     if allocator == "paired_sfa":
         kv_block_size = Slot.of(PAIRED_SFA_DOC_BLOCK_SIZE)
@@ -463,7 +481,7 @@ def simulation_config(
         "tutorial_flags": tutorial_flags,
         "mla_prolog_enabled": str(env.get("VLLM_ASCEND_ENABLE_MLAPO", "")).strip().lower()
         not in {"0", "false", "no"},
-        "shipping_collective_policy": coll.value if coll.present else JsonNull.NULL,
+        "shipping_collective_policy": coll_obj if coll_obj else JsonNull.NULL,
         "source": "structural_vllm_ascend_defaults",
     }
 
@@ -675,6 +693,61 @@ def runtime_capture_rule(
     )
 
 
+_STOCK_QSA_UNSUPPORTED_RELEASES = frozenset({
+    StackReleasePin.ASCEND_V0340RC1.value,
+    StackReleasePin.ASCEND_NIGHTLY.value,
+})
+_A3_HIERARCHY_EP_ALIGNMENT = 16
+_INT8_KV_DTYPES = frozenset({"int8", "c8"})
+
+
+def validate_qsa_stack_release(model: ModelSpec, hw: str, stack_revision: str) -> None:
+    """Reject QSA-indexed GBSA checkpoints absent from stock RC1/Nightly registries."""
+    if stack_revision not in _STOCK_QSA_UNSUPPORTED_RELEASES:
+        return
+    if not extract_model_capabilities(model, arch=hw).get("has_qsa_indexed_gbsa"):
+        return
+    facts = dict(model.catalog_facts)
+    architectures = facts.get("architectures")
+    model_type = facts.get("model_type")
+    is_exp = (
+        any(name in QWEN4_EXP_ARCHITECTURES for name in architectures)
+        if isinstance(architectures, (list, tuple)) and architectures
+        else isinstance(model_type, str) and model_type in QWEN4_EXP_MODEL_TYPES
+    )
+    if not is_exp:
+        raise ModelingError(
+            f"stack_release_model_architecture_unsupported:{stack_revision}:"
+            f"requires={StackReleasePin.ASCEND_QWEN4_PREVIEW.value}"
+        )
+
+
+def validate_a3_colocated_mla_int8_kv(model: ModelSpec, hw: str, role: str, kv_dtype: str) -> None:
+    """Reject A3 colocated INT8 KV cache on dense MLA per upstream enable_fa_quant."""
+    if normalize_hw_family(hw) != "a3" or role != "colocated" or kv_dtype not in _INT8_KV_DTYPES:
+        return
+    caps = extract_model_capabilities(model, arch=hw)
+    if caps.get("has_mla") and not caps.get("has_mla_indexer"):
+        raise ModelingError(
+            f"a3_colocated_mla_int8_kv_unsupported:fa_quant_and_mla_prolog_require_pd_decode:{hw}:role={role}"
+        )
+
+
+def validate_mc2_hardware_guards(
+    hw: str, parallel: ParallelSpec, *, combine_quant_mode: int, mc2_comm_alg: str,
+) -> None:
+    """Enforce CANN A3 MC2 combine-quant and 16-aligned hierarchical EP bounds."""
+    arch = normalize_hw_family(hw)
+    if arch != "a5" and combine_quant_mode != 0:
+        raise ModelingError(f"combine_quant_mode_unsupported_arch:{arch}:mode={combine_quant_mode}")
+    if (
+        arch == "a3"
+        and mc2_comm_alg == "hierarchy"
+        and (parallel.ep < _A3_HIERARCHY_EP_ALIGNMENT or parallel.ep % _A3_HIERARCHY_EP_ALIGNMENT != 0)
+    ):
+        raise ModelingError(f"mc2_comm_alg_hierarchy_requires_ep16_aligned:{arch}:ep={parallel.ep}")
+
+
 def _capture_keys(raw: JsonValue) -> tuple[int, ...]:
     if not raw or is_wire_null(raw):
         return ()
@@ -713,5 +786,8 @@ __all__ = [
     "resolve_model_type",
     "shipping_collective_policy",
     "simulation_config",
+    "validate_a3_colocated_mla_int8_kv",
+    "validate_mc2_hardware_guards",
+    "validate_qsa_stack_release",
     "validate_vllm_ascend_quant_isa",
 ]

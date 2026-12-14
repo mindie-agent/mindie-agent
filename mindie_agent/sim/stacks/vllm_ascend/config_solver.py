@@ -31,6 +31,7 @@ AscendTransferFacts = rules.AscendTransferFacts
 ExactBuiltinConfigValue = rules.ExactBuiltinConfigValue
 _JsonVisit: TypeAlias = tuple[ExactBuiltinConfigValue, int, str]
 
+DCP_REJECTION_REASON: Final = "dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp"
 _MAX_INTEGER = 2**63 - 1
 _MAX_DEPTH = 64
 _CANN_PACKAGE: Final = "cann_ops_transformer"
@@ -763,7 +764,7 @@ def _derive_model_fields(state: VllmAscendResolvedConfig, ctx: AscendConfigConte
     sparse = ctx.model.sparse_index_topk is not None
     if ctx.dcp > 1 and (ctx.dcp > ctx.tp or not (ctx.model.supports_mla or ctx.model.sfa_sparse
             or (ctx.model.sfa_sparse is None and sparse and not (ctx.model.compressed_index or ctx.model.kpool_indexer)))):
-        raise ValueError("dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp")
+        raise ValueError(DCP_REJECTION_REASON)
     if state.enable_kv_nz:
         if not ctx.model.present or not ctx.model.supports_mla or sparse:
             raise RuntimeError("enable_kv_nz is only supported for mla currently")
@@ -870,15 +871,14 @@ def _stage_three(state: VllmAscendResolvedConfig, ctx: AscendConfigContext, runt
 
 
 _DEFAULT_CONTEXT, _DEFAULT_ENVIRONMENT = AscendConfigContext(), AscendConfigEnvironment()
+_DEFAULT_PACKAGES, _DEFAULT_REPLAY = PackageEvidence(), RuntimeReplay()
 
 
 def resolve_vllm_ascend_config(
     additional_config: ExactBuiltinConfigValue,
-    context: AscendConfigContext = _DEFAULT_CONTEXT,
-    *,
+    context: AscendConfigContext = _DEFAULT_CONTEXT, *,
     environment: AscendConfigEnvironment = _DEFAULT_ENVIRONMENT,
-    packages: PackageEvidence = PackageEvidence(),
-    replay: RuntimeReplay = RuntimeReplay(),
+    packages: PackageEvidence = _DEFAULT_PACKAGES, replay: RuntimeReplay = _DEFAULT_REPLAY,
     reference: bool = False,
     on_dump_write: Callable[[int], None] | None = None,
 ) -> AscendConfigResolution:

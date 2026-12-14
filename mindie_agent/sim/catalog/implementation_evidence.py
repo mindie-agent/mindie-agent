@@ -38,16 +38,22 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TypedDict
+from typing import Protocol, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
 from mindie_agent.sim.ir.bindings import is_empty_canonical_default
+from mindie_agent.sim.ir.op_contracts import (
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PhysicalCaptureDeclaration,
+)
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import project_sparse_field
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.structure_contracts import predicted_contract, typed_values
 from mindie_agent.sim.schema.structure_native import (
     MIXED_QUANT_NATIVE_KIND,
@@ -138,6 +144,11 @@ SOURCE_SPEC_DECODE_MTP_PROPOSER = SourceEvidenceSpec('vllm_ascend.spec_decode.mt
 
 
 _KV_HANDOFF_CALLER = SourceRef("vllm-ascend", "", "vllm_ascend/kv_connector/mooncake.py", "")
+GAMMA_SOURCE = SourceRef(
+    repository="vllm-ascend", revision="175ef4d49c2072f9233619636f0309f4f88b4e2c",
+    relative_path="vllm_ascend/ops/layernorm.py",
+    source_sha256="3782d77a4d1a5493121ee51c676b455304ccfdcd1abccbe58b45f5d4ad861a1e",
+).to_declaration("gamma_shift")
 
 
 @dataclass(frozen=True)
@@ -529,15 +540,27 @@ def _infer_backend_stack(kinds: tuple[str, ...], default_stack: str) -> str:
     return CANN_CALL_NAMESPACE if default_stack == "view_reshape" else default_stack
 
 
-def operator_contract_wire(op: OpSpec | None) -> WireFields:
+class _ContractCarrier(Protocol):
+    @property
+    def ports(self) -> OpPortContract: ...
+    @property
+    def quant(self) -> OpQuantContract: ...
+    @property
+    def sharding(self) -> OpShardingContract: ...
+    @property
+    def execution(self) -> OpExecutionContract: ...
+    @property
+    def capture(self) -> Slot[PhysicalCaptureDeclaration]: ...
+
+
+def operator_contract_wire(op: _ContractCarrier | None) -> WireFields:
     """Project typed operator declarations into the structure and export vocabulary."""
     if op is None:
         return {}
     execution = op.execution
     declarations = (
-        op.ports, op.quant, op.sharding, execution.attention, execution.moe,
-        execution.recurrent, execution.speculation, execution.fusion, execution.memory,
-        execution.lowering, execution.pointwise, execution.runtime, execution.token_work,
+        op.ports, op.quant, op.sharding, execution.attention, execution.moe, execution.recurrent, execution.speculation,
+        execution.fusion, execution.memory, execution.lowering, execution.pointwise, execution.runtime, execution.token_work,
     )
     result: WireFields = {}
     for declaration in declarations:

@@ -15,7 +15,7 @@
   ``mindie-sim`` Case contract with post-simulation observed metadata.  The same
   reader also exports complete native events and timing-free prediction requests.
 [Invariants] Top-level keys are ``machine``, ``model``, ``workload``, ``runtime``
-  and ``slo``; observed timings stay in ``runtime.metadata.observed_profile``;
+  and ``slo``; observed timings stay in ``runtime.profiler_provenance.observed_profile``;
   missing measurements stay ``None``; extraction is order-independent.
 [Timeouts & Locks] Bounded metadata reads and streaming CSV scans; no locks/I/O side effects.
 [Side-Effect Policy] Export helpers read only; callers write the requested JSON.
@@ -34,6 +34,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ...contracts.digest import canonical_sha256
+from ...contracts.stage_e_admission import SimulationAdmissionMode
 from ...contracts.wire import SIM_CASE
 from ...core.io import atomic_write_text, sha256_file
 from ..analyze.segment import RankSource, discover_rank_sources, resolve_ranks
@@ -51,6 +52,8 @@ from .sim_bridge_catalog import (
     _METADATA_BYTES,
     _SKIP_DIRS,
     BRIDGE_SCHEMA,
+    JsonObject,
+    JsonValue,
     _case_request_gaps,
     _decode_metadata_json,
     _empty_bundle,
@@ -60,6 +63,7 @@ from .sim_bridge_catalog import (
     _read_json,
     _read_metadata,
     _read_text,
+    _validate_export_admission,
     _walk_err,
 )
 from .sim_bridge_catalog import (
@@ -733,15 +737,47 @@ def _attach_rank_selection(case: dict[str, Any], bundle: Mapping[str, Any]) -> N
     runtime = case.get("runtime")
     if not isinstance(runtime, dict):
         return
-    metadata = runtime.get("metadata")
-    if not isinstance(metadata, dict):
-        metadata = runtime["metadata"] = {}
-    provenance = metadata.get("profiler_provenance")
-    if not isinstance(provenance, dict):
-        provenance = metadata["profiler_provenance"] = {}
-    provenance["rank_selection"] = dict(selection)
-    if error := bundle.get("db_observed_error"):
-        provenance["db_observed_error"] = error
+    targets: list[JsonObject] = []
+    if isinstance(typed_prov := runtime.get("profiler_provenance"), dict):
+        targets.append(typed_prov)
+    # JSON wire input for Software.from_mapping (and exported case wire contract).
+    if isinstance(legacy_meta := runtime.get("metadata"), dict):
+        legacy_prov = legacy_meta.get("profiler_provenance")
+        if not isinstance(legacy_prov, dict):
+            legacy_prov = legacy_meta["profiler_provenance"] = {}
+        targets.append(legacy_prov)
+    elif not targets:
+        typed_prov = runtime["profiler_provenance"] = {}
+        targets.append(typed_prov)
+    error = bundle.get("db_observed_error")
+    for provenance in targets:
+        provenance["rank_selection"] = dict(selection)
+        if error:
+            provenance["db_observed_error"] = error
+
+
+def _apply_runtime_admission(
+    runtime: JsonObject, *, production_prediction: bool, diagnostic_mode: bool,
+) -> None:
+    admission = runtime.get("admission")
+    if not isinstance(admission, dict):
+        admission = runtime["admission"] = {}
+    # JSON wire input for Software.from_mapping: carry composed wire admission fields into top-level admission.
+    legacy_meta = _mapping(runtime.get("metadata"))
+    for key in (
+        "stage_e_admission_mode", "provenance_tier",
+        "model_checkpoint_fingerprint", "effective_quant_class",
+    ):
+        if key not in admission and key in legacy_meta:
+            admission[key] = legacy_meta[key]
+    admission["production_prediction"] = production_prediction
+    admission["diagnostic_mode"] = diagnostic_mode
+    # JSON wire input for Software.from_mapping (and exported case wire contract).
+    meta_out = runtime.setdefault("metadata", {})
+    if isinstance(meta_out, dict):
+        meta_out["production_prediction"] = production_prediction
+        if diagnostic_mode:
+            meta_out["diagnostic_mode"] = True
 
 
 _NUMBERED_KERNEL = re.compile(r"kernel_details_rank(\d+)\.csv(?:\.gz)?", re.IGNORECASE)
@@ -822,7 +858,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction,
                         default=None, help="runtime.async_scheduling")
     parser.add_argument("--kv-cache-dtype", default=None, help="KV cache storage dtype override (e.g. bf16, int8, fp8_e4m3)")
-    parser.add_argument("--draft-max-model-len", type=int, default=None, help="runtime.metadata.draft_max_model_len")
+    parser.add_argument("--draft-max-model-len", type=int, default=None, help="runtime.speculative_input.draft_max_model_len")
     parser.add_argument("--cp", "--dcp", type=int, default=None, help="decode context-parallel degree override")
     parser.add_argument("--sp", action=argparse.BooleanOptionalAction, default=None,
                         help="sequence parallelism override")
@@ -935,6 +971,8 @@ def _bundle_from_dir(root: Path, *, rank: str | int = "auto", diagnostic: bool =
                     payload = {"kernel_csvs": payload}
                 prior = _mapping(bundle["json"].get(key))
                 current = _mapping(payload)
+                _validate_export_admission(current, diagnostic=diagnostic)
+                _validate_export_admission(_mapping(current.get("result")), diagnostic=diagnostic)
                 if name == "capture_meta.json":
                     current, prior = prior, current
                 bundle["json"][key] = {
@@ -1023,6 +1061,7 @@ def _bundle_from_dir(root: Path, *, rank: str | int = "auto", diagnostic: bool =
     )), None)
     if bundle["report"] is not None:
         _require_measured_lineage(bundle["report"])
+        _validate_export_admission(bundle["report"], diagnostic=diagnostic)
 
     if bundle.get("summary_csv") is not None:
         bundle["rank_selection"] = selection
@@ -1144,7 +1183,7 @@ def _load_input(source: str | Path | Mapping[str, Any], *, rank: str | int = "au
     if isinstance(source, Mapping):
         if observation_csv is not None:
             raise ProfilerUsageError("observation_csv requires a capture directory")
-        return _bundle_from_mapping(dict(source), None)
+        return _bundle_from_mapping(dict(source), None, diagnostic=diagnostic)
     try:
         path = Path(source).expanduser().resolve()
     except TimeoutError:
@@ -1164,7 +1203,7 @@ def _load_input(source: str | Path | Mapping[str, Any], *, rank: str | int = "au
     if path.name in _CAPTURE_DECLARATIONS:
         return _bundle_from_dir(path.parent, rank=rank, diagnostic=diagnostic)
     if suffix == ".json" and not is_trace:
-        return _bundle_from_mapping(_read_json(path), path)
+        return _bundle_from_mapping(_read_json(path), path, diagnostic=diagnostic)
     if is_trace or suffix in {".db", ".sqlite", ".csv", ".gz"}:
         return _bundle_from_dir(_capture_root(path), rank=rank, diagnostic=diagnostic,
                                 selected_file=path, manifest_path=_subcapture_manifest(path))
@@ -1258,18 +1297,18 @@ def export_sim_case(input_path: str | Path | Mapping[str, Any], *, chip: str | N
             if facts["profile_step"] is None or {"phase", "batch_size", "seq_len", "prefix_len", "decode_steps"} & set(applied):
                 facts["profile_step"] = _declared_profile_step(facts)
             step_gaps = _profile_step_gaps(facts)
-            if not gaps or step_gaps != ["runtime.metadata.profile_step"]:
+            if not gaps or step_gaps != ["runtime.profiler_provenance.profile_step"]:
                 gaps.extend(step_gaps)
         if gaps:
             raise _IncompleteExport(list(dict.fromkeys(gaps)))
         observed = _extract_observed(bundle, facts, diagnostic=diagnostic)
         case = _build_case(facts, observed, applied)
-        case["runtime"]["metadata"]["production_prediction"] = not diagnostic
-        if diagnostic:
-            case["runtime"]["metadata"]["diagnostic_mode"] = True
+        _apply_runtime_admission(
+            case["runtime"], production_prediction=not diagnostic, diagnostic_mode=diagnostic,
+        )
     if precomposed and diagnostic:
-        case["runtime"].setdefault("metadata", {}).update(
-            production_prediction=False, diagnostic_mode=True,
+        _apply_runtime_admission(
+            case["runtime"], production_prediction=False, diagnostic_mode=True,
         )
     _validate_case(case, precomposed=precomposed, diagnostic=diagnostic)
     _attach_rank_selection(case, bundle)
@@ -1280,37 +1319,51 @@ def export_sim_case(input_path: str | Path | Mapping[str, Any], *, chip: str | N
     return case
 
 
-def _case_json(case: Mapping[str, Any]) -> str:
-    case = {key: case[key] for key in ("machine", "model", "runtime", "slo", "workload")}
-    metadata = _mapping(case["runtime"].get("metadata"))
-    if observed := _mapping(metadata.get("observed_profile")):
-        metadata["observed_profile"] = {
+def _trim_provenance_section(
+    section: Mapping[str, JsonValue], *, drop_dvfs_samples: bool, drop_config_and_ops: bool,
+) -> JsonObject:
+    out = dict(section)
+    if observed := _mapping(out.get("observed_profile")):
+        trimmed = {
             key: value for key, value in observed.items()
             if key not in {"advisor_findings", "anomaly_summary", "pmu_summary", "summary_steps"}
         }
-        case = {**case, "runtime": {**case["runtime"], "metadata": metadata}}
-    payload = json.dumps(case, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
-    if len(payload.encode("utf-8")) >= SIM_CASE.max_bytes:
-        observed = _mapping(metadata.get("observed_profile"))
-        dvfs = _mapping(observed.get("dvfs"))
-        if "samples" in dvfs:
-            dvfs.pop("samples")
-            observed["dvfs"] = dvfs
-            metadata["observed_profile"] = observed
-            case["runtime"] = {**case["runtime"], "metadata": metadata}
-            payload = json.dumps(case, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
-    if len(payload.encode("utf-8")) >= SIM_CASE.max_bytes:
-        # These diagnostic copies are available in the capture and do not
-        # supply execution geometry or the measured timing totals.
-        metadata.pop("capture_model_config", None)
-        if observed := _mapping(metadata.get("observed_profile")):
-            observed.pop("top_operators", None)
-            metadata["observed_profile"] = observed
-        case["runtime"] = {**case["runtime"], "metadata": metadata}
-        payload = json.dumps(case, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
-    if len(payload.encode("utf-8")) >= SIM_CASE.max_bytes:
-        raise ProfilerUsageError(f"Sim Case must be smaller than {SIM_CASE.max_bytes} bytes")
-    return payload
+        if drop_dvfs_samples:
+            dvfs = _mapping(trimmed.get("dvfs"))
+            if "samples" in dvfs:
+                dvfs.pop("samples")
+                trimmed["dvfs"] = dvfs
+        if drop_config_and_ops:
+            trimmed.pop("top_operators", None)
+        out["observed_profile"] = trimmed
+    if drop_config_and_ops:
+        out.pop("capture_model_config", None)
+    return out
+
+
+def _case_json(case: Mapping[str, JsonValue]) -> str:
+    base_case = {key: case[key] for key in ("machine", "model", "runtime", "slo", "workload")}
+    raw_runtime = _mapping(base_case["runtime"])
+    for drop_dvfs_samples, drop_config_and_ops in ((False, False), (True, False), (True, True)):
+        runtime = dict(raw_runtime)
+        if isinstance(raw_runtime.get("profiler_provenance"), Mapping):
+            runtime["profiler_provenance"] = _trim_provenance_section(
+                raw_runtime["profiler_provenance"],
+                drop_dvfs_samples=drop_dvfs_samples,
+                drop_config_and_ops=drop_config_and_ops,
+            )
+        # JSON wire input for Software.from_mapping: trim exported wire metadata payload.
+        if isinstance(raw_runtime.get("metadata"), Mapping):
+            runtime["metadata"] = _trim_provenance_section(
+                raw_runtime["metadata"],
+                drop_dvfs_samples=drop_dvfs_samples,
+                drop_config_and_ops=drop_config_and_ops,
+            )
+        candidate = {**base_case, "runtime": runtime}
+        payload = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+        if len(payload.encode("utf-8")) < SIM_CASE.max_bytes:
+            return payload
+    raise ProfilerUsageError(f"Sim Case must be smaller than {SIM_CASE.max_bytes} bytes")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1342,12 +1395,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ProfilerError, OSError, ValueError) as exc:
         print(f"mindie-profiler export-sim-case: {remote_guide_hint(exc)}", file=sys.stderr)
         return 2
-    metadata = _mapping(_mapping(case.get("runtime")).get("metadata"))
-    prov = _mapping(metadata.get("profiler_provenance"))
+    runtime = _mapping(case.get("runtime"))
+    admission = _mapping(runtime.get("admission"))
+    prov = _mapping(runtime.get("profiler_provenance"))
+    if not prov:
+        # JSON wire input for Software.from_mapping: read provenance from wire metadata if top-level is absent.
+        prov = _mapping(_mapping(runtime.get("metadata")).get("profiler_provenance"))
+    production_flag = not args.diagnostic
+    if "production_prediction" in admission:
+        production_flag = bool(admission["production_prediction"])
     summary = {"output": args.output, "schema_version": BRIDGE_SCHEMA,
                "source_kind": prov.get("source_kind"), "cell_tag": prov.get("cell_tag"),
                "hardware": prov.get("extracted_hardware"), "model": prov.get("extracted_model"),
-               "production_prediction": metadata.get("production_prediction", True)}
+               "production_prediction": production_flag}
+    mode = admission.get("stage_e_admission_mode")
+    summary["stage_e_admission_mode"] = mode
+    if production_flag and mode == SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value:
+        summary["predict_step_args"] = ["--admission-mode", mode]
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0
 

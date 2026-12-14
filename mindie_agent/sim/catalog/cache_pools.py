@@ -54,8 +54,6 @@ from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import declared_field
-from mindie_agent.sim.schema.json_wire import is_wire_null, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
@@ -341,8 +339,8 @@ def _detect_pool_regime(model: ModelSpec, runtime: Slot[Software]) -> str:
     from mindie_agent.sim.catalog.qwen4_components import is_ple_engram
 
     plans = tuple(model.layer_plans)
-    model_allocator = declared_field(model.metadata, "cache_allocator").value_or("")
-    runtime_allocator = declared_field(runtime.value.metadata, "cache_allocator").value_or("") if runtime.present else ""
+    model_allocator = model.cache_policy.cache_allocator
+    runtime_allocator = runtime.value.execution_overrides.cache_allocator if runtime.present else ""
     shared_slab = any(
         allocator in ("shared_slab", REGIME_SHARED_SLAB_PRIVATE_AUX) for allocator in (model_allocator, runtime_allocator)
     )
@@ -435,15 +433,12 @@ def _mamba_allowance_blocks(runtime: Slot[Software], proposals: int) -> int:
     """Blocks reserved per recurrent state group (``none`` vs ``align`` mode)."""
     from mindie_agent.sim.catalog.speculative_state import runtime_recover_ssm
 
-    fields = runtime.value.metadata if runtime.present else ()
-    raw_mode = declared_field(fields, "mamba_cache_mode").value_or("none")
-    mode = str(raw_mode if raw_mode and not is_wire_null(raw_mode) else "none").strip().lower()
+    mode = (runtime.value.speculative_input.mamba_cache_mode if runtime.present else "") or "none"
     if mode not in {"none", "align"}:
         raise ModelingError(f"hybrid_pool_mamba_cache_mode_invalid:{mode}")
     recover = runtime.present and runtime_recover_ssm(runtime.value)
     n_b = 0 if recover else max(0, int(proposals))
-    extra = wire_integer(declared_field(fields, "num_prefill_checkpoint_blocks").value_or(0) or 0,
-                         "hybrid_pool_prefill_blocks_invalid")
+    extra = runtime.value.speculative_input.num_prefill_checkpoint_blocks if runtime.present else 0
     if extra < 0:
         raise ModelingError(f"hybrid_pool_negative_prefill_blocks:{extra}")
     return (2 + n_b + extra) if mode == "align" else (1 + n_b)
@@ -705,7 +700,11 @@ def _resolve_shared_slab_contract(
         comp_pages.append((b_eff // kpool) * idx_row)
     comp_max = max(comp_pages)
 
-    conv_k = int(declared_field(engram.source, "ple_conv_kernel_size").value_or(str(DEFAULT_PLE_CONV_KERNEL)))
+    conv_k_raw = next(
+        (val for key, val in reversed(engram.source) if key == "ple_conv_kernel_size"),
+        str(DEFAULT_PLE_CONV_KERNEL),
+    )
+    conv_k = int(conv_k_raw)
     conv_state_len = (conv_k - 1) * int(engram.max_ngram) + max(0, proposals)
     hc_mult = max((int(p.hc_mult) for p in plans), default=1) or 1
     ple_page_per_table = int(conv_state_len * hc_mult * int(model.hidden_size) * act_bytes)
@@ -795,7 +794,13 @@ def _resolve_aliased_window_contract(
     draft_swa_page = (
         raw_block * _draft_row_bytes_int(model, draft.value, tp=tp) if draft_active else 0
     )
-    draft_cap = effective_draft_context_cap(draft.value, runtime.value.metadata if runtime.present else ()) if draft_active else 0
+    draft_cap_val = runtime.value.speculative_input.draft_max_model_len if runtime.present else 0
+    draft_cap = (
+        effective_draft_context_cap(
+            draft.value, (("draft_max_model_len", draft_cap_val),) if draft_cap_val > 0 else (),
+        )
+        if draft_active else 0
+    )
     max_window = max((int(p.window or 0) for p in plans), default=0)
 
     pitches_by_stage: list[tuple[int, ...]] = []

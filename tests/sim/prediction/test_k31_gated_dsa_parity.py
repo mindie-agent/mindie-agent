@@ -23,9 +23,8 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.frontend.mla_index_operand_builders import (
     FLASH_ATTENTION_GATE_KERNEL,
     TRITON_INDEXER_QUANT_CACHE_INT8,
-    TRITON_INDEXER_QUANT_CACHE_INT8_RECIPE,
     _indexer_rotates_basis,
-    fuse_triton_int8_indexer_quant_cache,
+    fuse_triton_int8_indexer_quant_cache_logical,
 )
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.checkpoint import CheckpointProvenance, CheckpointQuantMap
@@ -211,11 +210,11 @@ def test_a3_triton_indexer_quant_cache_int8_fusion_and_token_bound() -> None:
     inv_small = spine.resolve_invocation(
         StepRequest("decode", context=1024, sequences=4, scope="model", admission_mode=_PROBE),
     )
-    l3_after = [op for op in inv_small.graphs[0] if op.layer == 3]
+    l3_after = [op for op in inv_small.logical_graph.nodes_by_rank[0][1] if op.layer_idx == 3]
     assert not any(op.op_id.endswith(".index_key_quantize") for op in l3_after)
     assert not any(op.op_id.endswith(".index_scale_cast") for op in l3_after)
     assert not any(op.op_id.endswith(".index_scale_store") for op in l3_after)
-    fused_ops = [op for op in l3_after if op.recipe == TRITON_INDEXER_QUANT_CACHE_INT8_RECIPE]
+    fused_ops = [op for op in l3_after if op.semantic_kind == "indexer_quant_cache"]
     assert len(fused_ops) == 1
     fused = fused_ops[0]
     assert fused.execution.lowering.native_kind.present
@@ -239,22 +238,22 @@ def test_a3_triton_indexer_quant_cache_int8_fusion_and_token_bound() -> None:
     inv_pcp2 = CanonicalOriginSpine(case_pcp2).resolve_invocation(
         StepRequest("decode", context=1024, sequences=4, scope="model", admission_mode=_PROBE),
     )
-    ops_pcp2 = list(inv_pcp2.graphs[0])
-    assert any(op.op_id.endswith(".index_key_quantize") for op in ops_pcp2 if op.layer == 3)
-    fuse_triton_int8_indexer_quant_cache(
+    ops_pcp2 = inv_pcp2.logical_graph.nodes_by_rank[0][1]
+    assert any(op.op_id.endswith(".index_key_quantize") for op in ops_pcp2 if op.layer_idx == 3)
+    after_pcp2 = fuse_triton_int8_indexer_quant_cache_logical(
         ops_pcp2, plan=mla_plan, arch="A3", pcp=2, shipping_available=_triton_shipping,
     )
-    assert any(op.op_id.endswith(".index_key_quantize") for op in ops_pcp2 if op.layer == 3)
+    assert any(op.op_id.endswith(".index_key_quantize") for op in after_pcp2 if op.layer_idx == 3)
 
     inv_large = spine.resolve_invocation(
         StepRequest("decode", context=1024, sequences=_TRITON_IQC_OVER_CAP_ROWS, scope="model", admission_mode=_PROBE),
     )
-    ops_large = list(inv_large.graphs[0])
+    ops_large = inv_large.logical_graph.nodes_by_rank[0][1]
     count_before = len(ops_large)
-    fuse_triton_int8_indexer_quant_cache(
+    after_large = fuse_triton_int8_indexer_quant_cache_logical(
         ops_large, plan=mla_plan, arch="A3", pcp=1, shipping_available=_triton_shipping,
     )
-    assert len(ops_large) == count_before
+    assert len(after_large) == count_before
 
 
 def test_glm53_flash_nope_has_no_hadamard_and_stays_native_decomposed_on_a5() -> None:

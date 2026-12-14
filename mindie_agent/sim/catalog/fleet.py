@@ -65,7 +65,14 @@ from mindie_agent.sim.schema.json_wire import (
     wire_number,
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, VisionSpec
+from mindie_agent.sim.schema.model_types import (
+    AuxiliarySpec,
+    VisionSpec,
+    hydrate_model_cache_policy_bridge,
+    hydrate_model_coverage_bridge,
+    hydrate_model_lowering_hints_bridge,
+    hydrate_model_scalars_bridge,
+)
 
 KV_CACHE_PLANES = 2
 STANDARD_RMSNORM_OFFSET = 0.0
@@ -74,6 +81,7 @@ GEMMA4_DENSE_LAYER_NORMS = 4
 GEMMA4_MOE_LAYER_NORMS = 7
 STEP5_NEXTN_BLOCKS = 3
 STEP5_PP_CAPABILITY = (1, 2, 4, 8, 16)
+STEP5_SUPPORTED_ROUTER_ACTIVATIONS = frozenset({"sigmoid", "softmax"})
 DEFAULT_NORM_EPS = 1e-06
 #: vLLM's ``swigluoai`` expression uses alpha=1.702, beta=1 unless the
 #: checkpoint declares its own scalars (MiniMax M3 declares neither).
@@ -288,7 +296,13 @@ def _model(key: str, family: str, config: Mapping[str, JsonValue], c: Mapping[st
            gaps: tuple[str, ...] = (), vision: Slot[VisionSpec] = EMPTY_SLOT,
            auxiliary: Slot[AuxiliarySpec] = EMPTY_SLOT) -> ModelSpec:
     quant = _quant_bf16(c, name=f"bf16_{family}")
-    metadata = native_coverage(config, list(gaps), plans=plans, quant=quant)
+    coverage_entries = native_coverage(config, list(gaps), plans=plans, quant=quant)
+    (
+        m_repo, m_src_type, m_domain, m_use_cla, m_lm_only, m_ckpt_quant, m_max_pos, m_mrope,
+    ) = hydrate_model_scalars_bridge(coverage_entries)
+    typed_coverage = hydrate_model_coverage_bridge(coverage_entries)
+    typed_cache_policy = hydrate_model_cache_policy_bridge(coverage_entries)
+    typed_lowering_hints = hydrate_model_lowering_hints_bridge(coverage_entries)
     model_facts = facts or _facts(family, config, c, plans)
     model = ModelSpec(
         name=key, layers=len(plans), body_layers=len(plans),
@@ -303,7 +317,18 @@ def _model(key: str, family: str, config: Mapping[str, JsonValue], c: Mapping[st
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
         layer_plans=tuple(plans), auxiliary=auxiliary,
         state_bytes_per_request=float(sum(p.state_bytes_total for p in plans)),
-        catalog_facts=tuple(sorted(model_facts)), metadata=metadata,
+        catalog_facts=tuple(sorted(model_facts)),
+        checkpoint_repo_id=m_repo,
+        source_model_type=m_src_type,
+        domain=m_domain,
+        use_cla=m_use_cla,
+        language_model_only=m_lm_only,
+        checkpoint_quant_declared=m_ckpt_quant,
+        max_position_embeddings=m_max_pos,
+        mrope_section=m_mrope,
+        coverage=typed_coverage,
+        cache_policy=typed_cache_policy,
+        lowering_hints=typed_lowering_hints,
     )
     return model
 
@@ -492,6 +517,8 @@ def _minimax_m3(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
             shared_intermediate_size=shared_i if moe else 0,
             router_input_size=hidden if moe else 0,
             router_mode=str(c.get("scoring_func", "softmax")),
+            router_output_dtype="fp32" if moe else "",
+            router_norm_topk=moe,
             router_noaux_tc=noaux,
             router_groups=1 if noaux else 0,
             router_group_topk=1 if noaux else 0,
@@ -625,7 +652,14 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     sliding_heads = _int(sliding, "num_attention_heads", heads)
     need_fp32_gate = bool(c.get("need_fp32_gate", False))
     use_router_bias = bool(c.get("use_moe_router_bias", False))
+    norm_topk = bool(c["norm_expert_weight"]) if "norm_expert_weight" in c else False
     routed_scale = _float(c, "moe_router_scaling_factor") or 1.0
+    if "moe_router_activation" in c and not is_wire_null(c["moe_router_activation"]):
+        router_mode = str(c["moe_router_activation"]).strip().lower()
+        if router_mode not in STEP5_SUPPORTED_ROUTER_ACTIVATIONS:
+            raise ModelingError(f"model_config_step5_router_activation_unsupported:{c['moe_router_activation']!r}")
+    else:
+        router_mode = "sigmoid"
     for index, kind in enumerate(kinds[:layers]):
         full = kind == "full_attention"
         moe = index in moe_set
@@ -645,10 +679,11 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
             num_shared_experts=1 if moe else 0,
             shared_intermediate_size=shared_i if moe else 0,
             router_input_size=hidden if moe else 0,
-            router_mode="sigmoid",
+            router_mode=router_mode,
             router_dtype="fp32" if (moe and need_fp32_gate) else "",
             router_output_dtype="fp32" if (moe and need_fp32_gate) else "",
             router_noaux_tc=bool(moe and use_router_bias),
+            router_norm_topk=bool(moe and norm_topk),
             routed_scaling_factor=routed_scale,
             q_output_gate_kind="headwise" if gate else "none",
             q_gate_projection="separate" if gate else "packed_q",
@@ -675,16 +710,18 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     gaps = []
     if vision_raw:
         gaps.append("vision_encoder_and_projector:language_backbone_only")
-    fp32_residual = bool(c.get("fp32_residual_connection", True))
+    fp32_residual = bool(c["fp32_residual_connection"]) if "fp32_residual_connection" in c else False
+    zero_centered = bool(c["zero_centered"]) if "zero_centered" in c else True
     step5_facts = _facts(
         str(c["model_type"]), config, c, plans,
         supports_torch_compile=False,
         need_fp32_gate=need_fp32_gate,
         norm_weight_offset=NORM_WEIGHT_OFFSET,
         normalization={
-            "norm_weight_offset": float(bool(c.get("zero_centered", True))),
+            "norm_weight_offset": float(zero_centered),
             "norm_multiply_before_output_cast": True,
             "fp32_residual": fp32_residual,
+            "standalone_gemma_rmsnorm": bool(zero_centered and not fp32_residual),
         },
     )
     auxiliary = _step5_auxiliary(

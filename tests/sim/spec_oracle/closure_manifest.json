@@ -266,8 +266,8 @@
       ],
       "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-cert-published-field",
       "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-cert-published-field",
-      "owner_module": "mindie_agent.sim.rewrite.dual_cert",
-      "owner_symbol": "check_optimality_certificate",
+      "owner_module": "mindie_agent.sim.modeling.linear_program",
+      "owner_symbol": "check_bound_certificate",
       "oracle_symbol": "oracle_certificate_published_field",
       "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_cert_published_field",
       "input_description": "10 ns Farkas certificate, published 10 or 1000 ns, compulsory cut on fully warm 1024 B read",
@@ -552,10 +552,10 @@
       "input_description": "Qwen3-8B A5 one layer TP1, contexts 4095 through 4128, prefill commits token one of 35",
       "input_digest": "5760b7e6b06706da8ecbb1dfc4159f7f27aa175b7459b491a5d6710d81308b80",
       "expected_oracle_value": {
-        "decode_34_step_sum_ns": 18340279
+        "final_sum_error_ns": 0
       },
       "baseline_prod_value": {
-        "decode_34_step_sum_ns": 16297430
+        "final_sum_error_ns": 2343090
       },
       "baseline_status": "red_reproduced"
     },
@@ -638,12 +638,12 @@
       ],
       "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-semantic-factorization",
       "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-semantic-factorization",
-      "owner_module": "mindie_agent.sim.schema.operators",
-      "owner_symbol": "OpSpec",
+      "owner_module": "mindie_agent.sim.ir.logical_graph",
+      "owner_symbol": "LogicalOpNode",
       "oracle_symbol": "oracle_semantic_factorization",
       "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_semantic_factorization",
-      "input_description": "OpSpec linear transpose_b true/false, RMSNorm gamma_offset 0/1, and an independent capture provenance edit",
-      "input_digest": "b138d0bc5bcf63e11791f286b6f15fdc84fd1a5b0b350cc8e4edf6377f58dc29",
+      "input_description": "LogicalOpNode linear transpose_b true/false, RMSNorm gamma_offset 0/1, and an independent capture provenance edit",
+      "input_digest": "40647d4a22a8f7226a2be123ea613645b2737b9c1e25ad1e9ad7ff3b00e8bf50",
       "expected_oracle_value": {
         "same_semantics_same_digest": true,
         "transpose_flip_changes_digest": true,
@@ -907,8 +907,8 @@
       ],
       "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-sound-global-bound-and-surface",
       "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-sound-global-bound-and-surface",
-      "owner_module": "mindie_agent.sim.rewrite.dual_cert",
-      "owner_symbol": "solve_dual_lower_bound",
+      "owner_module": "mindie_agent.sim.modeling.linear_program",
+      "owner_symbol": "check_farkas_dual",
       "oracle_symbol": "oracle_sound_global_bound_and_surface",
       "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_sound_global_bound_and_surface",
       "input_description": "A 10 ns local bound with a feasible 6 ns alternative, a tampered per-die throughput scalar, and a slower sealed winner",
@@ -1173,12 +1173,12 @@
       ],
       "spec_zh": "docs/architecture/mindie-sim-closure-spec.md#inv-fusion-equiv",
       "spec_en": "docs/architecture/mindie-sim-closure-spec.en.md#inv-fusion-equiv",
-      "owner_module": "mindie_agent.sim.optimization.fusion_witness",
-      "owner_symbol": "verify_fusion_equivalence",
+      "owner_module": "mindie_agent.sim.hub.lowering.seal",
+      "owner_symbol": "seal_superkernel_region",
       "oracle_symbol": "oracle_fusion_equiv",
       "test_node_id": "tests/sim/spec_oracle/test_closure_oracles.py::test_inv_fusion_equiv",
-      "input_description": "Two checkpoints fold literal 7 into output port 2 with a live producer edge, eliminate 16-byte transaction 41, retain 8-byte write and add a 4-byte spill with DCCI",
-      "input_digest": "1fa5325f5a08cd9b4a7a5c083ff5ac24574b00320e61a72beb8764b7fb87a1a6",
+      "input_description": "Fuse a versioned 16-byte intermediate into L2, retain an 8-byte write, add a 4-byte spill and perform DCCI. Reject a stale producer version.",
+      "input_digest": "a6017b49e7506d023e40331c5f065840ebb0de2699ed5955eb5ff6e815f047d6",
       "expected_oracle_value": {
         "write_bytes": 8,
         "spill_bytes": 4,

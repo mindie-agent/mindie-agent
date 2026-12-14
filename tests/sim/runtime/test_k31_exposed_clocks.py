@@ -69,9 +69,13 @@ def evaluate_capture(case_id, *, c8_counterfactual=False, context_offset=0, runn
     pin = _stack(entry, meta)
     case = bind_capture_runtime(compose_case(entry["model_key"], entry["hw_sku"], options=options), meta, pin)
     if runner_replay:
-        case = replace(case, runtime=replace(
-            case.runtime, metadata=(*case.runtime.metadata, ("model_runner_v2", True)),
-        ))
+        case = replace(
+            case,
+            runtime=replace(
+                case.runtime,
+                stack_context=replace(case.runtime.stack_context, model_runner_v2=Slot.of(True)),
+            ),
+        )
     request = replace(request, context=request.context + context_offset)
     if runner_replay:
         plans = tuple(

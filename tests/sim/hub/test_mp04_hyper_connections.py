@@ -16,14 +16,14 @@ from importlib import import_module
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.graph_rewrite import text_gated_admitted
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
+from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, kernel_work_totals
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
@@ -117,9 +117,16 @@ def test_deepseek_v41_hyper_connection_pairs(hardware):
             mixes = streams * (streams + 2)
             assert comb.logical_shape == (rows, streams, streams)
             assert (coeff.producer_port_name, comb.producer_port_name) == ("post", "comb")
-            assert source.declared_work.total_aic_flops == 2 * rows * streams * hidden * mixes
-            assert source.declared_work.hbm_read_bytes == 2 * rows * streams * hidden + 4 * (mixes * streams * hidden + mixes + 3)
-            assert source.declared_work.hbm_write_bytes == 2 * rows * hidden + 4 * rows * (streams + streams ** 2)
+            assert source.spec.mhc.value.hc_mult == streams
+            assert kernel_work_totals(source)[0] == 2 * rows * streams * hidden * mixes
+            expected_x_bytes = (
+                2 * rows * streams * hidden
+                if source.input_ports[0].producer_op_id
+                else 2 * rows * hidden
+            )
+            assert source.input_ports[0].payload_bytes == expected_x_bytes
+            assert sum(port.payload_bytes for port in source.input_ports[1:]) == 4 * (mixes * streams * hidden + mixes + 3)
+            assert sum(port.payload_bytes for port in source.output_ports) == 2 * rows * hidden + 4 * rows * (streams + streams ** 2)
             assert _kernel_work_budget(result).work["vector_alu", result.spec.dtype] == rows * streams * hidden * (2 * streams + 1)
             consumed.add(source.occurrence_key[-1])
         assert consumed == pre.keys()
@@ -150,10 +157,10 @@ def test_text_gated_residual_body_and_head_use_final_injection():
             assert inject.logical_shape == (spec.tokens, text.hc_mult)
             assert block.logical_shape == (spec.tokens, spec.hidden_size)
             assert text.has_gate and text.has_gamma
-            assert producer.declared_work.total_aic_flops == 2 * spec.tokens * text.d_dim * (2 * text.rank + text.hc_mult)
-            assert combine.declared_work.total_aiv_ops == 2 * spec.tokens * text.d_dim
+            assert kernel_work_totals(producer)[0] == 2 * spec.tokens * text.d_dim * (2 * text.rank + text.hc_mult)
+            assert kernel_work_totals(combine)[1] == 2 * spec.tokens * text.d_dim
         victim = next(kernel for kernel in gated.values() if kernel is not head)
-        changed = replace(victim, declared_work=replace(victim.declared_work, aic_flops=()))
+        changed = replace(victim, spec=replace(victim.spec, tokens=0))
         mutated = replace(plan, kernels_by_rank=tuple(
             (rank, tuple(changed if kernel is victim else kernel for kernel in rank_kernels) if rank == replica else rank_kernels)
             for rank, rank_kernels in plan.kernels_by_rank
@@ -162,15 +169,49 @@ def test_text_gated_residual_body_and_head_use_final_injection():
             mutated.verify_work_conservation()
 
 
-def test_a3_text_gated_requires_provider_evidence_and_uses_split_hc():
+def test_a3_text_gated_admitted_and_fuses_hc_with_split_fallback():
     snapshot = load_cann_abi_snapshot("A3", installed_providers=("cann_ops_transformer",))
-    assert not text_gated_admitted(snapshot)
+    assert text_gated_admitted(snapshot)
+    disabled = replace(
+        snapshot,
+        available_symbols=snapshot.available_symbols - {symbols.TextGatedResidual},
+        entries=tuple(row for row in snapshot.entries if row.symbol_or_kernel != symbols.TextGatedResidual),
+    )
+    assert not text_gated_admitted(disabled)
     plan = _plan("qwen3.8-flash-next", _A3, 1, quant="w8a8", tp=2, ep=2)
     for _, kernels in plan.kernels_by_rank:
         launches = {kernel.abi_binding.implementation_id for kernel in kernels}
-        assert symbols.TextGatedResidual not in launches
-        assert "_hc_combine_norm_kernel" in launches
-        assert "_hc_gate_mix_kernel" in launches
+        assert symbols.TextGatedResidual in launches
+        assert "_hc_combine_final_kernel" in launches
+        assert "_hc_combine_norm_kernel" not in launches
+        assert "_hc_gate_mix_kernel" not in launches
+
+
+@pytest.mark.parametrize("pin", [StackReleasePin.ASCEND_NIGHTLY, StackReleasePin.ASCEND_QWEN4_PREVIEW])
+def test_p253_mso_superkernel_markers_preserve_hc_text_gated_fusion(pin: StackReleasePin) -> None:
+    case = api.compose_case("qwen3.8-flash-next", _A5, options={
+        "admission_mode": _PROBE, "layers": 4, "quant": "w4a8_mxfp",
+        "dp": 4, "tp": 2, "ep": 8, "pp": 1,
+        "prompt_tokens": 512, "output_tokens": 8, "concurrency": 16,
+        "graph_capture_mode": "decode_only_graph_capture",
+        "stack_version": pin.value,
+        "multistream_overlap_shared_expert": True,
+        "enable_flashcomm1": True, "sp": True, "enable_fused_mc2": 0,
+        "enable_shared_expert_dp": True,
+    })
+    spine = CanonicalOriginSpine(case)
+    request = StepRequest("decode", 1, 512, 4, scope="model", admission_mode=_PROBE)
+    invocation = spine.resolve_invocation(request)
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    assert plan.verify_work_conservation().value.is_clean
+    for _, kernels in plan.kernels_by_rank:
+        launches = {kernel.abi_binding.implementation_id for kernel in kernels}
+        aclnn_syms = {kernel.abi_binding.aclnn_symbol for kernel in kernels}
+        assert symbols.TextGatedResidual in launches
+        assert "_hc_combine_final_kernel" in launches
+        assert "_hc_gate_mix_kernel" not in launches
+        markers = {"sk_scope_kernel_begin_dav_3510", "sk_placeholder_kernel_dav_3510", "sk_scope_kernel_end_dav_3510"}
+        assert aclnn_syms & markers == (markers if pin == StackReleasePin.ASCEND_NIGHTLY else set())
 
 
 @pytest.mark.parametrize("hardware", [_A3, _A5])
@@ -214,3 +255,59 @@ def test_live_hc_pre_post_fp32_coefficients():
     expected = (comb.cpu().transpose(-2, -1) @ residual.cpu().float()
                 + post_coeff.cpu().unsqueeze(-1) * mixed.cpu().float().unsqueeze(-2))
     torch.testing.assert_close(actual.reshape_as(expected), expected.bfloat16(), atol=0.015625, rtol=0.01)
+
+
+def test_hc_query_ports_deleted_and_logical_ssa_rewrites_conserve_contracts() -> None:
+    from mindie_agent.sim.hub import graph_rewrite
+    from mindie_agent.sim.ir.bindings import DTypeCode
+    from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+
+    assert not hasattr(graph_rewrite, "hc_query_ports")
+
+    case = api.compose_case("deepseek-v4.1-flash", _A3, options={
+        "admission_mode": _PROBE, "layers": 1, "quant": "w4a8", "tp": 1, "ep": 2, "dp": 2,
+        "prompt_tokens": 128, "output_tokens": 4, "concurrency": 2,
+    })
+    spine = CanonicalOriginSpine(case)
+    invocation = spine.resolve_invocation(StepRequest("decode", 1, 128, (1, 1), scope="body", admission_mode=_PROBE))
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    nodes = invocation.logical_graph.nodes_by_rank[0][1]
+    rewritten = graph_rewrite.rewrite_hyper_connections_logical(
+        nodes, {0: 4}, text_gated=False, combine_norm=False,
+    )
+    roles = {n.execution.pointwise.hc_role.text_or("") for n in rewritten}
+    assert {"pre_fused", "post_fused"} <= roles
+    assert not ({"inv_rms", "affine", "sinkhorn"} & roles)
+    live_ids = {n.op_id for n in rewritten}
+    def_use = build_def_use_index(rewritten)
+    for node in rewritten:
+        for _, prod, _ in node.input_producers:
+            assert prod in live_ids
+    assert any(consumers for consumers in def_use.values())
+
+    edges = {n.op_id: (n.data_deps, n.control_deps) for n in rewritten}
+    exec_edges = graph_rewrite.executable_edges_logical(rewritten, edges, frozenset(), {})
+    assert exec_edges
+
+    # Verify apply_release_track_isolation_logical inserts TensorMove on large A3 P253 AllReduce.
+    src_node = LogicalOpNode(
+        op_id="s0.l0.o_proj", semantic_kind="gemm", layer_idx=0, role="decode",
+        logical_inputs=(), logical_outputs=(TensorSpec("output", (128, 2048), DTypeCode.BF16, 524_288),),
+        data_deps=(), control_deps=(), quant_role="gemm",
+    )
+    ar_node = LogicalOpNode(
+        op_id="s0.l0.tp_ar", semantic_kind="tp_allreduce", layer_idx=0, role="decode",
+        logical_inputs=(TensorSpec("output", (128, 2048), DTypeCode.BF16, 524_288),),
+        logical_outputs=(TensorSpec("output", (128, 2048), DTypeCode.BF16, 524_288),),
+        data_deps=("s0.l0.o_proj",), control_deps=(), quant_role="tp_allreduce",
+        input_producers=((0, "s0.l0.o_proj", "output"),),
+    )
+    isolated = graph_rewrite.apply_release_track_isolation_logical(
+        (src_node, ar_node), soc_arch="A3", feature_plan=plan.feature_plan.value,
+        stack_revision=StackReleasePin.ASCEND_NIGHTLY.value,
+    )
+    iso_by_id = {n.op_id: n for n in isolated}
+    assert "s0.l0.tp_ar.nightly_tensor_move" in iso_by_id
+    assert iso_by_id["s0.l0.tp_ar"].data_deps == ("s0.l0.tp_ar.nightly_tensor_move",)
+    assert iso_by_id["s0.l0.tp_ar"].input_producers == ((0, "s0.l0.tp_ar.nightly_tensor_move", "out"),)

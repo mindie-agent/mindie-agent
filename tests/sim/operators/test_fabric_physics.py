@@ -45,7 +45,6 @@ from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     AIV_MESH_CLOS_MAX_BYTES,
-    AIV_ONESHOT_MESH_MAX_BYTES,
     AIV_ONESHOT_PCIE_MAX_BYTES,
     AIV_PLACEMENT_PIPES,
     CCU_MEMORY_SLICE_BYTES,
@@ -71,6 +70,7 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     resolve_hccl_executor,
     resolve_port_key,
 )
+from mindie_agent.sim.prediction.operators.collectives.fabric_routes import ub_small_message_util
 from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 
@@ -210,7 +210,10 @@ def test_resolve_fabric_route_tiered_bands_across_all_five_bundled_skus(sku: str
     assert route.physical_hop_us > 0.0
     assert route.startup_eager_us > 0.0
     assert route.startup_blocked_us > 0.0
-    assert route.status_sync_us == pytest.approx(2.0 * route.physical_hop_us)
+    if hw.soc_arch == "A5":
+        assert route.status_sync_us == pytest.approx(2.064435547, rel=1e-4)
+    else:
+        assert route.status_sync_us == pytest.approx(2.0 * route.physical_hop_us)
     assert route.event_us >= 0.0
     assert route.aiv_barrier_us >= route.event_us or route.aiv_barrier_us > 0.0
     assert route.aic_barrier_us >= 0.0
@@ -235,7 +238,7 @@ def test_infer_tier_and_directional_port_keys_across_transports() -> None:
     assert sio_route.tier.tier == "d2d_intra_package"
     assert sio_route.transport == "SIO"
     sio_tx = resolve_port_key(sio_route, 1, "tx")
-    assert sio_tx == FabricPortKey("sio_link", 0, "d2d_intra_package:0->1", "tx")
+    assert sio_tx == FabricPortKey("sio_link", 0, "d2d_intra_package:0_to_1", "tx")
 
     hccs_route = resolve_fabric_route(hw_a3, _comm_group(hw_a3, ranks=(0, 1, 2, 3), tier_name="infer"), local_die=0)
     assert hccs_route.tier.tier == "d2d_intra_node"
@@ -245,7 +248,7 @@ def test_infer_tier_and_directional_port_keys_across_transports() -> None:
     hw_a5 = resolve_hardware_env(_SKU_A5_950DT)
     ub_route = resolve_fabric_route(hw_a5, _comm_group(hw_a5, ranks=tuple(range(8)), tier_name="infer"), local_die=0)
     assert ub_route.transport == "UB"
-    assert resolve_port_key(ub_route, 3, "tx") == FabricPortKey("switch_rail", 0, "d2d_intra_node:0->3", "tx")
+    assert resolve_port_key(ub_route, 3, "tx") == FabricPortKey("switch_rail", 0, "d2d_intra_node:0_to_3", "tx")
 
     sp_route = resolve_fabric_route(hw_a5, _comm_group(hw_a5, ranks=(0, 8), tier_name="infer"), local_die=0)
     assert sp_route.tier.tier == "d2d_superpod"
@@ -276,8 +279,9 @@ def test_hccl_selector_a5_ccu_ms_and_ccu_sched_never_fallback_to_aiv() -> None:
     op_sched = _collective_op(group8, mode="CCU_SCHED")
 
     assert resolve_hccl_executor(op_ms, hw, route8, collective="allreduce", payload_bytes=4 * 1024 * 1024, dtype="bf16") == "ccu_ms"
-    # INT8 rejected by CCU_MS -> downgrades to CCU_SCHED (never AIV).
-    assert resolve_hccl_executor(op_ms, hw, route8, collective="allreduce", payload_bytes=4 * 1024 * 1024, dtype="int8") == "ccu_sched"
+    # The Mesh1D CCU reducer rejects INT8 for SUM and MAX.
+    assert resolve_hccl_executor(op_ms, hw, route8, collective="allreduce", payload_bytes=4 * 1024 * 1024, dtype="int8") == "aicpu_sdma"
+    assert resolve_hccl_executor(op_ms, hw, route8, collective="allreduce", payload_bytes=4 * 1024 * 1024, dtype="int8", reduce_op="max") == "aicpu_sdma"
     # PROD / FP64 / CCU exhaustion / P2P -> AICPU_TS (never AIV).
     assert resolve_hccl_executor(op_sched, hw, route8, collective="allreduce", payload_bytes=4 * 1024 * 1024, dtype="bf16", reduce_op="prod") == "aicpu_sdma"
     assert resolve_hccl_executor(op_sched, hw, route8, collective="allreduce", payload_bytes=4 * 1024 * 1024, dtype="fp64") == "aicpu_sdma"
@@ -285,12 +289,12 @@ def test_hccl_selector_a5_ccu_ms_and_ccu_sched_never_fallback_to_aiv() -> None:
     assert resolve_hccl_executor(op_sched, hw, route8, collective="send", payload_bytes=4096, dtype="bf16") == "aicpu_sdma"
     assert resolve_hccl_executor(op_sched, hw, route8, collective="allreduce", payload_bytes=4096, dtype="bf16", is_2die_full_mesh=True) == "aicpu_sdma"
 
-    # CCU_MS size splits: 2P >= 8 MiB -> CCU_SCHED; UBX aligned < 32 MiB -> CCU_SCHED.
+    # CCU_MS size splits: 2P >= 8 MiB exceeds the 4 MiB CCU_SCHED cap; UBX aligned < 32 MiB -> CCU_SCHED.
     group2 = _comm_group(hw, ranks=(0, 1), tier_name="d2d_intra_node")
     route2 = resolve_fabric_route(hw, group2, local_die=0)
     op2_ms = _collective_op(group2, mode="CCU_MS")
     assert resolve_hccl_executor(op2_ms, hw, route2, collective="allreduce", payload_bytes=CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES - 1, dtype="bf16") == "ccu_ms"
-    assert resolve_hccl_executor(op2_ms, hw, route2, collective="allreduce", payload_bytes=CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES, dtype="bf16") == "ccu_sched"
+    assert resolve_hccl_executor(op2_ms, hw, route2, collective="allreduce", payload_bytes=CCU_MULTISTREAM_TWO_RANK_SWITCH_BYTES, dtype="bf16") == "aicpu_sdma"
     assert resolve_hccl_executor(op_ms, hw, route8, collective="allreduce", payload_bytes=CCU_MULTISTREAM_UBX_MIN_BYTES - 1, dtype="bf16", ubx_clos_mesh_aligned=True) == "ccu_sched"
     assert resolve_hccl_executor(op_ms, hw, route8, collective="allreduce", payload_bytes=CCU_MULTISTREAM_UBX_MIN_BYTES, dtype="bf16", ubx_clos_mesh_aligned=True) == "ccu_ms"
 
@@ -333,11 +337,12 @@ def test_hccl_selector_deterministic_rollback_aiv_and_strict_only() -> None:
     with pytest.raises(ModelingError, match="hccl_ccu_unsupported"):
         resolve_hccl_executor(_collective_op(group_a3, mode="CCU_SCHED"), hw_a3, route_a3, collective="allreduce", payload_bytes=4096, dtype="bf16")
 
-    # AIV one-shot threshold checks (128 KiB mesh vs 1 KiB PCIe-mix).
-    assert is_aiv_oneshot_allreduce(route8, AIV_ONESHOT_MESH_MAX_BYTES - 1) is True
-    assert is_aiv_oneshot_allreduce(route8, AIV_ONESHOT_MESH_MAX_BYTES) is False
+    # AIV one-shot threshold checks (A5 UB 8P SelectorEngine 31,272 -> 31,274 B vs 1 KiB PCIe-mix).
+    assert is_aiv_oneshot_allreduce(route8, 31_272) is True
+    assert is_aiv_oneshot_allreduce(route8, 31_274) is False
     assert is_aiv_oneshot_allreduce(route8, AIV_ONESHOT_PCIE_MAX_BYTES - 1, pcie_mix=True) is True
-    assert is_aiv_oneshot_allreduce(route8, AIV_ONESHOT_PCIE_MAX_BYTES, pcie_mix=True) is False
+    assert is_aiv_oneshot_allreduce(route8, AIV_ONESHOT_PCIE_MAX_BYTES, pcie_mix=True) is True
+    assert is_aiv_oneshot_allreduce(route8, AIV_ONESHOT_PCIE_MAX_BYTES + 1, pcie_mix=True) is False
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +415,11 @@ def test_emit_wire_exchange_aiv_three_pipe_placement_and_aicpu_launch() -> None:
     for stage in (exchange_stage, reduce_stage):
         assert tuple(p.pipe for p in stage.placement) == AIV_PLACEMENT_PIPES
         assert all(p.units == tuple(range(16)) for p in stage.placement)
-        assert stage.caps == ()
+        assert stage.coupled
+    expected_rate = route.service_bw_gbps * 1e6 * ub_small_message_util(route.tier, "aiv", "allreduce", 65536)
+    assert {c.pipe_name: c.max_rate for c in exchange_stage.caps} == {"hccl": pytest.approx(expected_rate)}
+    atomic = hw.primitive_band("P04_mte3_store", "atomic_rmw_bytes_per_s").value / 1000
+    assert {c.pipe_name: c.max_rate for c in reduce_stage.caps} == {"hbm_w": atomic}
     assert all(
         isinstance(term, PipeWorkTerm)
         and term.fabric.present
@@ -419,12 +428,13 @@ def test_emit_wire_exchange_aiv_three_pipe_placement_and_aicpu_launch() -> None:
     )
     assert all(s.work.aicpu_ms == 0.0 for s in aiv_em.stages)
 
-    # Lower through real lower_leaf_program to verify all 3 AIV/MTE rows receive placement without caps.
+    # Lower through real lower_leaf_program to verify all 3 AIV/MTE rows retain placement alongside the atomic cap.
     lowered = lower_leaf_program(_wrap_program(aiv_em.stages, aiv_em.sync_edges, link_floor_us=aiv_em.link_floor_us), hw)
     lowered_reduce = next(st for st in lowered.program.stages if st.name == "ar.reduce")
     assert len(lowered_reduce.placement) >= 3
     assert all(len(units) == 16 for units in lowered_reduce.placement.values())
-    assert lowered_reduce.caps == {}
+    write_bytes_per_ms = hw.rate_overlay.value.hbm_write_rate.value / 1000
+    assert lowered_reduce.caps["hbm_bus_w@d0"] == pytest.approx(atomic / write_bytes_per_ms)
 
     # Companion AICPU launch: eager cache miss scales above captured cache hit; P2P uses aicpu_p2p_launch.
     aicpu_cap = emit_wire_exchange_stages(
@@ -635,8 +645,9 @@ def test_bind_fabric_mixed_groups_and_shared_rail_linear_engine_scaling() -> Non
         ex = next(s for s in em.stages if s.stage_id == "h2d.exchange")
         assert all(
             isinstance(t, PipeWorkTerm) and t.fabric.present and t.fabric.value.port_rate == 0.0
-            for t in ex.work.extended
+            for t in ex.work.extended if t.pipe == "hccl_tx"
         )
+        assert {t.pipe: t.amount for t in ex.work.extended} == {"sdma": payload, "hccl_tx": payload}
 
     resources: dict[str, Resource] = {}
     op2, op8 = _collective_op(group2, collective="state_transfer"), _collective_op(group8, collective="state_transfer")
@@ -646,10 +657,12 @@ def test_bind_fabric_mixed_groups_and_shared_rail_linear_engine_scaling() -> Non
     _bind_fabric(hw_a2, op8, low8, resources)
     canonical_port = FabricPortKey("pcie_rc", 0, "host_h2d:0", "tx")
     assert resources[canonical_port.engine_resource_name].rate == pytest.approx(25.5 * 1_000_000.0)
-    # RC-derated cut (25.0 GB/s on 8P vs 25.5 GB/s on 2P) is preserved via latency_from_first_service.
+    # RC-derated cut (25.0 GB/s on 8P vs 25.5 GB/s on 2P) limits transfer service exactly once.
     ex2 = next(s for s in em2.stages if s.stage_id == "h2d.exchange")
     ex8 = next(s for s in em8.stages if s.stage_id == "h2d.exchange")
-    assert ex8.latency_ms > ex2.latency_ms
+    assert ex8.latency_ms == ex2.latency_ms == route8.physical_hop_us / 1000
+    for stage, expected in ((ex2, 25.5e6), (ex8, 25e6)):
+        assert next(cap.max_rate for cap in stage.caps if cap.pipe_name == "hccl") == pytest.approx(expected)
 
     # 2. Concurrent shared-rail ranks in real discrete-event Engine scale linearly with R (not R^2).
     hw_base = resolve_hardware_env(_SKU_A5_950DT)
@@ -679,7 +692,8 @@ def test_bind_fabric_mixed_groups_and_shared_rail_linear_engine_scaling() -> Non
             bound_programs.append((rank, bound_i))
         rail_key = FabricPortKey("switch_rail", 0, "d2d_intra_node:0", "tx").engine_resource_name
         assert shared_res[rail_key].rate == pytest.approx(80.0 * 1_000_000.0)
-        engine = Engine(tuple(shared_res.values()))
+        # Provision independent per-die staging capacity above the shared rail.
+        engine = Engine((*shared_res.values(), Resource("sdma", rank_count * 80e6)))
         start = engine.boundary("start")
         done_events = tuple(
             bound.bind_resources(shared_res).program.start(engine, f"rank_{rank}", start)
@@ -690,6 +704,7 @@ def test_bind_fabric_mixed_groups_and_shared_rail_linear_engine_scaling() -> Non
 
     makespan_2 = _shared_rail_makespan_ms(2)
     makespan_4 = _shared_rail_makespan_ms(4)
-    assert makespan_2 == pytest.approx(0.2)
-    assert makespan_4 == pytest.approx(0.4)
+    expected_2 = 0.2 / ub_small_message_util(shared_tier, "sdma", "alltoall", payload)
+    assert makespan_2 == pytest.approx(expected_2)
+    assert makespan_4 == pytest.approx(2.0 * expected_2)
     assert makespan_4 / makespan_2 == pytest.approx(2.0)

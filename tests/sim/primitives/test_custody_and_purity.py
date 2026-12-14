@@ -25,7 +25,7 @@ from scripts.ci.check_primitives_purity import audit
 pytestmark = pytest.mark.tier0
 
 
-def test_sealed_v1_infers_canonical_sku_and_rejects_quarantine(tmp_path):
+def test_sealed_v1_infers_canonical_sku_and_preserves_driver(tmp_path):
     path = tmp_path / "bundle.json"
     document = {
         "schema_version": "mindie-calibration-bundle/1",
@@ -44,8 +44,11 @@ def test_sealed_v1_infers_canonical_sku_and_rejects_quarantine(tmp_path):
     for driver in ("26.1.1", "V100R001C10SPC009B220"):
         document["target_stack"]["driver_version"] = driver
         seal()
-        with pytest.raises(ModelingError, match="CALIBRATION_DRIVER_QUARANTINED"):
-            loader.verify_calibration_bundle(path)
+        sealed = custody.verify_calibration_bundle(path)
+        assert sealed.driver_version == driver
+        projected = loader.verify_calibration_bundle(path)
+        assert projected.sku_id == sealed.sku_id
+        assert projected.manifest_sha256 == sealed.bundle_sha256
     document["target_stack"]["soc_arch"] = "A5"
     seal()
     with pytest.raises(ValueError, match="soc_arch_mismatch"):

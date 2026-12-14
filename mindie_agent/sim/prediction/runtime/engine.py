@@ -30,6 +30,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, runtime_checkable
 
 from mindie_agent.core.memo_scope import memoized_operation
+from mindie_agent.sim.ir.bindings import OccurrenceKey as PhysicalOccurrenceKey
+from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import SimulationDeadlineExceeded
 
@@ -91,7 +93,8 @@ from .engine_types import (
     _Task,
     _units_to_mask,
 )
-from .memory_physics import HbmBusSpec, MemoryAccessPattern
+from .execution_trace import ExecutionRecorder, ExecutionTrace, RecordedLeaf
+from .memory_physics import HbmBusSpec, MemoryAccessPattern, StageLimit
 from .state import (
     RuntimeState,
     _AllocationFrontier,
@@ -454,7 +457,7 @@ class Engine(
         pool_units: Mapping[str, int] = MappingProxyType({}),
         zero_progress_limit: int = DEFAULT_ZERO_PROGRESS_LIMIT,
         backend: Slot[str] = EMPTY_SLOT, accel_eager_attach: bool = False,
-        read_only: bool = False,
+        read_only: bool = False, record_execution: bool = False,
         pipeline_catalog_submitter: Slot[PipelineCatalogSubmitter] = EMPTY_SLOT,
     ) -> None:
         if not isinstance(zero_progress_limit, int) or isinstance(
@@ -498,6 +501,7 @@ class Engine(
         self._observers: list[EngineObserver] = []
         self._inflight_l2_fills = {}
         self._inflight_writebacks = {}
+        self._stage_limits_in_use: set[str] = set()
         self._wave_capture = ("all_occurrences", 16 * 1024 * 1024)
         self._admission_memory_view: Slot[AdmissionMemoryView] = EMPTY_SLOT
         self._allocation_versions: dict[str, int] = {}
@@ -536,6 +540,57 @@ class Engine(
         self._discover_hbm_bus_aliases()
         if self._accel.present and self._accel.value.mode == "c":
             self._accel.value.try_attach(self)
+
+        if record_execution:
+            self.enable_execution_recording()
+
+    def enable_execution_recording(self, *, primitive_table_sha256: str = "") -> None:
+        """Retain an exact causal trace from the first submission until settlement."""
+        if self._sequence or self._wave_recorder.present:
+            raise ExecutionError("execution_recording_requires_fresh_engine")
+        self.attach_wave_recorder(ExecutionRecorder(primitive_table_sha256))
+
+    @property
+    def recording_execution(self) -> bool:
+        return self._wave_recorder.present and isinstance(self._wave_recorder.value, ExecutionRecorder)
+
+    def bind_execution_owners(self, owners: Iterable[tuple[str, PhysicalOccurrenceKey]]) -> None:
+        """Register kernel owner tokens before the recorded plan submits work."""
+        recorder = self._wave_recorder.value if self._wave_recorder.present else None
+        if not isinstance(recorder, ExecutionRecorder):
+            raise ExecutionError("execution_recording_required")
+        recorder.register_owners(owners)
+
+    def set_execution_terminals(
+        self, events: Iterable[Event], *, physical_plan_sha256: str = "", leaves: tuple[RecordedLeaf, ...] = (),
+    ) -> None:
+        """Bind the same terminal frontier as the evaluation receipt."""
+        recorder = self._wave_recorder.value if self._wave_recorder.present else None
+        if not isinstance(recorder, ExecutionRecorder):
+            raise ExecutionError("execution_recording_required")
+        recorder.set_terminals(events, physical_plan_sha256, leaves)
+
+    def bind_recorded_origin(
+        self, physical_plan_sha256: str, receipt_sha256: str, *, hardware_env: Slot[ResolvedHardwareEnv] = EMPTY_SLOT,
+    ) -> None:
+        """Seal the recorded frontier with the identity of its settled receipt."""
+        recorder = self._wave_recorder.value if self._wave_recorder.present else None
+        if not isinstance(recorder, ExecutionRecorder) or self._tasks or self._promises:
+            raise ExecutionError("execution_trace_unsettled")
+        recorder.bind_origin(physical_plan_sha256, receipt_sha256, hardware_env)
+
+    def execution_trace(self) -> ExecutionTrace:
+        """Freeze the observations of a settled step."""
+
+        recorder = self._wave_recorder.value if self._wave_recorder.present else None
+        if not isinstance(recorder, ExecutionRecorder):
+            raise ExecutionError("execution_recording_required")
+        if self._tasks or self._promises:
+            raise ExecutionError("execution_trace_unsettled")
+        return recorder.freeze(
+            self.resources.values(), (bus for bus, _ in self._declared_hbm_buses.values()),
+            self.now, self.completed_count,
+        )
 
     def attach_wave_recorder(
         self, recorder: EngineObserver, *,
@@ -659,6 +714,41 @@ class Engine(
             return False
         return not names.isdisjoint(demand)
 
+    def reserve_stage_limits(self, rows: tuple[str, ...]) -> tuple[StageLimit, ...]:
+        """Lease independent normalized rate constraints until one stage joins.
+
+        Reusing rows bounds the resource table by overlapping grants. These
+        constraints consume time, never payload bytes or physical deliveries.
+        """
+        limits: list[StageLimit] = []
+        new: list[Resource] = []
+        for source in dict.fromkeys(rows, False):
+            index = 0
+            while (name := f"{source}@stage_limit:{index}") in self._stage_limits_in_use:
+                index += 1
+            if source not in self.resources:
+                raise ExecutionError(f"stage_limit_unknown_source:{source}")
+            expected = Resource(name, 1.0, "stage_fraction")
+            if name not in self.resources:
+                new.append(expected)
+            elif self.resources[name] != expected:
+                raise ExecutionError(f"stage_limit_resource_conflict:{name}")
+            limits.append(StageLimit(source, name))
+        if new:
+            self.extend(new, _discover_hbm=False)
+            if self._wave_recorder.present:
+                for resource in new:
+                    self._wave_recorder.value.register_pipe(resource.name)
+        self._stage_limits_in_use.update(name for _, name in limits)
+        return tuple(limits)
+
+    def release_stage_limits(self, limits: tuple[StageLimit, ...], done: Event) -> None:
+        def release(_event: Event) -> None:
+            for _, name in limits:
+                self._stage_limits_in_use.remove(name)
+
+        self.on_complete(done, release, native_hook=True)
+
     def extend(
         self, resources: Sequence[Resource] = (), pools: Mapping[str, float] = MappingProxyType({}),
         pool_units: Mapping[str, int] = MappingProxyType({}), *, _discover_hbm: bool = True,
@@ -765,7 +855,7 @@ class Engine(
         ledger = memory if memory.present else self.memory
         if ledger.present:
             self._memory_ledgers[id(ledger.value)] = ledger.value
-        pools_frozen = pools if type(pools) is frozenset else self._intern_pool_set(pools)
+        pools_frozen: frozenset[str] = pools if type(pools) is frozenset else self._intern_pool_set(pools)
         context = _MemoryContext(
             ledger, pools_frozen, int(replica), int(stage), dict(bindings),
         )
@@ -1168,7 +1258,7 @@ class Engine(
         stall_runs = max(1, len(self._periodic_stall_epoch))
         if stall_runs <= 1:
             return (self._periodic_stall_epoch, self._periodic_last_next_sum)
-        wave_cursor = None
+        wave_cursor: int | None = None
         for _, run, _ in active_items:
             nxt = int(run.get("next", 0))
             if (nxt < int(run.get("phase_end", run.get("total", 0)))
@@ -1181,6 +1271,9 @@ class Engine(
 
     def _periodic_observe(self, stop_at: float) -> Slot[CycleSkip]:
         """Read-only periodic frontier observation on the settled Engine."""
+        # A repeated service pattern cannot preserve individual event predecessors.
+        if self.recording_execution:
+            return EMPTY_SLOT
         if self._periodic_graph_snapshot_blocked():
             self._periodic_last = EMPTY_SLOT
             return EMPTY_SLOT
@@ -2292,8 +2385,8 @@ class Engine(
         else:
             self._service_anchor = EMPTY_SLOT
         resources = self.resources
-        hbm_touched = None
-        deliv_touched = None
+        hbm_touched: dict[int, _Task] | None = None
+        deliv_touched: dict[int, _Task] | None = None
         for name, consumers in rates.items():
             if anchor is not None:
                 busy_ms[name], serviced[name] = anchor.counters[name]
@@ -2417,8 +2510,9 @@ class Engine(
     def summary(self) -> JsonObject:
         native_calls, native_steps, fallback_reason = self._accel_coverage()
         return {
-            "time_ms": self.now, "serviced": dict(self.serviced),
-            "resource_busy_ms": dict(self.busy_ms),
+            "time_ms": self.now,
+            "serviced": {k: v for k, v in self.serviced.items() if self.resources[k].unit != "stage_fraction"},
+            "resource_busy_ms": {k: v for k, v in self.busy_ms.items() if self.resources[k].unit != "stage_fraction"},
             "peak_allocated": dict(self.peak_allocated),
             "live_allocated": dict(self.allocated),
             "peak_allocated_per_unit": {

@@ -18,8 +18,7 @@
   hupdate and INT8 vs MX dynamic norm quant ABIs export cleanly, and that 6-sheet
   ``.xlsx`` and matrix exports preserve receipt parity.
 [Invariants]
-  * ``mindie_sim/export/**`` never imports ``spine``, ``stacks``, ``rewrite``,
-    ``optimization``, ``sweep``, ``api``, or ``reporting`` (``AG018``).
+  * ``mindie_sim/export/**`` never imports ``spine``, ``stacks``, ``modeling``, ``sweep``, ``api``, or ``reporting`` (``AG018``).
   * Every fabric curve point satisfies ``predicted_us >= nominal_theo_us > 0``
     directly from live ``Engine`` execution without clamping.
   * Multi-replica evaluated transport bounds project verbatim without cross-rank
@@ -47,7 +46,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 from mindie_agent.sim.catalog.hardware_family import BYTES_PER_GB
-from mindie_agent.sim.catalog.ops import with_host_staging
+from mindie_agent.sim.catalog.ops import _with_host_staging_logical
 from mindie_agent.sim.export import matrix_projection as operator_matrix
 from mindie_agent.sim.export import matrix_writer
 from mindie_agent.sim.export.bundle import project_bundle
@@ -61,18 +60,23 @@ from mindie_agent.sim.export.xlsx_exporter import (
     SHEET_SUMMARY,
     SHEET_TRAJECTORY,
 )
-from mindie_agent.sim.ir.bindings import canonical_sha256
-from mindie_agent.sim.ir.domain_types import AxisName, BufferName
+from mindie_agent.sim.ir.bindings import DTypeCode, canonical_sha256
+from mindie_agent.sim.ir.domain_types import BufferName, NodeId
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_domain_contracts import OpOccurrenceRef
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpMemoryContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import (
     RegionAddressRun,
     RegionTensorObligation,
     WeightByteRange,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
-from mindie_agent.sim.prediction.collectives.protocol import lower_collective
 from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.prediction.operators.linear_attention.leaf import (
     PCP_GDN_HUPDATE_ABIS,
@@ -85,8 +89,7 @@ from mindie_agent.sim.public import reporting
 from mindie_agent.sim.schema.bench_matrix import HardwareNominalSpec, MatrixSpec, ParallelArmSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
-from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.parallel import ParallelSpec, ReshardAction
+from mindie_agent.sim.schema.parallel import ReshardAction
 from mindie_agent.sim.schema.step import (
     NS_PER_MS,
     NS_PER_SECOND,
@@ -116,8 +119,8 @@ EXPORT_PURE_FILES: tuple[Path, ...] = (
     SIM_SRC_ROOT / "export" / "matrix_writer.py",
 )
 FORBIDDEN_EXPORT_PREFIXES: tuple[str, ...] = (
-    'mindie_agent.sim.prediction.spine', 'mindie_agent.sim.stacks', 'mindie_agent.sim.rewrite',
-    'mindie_agent.sim.optimization', 'mindie_agent.sim.sweep', 'mindie_agent.sim.api', 'mindie_agent.sim.reporting',
+    'mindie_agent.sim.prediction.spine', 'mindie_agent.sim.stacks', 'mindie_agent.sim.modeling',
+    'mindie_agent.sim.sweep', 'mindie_agent.sim.api', 'mindie_agent.sim.reporting',
 )
 SIX_VISIBLE_SHEETS: tuple[str, ...] = (
     SHEET_SUMMARY, SHEET_RAMP, SHEET_TRAJECTORY, SHEET_BREAKDOWN, SHEET_MEMORY, SHEET_PENDING_KERNELS,
@@ -257,18 +260,21 @@ def test_bundle_projects_evaluated_transport_bounds_without_cross_rank_summing()
     step_obs: dict[str, Any] = {}
     for rep in (0, 1):
         occ = OpOccurrence(replica=rep, stage=0, op_id="s0.l0.linear_reduce", rank=EMPTY_SLOT if rep is None else Slot.of(rep))
-        spec = OpSpec(
-            op_id="s0.l0.linear_reduce", family="reduce_scatter", recipe="reduce_scatter",
-            stage=0, layer=0, requests=("r0",), phase="decode", dtype="bf16",
-            local_shape=(1, SYN_MX_WIDTH), semantic_shape=(1, SYN_MX_WIDTH),
-            padded_shape=(1, SYN_MX_WIDTH), launch_shape=(1, SYN_MX_WIDTH),
-            link_bytes=TINY_SCALAR_LINK_BYTES,
+        rs_tensor = TensorSpec("x", (1, SYN_MX_WIDTH), DTypeCode.BF16, SYN_MX_WIDTH * 2)
+        node = LogicalOpNode(
+            op_id="s0.l0.linear_reduce", semantic_kind="reduce_scatter", layer_idx=0, role="decode",
+            logical_inputs=(rs_tensor,), logical_outputs=(rs_tensor,), data_deps=(), control_deps=(),
+            quant_role="reduce_scatter", stage=0, requests=("r0",),
+            sharding=OpShardingContract(wire_bytes=Slot.of(float(TINY_SCALAR_LINK_BYTES))),
+            execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("reduce_scatter"))),
         )
         rows.append(OperatorSequenceRow(
             occurrence=occ, ordinal=rep, family="reduce_scatter", implementation="hcclReduceScatter",
             predecessors=(), stream="comm", shape=(1, SYN_MX_WIDTH), dtype="bf16", work=(),
             ready_ms=Metric.present(0.0), start_ms=Metric.present(0.0), end_ms=Metric.unobserved() if EVAL_OP_END_MS is None else Metric.present(EVAL_OP_END_MS), recipe="reduce_scatter",
-            op_spec=EMPTY_SLOT if spec is None else Slot.of(spec), transport_obligations=EMPTY_SLOT if shared_obs is None else Slot.of(shared_obs), reshard_action=EMPTY_SLOT if reshard is None else Slot.of(reshard),
+            logical_op=Slot.of(node),
+            transport_obligations=EMPTY_SLOT if shared_obs is None else Slot.of(shared_obs),
+            reshard_action=EMPTY_SLOT if reshard is None else Slot.of(reshard),
             transport_bound_ms=Metric.unobserved() if EVAL_TRANSPORT_BOUND_MS is None else Metric.present(EVAL_TRANSPORT_BOUND_MS),
         ))
         step_obs[f"r{rep}:s0.l0.linear_reduce"] = shared_obs
@@ -535,11 +541,12 @@ def test_bundle_floor_bound_duration_is_invariant_to_sub_ns_start_phase() -> Non
         for layer_idx in range(FLOOR_BOUND_LAYER_COUNT):
             op_id = f"s0.l{layer_idx}.norm_quant"
             occ = OpOccurrence(replica=0, stage=0, op_id=op_id, rank=Slot.of(0))
-            spec = OpSpec(
-                op_id=op_id, family="add_rmsnorm_quant", recipe="add_rmsnorm_quantize",
-                stage=0, layer=layer_idx, requests=("r0",), phase="decode", dtype="bf16",
-                local_shape=(1, SYN_MX_WIDTH), semantic_shape=(1, SYN_MX_WIDTH),
-                padded_shape=(1, SYN_MX_WIDTH), launch_shape=(1, SYN_MX_WIDTH),
+            nq_tensor = TensorSpec("x", (1, SYN_MX_WIDTH), DTypeCode.BF16, SYN_MX_WIDTH * 2)
+            node = LogicalOpNode(
+                op_id=op_id, semantic_kind="add_rmsnorm_quant", layer_idx=layer_idx, role="decode",
+                logical_inputs=(nq_tensor,), logical_outputs=(nq_tensor,), data_deps=(), control_deps=(),
+                quant_role="add_rmsnorm_quant", stage=0, requests=("r0",),
+                execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("add_rmsnorm_quantize"))),
             )
             start_ms = cursor_ms
             end_ms = start_ms + FLOOR_BOUND_OP_DUR_MS
@@ -549,7 +556,7 @@ def test_bundle_floor_bound_duration_is_invariant_to_sub_ns_start_phase() -> Non
                 implementation="aclnnAddRmsNormDynamicQuantV2",
                 predecessors=(), stream="main", shape=(1, SYN_MX_WIDTH), dtype="bf16", work=(),
                 ready_ms=Metric.unobserved() if start_ms is None else Metric.present(start_ms), start_ms=Metric.unobserved() if start_ms is None else Metric.present(start_ms), end_ms=Metric.unobserved() if end_ms is None else Metric.present(end_ms),
-                recipe="add_rmsnorm_quantize", op_spec=EMPTY_SLOT if spec is None else Slot.of(spec),
+                recipe="add_rmsnorm_quantize", logical_op=Slot.of(node),
             ))
         span_ms = cursor_ms + FLOOR_BOUND_STEP_SLACK_US / US_PER_MS
         step_eval = StepEvaluation(
@@ -832,13 +839,10 @@ def test_offload_policy_separates_service_rate_provenance_from_physical_die_ceil
     assert ov["h2d_physical_ceiling_bps"] == pytest.approx(HOST_FALLBACK_PEAK_GBPS * BYTES_PER_GB_FLOAT, rel=1e-6)
 
 
-def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_cert() -> None:
+def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle() -> None:
     """HostStaging H2D sums across shared root complex before maxing with per-die 64 GB/s physical cuts."""
-    from types import SimpleNamespace
 
     from mindie_agent.sim.prediction.offload.policy import resolve_sku_host_dma_rates
-    from mindie_agent.sim.primitives.loader import load_primitives
-    from mindie_agent.sim.rewrite import dual_cert as dc
     from mindie_agent.sim.schema import report as export_models_mod
 
     assert not hasattr(export_models_mod, "CERT_RESOURCE_COUNT")
@@ -854,7 +858,6 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
     )
     base_case = parse_case(raw_case)
     base_case = replace(base_case, runtime=replace(base_case.runtime, engram_cpu_offload=True))
-    pt = load_primitives(DUAL_DIE_SKU)
     host_rates = resolve_sku_host_dma_rates(base_case.machine)
     phys_die_bps = float(host_rates["h2d_physical_ceiling_bps"])
     phys_rc_bps = float(host_rates["h2d_rc_physical_ceiling_bps"])
@@ -875,9 +878,8 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
     )
     assert expected_same_rc_ns > expected_solo_ns
 
-    def _build_h2d_bundle_and_certs(case_obj, *, host_origin_required: bool):
+    def _build_h2d_bundle(case_obj):
         op_rows: list[OperatorSequenceRow] = []
-        ops_list: list[OpSpec] = []
         # Conservative wall time >= shared RC cut and solo service cut.
         op_dur_ms = max(
             HOST_H2D_TEST_PAYLOAD_BYTES / svc_die_bps,
@@ -886,28 +888,30 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
         for rank_idx in range(HOST_H2D_FOUR_DIES):
             op_id = f"s0.l0.engram_host_d{rank_idx}"
             occ = OpOccurrence(replica=0, stage=0, op_id=op_id, rank=EMPTY_SLOT if rank_idx is None else Slot.of(rank_idx))
-            spec = OpSpec(
-                op_id=op_id, family="engram_rh2d", recipe="engram_cpu_decode_pinned_staging_h2d",
-                stage=0, layer=0, requests=("r0",), phase="decode", dtype="bf16",
-                local_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-                semantic_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-                padded_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-                launch_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
+            eng_tensor = TensorSpec("x", (int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH), DTypeCode.BF16, int(ENGRAM_LOOKUP_COUNT) * ENGRAM_WIDTH * 2)
+            node = LogicalOpNode(
+                op_id=op_id, semantic_kind="engram_rh2d", layer_idx=0, role="decode",
+                logical_inputs=(eng_tensor,), logical_outputs=(eng_tensor,), data_deps=(), control_deps=(),
+                quant_role="engram_rh2d", stage=0, requests=("r0",),
+                execution=OpExecutionContract(lowering=OpLoweringContract(implementation=Slot.of("engram_cpu_decode_pinned_staging_h2d"))),
             )
-            spec = with_host_staging(
-                spec, host_read_bytes=HOST_H2D_TEST_PAYLOAD_BYTES, host_vector_ops=ENGRAM_LOOKUP_COUNT,
+            node = _with_host_staging_logical(
+                node, host_read_bytes=HOST_H2D_TEST_PAYLOAD_BYTES, host_vector_ops=ENGRAM_LOOKUP_COUNT,
                 transfer_bytes=HOST_H2D_TEST_PAYLOAD_BYTES,
             )
-            spec = spec.with_execution(replace(
-                spec.execution, lowering=replace(spec.execution.lowering, occurrence=Slot.of(occ)),
-            ))
-            ops_list.append(spec)
+            occ_ref = OpOccurrenceRef(
+                NodeId(op_id), replica=Slot.of(0), stage=Slot.of(0), rank=Slot.of(rank_idx),
+            )
+            node = replace(
+                node,
+                execution=replace(node.execution, lowering=replace(node.execution.lowering, occurrence=Slot.of(occ_ref))),
+            )
             op_rows.append(OperatorSequenceRow(
                 occurrence=occ, ordinal=rank_idx, family="engram_rh2d",
                 implementation="aclrtMemcpyAsync", predecessors=(), stream="aux",
                 shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH), dtype="bf16", work=(),
                 ready_ms=Metric.present(0.0), start_ms=Metric.present(0.0), end_ms=Metric.unobserved() if op_dur_ms is None else Metric.present(op_dur_ms),
-                recipe="engram_cpu_decode_pinned_staging_h2d", op_spec=EMPTY_SLOT if spec is None else Slot.of(spec),
+                recipe="engram_cpu_decode_pinned_staging_h2d", logical_op=Slot.of(node),
             ))
         step_eval = StepEvaluation(
             graph_id="test_host_staging_rc", request=step_req, tier="operator",
@@ -916,22 +920,10 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
         bnd = _project_evaluation(
             case_obj, request=step_req, step_eval=step_eval, fold_archetypes=False,
         )
-        scen = SimpleNamespace(
-            case=case_obj, machine=case_obj.machine,
-            atomic_ops=(SimpleNamespace(replica=0, ops=tuple(ops_list)),),
-            semantic_regions=(),
-        )
-        c_prog, c_dag, _ = dc.build_dual_inputs_from_scenario(scen, primitive_table=pt)
-        l_cur = dc.solve_dual_lower_bound(c_prog, c_dag)[0].l_star_lean_ns
-        if host_origin_required:
-            g_prog, g_dag, _ = dc.build_global_pre_lowering_inputs(scen, primitive_table=pt)
-            l_glob = dc.solve_dual_lower_bound(g_prog, g_dag, bound_scope="global_pre_lowering")[0].l_star_lean_ns
-        else:
-            l_glob = 0
-        return bnd, l_cur, l_glob
+        return bnd
 
-    b_same, lcur_same, lglob_same = _build_h2d_bundle_and_certs(case_same, host_origin_required=True)
-    b_diff, lcur_diff, lglob_diff = _build_h2d_bundle_and_certs(case_diff, host_origin_required=True)
+    b_same = _build_h2d_bundle(case_same)
+    b_diff = _build_h2d_bundle(case_diff)
 
     for op_row in b_same.operators:
         assert op_row.h2d_bytes == pytest.approx(float(HOST_H2D_TEST_PAYLOAD_BYTES))
@@ -948,36 +940,34 @@ def test_host_staging_same_root_vs_different_root_h2d_cuts_in_bundle_and_dual_ce
     assert b_diff.step_l_star_ns < b_same.step_l_star_ns
     assert "h2d" in b_diff.step_tight_resources and "host_rc_h2d" not in b_diff.step_tight_resources
 
-    assert lcur_same == expected_same_rc_ns
-    assert lglob_same == expected_same_rc_ns
-    assert lcur_diff == expected_solo_ns
-    assert lglob_diff == expected_solo_ns
-    assert lglob_same > lglob_diff
 
-
-def test_directional_hbm_interval_union_and_zero_mte_proration_in_export_and_dual_cert() -> None:
+def test_directional_hbm_interval_union_and_zero_mte_proration_in_export() -> None:
     """Directional HBM interval-union distinguishes 2x same 128B (128B) vs 2x disjoint 128B (256B) with zero MTE proration."""
-    from types import SimpleNamespace
 
     from mindie_agent.sim.prediction.runtime.memory_physics import DirectionalAccessRecord
-    from mindie_agent.sim.primitives.loader import load_primitives
-    from mindie_agent.sim.rewrite import dual_cert as dc
-    from mindie_agent.sim.rewrite.reload_bounds import compute_compulsory_hbm_cut
     from mindie_agent.sim.schema.datapath import datapath_for_die
 
     bundle_src = (SIM_SRC_ROOT / "public" / "origin.py").read_text(encoding="utf-8")
     assert "scale = hbm_total / copy_total" not in bundle_src
 
     # Explicit directional HBM bytes are never prorated by MTE2/MTE3 copy scalars.
-    prorate_spec = OpSpec(
-        op_id="s0.l0.asym_hbm", family="vector", recipe="vector_copy",
-        stage=0, layer=0, requests=("r0",), phase="decode", dtype="bf16",
-        local_shape=(1, SYN_MX_WIDTH), semantic_shape=(1, SYN_MX_WIDTH),
-        padded_shape=(1, SYN_MX_WIDTH), launch_shape=(1, SYN_MX_WIDTH),
-        hbm_bytes=HBM_MTE_COPY_BYTES, mte2_bytes=HBM_MTE_COPY_BYTES, mte3_bytes=HBM_MTE_COPY_BYTES,
-        execution=OpExecutionContract(lowering=OpLoweringContract(resource_work=Slot.of(ResourceWorkTerms(
-            hbm_read_bytes=float(HBM_SECTOR_LINE_BYTES), hbm_write_bytes=HBM_EXPLICIT_WRITE_BYTES,
-        )))),
+    prorate_tensor = TensorSpec("x", (1, SYN_MX_WIDTH), DTypeCode.BF16, SYN_MX_WIDTH * 2)
+    prorate_spec = LogicalOpNode(
+        op_id="s0.l0.asym_hbm", semantic_kind="elementwise", layer_idx=0, role="decode",
+        logical_inputs=(prorate_tensor,), logical_outputs=(prorate_tensor,), data_deps=(), control_deps=(),
+        quant_role="elementwise", stage=0, requests=("r0",),
+        execution=OpExecutionContract(
+            memory=OpMemoryContract(cert_hbm_bytes=Slot.of(float(HBM_MTE_COPY_BYTES))),
+            lowering=OpLoweringContract(
+                implementation=Slot.of("vector_copy"),
+                resource_work=Slot.of(ResourceWorkTerms(
+                    hbm_read_bytes=float(HBM_SECTOR_LINE_BYTES),
+                    hbm_write_bytes=float(HBM_EXPLICIT_WRITE_BYTES),
+                    mte2_aiv_bytes=float(HBM_MTE_COPY_BYTES),
+                    mte3_bytes=float(HBM_MTE_COPY_BYTES),
+                )),
+            ),
+        ),
     )
     hbm_r, hbm_w, hbm_tot, *_ = origin_receipt._hbm_read_write_l2(prorate_spec)
     assert hbm_r == pytest.approx(float(HBM_SECTOR_LINE_BYTES))
@@ -990,7 +980,6 @@ def test_directional_hbm_interval_union_and_zero_mte_proration_in_export_and_dua
             "qwen3-32b", sku,
             options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
         ))
-        pt = load_primitives(sku)
         dpath = datapath_for_die(case_obj.machine.dies[0])
         hbm_r_bps = dpath.require_hbm_read_bytes_per_s()
         hbm_w_bps = dpath.require_hbm_write_bytes_per_s()
@@ -1013,20 +1002,12 @@ def test_directional_hbm_interval_union_and_zero_mte_proration_in_export_and_dua
             sector_bytes=32, ranges=((0, HBM_SECTOR_LINE_BYTES),), address_runs=(), scale_intervals=(),
         )
 
-        # Direct reload_bounds.compute_compulsory_hbm_cut & export directional interval-union byte verification.
-        cut_same = compute_compulsory_hbm_cut(access_records=(rec_a, rec_same))[0]
-        cut_disj = compute_compulsory_hbm_cut(access_records=(rec_a, rec_disj))[0]
-        cut_rw = compute_compulsory_hbm_cut(access_records=(rec_a, rec_wr))[0]
-        assert (cut_same.read_bytes, cut_same.write_bytes) == (HBM_SECTOR_LINE_BYTES, 0)
-        assert (cut_disj.read_bytes, cut_disj.write_bytes) == (HBM_DISJOINT_END_BYTES, 0)
-        assert (cut_rw.read_bytes, cut_rw.write_bytes) == (HBM_SECTOR_LINE_BYTES, HBM_SECTOR_LINE_BYTES)
         assert origin_receipt._union_directional_hbm_by_die((), (), (rec_a, rec_same))[0] == (HBM_SECTOR_LINE_BYTES, 0)
         assert origin_receipt._union_directional_hbm_by_die((), (), (rec_a, rec_disj))[0] == (HBM_DISJOINT_END_BYTES, 0)
         assert origin_receipt._union_directional_hbm_by_die((), (), (rec_a, rec_wr))[0] == (HBM_SECTOR_LINE_BYTES, HBM_SECTOR_LINE_BYTES)
 
-        # Export bundle + dual_cert verification at exact SKU directional HBM ceiling (zero MTE proration).
-        def _eval_pair(first_rec, second_rec, *, run_dual: bool = True, case_obj=case_obj, pt=pt):
-            specs = []
+        # Export bundle verification at exact SKU directional HBM ceiling (zero MTE proration).
+        def _eval_pair(first_rec, second_rec, *, case_obj=case_obj):
             rows = []
             for idx, rec in enumerate((first_rec, second_rec)):
                 oid = f"s0.l0.mem_op_{idx}"
@@ -1041,40 +1022,40 @@ def test_directional_hbm_interval_union_and_zero_mte_proration_in_export_and_dua
                     reads=(obligation,) if rec.direction == "read" else (),
                     writes=(obligation,) if rec.direction == "write" else (),
                 )
-                sp = OpSpec(
-                    op_id=oid, family="vector", recipe="vector_copy",
-                    stage=0, layer=0, requests=("r0",), phase="decode", dtype="bf16",
-                    local_shape=(1, HBM_SECTOR_LINE_BYTES), semantic_shape=(1, HBM_SECTOR_LINE_BYTES),
-                    padded_shape=(1, HBM_SECTOR_LINE_BYTES), launch_shape=(1, HBM_SECTOR_LINE_BYTES),
-                    mte2_bytes=HBM_MTE_COPY_BYTES, mte3_bytes=HBM_MTE_COPY_BYTES,
-                    execution=OpExecutionContract(memory=memory),
+                mem_tensor = TensorSpec("x", (1, HBM_SECTOR_LINE_BYTES), DTypeCode.BF16, HBM_SECTOR_LINE_BYTES * 2)
+                sp = LogicalOpNode(
+                    op_id=oid, semantic_kind="elementwise", layer_idx=0, role="decode",
+                    logical_inputs=(mem_tensor,), logical_outputs=(mem_tensor,), data_deps=(), control_deps=(),
+                    quant_role="elementwise", stage=0, requests=("r0",),
+                    execution=OpExecutionContract(
+                        memory=memory,
+                        lowering=OpLoweringContract(
+                            implementation=Slot.of("vector_copy"),
+                            resource_work=Slot.of(ResourceWorkTerms(
+                                mte2_aiv_bytes=float(HBM_MTE_COPY_BYTES),
+                                mte3_bytes=float(HBM_MTE_COPY_BYTES),
+                            )),
+                        ),
+                    ),
                 )
-                specs.append(sp)
                 rows.append(OperatorSequenceRow(
                     occurrence=occ, ordinal=idx, family="vector", implementation="TensorMove",
                     predecessors=(), stream="main", shape=(1, HBM_SECTOR_LINE_BYTES), dtype="bf16", work=(),
-                    ready_ms=Metric.present(0.0), start_ms=Metric.present(0.0), end_ms=Metric.unobserved() if EVAL_OP_END_MS is None else Metric.present(EVAL_OP_END_MS), recipe="vector_copy", op_spec=EMPTY_SLOT if sp is None else Slot.of(sp),
+                    ready_ms=Metric.present(0.0),
+                    start_ms=Metric.present(0.0),
+                    end_ms=Metric.unobserved() if EVAL_OP_END_MS is None else Metric.present(EVAL_OP_END_MS),
+                    recipe="vector_copy",
+                    logical_op=Slot.of(sp),
                 ))
             se = StepEvaluation(
                 graph_id="test_dir_hbm", request=step_req, tier="operator",
                 span_ms=EVAL_STEP_SPAN_MS, operators=tuple(rows), pipelines=(), effective_case=EMPTY_SLOT if case_obj is None else Slot.of(case_obj),
             )
             bnd = _project_evaluation(case_obj, request=step_req, step_eval=se, fold_archetypes=False)
-            if not run_dual:
-                return bnd, 0, 0
-            scen = SimpleNamespace(
-                case=case_obj, machine=case_obj.machine,
-                atomic_ops=(SimpleNamespace(replica=0, ops=tuple(specs)),),
-                directional_hbm_accesses=(first_rec, second_rec), semantic_regions=(),
-            )
-            g_prog, g_dag, _ = dc.build_global_pre_lowering_inputs(scen, primitive_table=pt)
-            c_prog, c_dag, _ = dc.build_dual_inputs_from_scenario(scen, primitive_table=pt)
-            lg = dc.solve_dual_lower_bound(g_prog, g_dag, bound_scope="global_pre_lowering")[0].l_star_lean_ns
-            lc = dc.solve_dual_lower_bound(c_prog, c_dag)[0].l_star_lean_ns
-            return bnd, lg, lc
+            return bnd
 
         # Exact 128B row accounting in export bundle (no 50/50 MTE proration).
-        b_same, _, _ = _eval_pair(rec_a, rec_same, run_dual=False)
+        b_same = _eval_pair(rec_a, rec_same)
         assert b_same.operators[0].hbm_read_bytes == pytest.approx(float(HBM_SECTOR_LINE_BYTES))
         assert b_same.operators[0].hbm_write_bytes == 0.0
 
@@ -1096,250 +1077,22 @@ def test_directional_hbm_interval_union_and_zero_mte_proration_in_export_and_dua
             direction="write", die=0, allocation_id="w_big", tensor_version=0,
             sector_bytes=32, ranges=((0, blk),), address_runs=(), scale_intervals=(),
         )
-        b_bsame, lg_bsame, lc_bsame = _eval_pair(big_a, big_same)
-        b_bdisj, lg_bdisj, lc_bdisj = _eval_pair(big_a, big_disj)
-        b_brw, lg_brw, lc_brw = _eval_pair(big_a, big_wr)
+        b_bsame = _eval_pair(big_a, big_same)
+        b_bdisj = _eval_pair(big_a, big_disj)
+        b_brw = _eval_pair(big_a, big_wr)
         exp_same_ns = inward_floor_ns(Fraction(blk) * NS_PER_SECOND_INT / Fraction(hbm_r_bps))
         exp_disj_ns = inward_floor_ns(Fraction(2 * blk) * NS_PER_SECOND_INT / Fraction(hbm_r_bps))
         exp_rw_ns = inward_floor_ns(
-            (Fraction(blk) / Fraction(hbm_r_bps) + Fraction(alpha) * Fraction(blk) / Fraction(hbm_w_bps))
+            (Fraction(blk) / Fraction(hbm_r_bps) + Fraction(min(alpha, 1.0)) * Fraction(blk) / Fraction(hbm_w_bps))
             * NS_PER_SECOND_INT
         )
-        assert b_bsame.step_l_star_ns == exp_same_ns == lg_bsame == lc_bsame
-        assert b_bdisj.step_l_star_ns == exp_disj_ns == lg_bdisj == lc_bdisj
-        assert b_brw.step_l_star_ns == exp_rw_ns == lg_brw == lc_brw
+        assert b_bsame.step_l_star_ns == exp_same_ns
+        assert b_bdisj.step_l_star_ns == exp_disj_ns
+        assert b_brw.step_l_star_ns == exp_rw_ns
         assert 0 < exp_same_ns < exp_disj_ns
 
 
-def test_engram_h2d_and_kv_scatter_pre_lowering_chain_with_inward_rounding_zero_clamp() -> None:
-    """Lock L_global_pre_lowering <= L_current <= predicted_wall (inward rounding, zero clamp) for Engram H2D and KV scatter."""
-    from types import SimpleNamespace
-
-    from mindie_agent.sim.catalog.ops import comm_op, vector_op
-    from mindie_agent.sim.prediction.collectives.protocol import submit_lowered_collective
-    from mindie_agent.sim.prediction.engine import Engine, Resource
-    from mindie_agent.sim.prediction.offload.policy import resolve_sku_host_dma_rates
-    from mindie_agent.sim.prediction.program.binding import RecipeContext
-    from mindie_agent.sim.prediction.program.recipes import HostStaging
-    from mindie_agent.sim.primitives.loader import load_primitives
-    from mindie_agent.sim.rewrite import dual_cert as dc
-    from mindie_agent.sim.schema.subgraphs import SemanticRegion
-
-    # 1. Engram H2D executed live via HostStaging on Engine (service rate vs 64 GB/s physical ceiling).
-    case_a3 = parse_case(api.compose_case(
-        "qwen3-32b", DUAL_DIE_SKU,
-        options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 1, "ep": 1, "pp": 1, "num_devices": 1},
-    ))
-    pt_a3 = load_primitives(DUAL_DIE_SKU)
-    hr = resolve_sku_host_dma_rates(case_a3.machine)
-    h2d_svc_bps = float(hr["h2d_service_bps"])
-    h2d_phys_bps = float(hr["h2d_physical_ceiling_bps"])
-    host_mem_bps = float(hr["host_memory_bps"])
-    host_vec_ops = float(hr["host_vector_ops_per_s"])
-
-    engram_spec = OpSpec(
-        op_id="s0.l0.engram_host_t0", family="engram_rh2d",
-        recipe="engram_cpu_decode_pinned_staging_h2d",
-        stage=0, layer=0, requests=("r0",), phase="decode", dtype="bf16",
-        local_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-        semantic_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-        padded_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-        launch_shape=(int(ENGRAM_LOOKUP_COUNT), ENGRAM_WIDTH),
-    )
-    engram_spec = with_host_staging(
-        engram_spec, host_read_bytes=HOST_H2D_TEST_PAYLOAD_BYTES, host_vector_ops=ENGRAM_LOOKUP_COUNT,
-        transfer_bytes=HOST_H2D_TEST_PAYLOAD_BYTES,
-    )
-    res_names = {"host_memory": "host_mem@r0", "host_vector": "host_vec@r0", "h2d": "h2d@r0"}
-    eng = Engine((
-        Resource("host_mem@r0", host_mem_bps / US_PER_MS, "bytes", "fifo"),
-        Resource("host_vec@r0", host_vec_ops / US_PER_MS, "ops", "fifo"),
-        Resource("h2d@r0", h2d_svc_bps / US_PER_MS, "bytes", "fifo"),
-    ))
-    prog = HostStaging().lower(RecipeContext(
-        op=engram_spec,
-        resource_names=res_names,
-        work={
-            "host_mem@r0": float(HOST_H2D_TEST_PAYLOAD_BYTES),
-            "host_vec@r0": ENGRAM_LOOKUP_COUNT,
-            "h2d@r0": float(HOST_H2D_TEST_PAYLOAD_BYTES),
-        },
-        rates={
-            "host_mem@r0": host_mem_bps / US_PER_MS,
-            "host_vec@r0": host_vec_ops / US_PER_MS,
-            "h2d@r0": h2d_svc_bps / US_PER_MS,
-        },
-        core_count=1,
-    ))
-    ready = eng.submit("engram_ready", latency=0.0)
-    prog.start(eng, "engram_live", ready)
-    eng.advance()
-    predicted_engram_ns = int(round(eng.now * NS_PER_MS))
-
-    anchor_vec = vector_op(
-        op_id="s0.l0.post_norm", deps=("s0.l0.engram_host_t0",), stage=0, layer=0,
-        requests=("r0",), elements=int(ENGRAM_LOOKUP_COUNT * ENGRAM_WIDTH),
-        ops_per_element=1.0, dtype="bf16", family="rmsnorm", phase="decode", recipe="rmsnorm",
-    )
-    # 1a. Semantic host-origin required (engram_cpu_offload=True): L_global == L_cur <= predicted_wall.
-    case_host_req = replace(case_a3, runtime=replace(case_a3.runtime, engram_cpu_offload=True))
-    scen_host_req = SimpleNamespace(
-        case=case_host_req, machine=case_host_req.machine,
-        atomic_ops=(SimpleNamespace(replica=0, ops=(engram_spec, anchor_vec)),),
-        semantic_regions=(),
-    )
-    global_req, _ = dc.solve_global_pre_lowering_bound(scen_host_req, primitive_table=pt_a3)
-    lg_req = global_req.l_global_ns
-    witness, = global_req.global_bound.value.term_witnesses
-    assert witness.min_bytes_or_flops_across_all_impls == HOST_H2D_TEST_PAYLOAD_BYTES
-    assert f"host_transfer:r0.p0:{engram_spec.op_id}:h2d" in witness.obligation_ids
-    cp_req, cd_req, _ = dc.build_dual_inputs_from_scenario(scen_host_req, primitive_table=pt_a3)
-    lc_req = dc.solve_dual_lower_bound(cp_req, cd_req)[0].l_star_lean_ns
-    expected_h2d_cut_ns = inward_floor_ns(Fraction(HOST_H2D_TEST_PAYLOAD_BYTES) * NS_PER_SECOND_INT / Fraction(h2d_phys_bps))
-    assert lg_req == expected_h2d_cut_ns == lc_req
-    assert 0 < lg_req <= lc_req <= predicted_engram_ns
-
-    # 1b. Optional host offload (engram_cpu_offload=False): pre-lowering omits H2D -> L_global < L_cur <= predicted_wall.
-    case_host_opt = replace(case_a3, runtime=replace(case_a3.runtime, engram_cpu_offload=False))
-    scen_host_opt = SimpleNamespace(
-        case=case_host_opt, machine=case_host_opt.machine,
-        atomic_ops=(SimpleNamespace(replica=0, ops=(engram_spec, anchor_vec)),),
-        semantic_regions=(),
-    )
-    with pytest.raises(ModelingError, match="dual_cert_missing_certification_evidence"):
-        dc.compute_global_compulsory_lower_bound_ns(scen_host_opt, primitive_table=pt_a3)
-    anchor_traffic = RegionTensorObligation(
-        0, BufferName("post_norm_publication"), 1, (WeightByteRange(0, HOST_H2D_TEST_PAYLOAD_BYTES),),
-        initial_residency=Slot.of("onchip_resident"), required_final_visibility=Slot.of("device"),
-    )
-    typed_anchor = anchor_vec.with_execution(replace(anchor_vec.execution, memory=ReplayMemoryContract(
-        writes=(anchor_traffic,),
-    )))
-    typed_scenario = SimpleNamespace(
-        case=case_host_opt, machine=case_host_opt.machine,
-        atomic_ops=(SimpleNamespace(replica=0, ops=(engram_spec, typed_anchor)),), semantic_regions=(),
-    )
-    lg_opt = dc.compute_global_compulsory_lower_bound_ns(typed_scenario, primitive_table=pt_a3)
-    cp_opt, cd_opt, _ = dc.build_dual_inputs_from_scenario(scen_host_opt, primitive_table=pt_a3)
-    lc_opt = dc.solve_dual_lower_bound(cp_opt, cd_opt)[0].l_star_lean_ns
-    assert lc_opt == expected_h2d_cut_ns
-    assert 0 < lg_opt < lc_opt <= predicted_engram_ns
-
-    # 2. KV scatter (multi-path route cut B7) on 4-die per_pair mesh (GEN5_DT_SKU):
-    # Direct pair 0->1 has 2-hop relay alternatives (0->2->1, 0->3->1), so L_global uses full 3-peer die cut
-    # while L_cur binds the lowered single-pair 56 GB/s cut, and live Engine predicted_wall >= L_cur.
-    case_a5 = parse_case(api.compose_case(
-        "qwen3-32b", GEN5_DT_SKU,
-        options={"admission_mode": _PROBE, "layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1, "num_devices": HOST_H2D_FOUR_DIES},
-    ))
-    pt_a5 = load_primitives(GEN5_DT_SKU)
-    par4 = ParallelSpec(tp=HOST_H2D_FOUR_DIES, dp=1, ep=1, pp=1)
-    topo_a5 = Topology(case_a5.machine, par4)
-    kv_act = ReshardAction(
-        kind="alltoallv", axis="tp", group_width=HOST_H2D_FOUR_DIES,
-        directional_bytes_per_rank=KV_SCATTER_PAYLOAD_BYTES,
-        irreducible=True, reason="kv_cache_scatter",
-        op_id="s0.l0.kv_scatter", group_ranks=(0, 1, 2, 3),
-        directed_peer_bytes=((0, 1, KV_SCATTER_PAYLOAD_BYTES),),
-    )
-    kv_op = comm_op(
-        op_id="s0.l0.kv_scatter", deps=(), stage=0, layer=0, requests=("r0",),
-        family="alltoallv", phase="decode", recipe="kv_scatter", dtype="bf16",
-        link_bytes=float(KV_SCATTER_PAYLOAD_BYTES), shape=(0,),
-        sharding=OpShardingContract(group_axis=Slot.of(AxisName("tp")), comm_group_size=Slot.of(HOST_H2D_FOUR_DIES)),
-    )
-    kv_reg = SemanticRegion(
-        "reg_kv", "softmax_attention", "attention", "target", 0, 0,
-        ("s0.l0.kv_scatter",), (), ("s0.l0.kv_scatter",),
-        irreducible_reshards=(kv_act,),
-    )
-    scen_kv = SimpleNamespace(
-        case=case_a5, machine=case_a5.machine,
-        atomic_ops=(SimpleNamespace(replica=0, ops=(kv_op,)),),
-        semantic_regions=(kv_reg,),
-    )
-    lg_kv = dc.compute_global_compulsory_lower_bound_ns(scen_kv, primitive_table=pt_a5)
-    cp_kv, cd_kv, _ = dc.build_dual_inputs_from_scenario(scen_kv, primitive_table=pt_a5)
-    lc_kv = dc.solve_dual_lower_bound(cp_kv, cd_kv)[0].l_star_lean_ns
-
-    # Execute live LoweredCollective on Engine for exact predicted_wall_ns (zero clamping).
-    kv_matrix = (
-        (0, KV_SCATTER_PAYLOAD_BYTES, 0, 0),
-        (0, 0, 0, 0),
-        (0, 0, 0, 0),
-        (0, 0, 0, 0),
-    )
-    lowered_kv = lower_collective(
-        "alltoallv", (0, 1, 2, 3), topo_a5, float(KV_SCATTER_PAYLOAD_BYTES),
-        dtype="bf16", peer_matrix=kv_matrix,
-    )
-    eng_kv = Engine(topo_a5.resources())
-    ready_kv = {rk: eng_kv.submit(f"kv_ready:r{rk}", latency=0.0) for rk in (0, 1, 2, 3)}
-    submit_lowered_collective(eng_kv, "kv_scatter_live", lowered_kv, ready_kv)
-    eng_kv.advance()
-    pred_kv_ns = int(round(eng_kv.now * NS_PER_MS))
-
-    ub_link = next(lnk for lnk in case_a5.machine.links if lnk.semantics == "per_pair")
-    pair_bps = Fraction(ub_link.effective_peak_capacity_bytes_per_ms) * int(US_PER_MS)
-    exp_lg_kv_ns = inward_floor_ns(Fraction(KV_SCATTER_PAYLOAD_BYTES) * NS_PER_SECOND_INT / (pair_bps * (HOST_H2D_FOUR_DIES - 1)))
-    exp_lc_kv_ns = inward_floor_ns(Fraction(KV_SCATTER_PAYLOAD_BYTES) * NS_PER_SECOND_INT / pair_bps)
-    assert lg_kv == exp_lg_kv_ns
-    assert lc_kv == exp_lc_kv_ns
-    assert 0 < lg_kv < lc_kv <= pred_kv_ns
-
-    # 3. Dual-package KV scatter (0->2 across packages on DUAL_DIE_SKU with SIO + HCCS_SW):
-    # Pre-lowering admits unavoidable 2-die package cut (2 * HCCS_SW) rather than single-die port cut.
-    case_a3_4 = parse_case(api.compose_case(
-        "qwen3-32b", DUAL_DIE_SKU,
-        options={"admission_mode": _PROBE, "layers": 1, "tp": HOST_H2D_FOUR_DIES, "dp": 1, "ep": 1, "pp": 1, "num_devices": HOST_H2D_FOUR_DIES},
-    ))
-    topo_a3_4 = Topology(case_a3_4.machine, par4)
-    kv_xpkg_act = ReshardAction(
-        kind="alltoallv", axis="tp", group_width=HOST_H2D_FOUR_DIES,
-        directional_bytes_per_rank=KV_SCATTER_PAYLOAD_BYTES,
-        irreducible=True, reason="kv_cache_scatter_xpkg",
-        op_id="s0.l0.kv_scatter_xpkg", group_ranks=(0, 1, 2, 3),
-        directed_peer_bytes=((0, 2, KV_SCATTER_PAYLOAD_BYTES),),
-    )
-    kv_xpkg_op = comm_op(
-        op_id="s0.l0.kv_scatter_xpkg", deps=(), stage=0, layer=0, requests=("r0",),
-        family="alltoallv", phase="decode", recipe="kv_scatter", dtype="bf16",
-        link_bytes=float(KV_SCATTER_PAYLOAD_BYTES), shape=(0,),
-        sharding=OpShardingContract(group_axis=Slot.of(AxisName("tp")), comm_group_size=Slot.of(HOST_H2D_FOUR_DIES)),
-    )
-    kv_xpkg_reg = SemanticRegion(
-        "reg_kv_xpkg", "softmax_attention", "attention", "target", 0, 0,
-        ("s0.l0.kv_scatter_xpkg",), (), ("s0.l0.kv_scatter_xpkg",),
-        irreducible_reshards=(kv_xpkg_act,),
-    )
-    scen_kv_a3 = SimpleNamespace(
-        case=case_a3_4, machine=case_a3_4.machine,
-        atomic_ops=(SimpleNamespace(replica=0, ops=(kv_xpkg_op,)),),
-        semantic_regions=(kv_xpkg_reg,),
-    )
-    lg_a3 = dc.compute_global_compulsory_lower_bound_ns(scen_kv_a3, primitive_table=pt_a3)
-    cp_a3, cd_a3, _ = dc.build_dual_inputs_from_scenario(scen_kv_a3, primitive_table=pt_a3)
-    lc_a3 = dc.solve_dual_lower_bound(cp_a3, cd_a3)[0].l_star_lean_ns
-    xpkg_matrix = (
-        (0, 0, KV_SCATTER_PAYLOAD_BYTES, 0),
-        (0, 0, 0, 0),
-        (0, 0, 0, 0),
-        (0, 0, 0, 0),
-    )
-    lowered_a3 = lower_collective(
-        "alltoallv", (0, 1, 2, 3), topo_a3_4, float(KV_SCATTER_PAYLOAD_BYTES),
-        dtype="bf16", peer_matrix=xpkg_matrix,
-    )
-    eng_a3 = Engine(topo_a3_4.resources())
-    ready_a3 = {rk: eng_a3.submit(f"kv_a3_ready:r{rk}", latency=0.0) for rk in (0, 1, 2, 3)}
-    submit_lowered_collective(eng_a3, "kv_scatter_a3_live", lowered_a3, ready_a3)
-    eng_a3.advance()
-    pred_a3_ns = int(round(eng_a3.now * NS_PER_MS))
-    assert 0 < lg_a3 < lc_a3 <= pred_a3_ns
-
-
 def test_matrix_cube_dtype_has_no_cross_format_peak_fallback() -> None:
-    from mindie_agent.sim.schema.common import ModelingError
 
     nominal = _nominal_specs_for(GEN5_DT_SKU)[GEN5_DT_SKU]
     assert operator_matrix._clean_cube_dtype("BFloat16", nominal) == "bf16"
@@ -1349,6 +1102,26 @@ def test_matrix_cube_dtype_has_no_cross_format_peak_fallback() -> None:
         with pytest.raises(ModelingError, match="nominal_spec_unsupported_cube_dtype"):
             operator_matrix._clean_cube_dtype(unsupported, fp16_only)
     assert operator_matrix._clean_cube_dtype("int64", fp16_only, has_cube_work=False) == "int64"
+
+
+def test_nominal_table_does_not_invent_cross_tier_or_cross_precision_rates() -> None:
+    from mindie_agent.sim.export.matrix_tables import HW_NOMINAL_COLUMNS, _nominal_spec_row
+
+    nominal = _nominal_specs_for(GEN5_DT_SKU)[GEN5_DT_SKU]
+    cube = nominal.cube_peak_for_dtype("fp16")
+    link = nominal.link_peak_for_tier("d2d_intra_node")
+    sparse = replace(nominal, cube_peaks_flops_per_s={"fp16": cube, "mxfp4": cube},
+                     raw_link_peaks_bytes_per_s={"d2d_intra_node": link})
+    row = dict(zip(HW_NOMINAL_COLUMNS, _nominal_spec_row(sparse), strict=True))
+    assert row["Nominal Cube Peak(TFLOPS)"] == round(cube / 1e12, 4)
+    assert row["Intra-Node Link Peak(Bytes/s)"] == link
+    for absent in ("BF16 Cube Peak(FLOPs/s)", "INT4 Cube Peak(Ops/s)", "Inter-Node Link Peak(Bytes/s)",
+                   "Intra-Pkg SIO Peak(Bytes/s)", "FP8 Cube Peak(TFLOPS)"):
+        assert row[absent] == ""
+    isolated = replace(sparse, raw_link_peaks_bytes_per_s={"d2d_intra_package": link})
+    row = dict(zip(HW_NOMINAL_COLUMNS, _nominal_spec_row(isolated), strict=True))
+    assert row["Intra-Node Link Peak(GB/s)"] == ""
+    assert row["Intra-Pkg SIO Peak(Bytes/s)"] == link
 
 
 def test_matrix_pairing_uses_verified_abi_and_realized_capture_evidence() -> None:
@@ -1363,7 +1136,7 @@ def test_matrix_pairing_uses_verified_abi_and_realized_capture_evidence() -> Non
         (row, evidence)
         for row in bundle.operators
         if (evidence := operator_matrix._evaluated_matrix_abi(row, {}, nominal.soc_arch, arch_family))
-        and row.op_spec.value_or(None) is not None
+        and row.logical_op.value_or(None) is not None
     )
     assert op.kernel_binding.present
     assert abi[0] == op.kernel_binding.value.kernel_id

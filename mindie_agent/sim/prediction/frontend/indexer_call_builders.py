@@ -14,14 +14,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, TypedDict, Unpack
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.prediction.frontend.indexer_call_contracts import (
     MSA_ABI,
     MSA_V2_ABI,
     SparseIndexerContract,
-    make_op,
+    make_op_logical,
+    resolve_indexer_contract,
 )
 from mindie_agent.sim.prediction.frontend.indexer_call_geometry import FAMILY
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 if TYPE_CHECKING:
@@ -73,14 +74,15 @@ def _resolve_kv_lens(
     return (int(default_kv),) * len(query_lens)
 
 
-def make_indexer_op(
-    contract: SparseIndexerContract | None = None, *, op_id: str = FAMILY,
-    deps: tuple[str, ...] = (), stage: int = 0, layer: int = 0,
-    requests: tuple[str, ...] = (), phase: str = "decode",
-    request_views: Sequence[RequestView] | None = None, kv_lens: Sequence[int] | None = None,
-    query_lens: Sequence[int] | None = None, **geometry: Unpack[_IndexerGeometry],
-) -> OpSpec:
-    """Make an operator from a frozen contract or its named geometry fields."""
+def _resolve_contract_args(
+    contract: SparseIndexerContract | None,
+    *,
+    requests: tuple[str, ...],
+    request_views: Sequence[RequestView] | None,
+    kv_lens: Sequence[int] | None,
+    query_lens: Sequence[int] | None,
+    geometry: _IndexerGeometry,
+) -> SparseIndexerContract:
     if contract is None:
         if geometry.get("abi") in {MSA_ABI, MSA_V2_ABI}:
             geometry.setdefault("has_head_weights", False)
@@ -88,10 +90,9 @@ def make_indexer_op(
             geometry.setdefault("fused_topk", False)
         has_spans = bool(geometry.get("request_spans"))
         if "scanned_rows" in geometry:
-            default_kv = (
-                int(geometry["scanned_rows"]) * max(1, int(geometry.get("compress_ratio", 1)))
-                + int(geometry.get("residual_tokens", 0))
-            )
+            ratio = int(geometry["compress_ratio"]) if "compress_ratio" in geometry else 1
+            residual = int(geometry["residual_tokens"]) if "residual_tokens" in geometry else 0
+            default_kv = int(geometry["scanned_rows"]) * max(1, ratio) + residual
             kv_lens = _resolve_kv_lens(
                 kv_lens, query_lens, default_kv=default_kv,
                 has_spans=has_spans, request_views=request_views,
@@ -118,6 +119,24 @@ def make_indexer_op(
             kv_lens, query_lens, default_kv=default_kv,
             has_spans=bool(contract.request_spans), request_views=request_views,
         )
-    return make_op(contract, op_id=op_id, deps=deps, stage=stage, layer=layer,
-                   requests=requests, phase=phase, request_views=request_views,
-                   kv_lens=kv_lens, query_lens=query_lens)
+    return resolve_indexer_contract(
+        contract, request_views=request_views, kv_lens=kv_lens, query_lens=query_lens,
+    )
+
+
+def make_indexer_node_logical(
+    contract: SparseIndexerContract | None = None, *, op_id: str = FAMILY,
+    deps: tuple[str, ...] = (), stage: int = 0, layer: int = 0,
+    requests: tuple[str, ...] = (), phase: str = "decode",
+    request_views: Sequence[RequestView] | None = None, kv_lens: Sequence[int] | None = None,
+    query_lens: Sequence[int] | None = None, **geometry: Unpack[_IndexerGeometry],
+) -> tuple[LogicalOpNode, ...]:
+    """Emit a pure SSA sparse-indexer ``LogicalOpNode`` from a contract or geometry kwargs."""
+    resolved = _resolve_contract_args(
+        contract, requests=requests, request_views=request_views,
+        kv_lens=kv_lens, query_lens=query_lens, geometry=geometry,
+    )
+    return make_op_logical(
+        resolved, op_id=op_id, deps=deps, stage=stage, layer=layer,
+        requests=requests, phase=phase,
+    )

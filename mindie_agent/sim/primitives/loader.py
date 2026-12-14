@@ -323,7 +323,7 @@ def load_primitives(
     """Read a SKU or a table path, always verifying against the trusted manifest."""
     del allow_uncalibrated_declaration
     path = Path(sku_or_path)
-    direct = isinstance(sku_or_path, Path) or path.suffix == ".json" or path.parent != Path(".") or path.is_file()
+    direct = not isinstance(sku_or_path, str) or path.suffix == ".json" or path.parent != Path(".") or path.is_file()
     directory = primitives_dir.value_or(default_primitives_dir())
     manifest_blob = _read_document(directory / "manifest.json", "manifest")
     sku = "" if direct else str(sku_or_path)
@@ -503,6 +503,8 @@ def bind_loaded_primitive_table(
             capture_mode=capture_mode, task_queue_level=task_queue_level,
         ),
         _strided_cold_surface(table),
+        mte2_aic_cold_scaling_bps=_aic_read_curve(table, warm=False),
+        mte2_aic_warm_scaling_bps=_aic_read_curve(table, warm=True),
     )
 
 
@@ -556,6 +558,8 @@ def bind_primitive_table(
         mode, sku, digest, tuple(VerifiedMemberHash(*entry) for entry in (bundle.value.member_hashes if bundle.present else hashes)),
         _rate_binding_bands(table, execution_mode=Slot.of(execution_band_mode(capture_mode, task_queue_level))),
         _gather_cold_surface(table), envelope, _strided_cold_surface(table),
+        mte2_aic_cold_scaling_bps=_aic_read_curve(table, warm=False),
+        mte2_aic_warm_scaling_bps=_aic_read_curve(table, warm=True),
     )
 
 
@@ -584,27 +588,42 @@ def _verify_primitive_members(
 
 
 _L2_CONTIGUOUS = "P05_l2_residency_reuse.l2_contiguous_bytes_per_s.p50"
-_CLOCK_SENSITIVE_RATES = frozenset({"vector", "mte1", "mte2_aic", "mte2_aiv", "mte3", "fixpipe", "fixpipe_out", "l2"})
+_CLOCK_SENSITIVE_RATES = frozenset({
+    "vector", "mte1", "mte1_l0a", "mte1_l0b", "mte1_l0b_transpose", "mte2_aic", "mte2_aiv",
+    "mte3", "fixpipe", "fixpipe_in", "fixpipe_out", "l2", "simt", "reg_alu_lanes",
+    "reg_special_lanes", "reg_reduce_lanes",
+})
 _SIM_RATE_METRICS: tuple[tuple[str, str, str, Literal["aic_count", "aiv_count", "die"]], ...] = (
     ("mte1", "P02_load_data", "l1_to_l0a_bytes_per_s_per_aic", "aic_count"),
+    ("mte1_l0a", "P02_load_data", "l1_to_l0a_bytes_per_s_per_aic", "aic_count"),
+    ("mte1_l0b", "P02_load_data", "l1_to_l0b_bytes_per_s_per_aic", "aic_count"),
+    ("mte1_l0b_transpose", "P02_load_data", "l1_to_l0b_transpose_bytes_per_s_per_aic", "aic_count"),
     ("mte2_aic", "P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core", "aic_count"),
     ("mte2_aiv", "P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core", "aiv_count"),
-    ("fixpipe", "P03_fixpipe", "fixpipe_in_bytes_per_s_per_aic", "aic_count"),
+    ("fixpipe", "P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic", "aic_count"),
+    ("fixpipe_in", "P03_fixpipe", "fixpipe_in_bytes_per_s_per_aic", "aic_count"),
     ("fixpipe_out", "P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic", "aic_count"),
     ("mte3", "P04_mte3_store", "mte3_store_bytes_per_s_per_aiv", "aiv_count"),
+    ("hbm_atomic_rmw", "P04_mte3_store", "atomic_rmw_bytes_per_s", "die"),
     ("l2", "P05_l2_residency_reuse", "l2_die_bytes_per_s", "die"),
     ("vector", "P07_vec_alu", "vec_alu_ops_per_s_per_aiv", "aiv_count"),
     ("simt", "P11_simt", "simt_ops_per_s_per_aiv", "aiv_count"),
+    ("reg_alu_lanes", "P07_vec_alu", "vec_alu_ops_per_s_per_aiv", "aiv_count"),
+    ("reg_special_lanes", "P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv", "aiv_count"),
+    ("reg_reduce_lanes", "P09_vec_reduce_cast", "vec_reduce_ops_per_s_per_aiv", "aiv_count"),
 )
 _MMAD_MODE_DTYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("bf16", ("bf16", "bfloat16")),
     ("fp16", ("fp16", "float16")),
     ("fp32", ("fp32", "float32")),
+    ("hf32", ("hf32",)),
     ("int8", ("int8",)),
+    ("int4", ("int4",)),
+    ("hifloat8", ("hifloat8", "hif8")),
     ("fp8_e4m3", ("fp8_e4m3", "fp8")),
     ("fp8_e5m2", ("fp8_e5m2",)),
     ("mxfp8", ("mxfp8",)),
-    ("mxfp4", ("mxfp4",)),
+    ("mxfp4", ("mxfp4", "mxfp4_e2m1", "fp4_e2m1")),
 )
 
 
@@ -703,13 +722,15 @@ def validate_table_sku_compatibility(
 
 def resolve_sim_rate_overlay(
     table_or_binding: PrimitiveTable | PrimitiveTableBinding, datapath: DatapathCapabilitySpec,
-    *, clock_ratio: float = 1.0, sku: str = "", hbm_rate_ratio: float = 1.0,
+    *, clock_ratio: float = 1.0, sku: str = "", hbm_rate_ratio: float = 1.0, l2_rate_ratio: float = 1.0,
 ) -> CalibratedRateOverlay:
     """Bind per-die service rates at the observed clock from unscaled primitive bands."""
     if not math.isfinite(clock_ratio) or clock_ratio <= 0.0:
         raise ModelingError("primitive_clock_ratio_invalid")
     if not math.isfinite(hbm_rate_ratio) or hbm_rate_ratio <= 0.0:
         raise ModelingError("primitive_hbm_rate_ratio_invalid")
+    if not math.isfinite(l2_rate_ratio) or l2_rate_ratio <= 0.0:
+        raise ModelingError("primitive_l2_rate_ratio_invalid")
     if isinstance(table_or_binding, PrimitiveTable):
         table = table_or_binding
         if sku:
@@ -761,6 +782,8 @@ def resolve_sim_rate_overlay(
     if hbm_r.present or hbm_w.present:
         rates_map["hbm"] = min(v.value for v in (hbm_r, hbm_w) if v.present)
     for role, pid, metric, owner_attr in _SIM_RATE_METRICS:
+        if role.startswith("reg_") and not datapath.simt_ub_carveout_bytes:
+            continue
         per_unit = rate(pid, metric)
         if not per_unit.present:
             gaps.append(f"{pid}:{metric}")
@@ -768,6 +791,10 @@ def resolve_sim_rate_overlay(
         scale = {"aic_count": datapath.aic_count, "aiv_count": datapath.aiv_count, "die": 1}[owner_attr]
         if scale > 0:
             rates_map[role] = per_unit.value * scale * (clock_ratio if role in _CLOCK_SENSITIVE_RATES else 1.0)
+    if "hbm_atomic_rmw" in rates_map:
+        rates_map["hbm_atomic_rmw"] *= hbm_rate_ratio
+    if "l2" in rates_map:
+        rates_map["l2"] *= l2_rate_ratio
     aic = int(datapath.aic_count)
     if aic > 0:
         for mode, dtypes in _MMAD_MODE_DTYPES:
@@ -790,7 +817,7 @@ def resolve_sim_rate_overlay(
         hbm_rw21_bytes_per_s=hbm_rw21,
         hbm_rw_alpha=Slot.of(hbm_alpha_val) if hbm_alpha_val is not None else EMPTY_SLOT,
         l2_die_bytes_per_s=Slot.of(rates_map["l2"]) if "l2" in rates_map else EMPTY_SLOT,
-        l2_contiguous_bytes_per_s=Slot.of(l2_contiguous * clock_ratio) if l2_contiguous is not None else EMPTY_SLOT,
+        l2_contiguous_bytes_per_s=Slot.of(l2_contiguous * clock_ratio * l2_rate_ratio) if l2_contiguous is not None else EMPTY_SLOT,
         coverage_gaps=tuple(sorted(dict.fromkeys(gaps, False))),
     )
 
@@ -923,7 +950,8 @@ def _dispatch_envelope_spec(
         measured["host_submit_burst_ms"] = EMPTY_SLOT
     pacing_cost: tuple[DispatchCost, ...] = ()
     if not scoped and task_queue_level != 2:
-        pacing_cost = ("host_submit_burst_ms",) if task_queue_level == 1 else ("host_submit_ms",)
+        dispatch_cost: DispatchCost = "host_submit_burst_ms" if task_queue_level == 1 else "host_submit_ms"
+        pacing_cost = (dispatch_cost,)
     _raise_missing_dispatch_costs(tuple(
         cost for cost in dict.fromkeys((*_BASE_DISPATCH_COSTS, *required_costs, *pacing_cost), False)
         if not measured[cost].present
@@ -982,6 +1010,26 @@ def _frozen_number(value: FrozenJsonValue, name: str) -> float:
     if not isinstance(value, (int, float, str)):
         raise ModelingError(f"primitive_number_invalid:{name}")
     return float(value)
+
+
+def _aic_read_curve(table: PrimitiveTable, *, warm: bool) -> tuple[tuple[int, float], ...]:
+    cell = table.cell("P01_datacopy")
+    key = "mte2_aic_warm_scaling_bps" if warm else "mte2_aic_cold_scaling_bps"
+    if not cell.supported or key not in cell.parameters:
+        return ()
+    curve = cell.parameters[key]
+    if not isinstance(curve, FrozenJsonMapping):
+        raise ModelingError(f"primitive_aic_curve_invalid:{key}")
+    points: list[tuple[int, float]] = []
+    max_cores = table.provenance.silicon_fingerprint.aic_count
+    for label, value in curve.items():
+        if (not label.isascii() or not label.isdecimal() or label.startswith("0")
+                or len(label) > len(str(max_cores)) or int(label) > max_cores
+                or isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0.0):
+            raise ModelingError(f"primitive_aic_curve_point_invalid:{key}:{label}")
+        points.append((int(label), float(value)))
+    return tuple(sorted(points))
 
 
 def _strided_cold_surface(table: PrimitiveTable) -> tuple[StridedColdSurfacePoint, ...]:

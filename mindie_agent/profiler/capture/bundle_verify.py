@@ -24,12 +24,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from mindie_agent.contracts.ascend_smi import parse_npu_smi_info
+from mindie_agent.contracts.ascend_smi import parse_npu_smi_driver_version, parse_npu_smi_info
 from mindie_agent.contracts.errors import CodecError
 from mindie_agent.core.io import atomic_write_text
 
 HARVEST_INDEX_SCHEMA = "mindie-harvest-index/1"
-QUARANTINED_DRIVER_VERSIONS = frozenset({"26.1.1", "V100R001C10SPC009B220"})
 PIPE_UTILIZATION_COLUMNS = frozenset({
     "aic_mac_ratio", "aic_vec_ratio", "aic_total_cycles", "aiv_vec_ratio",
     "aiv_total_cycles", "aic_mte2_ratio", "aicore_time(us)",
@@ -298,11 +297,6 @@ def _text(entry: Mapping[str, Any], *keys: str) -> str | None:
     return None
 
 
-def _quarantined(value: str) -> bool:
-    return any(re.search(rf"(?<![\d.]){re.escape(version)}(?![\d.])", value)
-               for version in QUARANTINED_DRIVER_VERSIONS)
-
-
 def trace_aicore_frequency_mhz(path: Path) -> float | None:
     """Read the first positive AI Core clock sample from a streamed trace."""
     with path.open("rb") as stream:
@@ -326,9 +320,15 @@ def _precheck_evidence(
         data = json.loads(raw)
         if not isinstance(data, Mapping) or data.get("schema_version") != "mindie-npu-smi-release-receipt/1":
             raise ValueError("invalid npu-smi receipt schema")
+        version = _text(data, "driver_version")
         raw_name = data.get("raw_npu_smi_path")
         if raw_name is not None:
-            _check_digest(_portable_file(root, raw_name), data.get("raw_npu_smi_sha256"), digests)
+            raw_path = _portable_file(root, raw_name)
+            _check_digest(raw_path, data.get("raw_npu_smi_sha256"), digests)
+            observed = parse_npu_smi_driver_version(raw_path.read_text(encoding="utf-8-sig"))
+            if observed is None or (version is not None and observed != version):
+                raise ValueError("npu-smi driver identity missing or inconsistent with receipt")
+            version = observed
         targets, dies = data.get("target_phy_ids"), data.get("dies")
         idle = (
             data.get("phase") in ("precheck", "release") and data.get("all_idle") is True
@@ -340,16 +340,8 @@ def _precheck_evidence(
                     and die.get("blocking_pids") == [] for die in dies)
             and [die.get("phy_id") for die in dies] == targets
         )
-        return idle, _text(data, "driver_version")
-    version = None
-    for line in raw.splitlines():
-        if "npu-smi" in line.casefold():
-            if _quarantined(line):
-                quarantine = next(item for item in sorted(QUARANTINED_DRIVER_VERSIONS) if item in line)
-                raise ValueError(f"quarantined npu-smi banner version {quarantine}")
-            match = re.search(r"\bVersion:\s*([^\s|]+)", line, re.I)
-            if match:
-                version = match[1]
+        return idle, version
+    version = parse_npu_smi_driver_version(raw)
     valid = bool(parse_npu_smi_info(raw).devices
                  or re.search(r"\bNo running processes found in NPU\s+\d+\b", raw, re.I))
     return valid, version
@@ -393,10 +385,12 @@ def verify_bundle_dir(
     def field(*keys: str) -> str | None:
         return next((value for item in metadata if (value := _text(item, *keys)) is not None), None)
 
-    driver = field("driver_version", "hdk_driver_version")
+    drivers: set[str] = set()
     for data in metadata:
         raw_status = _text(data, "status")
-        if raw_status is not None and raw_status.casefold() in {"failed", "error", "partial"}:
+        if raw_status is not None and raw_status.casefold() in {
+            "failed", "error", "partial", "tainted", "quarantined", "contaminated",
+        }:
             errors.append(f"incomplete capture status: {raw_status}")
         raw_error = _text(data, "error", "release_error")
         if raw_error is not None:
@@ -417,10 +411,11 @@ def verify_bundle_dir(
         if isinstance(timed_cases, int) and not isinstance(timed_cases, bool) and timed_cases <= 0:
             errors.append(f"capture recorded timed_cases={timed_cases}")
         for entry in _metadata_entries(data):
-            for key in ("driver_version", "cann_version", "hdk_driver_version"):
-                value = _text(entry, key)
-                if value is not None and _quarantined(value):
-                    errors.append(f"quarantined {key}: {value}")
+            if any(entry.get(key) is True for key in ("tainted", "contaminated", "quarantined")):
+                errors.append("capture carries an explicit contamination marker")
+            for key in ("driver_version", "hdk_driver_version"):
+                if value := _text(entry, key):
+                    drivers.add(value)
 
     kernels = {path for path in files if path.suffix.casefold() == ".csv"
                and path.name.casefold().startswith(("kernel_details", "op_summary"))}
@@ -487,10 +482,9 @@ def verify_bundle_dir(
                 path = _portable_file(base, name)
             valid, observed_version = _precheck_evidence(path, path.parent, digests)
             if observed_version is not None:
-                if _quarantined(observed_version):
-                    errors.append(f"{name}: quarantined driver {observed_version}")
-                if driver is None:
-                    driver = observed_version
+                drivers.add(observed_version)
+            elif require_precheck:
+                errors.append(f"{name}: missing or ambiguous npu-smi driver identity")
             if not valid and path.suffix == ".json":
                 errors.append(f"{name}: npu-smi receipt does not attest idle healthy dies")
             if valid and precheck_path is None:
@@ -499,6 +493,9 @@ def verify_bundle_dir(
             raise
         except (OSError, ValueError, CodecError) as exc:
             errors.append(f"{name}: {exc}")
+    if len(drivers) > 1:
+        errors.append(f"conflicting driver identities: {', '.join(sorted(drivers))}")
+    driver = next(iter(drivers)) if len(drivers) == 1 else None
     if require_precheck and precheck_path is None:
         errors.append("missing valid npu-smi precheck evidence")
 
@@ -593,7 +590,7 @@ def write_harvest_index(report: HarvestIndexReport, output_path: str | Path) -> 
 
 
 __all__ = [
-    "HARVEST_INDEX_SCHEMA", "PIPE_UTILIZATION_COLUMNS", "QUARANTINED_DRIVER_VERSIONS",
+    "HARVEST_INDEX_SCHEMA", "PIPE_UTILIZATION_COLUMNS",
     "SKIP_BUNDLE_DIRS", "BundleVerificationResult", "CsvVerificationResult", "HarvestIndexReport",
     "sha256_file", "trace_aicore_frequency_mhz", "verify_bundle_dir", "verify_bundles_root", "verify_kernel_csv",
     "write_bundle_sha256sums", "write_harvest_index",

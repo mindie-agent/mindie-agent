@@ -17,10 +17,12 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api, target_graphs, target_operators
 from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.lowering.types import node_link_bytes
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
+from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.step import RankOps, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -48,9 +50,9 @@ def _decode_ops(model: str, *, tp: int, ep: int = 1, layers: int = 1, sequences:
 ])
 def test_value_norm_gqa_and_sandwich_ffn(model, ep, activations):
     ops = _decode_ops(model, tp=4, ep=ep, layers=6)
-    prepared = _rank_inputs(RankOps(0, ops))
+    prepared = _rank_inputs(0, ops)
     for layer in (0, 5):  # Sliding and full attention, including cloned V.
-        motif = [op for op in ops if op.layer == layer]
+        motif = [op for op in ops if op.layer_idx == layer]
         by_suffix = {op.op_id.removeprefix(f"s0.l{layer}."): op for op in motif}
         qkv = by_suffix["qkv"]
         expected = ["q_norm", "k_norm", "rope", "v_norm", "cache"]
@@ -58,7 +60,7 @@ def test_value_norm_gqa_and_sandwich_ffn(model, ep, activations):
         for port_name, port in (("query", "q"), ("key", "k"), ("value", "v")):
             assert f"{port}_slice" not in by_suffix
             normalized = by_suffix[f"{port}_norm"]
-            assert normalized.deps == (qkv.op_id,)
+            assert normalized.data_deps == (qkv.op_id,)
             assert len(normalized.ports.affine_realizations) == 1
             real = normalized.ports.affine_realizations[0]
             assert real.port_name == port_name
@@ -77,45 +79,52 @@ def test_value_norm_gqa_and_sandwich_ffn(model, ep, activations):
             assert transfers[0].source_auth.value.producer_op_id == qkv.op_id
         rope = by_suffix["rope"]
         assert rope.execution.lowering.kernel.value.value == "_triton_rope"
-        assert rope.deps == (by_suffix["q_norm"].op_id, by_suffix["k_norm"].op_id)
-        assert by_suffix["cache"].deps == (rope.op_id, by_suffix["v_norm"].op_id)
+        assert rope.data_deps == (by_suffix["q_norm"].op_id, by_suffix["k_norm"].op_id)
+        assert by_suffix["cache"].data_deps == (rope.op_id, by_suffix["v_norm"].op_id)
         residual = by_suffix["attention.residual"]
-        assert residual.family == "add"
-        assert residual.deps[0] == by_suffix["post_attn_norm"].op_id
-        assert by_suffix["norm2"].deps == (residual.op_id,)
-        assert by_suffix["layer_scalar"].deps == (by_suffix["ffn.residual"].op_id,)
+        assert residual.semantic_kind == "add"
+        assert residual.data_deps[0] == by_suffix["post_attn_norm"].op_id
+        assert by_suffix["norm2"].data_deps == (residual.op_id,)
+        assert by_suffix["layer_scalar"].data_deps == (by_suffix["ffn.residual"].op_id,)
         assert by_suffix["layer_scalar"].execution.lowering.native_kind.value.value == "Mul"
-        assert Counter(op.family for op in motif)["gelu"] == activations
-        assert sum(op.recipe == "geglu_product" for op in motif) == activations
-        assert not {"geglu", "add_rmsnorm"}.intersection(op.family for op in motif)
+        assert Counter(op.semantic_kind for op in motif)["gelu"] == activations
+        assert sum(
+            op.semantic_kind == "elementwise"
+            and op.semantics.present
+            and isinstance(op.semantics.value, VectorSemantics)
+            and any(term.result == "product" and term.operation == "mul" for term in op.semantics.value.terms)
+            and any(dep.endswith(".gelu") for dep in op.data_deps)
+            for op in motif
+        ) == activations
+        assert not {"geglu", "add_rmsnorm"}.intersection(op.semantic_kind for op in motif)
 
 
 def test_parallel_dense_and_experts_route_from_independent_norms():
     ops = _decode_ops("gemma-4-26b-a4b", tp=4, ep=4, sequences=4)
-    by_suffix = {op.op_id.removeprefix("s0.l0."): op for op in ops if op.layer == 0}
-    assert by_suffix["post_dense_norm"].deps == (by_suffix["shared.tp"].op_id,)
+    by_suffix = {op.op_id.removeprefix("s0.l0."): op for op in ops if op.layer_idx == 0}
+    assert by_suffix["post_dense_norm"].data_deps == (by_suffix["shared.tp"].op_id,)
     for name in ("router_norm", "pre_experts_norm"):
-        assert by_suffix[name].deps == (by_suffix["attention.residual"].op_id,)
-    assert by_suffix["router"].deps == (by_suffix["router_dim_scale"].op_id,)
-    assert by_suffix["router_dim_scale"].deps == (by_suffix["router_scalar"].op_id,)
-    assert by_suffix["router_scalar"].deps == (by_suffix["router_norm"].op_id,)
-    assert "moe_gating_topk" not in {op.recipe for op in by_suffix.values()}
+        assert by_suffix[name].data_deps == (by_suffix["attention.residual"].op_id,)
+    assert by_suffix["router"].data_deps == (by_suffix["router_dim_scale"].op_id,)
+    assert by_suffix["router_dim_scale"].data_deps == (by_suffix["router_scalar"].op_id,)
+    assert by_suffix["router_scalar"].data_deps == (by_suffix["router_norm"].op_id,)
+    assert "moe_gating_topk" not in by_suffix and "moe_gating_topk" not in {op.semantic_kind for op in by_suffix.values()}
     assert Counter(
         op.execution.lowering.kernel.value.value for op in by_suffix.values()
         if op.execution.lowering.kernel.present
     ) >= Counter({"ReduceSum": 2, "Fill": 3, "Cast": 3})
     dispatch = by_suffix["dispatch"]
-    view, weights, ids = dispatch.deps
+    view, weights, ids = dispatch.data_deps
     assert (weights, ids) == (by_suffix["router_scale_weights"].op_id, by_suffix["router_ids_cast"].op_id)
     assert view == by_suffix["mc2_input_view"].op_id
-    assert by_suffix["mc2_input_view"].deps == (by_suffix["pre_experts_norm"].op_id,)
+    assert by_suffix["mc2_input_view"].data_deps == (by_suffix["pre_experts_norm"].op_id,)
     gather = by_suffix["mc2_tp_gather"]
-    assert gather.family == "allgather"
-    assert by_suffix["post_experts_norm"].deps == (gather.op_id,)
-    assert by_suffix["join"].deps == (
+    assert gather.semantic_kind == "allgather"
+    assert by_suffix["post_experts_norm"].data_deps == (gather.op_id,)
+    assert by_suffix["join"].data_deps == (
         by_suffix["post_dense_norm"].op_id, by_suffix["post_experts_norm"].op_id,
     )
-    assert by_suffix["post_ffn_norm"].deps == (by_suffix["join"].op_id,)
+    assert by_suffix["post_ffn_norm"].data_deps == (by_suffix["join"].op_id,)
 
 
 def test_parallel_dense_pre_ffn_norm_retains_its_checkpoint_binding():
@@ -133,30 +142,30 @@ def test_parallel_dense_pre_ffn_norm_retains_its_checkpoint_binding():
 @pytest.mark.parametrize("tp", [1, 8])
 def test_layer_wide_qk_norm_reduces_only_fp32_statistics(tp):
     ops = _decode_ops("minimax-m2", tp=tp, ep=tp, runtime_stack="ideal-target")
-    by_suffix = {op.op_id.removeprefix("s0.l0."): op for op in ops if op.layer == 0}
+    by_suffix = {op.op_id.removeprefix("s0.l0."): op for op in ops if op.layer_idx == 0}
     local = by_suffix["qk_local_stats"]
     rope = by_suffix["rope"]
     assert local.execution.lowering.kernel.value.value == "_split_qkv_and_compute_local_qk_var_kernel"
     assert rope.execution.lowering.kernel.value.value == "_apply_global_rmsnorm_kernel"
-    assert local.local_shape == (1, 2)
-    assert local.dtype == "fp32"
+    assert local.logical_outputs[0].shape == (1, 2)
+    assert local.logical_outputs[0].dtype == "fp32"
     if tp == 1:
         assert "qk_stats_allreduce" not in by_suffix
-        assert rope.deps == (local.op_id,)
+        assert rope.data_deps == (local.op_id,)
     else:
         reduction = by_suffix["qk_stats_allreduce"]
-        assert reduction.family == "allreduce"
-        assert reduction.deps == (local.op_id,)
-        assert reduction.local_shape == local.local_shape
+        assert reduction.semantic_kind == "allreduce"
+        assert reduction.data_deps == (local.op_id,)
+        assert reduction.logical_outputs[0].shape == local.logical_outputs[0].shape
         assert reduction.sharding.group_axis.value.value == "tp"
-        assert reduction.link_bytes == 2 * (tp - 1) / tp * local.local_shape[-1] * dtype_bytes("fp32")
-        assert rope.deps == (local.op_id, reduction.op_id)
+        assert node_link_bytes(reduction) == 2 * (tp - 1) / tp * local.logical_outputs[0].shape[-1] * dtype_bytes("fp32")
+        assert rope.data_deps == (local.op_id, reduction.op_id)
 
 
 def test_ordinary_per_head_qk_norm_keeps_its_existing_path():
     ops = _decode_ops("qwen3-32b", tp=4)
-    assert not any(op.recipe.startswith("qk_stats_") for op in ops)
-    assert not any(op.recipe == "qk_local_stats" for op in ops)
+    assert not any(".qk_stats_" in op.op_id for op in ops)
+    assert not any(op.op_id.endswith(".qk_local_stats") for op in ops)
 
 
 def test_pp2_plain_residual_keeps_single_conserved_boundary_transfer():
@@ -166,9 +175,9 @@ def test_pp2_plain_residual_keeps_single_conserved_boundary_transfer():
                  "graph_capture_mode": "none"},
     )
     ops = target_operators(case, phase="decode", tokens=1, sequences=2, context=512, scope="model")
-    send, = (op for op in ops if op.family == "pp_p2p")
+    send, = (op for op in ops if op.semantic_kind == "pp_p2p")
     assert send.stage == 0
     assert send.sharding.destination_stage.value == 1
-    assert send.link_bytes == 2 * case.model.hidden_size * dtype_bytes(send.dtype) / case.runtime.parallel.tp
+    assert node_link_bytes(send) == 2 * case.model.hidden_size * dtype_bytes(send.logical_outputs[0].dtype) / case.runtime.parallel.tp
     step = api.evaluate_step(case, StepRequest("decode", context=512, sequences=2, scope="model", admission_mode=_PROBE))
     assert step.span_ms > 0

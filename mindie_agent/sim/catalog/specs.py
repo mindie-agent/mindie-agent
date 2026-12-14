@@ -42,7 +42,7 @@ from mindie_agent.sim.catalog.config import (
     _profile,
     _with_language_model_scope,
     flatten_config,
-    replace_declarations,
+    update_catalog_facts,
 )
 from mindie_agent.sim.catalog.deepseek import _aux_deepseek, _deepseek_dims, _deepseek_plans
 from mindie_agent.sim.catalog.glm import _aux_glm, _glm_plans
@@ -72,10 +72,15 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import (
+    AttentionExecutionHint,
     AuxiliarySpec,
     EngramSpec,
     QuantSpec,
     VisionSpec,
+    hydrate_model_cache_policy_bridge,
+    hydrate_model_coverage_bridge,
+    hydrate_model_lowering_hints_bridge,
+    hydrate_model_scalars_bridge,
     merge_source,
 )
 
@@ -117,7 +122,7 @@ def build_model_spec(
     )
     c, vision = _model_config(config)
     architectures, model_types = _model_identity(config, c)
-    model = replace(model, catalog_facts=replace_declarations(model.catalog_facts, {
+    model = replace(model, catalog_facts=update_catalog_facts(model.catalog_facts, {
         "architectures": list(architectures),
         "declared_model_types": list(model_types),
         "use_cla": c.get("use_cla") is True,
@@ -399,6 +404,13 @@ def _build_model_spec(
             consumed.add("dsa_config")
         if c.get("dspark_attention_kind") == "mla" and aux.present and aux.value.dspark.present:
             consumed.add("dspark_attention_kind")
+    coverage_entries = coverage(config, coverage_gaps, plans=plans, quant=quant, consumed=frozenset(consumed))
+    (
+        m_repo, m_src_type, m_domain, m_use_cla, m_lm_only, m_ckpt_quant, m_max_pos, m_mrope,
+    ) = hydrate_model_scalars_bridge(coverage_entries)
+    typed_coverage = hydrate_model_coverage_bridge(coverage_entries)
+    typed_cache_policy = hydrate_model_cache_policy_bridge(coverage_entries)
+    typed_lowering_hints = hydrate_model_lowering_hints_bridge(coverage_entries)
     model = ModelSpec(
         name=key, layers=body_layers, hidden_size=h, num_heads=heads,
         head_dim=head_dim, intermediate_size=resolved_intermediate,
@@ -417,17 +429,31 @@ def _build_model_spec(
         body_layers=body_layers, quant=Slot.of(quant), vision=vision,
         engram=engram, auxiliary=aux,
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
-        metadata=coverage(config, coverage_gaps, plans=plans, quant=quant, consumed=frozenset(consumed)),
+        checkpoint_repo_id=m_repo,
+        source_model_type=m_src_type,
+        domain=m_domain,
+        use_cla=m_use_cla,
+        language_model_only=m_lm_only,
+        checkpoint_quant_declared=m_ckpt_quant,
+        max_position_embeddings=m_max_pos,
+        mrope_section=m_mrope,
+        coverage=typed_coverage,
+        cache_policy=typed_cache_policy,
+        lowering_hints=typed_lowering_hints,
     )
     if family == "kimi" and isinstance(dsa, dict) and dsa:
-        model = replace(model, metadata=model.metadata + (
-            ("cache_allocator", "paired_sfa"),
-            ("attention_execution", {
-                "dcp_indexer_sharded": True,
-                "dcp_output_merge": "alltoall", "recurrent_context_sharded": False,
-                "index_rope_dim": wire_integer(dsa.get("index_rope_dim", 0), "invalid_index_rope_dim"),
-            }),
-        ))
+        index_rope_dim = wire_integer(dsa["index_rope_dim"], "invalid_index_rope_dim") if "index_rope_dim" in dsa else 0
+        next_policy = replace(
+            model.cache_policy,
+            cache_allocator="paired_sfa",
+            attention_execution=Slot.of(AttentionExecutionHint(
+                dcp_indexer_sharded=True,
+                dcp_output_merge="alltoall",
+                recurrent_context_sharded=False,
+                index_rope_dim=index_rope_dim,
+            )),
+        )
+        model = replace(model, cache_policy=next_policy)
     facts = _assemble_catalog_facts(
         family=family, config=config, c=c, plans=plans, quant=quant,
         vision_raw=vision_raw, vision=vision, engram=engram, aux=aux,

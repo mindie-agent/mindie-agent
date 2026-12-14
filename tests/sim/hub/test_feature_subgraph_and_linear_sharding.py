@@ -38,7 +38,6 @@ from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.dispatch import _partition_microbatches
 from mindie_agent.sim.prediction.graph import GraphPolicy
-from mindie_agent.sim.prediction.operator_analysis import target_graphs
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
@@ -102,12 +101,18 @@ def test_dense_typed_local_tp_cohort():
     ), strict_total_coverage=False)
     essence = EngineFeatureEssenceIR(sharding=sharding)
     case = replace(case, runtime=replace(case.runtime, engine_feature_essence=Slot.of(essence)))
-    graphs = target_graphs(case, phase="decode", tokens=1, context=16, sequences=(2, 1), scope="body")
+    body_request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, sequences=(2, 1), scope="body")
+    body_invocation = origin.CanonicalOriginSpine(case).resolve_invocation(body_request)
+    graphs = dict(body_invocation.logical_graph.nodes_by_rank)
     assert tuple(graphs) == (0, 1)
-    assert all(any((op.sharding.group_axis.value.value if op.sharding.group_axis.present else None) == "local_tp" for op in graph)
+    assert all(any((node.sharding.group_axis.value.value if node.sharding.group_axis.present else None) == "local_tp" for node in graph)
                for graph in graphs.values()), [
-        (op.op_id, op.execution.lowering.linear_role.value_or(None), op.execution.matrix.value_or(MatrixExecutionDeclaration()).quant_category.value_or(None))
-        for op in graphs[0] if op.family == "output_projection"
+        (
+            node.op_id,
+            node.execution.lowering.linear_role.value_or(None),
+            node.execution.matrix.value_or(MatrixExecutionDeclaration()).quant_category.value_or(None),
+        )
+        for node in graphs[0] if node.semantic_kind == "output_projection"
     ]
 
     spine = origin.CanonicalOriginSpine(case)

@@ -29,7 +29,7 @@ from mindie_agent.sim.public.workflow_efficiency import (
     analyze_efficiency_4d,
     project_origin_efficiency_4d,
 )
-from mindie_agent.sim.public.workflow_facade import compare_skus_public
+from mindie_agent.sim.public.workflow_facade import compare_skus_public, export_one_layer_probe_plan
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import Link, MessageFlow
@@ -249,19 +249,19 @@ def test_sdk_service_returns_frozen_serving_metrics(disaggregated: bool):
         api.evaluate_service(declaration, admission_mode=_PROBE, replay=ReplayOptions(isolated=True))
 
 
-@pytest.mark.parametrize(("stack_id", "include_submission"), [(None, False), ("vllm_ascend", True)])
-def test_sdk_ladder_anchors_the_bound_to_the_origin_step(stack_id: str | None, include_submission: bool):
+def test_modeling_bounds_are_bound_to_the_origin_step():
     case = _case()
     request = StepRequest("decode", admission_mode=_PROBE, context=32, scope="model")
     step = api.evaluate_step(case, request)
-    report = api.optimize_ladder(
-        case, request, max_trials=0, stack_id=stack_id, replay=ReplayOptions(include_submission=include_submission),
-    )
-    bounds = report.dual_track_bounds
+    report = api.evaluate_modeling(case, request)
+    bounds = report.bounds
     assert bounds.t_sim_ns == round(step.span_ms * NS_PER_MS)
-    assert 0 < bounds.l_global_ns <= bounds.l_cur_ship_ns <= bounds.u_cur_ns <= bounds.t_sim_ns
-    assert report.ladder.u_fused_ns == bounds.u_fused_ns
-    assert report.ladder.fusion_breakthrough_ns == bounds.fusion_breakthrough_ns
+    assert 0 < bounds.l_hw_global_ns <= bounds.l_arch_practical_ns <= bounds.t_sim_ns
+    assert report.optimization_evaluated == report.fusion_evaluated == 0
+    with pytest.raises(ModelingError, match="modeling_requires_complete_step"):
+        api.evaluate_modeling(case, request, replay=ReplayOptions(include_submission=True))
+    with pytest.raises(ModelingError, match="modeling_positive_trial_budget_required"):
+        api.evaluate_modeling(case, request, search=True, max_trials=0)
 
 
 def test_internal_solve_rejects_artifacts_without_a_writer(tmp_path: Path):
@@ -367,3 +367,21 @@ def test_structure_exports_keep_the_typed_and_profiler_wire_contracts():
     assert wire["schema_version"] == "mindie-model-structure/1"
     assert wire["execution"]["phase"] == request.phase
     assert {"iteration_input", "embedding", "logits"} <= {node["op_id"] for node in wire["nodes"]}
+    attributed = export_structure(
+        case, admission_mode=_PROBE, phase="prefill", tokens=32,
+        source={"kind": "case_file", "admission_mode": "certified_shipping", "provenance_tier": "SEALED_SIMULATION"},
+    )
+    assert attributed["graph_id"] == wire["graph_id"]
+    assert attributed["source"] == {
+        "kind": "case_file", "admission_mode": _PROBE.value, "provenance_tier": "UNCERTIFIED_STRUCTURAL_PROBE",
+    }
+
+
+def test_one_layer_plan_is_an_explicit_timing_free_probe():
+    plan = export_one_layer_probe_plan("qwen3-8b", sku="a3", input_len=16, output_len=2)
+    assert plan["timing_free"] is True and plan["admission_mode"] == _PROBE.value
+    prefill, decode = plan["cases"]
+    assert (prefill["phase"], prefill["tokens"], prefill["context"]) == ("prefill", 16, 0)
+    assert (decode["phase"], decode["tokens"], decode["context"]) == ("decode", 1, 16)
+    assert prefill["graph_id"] != decode["graph_id"]
+    assert all(row["layers"] == 1 and row["node_count"] > 0 for row in (prefill, decode))

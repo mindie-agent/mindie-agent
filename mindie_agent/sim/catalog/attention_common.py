@@ -11,8 +11,7 @@
 """Common attention geometry/dependency records for catalog lowering.
 
 [Role]
-  Exact causal/compressed pair oracles, typed collectives, legal TP widths and
-  the shared AttentionResult record.
+  Exact causal/compressed pair oracles, legal TP widths and DCP sharding helpers.
 
 [Invariants]
   * Pair counts are exact integer sums, not fractional averages at boundaries.
@@ -27,19 +26,10 @@
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-
 from mindie_agent.sim.catalog.cache import local_kv_heads as local_kv_heads
-from mindie_agent.sim.catalog.ops import comm_op as comm_op
-from mindie_agent.sim.ir.domain_types import AxisName
-from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.workload import RequestView
 
 ZERO = 0
 ONE = 1
@@ -75,21 +65,6 @@ def store_dcp_degree(parallel: ParallelSpec, phase: str) -> int:
     if cp_plan == "pcp_dcp":
         return 1 if str(phase) in PREFILL_PHASES else cp
     return 1
-
-
-@dataclass
-class AttentionResult:
-    ops: list[OpSpec] = field(default_factory=list)
-    last: str = ""
-    output_ids: tuple[str, ...] = ()
-    cache_store_id: Slot[str] = EMPTY_SLOT
-    topk_id: Slot[str] = EMPTY_SLOT
-    selected_rows: int = 0
-    index_read_bytes: float = 0.0
-    cache_write_rows: int = 0
-    attention_outputs: tuple[str, ...] = ()
-    index_store_id: Slot[str] = EMPTY_SLOT
-    candidate_id: Slot[str] = EMPTY_SLOT
 
 
 def _causal_pairs(q: int, context: int, window: int) -> float:
@@ -146,28 +121,6 @@ def _long_selected_pairs(
     unsaturated = min(q, max(ZERO, threshold - ONE))
     floor_sum = _floor_sum(unsaturated, ratio, ONE, context + ONE)
     return float(floor_sum + (q - unsaturated) * topk)
-
-
-def _requests(views: Sequence[RequestView]) -> tuple[str, ...]:
-    return tuple(view.request_id for view in views)
-
-
-def _allreduce(
-    *, prefix: str, deps: tuple[str, ...], stage: int, layer: int,
-    requests: tuple[str, ...], model: ModelSpec, parallel: ParallelSpec,
-    mode: str, tokens: int, suffix: str = "attn",
-) -> OpSpec:
-    h = model.hidden_size
-    return comm_op(
-        op_id=f"{prefix}.tp_{suffix}", deps=deps, stage=stage, layer=layer,
-        requests=requests, family="allreduce", phase=mode,
-        recipe="catalog_tp_allreduce",
-        dtype=model.activation_dtype,
-        link_bytes=2.0 * (parallel.tp - 1) / parallel.tp * tokens * h
-        * dtype_bytes(model.activation_dtype),
-        shape=(tokens, h),
-        sharding=OpShardingContract(collective=Slot.of('allreduce'), group_axis=Slot.of(AxisName('tp')), steps=Slot.of(2 * (parallel.tp - 1))),
-    )
 
 
 def _group_plan(plan: LayerPlan, parallel: ParallelSpec) -> tuple[bool, int]:

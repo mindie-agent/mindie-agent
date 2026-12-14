@@ -1570,18 +1570,30 @@ def codec_sites(modules: Iterator[tuple[str, ast.Module, Scope, list[tokenize.To
 
 
 _CAUSAL_ROOTS = tuple(f"{SIM}.{ref}" for ref in (
-    "ir.logical_graph.LogicalModelGraph", "ir.conservation.VerifiedLogicalProgram",
+    "ir.logical_graph.LogicalModelGraph", "ir.logical_graph.LogicalOpNode",
+    "ir.conservation.VerifiedLogicalProgram",
     "schema.operators.OpSpec", "ir.physical_plan.PhysicalKernelPlan",
     "ir.origin_receipt.EvaluatedOriginReceipt", "hub.spine.ResolvedStepEnvironment",
     "ir.conservation.SourceObligationLedger",
 ))
-_CAUSAL_DIRS = tuple(f"{SIM_PATH}/{name}" for name in ("ir", "hub", "rewrite", "optimization", "prediction"))
+_CAUSAL_DIRS = tuple(f"{SIM_PATH}/{name}" for name in ("ir", "hub", "modeling", "prediction"))
 _BAG_PATHS = (*_CAUSAL_DIRS, f"{SIM_PATH}/schema/operators.py", f"{SIM_PATH}/schema/operators.pyi")
-_DELETED_TYPES = {"OperatorField", "OperatorFields", "OperatorDeclaration", "LogicalAttrValue"}
+_DELETED_TYPES = {
+    "OperatorField", "OperatorFields", "OperatorDeclaration", "LogicalAttrValue",
+    "RankOps", "IterationWork",
+}
 _JSON_BAGS = {"FrozenJsonMapping", "JsonObject", "JsonValue"}
 _DELETED_FIELDS = {
     "OpSpec": "metadata", "LogicalOpNode": "attrs",
     "TensorPrecisionABI": "weight_metadata", "StructureOperator": "semantic_attrs",
+    "OperatorSequenceRow": "op_spec", "OperatorExportRow": "op_spec",
+    "LoweringRequest": "declared_ops",
+    "Software": "metadata", "_SoftwareFields": "metadata",
+    "ModelSpec": "metadata", "_ModelSpecFields": "metadata",
+    "WorkloadSpec": "metadata", "LayerPlan": "metadata",
+    "FeatureConfig": "metadata", "_FeatureConfigInput": "metadata",
+    "_FeatureOverrides": "metadata", "_ModelChanges": "metadata",
+    "OperatorPlan": "metadata", "_RecipeDeclaration": "metadata",
 }
 _DICT_REFS = {"builtins.dict", "typing.Dict", "typing_extensions.Dict"}
 _MAPPING_REFS = {f"{mod}.{name}" for mod in (*TYPING_MODULES, "collections.abc")

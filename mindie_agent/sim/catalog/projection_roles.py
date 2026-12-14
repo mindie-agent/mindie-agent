@@ -22,10 +22,12 @@ from mindie_agent.sim.ir.linear_sharding import (
     ParameterKind,
     ParameterNodeSelector,
 )
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import OpQuantContract
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import LayerPlan
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
 ZERO = 0
@@ -394,30 +396,38 @@ def linear_parameter_metadata(
     return (("linear_role", role), ("parameter_id", f"{scope}:{instance}:{leaf}"))
 
 
-def tag_parameter_op(op: OpSpec, *, scope: str = "body", category: str = "") -> OpSpec:
-    lowering = op.execution.lowering
-    token_work = op.execution.token_work
+def _tagged_parameter_execution(
+    op_id: str, family: str, layer: int, *, is_draft: bool, quant: OpQuantContract,
+    execution: OpExecutionContract, scope: str = "body", category: str = "",
+) -> Slot[OpExecutionContract]:
+    lowering, token_work = execution.lowering, execution.token_work
     if lowering.linear_role.present and token_work.parameter_id.present:
-        return op
-    if (not category and not op.quant.packed_weight_bytes.value_or(0)
-            and op.family not in {"embedding", "logits", "lm_head", "engram_gather"}):
-        return op
-    if not category and op.execution.matrix.present:
-        category = domain_id_text(op.execution.matrix.value.quant_category)
-    if op.op_id.startswith("draft") or op.phase in {"draft", "draft_prefill"}:
+        return EMPTY_SLOT
+    if not category and not quant.packed_weight_bytes.value_or(0) and family not in {"embedding", "logits", "lm_head", "engram_gather"}:
+        return EMPTY_SLOT
+    if not category and execution.matrix.present:
+        category = domain_id_text(execution.matrix.value.quant_category)
+    if op_id.startswith("draft") or is_draft:
         scope = "draft"
-    elif op.op_id.startswith(("vision", "media")) or category in {"vision", "projector"}:
+    elif op_id.startswith(("vision", "media")) or category in {"vision", "projector"}:
         scope = "vision"
-    elif op.op_id.startswith("dit.") or category == "dit":
+    elif op_id.startswith("dit.") or category == "dit":
         scope = "diffusion"
-    (_, role), (_, parameter) = linear_parameter_metadata(
-        op.op_id, category, layer=op.layer, scope=scope, family=op.family,
-    )
-    return replace(op, execution=replace(
-        op.execution,
-        lowering=replace(lowering, linear_role=lowering.linear_role if lowering.linear_role.present else Slot.of(OpFamilyId(role))),
-        token_work=replace(token_work, parameter_id=token_work.parameter_id if token_work.parameter_id.present else Slot.of(ParameterSelectorId(parameter))),
+    (_, role), (_, parameter) = linear_parameter_metadata(op_id, category, layer=layer, scope=scope, family=family)
+    return Slot.of(replace(
+        execution,
+        lowering=lowering if lowering.linear_role.present else replace(lowering, linear_role=Slot.of(OpFamilyId(role))),
+        token_work=token_work if token_work.parameter_id.present else replace(token_work, parameter_id=Slot.of(ParameterSelectorId(parameter))),
     ))
+
+
+def _tag_parameter_node(node: LogicalOpNode, *, scope: str = "body", category: str = "") -> LogicalOpNode:
+    """Attach semantic linear role and parameter identity directly on a pure SSA node."""
+    updated = _tagged_parameter_execution(node.op_id, node.semantic_kind, node.layer_idx, is_draft=node.role == "draft", quant=node.quant, execution=node.execution, scope=scope, category=category)
+    return replace(node, execution=updated.value) if updated.present else node
+
+
+tag_parameter_node = _tag_parameter_node
 
 
 def role_width(role: str, parallel: ParallelSpec) -> int:

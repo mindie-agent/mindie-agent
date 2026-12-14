@@ -50,7 +50,7 @@ from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandLayout, OperandPortSig
 from mindie_agent.sim.schema.bench_matrix import MatrixSpec, ParallelArmSpec
 from mindie_agent.sim.schema.common import CapabilityGap
-from mindie_agent.sim.schema.step import StepEvaluation, StepRequest, is_draft_record
+from mindie_agent.sim.schema.step import StepEvaluation, StepRequest
 from tests.property._pbt import PropertyFailure, for_all, get_seed
 
 pytestmark = pytest.mark.tier1
@@ -521,7 +521,7 @@ def _draft_contract(
             assert dict(draft.source)["checkpoint_repo"].casefold() == target.checkpoint
         if method == "dflash":
             assert aux.mtp is not None and aux.mtp.kind == "mtp"
-            assert dict(case.runtime.metadata)["draft_mode"] == "dspark"
+            assert case.runtime.speculative_input.draft_mode == "dspark"
 
     if not evaluate:
         return
@@ -530,7 +530,14 @@ def _draft_contract(
     _positive_step(result)
     draft_rows = [
         row for row in result.operators
-        if is_draft_record({"op_id": row.occurrence.op_id, "spec": row.op_spec})
+        if row.occurrence.op_id.startswith("draft")
+        or (
+            row.logical_op.present
+            and (
+                row.logical_op.value.role == "draft"
+                or row.logical_op.value.logical_attrs.speculative_role.value_or("none") == "draft_step"
+            )
+        )
     ]
     assert bool(draft_rows) == (method != "ngram"), "executed draft scope disagrees with the requested method"
 
@@ -635,8 +642,7 @@ def _catalog_evaluates(sample: _CatalogSample) -> None:
         "prompt_tokens": sample.tokens + sample.context, "output_tokens": 4,
         "mtp_proposal_tokens": 0,
     }
-    domain = dict(native.metadata).get("dit_config")
-    if domain is not None:
+    if native.lowering_hints.dit_config.present:
         options["diffusion_options"] = {"latent_patches": 32, "denoise_timesteps": 8}
         request = StepRequest("denoise_step", tokens=32, scope="model")
     else:

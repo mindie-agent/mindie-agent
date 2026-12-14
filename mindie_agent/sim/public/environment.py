@@ -12,13 +12,13 @@
 
 [Role]
   Build an Engine on declared hardware and runtime only,
-  then price complete ``OpSpec`` work or a declared graph.  This is the
-  operator/native/graph public entry: it does not invent a model name, request,
-  workload or target latency.
+  then price complete ``LogicalOpNode`` work or a
+  declared graph.  This is the operator/native/graph public entry: it does not
+  invent a model name, request, workload or target latency.
 
 [Invariants]
   * ``_StandaloneCase`` carries ``model=None`` and ``workload=None``; every
-    supported path supplies an explicit operator dtype/recipe and does not read
+    supported path supplies an explicit operator dtype/binding and does not read
     those fields.
   * The one existing execution engine performs all resource sharing and timing.
 
@@ -34,11 +34,12 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict, runtime_checkable
+from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict, TypeVar, runtime_checkable
 
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.ascend import ascend_base_sku
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.collectives.band_plan import BandCollectivePlan
 from mindie_agent.sim.prediction.collectives.topology import Topology
@@ -49,27 +50,32 @@ from mindie_agent.sim.prediction.evaluation import (
     ExecutionProgramSelection,
     _bundled_calibrated_primitive_table,
     _resolve_default_primitive_table,
+    expand_programs_logical,
     select_execution_programs,
+    select_program_logical,
 )
+from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.graph_analysis import DeclaredGraphReplay, _ExecutionSummary
 from mindie_agent.sim.prediction.network.cost import CostModel
-from mindie_agent.sim.prediction.program.binding import Recipe, RecipeContext, _MetadataValue
-from mindie_agent.sim.prediction.program.recipes import uses_leaf_program
+from mindie_agent.sim.prediction.program.binding import Recipe, _MetadataValue
 from mindie_agent.sim.prediction.runtime.host_submission import ScheduledIteration
+from mindie_agent.sim.prediction.sharding.local_tp import collective_requires_cohort_logical
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.hardware import Device, FrozenHardwareView, Hardware
+from mindie_agent.sim.schema.hardware import FrozenHardwareView, Hardware
 from mindie_agent.sim.schema.hardware_links import TransportOptions
 from mindie_agent.sim.schema.json_wire import PlainJsonValue, plain_json_value, project_json
 from mindie_agent.sim.schema.model import SloSpec
-from mindie_agent.sim.schema.operators import (
-    IterationWork,
-    OpSpec,
-)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.workload import IterationPlan
+
+from .operator_replay import _node_program_label, _uses_leaf_program_node
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,12 +89,12 @@ class _StandaloneCase:
     slo: SloSpec = field(default_factory=SloSpec)
 
 
-
-
-_OperatorObserver: TypeAlias = Callable[[OpSpec, int, str, Event, Event], None]
+_DeclaredOp: TypeAlias = LogicalOpNode
+_DeclaredInput: TypeAlias = Sequence[_DeclaredOp] | Mapping[int, Sequence[_DeclaredOp] | _DeclaredOp] | _DeclaredOp
+_OperatorObserver: TypeAlias = Callable[[LogicalOpNode, int, str, Event, Event], None]
 _RecipeInput: TypeAlias = ExecutionProgramSelection | Mapping[str, JsonValue]
 _ExternalInputs: TypeAlias = Mapping[str, Event | int | float]
-_ExpandedReplicas: TypeAlias = dict[int, tuple[OpSpec, ...]]
+_ExpandedReplicas: TypeAlias = dict[int, tuple[LogicalOpNode, ...]]
 _CohortKey: TypeAlias = tuple[tuple[int, ...], int, str, int]
 
 
@@ -193,13 +199,13 @@ class _StandaloneReplay(Protocol):
 
 class _BandPlanner(Protocol):
     def __call__(
-        self, op: OpSpec, participants: Mapping[int, float], /, *, algorithm: str,
+        self, op: LogicalOpNode, participants: Mapping[int, float], /, *, algorithm: str,
     ) -> BandCollectivePlan | None: ...
 
 
 class _CollectiveAccounting(Protocol):
     def __call__(
-        self, op: OpSpec, replica: int, /, *, volume: float, transport: TransportOptions | None,
+        self, op: LogicalOpNode, replica: int, /, *, volume: float, transport: TransportOptions | None,
         recipe: Recipe, band_plan: BandCollectivePlan | None,
     ) -> CommunicationWork: ...
 
@@ -236,12 +242,12 @@ def _standalone_replay(
     )
 
 
-def _selection_records(ops: Sequence[OpSpec]) -> list[dict[str, PlainJsonValue]]:
+def _selection_records(nodes: Sequence[LogicalOpNode]) -> list[dict[str, PlainJsonValue]]:
     return [
-        {key: plain_json_value(value) for key, value in op.execution.lowering.selection.value.wire_fields(
+        {key: plain_json_value(value) for key, value in node.execution.lowering.selection.value.wire_fields(
             project_json,
         ).items()}
-        for op in ops if op.execution.lowering.selection.present
+        for node in nodes if node.execution.lowering.selection.present
     ]
 
 
@@ -274,43 +280,60 @@ def _timeline_row(row: _PhysicalRow) -> _TimelineRow:
     }
 
 
-def _plain_operator(op: OpSpec) -> dict[str, PlainJsonValue]:
-    return {key: plain_json_value(value) for key, value in op.to_dict().items()}
+def _node_deps(node: LogicalOpNode) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*node.data_deps, *node.control_deps), True))
 
 
-def _is_text(value: Sequence[OpSpec] | str | bytes | bytearray) -> bool:
+def _node_wire_bytes(node: LogicalOpNode) -> float:
+    wire = node.sharding.wire_bytes.value_or(0.0)
+    work = node.execution.lowering.resource_work
+    return wire + (work.value.hccl_bytes if work.present and wire <= 0.0 else 0.0)
+
+
+def _operator_wire(node: LogicalOpNode) -> JsonObject:
+    return {
+        "op_id": node.op_id, "family": node.semantic_kind, "phase": node.role,
+        "stage": node.stage, "layer": node.layer_idx, "dtype": node_primary_dtype(node).value,
+        "shape": list(node_primary_shape(node)), "deps": list(_node_deps(node)), "stream": node.stream,
+    }
+
+
+def _plain_operator(node: LogicalOpNode) -> dict[str, PlainJsonValue]:
+    return {key: plain_json_value(value) for key, value in _operator_wire(node).items()}
+
+
+def _is_text(value: Sequence[_DeclaredOp] | str | bytes | bytearray) -> bool:
     return isinstance(value, (str, bytes, bytearray))
 
 
-def _is_zero_work(op: OpSpec) -> bool:
-    # A source-call child may declare no OpSpec work because its PlannedRecipe
-    # generates the physical work at lowering.  Only the explicit terminal
-    # barrier is a pure synchronization node.
-    return op.family == "barrier"
+def _is_zero_work(node: LogicalOpNode) -> bool:
+    # A source-call child may declare no local work because its PlannedRecipe
+    # generates the physical work at lowering; only terminal barriers are sync-only.
+    return node.semantic_kind == "barrier"
 
 
+def _build_replay_work(
+    nodes: tuple[LogicalOpNode, ...], *, iteration: int, pp: int, replay_scope: str,
+) -> LogicalIterationWork:
+    return LogicalIterationWork(
+        nodes, IterationPlan((), iteration=iteration), pp, 0, 0, EMPTY_SLOT,
+        "standalone", replay_scope,
+    )
 
 
-def _identity_dtype(op: OpSpec) -> OpSpec:
-    """Give a matrix-only op its identity dtype without changing its work."""
-    if op.dtype or not op.matrix_flops_typed:
-        return op
-    dtypes = sorted({entry.dtype.value for entry in op.matrix_flops_typed})
-    return replace(op, dtype=(dtypes[0] if len(dtypes) == 1
-                              else "mixed:" + ",".join(dtypes)))
-
-
-
-
+def _expand_replica_nodes(
+    book: ExecutionProgramSelection, nodes: tuple[LogicalOpNode, ...],
+) -> tuple[LogicalOpNode, ...]:
+    return expand_programs_logical(book, nodes)
 
 
 def _collective_replica_group(
-    op: OpSpec, replica: int, topology: Topology,
+    node: LogicalOpNode, replica: int, topology: Topology,
 ) -> tuple[int, ...]:
-    """Return sorted DP replicas participating in ``op``'s collective group."""
-    sharding = op.sharding
+    """Return sorted DP replicas participating in ``node``'s collective group."""
+    sharding = node.sharding
     parallel = topology.parallel
-    stage = sharding.source_stage.value_or(op.stage)
+    stage = sharding.source_stage.value_or(node.stage)
     ext_dp = max(1, int(parallel.external_dp or 1))
     dp_count = max(1, ext_dp * int(parallel.dp))
     owner = {rank: rep for rep in range(dp_count) for rank in topology.ranks(rep, stage)}
@@ -332,24 +355,23 @@ def _collective_replica_group(
     return tuple(sorted(matched))
 
 
-def _collective_key(op: OpSpec) -> str:
-    axis = op.sharding.group_axis
-    if axis.present and axis.value.value == "local_tp" and op.sharding.group_ranks:
-        return f"{op.op_id}@{','.join(map(str, op.sharding.group_ranks))}"
-    return op.op_id
+def _collective_key(node: LogicalOpNode) -> str:
+    axis = node.sharding.group_axis
+    if axis.present and axis.value.value == "local_tp" and node.sharding.group_ranks:
+        return f"{node.op_id}@{','.join(map(str, node.sharding.group_ranks))}"
+    return node.op_id
 
 
 def _replica_submission_groups(
-    works: Mapping[int, IterationWork],
+    nodes_by_replica: Mapping[int, tuple[LogicalOpNode, ...]],
     topology: Topology,
     parallel: ParallelSpec,
     machine: Hardware,
 ) -> list[tuple[int, ...]]:
     """Partition active replicas into cohorts covering all cross-DP collectives."""
     from mindie_agent.sim.prediction.execution.dispatch import cohorts
-    from mindie_agent.sim.prediction.sharding.local_tp import collective_requires_cohort
 
-    active = list(works)
+    active = list(nodes_by_replica)
     parent = {rep: rep for rep in active}
 
     def find(rep: int) -> int:
@@ -368,10 +390,10 @@ def _replica_submission_groups(
 
     for group in cohorts(parallel, machine):
         union_all(group)
-    for rep, work in works.items():
-        for op in work.ops:
-            if collective_requires_cohort(op, topology):
-                union_all(_collective_replica_group(op, rep, topology))
+    for rep, rep_nodes in nodes_by_replica.items():
+        for node in rep_nodes:
+            if collective_requires_cohort_logical(node, topology):
+                union_all(_collective_replica_group(node, rep, topology))
     grouped: dict[int, list[int]] = {}
     for rep in active:
         grouped.setdefault(find(rep), []).append(rep)
@@ -379,45 +401,44 @@ def _replica_submission_groups(
 
 
 def _operator_report_row(
-    op: OpSpec,
-    rep: int,
-    *,
-    multi_mapped: bool,
-    physical: Sequence[_PhysicalRow],
-    start_ms: float,
-    complete_ms: float,
-    duration: float,
-    input_ready_ms: float,
-    serviced: Mapping[str, float],
-    execution: DeclaredGraphReplay,
+    node: LogicalOpNode, rep: int, *, multi_mapped: bool, physical: Sequence[_PhysicalRow],
+    start_ms: float, complete_ms: float, duration: float, input_ready_ms: float,
+    serviced: Mapping[str, float], execution: DeclaredGraphReplay,
 ) -> tuple[_OperatorRow, list[_TimelineRow]]:
     events = [_timeline_row(captured) for captured in physical]
-    charge_event = next(
-        (event for event in events if not event["zero_work"]), events[0])
+    charge_event = next((event for event in events if not event["zero_work"]), events[0])
     row: _OperatorRow = {
-        "physical_id": op.op_id,
-        "operator": _plain_operator(op),
-        "occurrences": 1,
-        "program": (op.recipe or charge_event["program"]),
-        "duration_ms": duration,
-        "total_ms": duration,
-        "input_ready_ms": input_ready_ms,
-        "ready_ms": start_ms,
-        "complete_ms": complete_ms,
-        "serviced": serviced,
-        "charge": "call",
-        "service_attribution": "call_terminal_once",
+        "physical_id": node.op_id, "operator": _plain_operator(node), "occurrences": 1,
+        "program": (_node_program_label(node) or charge_event["program"]),
+        "duration_ms": duration, "total_ms": duration, "input_ready_ms": input_ready_ms,
+        "ready_ms": start_ms, "complete_ms": complete_ms, "serviced": serviced,
+        "charge": "call", "service_attribution": "call_terminal_once",
         "physical_members": [event["physical_id"] for event in events],
-        "physical_event_count": len(events),
-        "physical_events": events,
-        "basis": execution.cost.summary(),
-        "runtime_uid": execution.engine.uid,
+        "physical_event_count": len(events), "physical_events": events,
+        "basis": execution.cost.summary(), "runtime_uid": execution.engine.uid,
         "live_tasks": execution.engine.summary()["live_tasks"],
     }
     if multi_mapped:
         # Preserve the wire field order when the input was replica-indexed.
         row = {"physical_id": row["physical_id"], "replica": rep, **row}
     return row, events
+
+
+_TOp = TypeVar("_TOp", bound=LogicalOpNode)
+
+
+def _chain_observer(
+    previous: Callable[[_TOp, int, str, Event, Event], None] | None,
+    current: _OperatorObserver,
+) -> Callable[[_TOp, int, str, Event, Event], None]:
+    def observe_both(
+        original: _TOp, obs_replica: int, program: str, ready: Event, complete: Event,
+    ) -> None:
+        if previous is not None:
+            previous(original, obs_replica, program, ready, complete)
+        current(original, obs_replica, program, ready, complete)
+
+    return observe_both
 
 
 @dataclass(frozen=True)
@@ -477,78 +498,61 @@ class ExecutionEnvironment:
             recipes = CanonicalOriginSpine.replay_recipes(Slot.of(recipes))
         return _standalone_replay(self.case, recipes, on_operator, primitive_table, self.namespace)
 
-    def _validate(self, ops: Sequence[OpSpec], *, allow_external_inputs: bool,
+    def _validate(self, nodes: Sequence[LogicalOpNode], *, allow_external_inputs: bool,
                   external_keys: Sequence[str] = ()) -> None:
-        identifiers = {op.op_id for op in ops}
+        identifiers = {node.op_id for node in nodes}
         external = set(external_keys)
-        for op in ops:
-            if not isinstance(op, OpSpec):
+        for node in nodes:
+            if not isinstance(node, LogicalOpNode):
                 raise ModelingError("standalone_entry_requires_op_spec")
-            if not op.dtype and not op.matrix_flops_typed:
+            has_dtype = bool(
+                node.logical_outputs or node.logical_inputs
+                or node.quant.output_dtype.present or node.quant.compute_dtype.present
+                or (node.execution.lowering.resource_work.present
+                    and node.execution.lowering.resource_work.value.aic_flops)
+            )
+            if not has_dtype:
+                raise ModelingError("standalone_operator_requires_explicit_dtype:" + node.op_id)
+            if node.stage < 0 or node.stage >= max(1, self.runtime.parallel.pp):
                 raise ModelingError(
-                    "standalone_operator_requires_explicit_dtype:" + op.op_id)
-            if op.stage < 0 or op.stage >= max(1, self.runtime.parallel.pp):
+                    "standalone_operator_stage_outside_declared_placement:" + node.op_id + ":" + str(node.stage),
+                )
+            missing = set(_node_deps(node)) - identifiers
+            if missing and (not allow_external_inputs or not missing <= external):
                 raise ModelingError(
-                    "standalone_operator_stage_outside_declared_placement:"
-                    + op.op_id + ":" + str(op.stage))
-            missing = set(op.deps) - identifiers
-            if missing and (not allow_external_inputs
-                            or not missing <= external):
-                raise ModelingError(
-                    "standalone_graph_requires_complete_dependencies:"
-                    + op.op_id + ":" + ",".join(sorted(missing)))
+                    "standalone_graph_requires_complete_dependencies:" + node.op_id + ":" + ",".join(sorted(missing)),
+                )
 
-    def _placement(
-        self, execution: DeclaredGraphReplay, op: OpSpec, replica: int = 0,
-    ) -> tuple[RecipeContext, Device]:
-        key = replica, op.stage
-        if key not in execution.stage_contexts:
-            raise ModelingError(
-                "standalone_operator_stage_outside_declared_placement:"
-                + op.op_id + ":" + str(op.stage))
-        return (execution.stage_contexts[key], execution.stage_dies[key][0])
-
-
-    def _replica_ops(
-        self,
-        ops: Sequence[OpSpec] | Mapping[int, Sequence[OpSpec] | OpSpec] | OpSpec,
-        *,
-        replica: int = 0,
-    ) -> tuple[dict[int, tuple[OpSpec, ...]], bool]:
-        dp = max(1, self.runtime.parallel.dp)
-        if isinstance(ops, Mapping):
-            mapped: dict[int, tuple[OpSpec, ...]] = {}
-            for rep, rep_ops in ops.items():
-                if isinstance(rep, bool) or not isinstance(rep, int) or rep < 0 or rep >= dp:
-                    raise ModelingError(
-                        "standalone_graph_replica_outside_declared_placement:" + str(rep))
-                if isinstance(rep_ops, OpSpec):
-                    mapped[rep] = (rep_ops,)
-                elif _is_text(rep_ops):
-                    raise ModelingError("standalone_entry_requires_op_spec")
-                else:
-                    try:
-                        mapped[rep] = tuple(rep_ops)
-                    except TypeError as exc:
-                        raise ModelingError("standalone_entry_requires_op_spec") from exc
-            return mapped, True
-        if isinstance(replica, bool) or not isinstance(replica, int) or replica < 0 or replica >= dp:
-            raise ModelingError(
-                "standalone_graph_replica_outside_declared_placement:" + str(replica))
-        if isinstance(ops, OpSpec):
-            seq: tuple[OpSpec, ...] = (ops,)
-        elif _is_text(ops):
+    @staticmethod
+    def _coerce_group(raw: Sequence[_DeclaredOp] | _DeclaredOp) -> tuple[LogicalOpNode, ...]:
+        if isinstance(raw, LogicalOpNode):
+            items: tuple[_DeclaredOp, ...] = (raw,)
+        elif _is_text(raw):
             raise ModelingError("standalone_entry_requires_op_spec")
         else:
             try:
-                seq = tuple(ops)
+                items = tuple(raw)
             except TypeError as exc:
                 raise ModelingError("standalone_entry_requires_op_spec") from exc
-        return {replica: seq}, False
+        for item in items:
+            if not isinstance(item, LogicalOpNode):
+                raise ModelingError("standalone_entry_requires_op_spec")
+        return items
 
-
-
-
+    def _replica_nodes(
+        self, ops: _DeclaredInput, *, replica: int = 0,
+    ) -> tuple[_ExpandedReplicas, bool]:
+        dp = max(1, self.runtime.parallel.dp)
+        if isinstance(ops, Mapping):
+            mapped: _ExpandedReplicas = {}
+            for rep, rep_ops in ops.items():
+                if isinstance(rep, bool) or not isinstance(rep, int) or rep < 0 or rep >= dp:
+                    raise ModelingError("standalone_graph_replica_outside_declared_placement:" + str(rep))
+                mapped[rep] = self._coerce_group(rep_ops)
+            return mapped, True
+        if isinstance(replica, bool) or not isinstance(replica, int) or replica < 0 or replica >= dp:
+            raise ModelingError("standalone_graph_replica_outside_declared_placement:" + str(replica))
+        return {replica: self._coerce_group(ops)}, False
 
     def _build_external_events(
         self,
@@ -562,63 +566,57 @@ class ExecutionEnvironment:
                 external[key] = value
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 if not math.isfinite(float(value)) or float(value) < 0:
-                    raise ModelingError(
-                        "standalone_external_input_requires_finite_nonnegative:"
-                        + str(key))
+                    raise ModelingError("standalone_external_input_requires_finite_nonnegative:" + str(key))
                 external[key] = execution.engine.submit(
-                    "standalone:external:" + str(key),
-                    release=max(float(value), float(input_ready_ms)))
+                    "standalone:external:" + str(key), release=max(float(value), float(input_ready_ms)),
+                )
             else:
-                raise ModelingError(
-                    "standalone_external_input_requires_time_or_event:"
-                    + str(key))
+                raise ModelingError("standalone_external_input_requires_time_or_event:" + str(key))
         return external
 
     @staticmethod
     def _check_cohort_completeness(
-        execution: DeclaredGraphReplay, selected: Mapping[int, IterationWork],
+        execution: DeclaredGraphReplay,
+        selected_nodes: Mapping[int, tuple[LogicalOpNode, ...]],
     ) -> None:
-        from mindie_agent.sim.prediction.sharding.local_tp import collective_requires_cohort
-
-        present = set(selected)
-        for rep, work in selected.items():
-            for op in work.ops:
-                if not collective_requires_cohort(op, execution.topology):
+        present = set(selected_nodes)
+        for rep, rep_nodes in selected_nodes.items():
+            for node in rep_nodes:
+                if not collective_requires_cohort_logical(node, execution.topology):
                     continue
-                peers = _collective_replica_group(op, rep, execution.topology)
+                peers = _collective_replica_group(node, rep, execution.topology)
                 if not set(peers) <= present:
-                    recipe = execution.recipes.select(op)
+                    recipe = select_program_logical(execution.recipes, node)
                     if isinstance(recipe, _CollectiveRecipe) and recipe.algorithm:
                         raise ModelingError("joint_collective_requires_complete_cohort")
 
     def _submit_replica_works(
         self,
         execution: DeclaredGraphReplay,
-        works: Mapping[int, IterationWork],
+        nodes_by_replica: Mapping[int, tuple[LogicalOpNode, ...]],
+        works: Mapping[int, LogicalIterationWork],
         input_ready_ms: float,
         replica_externals: Mapping[int, Mapping[str, Event]],
     ) -> dict[int, ScheduledIteration]:
         groups = _replica_submission_groups(
-            works, execution.topology, self.runtime.parallel, self.machine)
+            nodes_by_replica, execution.topology, self.runtime.parallel, self.machine,
+        )
         steps: dict[int, ScheduledIteration] = {}
         for group in groups:
+            selected_nodes = {rep: nodes_by_replica[rep] for rep in group}
             selected = {rep: works[rep] for rep in group}
-            self._check_cohort_completeness(execution, selected)
+            self._check_cohort_completeness(execution, selected_nodes)
             if len(selected) > 1:
-                steps.update(execution.add_group(
-                    selected, input_ready_ms,
-                    external_inputs=replica_externals))
+                steps.update(execution.add_group(selected, input_ready_ms, external_inputs=replica_externals))
             else:
                 rep, work = next(iter(selected.items()))
-                steps[rep] = execution.add(
-                    work, rep, input_ready_ms,
-                    external_inputs=replica_externals[rep])
+                steps[rep] = execution.add_logical(work, rep, input_ready_ms, external_inputs=replica_externals[rep])
         return steps
 
     def _execute_replicas(
         self,
         execution: DeclaredGraphReplay,
-        expanded_by_replica: Mapping[int, Sequence[OpSpec]],
+        expanded_by_replica: Mapping[int, tuple[LogicalOpNode, ...]],
         *,
         input_ready_ms: float,
         replay_scope: str,
@@ -627,36 +625,28 @@ class ExecutionEnvironment:
         wait: bool = True,
         iteration: int | None = None,
     ) -> _SubmissionResult:
-        external = self._build_external_events(
-            execution, external_inputs, input_ready_ms)
+        external = self._build_external_events(execution, external_inputs, input_ready_ms)
         if iteration is None:
             iteration = execution._t15_submit_index
             execution._t15_submit_index += 1
         pp = max(1, self.runtime.parallel.pp)
         works = {
-            rep: IterationWork(
-                tuple(rep_ops), IterationPlan((), iteration=iteration),
-                pp, 0, 0, EMPTY_SLOT, "standalone", "standalone",
-                replay_scope=replay_scope)
-            for rep, rep_ops in expanded_by_replica.items()
+            rep: _build_replay_work(rep_nodes, iteration=iteration, pp=pp, replay_scope=replay_scope)
+            for rep, rep_nodes in expanded_by_replica.items()
         }
         replica_externals = {
-            rep: {
-                key: event for key, event in external.items()
-                if any(key in op.deps for op in rep_ops)
-            }
-            for rep, rep_ops in expanded_by_replica.items()
+            rep: {key: event for key, event in external.items() if any(key in _node_deps(node) for node in rep_nodes)}
+            for rep, rep_nodes in expanded_by_replica.items()
         }
-        steps = self._submit_replica_works(
-            execution, works, input_ready_ms, replica_externals)
+        steps = self._submit_replica_works(execution, expanded_by_replica, works, input_ready_ms, replica_externals)
         multi_replica = len(expanded_by_replica) > 1
         joins: list[_ZeroWorkJoin] = []
-        for rep, rep_ops in expanded_by_replica.items():
-            for op in rep_ops:
-                if _is_zero_work(op):
+        for rep, rep_nodes in expanded_by_replica.items():
+            for node in rep_nodes:
+                if _is_zero_work(node):
                     join: _ZeroWorkJoin = {
-                        "id": op.op_id, "stream": op.stream, "scope": replay_scope,
-                        "dependencies": list(op.deps),
+                        "id": node.op_id, "stream": node.stream, "scope": replay_scope,
+                        "dependencies": list(_node_deps(node)),
                     }
                     if multi_replica:
                         join["replica"] = rep
@@ -665,44 +655,43 @@ class ExecutionEnvironment:
         if not wait:
             return {
                 "execution": execution, "step": only_step, "steps": steps,
-                "complete_ms": None, "charge_ready_ms": None,
-                "duration_ms": None, "input_ready_ms": input_ready_ms,
-                "joins": joins,
+                "complete_ms": None, "charge_ready_ms": None, "duration_ms": None,
+                "input_ready_ms": input_ready_ms, "joins": joins,
             }
         unique_completions = tuple({step.completion: None for step in steps.values()})
         execution.engine.advance(until=unique_completions, first=False)
-        ready_times = [
-            _event_time(item["ready"]) for item in captured
-            if item["operator"].get("family") != "barrier"
-        ]
+        ready_times = [_event_time(item["ready"]) for item in captured if item["operator"].get("family") != "barrier"]
         charge_ready = min(ready_times) if ready_times else input_ready_ms
-        complete_ms = max(
-            (_event_time(step.device_complete) for step in steps.values()),
-            default=input_ready_ms,
-        )
+        complete_ms = max((_event_time(step.device_complete) for step in steps.values()), default=input_ready_ms)
         return {
-            "execution": execution, "step": only_step, "steps": steps,
-            "joins": joins,
-            "complete_ms": complete_ms,
-            "charge_ready_ms": charge_ready,
-            "duration_ms": complete_ms - charge_ready,
-            "input_ready_ms": input_ready_ms,
+            "execution": execution, "step": only_step, "steps": steps, "joins": joins,
+            "complete_ms": complete_ms, "charge_ready_ms": charge_ready,
+            "duration_ms": complete_ms - charge_ready, "input_ready_ms": input_ready_ms,
         }
 
-    def _execute(self, execution: DeclaredGraphReplay, expanded: Sequence[OpSpec], *,
-                 input_ready_ms: float, replay_scope: str,
-                 captured: list[_CapturedOperator], replica: int = 0,
-                 external_inputs: _ExternalInputs | None = None,
-                 wait: bool = True
-                 ) -> _SubmissionResult:
-        return self._execute_replicas(
-            execution, {replica: expanded}, input_ready_ms=input_ready_ms,
-            replay_scope=replay_scope, captured=captured,
-            external_inputs=external_inputs, wait=wait)
+    def _observe(self, captured: list[_CapturedOperator]) -> _OperatorObserver:
+        def observe(original: LogicalOpNode, obs_replica: int, program: str, ready: Event, complete: Event) -> None:
+            captured.append({
+                "physical_id": original.op_id, "operator": _operator_wire(original),
+                "replica": obs_replica, "program": program, "ready": ready, "complete": complete,
+            })
+
+        return observe
+
+    def _prepare_graph_nodes(
+        self, ops: _DeclaredInput, *, replica: int, external_inputs: _ExternalInputs | None,
+    ) -> tuple[_ExpandedReplicas, bool, dict[str, Event | int | float]]:
+        replica_nodes, mapped = self._replica_nodes(ops, replica=replica)
+        if not replica_nodes or not any(replica_nodes.values()):
+            raise ModelingError("standalone_graph_requires_op_spec_sequence")
+        external = dict(external_inputs or {})
+        for rep_nodes in replica_nodes.values():
+            self._validate(rep_nodes, allow_external_inputs=bool(external), external_keys=tuple(external))
+        return replica_nodes, mapped, external
 
     def _run_replicas(
         self,
-        replica_ops: Mapping[int, Sequence[OpSpec]],
+        replica_nodes: Mapping[int, tuple[LogicalOpNode, ...]],
         *,
         input_ready_ms: float = 0,
         replay_scope: str = "none",
@@ -715,36 +704,21 @@ class ExecutionEnvironment:
                 or isinstance(input_ready_ms, bool)
                 or not math.isfinite(float(input_ready_ms))
                 or input_ready_ms < 0):
-            raise ModelingError(
-                "standalone_input_ready_time_must_be_finite_and_nonnegative")
+            raise ModelingError("standalone_input_ready_time_must_be_finite_and_nonnegative")
         input_ready_ms = float(input_ready_ms)
         if replay_scope not in {"none", "full", "piecewise"}:
             raise ModelingError("standalone_replay_scope_invalid")
         captured: list[_CapturedOperator] = []
-
-        def observe(original: OpSpec, obs_replica: int, program: str, ready: Event, complete: Event) -> None:
-            captured.append({
-                "physical_id": original.op_id,
-                "operator": original.to_dict(),
-                "replica": obs_replica, "program": program,
-                "ready": ready, "complete": complete,
-            })
-
-        saved_execution: tuple[_OperatorObserver | None, ExecutionProgramSelection] | None = None
+        observe = self._observe(captured)
+        saved_observer = None
+        previous_recipes: ExecutionProgramSelection | None = None
         if execution is None:
             execution = self.execution(recipes=None, on_operator=observe)
         else:
-            previous_observer = execution.on_operator
-            saved_execution = previous_observer, execution.recipes
+            saved_observer = execution.on_operator
+            previous_recipes = execution.recipes
             if wait:
-                def observe_existing(
-                    original: OpSpec, obs_replica: int, program: str, ready: Event, complete: Event,
-                ) -> None:
-                    if previous_observer is not None:
-                        previous_observer(original, obs_replica, program, ready, complete)
-                    observe(original, obs_replica, program, ready, complete)
-
-                execution.on_operator = observe_existing
+                execution.on_operator = _chain_observer(saved_observer, observe)
         iteration = execution._t15_submit_index
         execution._t15_submit_index += 1
         book = None
@@ -752,22 +726,17 @@ class ExecutionEnvironment:
             if recipes is not None:
                 execution.recipes = recipes
             book = execution.recipes
-            expanded = {
-                replica: tuple(book.expand(tuple(_identity_dtype(op) for op in ops)))
-                for replica, ops in replica_ops.items()
+            expanded: _ExpandedReplicas = {
+                rep: _expand_replica_nodes(book, rep_nodes) for rep, rep_nodes in replica_nodes.items()
             }
             result = self._execute_replicas(
                 execution, expanded, input_ready_ms=input_ready_ms,
-                replay_scope=replay_scope, captured=captured,
-                external_inputs=external_inputs, wait=wait,
-                iteration=iteration)
+                replay_scope=replay_scope, captured=captured, external_inputs=external_inputs,
+                wait=wait, iteration=iteration,
+            )
         finally:
-            if saved_execution is not None:
-                saved_observer, previous_recipes = saved_execution
-                transient_ids = {
-                    id(b) for b in (recipes, book)
-                    if b is not None and b is not previous_recipes
-                }
+            if previous_recipes is not None:
+                transient_ids = {id(b) for b in (recipes, book) if b is not None and b is not previous_recipes}
                 if transient_ids:
                     prep_cache = execution._prepare_cache
                     for cache_key in [k for k in prep_cache if k and k[0] in transient_ids]:
@@ -778,63 +747,46 @@ class ExecutionEnvironment:
         replay_result: _ReplayResult = {
             **result,
             "rows": _physical_rows(captured) if wait else [],
-            "serviced": ({key: value for key, value in
-                          execution.engine.serviced.items() if value}
-                         if wait else {}),
+            "serviced": ({key: value for key, value in execution.engine.serviced.items() if value} if wait else {}),
         }
         return replay_result, execution, expanded
 
-    def _run(self, ops: Sequence[OpSpec], *, input_ready_ms: float = 0,
-             replay_scope: str = "none", replica: int = 0,
-             external_inputs: _ExternalInputs | None = None,
-             execution: DeclaredGraphReplay | None = None,
-             recipes: ExecutionProgramSelection | None = None, wait: bool = True
-             ) -> tuple[_ReplayResult, DeclaredGraphReplay, tuple[OpSpec, ...]]:
-        result, actual, expanded = self._run_replicas(
-            {replica: ops},
-            input_ready_ms=input_ready_ms, replay_scope=replay_scope,
-            external_inputs=external_inputs, execution=execution,
-            recipes=recipes, wait=wait)
-        return result, actual, expanded[replica]
-
     def _operator_cohort_plan(
         self,
-        replica_ops: Mapping[int, Sequence[OpSpec]],
+        replica_nodes: Mapping[int, tuple[LogicalOpNode, ...]],
         recipes: ExecutionProgramSelection | None,
-    ) -> dict[tuple[int, int], tuple[_CohortKey, dict[int, OpSpec]]]:
+    ) -> dict[tuple[int, int], tuple[_CohortKey, dict[int, LogicalOpNode]]]:
         """Group complete cross-DP collective occurrences across replicas for isolated pricing."""
-        if len(replica_ops) <= 1:
+        if len(replica_nodes) <= 1:
             return {}
         has_candidate = any(
-            op.link_bytes > 0 or op.sharding.group_axis.present
-            for rep_ops in replica_ops.values()
-            for op in rep_ops
+            _node_wire_bytes(node) > 0.0 or node.sharding.group_axis.present
+            for rep_nodes in replica_nodes.values()
+            for node in rep_nodes
         )
         if not has_candidate:
             return {}
-        from mindie_agent.sim.prediction.sharding.local_tp import collective_requires_cohort
-
         probe = self.execution(recipes=recipes)
         seen_occ: dict[tuple[int, int, str], int] = {}
-        buckets: dict[_CohortKey, dict[int, tuple[int, OpSpec]]] = {}
-        for rep, rep_ops in replica_ops.items():
-            for idx, op in enumerate(rep_ops):
-                if not collective_requires_cohort(op, probe.topology):
+        buckets: dict[_CohortKey, dict[int, tuple[int, LogicalOpNode]]] = {}
+        for rep, rep_nodes in replica_nodes.items():
+            for idx, node in enumerate(rep_nodes):
+                if not collective_requires_cohort_logical(node, probe.topology):
                     continue
-                peers = _collective_replica_group(op, rep, probe.topology)
-                coll_key = _collective_key(op)
-                occ_key = (rep, op.stage, coll_key)
+                peers = _collective_replica_group(node, rep, probe.topology)
+                coll_key = _collective_key(node)
+                occ_key = (rep, node.stage, coll_key)
                 occ = seen_occ.get(occ_key, 0)
                 seen_occ[occ_key] = occ + 1
-                buckets.setdefault((peers, op.stage, coll_key, occ), {})[rep] = (idx, op)
-        member_to_cohort: dict[tuple[int, int], tuple[_CohortKey, dict[int, OpSpec]]] = {}
+                buckets.setdefault((peers, node.stage, coll_key, occ), {})[rep] = (idx, node)
+        member_to_cohort: dict[tuple[int, int], tuple[_CohortKey, dict[int, LogicalOpNode]]] = {}
         for cohort_key, members in buckets.items():
             peers = cohort_key[0]
             if not set(peers) <= set(members):
                 continue
-            cohort_ops = {p: members[p][1] for p in peers}
+            cohort_nodes = {p: members[p][1] for p in peers}
             for p in peers:
-                member_to_cohort[(p, members[p][0])] = (cohort_key, cohort_ops)
+                member_to_cohort[(p, members[p][0])] = (cohort_key, cohort_nodes)
         return member_to_cohort
 
     @staticmethod
@@ -878,14 +830,13 @@ class ExecutionEnvironment:
     @staticmethod
     def _cohort_replica_serviced(
         execution: DeclaredGraphReplay,
-        expanded_cohort: Mapping[int, tuple[OpSpec, ...]],
+        expanded_cohort: Mapping[int, tuple[LogicalOpNode, ...]],
         total_serviced: Mapping[str, float],
     ) -> dict[int, dict[str, float]]:
         """Attribute cohort collective link, band-aux, and rank-local serviced work per replica."""
         from mindie_agent.sim.prediction.collectives.ring_pairwise import (
             plan_options as collective_options,
         )
-        from mindie_agent.sim.prediction.sharding.local_tp import collective_requires_cohort
 
         per_rep: dict[int, dict[str, float]] = {p: {} for p in expanded_cohort}
         local_keys_by_rep: dict[int, set[str]] = {p: set() for p in expanded_cohort}
@@ -896,19 +847,20 @@ class ExecutionEnvironment:
         )
         plan_band: _BandPlanner = execution.topology.band_collective_plan
         accounting: _CollectiveAccounting = execution.topology.accounting
-        link_groups: dict[tuple[int, str], list[tuple[int, OpSpec, Recipe, float]]] = {}
-        for p, rep_ops in expanded_cohort.items():
-            for eop in rep_ops:
-                sc = execution.stage_contexts.get((p, eop.stage))
+        link_groups: dict[tuple[int, str], list[tuple[int, LogicalOpNode, Recipe, float]]] = {}
+        for p, rep_nodes in expanded_cohort.items():
+            for enode in rep_nodes:
+                sc = execution.stage_contexts.get((p, enode.stage))
                 if sc is not None:
                     local_keys_by_rep[p].update(str(v) for v in sc.resource_names.values())
-                if _is_zero_work(eop):
+                if _is_zero_work(enode):
                     continue
-                prep_op, prep_recipe = execution.prepare(eop, p)
-                link_vol = float(price_ro.price(prep_op, "none").work.get("link", 0.0))
-                if link_vol > 0.0 or collective_requires_cohort(prep_op, execution.topology):
-                    link_groups.setdefault((eop.stage, _collective_key(eop)), []).append(
-                        (p, prep_op, prep_recipe, link_vol),
+                prep_node, prep_recipe = execution.prepare_logical(enode, p)
+                price_work = price_ro.price(prep_node, "none").work
+                link_vol = float(price_work["link"]) if "link" in price_work else 0.0
+                if link_vol > 0.0 or collective_requires_cohort_logical(prep_node, execution.topology):
+                    link_groups.setdefault((enode.stage, _collective_key(enode)), []).append(
+                        (p, prep_node, prep_recipe, link_vol),
                     )
         attributed_keys: set[str] = set()
         dp = max(1, execution.case.runtime.parallel.dp)
@@ -916,17 +868,15 @@ class ExecutionEnvironment:
             if not any(vol > 0.0 for _, _, _, vol in entries):
                 continue
             band_plan: BandCollectivePlan | None = None
-            _fp, first_op, first_recipe, _fv = entries[0]
+            _fp, first_node, first_recipe, _fv = entries[0]
             first_algo = first_recipe.algorithm if isinstance(first_recipe, _CollectiveRecipe) else None
-            if first_algo in {"ring", "pairwise"} and not collective_options(first_recipe, first_op):
+            if first_algo in {"ring", "pairwise"} and not collective_options(first_recipe, first_node):
                 vols = {p: vol for p, _, _, vol in entries}
-                band_plan = plan_band(
-                    first_op, vols, algorithm=first_algo,
-                )
-            for p, prep_op, prep_recipe, link_vol in entries:
-                transport = execution.transport_options_for(prep_op, p, "none")
+                band_plan = plan_band(first_node, vols, algorithm=first_algo)
+            for p, prep_node, prep_recipe, link_vol in entries:
+                transport = execution.transport_options_for_logical(prep_node, p, "none")
                 acc = accounting(
-                    prep_op, p, volume=link_vol,
+                    prep_node, p, volume=link_vol,
                     transport=transport, recipe=prep_recipe, band_plan=band_plan,
                 )
                 for res_key, amount in acc.wire_by_resource.items():
@@ -934,14 +884,8 @@ class ExecutionEnvironment:
                         per_rep[p][res_key] = per_rep[p].get(res_key, 0.0) + float(amount)
                         attributed_keys.add(res_key)
             if band_plan is not None:
-                rank_owner = {
-                    int(rk): r
-                    for r in range(dp)
-                    for rk in execution.topology.ranks(r, stage)
-                }
-                ExecutionEnvironment._attribute_band_plan_aux(
-                    per_rep, attributed_keys, band_plan, rank_owner,
-                )
+                rank_owner = {int(rk): r for r in range(dp) for rk in execution.topology.ranks(r, stage)}
+                ExecutionEnvironment._attribute_band_plan_aux(per_rep, attributed_keys, band_plan, rank_owner)
         for key, value in total_serviced.items():
             if not value or key.startswith("link:") or key in attributed_keys:
                 continue
@@ -957,250 +901,178 @@ class ExecutionEnvironment:
 
     def operator_report(
         self,
-        ops: Sequence[OpSpec] | Mapping[int, Sequence[OpSpec] | OpSpec],
+        ops: _DeclaredInput,
         *,
         input_ready_ms: float = 0,
         recipes: ExecutionProgramSelection | None = None,
         replica: int = 0,
     ) -> dict[str, _ReportValue]:
-        replica_ops, multi_mapped = self._replica_ops(ops, replica=replica)
-        for rep_ops in replica_ops.values():
-            self._validate(rep_ops, allow_external_inputs=True)
-        member_to_cohort = self._operator_cohort_plan(replica_ops, recipes)
+        replica_nodes, multi_mapped = self._replica_nodes(ops, replica=replica)
+        for rep_nodes in replica_nodes.values():
+            self._validate(rep_nodes, allow_external_inputs=True)
+        member_to_cohort = self._operator_cohort_plan(replica_nodes, recipes)
         cohort_results: dict[
             _CohortKey, tuple[_ReplayResult, DeclaredGraphReplay, dict[int, dict[str, float]]]
         ] = {}
         rows: list[_OperatorRow] = []
         timeline: list[_TimelineRow] = []
         total = 0.0
-        all_ops: list[OpSpec] = []
-        for rep, rep_ops in replica_ops.items():
-            all_ops.extend(rep_ops)
-            for idx, op in enumerate(rep_ops):
+        all_nodes: list[LogicalOpNode] = []
+        for rep, rep_nodes in replica_nodes.items():
+            all_nodes.extend(rep_nodes)
+            for idx, node in enumerate(rep_nodes):
                 cohort_info = member_to_cohort.get((rep, idx))
                 if cohort_info is not None:
-                    cohort_key, cohort_ops = cohort_info
+                    cohort_key, cohort_nodes = cohort_info
                     if cohort_key not in cohort_results:
                         isolated_cohort = {
-                            p: (replace(peer_op, deps=()),)
-                            for p, peer_op in cohort_ops.items()
+                            p: (replace(peer, data_deps=(), control_deps=(), input_producers=()),)
+                            for p, peer in cohort_nodes.items()
                         }
                         res_c, exec_c, exp_c = self._run_replicas(
-                            isolated_cohort,
-                            input_ready_ms=input_ready_ms, recipes=recipes,
+                            isolated_cohort, input_ready_ms=input_ready_ms, recipes=recipes,
                         )
-                        rep_serviced = self._cohort_replica_serviced(
-                            exec_c, exp_c, res_c["serviced"],
-                        )
+                        rep_serviced = self._cohort_replica_serviced(exec_c, exp_c, res_c["serviced"])
                         cohort_results[cohort_key] = (res_c, exec_c, rep_serviced)
                     result, execution, rep_serviced = cohort_results[cohort_key]
                     serviced_for_row = rep_serviced.get(rep, {})
                     physical = [row for row in result["rows"] if row["replica"] == rep]
-                    ready_times = [
-                        row["ready_ms"] for row in physical
-                        if row["operator"].get("family") != "barrier"
-                    ]
+                    ready_times = [row["ready_ms"] for row in physical if row["operator"].get("family") != "barrier"]
                     start_ms = min(ready_times) if ready_times else float(input_ready_ms)
-                    complete_ms = max(
-                        (row["complete_ms"] for row in physical),
-                        default=float(input_ready_ms),
-                    )
+                    complete_ms = max((row["complete_ms"] for row in physical), default=float(input_ready_ms))
                     duration = complete_ms - start_ms
                 else:
-                    isolated = replace(op, deps=())
-                    result, execution, _ = self._run(
-                        (isolated,),
-                        input_ready_ms=input_ready_ms, recipes=recipes, replica=rep)
+                    isolated = replace(node, data_deps=(), control_deps=(), input_producers=())
+                    result, execution, _ = self._run_replicas(
+                        {rep: (isolated,)}, input_ready_ms=input_ready_ms, recipes=recipes,
+                    )
                     serviced_for_row = result["serviced"]
                     physical = result["rows"]
                     ready, complete, elapsed = result["charge_ready_ms"], result["complete_ms"], result["duration_ms"]
                     if ready is None or complete is None or elapsed is None:
-                        raise ModelingError("standalone_operator_timing_unavailable:" + op.op_id)
+                        raise ModelingError("standalone_operator_timing_unavailable:" + node.op_id)
                     start_ms, complete_ms, duration = ready, complete, elapsed
                 if not physical:
-                    raise ModelingError(
-                        "standalone_operator_produced_no_event:" + op.op_id)
+                    raise ModelingError("standalone_operator_produced_no_event:" + node.op_id)
                 total += duration
                 row, events = _operator_report_row(
-                    op, rep, multi_mapped=multi_mapped, physical=physical,
+                    node, rep, multi_mapped=multi_mapped, physical=physical,
                     start_ms=start_ms, complete_ms=complete_ms, duration=duration,
                     input_ready_ms=input_ready_ms, serviced=serviced_for_row,
-                    execution=execution)
+                    execution=execution,
+                )
                 timeline.extend(events)
                 rows.append(row)
         return {
-            "schema": "mindie-sim.operators/1",
-            "boundary": "standalone_declared_device_programs",
-            "operator_occurrences": len(rows),
-            "operator_events": len(timeline),
-            "operator_sum_ms": total,
-            "timeline": timeline,
-            "implementation_selections": _selection_records(all_ops),
-            "operators": rows,
+            "schema": "mindie-sim.operators/1", "boundary": "standalone_declared_device_programs",
+            "operator_occurrences": len(rows), "operator_events": len(timeline),
+            "operator_sum_ms": total, "timeline": timeline,
+            "implementation_selections": _selection_records(all_nodes), "operators": rows,
         }
 
     def submit_graph(
-        self,
-        ops: Sequence[OpSpec] | Mapping[int, Sequence[OpSpec] | OpSpec],
-        *,
-        input_ready_ms: float = 0,
-        external_inputs: _ExternalInputs | None = None,
-        execution: DeclaredGraphReplay | None = None,
-        replica: int = 0,
+        self, ops: _DeclaredInput, *, input_ready_ms: float = 0, external_inputs: _ExternalInputs | None = None,
+        execution: DeclaredGraphReplay | None = None, replica: int = 0,
         recipes: ExecutionProgramSelection | None = None,
     ) -> tuple[
-        ScheduledIteration | dict[int, ScheduledIteration] | None,
-        DeclaredGraphReplay,
-        _ReplayResult,
-        _ExpandedReplicas | tuple[OpSpec, ...],
+        ScheduledIteration | dict[int, ScheduledIteration] | None, DeclaredGraphReplay,
+        _ReplayResult, _ExpandedReplicas | tuple[LogicalOpNode, ...],
     ]:
-        """Submit one declared graph and return its real ScheduledIteration.
-
-        Callers that compose in an existing Engine use the returned step and
-        replay handles. ``graph_report`` waits for the same submission and projects its results.
-        """
-        replica_ops, mapped = self._replica_ops(ops, replica=replica)
-        if not replica_ops or not any(replica_ops.values()):
-            raise ModelingError("standalone_graph_requires_op_spec_sequence")
-        external = dict(external_inputs or {})
-        for rep_ops in replica_ops.values():
-            self._validate(rep_ops, allow_external_inputs=bool(external),
-                           external_keys=tuple(external))
-        result, actual, normalized = self._run_replicas(
-            replica_ops, input_ready_ms=input_ready_ms,
-            external_inputs=external, execution=execution,
-            recipes=recipes, wait=False)
-        return (
-            result["steps"] if mapped else result["step"],
-            actual,
-            result,
-            normalized if mapped else normalized[replica],
+        """Submit one declared graph and return its real ScheduledIteration."""
+        replica_nodes, mapped, external = self._prepare_graph_nodes(
+            ops, replica=replica, external_inputs=external_inputs,
         )
+        result, actual, normalized = self._run_replicas(
+            replica_nodes, input_ready_ms=input_ready_ms,
+            external_inputs=external, execution=execution, recipes=recipes, wait=False,
+        )
+        return (result["steps"] if mapped else result["step"], actual, result, normalized if mapped else normalized[replica])
 
     def graph_report(
-        self,
-        ops: Sequence[OpSpec] | Mapping[int, Sequence[OpSpec] | OpSpec],
-        *,
-        input_ready_ms: float = 0,
-        external_inputs: _ExternalInputs | None = None,
-        execution: DeclaredGraphReplay | None = None,
-        replica: int = 0,
+        self, ops: _DeclaredInput, *, input_ready_ms: float = 0, external_inputs: _ExternalInputs | None = None,
+        execution: DeclaredGraphReplay | None = None, replica: int = 0,
         recipes: ExecutionProgramSelection | None = None,
     ) -> dict[str, _ReportValue]:
-        replica_ops, _ = self._replica_ops(ops, replica=replica)
-        if not replica_ops or not any(replica_ops.values()):
-            raise ModelingError("standalone_graph_requires_op_spec_sequence")
-        external = dict(external_inputs or {})
-        for rep_ops in replica_ops.values():
-            self._validate(rep_ops, allow_external_inputs=bool(external),
-                           external_keys=tuple(external))
-        result, actual, normalized_by_replica = self._run_replicas(
-            replica_ops, input_ready_ms=input_ready_ms,
-            external_inputs=external, execution=execution, recipes=recipes)
-        all_normalized = tuple(
-            op for rep_ops in normalized_by_replica.values() for op in rep_ops
+        replica_nodes, _, external = self._prepare_graph_nodes(
+            ops, replica=replica, external_inputs=external_inputs,
         )
+        result, actual, normalized_by_replica = self._run_replicas(
+            replica_nodes, input_ready_ms=input_ready_ms,
+            external_inputs=external, execution=execution, recipes=recipes,
+        )
+        all_normalized = tuple(node for rep_nodes in normalized_by_replica.values() for node in rep_nodes)
+        all_plain = [_plain_operator(node) for node in all_normalized]
         return {
-            "schema": "mindie-sim.graph/1",
-            "boundary": "standalone_declared_graph",
-            "duration_ms": result["duration_ms"],
-            "input_ready_ms": input_ready_ms,
-            "charge_ready_ms": result["charge_ready_ms"],
-            "complete_ms": result["complete_ms"],
-            "replicas": list(replica_ops),
-            "operator_occurrences": sum(
-                1 for row in result["rows"]
-                if row["operator"].get("family") != "barrier"),
-            "operator_events": len(result["rows"]),
-            "timeline": [_timeline_row(row) for row in result["rows"]],
-            "zero_work_joins": result["joins"],
-            "implementation_selections": _selection_records(all_normalized),
-            "runtime_uid": actual.engine.uid,
-            "execution": actual.summary(),
-            "operators": [_plain_operator(op) for op in all_normalized],
+            "schema": "mindie-sim.graph/1", "boundary": "standalone_declared_graph",
+            "duration_ms": result["duration_ms"], "input_ready_ms": input_ready_ms,
+            "charge_ready_ms": result["charge_ready_ms"], "complete_ms": result["complete_ms"],
+            "replicas": list(replica_nodes),
+            "operator_occurrences": sum(1 for row in result["rows"] if row["operator"].get("family") != "barrier"),
+            "operator_events": len(result["rows"]), "timeline": [_timeline_row(row) for row in result["rows"]],
+            "zero_work_joins": result["joins"], "implementation_selections": _selection_records(all_normalized),
+            "runtime_uid": actual.engine.uid, "execution": actual.summary(), "operators": all_plain,
         }
 
-    def call_report(self, ops: Sequence[OpSpec], *, invocations: int = 1,
+    def call_report(self, ops: Sequence[_DeclaredOp] | _DeclaredOp, *, invocations: int = 1,
                     mode: str = "eager", input_ready_ms: float = 0,
                     max_operators: int = 8192,
                     recipes: _RecipeInput | None = None,
                     replica: int = 0) -> dict[str, _ReportValue]:
         if isinstance(ops, Mapping):
             raise ModelingError("standalone_native_call_requires_op_spec_sequence")
-        if not isinstance(invocations, int) or isinstance(invocations, bool) \
-                or invocations < 1:
+        if not isinstance(invocations, int) or isinstance(invocations, bool) or invocations < 1:
             raise ModelingError("standalone_call_requires_positive_invocations")
         if mode not in {"eager", "graph"}:
             raise ModelingError("standalone_call_mode_requires_eager_or_graph")
-        if (not isinstance(max_operators, int) or isinstance(max_operators, bool)
-                or max_operators < 1):
-            raise ModelingError(
-                "standalone_call_requires_positive_operator_budget")
-        replica_ops, _ = self._replica_ops(ops, replica=replica)
-        declaration = replica_ops[replica]
+        if not isinstance(max_operators, int) or isinstance(max_operators, bool) or max_operators < 1:
+            raise ModelingError("standalone_call_requires_positive_operator_budget")
+        replica_nodes, _ = self._replica_nodes(ops, replica=replica)
+        declaration = replica_nodes[replica]
         if not declaration:
             raise ModelingError("standalone_native_call_requires_op_spec_sequence")
         self._validate(declaration, allow_external_inputs=False)
         captured: list[_CapturedOperator] = []
-
-        def observe(original: OpSpec, replica: int, program: str, ready: Event, complete: Event) -> None:
-            captured.append({
-                "physical_id": original.op_id,
-                "operator": original.to_dict(),
-                "replica": replica, "program": program,
-                "ready": ready, "complete": complete,
-            })
-
-        if any(uses_leaf_program(op) for op in declaration):
+        if any(_uses_leaf_program_node(node) for node in declaration):
             programs = (
                 select_execution_programs(self.runtime.kernels) if recipes is None
                 else CanonicalOriginSpine.replay_recipes(Slot.of(recipes)) if isinstance(recipes, Mapping)
                 else recipes
             )
             recipes = LeafReplayPrograms(programs, self.case)
-        execution = self.execution(recipes=recipes, on_operator=observe)
-        expanded = tuple(execution.recipes.expand(tuple(_identity_dtype(op) for op in declaration)))
-        if len(expanded) * invocations > max_operators:
-            raise ModelingError(
-                "standalone_call_expanded_operator_budget_exceeded")
-        repeated: list[OpSpec] = []
-        identifiers = {op.op_id for op in expanded}
+        execution = self.execution(recipes=recipes, on_operator=self._observe(captured))
+        expanded_nodes = _expand_replica_nodes(execution.recipes, declaration)
+        if len(expanded_nodes) * invocations > max_operators:
+            raise ModelingError("standalone_call_expanded_operator_budget_exceeded")
+        repeated: list[LogicalOpNode] = []
+        identifiers = {node.op_id for node in expanded_nodes}
         for invocation in range(invocations):
-            for op in expanded:
-                identifier = f"call{invocation}/{op.op_id}"
-                deps = tuple(f"call{invocation}/{dep}" for dep in op.deps
-                             if dep in identifiers)
-                if set(op.deps) - identifiers:
-                    raise ModelingError(
-                        "standalone_call_requires_complete_dependencies:"
-                        + op.op_id)
-                repeated.append(replace(op, op_id=identifier, deps=deps))
+            prefix = f"call{invocation}/"
+            for node in expanded_nodes:
+                if set(_node_deps(node)) - identifiers:
+                    raise ModelingError("standalone_call_requires_complete_dependencies:" + node.op_id)
+                identifier = prefix + node.op_id
+                new_data = tuple(prefix + dep for dep in node.data_deps if dep in identifiers)
+                new_ctrl = tuple(prefix + dep for dep in node.control_deps if dep in identifiers)
+                new_prods = tuple((idx, prefix + prod if prod in identifiers else prod, port)
+                                  for idx, prod, port in node.input_producers)
+                repeated.append(replace(node, op_id=identifier, data_deps=new_data, control_deps=new_ctrl, input_producers=new_prods))
         replay_scope = "full" if mode == "graph" else "none"
-        result = self._execute(
-            execution, tuple(repeated), input_ready_ms=input_ready_ms,
-            replay_scope=replay_scope, captured=captured, replica=replica)
+        result = self._execute_replicas(
+            execution, {replica: tuple(repeated)},
+            input_ready_ms=input_ready_ms, replay_scope=replay_scope, captured=captured,
+        )
         rows = _physical_rows(captured)
         return {
-            "schema": "mindie-sim.call-costs/1",
-            "boundary": "standalone_declared_call",
-            "duration_ms": result["duration_ms"],
-            "input_ready_ms": input_ready_ms,
-            "charge_ready_ms": result["charge_ready_ms"],
-            "complete_ms": result["complete_ms"],
-            "protocol": {"invocations": invocations, "mode": mode},
-            "replay_scope": replay_scope,
-            "physical_operators": len(expanded),
-            "expanded_operators": len(repeated),
-            "operator_occurrences": sum(
-                1 for row in rows
-                if row["operator"].get("family") != "barrier"),
-            "operator_events": len(rows),
-            "timeline": [_timeline_row(row) for row in rows],
-            "zero_work_joins": result["joins"],
-            "implementation_selections": _selection_records(repeated),
-            "runtime_uid": execution.engine.uid,
-            "execution": execution.summary(),
-            "operators": [_plain_operator(op) for op in repeated],
+            "schema": "mindie-sim.call-costs/1", "boundary": "standalone_declared_call",
+            "duration_ms": result["duration_ms"], "input_ready_ms": input_ready_ms,
+            "charge_ready_ms": result["charge_ready_ms"], "complete_ms": result["complete_ms"],
+            "protocol": {"invocations": invocations, "mode": mode}, "replay_scope": replay_scope,
+            "physical_operators": len(expanded_nodes), "expanded_operators": len(repeated),
+            "operator_occurrences": sum(1 for row in rows if row["operator"].get("family") != "barrier"),
+            "operator_events": len(rows), "timeline": [_timeline_row(row) for row in rows],
+            "zero_work_joins": result["joins"], "implementation_selections": _selection_records(repeated),
+            "runtime_uid": execution.engine.uid, "execution": execution.summary(),
+            "operators": [_plain_operator(node) for node in repeated],
         }
 
 __all__ = ["ExecutionEnvironment"]

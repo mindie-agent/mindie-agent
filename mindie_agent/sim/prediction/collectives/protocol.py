@@ -37,11 +37,11 @@ from typing import (
 
 from mindie_agent.sim.backends.ascend import A5_POD_RANKS_PER_NODE
 from mindie_agent.sim.backends.ascend_channels import is_ub_direct_protocol
-from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import JsonNull, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec
-from mindie_agent.sim.schema.operators import OpSpec
 
 from ..engine import Allocation, Resource
 from .ports import (
@@ -53,6 +53,12 @@ from .ports import (
     SwitchKey,
     die_injection_resource_name,
     sdma_flow_resource_name,
+)
+from .ring_pairwise import (
+    _canonical_collective_family,
+    _collective_dtype,
+    _collective_family_of,
+    _CollectiveOp,
 )
 from .transport import chunk_count, chunk_size_at
 
@@ -120,26 +126,30 @@ _ObligationField = TypeVar("_ObligationField", covariant=True)
 _EvaluatedReceipt: TypeAlias = dict[str, _ReceiptValue]
 
 
+def _receipt_collection(value: _RawReceiptValue) -> TypeGuard[Collection[_ReceiptValue]]:
+    return isinstance(value, Collection)
+
+
 def _is_receipt_key(value: _RawReceiptValue) -> bool:
-    match value:
-        case str() | int():
-            return True
-        case tuple() as parts:
-            return all(isinstance(part, (int, str)) for part in parts)
-        case _:
-            return False
+    if isinstance(value, (str, int)):
+        return True
+    if not _receipt_collection(value):
+        return False
+    return all(isinstance(part, (int, str)) for part in value) and isinstance(value, tuple)
 
 
 def _is_receipt_value(value: _RawReceiptValue) -> TypeGuard[_ReceiptValue]:
-    match value:
-        case None | JsonNull.NULL | str() | bytes() | int() | float():
-            return True
-        case Mapping() as fields:
-            return all(_is_receipt_key(key) and _is_receipt_value(field) for key, field in fields.items())
-        case Collection() as items:
-            return all(_is_receipt_value(item) for item in items)
-        case _:
-            return False
+    if value is None or value is JsonNull.NULL or isinstance(value, (str, bytes, int, float)):
+        return True
+    if _is_obligation_mapping(value):
+        return all(
+            (isinstance(key, (int, str)) or _is_receipt_key(key))
+            and (isinstance(field, (float, int, str)) or _is_receipt_value(field))
+            for key, field in value.items()
+        )
+    if _receipt_collection(value):
+        return all(_is_receipt_value(item) for item in value)
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +159,9 @@ class _ReceiptFields(Generic[_RawReceiptValue]):
     fields: Mapping[str, _RawReceiptValue]
 
     def get(self, key: str, default: _ReceiptValue = None) -> _ReceiptValue:
-        value = self.fields.get(key, default)
+        if key not in self.fields:
+            return default
+        value = self.fields[key]
         if _is_receipt_value(value):
             return value
         raise ModelingError(f"collective_receipt_field_invalid:{key}")
@@ -455,6 +467,27 @@ class LoweredCollective:
                 capacities.setdefault(name, self.die_injection_ceiling_bytes_per_ms)
         return capacities
 
+    def _hop_rates(self, hop: LoweredHop) -> Iterable[tuple[str, float, float]]:
+        """Stream matched endpoint rows directly. Composite hops can also carry die and switch constraints."""
+        peaks = hop.physical_capacities
+        rates = hop.service_capacities
+        if (self.die_injection_ceiling_bytes_per_ms is None and len(peaks) == len(rates) == 2
+                and peaks[0].resource != peaks[1].resource
+                and peaks[0].resource == rates[0].resource and peaks[1].resource == rates[1].resource):
+            yield peaks[0].resource, peaks[0].bytes_per_ms, rates[0].bytes_per_ms
+            yield peaks[1].resource, peaks[1].bytes_per_ms, rates[1].bytes_per_ms
+            return
+        services = dict(hop.service_resource_capacities)
+        for name, peak in self._hop_physical_capacities(hop).items():
+            # A synthetic die-injection cap has no separate service curve.
+            # A physical-only hop explicitly has no measured overlay.
+            if services and name not in services and any(row.resource == name for row in peaks):
+                raise ModelingError(f"collective_hop_partial_service:{name}")
+            if name in services:
+                yield name, peak, services[name]
+            else:
+                yield name, peak, peak
+
     @property
     def resolved_group_size(self) -> int:
         return self.group_size if self.group_size > 0 else len(self.group)
@@ -507,12 +540,17 @@ class LoweredCollective:
         switch_payload: dict[SwitchKey, float] = {}
         resources: dict[str, _ResourceRow] = {}
         src_resources: dict[tuple[int, str], _ResourceRow] = {}
+        kinds: dict[str, str] = {}
         source_transfers: dict[int, _ResourceRow] = {}
         source_dies: dict[tuple[int, int, str], _ResourceRow] = {}
         scopes_seen: list[str] = []
         rails_seen: list[int | str] = []
         total_payload = 0.0
         total_wire = 0.0
+
+        def _add_wp(w_map: dict[_Key, float], p_map: dict[_Key, float], key: _Key, wire: float, payload: float) -> None:
+            w_map[key] = w_map.get(key, 0.0) + wire
+            p_map[key] = p_map.get(key, 0.0) + payload
 
         for phase in self.phases:
             for transfer in phase.transfers:
@@ -525,18 +563,7 @@ class LoweredCollective:
                 w_b = float(transfer.wire_bytes)
                 total_payload += p_b
                 total_wire += w_b
-                st_row = source_transfers.get(src_rank)
-                if st_row is None:
-                    source_transfers[src_rank] = {
-                        "source_rank": src_rank,
-                        "payload_bytes": p_b,
-                        "wire_bytes": w_b,
-                        "transfers": 1,
-                    }
-                else:
-                    st_row["payload_bytes"] = float(st_row["payload_bytes"]) + p_b
-                    st_row["wire_bytes"] = float(st_row["wire_bytes"]) + w_b
-                    st_row["transfers"] = int(st_row["transfers"]) + 1
+                _merge_source_transfer(source_transfers, src_rank, p_b, w_b)
                 for hop in transfer.hops:
                     if hop.source == hop.destination:
                         raise ModelingError(f"lowered_hop_self_send:{hop.source}")
@@ -544,63 +571,28 @@ class LoweredCollective:
                         scopes_seen.append(hop.scope)
                     if hop.rail not in rails_seen:
                         rails_seen.append(hop.rail)
-                    pair_wire[hop.pair_key] = pair_wire.get(hop.pair_key, 0.0) + w_b
-                    pair_payload[hop.pair_key] = pair_payload.get(hop.pair_key, 0.0) + p_b
+                    _add_wp(pair_wire, pair_payload, hop.pair_key, w_b, p_b)
                     for pkey in (hop.tx_port, hop.rx_port):
-                        port_wire[pkey] = port_wire.get(pkey, 0.0) + w_b
-                        port_payload[pkey] = port_payload.get(pkey, 0.0) + p_b
+                        _add_wp(port_wire, port_payload, pkey, w_b, p_b)
                     for dkey in ((hop.source, "tx"), (hop.destination, "rx")):
-                        die_wire[dkey] = die_wire.get(dkey, 0.0) + w_b
-                        die_payload[dkey] = die_payload.get(dkey, 0.0) + p_b
-                        sdkey = (src_rank, dkey[0], dkey[1])
-                        sd_row = source_dies.get(sdkey)
-                        if sd_row is None:
-                            source_dies[sdkey] = {
-                                "source_rank": src_rank,
-                                "rank": dkey[0],
-                                "direction": dkey[1],
-                                "wire_bytes": w_b,
-                                "payload_bytes": p_b,
-                            }
-                        else:
-                            sd_row["wire_bytes"] = float(sd_row["wire_bytes"]) + w_b
-                            sd_row["payload_bytes"] = float(sd_row["payload_bytes"]) + p_b
-                        drkey = (dkey[0], dkey[1], hop.scope, hop.rail)
-                        die_rail_wire[drkey] = die_rail_wire.get(drkey, 0.0) + w_b
-                        die_rail_payload[drkey] = die_rail_payload.get(drkey, 0.0) + p_b
+                        _add_wp(die_wire, die_payload, dkey, w_b, p_b)
+                        _merge_source_die(source_dies, src_rank, dkey[0], dkey[1], w_b, p_b)
+                        _add_wp(die_rail_wire, die_rail_payload, (dkey[0], dkey[1], hop.scope, hop.rail), w_b, p_b)
                     if hop.switch_key is not None:
-                        switch_wire[hop.switch_key] = switch_wire.get(hop.switch_key, 0.0) + w_b
-                        switch_payload[hop.switch_key] = switch_payload.get(hop.switch_key, 0.0) + p_b
-                    cap_map = self._hop_physical_capacities(hop)
-                    svc_cap_map = dict(hop.service_resource_capacities)
-                    for res_name, cap in cap_map.items():
-                        svc_cap = float(svc_cap_map.get(res_name, cap))
-                        kind = _classify_transport_resource_kind(res_name)
+                        _add_wp(switch_wire, switch_payload, hop.switch_key, w_b, p_b)
+                    for res_name, cap, svc_cap in self._hop_rates(hop):
+                        kind = kinds.get(res_name)
+                        if kind is None:
+                            kind = kinds[res_name] = _classify_transport_resource_kind(res_name)
                         _accumulate_resource_demand(
-                            resources,
-                            res_name,
-                            payload_bytes=p_b,
-                            wire_bytes=w_b,
-                            frames=transfer.frames,
-                            capacity_bytes_per_ms=cap,
-                            service_capacity_bytes_per_ms=svc_cap,
-                            scope=hop.scope,
-                            rail=hop.rail,
-                            channel=hop.channel,
-                            kind=kind,
+                            resources, res_name, payload_bytes=p_b, wire_bytes=w_b, frames=transfer.frames,
+                            capacity_bytes_per_ms=cap, service_capacity_bytes_per_ms=svc_cap,
+                            scope=hop.scope, rail=hop.rail, channel=hop.channel, kind=kind,
                         )
                         _accumulate_resource_demand(
-                            src_resources,
-                            (src_rank, res_name),
-                            payload_bytes=p_b,
-                            wire_bytes=w_b,
-                            frames=transfer.frames,
-                            capacity_bytes_per_ms=cap,
-                            service_capacity_bytes_per_ms=svc_cap,
-                            scope=hop.scope,
-                            rail=hop.rail,
-                            channel=hop.channel,
-                            kind=kind,
+                            src_resources, (src_rank, res_name), payload_bytes=p_b, wire_bytes=w_b, frames=transfer.frames,
+                            capacity_bytes_per_ms=cap, service_capacity_bytes_per_ms=svc_cap,
+                            scope=hop.scope, rail=hop.rail, channel=hop.channel, kind=kind,
                             extra={"source_rank": src_rank, "resource": res_name},
                         )
 
@@ -762,6 +754,64 @@ def _json_safe_rail(raw_rail: _ReceiptValue) -> int | str:
     return str(raw_rail if raw_rail is not None else 0)
 
 
+def _resolve_matched_hop_caps(
+    topology: _CollectiveTopology,
+    demand: Mapping[str, float],
+    link_name: str,
+    *,
+    collective: str,
+    group_ranks: tuple[int, ...],
+    algorithm: str,
+    scope: str,
+) -> dict[str, float]:
+    """Resolve matched per-hop service rate caps without mutating physical link ceilings."""
+    if not link_name:
+        return {}
+    svc_rate, flow_cap = topology.matched_hop_service_rate_bytes_per_ms(
+        link_name, collective=collective, group=group_ranks, algorithm=algorithm, scope=scope,
+    )
+    eff_rate = float(svc_rate) if svc_rate else 0.0
+    if flow_cap is not None and float(flow_cap) > 0.0:
+        eff_rate = min(eff_rate, float(flow_cap)) if eff_rate > 0.0 else float(flow_cap)
+    if eff_rate <= 0.0:
+        return {}
+    return {
+        str(res): eff_rate for res in demand
+        if ":switch:" not in str(res) and not str(res).startswith("switch:")
+    }
+
+
+def _merge_source_transfer(
+    target: dict[int, _ResourceRow], src_rank: int, payload_bytes: float, wire_bytes: float, transfers: int = 1,
+) -> None:
+    if src_rank not in target:
+        target[src_rank] = {
+            "source_rank": src_rank, "payload_bytes": payload_bytes,
+            "wire_bytes": wire_bytes, "transfers": transfers,
+        }
+    else:
+        row = target[src_rank]
+        row["payload_bytes"] = float(row["payload_bytes"]) + payload_bytes
+        row["wire_bytes"] = float(row["wire_bytes"]) + wire_bytes
+        row["transfers"] = int(row["transfers"]) + transfers
+
+
+def _merge_source_die(
+    target: dict[tuple[int, int, str], _ResourceRow], src_rank: int, rank: int, direction: str,
+    wire_bytes: float, payload_bytes: float,
+) -> None:
+    key = (src_rank, rank, direction)
+    if key not in target:
+        target[key] = {
+            "source_rank": src_rank, "rank": rank, "direction": direction,
+            "wire_bytes": wire_bytes, "payload_bytes": payload_bytes,
+        }
+    else:
+        row = target[key]
+        row["wire_bytes"] = float(row["wire_bytes"]) + wire_bytes
+        row["payload_bytes"] = float(row["payload_bytes"]) + payload_bytes
+
+
 def _accumulate_resource_demand(
     target: dict[_ResourceKey, _ResourceRow],
     key: _ResourceKey,
@@ -780,22 +830,14 @@ def _accumulate_resource_demand(
     extra: Mapping[str, float | int | str] | None = None,
 ) -> None:
     """Accumulate directed wire/payload/frame demand with separated physical ceiling & service rate."""
-    eff_cap = _number(capacity_bytes_per_ms)
-    eff_svc_cap = (
-        _number(service_capacity_bytes_per_ms)
-        if service_capacity_bytes_per_ms is not None and _number(service_capacity_bytes_per_ms) > 0.0
-        else eff_cap
-    )
-    item_svc = (
-        (wire_bytes / eff_cap)
-        if eff_cap > 0.0
-        else _number(service_ms or 0.0)
-    )
-    item_matched_svc = (
-        _number(matched_service_ms)
-        if matched_service_ms is not None
-        else ((wire_bytes / eff_svc_cap) if eff_svc_cap > 0.0 else item_svc)
-    )
+    # Every caller decodes its inputs at the receipt boundary. These values
+    # and the internal accumulator are already numeric.
+    eff_cap = float(capacity_bytes_per_ms)
+    eff_svc_cap = (float(service_capacity_bytes_per_ms)
+                   if service_capacity_bytes_per_ms is not None and service_capacity_bytes_per_ms > 0 else eff_cap)
+    item_svc = wire_bytes / eff_cap if eff_cap > 0 else float(service_ms or 0.0)
+    item_matched_svc = (matched_service_ms if matched_service_ms is not None
+                        else (wire_bytes / eff_svc_cap if eff_svc_cap > 0 else item_svc))
     entry = target.get(key)
     if entry is None:
         row: _ResourceRow = dict(extra) if extra is not None else {}
@@ -803,7 +845,7 @@ def _accumulate_resource_demand(
             "bytes": wire_bytes,
             "payload_bytes": payload_bytes,
             "wire_bytes": wire_bytes,
-            "frames": _integer(frames),
+            "frames": frames,
             "capacity_bytes_per_ms": eff_cap,
             "physical_capacity_bytes_per_ms": eff_cap,
             "rate_bps": eff_cap * MS_PER_S,
@@ -820,19 +862,26 @@ def _accumulate_resource_demand(
         })
         target[key] = row
         return
-    next_wire = _number(entry["wire_bytes"]) + wire_bytes
-    entry["payload_bytes"] = _number(entry["payload_bytes"]) + payload_bytes
+    next_wire = float(entry["wire_bytes"]) + wire_bytes
+    entry["payload_bytes"] = float(entry["payload_bytes"]) + payload_bytes
     entry["wire_bytes"] = next_wire
     entry["bytes"] = next_wire
-    entry["frames"] = _integer(entry["frames"]) + _integer(frames)
-    merged_cap = max(_number(entry["capacity_bytes_per_ms"]), eff_cap)
+    entry["frames"] = int(entry["frames"]) + frames
+    if (eff_cap > 0.0 and entry["capacity_bytes_per_ms"] == eff_cap
+            and entry["service_capacity_bytes_per_ms"] == eff_svc_cap and matched_service_ms is None):
+        next_matched = float(entry["matched_service_ms"]) + item_matched_svc
+        if math.isclose(next_matched, next_wire / eff_svc_cap, rel_tol=1e-12, abs_tol=1e-12):
+            entry["service_ms"] = entry["time_ms"] = next_wire / eff_cap
+            entry["matched_service_ms"] = next_matched
+            return
+    merged_cap = max(float(entry["capacity_bytes_per_ms"]), eff_cap)
     next_svc = (
         (next_wire / merged_cap)
         if merged_cap > 0.0
-        else _number(entry["service_ms"]) + item_svc
+        else float(entry["service_ms"]) + item_svc
     )
-    next_matched = _number(entry.get("matched_service_ms", entry["service_ms"])) + item_matched_svc
-    prev_svc_cap = _number(entry.get("service_capacity_bytes_per_ms") or 0.0)
+    next_matched = float(entry.get("matched_service_ms", entry["service_ms"])) + item_matched_svc
+    prev_svc_cap = float(entry.get("service_capacity_bytes_per_ms") or 0.0)
     if (
         prev_svc_cap > 0.0
         and eff_svc_cap == prev_svc_cap
@@ -872,58 +921,64 @@ def _normalize_source_transfer_totals(
         src_rk = _integer(item["source_rank"])
         if src_filter is not None and src_rk not in src_filter:
             continue
-        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        payload_b = _number(item.get("payload_bytes", wire_b) or 0.0)
-        transfers = _integer(item.get("transfers", 1) or 0)
-        row = merged.get(src_rk)
-        if row is None:
-            merged[src_rk] = {
-                "source_rank": src_rk,
-                "payload_bytes": payload_b,
-                "wire_bytes": wire_b,
-                "transfers": transfers,
-            }
-        else:
-            row["payload_bytes"] = _number(row["payload_bytes"]) + payload_b
-            row["wire_bytes"] = _number(row["wire_bytes"]) + wire_b
-            row["transfers"] = _integer(row["transfers"]) + transfers
+        raw_wire = item.get("wire_bytes")
+        raw_bytes = item.get("bytes")
+        wire_b = _number(raw_wire if raw_wire is not None else (raw_bytes if raw_bytes is not None else 0.0))
+        raw_payload = item.get("payload_bytes")
+        payload_b = _number(raw_payload if raw_payload is not None else wire_b)
+        raw_tx = item.get("transfers")
+        transfers = _integer(raw_tx if raw_tx is not None else 1)
+        _merge_source_transfer(merged, src_rk, payload_b, wire_b, transfers)
     return [merged[rk] for rk in sorted(merged)]
 
 
+def _receipt_rows(value: _RawReceiptValue, field: str) -> TypeGuard[Sequence[_RawReceiptValue]]:
+    # Validate each row during normalization. Avoid a second recursive pass
+    # over every scalar in the EP source × destination ledgers.
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return True
+    if not _is_receipt_value(value):
+        raise ModelingError(f"collective_receipt_field_invalid:{field}")
+    return False
+
+
+def _canonical_die_row(item: _RawReceiptValue) -> TypeGuard[_ResourceRow]:
+    return (_is_obligation_mapping(item) and tuple(item) == ("source_rank", "rank", "direction", "wire_bytes", "payload_bytes")
+            and type(item["source_rank"]) is int and type(item["rank"]) is int and type(item["direction"]) is str
+            and type(item["wire_bytes"]) is float and type(item["payload_bytes"]) is float)
+
+
 def _normalize_source_die_totals(
-    raw_totals: _ReceiptValue,
+    raw_totals: _RawReceiptValue,
     *,
     src_filter: frozenset[int] | None = None,
 ) -> list[_ResourceRow] | None:
     """Normalize per-source, per-die directed wire/payload totals to JSON-safe rows."""
-    if not _sequence(raw_totals):
+    if not _receipt_rows(raw_totals, "source_die_totals"):
         return None
     merged: dict[tuple[int, int, str], _ResourceRow] = {}
     for item in raw_totals:
-        if not _mapping(item):
-            continue
-        if "source_rank" not in item or "rank" not in item or "direction" not in item:
+        if _canonical_die_row(item):
+            src_rk = int(item["source_rank"])
+            if src_filter is not None and src_rk not in src_filter:
+                continue
+            key = src_rk, int(item["rank"]), str(item["direction"])
+            if key not in merged:
+                merged[key] = dict(item)
+                continue
+        if not _is_receipt_value(item):
+            raise ModelingError("collective_receipt_field_invalid:source_die_totals")
+        if not _mapping(item) or "source_rank" not in item or "rank" not in item or "direction" not in item:
             continue
         src_rk = _integer(item["source_rank"])
         if src_filter is not None and src_rk not in src_filter:
             continue
-        rk = _integer(item["rank"])
-        direction = str(item["direction"])
-        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        payload_b = _number(item.get("payload_bytes", wire_b) or 0.0)
-        key = (src_rk, rk, direction)
-        row = merged.get(key)
-        if row is None:
-            merged[key] = {
-                "source_rank": src_rk,
-                "rank": rk,
-                "direction": direction,
-                "wire_bytes": wire_b,
-                "payload_bytes": payload_b,
-            }
-        else:
-            row["wire_bytes"] = _number(row["wire_bytes"]) + wire_b
-            row["payload_bytes"] = _number(row["payload_bytes"]) + payload_b
+        raw_wire = item.get("wire_bytes")
+        raw_bytes = item.get("bytes")
+        wire_b = _number(raw_wire if raw_wire is not None else (raw_bytes if raw_bytes is not None else 0.0))
+        raw_payload = item.get("payload_bytes")
+        payload_b = _number(raw_payload if raw_payload is not None else wire_b)
+        _merge_source_die(merged, src_rk, _integer(item["rank"]), str(item["direction"]), wire_b, payload_b)
     return [merged[key] for key in sorted(merged)]
 
 
@@ -994,16 +1049,55 @@ def _build_receipt_die_totals(
     return die_totals
 
 
+_SOURCE_DEMAND_COLUMNS = (
+    "source_rank", "resource", "bytes", "payload_bytes", "wire_bytes", "frames", "capacity_bytes_per_ms",
+    "physical_capacity_bytes_per_ms", "rate_bps", "physical_rate_bps", "service_capacity_bytes_per_ms",
+    "service_rate_bps", "service_ms", "time_ms", "matched_service_ms", "scope", "rail", "channel", "kind",
+)
+
+
+def _canonical_source_row(item: _RawReceiptValue) -> TypeGuard[_ResourceRow]:
+    """A producer's complete row can bypass legacy alias decoding and re-aggregation."""
+    if not _is_obligation_mapping(item) or tuple(item) != _SOURCE_DEMAND_COLUMNS:
+        return False
+    wire, cap, service = item["wire_bytes"], item["capacity_bytes_per_ms"], item["service_capacity_bytes_per_ms"]
+    return (
+        type(item["source_rank"]) is int and type(item["resource"]) is str
+        and type(wire) is float and type(item["payload_bytes"]) is float and type(item["frames"]) is int
+        and type(cap) is float and cap > 0 and type(service) is float and service > 0
+        and type(item["matched_service_ms"]) is float and type(item["scope"]) is str
+        and type(item["rail"]) in (str, int) and type(item["channel"]) is str
+        and type(item["kind"]) is str and item["kind"] not in ("", "port")
+        and type(item["bytes"]) is float and type(item["physical_capacity_bytes_per_ms"]) is float
+        and type(item["rate_bps"]) is float and type(item["physical_rate_bps"]) is float
+        and type(item["service_rate_bps"]) is float and type(item["service_ms"]) is float and type(item["time_ms"]) is float
+        and item["bytes"] == wire and item["physical_capacity_bytes_per_ms"] == cap
+        and item["rate_bps"] == item["physical_rate_bps"] == cap * MS_PER_S
+        and item["service_rate_bps"] == service * MS_PER_S
+        and item["service_ms"] == item["time_ms"] == wire / cap
+    )
+
+
 def _normalize_source_resource_demands(
-    raw_demands: _ReceiptValue,
+    raw_demands: _RawReceiptValue,
     *,
     src_filter: frozenset[int] | None = None,
 ) -> list[_ResourceRow] | None:
     """Normalize per-source, per-physical-resource demand entries to JSON-safe rows."""
-    if not _sequence(raw_demands):
+    if not _receipt_rows(raw_demands, "source_resource_demands"):
         return None
     merged: dict[tuple[int, str], _ResourceRow] = {}
     for item in raw_demands:
+        if _canonical_source_row(item):
+            src_rk = int(item["source_rank"])
+            if src_filter is not None and src_rk not in src_filter:
+                continue
+            key = src_rk, str(item["resource"])
+            if key not in merged:
+                merged[key] = dict(item)
+                continue
+        if not _is_receipt_value(item):
+            raise ModelingError("collective_receipt_field_invalid:source_resource_demands")
         if not _mapping(item):
             continue
         if "source_rank" not in item or "resource" not in item:
@@ -1162,7 +1256,7 @@ def publish_evaluated_transport_receipt(
     )
 
     source_resource_demands = _normalize_source_resource_demands(
-        obligations.get("source_resource_demands"),
+        obs.get("source_resource_demands"),
         src_filter=None if filtered_by_source_call else src_filter,
     )
     source_transfer_totals = _normalize_source_transfer_totals(
@@ -1170,7 +1264,7 @@ def publish_evaluated_transport_receipt(
         src_filter=None if filtered_by_source_call else src_filter,
     )
     source_die_totals = _normalize_source_die_totals(
-        obligations.get("source_die_totals"),
+        obs.get("source_die_totals"),
         src_filter=None if filtered_by_source_call else src_filter,
     )
     refiltered_raw = (
@@ -1207,6 +1301,10 @@ def publish_evaluated_transport_receipt(
     pairs: dict[str, _ResourceRow] = {}
     dies: dict[str, _ResourceRow] = {}
     links: dict[str, _ResourceRow] = {}
+    kind_buckets = {
+        "tx_port": tx_ports, "rx_port": rx_ports, "switch": switches,
+        "pair": pairs, "die_injection": dies, "sdma_flow": dies,
+    }
     bound_ms = 0.0
     service_bound_ms = 0.0
     dominant_resource: str | None = None
@@ -1274,18 +1372,8 @@ def publish_evaluated_transport_receipt(
                 "kind": kind,
             }
             resources[res_name] = row
-            if kind == "tx_port":
-                tx_ports[res_name] = row
-            elif kind == "rx_port":
-                rx_ports[res_name] = row
-            elif kind == "switch":
-                switches[res_name] = row
-            elif kind == "pair":
-                pairs[res_name] = row
-            elif kind in {"die_injection", "sdma_flow"}:
-                dies[res_name] = row
-            else:
-                links[res_name] = row
+            target_bucket = kind_buckets.get(kind)
+            (target_bucket if target_bucket is not None else links)[res_name] = row
             if svc_ms > bound_ms or (dominant_resource is None and wire_b > 0.0):
                 bound_ms = svc_ms
                 dominant_resource = res_name
@@ -1398,28 +1486,18 @@ def publish_evaluated_transport_receipt(
     return receipt
 
 
-def _normalize_collective_name(call: str | OpSpec | Mapping[str, JsonValue]) -> str:
-    if isinstance(call, str):
-        name = call.strip().lower()
-    elif isinstance(call, OpSpec):
-        semantics = call.semantics.value if call.semantics.present else None
-        family = call.sharding.collective.value if call.sharding.collective.present else call.family
-        name = (semantics.collective_kind if isinstance(semantics, CollectiveSemantics) else family).strip().lower()
-    else:
-        name = str(call.get("collective") or call.get("family") or "").strip().lower()
-    aliases = {
-        "all_reduce": "allreduce",
-        "hcclallreduce": "allreduce",
-        "all_gather": "allgather",
-        "hcclallgather": "allgather",
-        "reducescatter": "reduce_scatter",
-        "hcclreducescatter": "reduce_scatter",
-        "all_to_all": "alltoall",
-        "hcclalltoall": "alltoall",
-        "all_to_all_v": "alltoallv",
-        "hcclalltoallv": "alltoallv",
-    }
-    name = aliases.get(name, name)
+def _normalize_collective_name(call: str | _CollectiveOp | Mapping[str, JsonValue]) -> str:
+    match call:
+        case str():
+            raw = call
+        case LogicalOpNode() | PhysicalKernelOp():
+            raw = _collective_family_of(call)
+        case _:
+            val = call.get("collective")
+            if not val:
+                val = call.get("family")
+            raw = str(val) if val is not None else ""
+    name = _canonical_collective_family(raw)
     if name not in SUPPORTED_COLLECTIVES:
         raise ModelingError(f"collective_protocol_call_unsupported:{name}")
     return name
@@ -1655,7 +1733,7 @@ def _apply_collective_algorithm(
 
 
 def select_band(
-    call: str | OpSpec | Mapping[str, JsonValue],
+    call: str | _CollectiveOp | Mapping[str, JsonValue],
     actual_group: Sequence[int],
     topology: _CollectiveTopology,
     api_bytes_per_rank: int | float,
@@ -1811,7 +1889,7 @@ def _validate_alltoallv_inputs(
 
 
 def _resolve_storage_block(
-    call: str | OpSpec | Mapping[str, JsonValue], dtype: str | None = None
+    call: str | _CollectiveOp | Mapping[str, JsonValue], dtype: str | None = None
 ) -> tuple[int, int] | None:
     """Resolve the bytes and elements in a complete storage block."""
     raw_dtype: JsonValue | None = dtype
@@ -1820,12 +1898,12 @@ def _resolve_storage_block(
             case str():
                 # Name-only calls supply byte counts through api_bytes_per_rank.
                 return None
-            case OpSpec(dtype=declared_dtype):
-                quant = call.quant
-                payload_dtype = quant.comm_dtype if quant.comm_dtype.present else quant.payload_dtype
-                raw_dtype = payload_dtype.value.value if payload_dtype.present else declared_dtype
+            case LogicalOpNode() | PhysicalKernelOp():
+                raw_dtype = _collective_dtype(call)
             case _:
-                raw_dtype = call.get("dtype", call.get("payload_dtype"))
+                raw_dtype = call.get("dtype")
+                if raw_dtype is None:
+                    raw_dtype = call.get("payload_dtype")
                 if raw_dtype is None and call.get("message_unit") == "bytes":
                     return None
     if raw_dtype == "bytes":
@@ -2038,27 +2116,18 @@ def _lower_mesh(
             for d_idx, dst in enumerate(group):
                 if src == dst:
                     continue
-                if single_exchange:
-                    total_amt = api_bytes
-                elif collective == "allgather":
-                    total_amt = shards[s_idx]
-                elif pname == "reduce_scatter":
-                    total_amt = shards[d_idx]
-                else:
-                    total_amt = shards[s_idx]
+                total_amt = (
+                    api_bytes if single_exchange
+                    else (shards[d_idx] if pname == "reduce_scatter" and collective != "allgather" else shards[s_idx])
+                )
                 if total_amt <= 0.0:
                     continue
-                step_amounts = (
-                    _integer_shards(total_amt, rounds, quantum=element_bytes)
-                    if rounds > 1 else (total_amt,)
-                )
+                step_amounts = _integer_shards(total_amt, rounds, quantum=element_bytes) if rounds > 1 else (total_amt,)
                 for step, amount in enumerate(step_amounts):
                     if amount <= 0.0:
                         continue
                     per_rank_payload[src] += amount
-                    transfers.append(_build_transfer(
-                        pname, step, src, dst, amount, band, topology, rail_id=rail_id,
-                    ))
+                    transfers.append(_build_transfer(pname, step, src, dst, amount, band, topology, rail_id=rail_id))
         phases.append(LoweredPhase(pname, rounds, tuple(transfers), phase_startup))
     return tuple(phases)
 
@@ -2083,27 +2152,16 @@ def _lower_halving_doubling(
             for idx, src in enumerate(group):
                 peer_idx = idx ^ stride
                 dst = group[peer_idx]
-                if collective == "allgather":
-                    block_bits = idx >> r_idx
-                    chunk = math.fsum(
-                        shards[k] for k in range(count) if (k >> r_idx) == block_bits
-                    )
-                elif pname == "reduce_scatter":
+                if pname == "reduce_scatter" and collective != "allgather":
                     target_bits = peer_idx & rs_mask
-                    chunk = math.fsum(
-                        shards[k] for k in range(count) if (k & rs_mask) == target_bits
-                    )
+                    chunk = math.fsum(shards[k] for k in range(count) if (k & rs_mask) == target_bits)
                 else:
                     block_bits = idx >> r_idx
-                    chunk = math.fsum(
-                        shards[k] for k in range(count) if (k >> r_idx) == block_bits
-                    )
+                    chunk = math.fsum(shards[k] for k in range(count) if (k >> r_idx) == block_bits)
                 if chunk <= 0.0:
                     continue
                 per_rank_payload[src] += chunk
-                transfers.append(_build_transfer(
-                    pname, r_idx, src, dst, chunk, band, topology, rail_id=rail_id,
-                ))
+                transfers.append(_build_transfer(pname, r_idx, src, dst, chunk, band, topology, rail_id=rail_id))
         phases.append(LoweredPhase(pname, rounds, tuple(transfers), phase_startup))
     return tuple(phases)
 
@@ -2420,11 +2478,17 @@ def _bind_hop_service(hop: LoweredHop, service_rate: float, flow_cap: float | No
     effective_flow = hop.flow_cap_bytes_per_ms
     if flow_cap is not None:
         effective_flow = min(effective_flow, flow_cap) if effective_flow is not None else flow_cap
-    capacities = tuple(
-        replace(row, bytes_per_ms=min(row.bytes_per_ms, service_rate))
-        if service_rate > 0 and _classify_transport_resource_kind(row.resource) != "switch" else row
-        for row in hop.service_capacities
-    )
+    # Physical hops are immutable. A matched band can only tighten a row,
+    # so retain the topology-owned object when every constraint already holds.
+    capacities = hop.service_capacities
+    if service_rate > 0 and any(row.bytes_per_ms > service_rate for row in capacities):
+        capacities = tuple(
+            replace(row, bytes_per_ms=service_rate)
+            if row.bytes_per_ms > service_rate and _classify_transport_resource_kind(row.resource) != "switch"
+            else row for row in capacities
+        )
+    if effective_flow == hop.flow_cap_bytes_per_ms and capacities == hop.service_capacities:
+        return hop
     return replace(hop, flow_cap_bytes_per_ms=effective_flow, service_capacities=capacities)
 
 
@@ -2452,25 +2516,32 @@ def _apply_matched_service_rates(
     bound_hops: dict[tuple[str, int, int], LoweredHop] = {}
     updated_phases: list[LoweredPhase] = []
     for phase in phases:
-        updated_transfers: list[LoweredTransfer] = []
-        for transfer in phase.transfers:
-            new_hops: list[LoweredHop] = []
-            flow_caps: list[float] = []
-            for hop in transfer.hops:
+        updates: list[LoweredTransfer] = []
+        for index, transfer in enumerate(phase.transfers):
+            hops = transfer.hops
+            replacement: list[LoweredHop] = []
+            cap: float | None = None
+            for pos, hop in enumerate(hops):
                 key = hop.link_name, hop.source, hop.destination
                 bound = bound_hops.get(key)
                 if bound is None:
                     bound = _bind_hop_service(hop, *rates[hop.link_name])
                     bound_hops[key] = bound
-                new_hops.append(bound)
-                if bound.flow_cap_bytes_per_ms is not None:
-                    flow_caps.append(bound.flow_cap_bytes_per_ms)
-            updated_transfers.append(replace(
-                transfer,
-                hops=tuple(new_hops),
-                flow_cap_bytes_per_ms=min(flow_caps) if flow_caps else transfer.flow_cap_bytes_per_ms,
-            ))
-        updated_phases.append(replace(phase, transfers=tuple(updated_transfers)))
+                if bound is not hop:
+                    if not replacement:
+                        replacement = list(hops)
+                    replacement[pos] = bound
+                flow = bound.flow_cap_bytes_per_ms
+                if flow is not None and (cap is None or flow < cap):
+                    cap = flow
+            if cap is None:
+                cap = transfer.flow_cap_bytes_per_ms
+            if replacement or cap != transfer.flow_cap_bytes_per_ms:
+                if not updates:
+                    updates = list(phase.transfers)
+                updates[index] = replace(transfer, hops=tuple(replacement) if replacement else hops,
+                                         flow_cap_bytes_per_ms=cap)
+        updated_phases.append(replace(phase, transfers=tuple(updates)) if updates else phase)
     return tuple(updated_phases)
 
 
@@ -2514,7 +2585,7 @@ def _validate_allreduce_conservation(
 
 
 def lower_collective(
-    call: str | OpSpec | Mapping[str, JsonValue],
+    call: str | _CollectiveOp | Mapping[str, JsonValue],
     actual_group: Sequence[int],
     topology: _CollectiveTopology,
     api_bytes_per_rank: int | float,
@@ -2598,30 +2669,43 @@ def lower_collective(
     self_copies: dict[int, float] = {rank: 0.0 for rank in group}
     per_rank_payload: dict[int, float] = {rank: 0.0 for rank in group}
 
-    if collective == "alltoallv":
-        assert matrix is not None
+    if collective == "alltoallv" or (
+        collective not in {"allreduce", "reduce_scatter", "allgather"}
+        and count > 1
+        and not (api_bytes == 0.0 and (norm_shards is None or math.fsum(norm_shards) == 0.0))
+    ):
+        if collective == "alltoallv":
+            assert matrix is not None
+            rows: Sequence[Sequence[int | float]] = matrix
+            phase_name = "alltoallv"
+        else:
+            shards = norm_shards if norm_shards is not None else (
+                _integer_shards(api_bytes, count, quantum=element_bytes)
+                if typed_block is not None else (api_bytes / count,) * count
+            )
+            rows = (shards,) * count
+            phase_name = "alltoall"
         transfers: list[LoweredTransfer] = []
         concurrent = band.algorithm in _CONCURRENT_MESH_ALGORITHMS
         for s_idx, src in enumerate(group):
-            self_copies[src] = float(matrix[s_idx][s_idx])
+            self_copies[src] = float(rows[s_idx][s_idx])
             for step in range(count - 1):
                 d_idx = (s_idx + step + 1) % count
-                amount = matrix[s_idx][d_idx]
-                if amount == 0:
+                amt = rows[s_idx][d_idx]
+                if amt <= 0:
                     continue
                 dst = group[d_idx]
-                per_rank_payload[src] += float(amount)
-                r_idx = 0 if concurrent else step
+                per_rank_payload[src] += float(amt)
                 transfers.append(_build_transfer(
-                    "alltoallv", r_idx, src, dst, amount, band, topology, rail_id=rail_id,
+                    phase_name, 0 if concurrent else step, src, dst, amt, band, topology, rail_id=rail_id,
                 ))
         rounds = 1 if concurrent else max(count - 1, 1)
-        phases: tuple[LoweredPhase, ...] = (LoweredPhase("alltoallv", rounds, tuple(transfers), phase_startup),) if transfers else ()
+        phases: tuple[LoweredPhase, ...] = (LoweredPhase(phase_name, rounds, tuple(transfers), phase_startup),) if transfers else ()
     elif (api_bytes == 0.0 and (norm_shards is None or math.fsum(norm_shards) == 0.0)) or count <= 1:
         if count == 1 and collective == "alltoall":
             self_copies[group[0]] = api_bytes
         phases = ()
-    elif collective in {"allreduce", "reduce_scatter", "allgather"}:
+    else:
         phases = _lower_ring_or_alg(
             collective, group, api_bytes, band, topology, phase_startup, per_rank_payload,
             element_bytes=element_bytes, rail_id=rail_id, explicit_shards=norm_shards,
@@ -2631,29 +2715,6 @@ def lower_collective(
                 group, api_bytes, band, per_rank_payload, element_bytes,
                 explicit_shards=norm_shards,
             )
-    else:
-        # Balanced or exact-shard AllToAll: split per-rank buffer across peers (self kept local).
-        shards = norm_shards
-        if shards is None:
-            shards = (_integer_shards(api_bytes, count, quantum=element_bytes) if typed_block is not None
-                      else (api_bytes / count,) * count)
-        transfers = []
-        concurrent = band.algorithm in _CONCURRENT_MESH_ALGORITHMS
-        for s_idx, src in enumerate(group):
-            self_copies[src] = shards[s_idx]
-            for step in range(count - 1):
-                d_idx = (s_idx + step + 1) % count
-                amt = shards[d_idx]
-                if amt <= 0.0:
-                    continue
-                dst = group[d_idx]
-                per_rank_payload[src] += amt
-                r_idx = 0 if concurrent else step
-                transfers.append(_build_transfer(
-                    "alltoall", r_idx, src, dst, amt, band, topology, rail_id=rail_id,
-                ))
-        rounds = 1 if concurrent else (count - 1)
-        phases = (LoweredPhase("alltoall", rounds, tuple(transfers), phase_startup),) if transfers else ()
 
     phases = _apply_matched_service_rates(collective, group, band, phases, topology)
     (
@@ -3106,38 +3167,47 @@ def _credit_runs(wire_bytes: float, slice_cap: float | None) -> tuple[tuple[floa
     return (first, 1), (first, count - 2), (tail, 1)
 
 
+def _credit_pool_for(
+    credit_pools: Mapping[tuple[int, int] | int, str], transfer: LoweredTransfer, calibrated: bool,
+) -> str | None:
+    pool_key: tuple[int, int] | int = (transfer.source, transfer.destination) if calibrated else transfer.destination
+    return credit_pools.get(pool_key)
+
+
+@dataclass(frozen=True, slots=True)
+class _SubmitTransferCtx:
+    engine: Engine
+    band: CollectiveBandSpec
+    credit_cap: float
+    credit_pools: Mapping[tuple[int, int] | int, str]
+    hop_startup_ms: float
+    uses_calibrated_startup: bool
+    ub_tx_res: Mapping[int, str]
+    ub_rx_res: Mapping[int, str]
+    flow_tx_res: Mapping[int, str]
+    flow_rx_res: Mapping[int, str]
+    owner: str
+
+
 def _submit_transfer_chunks(
-    engine: Engine,
-    prefix: str,
-    transfer: LoweredTransfer,
-    gate: Event,
-    *,
-    band: CollectiveBandSpec,
-    credit_cap: float,
-    pool_name: str | None,
-    hop_startup_ms: float,
-    uses_calibrated_startup: bool,
-    ub_tx_res: Mapping[int, str],
-    ub_rx_res: Mapping[int, str],
-    flow_tx_res: Mapping[int, str],
-    flow_rx_res: Mapping[int, str],
-    owner: str,
+    ctx: _SubmitTransferCtx, prefix: str, transfer: LoweredTransfer, gate: Event,
 ) -> tuple[list[Event], list[Event]]:
+    pool_name = _credit_pool_for(ctx.credit_pools, transfer, ctx.uses_calibrated_startup)
     pipelined_credit = bool(
-        uses_calibrated_startup
-        and credit_cap > 0.0
-        and credit_cap >= float(DOUBLE_BUFFER_CREDIT_FRAMES * band.wire_bytes_per_frame)
+        ctx.uses_calibrated_startup
+        and ctx.credit_cap > 0.0
+        and ctx.credit_cap >= float(DOUBLE_BUFFER_CREDIT_FRAMES * ctx.band.wire_bytes_per_frame)
     )
     slice_cap = None
-    if 0.0 < credit_cap < transfer.wire_bytes:
-        slice_cap = credit_cap / DOUBLE_BUFFER_CREDIT_FRAMES if pipelined_credit else credit_cap
+    if 0.0 < ctx.credit_cap < transfer.wire_bytes:
+        slice_cap = ctx.credit_cap / DOUBLE_BUFFER_CREDIT_FRAMES if pipelined_credit else ctx.credit_cap
     chunks = _credit_runs(transfer.wire_bytes, slice_cap)
     has_per_hop_caps = any(h.flow_cap_bytes_per_ms is not None for h in transfer.hops)
-    hop0_svcs = []
-    done = []
+    hop0_svcs: list[Event] = []
+    done: list[Event] = []
     for c_idx, (chunk_wire, repeat_count) in enumerate(chunks):
         alloc = (
-            Allocation(f"{prefix}:c{c_idx}:cr", pool_name, min(chunk_wire, credit_cap), (0,))
+            Allocation(f"{prefix}:c{c_idx}:cr", pool_name, min(chunk_wire, ctx.credit_cap), (0,))
             if pool_name is not None and chunk_wire > 0.0
             else None
         )
@@ -3146,8 +3216,8 @@ def _submit_transfer_chunks(
         wire_work = chunk_wire * repeat_count
         for h_idx, hop in enumerate(transfer.hops):
             demand = {res: wire_work for res in hop.resources}
-            tx_inj = ub_tx_res.get(hop.source)
-            rx_inj = ub_rx_res.get(hop.destination)
+            tx_inj = ctx.ub_tx_res.get(hop.source)
+            rx_inj = ctx.ub_rx_res.get(hop.destination)
             if tx_inj is not None:
                 demand[tx_inj] = wire_work
             if rx_inj is not None:
@@ -3155,36 +3225,36 @@ def _submit_transfer_chunks(
             hop_cap = _effective_hop_flow_cap(transfer, hop, has_per_hop_caps)
             if hop_cap is not None:
                 sdma_ms = wire_work / hop_cap
-                sdma_tx = flow_tx_res.get(hop.source)
-                sdma_rx = flow_rx_res.get(hop.destination)
+                sdma_tx = ctx.flow_tx_res.get(hop.source)
+                sdma_rx = ctx.flow_rx_res.get(hop.destination)
                 if sdma_tx is not None:
                     demand[sdma_tx] = sdma_ms
                 if sdma_rx is not None:
                     demand[sdma_rx] = sdma_ms
-            svc = engine.submit(
+            svc = ctx.engine.submit(
                 f"{prefix}:c{c_idx}:h{h_idx}:svc",
                 demand,
                 after=(hop_cursor,),
                 acquire=(alloc,) if (h_idx == 0 and alloc is not None) else (),
-                owner=owner,
+                owner=ctx.owner,
                 coupled=len(demand) > 1,
             )
             if h_idx == 0:
                 first_hop_svc = svc
             is_last = h_idx == len(transfer.hops) - 1
-            if uses_calibrated_startup:
+            if ctx.uses_calibrated_startup:
                 hop_lat_ms = hop.switch_propagation_ms
-            elif band.startup_us > 0.0:
+            elif ctx.band.startup_us > 0.0:
                 charge_startup = not pipelined_credit or c_idx == 0
-                hop_lat_ms = (hop_startup_ms if charge_startup else 0.0) + hop.switch_propagation_ms
+                hop_lat_ms = (ctx.hop_startup_ms if charge_startup else 0.0) + hop.switch_propagation_ms
             else:
                 hop_lat_ms = hop.propagation_ms
-            hop_cursor = engine.submit(
+            hop_cursor = ctx.engine.submit(
                 f"{prefix}:c{c_idx}:h{h_idx}:arr",
                 after=(svc,),
                 latency=hop_lat_ms * math.ceil(repeat_count / (2 if pipelined_credit else 1)),
                 free=(alloc,) if (is_last and alloc is not None) else (),
-                owner=owner,
+                owner=ctx.owner,
             )
         hop0_svcs.append(first_hop_svc)
         done.append(hop_cursor)
@@ -3203,6 +3273,13 @@ def _prepare_collective_resources(
     new_resources: list[Resource] = []
     added_resources: set[str] = set()
     ns = lowered.namespace
+
+    def _ensure_res(rname: str, rate: float, unit: str) -> str:
+        if rname not in engine.resources and rname not in added_resources:
+            added_resources.add(rname)
+            new_resources.append(Resource(rname, rate, unit))
+        return rname
+
     for phase in lowered.phases:
         for transfer in phase.transfers:
             if credit_cap > 0.0:
@@ -3221,59 +3298,30 @@ def _prepare_collective_resources(
                 if _effective_hop_flow_cap(transfer, hop, has_per_hop_caps) is None:
                     continue
                 if hop.source not in flow_tx_res:
-                    tx_name = sdma_flow_resource_name(hop.source, "tx", namespace=ns)
-                    flow_tx_res[hop.source] = tx_name
-                    if tx_name not in engine.resources and tx_name not in added_resources:
-                        added_resources.add(tx_name)
-                        new_resources.append(Resource(tx_name, 1.0, "ms"))
+                    flow_tx_res[hop.source] = _ensure_res(sdma_flow_resource_name(hop.source, "tx", namespace=ns), 1.0, "ms")
                 if hop.destination not in flow_rx_res:
-                    rx_name = sdma_flow_resource_name(hop.destination, "rx", namespace=ns)
-                    flow_rx_res[hop.destination] = rx_name
-                    if rx_name not in engine.resources and rx_name not in added_resources:
-                        added_resources.add(rx_name)
-                        new_resources.append(Resource(rx_name, 1.0, "ms"))
+                    flow_rx_res[hop.destination] = _ensure_res(sdma_flow_resource_name(hop.destination, "rx", namespace=ns), 1.0, "ms")
     ub_tx_res: dict[int, str] = {}
     ub_rx_res: dict[int, str] = {}
     if lowered.die_injection_ceiling_bytes_per_ms is not None:
         ceil = float(lowered.die_injection_ceiling_bytes_per_ms)
-        inj_ranks = set(lowered.group)
-        for phase in lowered.phases:
-            for transfer in phase.transfers:
-                for hop in transfer.hops:
-                    inj_ranks.add(int(hop.source))
-                    inj_ranks.add(int(hop.destination))
+        inj_ranks = set(lowered.group) | {
+            int(rk) for phase in lowered.phases for transfer in phase.transfers
+            for hop in transfer.hops for rk in (hop.source, hop.destination)
+        }
         for rank in sorted(inj_ranks):
-            tx_name = die_injection_resource_name(rank, "tx", namespace=ns)
-            rx_name = die_injection_resource_name(rank, "rx", namespace=ns)
-            ub_tx_res[rank] = tx_name
-            ub_rx_res[rank] = rx_name
-            if tx_name not in engine.resources and tx_name not in added_resources:
-                added_resources.add(tx_name)
-                new_resources.append(Resource(tx_name, ceil, "bytes"))
-            if rx_name not in engine.resources and rx_name not in added_resources:
-                added_resources.add(rx_name)
-                new_resources.append(Resource(rx_name, ceil, "bytes"))
+            ub_tx_res[rank] = _ensure_res(die_injection_resource_name(rank, "tx", namespace=ns), ceil, "bytes")
+            ub_rx_res[rank] = _ensure_res(die_injection_resource_name(rank, "rx", namespace=ns), ceil, "bytes")
     if new_resources or new_pools:
         engine.extend(tuple(new_resources), pools=new_pools)
     return credit_pools, ub_tx_res, ub_rx_res, flow_tx_res, flow_rx_res
 
 
 def _submit_ring_phases(
-    engine: Engine,
-    name: str,
-    lowered: LoweredCollective,
-    rendezvous: Event,
-    *,
-    credit_cap: float,
-    credit_pools: Mapping[tuple[int, int] | int, str],
-    hop_startup_ms: float,
-    ub_tx_res: Mapping[int, str],
-    ub_rx_res: Mapping[int, str],
-    flow_tx_res: Mapping[int, str],
-    flow_rx_res: Mapping[int, str],
-    owner: str,
+    ctx: _SubmitTransferCtx, name: str, lowered: LoweredCollective, rendezvous: Event,
 ) -> dict[int, Event]:
     """Schedule ring/double-ring rounds with rank-local send/predecessor causality."""
+    engine, owner = ctx.engine, ctx.owner
     is_double_ring = str(lowered.band.algorithm).strip().lower() == "double_ring"
     last_send: dict[tuple[int, int], Event] = {}
     last_recv: dict[tuple[int, int], Event] = {}
@@ -3282,20 +3330,12 @@ def _submit_ring_phases(
         if phase.startup_us > 0.0:
             startup_ms = phase.startup_us / MS_PER_S
             phase_default = engine.submit(
-                f"{name}:p{p_idx}:{phase.name}:start",
-                after=(phase_default,),
-                latency=startup_ms,
-                owner=owner,
+                f"{name}:p{p_idx}:{phase.name}:start", after=(phase_default,), latency=startup_ms, owner=owner,
             )
             for key in sorted(set(last_send) | set(last_recv)):
-                deps = _unique(
-                    ev for ev in (last_send.get(key), last_recv.get(key)) if ev is not None
-                ) or (rendezvous,)
+                deps = _unique(ev for ev in (last_send.get(key), last_recv.get(key)) if ev is not None) or (rendezvous,)
                 p_start = engine.submit(
-                    f"{name}:p{p_idx}:r{key[0]}:l{key[1]}:start",
-                    after=deps,
-                    latency=startup_ms,
-                    owner=owner,
+                    f"{name}:p{p_idx}:r{key[0]}:l{key[1]}:start", after=deps, latency=startup_ms, owner=owner,
                 )
                 last_send[key] = p_start
                 last_recv[key] = p_start
@@ -3314,60 +3354,29 @@ def _submit_ring_phases(
                 r_dep = prev_recv.get(s_key, phase_default)
                 t_gate = (
                     s_dep if s_dep is r_dep
-                    else engine.submit(
-                        f"{name}:p{p_idx}:r{round_index}:t{t_idx}:gate",
-                        after=(s_dep, r_dep),
-                        owner=owner,
-                    )
+                    else engine.submit(f"{name}:p{p_idx}:r{round_index}:t{t_idx}:gate", after=(s_dep, r_dep), owner=owner)
                 )
-                pool_key = (
-                    (transfer.source, transfer.destination)
-                    if lowered.uses_calibrated_startup else transfer.destination
-                )
-                hop0_svcs, arrivals = _submit_transfer_chunks(
-                    engine, f"{name}:p{p_idx}:r{round_index}:t{t_idx}", transfer, t_gate,
-                    band=lowered.band, credit_cap=credit_cap,
-                    pool_name=credit_pools.get(pool_key),
-                    hop_startup_ms=hop_startup_ms,
-                    uses_calibrated_startup=lowered.uses_calibrated_startup,
-                    ub_tx_res=ub_tx_res, ub_rx_res=ub_rx_res,
-                    flow_tx_res=flow_tx_res, flow_rx_res=flow_rx_res, owner=owner,
-                )
+                hop0_svcs, arrivals = _submit_transfer_chunks(ctx, f"{name}:p{p_idx}:r{round_index}:t{t_idx}", transfer, t_gate)
                 next_send.setdefault(s_key, []).extend(hop0_svcs)
                 next_recv.setdefault(d_key, []).extend(arrivals)
-            for key, evs in next_send.items():
-                prior = (prev_send[key],) if key in prev_send else ()
-                send_deps = _unique(chain(prior, evs))
-                last_send[key] = (
-                    send_deps[0] if len(send_deps) == 1
-                    else engine.submit(
-                        f"{name}:p{p_idx}:r{round_index}:s{key[0]}_l{key[1]}",
-                        after=send_deps,
-                        owner=owner,
+            for tag, next_map, prev_map, target_map in (
+                ("s", next_send, prev_send, last_send),
+                ("d", next_recv, prev_recv, last_recv),
+            ):
+                for key, evs in next_map.items():
+                    prior = (prev_map[key],) if key in prev_map else ()
+                    deps = _unique(chain(prior, evs))
+                    target_map[key] = (
+                        deps[0] if len(deps) == 1
+                        else engine.submit(f"{name}:p{p_idx}:r{round_index}:{tag}{key[0]}_l{key[1]}", after=deps, owner=owner)
                     )
-                )
-            for key, evs in next_recv.items():
-                prior = (prev_recv[key],) if key in prev_recv else ()
-                recv_deps = _unique(chain(prior, evs))
-                last_recv[key] = (
-                    recv_deps[0] if len(recv_deps) == 1
-                    else engine.submit(
-                        f"{name}:p{p_idx}:r{round_index}:d{key[0]}_l{key[1]}",
-                        after=recv_deps,
-                        owner=owner,
-                    )
-                )
     rank_done: dict[int, Event] = {}
     for rank in lowered.group:
         deps = _unique(
             ev for mapping in (last_send, last_recv)
-            for (r, _lane), ev in mapping.items()
-            if r == rank
+            for (r, _lane), ev in mapping.items() if r == rank
         ) or (phase_default,)
-        rank_done[rank] = (
-            deps[0] if len(deps) == 1
-            else engine.submit(f"{name}:r{rank}:complete", after=deps, owner=owner)
-        )
+        rank_done[rank] = deps[0] if len(deps) == 1 else engine.submit(f"{name}:r{rank}:complete", after=deps, owner=owner)
     return rank_done
 
 
@@ -3403,6 +3412,10 @@ def submit_lowered_collective(
     credit_pools, ub_tx_res, ub_rx_res, flow_tx_res, flow_rx_res = _prepare_collective_resources(
         engine, name, lowered, credit_cap
     )
+    ctx = _SubmitTransferCtx(
+        engine, lowered.band, credit_cap, credit_pools, hop_startup_ms, lowered.uses_calibrated_startup,
+        ub_tx_res, ub_rx_res, flow_tx_res, flow_rx_res, owner,
+    )
 
     if all(phase.pipelined_slices for phase in lowered.phases):
         slice_ids = sorted({t.slice_index for phase in lowered.phases for t in phase.transfers})
@@ -3417,70 +3430,34 @@ def submit_lowered_collective(
             first_cursor = slice_cursor[active_slices[0]]
             phase_start = (
                 engine.submit(
-                    f"{name}:p{p_idx}:{phase.name}:start",
-                    after=(first_cursor,),
-                    latency=phase.startup_us / MS_PER_S,
-                    owner=owner,
+                    f"{name}:p{p_idx}:{phase.name}:start", after=(first_cursor,), latency=phase.startup_us / MS_PER_S, owner=owner,
                 )
                 if phase.startup_us > 0.0
                 else None
             )
             for s_idx in active_slices:
-                s_transfers = by_slice[s_idx]
                 upstream = slice_cursor[s_idx]
                 if phase_start is None:
                     s_gate = upstream
                 elif upstream is first_cursor:
                     s_gate = phase_start
                 else:
-                    s_gate = engine.submit(
-                        f"{name}:p{p_idx}:{phase.name}:s{s_idx}:gate",
-                        after=(upstream, phase_start),
-                        owner=owner,
-                    )
-                s_done = []
-                for t_idx, transfer in enumerate(s_transfers):
-                    pool_key = (
-                        (transfer.source, transfer.destination)
-                        if lowered.uses_calibrated_startup else transfer.destination
-                    )
-                    _, arrivals = _submit_transfer_chunks(
-                        engine, f"{name}:p{p_idx}:s{s_idx}:t{t_idx}", transfer, s_gate,
-                        band=lowered.band, credit_cap=credit_cap,
-                        pool_name=credit_pools.get(pool_key),
-                        hop_startup_ms=hop_startup_ms,
-                        uses_calibrated_startup=lowered.uses_calibrated_startup,
-                        ub_tx_res=ub_tx_res, ub_rx_res=ub_rx_res,
-                        flow_tx_res=flow_tx_res, flow_rx_res=flow_rx_res, owner=owner,
-                    )
+                    s_gate = engine.submit(f"{name}:p{p_idx}:{phase.name}:s{s_idx}:gate", after=(upstream, phase_start), owner=owner)
+                s_done: list[Event] = []
+                for t_idx, transfer in enumerate(by_slice[s_idx]):
+                    _, arrivals = _submit_transfer_chunks(ctx, f"{name}:p{p_idx}:s{s_idx}:t{t_idx}", transfer, s_gate)
                     s_done.extend(arrivals)
-                slice_cursor[s_idx] = engine.submit(
-                    f"{name}:p{p_idx}:s{s_idx}:done",
-                    after=tuple(s_done),
-                    owner=owner,
-                )
+                slice_cursor[s_idx] = engine.submit(f"{name}:p{p_idx}:s{s_idx}:done", after=tuple(s_done), owner=owner)
         complete = engine.submit(f"{name}:complete", after=tuple(slice_cursor.values()), owner=owner)
         return {rank: complete for rank in lowered.group}
 
     if str(lowered.band.algorithm).strip().lower() in {"ring", "double_ring", "pairwise"}:
-        return _submit_ring_phases(
-            engine, name, lowered, rendezvous,
-            credit_cap=credit_cap, credit_pools=credit_pools,
-            hop_startup_ms=hop_startup_ms,
-            ub_tx_res=ub_tx_res, ub_rx_res=ub_rx_res,
-            flow_tx_res=flow_tx_res, flow_rx_res=flow_rx_res,
-            owner=owner,
-        )
+        return _submit_ring_phases(ctx, name, lowered, rendezvous)
 
     cursor = rendezvous
     for p_idx, phase in enumerate(lowered.phases):
         phase_gate = (
-            engine.submit(
-                f"{name}:p{p_idx}:{phase.name}:start",
-                after=(cursor,),
-                latency=phase.startup_us / MS_PER_S,
-                owner=owner,
-            )
+            engine.submit(f"{name}:p{p_idx}:{phase.name}:start", after=(cursor,), latency=phase.startup_us / MS_PER_S, owner=owner)
             if phase.startup_us > 0.0
             else cursor
         )
@@ -3489,27 +3466,11 @@ def submit_lowered_collective(
             by_round.setdefault(transfer.round_index, []).append(transfer)
         round_gate = phase_gate
         for round_index in sorted(by_round):
-            round_done = []
+            round_done: list[Event] = []
             for t_idx, transfer in enumerate(by_round[round_index]):
-                pool_key = (
-                    (transfer.source, transfer.destination)
-                    if lowered.uses_calibrated_startup else transfer.destination
-                )
-                _, arrivals = _submit_transfer_chunks(
-                    engine, f"{name}:p{p_idx}:r{round_index}:t{t_idx}", transfer, round_gate,
-                    band=lowered.band, credit_cap=credit_cap,
-                    pool_name=credit_pools.get(pool_key),
-                    hop_startup_ms=hop_startup_ms,
-                    uses_calibrated_startup=lowered.uses_calibrated_startup,
-                    ub_tx_res=ub_tx_res, ub_rx_res=ub_rx_res,
-                    flow_tx_res=flow_tx_res, flow_rx_res=flow_rx_res, owner=owner,
-                )
+                _, arrivals = _submit_transfer_chunks(ctx, f"{name}:p{p_idx}:r{round_index}:t{t_idx}", transfer, round_gate)
                 round_done.extend(arrivals)
-            round_gate = engine.submit(
-                f"{name}:p{p_idx}:r{round_index}:done",
-                after=tuple(round_done),
-                owner=owner,
-            )
+            round_gate = engine.submit(f"{name}:p{p_idx}:r{round_index}:done", after=tuple(round_done), owner=owner)
         cursor = round_gate
 
     complete = engine.submit(f"{name}:complete", after=(cursor,), owner=owner)

@@ -26,8 +26,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -53,6 +53,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+(?:[./+:-][A-Za-z0-9_]+)*|[\u3400-\u9fff]+
 _SEP_SPLIT_RE = re.compile(r"[./+:_-]+")
 _SUBWORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+[A-Za-z0-9]*")
 _CJK_SPAN_RE = re.compile(r"^[\u3400-\u9fff]+$")
+_IDENTIFIER_TAIL_RE = re.compile(r"[A-Za-z0-9_]|[./+:-][A-Za-z0-9_]")
 _ACLGRAPH_QUERY_TRIGGER = re.compile(r"(?<![A-Za-z0-9_])acl\s*图|图模式|静态图|图捕获|整图|分段图", re.IGNORECASE)
 _ACLGRAPH_QUERY_ALIASES = {
     "图捕获": ("capture",),
@@ -177,6 +178,32 @@ _MINIMAL_STOPWORDS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class _AliasWindow:
+    before: int
+    after: int
+    literals: frozenset[str]
+
+
+def _mixed_alias_windows(aliases: Mapping[str, tuple[str, ...]]) -> Mapping[str, tuple[_AliasWindow, ...]]:
+    """Index contiguous mixed-script literals by their first complete ASCII token."""
+    grouped: dict[str, dict[tuple[int, int], set[str]]] = {}
+    for literal in aliases.keys() | {target for values in aliases.values() for target in values}:
+        if literal.isascii() or not re.search(r"[\u3400-\u9fff]", literal):
+            continue
+        anchor = next((m for m in _TOKEN_RE.finditer(literal) if m[0].isascii()), None)
+        if anchor:
+            extent = (anchor.start(), len(literal) - anchor.end())
+            grouped.setdefault(anchor[0], {}).setdefault(extent, set()).add(literal)
+    return MappingProxyType({
+        key: tuple(
+            _AliasWindow(left, right, frozenset(extents[left, right]))
+            for left, right in sorted(extents, key=lambda span: (sum(span), span), reverse=True)
+        )
+        for key, extents in grouped.items()
+    })
+
+
+@dataclass(frozen=True, slots=True)
 class VocabBundle:
     """Immutable deterministic vocabulary bundle for tokenization and CJK-EN bridging."""
 
@@ -186,6 +213,7 @@ class VocabBundle:
     aliases: Mapping[str, tuple[str, ...]]
     stopwords: frozenset[str]
     cjk_phrase_keys: tuple[str, ...] = ()
+    mixed_aliases: Mapping[str, tuple[_AliasWindow, ...]] = field(default_factory=lambda: MappingProxyType({}))
 
 
 def build_vocab_bundle(
@@ -248,9 +276,12 @@ def build_vocab_bundle(
         )
     )
 
+    mixed_aliases = _mixed_alias_windows(norm_aliases)
     digest_payload = json.dumps(
         {
             "version": version,
+            # Serialized postings built before whole mixed literals are incomplete.
+            **({"mixed_alias_version": 1} if mixed_aliases else {}),
             "compounds": {k: list(v) for k, v in norm_compounds.items()},
             "aliases": {k: list(v) for k, v in norm_aliases.items()},
             "stopwords": sorted(norm_stopwords),
@@ -268,6 +299,7 @@ def build_vocab_bundle(
         aliases=MappingProxyType(norm_aliases),
         stopwords=norm_stopwords,
         cjk_phrase_keys=cjk_phrases,
+        mixed_aliases=mixed_aliases,
     )
 
 
@@ -425,6 +457,29 @@ def _expand_raw_token(raw_tok: str, vocab: VocabBundle) -> dict[str, float]:
     return {term: weight for term, weight in terms.items() if _is_usable_term(term, vocab.stopwords)}
 
 
+def _token_groups(text: str, vocab: VocabBundle) -> Iterator[dict[str, float]]:
+    """Augment the anchor once, retaining the original component frequencies."""
+    previous_end = 0
+    for match in _TOKEN_RE.finditer(text):
+        raw = match[0]
+        terms = _expand_raw_token(raw, vocab)
+        if vocab.mixed_aliases and raw.isascii():
+            for window in vocab.mixed_aliases.get(raw.lower(), ()):
+                start = match.start() - window.before
+                end = match.end() + window.after
+                if start < previous_end or end > len(text):
+                    continue
+                literal = text[start:end].lower()
+                if literal not in window.literals or literal in vocab.stopwords:
+                    continue
+                if literal[-1].isascii() and _IDENTIFIER_TAIL_RE.match(text, end):
+                    continue
+                terms[literal] = 1.0
+                previous_end = end
+                break
+        yield terms
+
+
 def tokenize_counts(
     text: str,
     vocab: VocabBundle | None = None,
@@ -440,8 +495,8 @@ def tokenize_counts(
         return {}
     active_vocab = _DEFAULT_VOCAB if vocab is None else vocab
     counts: dict[str, int] = {}
-    for match in _TOKEN_RE.finditer(text):
-        local_terms = set(_expand_raw_token(match.group(0), active_vocab))
+    for terms in _token_groups(text, active_vocab):
+        local_terms = set(terms)
         if expand_aliases:
             bridge_terms: set[str] = set()
             for term in local_terms:
@@ -463,8 +518,8 @@ def tokenize_query_weights(
         return {}
     active_vocab = _DEFAULT_VOCAB if vocab is None else vocab
     weights: dict[str, float] = {}
-    for match in _TOKEN_RE.finditer(text):
-        for term, weight in _expand_raw_token(match.group(0), active_vocab).items():
+    for group in _token_groups(text, active_vocab):
+        for term, weight in group.items():
             direct = weight * 0.35 if _CJK_SPAN_RE.fullmatch(term) and term in active_vocab.aliases else weight
             weights[term] = max(weights.get(term, 0.0), direct)
             for target in active_vocab.aliases.get(term, ()):

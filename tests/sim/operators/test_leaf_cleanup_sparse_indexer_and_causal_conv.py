@@ -26,7 +26,7 @@ from mindie_agent.sim.ir.bindings import (
     parse_dtype_code,
 )
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     CacheCommitKernelSpec,
     CandidateMergeParams,
@@ -78,7 +78,7 @@ def _op(
     abi = ResolvedAbiCapability(impl, symbol, True, EMPTY_SLOT, launch, "caller", EMPTY_SLOT)
     return PhysicalKernelOp(
         (0, 0, 0, family), (family,), family, abi, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
-        input_ports=inputs, output_ports=outputs, declared_work=ResourceWorkTerms(), logical_attrs=attrs,
+        input_ports=inputs, output_ports=outputs, logical_attrs=attrs,
     )
 
 
@@ -214,7 +214,7 @@ def test_sparse_indexer_sharded_pack_and_cache_writers_emit_physical_stages() ->
     ):
         bf16_op = _op(
             "sparse_indexer", impl, impl,
-            VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048,
+            VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048,
                                  input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.INT32),
             launch="triton",
             inputs=(_port("indices", (4, 2048), "int32"), _port("candidate_scores", (4, 2048), "bf16")),
@@ -260,7 +260,7 @@ def test_sparse_indexer_sharded_pack_and_cache_writers_emit_physical_stages() ->
 
     bad_op = _op(
         "sparse_indexer", symbols.LightningIndexer, symbols.LightningIndexer,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=64),
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=64),
     )
     with pytest.raises(ValueError, match="sparse_indexer_unsupported_binding"):
         SPARSE_INDEXER_LEAF.kernel.build_program(bad_op, hw)
@@ -277,7 +277,7 @@ def test_causal_conv_vector_spec_lowers_to_physical_rolling_waves() -> None:
     fn_outputs = (_port("y", (tokens, channels), "bf16"),)
     vec_fn = _op(
         "causal_conv", symbols.CausalConv1dFn, symbols.CausalConv1dFn,
-        VectorNormKernelSpec(variant="elementwise_generic", rows=tokens, width=channels,
+        VectorNormKernelSpec(variant="pointwise_activation", rows=tokens, width=channels,
                              input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.BF16, is_sfu=True),
         inputs=fn_inputs, outputs=fn_outputs,
     )
@@ -323,7 +323,8 @@ def test_causal_conv_vector_spec_lowers_to_physical_rolling_waves() -> None:
     )
     upd_prog = CAUSAL_CONV_DESCRIPTOR.kernel.build_program(vec_upd, hw)
     upd_stages = {stage.stage_id for stage, _ in upd_prog.stage_runs()}
-    assert {"update_issue", "read_sequence_metadata", "weights_and_history", "input", "convolution",
+    assert "update_issue" not in upd_stages
+    assert {"read_sequence_metadata", "weights_and_history", "input", "convolution",
             "output", "state_writeback"} <= upd_stages
     assert upd_prog.total_work.total_aiv_ops > 0
     assert upd_prog.total_work.hbm_write_bytes > 0
@@ -350,10 +351,6 @@ def test_causal_conv_vector_spec_lowers_to_physical_rolling_waves() -> None:
 
 def test_sparse_indexer_a5_pr_falls_back_to_certified_upper_capacity() -> None:
     hw = resolve_hardware_env(_A5_PR)
-    reduction = QuantIndexerV2Reduction(
-        head_reduction_tile=16, active_query_rows=1, weight_ops_per_head=17,
-        topk_comparisons=288.0, sentinel_fills=480,
-    )
     quant_op = _op(
         "sparse_indexer", "VllmAscendQuantLightningIndexerV2", "aclnnVllmAscendQuantLightningIndexerV2",
         SparseIndexerKernelSpec(
@@ -361,7 +358,7 @@ def test_sparse_indexer_a5_pr_falls_back_to_certified_upper_capacity() -> None:
             index_heads=64, index_dim=128, topk_items=512, fused_topk=True, causal=True, compress_ratio=4,
             request_spans=((1, 128),), query_dtype=DTypeCode.INT8, cache_dtype=DTypeCode.INT8,
             head_weight_dtype=DTypeCode.FP16, output_dtype=DTypeCode.INT32, return_values=True,
-            quant_v2_reduction=Slot.of(reduction),
+            quant_v2_vector_reduction=True,
         ),
         inputs=(
             _port("q", (1, 64, 128), "int8"), _port("k", (32, 128), "int8"),
@@ -371,8 +368,13 @@ def test_sparse_indexer_a5_pr_falls_back_to_certified_upper_capacity() -> None:
     )
     quant_prog = SPARSE_INDEXER_LEAF.kernel.build_program(quant_op, hw)
     assert all(stage.caps for stage in quant_prog.stages)
-    assert any(cap.pipe == "fixpipe" and cap.max_rate > 0 for cap in quant_prog.stages[1].caps)
-    assert quant_prog.stages[2].latency_ms > 0
+    # Arch35 emits a 16-bit score key in Vec1. The second FP16 Cube
+    # reduction belongs to the Arch22 template only.
+    score, store = quant_prog.stages
+    assert score.work.aic_flops == (("int8", 2 * 32 * 64 * 128),)
+    assert any(cap.pipe == "fixpipe" and cap.max_rate > 0 for cap in score.caps)
+    assert score.latency_ms > 0 and store.stage_id == "store_index_output"
+    assert sum(a.logical_bytes for a in store.hbm_accesses) == 512 * (4 + 4)
 
     merge = CandidateMergeParams(tile_rows=4, top_k=2048, peers=2, route="full_sort", sort_casts=False)
     merge_op = _op(
@@ -390,7 +392,7 @@ def test_sparse_indexer_a5_pr_falls_back_to_certified_upper_capacity() -> None:
 
     pack_op = _op(
         "sparse_indexer", "_pack_sorted_candidates", "_pack_sorted_candidates",
-        VectorNormKernelSpec(variant="elementwise_generic", rows=4, width=2048,
+        VectorNormKernelSpec(variant="pointwise_alu", rows=4, width=2048,
                              input_dtype=DTypeCode.BF16, output_dtype=DTypeCode.INT32),
         launch="triton",
         inputs=(_port("indices", (4, 2048), "int32"), _port("candidate_scores", (4, 2048), "bf16")),
@@ -406,7 +408,7 @@ def test_sparse_indexer_qsa_pack_does_not_double_count_bound_output_port() -> No
     hw = resolve_hardware_env(_A5)
     op = _op(
         "sparse_indexer", "_pack_indices_kernel", "_pack_qsa_group_indices_kernel",
-        VectorNormKernelSpec(variant="elementwise_generic", rows=2, width=515,
+        VectorNormKernelSpec(variant="pointwise_alu", rows=2, width=515,
                              input_dtype=DTypeCode.INT32, output_dtype=DTypeCode.INT32),
         launch="triton",
         inputs=(_port("output", (2, 512), "int32"),),

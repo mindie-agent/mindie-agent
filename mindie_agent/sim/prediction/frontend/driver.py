@@ -23,12 +23,14 @@ from typing import (
     TYPE_CHECKING,
     NotRequired,
     Protocol,
+    TypeAlias,
     TypeGuard,
     TypeVar,
     Unpack,
     runtime_checkable,
 )
 
+from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.hub_contracts import TypedAttentionGraphBuilder
 from mindie_agent.sim.ir.logical_graph import (
     CANONICAL_ATTENTION_KINDS,
@@ -36,17 +38,28 @@ from mindie_agent.sim.ir.logical_graph import (
     LogicalOpNode,
 )
 from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
-from mindie_agent.sim.prediction.feedforward import RoutingPolicy, dense, moe
-from mindie_agent.sim.prediction.frontend.attention_builders import ATTENTION_BUILDERS, build_mla
-from mindie_agent.sim.prediction.frontend.body_spec import RESIDUAL_BUILDERS
+from mindie_agent.sim.prediction import implementation_selection as impl_sel
+from mindie_agent.sim.prediction.feedforward import RoutingPolicy, dense_logical, moe_logical
+from mindie_agent.sim.prediction.frontend.attention_builders import (
+    ATTENTION_LOGICAL_BUILDERS,
+    LogicalAttentionResult,
+    build_mla_logical,
+)
+from mindie_agent.sim.prediction.frontend.body_spec import (
+    RESIDUAL_BUILDERS,
+    _LogicalResidualBase,
+)
+from mindie_agent.sim.prediction.frontend.iteration import (
+    LogicalIterationWork as LogicalIterationWork,
+)
+from mindie_agent.sim.prediction.frontend.iteration import (
+    LogicalModelProgram as LogicalModelProgram,
+)
 from mindie_agent.sim.prediction.frontend.iteration import (
     _DraftOptions,
-    _DraftRegions,
     _FrontendIteration,
 )
-from mindie_agent.sim.prediction.frontend.repeat import (
-    _FrontendRepeat,
-)
+from mindie_agent.sim.prediction.frontend.repeat import _FrontendRepeat
 from mindie_agent.sim.prediction.graph import GraphPolicy
 from mindie_agent.sim.prediction.operators.attention.leaf import AttentionPolicy
 from mindie_agent.sim.schema.common import ModelingError
@@ -54,16 +67,16 @@ from mindie_agent.sim.schema.common import ModelingError
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from mindie_agent.sim.catalog.attention_common import AttentionResult
-    from mindie_agent.sim.prediction.frontend.attention_builders import _MlaOptions
+    from mindie_agent.sim.prediction.frontend.attention_builders import (
+        _LogicalAttentionBuilder,
+        _MlaOptions,
+    )
     from mindie_agent.sim.prediction.frontend.body import (
-        _AttentionBuilder,
         _CacheIds,
         _FfnBuilder,
         _FfnCall,
         _GbsaCache,
         _LayerIds,
-        _ResidualBuilder,
         _Views,
     )
     from mindie_agent.sim.prediction.frontend.features import FeatureConfig
@@ -71,9 +84,14 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
+
+    _LogicalDraftResult: TypeAlias = tuple[
+        list[impl_sel.LogicalLoweringRegion],
+        str | Sequence[str],
+        tuple[int, str] | None,
+    ]
 
     class _MlaCall(_MlaOptions):
         prefix: str
@@ -96,18 +114,18 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class _ResidualMethods(Protocol):
-    def before(self) -> tuple[Sequence[OpSpec], str, str | tuple[str, str]]: ...
-    def after(self) -> tuple[Sequence[OpSpec], str]: ...
+    def before_logical(self) -> tuple[Sequence[LogicalOpNode], str, str | tuple[str, str]]: ...
+    def after_logical(self) -> tuple[Sequence[LogicalOpNode], str]: ...
 
 
 _RegistryItem = TypeVar("_RegistryItem")
 
 
-def _attention_registry(builders: Mapping[str, _RegistryItem]) -> TypeGuard[Mapping[str, _AttentionBuilder]]:
+def _attention_registry(builders: Mapping[str, _RegistryItem]) -> TypeGuard[Mapping[str, _LogicalAttentionBuilder]]:
     return all(callable(builder) for builder in builders.values())
 
 
-def _residual_registry(builders: Mapping[str, _RegistryItem]) -> TypeGuard[Mapping[str, _ResidualBuilder]]:
+def _residual_registry(builders: Mapping[str, _RegistryItem]) -> TypeGuard[Mapping[str, _LogicalResidualBase]]:
     return all(isinstance(builder, _ResidualMethods) for builder in builders.values())
 
 
@@ -118,7 +136,7 @@ class SourceAttentionGraphBuilder(TypedAttentionGraphBuilder):
     """Project the frontend's materialized attention calls into the logical graph."""
 
     @staticmethod
-    def _expand(graph: LogicalModelGraph, rank: int, node: LogicalOpNode, kind: str) -> tuple[LogicalOpNode, ...]:
+    def _expand(graph: LogicalModelGraph, rank: int, node: LogicalOpNode, kind: op_enums.KernelFamily) -> tuple[LogicalOpNode, ...]:
         if kind == "dcp" and graph.parallel.dcp <= 1:
             raise ModelingError(f"dcp_attention_requires_parallel_group:{rank}:{node.op_id}")
         prefix, separator, _ = node.op_id.rpartition("/")
@@ -171,13 +189,13 @@ class SourceAttentionGraphBuilder(TypedAttentionGraphBuilder):
         return self._expand(graph, rank, node, "mqsmla")
 
 
-def _build_mla_with_abi(**kwargs: Unpack[_MlaCall]) -> AttentionResult:
+def _build_mla_with_abi(**kwargs: Unpack[_MlaCall]) -> LogicalAttentionResult:
     from mindie_agent.sim.hub.abi_resolver import (
         is_shipping_abi_available,
         resolve_abi_registry,
     )
 
-    return build_mla(
+    return build_mla_logical(
         **kwargs, abi_registry=resolve_abi_registry(),
         shipping_available=is_shipping_abi_available,
     )
@@ -185,9 +203,10 @@ def _build_mla_with_abi(**kwargs: Unpack[_MlaCall]) -> AttentionResult:
 
 def _build_dense_ffn(
     *, caller: LocalExpertReduce | None = None, **options: Unpack[_FfnCall],
-) -> tuple[list[OpSpec], str]:
+) -> tuple[tuple[LogicalOpNode, ...], str]:
     # The common frontend signature carries an optional MoE caller.
-    return dense(**options)
+    del caller
+    return dense_logical(**options)
 
 
 def attention_policy_from_fields(fields: Mapping[str, JsonValue]) -> AttentionPolicy:
@@ -225,29 +244,56 @@ def attention_policy_from_fields(fields: Mapping[str, JsonValue]) -> AttentionPo
 
 
 class Frontend(_FrontendIteration, _FrontendRepeat):
-    if TYPE_CHECKING:
-        # Use the repeat implementation’s method signature for the iteration mixin.
-        _try_lower_homogeneous = _FrontendRepeat._try_lower_homogeneous
+    """Unified Stage-2 structural frontend exposing native SSA ``*_logical`` entrypoints.
 
-    def _lower_draft_regions(
+    Primary SSA surfaces for ``hub/spine.py``:
+    - ``lower_iteration_logical(...) -> LogicalIterationWork``
+    - ``program_logical(...) -> LogicalModelProgram``
+    - ``body_logical(...) -> tuple[tuple[LogicalOpNode, ...], str]``
+    - ``logits_logical(...)`` / ``final_mixer_logical(...)`` / ``select_hidden_logical(...)``
+    - ``assemble_attention_graph_logical(graph: LogicalModelGraph) -> LogicalModelGraph``
+    """
+
+    @staticmethod
+    def assemble_attention_graph_logical(graph: _SourceGraph) -> _SourceGraph:
+        """Expand frontend attention declarations directly on a pure SSA ``LogicalModelGraph``."""
+        return SourceAttentionGraphBuilder().assemble(graph)
+
+    def _lower_draft_regions_logical(
         self, model: ModelSpec, runtime: Software, views: Sequence[RequestView],
         ready: str | Sequence[str], **options: Unpack[_DraftOptions],
-    ) -> _DraftRegions:
-        from .speculation import lower_draft_regions
+    ) -> _LogicalDraftResult:
+        from .speculation import lower_draft_regions_logical
 
-        return lower_draft_regions(self, model, runtime, views, ready, **options)
+        draft_regions, prev, last = lower_draft_regions_logical(
+            self, model, runtime, views, ready, **options,
+        )
+        return (
+            [
+                impl_sel.LogicalLoweringRegion(
+                    r.nodes, r.runtime, r.source_dtype, r.local_tokens,
+                    r.selection_fields, r.replay_scope,
+                )
+                for r in draft_regions
+            ],
+            prev,
+            last,
+        )
 
     def __init__(
-        self, *, attention: Mapping[str, _AttentionBuilder] | None = None,
-        ffn: Mapping[str, _FfnBuilder] | None = None, residuals: Mapping[str, _ResidualBuilder] | None = None,
+        self, *, attention: Mapping[str, _LogicalAttentionBuilder] | None = None,
+        ffn: Mapping[str, _FfnBuilder] | None = None,
+        residuals: Mapping[str, _LogicalResidualBase] | None = None,
         graph: GraphPolicy | None = None, attention_policy: AttentionPolicy | None = None,
         routing: RoutingPolicy | None = None, features: FeatureConfig | None = None,
         resource_fusion: bool = True,
     ) -> None:
         self.features = features
         self.resource_fusion = bool(resource_fusion)
-        attention_builders: dict[str, _AttentionBuilder] = {**ATTENTION_BUILDERS, "mla": _build_mla_with_abi, **(attention or {})}
-        moe_builder: _FfnBuilder = moe
+        attention_builders: dict[str, _LogicalAttentionBuilder] = {
+            **ATTENTION_LOGICAL_BUILDERS, "mla": _build_mla_with_abi, **(attention or {}),
+        }
+        moe_builder: _FfnBuilder = moe_logical
         ffn_builders: dict[str, _FfnBuilder] = {"dense": _build_dense_ffn, "moe": moe_builder}
         residual_builders = RESIDUAL_BUILDERS
         if not _attention_registry(attention_builders) or not _residual_registry(residual_builders):
@@ -258,7 +304,7 @@ class Frontend(_FrontendIteration, _FrontendRepeat):
         self.graph = graph or GraphPolicy()
         self.attention_policy = attention_policy or AttentionPolicy()
         self.routing = routing or RoutingPolicy()
-        self._prev_work_ops = None
+        self._prev_work_nodes = None
         self._prev_arch_state = None
         self._prev_call_env = None
         self._prev_homo_env = None

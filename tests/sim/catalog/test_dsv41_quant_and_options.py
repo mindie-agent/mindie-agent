@@ -22,7 +22,7 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 from mindie_agent.sim.catalog.quant import parse_quant_recipe
 from mindie_agent.sim.compose import resolve_case_contracts
 from mindie_agent.sim.compose.inputs import validate_plane1_executable_model
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.public import sdk
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
@@ -100,13 +100,15 @@ def test_deepseek_v4_fp8_accepted_by_hf_reader_and_plane1_validator() -> None:
     assert qspec.expert_weight_format == "mxfp4"
 
     base_model = load_model(_DSV41_MODEL)
-    updated_meta = {**dict(base_model.metadata), "declared_quantization": raw_config["quantization_config"]}
     model = replace(
         base_model,
         quant=Slot.of(qspec),
         quantization=qspec.name,
         weight_dtype=qspec.weight_format,
-        metadata=tuple(sorted(updated_meta.items())),
+        lowering_hints=replace(
+            base_model.lowering_hints,
+            declared_quant_method="deepseek_v4_fp8",
+        ),
     )
     validate_plane1_executable_model(model, effective_quant_class="mxfp8_mxfp4")
 
@@ -114,8 +116,10 @@ def test_deepseek_v4_fp8_accepted_by_hf_reader_and_plane1_validator() -> None:
 @pytest.mark.parametrize("method", ["awq", "gptq", "unsupported_vendor_quant"])
 def test_plane1_still_rejects_awq_gptq_and_unknown_quant_methods(method: str) -> None:
     base_model = load_model(_DSV41_MODEL)
-    updated_meta = {**dict(base_model.metadata), "declared_quantization": {"quant_method": method}}
-    model = replace(base_model, metadata=tuple(sorted(updated_meta.items())))
+    model = replace(
+        base_model,
+        lowering_hints=replace(base_model.lowering_hints, declared_quant_method=method),
+    )
     with pytest.raises(ModelingError, match=f"model_quant_method_unsupported:{method}"):
         validate_plane1_executable_model(model, effective_quant_class="fp8")
 
@@ -155,9 +159,11 @@ def test_compose_case_enable_mlapo_forwarding_and_defaults(
     scenario, _, _ = resolve_case_contracts(case)
     requested = dict(scenario.stack_options.requested_mechanisms)
     effective = dict(scenario.stack_options.effective_mechanisms)
-    runtime_meta = dict(case.runtime.metadata)
 
-    assert "enable_mlapo" not in runtime_meta
+    assert not case.runtime.execution_overrides.enable_mlapo.present
+    assert case.runtime.spine_contract.value.requested_options.enable_mlapo == (
+        EMPTY_SLOT if enable_mlapo is None else Slot.of(enable_mlapo)
+    )
     if enable_mlapo is None:
         assert "enable_mlapo" not in requested
         assert effective["mlapo"] is default_mlapo
@@ -178,9 +184,10 @@ def test_compose_case_mix_placement_forwarding_and_defaults(mix_placement: bool 
     scenario, _, _ = resolve_case_contracts(case)
     requested = dict(scenario.stack_options.requested_mechanisms)
     effective = dict(scenario.stack_options.effective_mechanisms)
-    runtime_meta = dict(case.runtime.metadata)
 
-    assert "mix_placement" not in runtime_meta
+    assert case.runtime.spine_contract.value.requested_options.mix_placement == (
+        EMPTY_SLOT if mix_placement is None else Slot.of(mix_placement)
+    )
     if mix_placement is None:
         assert "mix_placement" not in requested
         assert case.runtime.multistream_overlap_shared_expert is True

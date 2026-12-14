@@ -27,7 +27,13 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from mindie_agent.sim.ir.bindings import domain_id_text
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.prediction.runtime.memory_physics import (
     DEFAULT_SECTOR_BYTES,
     AddressRun,
@@ -36,8 +42,10 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
+
+_WEIGHT_PORT_NAMES = frozenset({"weight", "weights", "w", "w_gate_up", "w_down"})
+_CACHE_PORT_NAMES = frozenset({"key_cache", "value_cache", "kv_cache", "cache"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,31 +62,53 @@ class ModelTrafficReceipt:
         return self.active_weight_bytes + self.kv_read_bytes + self.kv_write_bytes
 
 
-def seal_model_traffic(occurrences: Iterable[tuple[int, OpSpec, int]]) -> ModelTrafficReceipt:
+def _seal_model_traffic_logical(
+    occurrences: Iterable[tuple[int, LogicalOpNode | PhysicalKernelOp, int]],
+) -> ModelTrafficReceipt:
     weights: dict[tuple[int, int, str], float] = {}
     reads = writes = 0.0
-    ranks = set()
-    for rank, op, count in occurrences:
+    ranks: set[int] = set()
+    for rank, node, count in occurrences:
         ranks.add(rank)
-        operands = op.execution.operands
-        packed = op.quant.packed_weight_bytes
-        weight: float | None = packed.value if packed.present else None
-        if weight is None and operands.present and operands.value.weight_bytes.present:
-            weight = operands.value.weight_bytes.value
-        if weight is None and op.family == "embedding":
-            rows, width = op.local_shape
-            weight = rows * width * dtype_bytes(op.dtype)
-        if weight is not None:
-            key = rank, op.layer, domain_id_text(op.execution.token_work.parameter_id, op.op_id)
-            weights[key] = max(weights.get(key, 0), weight * count)
-        accesses = tuple(
-            access for access in op.execution.memory.memory_accesses
-            if access.residency.text_or() == "cache"
-        )
-        reads += sum(access.bytes * count for access in accesses if access.direction in {"read", "readwrite"})
-        write_bytes = sum(access.bytes for access in accesses if access.direction in {"write", "readwrite"})
-        writes += write_bytes * count
+        match node:
+            case LogicalOpNode():
+                operands = node.execution.operands
+                packed = node.quant.packed_weight_bytes
+                weight: float | None = packed.value if packed.present else None
+                if weight is None and operands.present and operands.value.weight_bytes.present:
+                    weight = operands.value.weight_bytes.value
+                if weight is None and node.semantic_kind == "embedding":
+                    rows, width = node_primary_shape(node)
+                    weight = rows * width * dtype_bytes(node_primary_dtype(node).value)
+                if weight is not None:
+                    key = rank, node.layer_idx, domain_id_text(node.execution.token_work.parameter_id, node.op_id)
+                    weights[key] = max(weights.get(key, 0.0), weight * count)
+                accesses = tuple(
+                    access for access in node.execution.memory.memory_accesses
+                    if access.residency.text_or() == "cache"
+                )
+                reads += sum(access.bytes * count for access in accesses if access.direction in {"read", "readwrite"})
+                writes += sum(access.bytes * count for access in accesses if access.direction in {"write", "readwrite"})
+            case PhysicalKernelOp():
+                w_bytes = float(sum(
+                    inp.physical_bytes + inp.scale_bytes
+                    for inp in node.inputs if inp.name in _WEIGHT_PORT_NAMES
+                ) + node.implicit_weight_scale_bytes)
+                if w_bytes <= 0.0 and node.family == "embedding" and node.outputs:
+                    out0 = node.outputs[0]
+                    w_bytes = float(math.prod(out0.logical_shape) * dtype_bytes(out0.dtype.value))
+                if w_bytes > 0.0:
+                    key = rank, node.occurrence_key[1], node.occurrence_key[3]
+                    weights[key] = max(weights.get(key, 0.0), w_bytes * count)
+                reads += sum(float(inp.physical_bytes) * count for inp in node.inputs if inp.name in _CACHE_PORT_NAMES)
+                writes += sum(float(out.physical_bytes) * count for out in node.outputs if out.name in _CACHE_PORT_NAMES)
     return ModelTrafficReceipt(round(sum(weights.values())), round(reads), round(writes), tuple(sorted(ranks)))
+
+
+def seal_model_traffic(
+    occurrences: Iterable[tuple[int, LogicalOpNode | PhysicalKernelOp, int]],
+) -> ModelTrafficReceipt:
+    return _seal_model_traffic_logical(occurrences)
 
 
 DEFAULT_QUERY_TILE = 128
@@ -245,37 +275,6 @@ class AttentionSchedule:
     def __post_init__(self) -> None:
         if self.query_tile < 1 or self.key_tile < 1:
             raise ModelingError("attention_schedule_tile_must_be_positive")
-
-
-@dataclass(frozen=True)
-class IndexAccessSpec:
-    query_rows: int = 0
-    prefix_tokens: int = 0
-    private_tokens: tuple[int, ...] = ()
-    row_bytes: float = 0.0
-    layer: int = 0
-    component: str = "index_k"
-    cache_identity: str = ""
-    prefix_key: str = ""
-    dynamic_selection: bool = False
-    selected_rows: int = 0
-    index_bytes: float = 0.0
-    scale_bytes: float = 0.0
-
-    def __post_init__(self) -> None:
-        if self.query_rows < 0 or self.prefix_tokens < 0:
-            raise ModelingError("index_access_tokens_must_be_nonnegative")
-        if any(value < 0 for value in self.private_tokens):
-            raise ModelingError("index_access_private_tokens_must_be_nonnegative")
-        if self.row_bytes <= 0.0:
-            raise ModelingError("index_access_row_bytes_must_be_positive")
-
-
-@dataclass(frozen=True)
-class IndexSchedule:
-    query_tile: int = DEFAULT_QUERY_TILE
-    batch_tile: bool = True
-    shared_key_scan: bool = True
 
 
 @dataclass(frozen=True)
@@ -488,7 +487,7 @@ def _selection_list_entries(
     for idx, addrs in enumerate(access.selection_lists):
         ident = access.selection_identities[idx] if access.selection_identities else default_id
         runs: list[AddressRun] = []
-        start = None
+        start: int | None = None
         end = 0
         for addr in addrs:
             if start is None or addr != end:
@@ -835,46 +834,6 @@ def plan_attention_traffic(access: AttentionAccessSpec,
         working_set_bytes=working_set,
         residency_basis=basis,
         cert_hbm_read_bytes=cert_hbm,
-    )
-
-
-def plan_index_key_traffic(access: IndexAccessSpec,
-                           hierarchy: MemoryHierarchySpec,
-                           schedule: IndexSchedule) -> TrafficPlan:
-    """Plan shared dense prefix keys once and private per-query keys once."""
-    hierarchy = _hierarchy(hierarchy)
-    private = float(sum(max(0, int(value)) for value in access.private_tokens))
-    queries = float(access.query_rows)
-    prefix_active = float(access.prefix_tokens) if access.query_rows > 0 else 0.0
-    logical_rows = float(access.prefix_tokens) * queries + private
-    logical = logical_rows * access.row_bytes
-    working_set = (prefix_active + private) * access.row_bytes
-    if access.dynamic_selection:
-        selected = float(access.selected_rows) if access.selected_rows > 0 else logical_rows
-        hbm = selected * access.row_bytes
-        if access.selected_rows > 0:
-            working_set = min(working_set, hbm)
-        basis = "unknown_dynamic_selection_per_query"
-    elif schedule.batch_tile and schedule.shared_key_scan:
-        hbm = working_set
-        if working_set > hierarchy.effective_l2_bytes and working_set > 0.0:
-            spill = max(0.0, 1.0 - hierarchy.effective_l2_bytes / working_set)
-            hbm += max(0.0, logical - working_set) * spill
-        basis = "shared_prefix_batch_tile_scan"
-    else:
-        hbm = logical
-        basis = "per_query_index_scan"
-    hbm = min(hbm, logical)
-    return TrafficPlan(
-        logical_read_bytes=logical,
-        hbm_read_bytes=hbm,
-        hbm_write_bytes=0.0,
-        l2_hit_bytes=max(0.0, logical - hbm),
-        private_refill_bytes=logical,
-        index_bytes=float(access.index_bytes),
-        scale_bytes=float(access.scale_bytes),
-        working_set_bytes=working_set,
-        residency_basis=basis,
     )
 
 

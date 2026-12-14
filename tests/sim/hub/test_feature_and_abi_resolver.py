@@ -42,7 +42,12 @@ from mindie_agent.sim.ir.hub_contracts import (
     StackBindingPolicy,
 )
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, ParallelTopology
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, ParallelTopology, TensorSpec
+from mindie_agent.sim.ir.op_contracts import (
+    OpPortContract,
+    OpShardingContract,
+    SequenceParallelDeclaration,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
     KV_QUANT_FP8,
@@ -64,7 +69,7 @@ from mindie_agent.sim.schema.export_format import (
     resolve_dual_output_paths,
 )
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.operators import OpSpec, StateEffect
+from mindie_agent.sim.schema.operators import StateEffect
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.report import StepKpiReceipt
 from mindie_agent.sim.schema.stack import CacheStateABI
@@ -82,11 +87,14 @@ pytestmark = pytest.mark.tier0
 @pytest.mark.parametrize("recipe", ("hc_mix", "hc_post_mix"))
 def test_mhc_sequence_parallel_input_remains_a_data_edge(recipe):
     shape = (8, 32)
-    shard = OpSpec(
-        "shard", "barrier", "decode", 0, 0, (), shape, shape, shape, shape, recipe="sp_shard",
+    tensor = TensorSpec("x", shape, DTypeCode.BF16, 8 * 32 * 2)
+    shard_node = LogicalOpNode(
+        "shard", "barrier", 0, "decode", (tensor,), (tensor,), (), (), "barrier",
+        sharding=OpShardingContract(sequence_parallel=Slot.of(SequenceParallelDeclaration(True))),
+        ports=OpPortContract(materialization=Slot.of("view")),
     )
-    mix = replace(shard, op_id="mix", family="mhc", recipe=recipe, deps=(shard.op_id,))
-    assert _ordered_edges(mix, {shard.op_id: shard}) == ((shard.op_id,), ())
+    mix_node = replace(shard_node, op_id="mix", semantic_kind="mhc", quant_role="mhc", data_deps=(shard_node.op_id,))
+    assert _ordered_edges(mix_node, {shard_node.op_id: shard_node}) == ((shard_node.op_id,), ())
 
 
 def test_deepseek_catalog_candidates_are_sealed_and_unavailable():
@@ -98,7 +106,7 @@ def test_deepseek_catalog_candidates_are_sealed_and_unavailable():
         rows = tuple(entry for entry in catalogs[arch].entries if entry.optional_provider_pkg.value_or("") in expected)
         assert Counter(entry.optional_provider_pkg.value for entry in rows) == expected
         assert all(not entry.available_on_device and not entry.verified_cann_versions for entry in rows)
-        assert all(not entry.device_kernel_expansion and not entry.probe_signature_sha256 for entry in rows)
+        assert all(not entry.device_kernel_expansion and entry.probe_signature_sha256 for entry in rows)
     assert not any(entry.optional_provider_pkg.value_or("") in {"flash_mla_ascend", "deepinfer", "deepjit"}
                    for entry in catalogs["A3"].entries)
 
@@ -573,3 +581,214 @@ def render(policy: EngineFeatureEssenceIR):
         ("AG021", "fusions lacks a physics consumer or typed CapabilityGap"),
         ("AG021", "diffusion lacks a physics consumer or typed CapabilityGap"),
     ]
+
+
+def test_hub_abi_package_loc_cap_layer3_acyclicity_and_facade_parity():
+    """Verify hub/abi_resolver facade + hub/abi/*.py honor LOC cap, Layer-3 DAG, and API parity."""
+    from mindie_agent.sim.hub import abi_resolver
+
+    hub_dir = Path("mindie_agent/sim/hub")
+    abi_files = [hub_dir / "abi_resolver.py", *sorted((hub_dir / "abi").glob("*.py"))]
+    assert len(abi_files) >= 10
+    for path in abi_files:
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        assert line_count <= 700, f"{path} exceeds 700 LOC hard cap ({line_count})"
+
+    forbidden_prefixes = (
+        "mindie_agent.sim.prediction",
+        "mindie_agent.sim.hub.lowering",
+        "mindie_agent.sim.hub.spine",
+        "mindie_agent.sim.hub.evaluator",
+        "mindie_agent.sim.rewrite",
+        "mindie_agent.sim.optimization",
+        "mindie_agent.sim.export",
+        "mindie_agent.sim.public",
+    )
+    internal_edges: dict[str, set[str]] = {}
+    for path in abi_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        mod_name = path.stem if path.parent.name == "abi" else "abi_resolver"
+        edges = internal_edges.setdefault(mod_name, set())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for forbidden in forbidden_prefixes:
+                    assert not mod.startswith(forbidden), f"{path} has forbidden import {mod}"
+                if node.level > 0 and path.parent.name == "abi":
+                    if mod:
+                        edges.add(mod.split(".")[0])
+                    else:
+                        for alias in node.names:
+                            if (hub_dir / "abi" / f"{alias.name}.py").exists():
+                                edges.add(alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for forbidden in forbidden_prefixes:
+                        assert not alias.name.startswith(forbidden), f"{path} has forbidden import {alias.name}"
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def dfs(node_name: str) -> None:
+        if node_name in visited:
+            return
+        assert node_name not in visiting, f"Circular import cycle in hub/abi at {node_name}"
+        visiting.add(node_name)
+        for nxt in internal_edges.get(node_name, ()):
+            dfs(nxt)
+        visiting.remove(node_name)
+        visited.add(node_name)
+
+    for name in internal_edges:
+        dfs(name)
+
+    required_exports = (
+        "AbiCallContext", "AbiCompileKey", "AbiDescriptor", "DCCI_AFTER_KERNEL_END",
+        "DefaultAbiCapabilityResolver", "NEG_ABI_ID", "ProbedAbiRegistry",
+        "SHARED_SWIGLU_GATE_RECIPE", "SHARED_SWIGLU_RECIPE", "SPEC", "SUPERKERNEL_FAMILY",
+        "SourceLogicalAbi", "SuperKernelAbiBinding", "SuperKernelCore", "SwiGluBoundary",
+        "_Abi", "_CATALOG_IMPLEMENTATIONS", "_Call", "_DECLARED_TRITON_ABIS", "_GROUPED_SWIGLU_RECIPE",
+        "_KNOWN_ABIS", "_OBSERVED_ABIS", "_OFFLOAD_EXCHANGE", "_OFFLOAD_GATHER", "_OFFLOAD_SPARSE_KV",
+        "_OFFLOAD_SPARSE_MOE", "_RECURRENT_ABIS", "_SWAP_BLOCKS", "_binding_for", "_candidates",
+        "_deferred_primitive", "_is_dcci_primitive", "_is_superkernel_primitive", "_release",
+        "_shared_int32_matmul", "binding_for", "gdn_chunk64_supported", "grouped_swiglu_abi",
+        "is_shipping_abi_available", "load_abi_spec", "load_cann_abi_snapshot",
+        "mqsmla_heads_supported", "release_for", "resolve_abi_registry", "select_candidates",
+        "shared_swiglu_fused_width", "superkernel_capability_gap", "superkernel_dcci_floor",
+    )
+    for symbol in required_exports:
+        assert symbol in vars(abi_resolver), f"abi_resolver facade missing re-export {symbol}"
+
+    assert not (hub_dir / "abi" / "query_ports.py").exists(), "legacy query_ports.py must stay removed"
+    for mod_path in sorted((hub_dir / "abi").glob("*.py")):
+        text = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                priv = [a.name for a in node.names if a.name.startswith("_") and not a.name.startswith("__")]
+                assert not priv, f"{mod_path.name} has forbidden sibling private import(s): {priv}"
+        reads = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and node.attr in {"source_recipe", "legacy_tag"}
+        ]
+        assert not reads, f"{mod_path.name} must have zero source_recipe/legacy_tag attribute reads: {len(reads)}"
+        assert "source_recipe" not in text, f"{mod_path.name} must have zero source_recipe references"
+        assert "temp_legacy" not in text, f"{mod_path.name} must have zero temp_legacy references"
+        assert "legacy_tag" not in text, f"{mod_path.name} must have zero legacy_tag references"
+    manifest_text = (hub_dir.parent / "_data" / "abi" / "abi_schema_manifest.json").read_text(encoding="utf-8")
+    assert "temp_legacy" not in manifest_text, "abi_schema_manifest.json must have zero temp_legacy references"
+    assert "legacy_tag" not in manifest_text, "abi_schema_manifest.json must have zero legacy_tag references"
+    contracts_text = (hub_dir.parent / "ir" / "op_domain_contracts.py").read_text(encoding="utf-8")
+    assert "source_recipe" not in contracts_text, "op_domain_contracts.py must have zero source_recipe references"
+
+
+def test_declarative_abi_spec_fail_closed_validation(tmp_path: Path):
+    """Verify load_abi_spec() rejects unknown descriptors, phases, and predicate ops fail-closed."""
+    import copy
+    import json
+
+    from mindie_agent.sim.hub.abi.spec_loader import load_abi_spec
+    from mindie_agent.sim.schema.common import ModelingError
+
+    manifest_path = Path("mindie_agent/sim/_data/abi/abi_schema_manifest.json")
+    base_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    spec = load_abi_spec()
+    assert len(spec.descriptors) >= 280
+    assert set(spec.candidate_rules) >= {"pre_observed", "post_observed", "families", "moe", "grouped_moe", "qfa", "mla", "gdn_prefill"}
+    assert "temp_legacy" not in spec.candidate_rules
+    assert "temp_legacy_recipes" not in spec.tables
+
+    bad_emit = copy.deepcopy(base_doc)
+    bad_emit["resolver_spec"]["candidate_rules"]["moe"].append({"emit": ["nonexistent_abi_desc_id"]})
+    p_emit = tmp_path / "bad_emit.json"
+    p_emit.write_text(json.dumps(bad_emit), encoding="utf-8")
+    with pytest.raises(ModelingError, match="abi_spec_unknown_emit"):
+        load_abi_spec(p_emit)
+
+    bad_phase = copy.deepcopy(base_doc)
+    bad_phase["resolver_spec"]["candidate_rules"]["families"].append({"run_phase": "nonexistent_phase"})
+    p_phase = tmp_path / "bad_phase.json"
+    p_phase.write_text(json.dumps(bad_phase), encoding="utf-8")
+    with pytest.raises(ModelingError, match="abi_spec_unknown_phase"):
+        load_abi_spec(p_phase)
+
+    bad_op = copy.deepcopy(base_doc)
+    bad_op["resolver_spec"]["candidate_rules"]["qfa"].append({"when": {"f": "arch", "op": "regex_magic", "v": "A5"}, "emit": ["qfa_tnd"]})
+    p_op = tmp_path / "bad_op.json"
+    p_op.write_text(json.dumps(bad_op), encoding="utf-8")
+    with pytest.raises(ModelingError, match="abi_spec_invalid_predicate_op"):
+        load_abi_spec(p_op)
+
+
+def test_declarative_group1_group2_pure_structural_dispatch():
+    """Verify all Group 1+2 pure-structural rules resolve via typed attributes only."""
+    from mindie_agent.sim.hub.abi import AbiCallContext, select_candidates
+    from mindie_agent.sim.ir.bindings import PortName, SymbolName
+    from mindie_agent.sim.ir.logical_graph import LogicalOpAttributes, TensorSpec
+    from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+    from mindie_agent.sim.ir.op_execution_contracts import (
+        OpAttentionContract,
+        OpExecutionContract,
+        OpPointwiseContract,
+        OpRecurrentContract,
+    )
+
+    policy = StackBindingPolicy("vllm-ascend", "0.10", (), ())
+
+    def run(sk, *, arch="A3", nk="", attrs=None, ex=None, ports=None, ins=(), query=None):
+        la = attrs or LogicalOpAttributes()
+        if nk:
+            la = replace(la, native_kind=Slot.of(SymbolName(nk)))
+        op = LogicalOpNode(
+            "s0.l0.test", sk, 0, "decode", ins, (), (), (), "none",
+            logical_attrs=la, execution=ex or OpExecutionContract(), ports=ports or OpPortContract(),
+        )
+        call = AbiCallContext(op, arch, _QUANT, "ND", policy, EMPTY_SLOT, frozenset(), 24)
+        cands, _rej = select_candidates(call, Slot.of(query) if query else EMPTY_SLOT)
+        return [c.symbol for c in cands]
+
+    assert run("indexer_quant_cache", nk="aclnnIndexerQuantCache") == ["aclnnIndexerQuantCache"]
+    assert run("elementwise", nk="Add") == ["aclnnAdd"]
+    assert run("elementwise", nk="aclnnInplaceMaskedFillScalar") == ["aclnnInplaceMaskedFillScalar"]
+    assert run("elementwise", nk="Mul") == ["aclnnMul"]
+    assert run("elementwise", nk="l2norm_fwd") == ["l2norm_fwd_kernel2_loop"]
+
+    base_q = build_mqsmla_abi_query(
+        quant_mode=KV_QUANT_FP8, active_q=1, heads=64, batch=1,
+        compressed_cache=True, topk_present=True, topk=128, page_size=128, pages=1,
+    )
+    q_int8 = replace(base_q, soc_arch="A3", abi_id="", kv_cache_dtype="int8")
+    q_bf16 = replace(base_q, soc_arch="A5", abi_id="", kv_cache_dtype="bf16")
+    ex_rope = OpExecutionContract(attention=OpAttentionContract(rotary_dim=Slot.of(64)))
+    assert run("elementwise", arch="A3", ex=ex_rope, query=q_int8) == ["InterleaveRope"]
+    assert run("elementwise", arch="A5", ex=ex_rope, query=q_bf16) == ["torch_npu.npu_rotary_mul"]
+    assert run("elementwise", arch="A3", query=q_int8) == []
+
+    for role, expected_sym in (
+        ("inverse_rms", "hc_inv_rms"), ("affine", "hc_affine"), ("sinkhorn", "hc_sinkhorn"),
+        ("pre_mix", "_hc_combine_kernel"), ("post_mix", "_C_ascend.npu_hc_post"),
+        ("combine", "_hc_combine_kernel"), ("gate_mix", "_hc_gate_mix_kernel"),
+        ("final_collapse_mix", "_hc_combine_final_kernel"), ("final_collapse_sigmoid", "aclnnSigmoid"),
+    ):
+        assert run("mhc", ex=OpExecutionContract(pointwise=OpPointwiseContract(hc_role=Slot.of(role)))) == [expected_sym]
+    assert run("mhc", ex=OpExecutionContract(pointwise=OpPointwiseContract(hc_mult=Slot.of(4)))) == ["aclnnMean"]
+
+    assert run("elementwise", ex=OpExecutionContract(pointwise=OpPointwiseContract(vocab_mask=Slot.of(True)))) == [
+        "aclnnInplaceMaskedFillScalar"
+    ]
+    ports_cb = OpPortContract(tensor_outputs=(TensorGeometry(port=PortName("candidate_lengths")),))
+    assert run("elementwise", ports=ports_cb) == ["_prepare_indexer_indices_kernel"]
+    assert run("elementwise", ex=OpExecutionContract(recurrent=OpRecurrentContract(dk=Slot.of(128)))) == [
+        "kda_gate_fwd_kernel"
+    ]
+    t = TensorSpec("x", (1, 16), DTypeCode.BF16, 32)
+    assert run("recurrent_local", ins=(t,)) == ["recompute_w_u_fwd_kernel"]
+    assert run("recurrent_local", ins=(t, t)) == [
+        "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra", "chunk_scaled_dot_kkt_fwd_kernel"
+    ]
+    assert run("indexer_quant_cache", attrs=LogicalOpAttributes(cache_store_kind=Slot.of("region_summary_dual"))) == [
+        "_update_decode"
+    ]
+
+
+

@@ -14,10 +14,10 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
-from typing import Protocol, TypeAlias, runtime_checkable
+from typing import TypeAlias
 
 from mindie_agent.contracts.digest import canonical_bytes
 from mindie_agent.contracts.digest import canonical_sha256 as wire_sha256
@@ -26,7 +26,6 @@ from mindie_agent.core.io import sha256_file_with_size
 from mindie_agent.sim.export import publish_artifact_set as publish_artifact_set
 from mindie_agent.sim.export.bundle import ExportBundle as SurfaceBundle
 from mindie_agent.sim.export.public_view import project_public_scenario_config
-from mindie_agent.sim.ir.ceiling_ir import FiveLevelLadderMetrics
 from mindie_agent.sim.ir.total_values import Metric, Slot
 from mindie_agent.sim.reconciliation.ruler import require_reconciliation_runtime
 from mindie_agent.sim.schema.bench_matrix import (
@@ -178,46 +177,17 @@ def _kernel_index(row: KernelObservationRow) -> int:
     return row.index
 
 
-@runtime_checkable
-class _HasDualTrackBounds(Protocol):
-    @property
-    def dual_track_bounds(self) -> DualTrackBoundSummary | None: ...
-
-
-@runtime_checkable
-class _HasReportSchema(Protocol):
-    @property
-    def schema(self) -> str: ...
-
-
-@runtime_checkable
-class _HasScenarioDigest(Protocol):
-    @property
-    def scenario_digest(self) -> str: ...
-
-
-@runtime_checkable
-class _HasLadder(Protocol):
-    @property
-    def ladder(self) -> FiveLevelLadderMetrics | None: ...
-
-
 _DualTrackPayload: TypeAlias = dict[str, PlainJsonValue | tuple[dict[str, PlainJsonValue], ...]]
 
 
 def resolve_dual_track_bounds(
     *,
-    five_level_report: _HasDualTrackBounds | None = None,
     dual_track_bounds: DualTrackBoundSummary | None = None,
     engine_step_receipt: EngineStepReceipt | None = None,
     t_obs_ns: int | None = None,
 ) -> DualTrackBoundSummary | None:
     """Resolve canonical L0 ``DualTrackBoundSummary`` without clamping or recomputation."""
     candidate = dual_track_bounds
-    if candidate is None:
-        match five_level_report:
-            case _HasDualTrackBounds(dual_track_bounds=bounds):
-                candidate = bounds
     if candidate is None and engine_step_receipt is not None and engine_step_receipt.dual_track_bounds.present:
         candidate = engine_step_receipt.dual_track_bounds.value
     if candidate is None:
@@ -270,38 +240,6 @@ def build_dual_track_bounds_payload(
         "gap_sim_vs_obs_ns": gap.value if (gap := eff.gap_sim_vs_obs_ns).status == "present" else None,
         "fusion_breakthrough_ns": eff.fusion_breakthrough_ns,
         "attributions": attributions,
-    }
-
-
-def build_five_level_report_payload(
-    report: _HasDualTrackBounds,
-    *,
-    t_obs_ns: int | None = None,
-) -> dict[str, PlainJsonValue | _DualTrackPayload]:
-    """Project ``FiveLevelReport.dual_track_bounds`` into a read-only report payload."""
-    summary = resolve_dual_track_bounds(five_level_report=report, t_obs_ns=t_obs_ns)
-    if summary is None:
-        raise ModelingError("reporting_five_level_report_missing_dual_track_bounds")
-    payload = build_dual_track_bounds_payload(summary)
-    assert payload is not None
-    schema = ""
-    scenario_digest = ""
-    ladder: dict[str, PlainJsonValue] | None = None
-    match report:
-        case _HasReportSchema(schema=declared_schema):
-            schema = str(declared_schema or "")
-    match report:
-        case _HasScenarioDigest(scenario_digest=declared_digest):
-            scenario_digest = str(declared_digest or "")
-    match report:
-        case _HasLadder(ladder=metrics) if metrics is not None:
-            ladder = asdict(metrics)
-    return {
-        "schema": schema,
-        "scenario_digest": scenario_digest,
-        "bound_scope": summary.bound_scope,
-        "dual_track_bounds": payload,
-        "five_level_ladder": ladder,
     }
 
 

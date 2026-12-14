@@ -270,6 +270,21 @@ def test_wait_anchor_without_overlap_or_association_is_only_insufficient():
     assert finding["reason"] == "missing_correlated_event_overlap_for_wait_interval"
 
 
+def test_aicpu_intersection_preserves_spanning_and_disjoint_ranges_per_rank():
+    cpu = [(0, 5), (10, 20), (18, 24), (30, 36)]
+    cores = [(1, 2), (3, 11), (12, 16), (13, 18), (20, 32), (36, 44)]
+    events = [
+        _event(kind, 1, start, end - start, task=kind, event_id=f"{kind}-{start}", rank=0)
+        for kind, spans in (("AI_CPU", cpu), ("AI_CORE", cores)) for start, end in spans
+    ]
+    events.append(_event("foreign", 1, 0, 50, task="AI_CORE", event_id="other", rank=1))
+    result = ad.assess_aicpu_exposure(list(reversed(events)))
+    reference = sum(ad.intersection_ms(interval, cores) for interval in ad.merge_intervals(cpu))
+    assert result.masked_ms == pytest.approx(reference)
+    assert result.masked_ms == pytest.approx(0.016)
+    assert result.exposed_ms == pytest.approx(0.009)
+
+
 def test_aicpu_exposure_uses_explicit_type_and_core_overlap():
     events = [
         _event("opaque_a", 4, 0, 100, task="AI_CPU", event_id="a"),

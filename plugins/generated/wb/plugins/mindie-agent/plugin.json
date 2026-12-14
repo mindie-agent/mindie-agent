@@ -66,6 +66,7 @@
         "PIP_TRUSTED_HOST",
         "MINDIE_CONFIG_HOME",
         "MINDIE_DATA_HOME",
+        "MINDIE_TASK_TARGET",
         "MINDIE_DIAGNOSTICS_ROOT",
         "MINDIE_CA_BUNDLE",
         "MINDIE_OFFLINE",

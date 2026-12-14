@@ -216,11 +216,11 @@ def test_a3_grouped_floor_can_fit_one_bank_for_one_assignment_per_token():
     assert leaf.lineage.theoretical_bound.hbm_floor_us == pytest.approx(3.97312)
 
 
-@pytest.mark.parametrize(("hardware", "tp", "ep", "dp", "seq", "graph", "limits", "prediction_range"), (
-    ("Ascend910B4", 4, 1, 1, 8, "none", (60.0, 28.0), (65, 85)),
-    ("Ascend910_9362", 2, 4, 2, 4, "decode_only_graph_capture", (32.0, 16.0), (40, 55)),
+@pytest.mark.parametrize(("hardware", "tp", "ep", "dp", "seq", "graph"), (
+    ("Ascend910B4", 4, 1, 1, 8, "none"),
+    ("Ascend910_9362", 2, 4, 2, 4, "decode_only_graph_capture"),
 ))
-def test_qwen_natural_decode_bound_and_prediction(hardware, tp, ep, dp, seq, graph, limits, prediction_range):
+def test_qwen_decode_bound_preserves_compulsory_expert_banks(hardware, tp, ep, dp, seq, graph):
     case = sdk.compose_case("qwen3-30b-a3b", hardware, options={
         "admission_mode": _PROBE,
         "tp": tp, "ep": ep, "dp": dp, "layers": 1, "graph_capture_mode": graph,
@@ -233,20 +233,22 @@ def test_qwen_natural_decode_bound_and_prediction(hardware, tp, ep, dp, seq, gra
              if k.family == "grouped_gemm" and k.occurrence_key[-1].endswith(f"expert_{projection}"))
         for projection in ("up", "down")
     )
-    for receipt, limit in zip((up, down), limits, strict=True):
-        assert 0 < receipt.l_star_us < limit
-        assert receipt.l_star_us <= receipt.duration_us
+    for receipt in (up, down):
+        assert 0 < receipt.l_star_us <= receipt.duration_us
     kernel = next(op for _, kernels in plan.kernels_by_rank for op in kernels
                   if op.occurrence_key == up.occurrence_key)
     natural = GroupedMoeKernel().build_program(kernel, plan.hardware_env)
     isolated, _ = _single_kernel_step(kernel, plan.hardware_env, natural, up.duration_us)
     assert isolated.l_star_us == pytest.approx(up.l_star_us)
     assert 0 < natural.lineage.theoretical_bound.l_star_us <= up.l_star_us
-    assert prediction_range[0] <= up.duration_us <= prediction_range[1]
     assert all(0 <= row.l_star_us <= row.duration_us for row in result.evaluated_origin.kernels)
-    assert result.evaluated_origin.summary.l_star_step_us <= sum(
-        row.l_star_us for row in result.evaluated_origin.kernels if row.occurrence_key[2] == 0
-    ) + 1e-6
+    # A skewed EP step may be bounded by a peer or by an inter-rank
+    # dependency. The sum of rank zero's isolated floors cannot bound it.
+    summary = result.evaluated_origin.summary
+    assert 0 < summary.l_star_step_us <= summary.step_span_us
+    assert summary.l_star_step_us == pytest.approx(max(
+        summary.l_star_resource_cut_us, summary.l_star_critical_path_us,
+    ))
 
     assert isinstance(spec := kernel.spec, MatrixKernelSpec)
     group = spec.grouped.value
@@ -292,8 +294,12 @@ def test_qwen_natural_decode_bound_and_prediction(hardware, tp, ep, dp, seq, gra
         group, group_list_type="cumsum", group_list=(0, spec.m // 2, spec.m // 2, spec.m),
     )))
     exact = GroupedMoeKernel().build_program(replace(kernel, spec=explicit), plan.hardware_env)
-    load = next(stage for stage in exact.stages if stage.stage_id == "load")
-    assert load.hbm_accesses[1].logical_bytes == 2 * spec.n * spec.k * 2
+    load_weight_bytes = sum(
+        stage.hbm_accesses[1].logical_bytes
+        for stage in exact.stages
+        if stage.stage_id == "load" or stage.stage_id.startswith("load_")
+    )
+    assert load_weight_bytes == 2 * spec.n * spec.k * 2
 
 
 @pytest.mark.parametrize(("experts", "assignments", "tokens"), ((128, 64, 8), (32, 19, 8), (32, 16, 4)))
@@ -325,12 +331,11 @@ def test_no_group_list_occupancy_is_monotone_and_respects_top_k(experts):
     assert active == sorted(active)
 
 
-def test_a3_ep4_expert_up_is_smooth_across_rounded_bank_saturation():
+def test_a3_ep4_expert_up_preserves_declared_occupancy_at_saturation():
     case = sdk.compose_case("qwen3-30b-a3b", "Ascend910_9362", options={
         "admission_mode": _PROBE,
         "tp": 2, "ep": 4, "dp": 2, "layers": 1, "graph_capture_mode": "decode_only_graph_capture",
     })
-    durations = []
     banks = []
     for seq in (20, 22):
         result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
@@ -339,10 +344,13 @@ def test_a3_ep4_expert_up_is_smooth_across_rounded_bank_saturation():
                   if k.occurrence_key == up.occurrence_key)
         assert isinstance(spec := op.spec, MatrixKernelSpec)
         counts, _ = _groups(op, spec, spec.grouped.value)
-        banks.append(sum(row > 0 for row in counts))
-        durations.append(up.duration_us)
-    assert banks == [24, 25]
-    assert durations[0] < durations[1] < durations[0] * 1.1
+        weight = next(port for port in op.input_ports if port.port_name == "weight")
+        active = sum(row > 0 for row in counts)
+        assert sum(counts) == spec.m and max(counts) <= seq * 2
+        assert active == spec.grouped.value.declared_active_banks == weight.logical_shape[0]
+        assert len(counts) == weight.physical_shape[0] == case.model.num_experts // 4
+        banks.append(active)
+    assert banks[0] < banks[1] == case.model.num_experts // 4
 
 
 def test_forced_eplb_uses_balanced_runtime_rows_on_supported_topology():

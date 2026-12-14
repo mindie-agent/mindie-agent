@@ -59,7 +59,6 @@ from mindie_agent.sim.schema.hardware_links import (
     parse_collective_bands,
 )
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, ReshardAction, local_tp_groups
 
 from ..communication import (
@@ -78,9 +77,9 @@ from .plans import (
     DIRECT_MESH_PHASES,
     CollectivePlanningOptions,
     _BandPlanCacheKey,
+    _bind_uniform_peer_traffic,
     _InvocationKey,
     _TopologyPlansMixin,
-    bind_peer_traffic,
     collective_family,
     collective_group_axis,
     peer_declared_volume,
@@ -92,6 +91,7 @@ from .ports import (
     SwitchKey,
     _ChannelDeclaration,
     _resolved_rail_id,
+    _ResourceCapacity,
     build_shared_port_resources,
     build_shared_switch_resources,
     find_shared_port_keys,
@@ -100,6 +100,7 @@ from .ports import (
     link_port_key,
 )
 from .protocol import _unique
+from .ring_pairwise import _canonical_collective_family, _CollectiveOp
 from .transport import (
     DEFAULT_MAX_PHYSICAL_CHUNKS,
     MS_PER_S,
@@ -113,6 +114,11 @@ from .transport import (
     chunk_size_at,
     chunk_sizes,
 )
+from .waves import (
+    _collective_op_id,
+    _collective_sharding,
+    _collective_stage,
+)
 
 if TYPE_CHECKING:
     from .band_plan import BandCollectivePlan
@@ -123,6 +129,10 @@ if TYPE_CHECKING:
 
 MAX_ROUTE_CACHE_ENTRIES = 8192
 MAX_SSSP_CACHE_ENTRIES = 65536
+# Bound both small-plan count and retained directed peer rows. A 256-rank
+# reduce-scatter/all-gather can consume nearly the entire peer budget.
+_MAX_RESHARD_PLANS = 64
+_MAX_RESHARD_PEERS = 2 * MAX_SSSP_CACHE_ENTRIES
 UNDECLARED_SCOPE_PRIORITY = 3
 NS_PER_US_TOPO = 1000.0
 P15_PRIMITIVE_ID = "P15_rts_stars"
@@ -135,7 +145,6 @@ P19_UNCOALESCED_OP_RATIO = 1.5
 STARS_SYNC_EVENTS_PER_STEP = 2
 DUPLEX_SERIAL_OPS = 2.0
 ALLREDUCE_DEVICE_PHASES = 2
-_FAMILY_ALIASES = MappingProxyType({"all_reduce": "allreduce", "all_gather": "allgather"})
 _SCOPE_PRIORITY = MappingProxyType({
     "package": 0,
     "node": 1,
@@ -292,6 +301,36 @@ class TopologyCommunicationWork(CommunicationWork):
         return result
 
 
+@dataclass(frozen=True, slots=True)
+class _ReshardGeometry:
+    """Protocol inputs only. Logical op names and shard provenance are not wire geometry."""
+
+    kind: str
+    axis: str
+    ranks: tuple[int, ...]
+    owner_ranks: tuple[int, ...]
+    directional_bytes: int
+    payload_elements: Slot[int]
+    element_bits: Slot[int]
+    packed_bytes: Slot[int]
+    partition: tuple[int, ...]
+    local_copies: tuple[int, ...]
+    peer_bytes: tuple[tuple[int, int, int], ...]
+    peer_matrix: tuple[tuple[int, ...], ...]
+    rail: Slot[int | str]
+    stack: str
+    expansion: str | None
+    dtype: str | None
+    algorithm: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PortEndpoint:
+    key: PortKey
+    peak: _ResourceCapacity
+    service: _ResourceCapacity
+
+
 class Topology(_TopologyPlansMixin):
     def expert_tp_groups(self, *, replica: int, stage: int) -> tuple[tuple[int, ...], ...]:
         from mindie_agent.sim.schema.parallel import expert_tp_groups
@@ -309,6 +348,11 @@ class Topology(_TopologyPlansMixin):
         self.namespace = namespace
         self.runtime_env = runtime_env
         self._lowered_hops: dict[tuple[str, int, int], LoweredHop] = {}
+        # A simple duplex port is independent of its peer. Reuse only its
+        # immutable endpoint rows within this topology, with no message state.
+        self._port_endpoints: dict[tuple[str, int, str], _PortEndpoint] = {}
+        self._reshard_plans: OrderedDict[_ReshardGeometry, tuple[LoweredCollective, int]] = OrderedDict()
+        self._reshard_peers = 0
         self.collective_startup_mode = collective_startup_mode
         self.collective_protocols = dict(machine.collective_protocols)
         self.links: dict[str, Link] = {link.name: link for link in machine.links}
@@ -510,7 +554,7 @@ class Topology(_TopologyPlansMixin):
                     str(s).strip().lower() for s in raw_sp_scopes if str(s).strip()
                 )
             raw_coll = str(p18_params.get("measured_collective") or "all_reduce").strip().lower()
-            self._p18_measured_collective = _FAMILY_ALIASES.get(raw_coll, raw_coll)
+            self._p18_measured_collective = _canonical_collective_family(raw_coll)
             self._p18_measured_world_size = int(_numeric(p18_params.get("measured_world_size") or 0))
             lb = self._sealed_metric_p50(p18, "link_bytes_per_s")
             if lb > 0.0:
@@ -696,7 +740,7 @@ class Topology(_TopologyPlansMixin):
         decl = self._channel_decl_for_group(group, channel=channel)
         if not isinstance(decl, Mapping):
             return 0.0
-        norm_coll = _FAMILY_ALIASES.get(str(collective or "").strip().lower(), str(collective or "").strip().lower())
+        norm_coll = _canonical_collective_family(collective)
         if norm_coll == "p2p":
             raw_p2p = decl.get("device_startup_p2p_us")
             if raw_p2p is not None:
@@ -743,7 +787,7 @@ class Topology(_TopologyPlansMixin):
             base_service = float(flow_cap)
         ch_decl = self._channel_decls.get(link.channel) or {}
         link_scope = self._link_scope.get(link_name, "")
-        norm_coll = _FAMILY_ALIASES.get(str(collective or "").strip().lower(), str(collective or "").strip().lower())
+        norm_coll = _canonical_collective_family(collective)
         norm_alg = str(algorithm or "").strip().lower()
         count = len(group)
 
@@ -817,30 +861,12 @@ class Topology(_TopologyPlansMixin):
         """True only when P18 AllReduce rate calibration priced this group's scope."""
         if not self.has_calibrated_p18_allreduce_rate():
             return False
-        if collective not in {"allreduce", "reduce_scatter"}:
+        # A two-rank package AllReduce is neither a node-wide double ring
+        # nor a ReduceScatter. Mixed-tier routes retain their physical caps.
+        if (_canonical_collective_family(collective) != self._p18_measured_collective
+                or not self._p18_measured_world_size or len(group) != self._p18_measured_world_size):
             return False
-        if not group or len(group) < 2:
-            return False
-        resolved_scope = scope or self.scope_for_group(group)
-        if not self._p18_measured_scope:
-            return False
-        if resolved_scope == self._p18_measured_scope:
-            return True
-        group_set = set(group)
-        return bool(
-            resolved_scope == "node"
-            and self._p18_measured_scope == "package"
-            and str(algorithm or "").strip().lower() == "double_ring"
-            and (
-                len({self._package_key(r) for r in group}) < len(group)
-                or any(
-                    self._link_scope.get(name) == "node"
-                    and len(group_set.intersection(self.links[name].members)) > 1
-                    and self.single_peer_flow_cap_bytes_per_ms(name) is not None
-                    for name in self.links
-                )
-            )
-        )
+        return (not scope or scope == self._p18_measured_scope) and self._matches_p18_scope(group)
 
     def single_peer_flow_cap_bytes_per_ms(self, link_name: str) -> float | None:
         """Per-die SDMA rate cap bound explicitly from Hardware/PrimitiveTable declarations."""
@@ -998,6 +1024,23 @@ class Topology(_TopologyPlansMixin):
             out.append((res_name, float(cap)))
         return tuple(out)
 
+    def _port_endpoint(self, link: Link, rank: int, direction: str) -> _PortEndpoint:
+        key = link.name, rank, direction
+        endpoint = self._port_endpoints.get(key)
+        if endpoint is None:
+            name = f"{self.namespace}link:{link.name}:{direction}:port{rank}"
+            peak = self.physical_port_capacity_bytes_per_ms(link, rank, direction)
+            service = self.resource_capacity_bytes_per_ms(name)
+            if service is None:
+                service = self.port_capacity_bytes_per_ms(link, rank, direction)
+            physical = _ResourceCapacity(name, peak)
+            endpoint = _PortEndpoint(
+                self.port_key(link, rank, direction), physical,
+                physical if service == peak else _ResourceCapacity(name, service),
+            )
+            self._port_endpoints[key] = endpoint
+        return endpoint
+
     def lowered_hop(self, link_name: str, source: int, destination: int) -> LoweredHop:
         """Reuse immutable, topology-owned physical hop descriptors across rounds and calls."""
         key = link_name, source, destination
@@ -1005,7 +1048,28 @@ class Topology(_TopologyPlansMixin):
         if hop is not None:
             return hop
         link = self.links[link_name]
-        hop = LoweredHop(
+        if (link.semantics in _PORT_SEMANTICS and not link.switch_capacity_bytes_per_ms.present
+                and (link_name, source, "tx") not in self._link_shared_ports
+                and (link_name, destination, "rx") not in self._link_shared_ports):
+            tx = self._port_endpoint(link, source, "tx")
+            rx = self._port_endpoint(link, destination, "rx")
+            hop = LoweredHop(
+                link_name, source, destination, self.pair_key(link, source, destination), tx.key, rx.key,
+                (tx.peak.resource, rx.peak.resource), link.propagation_us / MS_PER_S,
+                link.additional_switch_propagation_us / MS_PER_S, self.single_peer_flow_cap_bytes_per_ms(link_name),
+                None, self.link_scope(link_name), self.link_rail(link_name), link.channel,
+                link.effective_peak_capacity_bytes_per_ms, tx.peak.bytes_per_ms, rx.peak.bytes_per_ms,
+                physical_capacities=(tx.peak, rx.peak), service_capacities=(tx.service, rx.service),
+            )
+        else:
+            hop = self._lower_shared_hop(link, source, destination)
+        if len(self._lowered_hops) < MAX_ROUTE_CACHE_ENTRIES:
+            self._lowered_hops[key] = hop
+        return hop
+
+    def _lower_shared_hop(self, link: Link, source: int, destination: int) -> LoweredHop:
+        link_name = link.name
+        return LoweredHop(
             link_name=link_name,
             source=source,
             destination=destination,
@@ -1027,9 +1091,6 @@ class Topology(_TopologyPlansMixin):
             resource_capacities=self.hop_physical_resource_capacities(link, source, destination),
             service_resource_capacities=self.hop_resource_capacities(link, source, destination),
         )
-        if len(self._lowered_hops) < MAX_ROUTE_CACHE_ENTRIES:
-            self._lowered_hops[key] = hop
-        return hop
 
     def scope_for_group(self, ranks: Iterable[int]) -> str:
         """Return tightest physical scope spanning all ranks in ``ranks``."""
@@ -1042,11 +1103,11 @@ class Topology(_TopologyPlansMixin):
         packages = {self._package_key(r) for r in unique}
         return "package" if len(packages) == 1 else "node"
 
-    def startup_descriptor(self, op: OpSpec, group_size: int, *, startup_mode: Slot[str] = EMPTY_SLOT) -> CollectiveStartup:
+    def startup_descriptor(self, op: _CollectiveOp, group_size: int, *, startup_mode: Slot[str] = EMPTY_SLOT) -> CollectiveStartup:
         """Resolve this collective's declared startup model once."""
         from .startup import resolve_collective_startup
 
-        steps = op.sharding.steps
+        steps = _collective_sharding(op).steps
         return resolve_collective_startup(
             family=collective_family(op).strip().lower(), group_size=group_size,
             metadata={"steps": steps.value if steps.present else None, "collective_startup_mode": startup_mode.value if startup_mode.present else None},
@@ -1054,15 +1115,14 @@ class Topology(_TopologyPlansMixin):
             topology_protocols=self.collective_protocols,
         )
 
-    def direct_mesh_groups(self, op: OpSpec, replica: int) -> tuple[str, tuple[tuple[int, ...], ...]]:
+    def direct_mesh_groups(self, op: _CollectiveOp, replica: int) -> tuple[str, tuple[tuple[int, ...], ...]]:
         """Declared single-node full all-to-all pair mesh for this invocation."""
-        sharding = op.sharding
-        raw_family = collective_family(op).strip().lower()
-        family = _FAMILY_ALIASES.get(raw_family, raw_family)
+        sharding = _collective_sharding(op)
+        family = _canonical_collective_family(collective_family(op))
         if family not in DIRECT_MESH_FAMILIES or sharding.peer_traffic.present:
             return family, ()
         axis = collective_group_axis(sharding)
-        stage = sharding.source_stage.value_or(op.stage)
+        stage = _collective_stage(op)
         if not 0 <= stage < self.parallel.pp:
             raise ModelingError(f"direct_mesh_source_stage_out_of_range:{stage}:pp={self.parallel.pp}")
         phases = DIRECT_MESH_PHASES[family]
@@ -1092,7 +1152,7 @@ class Topology(_TopologyPlansMixin):
                         return family, ()
         return family, groups
 
-    def declares_direct_mesh(self, op: OpSpec, replica: int, *, rail_id: int | str | None = None) -> bool:
+    def declares_direct_mesh(self, op: _CollectiveOp, replica: int, *, rail_id: int | str | None = None) -> bool:
         """True when this invocation declares the direct K_8 pair mesh without calibrated bands."""
         _, groups = self.direct_mesh_groups(op, replica)
         if not groups:
@@ -1107,35 +1167,34 @@ class Topology(_TopologyPlansMixin):
                 return False
         return True
 
-    def bind_direct_mesh(self, op: OpSpec, replica: int, plan: DirectMeshPlan) -> None:
+    def bind_direct_mesh(self, op: _CollectiveOp, replica: int, plan: DirectMeshPlan) -> None:
         """Publish the one mesh plan selected for an invocation."""
         if len(self._mesh_plans) >= MAX_ROUTE_CACHE_ENTRIES:
             self._mesh_plans.clear()
-        self._mesh_plans[(op.op_id, int(replica))] = plan
+        self._mesh_plans[(_collective_op_id(op), int(replica))] = plan
 
-    def bound_mesh_plan(self, op: OpSpec, replica: int) -> DirectMeshPlan | None:
+    def bound_mesh_plan(self, op: _CollectiveOp, replica: int) -> DirectMeshPlan | None:
         if not self._mesh_plans:
             return None
-        return self._mesh_plans.get(
-            (op.op_id, int(replica)))
+        return self._mesh_plans.get((_collective_op_id(op), int(replica)))
 
     @staticmethod
-    def _oneshot_key(op: OpSpec, replica: int) -> tuple[str | int, int]:
-        op_id = op.op_id
+    def _oneshot_key(op: _CollectiveOp, replica: int) -> tuple[str | int, int]:
+        op_id = _collective_op_id(op)
         return (op_id if op_id else id(op), int(replica))
 
-    def bind_oneshot_plan(self, op: OpSpec, replica: int, plan: OneShotPlan, *, volume: float | None = None) -> None:
+    def bind_oneshot_plan(self, op: _CollectiveOp, replica: int, plan: OneShotPlan, *, volume: float | None = None) -> None:
         """Publish the executed one-shot plan for an invocation."""
         if len(self._oneshot_plans) >= MAX_ROUTE_CACHE_ENTRIES:
             self._oneshot_plans.clear()
         bound_vol = None if volume is None else float(volume)
         self._oneshot_plans[self._oneshot_key(op, replica)] = (plan, bound_vol)
 
-    def clear_oneshot_plan(self, op: OpSpec, replica: int) -> None:
+    def clear_oneshot_plan(self, op: _CollectiveOp, replica: int) -> None:
         if self._oneshot_plans:
             self._oneshot_plans.pop(self._oneshot_key(op, replica), None)
 
-    def bound_oneshot_plan(self, op: OpSpec, replica: int, *, volume: float | None = None) -> OneShotPlan | None:
+    def bound_oneshot_plan(self, op: _CollectiveOp, replica: int, *, volume: float | None = None) -> OneShotPlan | None:
         if not self._oneshot_plans:
             return None
         entry = self._oneshot_plans.get(self._oneshot_key(op, replica))
@@ -1297,28 +1356,10 @@ class Topology(_TopologyPlansMixin):
                               for rank in endpoint_ranks
                               if active is None or rank in active or rank in link_routed_endpoints
                               for direction in ("tx", "rx"))
-                for rank in link.members:
-                    for direction in ("tx", "rx"):
-                        shared_key = self._link_shared_ports.get(
-                            (link.name, int(rank), direction)
-                        )
-                        if shared_key is not None:
-                            included_shared_ports[shared_key] = (
-                                self._shared_port_rates[shared_key]
-                            )
             elif link.semantics in _PORT_SEMANTICS:
                 result.extend(self._endpoint_resource(link, direction, rank)
                               for rank in link.members
                               for direction in ("tx", "rx"))
-                for rank in link.members:
-                    for direction in ("tx", "rx"):
-                        shared_key = self._link_shared_ports.get(
-                            (link.name, int(rank), direction)
-                        )
-                        if shared_key is not None:
-                            included_shared_ports[shared_key] = (
-                                self._shared_port_rates[shared_key]
-                            )
             else:
                 result.append(Resource(
                     f"{self.namespace}link:{link.name}",
@@ -1326,15 +1367,11 @@ class Topology(_TopologyPlansMixin):
                 result.extend(self._endpoint_resource(link, direction, rank)
                               for rank in endpoint_ranks
                               for direction in ("tx", "rx"))
-                for rank in link.members:
-                    for direction in ("tx", "rx"):
-                        shared_key = self._link_shared_ports.get(
-                            (link.name, int(rank), direction)
-                        )
-                        if shared_key is not None:
-                            included_shared_ports[shared_key] = (
-                                self._shared_port_rates[shared_key]
-                            )
+            for rank in link.members:
+                for direction in ("tx", "rx"):
+                    shared_key = self._link_shared_ports.get((link.name, int(rank), direction))
+                    if shared_key is not None:
+                        included_shared_ports[shared_key] = self._shared_port_rates[shared_key]
             if link.switch_capacity_bytes_per_ms.present:
                 sw_key = self._link_shared_switches.get(link.name)
                 if sw_key is not None:
@@ -1343,17 +1380,9 @@ class Topology(_TopologyPlansMixin):
                     result.append(Resource(f"{self.namespace}link:{link.name}:switch_plane",
                                            link.switch_capacity_bytes_per_ms.value, "bytes"))
         if included_shared_ports:
-            result.extend(
-                build_shared_port_resources(
-                    included_shared_ports, namespace=self.namespace
-                )
-            )
+            result.extend(build_shared_port_resources(included_shared_ports, namespace=self.namespace))
         if included_shared_switches:
-            result.extend(
-                build_shared_switch_resources(
-                    included_shared_switches, namespace=self.namespace
-                )
-            )
+            result.extend(build_shared_switch_resources(included_shared_switches, namespace=self.namespace))
         return tuple(result)
 
     def resources(self) -> tuple[Resource, ...]:
@@ -1683,30 +1712,9 @@ class Topology(_TopologyPlansMixin):
             if min(pcp_w, tp_w, dp_w) < 1 or dcp_axis_factors(dcp, pcp=p.pcp, tp=p.tp) != (pcp_w, tp_w, dp_w):
                 raise ModelingError(f"dcp_group_factors_invalid:pcp={pcp_w}:tp={tp_w}:dp={dp_w}")
             return self._groups_for_sources("dcp", sources, dcp=dcp)
-        if axis == "dcp_tp":
-            width = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
-            return tuple(
-                sources[copy * p.tp + i:copy * p.tp + i + width]
-                for copy in range(p.pcp)
-                for i in range(0, p.tp, width)
-            )
-        if axis == "dcp_pcp":
-            width = int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor))
-            return tuple(
-                sources[lane::p.tp][i:i + width]
-                for lane in range(p.tp)
-                for i in range(0, p.pcp, width)
-            )
-        if axis == "dcp_dp":
-            count = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
-            first = (replica // count) * count
-            return tuple(
-                tuple(self.ranks(r, stage)[idx] for r in range(first, first + count))
-                for idx in range(len(sources))
-            )
-        if axis == "dcp_a2a":
+        if axis in {"dcp_tp", "dcp_a2a"}:
             tp_w = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
-            dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
+            dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width)) if axis == "dcp_a2a" else 1
             if dp_w <= 1:
                 return tuple(
                     sources[copy * p.tp + i:copy * p.tp + i + tp_w]
@@ -1723,6 +1731,20 @@ class Topology(_TopologyPlansMixin):
                 for copy in range(p.pcp)
                 for i in range(0, p.tp, tp_w)
             )
+        if axis == "dcp_pcp":
+            width = int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor))
+            return tuple(
+                sources[lane::p.tp][i:i + width]
+                for lane in range(p.tp)
+                for i in range(0, p.pcp, width)
+            )
+        if axis == "dcp_dp":
+            count = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
+            first = (replica // count) * count
+            return tuple(
+                tuple(self.ranks(r, stage)[idx] for r in range(first, first + count))
+                for idx in range(len(sources))
+            )
         if axis == "etp":
             return self.expert_tp_groups(replica=replica, stage=stage)
         if axis in {"dp", "pcp", "ep", "tp"}:
@@ -1737,50 +1759,40 @@ class Topology(_TopologyPlansMixin):
         raise ModelingError(f"communication_group_axis_unknown:{axis}")
 
     def messages(
-        self, op: OpSpec, replica: int, volume: float, *,
+        self, op: _CollectiveOp, replica: int, volume: float, *,
         rail_id: int | str | None = None, planning: CollectivePlanningOptions = _DEFAULT_PLANNING_OPTIONS,
     ) -> Iterator[tuple[MessageFlow, int]]:
         """Yield compact repeated messages and the declared latency round count."""
-        sharding = op.sharding
+        sharding = _collective_sharding(op)
         family = collective_family(op)
         axis = collective_group_axis(sharding)
-        source_stage = sharding.source_stage.value_or(op.stage)
+        source_stage = _collective_stage(op)
         rail = _normalize_rail_id(rail_id)
+        rail_slot = Slot.of(rail) if rail is not None else EMPTY_SLOT
         sources = self.ranks(replica, source_stage)
         alltoall = str(family).strip().lower() in {"alltoall", "alltoallv"}
         if alltoall:
             for group in self.groups(axis, replica, source_stage, sharding=sharding):
                 self.startup_descriptor(op, len(group), startup_mode=planning.startup_mode)
         if sharding.peer_traffic.present:
-            if family not in {"alltoall", "alltoallv"}:
-                raise ModelingError(
-                    "peer_traffic_requires_peer_collective")
             groups = tuple(self.groups(axis, replica, source_stage, sharding=sharding))
-            if not groups:
+            peer = _bind_uniform_peer_traffic(sharding, family, groups)
+            if peer is None:
                 return
-            sizes = {len(group) for group in groups}
-            if len(sizes) > 1:
-                raise ModelingError("peer_traffic_group_size_inconsistent")
-            peer = bind_peer_traffic(sharding.peer_traffic.value, len(groups[0]))
             for group in groups:
                 if peer.size != len(group):
-                    raise ModelingError(
-                        f"peer_traffic_group_size_mismatch:"
-                        f"{peer.size}!={len(group)}")
+                    raise ModelingError(f"peer_traffic_group_size_mismatch:{peer.size}!={len(group)}")
                 rounds = self.startup_descriptor(op, len(group), startup_mode=planning.startup_mode).startup_rounds
                 for index, source in enumerate(group):
                     if source not in sources:
                         continue
                     actual = peer_declared_volume(peer, planning.peer_volume_basis, index)
                     if not _peer_totals_match(actual, volume):
-                        raise ModelingError(
-                            f"peer_traffic_source_volume_mismatch:{source}:"
-                            f"{actual}!={volume}")
+                        raise ModelingError(f"peer_traffic_source_volume_mismatch:{source}:{actual}!={volume}")
                     for destination_index, destination in enumerate(group):
                         payload = peer.payload(index, destination_index)
                         if payload:
-                            yield MessageFlow(
-                                source, destination, payload, rail_id=Slot.of(rail) if rail is not None else Slot()), rounds
+                            yield MessageFlow(source, destination, payload, rail_id=rail_slot), rounds
             return
         if family == "alltoallv":
             raise ModelingError(
@@ -1790,7 +1802,7 @@ class Topology(_TopologyPlansMixin):
         if family == "pp_p2p" or axis == "pp":
             stage = sharding.destination_stage.value_or(source_stage + 1)
             for source, destination in self.pipeline_peer_groups(replica, source_stage, stage):
-                yield MessageFlow(source, destination, volume, rail_id=Slot.of(rail) if rail is not None else Slot()), 1
+                yield MessageFlow(source, destination, volume, rail_id=rail_slot), 1
             return
         for group in self.groups(axis, replica, source_stage, sharding=sharding):
             if len(group) <= 1:
@@ -1807,14 +1819,10 @@ class Topology(_TopologyPlansMixin):
                 if family in {"alltoall", "alltoallv"}:
                     for destination in group:
                         if source != destination:
-                            yield MessageFlow(
-                                source, destination, volume / (len(group) - 1),
-                                rail_id=Slot.of(rail) if rail is not None else Slot(),
-                            ), rounds
+                            yield MessageFlow(source, destination, volume / (len(group) - 1), rail_id=rail_slot), rounds
                 else:
                     yield MessageFlow(
-                        source, group[(index + 1) % len(group)], volume / rounds, rounds,
-                        rail_id=Slot.of(rail) if rail is not None else Slot(),
+                        source, group[(index + 1) % len(group)], volume / rounds, rounds, rail_id=rail_slot,
                     ), rounds
 
     def resource(self, link: Link, source: int, destination: int) -> str:
@@ -1915,16 +1923,42 @@ class Topology(_TopologyPlansMixin):
             )
         if not target_groups:
             return ()
-        return tuple(
-            lower_reshard_action(
-                action, grp, self,
+        obligations = []
+        for idx, group in enumerate(target_groups):
+            key = _ReshardGeometry(
+                action.kind, action.axis, group, action.group_ranks, action.directional_bytes_per_rank,
+                action.payload_elements, action.element_bits, action.packed_bytes, action.partition_shards,
+                action.local_copy_bytes, action.directed_peer_bytes, action.peer_matrix_bytes, action.transport_rail_id,
+                stack, expansion_mode, dtype, resolved_algo,
+            )
+            cached = self._reshard_plans.get(key)
+            if cached is not None:
+                self._reshard_plans.move_to_end(key)
+                # Immutable phases may be shared. Rendezvous identity must
+                # always follow this invocation, including reordered cosets.
+                obligations.append(replace(cached[0], communicator_id=action.op_id, coset_id=f"g{idx}"))
+                continue
+            lowered = lower_reshard_action(
+                action, group, self,
                 stack=stack, expansion_mode=expansion_mode, dtype=dtype,
                 communicator_id=action.op_id,
                 coset_id=f"g{idx}",
                 collective_algorithm=resolved_algo,
             )
-            for idx, grp in enumerate(target_groups)
-        )
+            obligations.append(lowered)
+            peers = max(
+                len(group), len(action.directed_peer_bytes), len(action.peer_matrix_bytes) ** 2,
+                sum(len(phase.transfers) for phase in lowered.phases),
+            )
+            if peers > _MAX_RESHARD_PEERS:
+                continue
+            while (len(self._reshard_plans) >= _MAX_RESHARD_PLANS
+                   or self._reshard_peers + peers > _MAX_RESHARD_PEERS):
+                _, (_, evicted) = self._reshard_plans.popitem(last=False)
+                self._reshard_peers -= evicted
+            self._reshard_plans[key] = lowered, peers
+            self._reshard_peers += peers
+        return tuple(obligations)
 
 
 __all__ = (

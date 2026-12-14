@@ -17,15 +17,41 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import mindie_agent.sim.prediction.frontend.mla_head_builders as mla_head_padding
-from mindie_agent.sim.catalog.attention_common import AttentionResult
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.catalog.cache_format import cache_format
 from mindie_agent.sim.catalog.context_parallel import (
     is_v41_replicated_cache_model,
     layer_dcp_degree,
 )
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.leaf_specs import (
+    AttentionKernelSpec,
+    ContextParallelParams,
+    MlaParams,
+    PagedAttentionParams,
+)
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_contracts import RequestShapeRecord, SequenceLengthPair
+from mindie_agent.sim.ir.op_domain_contracts import (
+    AttentionIndexGeometry,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
+from mindie_agent.sim.ir.op_execution_contracts import NativeAttentionContract
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.frontend.context_parallel_geometry import (
+    FP8_FORMATS,
+    MAX_HEADS,
+    PACKED_KERNEL,
+    SFA_MAX_GENERIC_QUERY_GROUP_SIZE,
+    SFA_PADDED_QUERY_GROUP_SIZE,
+)
 from mindie_agent.sim.prediction.frontend.context_parallel_ops import (
-    emit_dcp_query_gather,
-    emit_sfa_index_remap,
+    emit_dcp_query_gather_logical,
+    emit_sfa_index_remap_logical,
 )
 from mindie_agent.sim.prediction.frontend.mla_attention_batches import _append_mla_attention
 from mindie_agent.sim.prediction.frontend.mla_attention_contracts import (
@@ -42,6 +68,11 @@ from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     _resolve_arch,
     native_fusion_active,
 )
+from mindie_agent.sim.prediction.frontend.mla_head_builders import (
+    LogicalAttentionResult,
+    LogicalMlaBuilder,
+    attach_dcp_query_wire_bytes_logical,
+)
 from mindie_agent.sim.prediction.frontend.mla_indexer_builders import lower_index_path
 from mindie_agent.sim.prediction.frontend.mla_indexer_selection import _without_floating_index_scale
 from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
@@ -49,22 +80,38 @@ from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
     _select_mla_lowerings,
 )
 from mindie_agent.sim.prediction.frontend.mla_projection_builders import (
-    _emit_unabsorbed_kv_b,
-    _enforce_pre_rope_latent_order,
     _project_mla_inputs,
     _project_mla_output,
-    _unabsorbed_kv_b_input,
+    emit_unabsorbed_kv_b_logical,
+    enforce_pre_rope_latent_order_logical,
 )
 from mindie_agent.sim.prediction.frontend.mla_request_builders import _append_mla_request
-from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder
 from mindie_agent.sim.prediction.frontend.mla_view_preparation import (
     _is_unabsorbed_dense_prefill_view,
     _prepare_mla_views,
     _resolve_mla_dcp_flags,
     _resolve_mla_geometry,
 )
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    apply_sparse_indexer_aux_stream_logical,
+    apply_window_mla_kv_stream_logical,
+    attach_control_predecessor_logical,
+    build_unabsorbed_kv_b_input_logical,
+    parse_bridge_phase,
+    select_a5_bf16_window_sparse_mla_lowering,
+)
+from mindie_agent.sim.prediction.frontend.sparse_mla_builders import (
+    bind_nope_a5_sparse_mla_logical,
+)
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_primary_dtype,
+    strip_legacy_port_shapes,
+)
+from mindie_agent.sim.prediction.implementation_selection import is_caller_pinned_binding
 from mindie_agent.sim.prediction.memory_traffic import require_machine_memory_hierarchy
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import FIA_ABI, FLASH_ABI
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -78,7 +125,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
     from mindie_agent.sim.schema.workload import RequestView
@@ -199,28 +245,46 @@ def dense_mla_default(
                      if not reason else {}))}
 
 
+def reorder_fused_index_slices_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str,
+) -> tuple[LogicalOpNode, ...]:
+    """Order ``index_k``/``index_norm`` slice before ``index_weights`` slice off ``k_weights_proj``."""
+    if (not any(node.op_id == f"{prefix}.k_weights_proj" for node in nodes)
+            or any(node.stream for node in nodes if node.op_id.startswith(f"{prefix}.index_"))):
+        return tuple(nodes)
+    weights_id, key_id, norm_id = f"{prefix}.index_weights", f"{prefix}.index_k", f"{prefix}.index_norm"
+    ordered = list(nodes)
+    weights_idx = next((i for i, node in enumerate(ordered) if node.op_id == weights_id), None)
+    norm_idx = next((i for i, node in enumerate(ordered) if node.op_id == norm_id), None)
+    if weights_idx is None or norm_idx is None:
+        return tuple(nodes)
+    if weights_idx < norm_idx:
+        moved_ids = {weights_id}
+        for node in ordered[weights_idx + 1 : norm_idx + 1]:
+            if any(dep in moved_ids for dep in node.data_deps):
+                moved_ids.add(node.op_id)
+        if key_id in moved_ids or norm_id in moved_ids:
+            return tuple(nodes)
+        kept = [node for node in ordered if node.op_id not in moved_ids]
+        insert_at = next(i for i, node in enumerate(kept) if node.op_id == norm_id) + 1
+        ordered = kept[:insert_at] + [node for node in ordered if node.op_id in moved_ids] + kept[insert_at:]
+        weights_idx = next(i for i, node in enumerate(ordered) if node.op_id == weights_id)
+    ordered[weights_idx] = attach_control_predecessor_logical(ordered[weights_idx], norm_id)
+    return tuple(ordered)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+def finalize_mla_layer_logical(
+    nodes: Sequence[LogicalOpNode], *, prefix: str, plan: LayerPlan, mode: str,
+    parallel: ParallelSpec, is_v41: bool, layer_dcp: int, runtime: Software | None,
+) -> tuple[LogicalOpNode, ...]:
+    """Run window KV stream, sparse indexer aux stream, and fused index slice ordering in SSA."""
+    result = apply_window_mla_kv_stream_logical(
+        nodes, prefix=prefix, plan=plan, mode=mode, parallel=parallel, is_v41=is_v41, runtime=runtime,
+    )
+    result = apply_sparse_indexer_aux_stream_logical(
+        result, prefix=prefix, plan=plan, mode=mode, layer_dcp=layer_dcp, runtime=runtime,
+    )
+    return reorder_fused_index_slices_logical(result, prefix=prefix)
 
 
 def _memory_hierarchy(
@@ -230,7 +294,7 @@ def _memory_hierarchy(
     return require_machine_memory_hierarchy(machine, hierarchy=hierarchy)
 
 
-def _mla_idle_dcp_owner(
+def _mla_idle_dcp_owner_logical(
     *, prefix: str, plan: LayerPlan, stage: int, deps: str, model: ModelSpec,
     parallel: ParallelSpec, quant: QuantSpec, mode: str, runtime: Software | None,
     policy: AttentionPolicy | None, machine: Hardware | None, cp_interleave_size: int,
@@ -238,9 +302,9 @@ def _mla_idle_dcp_owner(
     local_dp_pos: int, pcp_factor: int, tp_gather: int, dp_width: int,
     physical_rank: int | None = None, explicit_physical_rank: bool = False,
     hierarchy: MemoryHierarchySpec | None = None,
-) -> AttentionResult:
+) -> LogicalAttentionResult:
     """Idle KV-owner peer in a cross-DP DCP cohort: gather Q, run attention, return partial O/LSE."""
-    b = _MlaBuilder(prefix, plan, stage, cohort_dec_views, model, mode)
+    b = LogicalMlaBuilder(prefix, plan, stage, cohort_dec_views, model, mode)
     hierarchy = _memory_hierarchy(machine, hierarchy=hierarchy)
     b.effective_l2_bytes = hierarchy.effective_l2_bytes
     heads = plan.num_heads // parallel.tp
@@ -253,10 +317,9 @@ def _mla_idle_dcp_owner(
     is_sparse = bool(plan.indexer or plan.owns_topk
                      or plan.topk_owner_layer_id >= 0
                      or plan.index_k_owner_layer_id >= 0)
-    ops: list[OpSpec] = b.ops
     requests = b.placement["requests"]
-    q_dcp, dcp_heads, _ = emit_dcp_query_gather(
-        ops, prefix=prefix, stage=stage, layer=plan.index,
+    gather_nodes, q_dcp, dcp_heads, _ = emit_dcp_query_gather_logical(
+        prefix=prefix, stage=stage, layer=plan.index,
         requests=requests, mode=mode, deps=(deps,),
         rows=0, local_heads=heads, head_width=gather_w,
         act_dtype=model.activation_dtype, tp_gather=tp_gather,
@@ -264,6 +327,11 @@ def _mla_idle_dcp_owner(
         peer_rows=peer_dec_rows, local_dp_pos=local_dp_pos,
         pcp_factor=pcp_factor,
     )
+    b.extend(attach_dcp_query_wire_bytes_logical(
+        gather_nodes, rows=0, local_heads=heads, eff_heads=dcp_heads,
+        head_width=gather_w, act_dtype=model.activation_dtype, tp_gather=tp_gather,
+        dp_width=dp_width, peer_rows=peer_dec_rows,
+    ))
     outputs: list[str] = []
     request_op = partial(
         _append_mla_request, b=b, runtime=runtime, parallel=parallel, quant=quant,
@@ -286,39 +354,43 @@ def _mla_idle_dcp_owner(
         physical_rank=physical_rank,
         explicit_dp_cohort=True,
         explicit_physical_rank=explicit_physical_rank)
-    result_ops: list[OpSpec] = b.ops
-    return AttentionResult(ops=result_ops, last=outputs[-1])
+    return LogicalAttentionResult(nodes=tuple(b.nodes), last=outputs[-1])
 
 
 def _finalize_mla_index_and_head_inputs(
-    b: _MlaBuilder, *, prefix: str, stage: int, mode: str, plan: LayerPlan, q: int,
+    b: LogicalMlaBuilder, *, prefix: str, stage: int, mode: str, plan: LayerPlan, q: int,
     valid: int, cp: int, decode_dcp: bool, sharded_indexer: bool, cp_interleave_size: int,
     compressed_latent: str | None, topk: str | None, logical_heads: int, padded_heads: int,
     q_local: str, rotary_local: str, q_dcp: str, rotary_dcp: str,
     head_contract: mla_head_padding.HeadPadding | None,
 ) -> tuple[str | None, str, str, str, str]:
-    _enforce_pre_rope_latent_order(b, compressed_latent)
+    b.nodes[:] = enforce_pre_rope_latent_order_logical(
+        b.nodes, prefix=b.prefix, compressed_latent=compressed_latent,
+    )
     attn_topk = topk
     if decode_dcp and topk and not sharded_indexer and plan.index_topk > 0:
-        ops: list[OpSpec] = b.ops
         requests = b.placement["requests"]
-        attn_topk = emit_sfa_index_remap(
-            ops, prefix=prefix, stage=stage, layer=plan.index,
+        attn_topk = b.add(emit_sfa_index_remap_logical(
+            prefix=prefix, stage=stage, layer=plan.index,
             requests=requests, mode=mode, topk_dep=topk,
             rows=max(1, valid), topk=plan.index_topk,
-            layer_dcp=cp, interleave=cp_interleave_size)
+            layer_dcp=cp, interleave=cp_interleave_size,
+        ))
     if head_contract is not None and logical_heads != padded_heads:
-        padded_inputs = mla_head_padding.query_inputs(
-            b, declaration=head_contract,
-            tokens=q, query=q_local,
-            rotary=rotary_local, plan=plan)
+        pad_nodes, padded_inputs = mla_head_padding.query_inputs_logical(
+            prefix=b.prefix, layer=b.common["layer"], stage=b.common["stage"],
+            requests=b.common["requests"], phase=b.common["phase"],
+            activation_dtype=b.model.activation_dtype, declaration=head_contract,
+            tokens=q, query=q_local, rotary=rotary_local, plan=plan,
+        )
+        b.extend(pad_nodes)
         q_local, rotary_local = padded_inputs
         if not decode_dcp:
             q_dcp, rotary_dcp = q_local, rotary_local
     return attn_topk, q_local, rotary_local, q_dcp, rotary_dcp
 
 
-def mla(
+def mla_logical(
     *, prefix: str, plan: LayerPlan, views: tuple[RequestView, ...], stage: int, deps: str,
     model: ModelSpec, parallel: ParallelSpec, quant: QuantSpec, mode: str, padded_tokens: int,
     cache_ids: Mapping[int, str], topk_ids: Mapping[int, str],
@@ -331,8 +403,8 @@ def mla(
     physical_rank: int | None = None, explicit_physical_rank: bool = False,
     abi_registry: MlaPrologAbiRegistry | None = None,
     shipping_available: Callable[[str, str], bool] | None = None,
-) -> AttentionResult:
-    """[Cohesive-Pipeline] Lower one MLA layer across prolog, KV/indexer cache, attention, and output projection."""
+) -> LogicalAttentionResult:
+    """[Cohesive-Pipeline] Lower one MLA layer natively to pure SSA ``LogicalOpNode``s."""
     prepared_views: tuple[
         tuple[RequestView, ...], int, int, int, tuple[RequestView, ...], tuple[int, ...], int,
     ] = _prepare_mla_views(
@@ -341,7 +413,7 @@ def mla(
     views, pcp_factor, tp_gather, dp_width, cohort_dec_views, peer_dec_rows, local_dp_pos = prepared_views
     if (padded_tokens == 0 and not views and layer_dcp_degree(plan, parallel) > 1
             and dp_width > 1 and cohort_dec_views):
-        return _mla_idle_dcp_owner(
+        return _mla_idle_dcp_owner_logical(
             prefix=prefix, plan=plan, stage=stage, deps=deps, model=model,
             parallel=parallel, quant=quant, mode=mode, runtime=runtime,
             policy=policy, machine=machine, cp_interleave_size=cp_interleave_size,
@@ -355,7 +427,7 @@ def mla(
         model_quant = _without_floating_index_scale(model.quant.value)
         if model_quant is not model.quant.value:
             model = replace(model, quant=Slot.of(model_quant))
-    b = _MlaBuilder(prefix, plan, stage, views, model, mode)
+    b = LogicalMlaBuilder(prefix, plan, stage, views, model, mode)
     hierarchy = _memory_hierarchy(machine, hierarchy=hierarchy)
     b.effective_l2_bytes = hierarchy.effective_l2_bytes
     dcp_flags: tuple[int, bool, bool, bool, bool, int, bool, bool, bool, int, int] = _resolve_mla_dcp_flags(
@@ -373,6 +445,14 @@ def mla(
         cp_interleave_size=cp_interleave_size, sharded_indexer=sharded_indexer,
         abi_registry=abi_registry)
     prolog, partial_rotary, paged, selected, mixed_quant = lowerings
+    arch = _resolve_arch(runtime, machine)
+    native_cache_epilogs = native_fusion_active(runtime, machine)
+    if mixed_quant is None and selected is None and not _attention_caller_pinned(runtime):
+        mixed_quant = select_a5_bf16_window_sparse_mla_lowering(
+            runtime=runtime, plan=plan, parallel=parallel, model=model,
+            views=views, padded_tokens=padded_tokens, machine=machine,
+            arch=arch, native_fusion=native_cache_epilogs,
+        )
     q, h = padded_tokens, model.hidden_size
     geometry = _resolve_mla_geometry(
         plan=plan, model=model, parallel=parallel, views=views, runtime=runtime,
@@ -388,7 +468,6 @@ def mla(
     do_rope = bool(plan.mla_do_rope)
     native_fusion = _compressor_native_fusion_active(
         runtime, machine, shipping_available=shipping_available)
-    native_cache_epilogs = native_fusion_active(runtime, machine)
     is_v41 = is_v41_replicated_cache_model(model)
     (q_local, q_unabsorbed, rotary_local, q_dcp, rotary_dcp, q_norm, valid, pcp_prefill,
      store, dcp_heads, cache_hidden, cache_views, cache_q, v4_hidden_gathered,
@@ -426,14 +505,21 @@ def mla(
     unabs_kv_b_rows = sum(int(v.kv_len) for v in unabs_views)
     kv_b_dep = None
     if unabs_kv_b_rows:
-        kv_b_input = _unabsorbed_kv_b_input(
-            b, kv_norm_id, store, rows=unabs_kv_b_rows, norm_rows=cache_q,
+        kv_b_in_nodes, kv_b_input = build_unabsorbed_kv_b_input_logical(
+            prefix=prefix, stage=b.common["stage"], layer=b.common["layer"],
+            requests=b.common["requests"], phase=parse_bridge_phase(b.common["phase"]),
+            kv_norm=kv_norm_id, store=store, rows=unabs_kv_b_rows, norm_rows=cache_q,
+            kv_lora_rank=plan.kv_lora_rank, dtype=model.activation_dtype,
             cache_read=pcp_prefill or any(view.context > 0 for view in unabs_views),
         )
-        kv_b_dep = _emit_unabsorbed_kv_b(
-            b, kv_deps=(kv_b_input,), rows=unabs_kv_b_rows,
-            heads=kv_b_heads, plan=plan, model=model,
+        b.extend(kv_b_in_nodes)
+        kv_b_nodes = emit_unabsorbed_kv_b_logical(
+            prefix=prefix, stage=b.common["stage"], layer=b.common["layer"],
+            requests=b.common["requests"], phase=b.common["phase"],
+            kv_deps=(kv_b_input,), rows=unabs_kv_b_rows, heads=kv_b_heads, plan=plan, model=model,
         )
+        b.extend(kv_b_nodes)
+        kv_b_dep = kv_b_nodes[-1].op_id
     index_inputs: tuple[Selection | None, bool, str | None, tuple[RequestView, ...] | None, int | None] = _resolve_mla_index_inputs(
         runtime=runtime, plan=plan, is_v41=is_v41, pcp_prefill=pcp_prefill,
         kpool_gathered=kpool_gathered, v4_hidden_gathered=v4_hidden_gathered,
@@ -458,7 +544,7 @@ def mla(
                                or v41_comp_gathered),
         machine=machine, store_rank_candidates=store_dcp_ranks,
         physical_rank=physical_rank, shipping_available=shipping_available)
-    index_store, topk, candidate, pool_weights = index_outputs
+    index_store, topk, candidate, _ = index_outputs
     attn_topk, q_local, rotary_local, q_dcp, rotary_dcp = _finalize_mla_index_and_head_inputs(
         b, prefix=prefix, stage=stage, mode=mode, plan=plan, q=q, valid=valid,
         cp=cp, decode_dcp=decode_dcp, sharded_indexer=sharded_indexer,
@@ -515,12 +601,233 @@ def mla(
         parallel, model, dsa_prefill, views=views, runtime=runtime,
         has_unabsorbed_prefill=has_unabsorbed_prefill,
         unabsorbed_outputs=tuple(unabsorbed_outputs))
+    b.nodes[:] = _bind_a5_sparse_attention_routes_logical(
+        b.nodes, outputs, model=model, plan=plan, views=views,
+        runtime=runtime, arch=arch, native_fusion=native_cache_epilogs,
+    )
     cache_store = long_store or store
-    ops: list[OpSpec] = b.ops
-    return AttentionResult(
-        ops=ops, last=last,
+    finalized_nodes = finalize_mla_layer_logical(
+        b.nodes, prefix=prefix, plan=plan, mode=mode,
+        parallel=parallel, is_v41=is_v41, layer_dcp=layer_dcp, runtime=runtime,
+    )
+    return LogicalAttentionResult(
+        nodes=finalized_nodes, last=last,
         cache_store_id=Slot.of(cache_store) if cache_store is not None else EMPTY_SLOT,
         index_store_id=Slot.of(index_store) if index_store is not None else EMPTY_SLOT,
         topk_id=Slot.of(topk) if topk is not None else EMPTY_SLOT,
         candidate_id=Slot.of(candidate) if candidate is not None else EMPTY_SLOT,
     )
+
+
+_A5_FLOAT_KV_DTYPES = frozenset({"bf16", "fp16"})
+
+
+def _attention_caller_pinned(runtime: Software | None) -> bool:
+    return (
+        is_caller_pinned_binding(runtime, "families", "attention")
+        or any(
+            is_caller_pinned_binding(runtime, "recipes", recipe)
+            for recipe in ("latent_attention0", "latent_attention_batch")
+        )
+    )
+
+
+def _bind_a5_fp8_qsfa_node_logical(
+    node: LogicalOpNode, *, model: ModelSpec, plan: LayerPlan, cache_dtype: str,
+    rows: int, heads: int, topk: int, sequences: tuple[SequenceLengthPair, ...],
+    request_shapes: tuple[RequestShapeRecord, ...],
+) -> LogicalOpNode:
+    """Bind A5 RoPE+FP8-KV dense sparse MLA to ``KvQuantSparseFlashAttentionVllm``."""
+    cp_deg = max(1, node.sharding.cp.value_or(1))
+    query_tokens = sum(pair.query for pair in sequences) or rows
+    act_code = parse_dtype_code(model.activation_dtype)
+    kv_code = parse_dtype_code(cache_dtype)
+    qk_dim = plan.kv_lora_rank + plan.qk_rope_head_dim
+    index_geom = AttentionIndexGeometry(
+        query_rows=Slot.of(query_tokens), logical_heads=Slot.of(heads),
+        physical_heads=Slot.of(heads), head_dim=Slot.of(plan.kv_lora_rank),
+        context_partitions=Slot.of(cp_deg), top_k=Slot.of(topk),
+        kv_lengths=tuple(pair.context for pair in sequences),
+    )
+    native_contract = Slot.of(NativeAttentionContract(
+        abi=SymbolName(PACKED_KERNEL),
+        geometry=AttentionKernelSpec(
+            variant="mla_decode" if node.role in {"decode", "draft"} else "paged_mla",
+            phase="prefill" if node.role == "prefill" else "decode",
+            query_tokens=query_tokens, num_q_heads=heads,
+            head_dim=qk_dim, v_head_dim=plan.kv_lora_rank,
+            sequences=tuple((pair.query, pair.context) for pair in sequences),
+            batch_size=max(1, len(sequences)), return_lse=True,
+            kv_dtype=kv_code, query_dtype=act_code, output_dtype=act_code, fa_quant_mode="fp8",
+            mla=Slot.of(MlaParams(
+                plan.kv_lora_rank, q_lora_rank=plan.q_lora_rank,
+                qk_nope_head_dim=plan.qk_nope_head_dim, qk_rope_head_dim=plan.qk_rope_head_dim,
+                v_head_dim=plan.kv_lora_rank, head_padding_to=heads,
+            )),
+            paged=Slot.of(PagedAttentionParams(selected_tokens=Slot.of(topk))),
+            cp=Slot.of(ContextParallelParams(
+                pcp_degree=1, dcp_degree=cp_deg, cp_rank=0,
+                cp_mode="dcp_gather" if cp_deg > 1 else "none",
+            )),
+        ),
+    ))
+    out_shape = (query_tokens, heads, plan.kv_lora_rank)
+    out_tensor = TensorGeometry(PortName("output"), Slot.of(act_code), Slot.of(out_shape))
+    attention = node.execution.attention
+    if attention.attention_tensor_view.present:
+        attention = replace(
+            attention,
+            attention_tensor_view=Slot.of(replace(
+                attention.attention_tensor_view.value, output=Slot.of(out_tensor),
+            )),
+        )
+    ssa = LogicalGraphBuilder(
+        layer_idx=node.layer_idx, role=node.role, stage=node.stage, requests=node.requests,
+    )
+    q_val = ssa.input("q", out_shape, act_code)
+    ssa.attention(
+        q_val, kind="mla", v_head_dim=plan.kv_lora_rank, output_dtype=Slot.of(act_code),
+        attention_contract=native_contract, name=node.op_id,
+        stream=node.stream, capture=node.capture,
+    )
+    (emitted,) = ssa.emit_logical_nodes()
+    return replace(
+        emitted, semantic_kind=node.semantic_kind,
+        data_deps=node.data_deps, control_deps=node.control_deps,
+        input_producers=node.input_producers, quant=node.quant,
+        sharding=node.sharding, semantics=node.semantics,
+        provenance=node.provenance, source_boundary="kernel",
+        ports=replace(
+            strip_legacy_port_shapes(node.ports),
+            request_shapes=request_shapes, tensor_outputs=(out_tensor,),
+        ),
+        execution=replace(
+            node.execution,
+            lowering=replace(
+                node.execution.lowering,
+                program_kind=Slot.of(op_enums.parse_program_kind("indexed_attention")),
+                kernel=Slot.of(SymbolName(PACKED_KERNEL)),
+                native_kind=Slot.of(SymbolName(cann_symbols.KvQuantSparseFlashAttentionVllm)),
+            ),
+            attention=replace(
+                attention,
+                indexed_attention_geometry=Slot.of(index_geom),
+                attention_contract=native_contract,
+            ),
+        ),
+    )
+
+
+def _bind_a5_float_sfa_prefill_node_logical(
+    node: LogicalOpNode, *, plan: LayerPlan, rows: int, heads: int,
+    sequences: tuple[SequenceLengthPair, ...], request_shapes: tuple[RequestShapeRecord, ...],
+) -> LogicalOpNode:
+    """Bind A5 BF16/FP16 dense sparse MLA prefill to ``SparseFlashAttentionVllm``."""
+    float_caller = cann_symbols.SparseFlashAttentionVllm
+    query_tokens = sum(seq.query for seq in sequences) or rows
+    out_shape = (query_tokens, heads, plan.kv_lora_rank)
+    out_layout = TensorLayoutDeclaration(
+        shape=Slot.of(out_shape),
+        storage_shape=Slot.of((max(rows, query_tokens), heads, plan.kv_lora_rank)),
+    )
+    out_geom = TensorGeometry(
+        PortName("output"), Slot.of(node_primary_dtype(node)), Slot.of(out_shape),
+        layout=Slot.of(out_layout),
+    )
+    kernels = node.execution.kernels.value_or(KernelExecutionDeclarations())
+    return replace(
+        node,
+        ports=replace(
+            node.ports, request_shapes=request_shapes,
+            tensor_outputs=node.ports.tensor_outputs or (out_geom,),
+            output_layout=node.ports.output_layout if node.ports.output_layout.present else Slot.of(out_layout),
+        ),
+        execution=replace(
+            node.execution,
+            lowering=replace(node.execution.lowering, native_kind=Slot.of(SymbolName(float_caller))),
+            kernels=Slot.of(replace(kernels, paired_float_sfa=Slot.of(True))),
+        ),
+    )
+
+
+def _bind_a5_sparse_attention_routes_logical(
+    nodes: Sequence[LogicalOpNode], outputs: Sequence[str], *, model: ModelSpec, plan: LayerPlan,
+    views: Sequence[RequestView], runtime: Software | None, arch: str, native_fusion: bool,
+) -> tuple[LogicalOpNode, ...]:
+    """Close A5 dense sparse-MLA frontend routing gaps purely from structural traits."""
+    is_sparse_layer = bool(
+        plan.indexer or plan.owns_topk
+        or plan.topk_owner_layer_id >= 0
+        or plan.index_k_owner_layer_id >= 0
+    )
+    if (
+        not native_fusion or arch != "A5" or _attention_caller_pinned(runtime)
+        or plan.cache_kind != "dense" or plan.mla_variant != "latent_mla"
+        or not is_sparse_layer or int(plan.index_topk) <= 0
+        or plan.noncausal_attention or plan.window
+        or str(model.activation_dtype).strip().lower() != "bf16"
+    ):
+        return tuple(nodes)
+    by_request, output_ids = {view.request_id: view for view in views}, set(outputs)
+    updated = list(nodes)
+    insertions: list[tuple[int, LogicalOpNode]] = []
+    for index, node in enumerate(updated):
+        if (
+            node.op_id not in output_ids or node.semantic_kind != "attention"
+            or node.source_boundary or node.execution.lowering.native_kind.present
+            or node.execution.attention.attention_contract.present
+            or (node.execution.kernels.present and node.execution.kernels.value.paired_float_sfa.value_or(False))
+            or node.role not in {"decode", "prefill", "draft"}
+        ):
+            continue
+        attention = node.execution.attention
+        geometry = attention.indexed_attention_geometry
+        if not geometry.present or not geometry.value.top_k.value_or(0):
+            continue
+        resolved_fmt = cache_format(model, "mla_kv", plan=Slot.of(plan), phase=node.role)
+        cache_dtype = canonical_format(resolved_fmt.dtype)
+        rows, heads = attention.query_rows.value_or(0), attention.heads.value_or(0)
+        if not rows or not heads:
+            continue
+        request_shapes = tuple(
+            RequestShapeRecord(r, (by_request[r].q_len, by_request[r].context))
+            for r in node.requests if r in by_request
+        )
+        sequences = (
+            tuple(
+                SequenceLengthPair(by_request[r].q_len, by_request[r].context + by_request[r].q_len)
+                for r in node.requests if r in by_request
+            )
+            or attention.sequences
+        )
+        topk = geometry.value.top_k.value_or(int(plan.index_topk))
+        if plan.qk_rope_head_dim > 0 and cache_dtype in FP8_FORMATS:
+            if not 1 <= heads <= MAX_HEADS:
+                continue
+            updated[index] = _bind_a5_fp8_qsfa_node_logical(
+                node, model=model, plan=plan, cache_dtype=cache_dtype,
+                rows=rows, heads=heads, topk=topk, sequences=sequences, request_shapes=request_shapes,
+            )
+            continue
+        if (
+            node.role == "prefill" and node.sharding.cp.value_or(1) == 1
+            and cache_dtype in _A5_FLOAT_KV_DTYPES
+            and cache_dtype == canonical_format(model.kv_dtype)
+            and canonical_format(node_primary_dtype(node).value) == cache_dtype
+            and (heads <= SFA_MAX_GENERIC_QUERY_GROUP_SIZE or heads == SFA_PADDED_QUERY_GROUP_SIZE)
+        ):
+            if plan.qk_rope_head_dim == 0:
+                meta_node, bound_node = bind_nope_a5_sparse_mla_logical(
+                    node, plan=plan, rows=rows, heads=heads, topk=topk,
+                    sequences=sequences, request_shapes=request_shapes,
+                )
+                insertions.append((index, meta_node))
+                updated[index] = bound_node
+            else:
+                updated[index] = _bind_a5_float_sfa_prefill_node_logical(
+                    node, plan=plan, rows=rows, heads=heads,
+                    sequences=sequences, request_shapes=request_shapes,
+                )
+    for offset, (idx, meta_node) in enumerate(insertions):
+        updated.insert(idx + offset, meta_node)
+    return tuple(updated)

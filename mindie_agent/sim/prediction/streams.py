@@ -22,7 +22,7 @@
   ``O(|V| * |queues|)`` vector clocks keyed by ``(stage, stream_id)``.
 [Timeouts & Locks] O(|V| * |queues| + |E|) validation and deterministic owner
   binding; no I/O or locks.
-[Side-Effect Policy] Returns new immutable OpSpec, Stage, Program, Resource
+[Side-Effect Policy] Returns new immutable LogicalOpNode, Stage, Program, Resource
   and StreamOwners records; never mutates inputs.
 """
 from __future__ import annotations
@@ -42,13 +42,13 @@ from typing import (
     runtime_checkable,
 )
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.engine import Allocation, Engine, Event
 from mindie_agent.sim.prediction.ownership import unit_group
 from mindie_agent.sim.prediction.runtime.stage import Program, ProgramRuntime, Stage
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.physical_mechanisms import (
     MAIN_STREAM as MAIN_STREAM,
 )
@@ -586,33 +586,36 @@ def check_work_against_stream_budget(
         raise ModelingError(f"stream_zero_aiv_budget:{stream_id}:{label}")
 
 
-def _bind_disjoint_stage(
-    aic_res: list[str], aiv_res: list[str],
-    placement: dict[str, tuple[int, ...]],
-    owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
-    stream_id: StreamId, coupled: bool,
+def _bind_coupled_slice(
+    aic_res: list[str], aiv_res: list[str], placement: dict[str, tuple[int, ...]],
+    aic_base: tuple[int, ...], aiv_base: tuple[int, ...],
+    owners: StreamOwners, datapath: DatapathCapabilitySpec, *, stream_id: StreamId,
 ) -> dict[str, tuple[int, ...]]:
+    aic_pool, aiv_pool = proportional_coupled_placement(owners, datapath, stream_id=stream_id)
+    orig_aic = next((placement[r] for r in aic_res if r in placement), None)
+    orig_aiv = next((placement[r] for r in aiv_res if r in placement), None)
+    aic_slice, aiv_slice = _proportional_pair(
+        _remap_units(orig_aic, aic_base) if orig_aic else aic_pool,
+        _remap_units(orig_aiv, aiv_base) if orig_aiv else aiv_pool,
+        datapath.aic_count, datapath.aiv_count, stream_id=stream_id,
+    )
     pool_by_res: dict[str, tuple[int, ...]] = {}
+    for res_list, slc, base in ((aic_res, aic_slice, aic_base), (aiv_res, aiv_slice, aiv_base)):
+        for res in res_list:
+            placement[res], pool_by_res[res] = slc, base
+    return pool_by_res
+
+
+def _bind_disjoint_stage(
+    aic_res: list[str], aiv_res: list[str], placement: dict[str, tuple[int, ...]],
+    owners: StreamOwners, datapath: DatapathCapabilitySpec, *, stream_id: StreamId, coupled: bool,
+) -> dict[str, tuple[int, ...]]:
     if coupled and aic_res and aiv_res:
-        aic_pool, aiv_pool = proportional_coupled_placement(owners, datapath, stream_id=stream_id)
-        orig_aic = next((placement[r] for r in aic_res if r in placement), None)
-        orig_aiv = next((placement[r] for r in aiv_res if r in placement), None)
-        mapped_aic = _remap_units(orig_aic, owners.aic) if orig_aic else aic_pool
-        mapped_aiv = _remap_units(orig_aiv, owners.aiv) if orig_aiv else aiv_pool
-        aic_slice, aiv_slice = _proportional_pair(
-            mapped_aic, mapped_aiv, datapath.aic_count, datapath.aiv_count, stream_id=stream_id,
-        )
-        for res in aic_res:
-            placement[res] = aic_slice
-            pool_by_res[res] = owners.aic
-        for res in aiv_res:
-            placement[res] = aiv_slice
-            pool_by_res[res] = owners.aiv
-        return pool_by_res
+        return _bind_coupled_slice(aic_res, aiv_res, placement, owners.aic, owners.aiv, owners, datapath, stream_id=stream_id)
+    pool_by_res: dict[str, tuple[int, ...]] = {}
     for res_list, pool in ((aic_res, owners.aic), (aiv_res, owners.aiv)):
         for res in res_list:
-            placement[res] = _remap_units(placement.get(res), pool)
-            pool_by_res[res] = pool
+            placement[res], pool_by_res[res] = _remap_units(placement.get(res), pool), pool
     return pool_by_res
 
 
@@ -881,20 +884,9 @@ def _bind_shared_stage(
                     placement[res] = _remap_units(orig, pool)
                     pool_by_res[res] = pool
     if coupled and aic_res and aiv_res and owners.pool_aic and owners.pool_aiv:
-        aic_pool, aiv_pool = proportional_coupled_placement(owners, datapath, stream_id=stream_id)
-        orig_aic = next((placement[r] for r in aic_res if r in placement), None)
-        orig_aiv = next((placement[r] for r in aiv_res if r in placement), None)
-        mapped_aic = _remap_units(orig_aic, owners.pool_aic) if orig_aic else aic_pool
-        mapped_aiv = _remap_units(orig_aiv, owners.pool_aiv) if orig_aiv else aiv_pool
-        aic_slice, aiv_slice = _proportional_pair(
-            mapped_aic, mapped_aiv, datapath.aic_count, datapath.aiv_count, stream_id=stream_id,
-        )
-        for res in aic_res:
-            placement[res] = aic_slice
-            pool_by_res[res] = owners.pool_aic
-        for res in aiv_res:
-            placement[res] = aiv_slice
-            pool_by_res[res] = owners.pool_aiv
+        pool_by_res.update(_bind_coupled_slice(
+            aic_res, aiv_res, placement, owners.pool_aic, owners.pool_aiv, owners, datapath, stream_id=stream_id,
+        ))
     return coupled, pool_by_res
 
 
@@ -1443,43 +1435,39 @@ def _group_stages(program: Program) -> tuple[Stage, ...]:
     return ()
 
 
-def _validate_pipeline_program(
-    program: PipelineProgram,
+def _validate_stage_block(
+    stages: Sequence[Stage],
     datapath: DatapathCapabilitySpec | None,
     *,
     stream_id: StreamId,
     vkw: _StreamValidation,
+    live: Mapping[str, tuple[str, frozenset[int]]] | None = None,
+) -> dict[str, tuple[str, frozenset[int]]]:
+    next_live = _validate_stage_sequence_grants(stages, stream_id=stream_id, live=live)
+    for stage in stages:
+        validate_stage_owners(stage, datapath, **vkw)
+    return next_live
+
+
+def _validate_pipeline_program(
+    program: PipelineProgram, datapath: DatapathCapabilitySpec | None, *, stream_id: StreamId, vkw: _StreamValidation,
 ) -> None:
     count = int(program.count)
     if count <= 0:
         return
-    prefix = (
-        min(count, _HOMOGENEOUS_VALIDATE_TILES)
-        if program.homogeneous else min(count, _PIPELINE_VALIDATE_WINDOW)
-    )
+    prefix = min(count, _HOMOGENEOUS_VALIDATE_TILES if program.homogeneous else _PIPELINE_VALIDATE_WINDOW)
     live: dict[str, tuple[str, frozenset[int]]] = {}
     for idx in range(prefix):
-        tile_stages = tuple(program.tile(idx))
-        live = _validate_stage_sequence_grants(tile_stages, stream_id=stream_id, live=live)
-        for stage in tile_stages:
-            validate_stage_owners(stage, datapath, **vkw)
+        live = _validate_stage_block(tuple(program.tile(idx)), datapath, stream_id=stream_id, vkw=vkw, live=live)
     if count > prefix:
-        tail_stages = tuple(program.tile(count - 1))
-        _validate_stage_sequence_grants(tail_stages, stream_id=stream_id)
-        for stage in tail_stages:
-            validate_stage_owners(stage, datapath, **vkw)
+        _validate_stage_block(tuple(program.tile(count - 1)), datapath, stream_id=stream_id, vkw=vkw)
 
 
 def validate_program_owners(
-    program: Program | NativeProgram | QueuedStore,
-    datapath: DatapathCapabilitySpec | None,
-    *,
-    resource_names: Mapping[str, str],
-    resource_units: Mapping[str, int] | tuple[()] = (),
-    owners: StreamOwners | None = None,
-    stream_id: StreamId = MAIN_STREAM,
-    pool_names: Mapping[str, str] | None = None,
-    pool_units: Mapping[str, int] | None = None,
+    program: Program | NativeProgram | QueuedStore, datapath: DatapathCapabilitySpec | None, *,
+    resource_names: Mapping[str, str], resource_units: Mapping[str, int] | tuple[()] = (),
+    owners: StreamOwners | None = None, stream_id: StreamId = MAIN_STREAM,
+    pool_names: Mapping[str, str] | None = None, pool_units: Mapping[str, int] | None = None,
     require_placement: bool = True,
 ) -> None:
     """Recursively validate post-binding per-owner placements and grant/release parity."""
@@ -1496,21 +1484,16 @@ def validate_program_owners(
 
     vkw = _StreamValidation(
         resource_names=resource_names, resource_units=resource_units, owners=owners,
-        stream_id=stream_id, pool_names=pool_names, pool_units=pool_units,
-        require_placement=require_placement,
+        stream_id=stream_id, pool_names=pool_names, pool_units=pool_units, require_placement=require_placement,
     )
     if isinstance(program, QueuedStore):
         _validate_queued_store(
-            program, datapath,
-            resource_names=resource_names, resource_units=resource_units,
-            owners=owners, stream_id=stream_id,
-            require_placement=require_placement,
+            program, datapath, resource_names=resource_names, resource_units=resource_units,
+            owners=owners, stream_id=stream_id, require_placement=require_placement,
         )
         return
     if isinstance(program, KernelProgram):
-        _validate_stage_sequence_grants(program.stages, stream_id=stream_id)
-        for stage in program.stages:
-            validate_stage_owners(stage, datapath, **vkw)
+        _validate_stage_block(program.stages, datapath, stream_id=stream_id, vkw=vkw)
         return
     if isinstance(program, ParallelProgram):
         for child in program.programs:
@@ -1521,21 +1504,13 @@ def validate_program_owners(
         return
     if isinstance(program, PipelineTemplateProgram):
         tmpl = program.template
-        live = _validate_stage_sequence_grants(tmpl.setup, stream_id=stream_id)
-        for stage in tmpl.setup:
-            validate_stage_owners(stage, datapath, **vkw)
+        live = _validate_stage_block(tmpl.setup, datapath, stream_id=stream_id, vkw=vkw)
         for phase in (*tmpl.phases, *tmpl.motif_phases):
-            phase_live = _validate_stage_sequence_grants(phase.stages, stream_id=stream_id, live=live)
-            for stage in phase.stages:
-                validate_stage_owners(stage, datapath, **vkw)
+            phase_live = _validate_stage_block(phase.stages, datapath, stream_id=stream_id, vkw=vkw, live=live)
             for group in phase.residue_stages:
-                _validate_stage_sequence_grants(group, stream_id=stream_id, live=live)
-                for stage in group:
-                    validate_stage_owners(stage, datapath, **vkw)
+                _validate_stage_block(group, datapath, stream_id=stream_id, vkw=vkw, live=live)
             live = phase_live
-        _validate_stage_sequence_grants(tmpl.drain, stream_id=stream_id, live=live)
-        for stage in tmpl.drain:
-            validate_stage_owners(stage, datapath, **vkw)
+        _validate_stage_block(tmpl.drain, datapath, stream_id=stream_id, vkw=vkw, live=live)
         return
     if isinstance(program, NativeProgram):
         validate_program_owners(program.program, datapath, **vkw)
@@ -1547,11 +1522,8 @@ def validate_program_owners(
         case _ProgramWrapper(program=wrapped) if wrapped is not None:
             validate_program_owners(wrapped, datapath, **vkw)
             return
-    stages = _group_stages(program)
-    if stages:
-        _validate_stage_sequence_grants(stages, stream_id=stream_id)
-        for stage in stages:
-            validate_stage_owners(stage, datapath, **vkw)
+    if stages := _group_stages(program):
+        _validate_stage_block(stages, datapath, stream_id=stream_id, vkw=vkw)
         return
     match program:
         case _ProgramGroup(programs=children) if isinstance(children, tuple):
@@ -1579,13 +1551,14 @@ def _topological_order(n_nodes: int, edges: list[set[int]], error_code: str) -> 
     return order
 
 
-def lower_stream_edges(ops: tuple[OpSpec, ...], plan: StreamPlan, /) -> tuple[OpSpec, ...]:
-    """Bind N streams, verify O(|V|*|queues|) transitive FIFO+event reachability, and keep DAG order."""
-    op_ids = tuple(op.op_id for op in ops)
-    index_of = {op_id: i for i, op_id in enumerate(op_ids)}
-    known = set(op_ids)
-    valid_lanes = set(plan.lane_ids())
+def _plan_stream_edges_logical(
+    nodes: tuple[LogicalOpNode, ...], plan: StreamPlan,
+) -> tuple[list[int], dict[str, StreamId], dict[str, list[str]]]:
+    """Verify O(|V|*|queues|) transitive FIFO+event reachability and topological order on SSA nodes."""
+    from mindie_agent.sim.prediction.fusion_regions import lookup_or
 
+    op_ids = tuple(node.op_id for node in nodes)
+    index_of, known, valid_lanes = {oid: i for i, oid in enumerate(op_ids)}, set(op_ids), set(plan.lane_ids())
     stream_of: dict[str, StreamId] = {}
     for op_id, stream_id in plan.assignments:
         if op_id not in known:
@@ -1597,32 +1570,23 @@ def lower_stream_edges(ops: tuple[OpSpec, ...], plan: StreamPlan, /) -> tuple[Op
         stream_of[op_id] = stream_id
     for op_id in op_ids:
         stream_of.setdefault(op_id, MAIN_STREAM)
-
-    # Key FIFO queues by (op.stage, stream_id) matching execution.py (replica, stage, stream).
     queue_order: dict[tuple[int, StreamId], list[int]] = {}
-    queue_id_of: list[int] = []
-    pos_in_queue: list[int] = []
     queue_ids: dict[tuple[int, StreamId], int] = {}
-    for i, op in enumerate(ops):
-        qkey = (int(op.stage), stream_of[op.op_id])
-        qid = queue_ids.get(qkey)
-        if qid is None:
-            qid = len(queue_ids)
-            queue_ids[qkey] = qid
-            queue_order[qkey] = []
-        queue_id_of.append(qid)
+    queue_id_of, pos_in_queue = list[int](), list[int]()
+    for i, node in enumerate(nodes):
+        qkey = (int(node.stage), stream_of[node.op_id])
+        if qkey not in queue_ids:
+            queue_ids[qkey], queue_order[qkey] = len(queue_ids), []
+        queue_id_of.append(queue_ids[qkey])
         pos_in_queue.append(len(queue_order[qkey]))
         queue_order[qkey].append(i)
-
     seen_events: set[str] = set()
     event_waits_for: dict[str, list[str]] = {op_id: [] for op_id in op_ids}
     n_ops = len(op_ids)
     sync_edges: list[set[int]] = [set() for _ in range(n_ops)]
-
     for q_indices in queue_order.values():
         for prev_i, next_i in zip(q_indices, q_indices[1:], strict=False):
             sync_edges[prev_i].add(next_i)
-
     for event in plan.events:
         if event.event_id in seen_events:
             raise ModelingError(f"stream_duplicate_event:{event.event_id}")
@@ -1643,48 +1607,45 @@ def lower_stream_edges(ops: tuple[OpSpec, ...], plan: StreamPlan, /) -> tuple[Op
                 raise ModelingError(f"stream_event_wait_stream_mismatch:{event.event_id}:{target}")
             event_waits_for[target].append(event.record_after)
             sync_edges[rec_i].add(index_of[target])
-
-    # Collect same-stage cross-stream data dependencies; fast-path skip vector clocks when none exist.
-    cross_deps: list[tuple[int, int]] = []
-    for i, op in enumerate(ops):
-        c_stage, c_stream = int(op.stage), stream_of[op.op_id]
-        for dep in op.deps:
-            if dep not in known:
-                continue
-            d_idx = index_of[dep]
-            if int(ops[d_idx].stage) == c_stage and stream_of[dep] != c_stream:
-                cross_deps.append((d_idx, i))
-
+    node_deps = tuple((*node.data_deps, *node.control_deps) for node in nodes)
+    cross_deps = [
+        (index_of[dep], i) for i, node in enumerate(nodes) for dep in node_deps[i]
+        if dep in known and int(nodes[index_of[dep]].stage) == int(node.stage) and stream_of[dep] != stream_of[node.op_id]
+    ]
     if cross_deps:
-        sync_topo = _topological_order(n_ops, sync_edges, "stream_event_cycle")
         vclock: list[dict[int, int]] = [{queue_id_of[i]: pos_in_queue[i]} for i in range(n_ops)]
-        for u in sync_topo:
+        for u in _topological_order(n_ops, sync_edges, "stream_event_cycle"):
             vc_u = vclock[u]
             for v in sync_edges[u]:
                 vc_v = vclock[v]
                 for qid, pos in vc_u.items():
-                    if pos > vc_v.get(qid, -1):
+                    if qid not in vc_v or pos > vc_v[qid]:
                         vc_v[qid] = pos
         for d_idx, c_idx in cross_deps:
-            if vclock[c_idx].get(queue_id_of[d_idx], -1) < pos_in_queue[d_idx]:
-                raise ModelingError(
-                    f"stream_cross_dependency_missing_event:{op_ids[d_idx]}->{op_ids[c_idx]}"
-                )
-
-    combined_edges: list[set[int]] = [set(adj) for adj in sync_edges]
-    for i, op in enumerate(ops):
-        for dep in op.deps:
+            if lookup_or(vclock[c_idx], queue_id_of[d_idx], -1) < pos_in_queue[d_idx]:
+                raise ModelingError(f"stream_cross_dependency_missing_event:{op_ids[d_idx]}->{op_ids[c_idx]}")
+    combined_edges = [set(adj) for adj in sync_edges]
+    for i, deps in enumerate(node_deps):
+        for dep in deps:
             if dep in known:
                 combined_edges[index_of[dep]].add(i)
-    topo_order = _topological_order(n_ops, combined_edges, "stream_event_cycle")
+    return _topological_order(n_ops, combined_edges, "stream_event_cycle"), stream_of, event_waits_for
 
-    lowered: list[OpSpec] = []
-    for i in topo_order:
-        op = ops[i]
-        extra_deps = event_waits_for[op.op_id]
-        merged_deps = tuple(dict.fromkeys((*op.deps, *extra_deps), False)) if extra_deps else op.deps
-        lowered.append(replace(op, deps=merged_deps, stream=stream_of[op.op_id]))
-    return tuple(lowered)
+
+def lower_stream_edges(
+    ops: tuple[LogicalOpNode, ...], plan: StreamPlan, /,
+) -> tuple[LogicalOpNode, ...]:
+    """Bind N streams, verify O(|V|*|queues|) transitive FIFO+event reachability, and keep DAG order."""
+    if not ops:
+        return ()
+    topo_order, stream_of, waits = _plan_stream_edges_logical(ops, plan)
+    return tuple(
+        replace(
+            ops[i],
+            control_deps=tuple(dict.fromkeys((*ops[i].control_deps, *extra), False)) if (extra := waits[ops[i].op_id]) else ops[i].control_deps,
+            stream=stream_of[ops[i].op_id],
+        ) for i in topo_order
+    )
 
 
 __all__ = [

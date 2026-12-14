@@ -471,6 +471,24 @@ def _validate_timeout(timeout: float) -> float:
     return min(float(timeout), MAX_TIMEOUT_SECONDS)
 
 
+def profile_iteration_options(
+    action: str, delay_iterations: int | None, max_iterations: int | None,
+) -> dict[str, int]:
+    """Return only explicit vLLM start overrides. Zero max would enable unbounded collection."""
+    options: dict[str, int] = {}
+    if delay_iterations is not None:
+        if type(delay_iterations) is not int or delay_iterations < 0:
+            raise ValueError("delay_iterations must be a non-negative integer")
+        options["delay_iterations"] = delay_iterations
+    if max_iterations is not None:
+        if type(max_iterations) is not int or max_iterations <= 0:
+            raise ValueError("max_iterations must be a positive integer")
+        options["max_iterations"] = max_iterations
+    if options and action != "start_profile":
+        raise ValueError("iteration limits are only valid for start_profile")
+    return options
+
+
 def post_profile_action(
     endpoint: str,
     action: str,
@@ -479,6 +497,8 @@ def post_profile_action(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     request_id: str | None = None,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
 ) -> dict[str, Any]:
     """Send one explicit control request and classify its external effect.
 
@@ -487,6 +507,7 @@ def post_profile_action(
     """
     if action not in ALLOWED_ACTIONS:
         raise ValueError(f"unsupported action {action!r}; allowed {ALLOWED_ACTIONS}")
+    options = profile_iteration_options(action, delay_iterations, max_iterations)
     timeout = _validate_timeout(timeout)
     if not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
         raise ValueError("max_response_bytes must be a positive integer")
@@ -499,6 +520,8 @@ def post_profile_action(
         request_id=request_id,
         started_at=started_at,
     )
+    if options:
+        result["requested_iterations"] = options
     parts, issues = _endpoint_parts(endpoint)
     if issues or parts is None:
         result["error"] = {"code": "endpoint_invalid", "message": issues[0]["message"] if issues else "invalid endpoint"}
@@ -528,7 +551,7 @@ def post_profile_action(
         connection.request(
             "POST",
             path,
-            body=b"",
+            body=json.dumps(options).encode("utf-8") if options else b"",
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
@@ -793,7 +816,7 @@ class ProfileController:
                 self.state = "closed"
         self._persist_or_warn(result)
 
-    def _dispatch(self, action: str) -> dict[str, Any]:
+    def _dispatch(self, action: str, **options: int) -> dict[str, Any]:
         request_id = uuid.uuid4().hex
         endpoint = self.window.endpoint
         execution_id = self.window.execution_id
@@ -819,6 +842,7 @@ class ProfileController:
         result = post_profile_action(
             endpoint, action, execution_id=execution_id, timeout=self.timeout,
             max_response_bytes=self.max_response_bytes, request_id=request_id,
+            **options,
         )
         if result["status"] != "unknown":
             self.state, self.pending_unknown = previous_state, None
@@ -839,8 +863,11 @@ class ProfileController:
         self._remember(result)
         return result
 
-    def start(self) -> dict[str, Any]:
+    def start(
+        self, *, delay_iterations: int | None = None, max_iterations: int | None = None,
+    ) -> dict[str, Any]:
         """Explicitly open a window; no timer and no internal retry."""
+        options = profile_iteration_options("start_profile", delay_iterations, max_iterations)
         with self._receipt_transaction():
             if self.pending_unknown is not None or self.state == "unknown":
                 return self._blocked("start_profile")
@@ -860,7 +887,7 @@ class ProfileController:
                 )
                 self._remember(result)
                 return result
-            return self._dispatch("start_profile")
+            return self._dispatch("start_profile", **options)
 
     def stop(self) -> dict[str, Any]:
         """Explicitly close the window and trigger export; no timer path."""
@@ -885,8 +912,10 @@ class ProfileController:
                 return result
             return self._dispatch("stop_profile")
 
-    def start_profile(self) -> dict[str, Any]:
-        return self.start()
+    def start_profile(
+        self, *, delay_iterations: int | None = None, max_iterations: int | None = None,
+    ) -> dict[str, Any]:
+        return self.start(delay_iterations=delay_iterations, max_iterations=max_iterations)
 
     def stop_profile(self) -> dict[str, Any]:
         return self.stop()

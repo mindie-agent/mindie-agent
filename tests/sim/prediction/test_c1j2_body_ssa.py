@@ -18,7 +18,6 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
-from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.feature_plan import (
@@ -26,9 +25,11 @@ from mindie_agent.sim.ir.feature_plan import (
     SpeculativeExecutionPolicy,
 )
 from mindie_agent.sim.ir.leaf_specs import HyperConnKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTensorView,
     OpPortContract,
+    OpQuantContract,
     PhysicalCaptureDeclaration,
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
@@ -43,12 +44,14 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.body_spec import (
     LowRankHyperConnection,
     describe_included_components,
-    pad_draft_attention_ports,
+    pad_draft_attention_ports_logical,
 )
-from mindie_agent.sim.prediction.values.typed import produced_values
+from mindie_agent.sim.prediction.frontend.matrix_replay import matrix_kernel_spec_logical
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
+from mindie_agent.sim.schema.case import RuntimeSpeculativeInput
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerPlan, LayerSequence, QuantSpec
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout
 
@@ -114,7 +117,7 @@ def _make_draft_attention_op(
     ports: OpPortContract,
     query_layout: Slot[TensorLayoutDeclaration] = EMPTY_SLOT,
     output_layout: Slot[TensorLayoutDeclaration] = EMPTY_SLOT,
-) -> OpSpec:
+) -> LogicalOpNode:
     shape = (active_rows, heads, head_dim)
     view = AttentionTensorView(
         kind=Slot.of("paged_gqa"),
@@ -126,11 +129,13 @@ def _make_draft_attention_op(
             PortName("output"), Slot.of(DTypeCode.BF16), Slot.of(shape), output_layout,
         )),
     )
-    base = vector_op(
-        op_id="draft0.s0.l0.attention", deps=("draft0.s0.l0.rope",), stage=0, layer=0,
-        requests=("r0",), elements=active_rows * heads * head_dim, ops_per_element=1,
-        dtype="bf16", family="attention", phase="draft", recipe="fused_infer_attention_score",
-        shape=Slot.of(shape), ports=ports,
+    return LogicalOpNode(
+        op_id="draft0.s0.l0.attention", semantic_kind="attention", layer_idx=0, role="draft",
+        logical_inputs=(),
+        logical_outputs=(),
+        data_deps=("draft0.s0.l0.rope",), control_deps=(), quant_role="attention",
+        stage=0, requests=("r0",), ports=ports,
+        quant=OpQuantContract(output_dtype=Slot.of(DTypeCode.BF16)),
         execution=OpExecutionContract(
             attention=OpAttentionContract(
                 attention_tensor_view=Slot.of(view),
@@ -139,7 +144,6 @@ def _make_draft_attention_op(
             ),
         ),
     )
-    return base
 
 
 def test_pad_draft_attention_ports_clears_stale_output_shape_and_preserves_narrowed_layout() -> None:
@@ -157,7 +161,7 @@ def test_pad_draft_attention_ports_clears_stale_output_shape_and_preserves_narro
         active_rows=_ACTIVE_ROWS, heads=_HEADS_SWA, head_dim=_HEAD_DIM_SWA, ports=stale_ports,
     )
 
-    (padded,) = pad_draft_attention_ports((op,), _PHYSICAL_ROWS)
+    (padded,) = pad_draft_attention_ports_logical((op,), _PHYSICAL_ROWS)
 
     assert not padded.ports.output_shape.present
     assert padded.ports.output_layout.present
@@ -169,7 +173,7 @@ def test_pad_draft_attention_ports_clears_stale_output_shape_and_preserves_narro
     assert view.output.value.shape.value == (_PHYSICAL_ROWS, _HEADS_SWA, _HEAD_DIM_SWA)
     assert view.output.value.layout.value == declared_layout
 
-    (value,) = produced_values(padded)
+    (value,) = produced_values_logical(padded)
     assert value["logical_shape"] == [_ACTIVE_ROWS, _HEADS_SWA, _HEAD_DIM_SWA]
     assert value["storage_shape"] == [_PHYSICAL_ROWS, _HEADS_SWA, _HEAD_DIM_SWA]
     assert value["write_bytes"] == float(_PHYSICAL_ROWS * _HEADS_SWA * _HEAD_DIM_SWA * _BF16_BYTES)
@@ -180,7 +184,7 @@ def test_pad_draft_attention_ports_without_preexisting_layout_keeps_capture_row_
     op = _make_draft_attention_op(
         active_rows=_ACTIVE_ROWS, heads=_HEADS_STD, head_dim=_HEAD_DIM_STD, ports=OpPortContract(),
     )
-    (padded,) = pad_draft_attention_ports((op,), _PHYSICAL_ROWS)
+    (padded,) = pad_draft_attention_ports_logical((op,), _PHYSICAL_ROWS)
 
     assert not padded.ports.output_shape.present
     assert padded.ports.output_layout.present
@@ -193,15 +197,15 @@ def test_pad_draft_attention_ports_without_preexisting_layout_keeps_capture_row_
     assert not view.output.value.layout.present
     assert view.output.value.shape.value == (_PHYSICAL_ROWS, _HEADS_STD, _HEAD_DIM_STD)
 
-    (uncaptured_val,) = produced_values(padded)
+    (uncaptured_val,) = produced_values_logical(padded)
     assert uncaptured_val["logical_shape"] == [_PHYSICAL_ROWS, _HEADS_STD, _HEAD_DIM_STD]
     assert uncaptured_val["storage_shape"] == [_PHYSICAL_ROWS, _HEADS_STD, _HEAD_DIM_STD]
 
-    captured = padded.with_capture(PhysicalCaptureDeclaration(
+    captured = replace(padded, capture=Slot.of(PhysicalCaptureDeclaration(
         graph_active_query_rows=Slot.of(_ACTIVE_ROWS),
         graph_physical_query_rows=Slot.of(_PHYSICAL_ROWS),
-    ))
-    (captured_val,) = produced_values(captured)
+    )))
+    (captured_val,) = produced_values_logical(captured)
     assert captured_val["logical_shape"] == [_ACTIVE_ROWS, _HEADS_STD, _HEAD_DIM_STD]
     assert captured_val["storage_shape"] == [_PHYSICAL_ROWS, _HEADS_STD, _HEAD_DIM_STD]
     assert captured_val["write_bytes"] == float(_PHYSICAL_ROWS * _HEADS_STD * _HEAD_DIM_STD * _BF16_BYTES)
@@ -228,13 +232,14 @@ def test_pad_draft_attention_ports_syncs_tensor_outputs_and_view_layouts_preserv
         query_layout=Slot.of(active_layout),
         output_layout=Slot.of(active_layout),
     )
-    non_attention = vector_op(
-        op_id="draft0.s0.l0.norm", deps=(), stage=0, layer=0, requests=("r0",),
-        elements=_ACTIVE_ROWS * _HEAD_DIM_STD, ops_per_element=1, dtype="bf16",
-        family="rmsnorm", phase="draft", recipe="rmsnorm",
+    non_attention = LogicalOpNode(
+        op_id="draft0.s0.l0.norm", semantic_kind="rmsnorm", layer_idx=0, role="draft",
+        logical_inputs=(),
+        logical_outputs=(TensorSpec("output", (_ACTIVE_ROWS, _HEAD_DIM_STD), DTypeCode.BF16, _ACTIVE_ROWS * _HEAD_DIM_STD * _BF16_BYTES),),
+        data_deps=(), control_deps=(), quant_role="norm", stage=0, requests=("r0",),
     )
 
-    padded_ops = pad_draft_attention_ports((non_attention, op), _PHYSICAL_ROWS)
+    padded_ops = pad_draft_attention_ports_logical((non_attention, op), _PHYSICAL_ROWS)
     assert padded_ops[0] == non_attention
     padded = padded_ops[1]
     assert not padded.ports.output_shape.present
@@ -256,7 +261,7 @@ def test_pad_draft_attention_ports_syncs_tensor_outputs_and_view_layouts_preserv
     assert padded.ports.tensor_outputs[0].layout.value == o_layout
     assert padded.ports.tensor_outputs[1] == lse_geom
 
-    primary_val, lse_val = produced_values(padded)
+    primary_val, lse_val = produced_values_logical(padded)
     assert primary_val["logical_shape"] == list(active_shape)
     assert primary_val["storage_shape"] == [_PHYSICAL_ROWS, _HEADS_STD, _HEAD_DIM_STD]
     assert primary_val["bytes"] == float(_ACTIVE_ROWS * _HEADS_STD * _HEAD_DIM_STD * _BF16_BYTES)
@@ -264,7 +269,7 @@ def test_pad_draft_attention_ports_syncs_tensor_outputs_and_view_layouts_preserv
     assert lse_val["logical_shape"] == list(lse_shape)
 
     # No-op when already padded to physical_rows.
-    assert pad_draft_attention_ports((padded,), _PHYSICAL_ROWS) == [padded]
+    assert pad_draft_attention_ports_logical((padded,), _PHYSICAL_ROWS) == (padded,)
 
 
 def test_pad_draft_attention_ports_tensor_outputs_capture_split_and_item_only_layout() -> None:
@@ -280,17 +285,17 @@ def test_pad_draft_attention_ports_tensor_outputs_capture_split_and_item_only_la
         active_rows=_ACTIVE_ROWS, heads=_HEADS_STD, head_dim=_HEAD_DIM_STD,
         ports=OpPortContract(tensor_outputs=(bare_primary,)),
     )
-    (padded_bare,) = pad_draft_attention_ports((bare_op,), _PHYSICAL_ROWS)
+    (padded_bare,) = pad_draft_attention_ports_logical((bare_op,), _PHYSICAL_ROWS)
     assert not padded_bare.ports.output_shape.present
     assert not padded_bare.ports.tensor_outputs[0].layout.present
     assert padded_bare.ports.tensor_outputs[0].shape.value == padded_shape
     assert padded_bare.ports.tensor_outputs[0].storage_bytes.value == _PHYSICAL_STD_ELEMENTS * _BF16_BYTES
 
-    captured_bare = padded_bare.with_capture(PhysicalCaptureDeclaration(
+    captured_bare = replace(padded_bare, capture=Slot.of(PhysicalCaptureDeclaration(
         graph_active_query_rows=Slot.of(_ACTIVE_ROWS),
         graph_physical_query_rows=Slot.of(_PHYSICAL_ROWS),
-    ))
-    (captured_val,) = produced_values(captured_bare)
+    )))
+    (captured_val,) = produced_values_logical(captured_bare)
     assert captured_val["logical_shape"] == list(active_shape)
     assert captured_val["storage_shape"] == list(padded_shape)
     assert captured_val["storage_bytes"] == float(_PHYSICAL_STD_ELEMENTS * _BF16_BYTES)
@@ -310,7 +315,7 @@ def test_pad_draft_attention_ports_tensor_outputs_capture_split_and_item_only_la
         active_rows=_ACTIVE_ROWS, heads=_HEADS_STD, head_dim=_HEAD_DIM_STD,
         ports=OpPortContract(tensor_outputs=(layout_primary,)),
     )
-    (padded_item,) = pad_draft_attention_ports((item_layout_op,), _PHYSICAL_ROWS)
+    (padded_item,) = pad_draft_attention_ports_logical((item_layout_op,), _PHYSICAL_ROWS)
     expected_layout = TensorLayoutDeclaration(
         shape=Slot.of(active_shape),
         strides=_STD_STRIDES,
@@ -324,7 +329,7 @@ def test_pad_draft_attention_ports_tensor_outputs_capture_split_and_item_only_la
     assert padded_item.ports.tensor_outputs[0].shape.value == active_shape
     assert padded_item.ports.tensor_outputs[0].layout.value == expected_layout
 
-    (item_val,) = produced_values(padded_item)
+    (item_val,) = produced_values_logical(padded_item)
     assert item_val["logical_shape"] == list(active_shape)
     assert item_val["storage_shape"] == list(padded_shape)
     assert item_val["layout_name"] == "TND"
@@ -343,17 +348,24 @@ def test_lowrank_hc_down_inject_retains_semantic_shape_for_textgr_and_split_comb
         quant=Slot.of(QuantSpec(name="bf16", weight_format="bf16", activation_format="bf16")),
         layer_plans=LayerSequence.from_layers((plan_layer,)),
     )
-    ops, _, _ = LowRankHyperConnection().before(
+    ops, _, _ = LowRankHyperConnection().before_logical(
         {
             "prefix": "s0.l0.attention", "plan": plan_layer, "stage": 0, "requests": ("r0",),
             "tokens": _HC_TOKENS, "model": model, "mode": "decode", "structure_block": "attention",
         },
         "input_hidden",
     )
-    (down_op,) = (op for op in ops if op.recipe == "hc_lowrank_down_inject")
-    assert down_op.semantic_shape == (_HC_TOKENS, _HC_DOWN_WIDTH, _HC_EXPANDED)
-    assert down_op.local_shape == (_HC_TOKENS, _HC_PADDED_DOWN, _HC_EXPANDED)
-    assert down_op.flops == float(_HC_FLOPS_FACTOR * _HC_TOKENS * _HC_DOWN_WIDTH * _HC_EXPANDED)
+    (down_op,) = (op for op in ops if op.execution.pointwise.hc_role == Slot.of("lowrank_down_inject"))
+    geom = down_op.logical_attrs.matrix_geometry.value
+    assert (geom.m, geom.n, geom.k) == (_HC_TOKENS, _HC_DOWN_WIDTH, _HC_EXPANDED)
+    assert (
+        down_op.ports.output_layout.value.storage_shape.value,
+        down_op.logical_inputs[0].shape,
+    ) == ((_HC_TOKENS, _HC_PADDED_DOWN), (_HC_TOKENS, _HC_EXPANDED))
+    down_spec = matrix_kernel_spec_logical(down_op, down_op.execution.matrix.value)
+    assert float(_HC_FLOPS_FACTOR * down_spec.m * down_spec.n * down_spec.k) == float(
+        _HC_FLOPS_FACTOR * _HC_TOKENS * _HC_DOWN_WIDTH * _HC_EXPANDED
+    )
 
     qwen_case = api.compose_case("qwen3.8-flash-next", _A5, options={
         "admission_mode": _PROBE, "layers": _QWEN_LAYERS, "quant": "w8a8",
@@ -391,12 +403,12 @@ def test_describe_included_components_prefers_typed_engine_feature_essence() -> 
         "prompt_tokens": _GLM_PROMPT, "output_tokens": _GLM_OUTPUT, "concurrency": _GLM_CONCURRENCY,
         "spec_method": "mtp", "mtp_proposal_tokens": _MTP_K, "mtp_acceptance_length": _GLM_ACCEPT,
     })
-    # Unresolved compose_case retains metadata resolution until L2 seals essence.
+    # Unresolved compose_case retains typed speculative_input resolution until L2 seals essence.
     assert not glm_case.runtime.engine_feature_essence.present
     assert describe_included_components(glm_case, scope="model")["draft_kind"] == "mtp"
     assert describe_included_components(glm_case, scope="body")["draft_kind"] is None
 
-    # Typed engine_feature_essence takes strict precedence over conflicting legacy metadata.
+    # Typed engine_feature_essence takes strict precedence over conflicting speculative_input.
     mtp_essence = EngineFeatureEssenceIR(speculative=SpeculativeExecutionPolicy(
         method="mtp", draft_mode="mtp", num_speculative_tokens=_MTP_K, acceptance_mode="uniform_geometric",
     ))
@@ -404,7 +416,12 @@ def test_describe_included_components_prefers_typed_engine_feature_essence() -> 
         glm_case,
         runtime=replace(
             glm_case.runtime,
-            metadata=(("draft_proposal_tokens", 0), ("draft_mode", "dspark")),
+            speculative_input=replace(
+                glm_case.runtime.speculative_input,
+                draft_proposal_tokens=0,
+                draft_proposal_tokens_declared=True,
+                draft_mode="dspark",
+            ),
             engine_feature_essence=Slot.of(mtp_essence),
         ),
     )
@@ -418,7 +435,12 @@ def test_describe_included_components_prefers_typed_engine_feature_essence() -> 
         glm_case,
         runtime=replace(
             glm_case.runtime,
-            metadata=(("draft_proposal_tokens", _MTP_K), ("draft_mode", "mtp")),
+            speculative_input=replace(
+                glm_case.runtime.speculative_input,
+                draft_proposal_tokens=_MTP_K,
+                draft_proposal_tokens_declared=True,
+                draft_mode="mtp",
+            ),
             engine_feature_essence=Slot.of(disabled_essence),
         ),
     )
@@ -432,18 +454,18 @@ def test_describe_included_components_prefers_typed_engine_feature_essence() -> 
         glm_case,
         runtime=replace(
             glm_case.runtime,
-            metadata=(),
+            speculative_input=RuntimeSpeculativeInput(),
             engine_feature_essence=Slot.of(dspark_essence),
         ),
     )
     assert describe_included_components(dspark_typed_case, scope="model")["draft_kind"] == "dspark"
 
-    bad_meta_case = replace(
-        glm_case,
-        runtime=replace(glm_case.runtime, metadata=(("draft_proposal_tokens", ["bad"]),)),
-    )
-    with pytest.raises(TypeError, match="int\\(\\) argument"):
-        describe_included_components(bad_meta_case, scope="model")
+    bad_spec_case = {
+        **glm_case.to_dict(),
+        "runtime": {**glm_case.runtime.to_dict(), "speculative_input": ["bad"]},
+    }
+    with pytest.raises(ModelingError, match="runtime_speculative_input_invalid"):
+        describe_included_components(bad_spec_case, scope="model")
 
 
 def test_live_k31_dspark_swa_and_pp2_attnres_compile_with_typed_padded_ports() -> None:

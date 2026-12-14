@@ -264,10 +264,13 @@ def sample_size(rng: random.Random, lower: int, upper: int) -> int:
 
 def sample_workload(rng: random.Random, model: ModelSpec, config: Config) -> tuple[int, int]:
     """Sample realistic serving (batch, seq_len) spanning 1..128 x 128..32768 without O(B*S^2) blowup."""
-    position_limit = dict(model.catalog_facts).get("max_position_embeddings") or (
-        dict(model.metadata).get("max_position_embeddings")
-    )
-    model_limit = 32768 + OUTPUT_TOKENS if position_limit is None else int(str(position_limit))
+    fact_limit = dict(model.catalog_facts).get("max_position_embeddings")
+    if fact_limit is not None and fact_limit:
+        model_limit = int(str(fact_limit))
+    elif model.max_position_embeddings > 0:
+        model_limit = model.max_position_embeddings
+    else:
+        model_limit = 32768 + OUTPUT_TOKENS
     upper_seq = min(32768, model_limit - OUTPUT_TOKENS)
     max_local = max(1, 128 // config.dp)
     has_gqa = any(p.attention in {"gqa", "mha", "mqa"} for p in model.layer_plans[:config.layers])
@@ -424,12 +427,17 @@ def check_dp(config: Config, case: Case, step: StepEvaluation) -> Iterator[Viola
     from mindie_agent.sim.prediction.topology import Topology
 
     for row in step.operators:
-        op = slot_value(row.op_spec)
-        if op is None:
+        node = slot_value(row.logical_op)
+        if node is None:
             continue
-        axis = slot_value(op.sharding.group_axis)
-        if axis is not None and axis.value == "tp" and op.link_bytes > 0:
-            yield Violation("4", f"tp-collective/{row.family}/{op.recipe}", str(row.occurrence))
+        axis = slot_value(node.sharding.group_axis)
+        rw = node.execution.lowering.resource_work
+        link_bytes = max(
+            float(node.sharding.wire_bytes.value_or(0.0)),
+            float(rw.value.hccl_bytes) if rw.present else 0.0,
+        )
+        if axis is not None and axis.value == "tp" and link_bytes > 0:
+            yield Violation("4", f"tp-collective/{row.family}/{row.recipe}", str(row.occurrence))
 
     # Fixed-step replay seals the primary cohort, including any replicas coupled
     # by collective execution. The request assignment is local to that cohort.
@@ -516,21 +524,24 @@ NZ_LAYOUT = re.compile(r"fractal[_ -]?nz|(?:^|[_ :])(?:nd2nz|nz2nd|nd_to_nz|nz_t
 def check_precision(config: Config, step: StepEvaluation) -> Iterator[Violation]:
     patterns = (("legacy-isa", LEGACY_ISA), ("nz-layout", NZ_LAYOUT)) if config.is_a5 else (("native-mx", NATIVE_MX),)
     for row in step.operators:
-        op = slot_value(row.op_spec)
+        node = slot_value(row.logical_op)
         fields = [row.occurrence.op_id, row.family, row.implementation, row.recipe, row.dtype]
         fields.extend(work.dtype.text_or() for work in row.work)
-        if op is not None:
-            fields.extend((op.dtype, op.layout, *(requirement.dtype.value for requirement in op.port_precision_reqs),
-                           *(dt for dt, _ in op.matrix_flops)))
-            fields.extend(str(value) for declaration in (op.ports, op.quant)
+        if node is not None:
+            fields.extend(t.dtype.value for t in (*node.logical_inputs, *node.logical_outputs))
+            if node.execution.lowering.resource_work.present:
+                fields.extend(dt for dt, _ in node.execution.lowering.resource_work.value.aic_flops)
+            fields.extend(str(value) for declaration in (node.ports, node.quant)
                           for key, value in declaration.canonical_fields(canonical_json_value).items()
                           if any(token in key for token in ("layout", "format", "dtype", "cast", "tensor_view")))
-        binding = slot_value(row.kernel_binding) or (slot_value(op.kernel_binding) if op is not None else None)
+        binding = slot_value(row.kernel_binding)
         if binding is not None:
             fields.extend((binding.arch_family, binding.kernel_id, binding.template_id, binding.recipe_id))
-        abi = slot_value(row.precision_abi) or (slot_value(op.precision_abi) if op is not None else None)
+        abi = slot_value(row.precision_abi)
         if abi is not None:
             fields.extend(str(value) for value in abi.to_dict().values())
+        if node is not None and node.quant.precision_abi_signature.present:
+            fields.append(node.quant.precision_abi_signature.value)
         for label, pattern in patterns:
             match = pattern.search("\n".join(fields))
             if match:

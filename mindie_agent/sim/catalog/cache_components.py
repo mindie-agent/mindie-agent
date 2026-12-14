@@ -15,10 +15,8 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Protocol
 
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_wire import wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
 
@@ -147,9 +145,7 @@ def owned_token_rows(rows: int, owner_spans: Slot[Sequence[tuple[int, int]]], ra
 
 
 def _runtime_recover_ssm(runtime: Slot[Software]) -> bool:
-    if not runtime.present:
-        return False
-    return runtime.value.recover_ssm or declared_field(runtime.value.metadata, "recover_ssm").value_or(False) is True
+    return runtime.present and runtime.value.recover_ssm
 
 
 def _active_state_components(model: ModelSpec, plan: LayerPlan, parallel: ParallelSpec, *,
@@ -263,12 +259,11 @@ def _gqa_layer_row_bytes(
     v_dim = int(plan.v_head_dim or k_dim)
     key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=Slot.of(plan), phase=phase)
     if int8_fa3 or key_fmt.dtype == val_fmt.dtype == "int8":
-        fields = runtime.value.metadata if runtime.present else ()
         from mindie_agent.sim.schema.stack import stack_runtime_policy
 
-        stack = str(declared_field(fields, "stack_id").value_or("") or "")
+        stack = runtime.value.stack_context.stack_id if runtime.present else ""
         overrides = stack and stack_runtime_policy(stack).quantized_kv_producer_overrides
-        role = str(declared_field(fields, "deployment_role").value_or("") or "") if overrides else ""
+        role = runtime.value.stack_context.deployment_role if runtime.present and overrides else ""
         native = model.quant.value.native_format if model.quant.present else model.activation_dtype
         producer_dtype = kv_producer_dtype("int8", native, is_mla=False, role=role)
         if producer_dtype != "int8":
@@ -343,9 +338,8 @@ def _add_index_components(
         else:
             from .speculative_state import resolve_speculative_proposals
 
-            caller = declared_field(model.metadata, "native_keypool_caller")
-            record = caller.value_or(False)
-            declared = wire_integer(record.get("tail_capacity", 0), "cache_tail_capacity_invalid") if isinstance(record, dict) else 0
+            caller = model.cache_policy.native_keypool_caller
+            declared = caller.value.tail_capacity if caller.present else 0
             proposals = resolve_speculative_proposals(runtime.value) if runtime.present else 0
             capacity = max(declared, plan.index_kpool + proposals)
             rows = capacity if capacity_padded else min(seq, capacity)
@@ -495,7 +489,7 @@ def uses_inherited_draft_cache(model: ModelSpec, draft_kind: str) -> bool:
     """True when MTP draft KV/index/pool storage follows declared LayerPlans."""
     if draft_kind != "mtp" or not model.auxiliary.present:  # ALLOWED_REFLECT: runtime or catalog view
         return False
-    if declared_field(model.metadata, "cache_allocator").value_or("") == "paired_sfa":  # ALLOWED_REFLECT: runtime or catalog view
+    if model.cache_policy.cache_allocator == "paired_sfa":
         return False
     return any(
         layer.window > 0 or layer.compress_ratio > 0 or layer.owns_index_k

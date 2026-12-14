@@ -66,6 +66,12 @@ MindIE-Agent 同时服务于 **AI 编程助手用户** 与 **昇腾底层开发�
 
 接入完成后**无需记忆任何唤醒斜杠命令**——日常写前端或通用代码时保持零打扰；一旦对话涉及昇腾环境、算子、推理框架或远端集群，Agent 会静默按需调用 MCP 工具与命令行引擎。
 
+**优化已有推理服务**时，替换下面的模型、负载、服务器和路径。有 TTFT、TPOT 或达标率要求时一并写明。还没有部署或 Profiling 时可以省略相应路径。
+
+> 帮我优化 Qwen4 在单卡 A5 上的稳态 Decode 吞吐。8 路并发，6 条输入 256 token，2 条输入 2048 token，每条输出 96 token。服务器是已登记的 `inference-a`，启动脚本在 `/srv/model/start.sh`，Profiling 在 `/srv/traces/run-1`。保持模型精度，允许使用子代理。
+
+[优化 Skill](skills/mindie-optimize/SKILL.md) 指导执行者先用已有数据和小样筛选，再用独立整网对照验收。需要自己复核时，参阅[任务分发、远端执行与指标口径](docs/cli-and-mcp.md#多宿主优化任务交接)。
+
 <details>
 <summary>🤖 <b>AI Agent 自动安装执行协议（点击展开 / Agent 读取本页时自动执行）</b></summary>
 

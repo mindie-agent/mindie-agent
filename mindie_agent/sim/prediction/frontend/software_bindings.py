@@ -12,11 +12,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, TypeAlias, TypeGuard, TypeVar
 
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import NativeSelection
 from mindie_agent.sim.ir.total_values import JsonValue, NullToken, Slot
 from mindie_agent.sim.schema.common import ModelingError
@@ -27,13 +28,12 @@ if TYPE_CHECKING:
     from typing import NotRequired, Protocol, TypedDict
 
     from mindie_agent.sim.ir.total_values import JsonObject
-    from mindie_agent.sim.schema.operators import OpSpec
 
 
-    class _LowerOp(Protocol):
+    class _LowerOpLogical(Protocol):
         def __call__(
-            self, op: OpSpec, /, **options: JsonValue,
-        ) -> OpSpec | tuple[OpSpec, ...] | list[OpSpec]: ...
+            self, node: LogicalOpNode, /, **options: JsonValue,
+        ) -> LogicalOpNode | tuple[LogicalOpNode, ...] | list[LogicalOpNode]: ...
 
 
     class _PlanRecord(TypedDict):
@@ -89,6 +89,8 @@ class Selection:
     _module: ModuleType | None
     option_fields: tuple[_OptionField, ...]
     recipes: tuple[str, ...] = ()
+    logical_entrypoints: tuple[str, ...] = ()
+    logical_lower_op: _LowerOpLogical | None = None
 
     @property
     def options(self) -> dict[str, JsonValue]:
@@ -108,8 +110,16 @@ class Selection:
     def frontend_name(self) -> str:
         return self._module.__name__ if self._module is not None else ""
 
-    def matches(self, op: OpSpec) -> bool:
-        return not self.recipes or op.recipe in self.recipes
+    def has_logical_entrypoint(self, name: str) -> bool:
+        return name in self.logical_entrypoints
+
+    def matches_logical(self, node: LogicalOpNode) -> bool:
+        if not self.recipes:
+            return True
+        if node.semantic_kind in self.recipes:
+            return True
+        sem_fam = node.execution.lowering.semantic_family
+        return sem_fam.present and sem_fam.value.value in self.recipes
 
 
 _SOFTWARE_BINDINGS = MappingProxyType({
@@ -460,6 +470,92 @@ def _frontend(name: str) -> ModuleType | None:
     raise ModelingError(f"implementation_frontend_not_registered:{name}")
 
 
+def _lower_native_norm_logical(
+    node: LogicalOpNode, /, **options: JsonValue,
+) -> tuple[LogicalOpNode, ...]:
+    from . import native_norm_builders
+
+    raw_bias = options.get("has_bias")
+    if raw_bias is not None and not isinstance(raw_bias, bool):
+        raise ModelingError("ascend_native_norm_bias_cannot_remove_declared_affine")
+    raw_shift = options.get("external_gamma_shift")
+    if raw_shift is not None and not isinstance(raw_shift, bool):
+        raise ModelingError("ascend_native_norm_requires_explicit_external_gamma_shift")
+    return native_norm_builders.lower_op_logical(
+        node,
+        has_bias=raw_bias,
+        external_gamma_shift=bool(raw_shift),
+    )
+
+
+def _lower_sparse_offload_logical(
+    node: LogicalOpNode, /, **options: JsonValue,
+) -> LogicalOpNode:
+    from . import sparse_offload_builders
+
+    lowered, _ = sparse_offload_builders.lower_op_logical(
+        node, offload_call="", fallback_payload_bytes=0.0, **options,
+    )
+    return lowered
+
+
+def _logical_entrypoints(
+    name: str,
+) -> tuple[tuple[str, ...], _LowerOpLogical | None]:
+    match name:
+        case "native_norm_builders":
+            from . import native_norm_builders
+
+            return (
+                (
+                    "lower_op_logical",
+                    native_norm_builders.gamma_shift_logical.__name__,
+                    native_norm_builders.declare_gemma_rmsnorm_logical.__name__,
+                ),
+                _lower_native_norm_logical,
+            )
+        case "sparse_offload_builders":
+            return (
+                ("lower_op_logical",),
+                _lower_sparse_offload_logical,
+            )
+        case "matrix_wrapper_builders":
+            from . import matrix_wrapper_builders
+
+            return ((matrix_wrapper_builders.apply_matrix_wrapper_logical.__name__,), None)
+        case "mx_matrix_builders":
+            from . import mx_matrix_builders
+
+            return ((mx_matrix_builders.apply_logical.__name__,), None)
+        case "rotary_builders":
+            from . import rotary_builders
+
+            return (
+                (
+                    rotary_builders.declare_logical.__name__,
+                    rotary_builders.text_rotary_logical.__name__,
+                    rotary_builders.emit_unfused_mla_rotary_logical.__name__,
+                ),
+                None,
+            )
+        case "mla_prolog_builders":
+            from . import mla_prolog_builders
+
+            return (
+                (
+                    mla_prolog_builders.declare_prolog_logical.__name__,
+                    mla_prolog_builders.declare_semantic_logical.__name__,
+                ),
+                None,
+            )
+        case "mla_resource_fusion":
+            from . import mla_resource_fusion
+
+            return ((mla_resource_fusion.lower_native_fusions_logical.__name__,), None)
+        case _:
+            return (), None
+
+
 _BindingValue = TypeVar("_BindingValue")
 
 
@@ -511,8 +607,14 @@ def select(bindings: Mapping[str, _BindingValue] | JsonValue, selector: str) -> 
     if selector in registered.blocks and selected_recipes:
         raise ModelingError(f"block_implementation_has_no_recipe_selector:{selector}")
     module = _frontend(registered.frontend)
-    return Selection(name, module, tuple(_OptionField(key, _freeze_option(value))
-                                        for key, value in options.items()), selected_recipes)
+    logical_bindings, logical_lower = _logical_entrypoints(registered.frontend)
+    return Selection(
+        name, module,
+        tuple(_OptionField(key, _freeze_option(value)) for key, value in options.items()),
+        selected_recipes,
+        logical_bindings,
+        logical_lower,
+    )
 
 
 def require_selection(bindings: Mapping[str, _BindingValue] | JsonValue, selector: str) -> Selection:
@@ -522,48 +624,55 @@ def require_selection(bindings: Mapping[str, _BindingValue] | JsonValue, selecto
     return selected
 
 
-def lower_operators(
-    ops: Iterable[OpSpec], bindings: Mapping[str, _BindingValue], *, activation_quantized: bool = False,
-    final: bool = False,
-) -> tuple[OpSpec, ...]:
-    selections = {}
+def _operator_selections(bindings: Mapping[str, _BindingValue]) -> dict[str, Selection]:
+    selections: dict[str, Selection] = {}
     for selector in bindings:
         selected = select(bindings, selector)
         if (selected is not None and selected.has_frontend
                 and selector in _SOFTWARE_BINDINGS[selected.name].operators):
             selections[selector] = selected
-    result = []
-    for op in ops:
-        selector = op.family if op.family in selections else op.recipe
+    return selections
+
+
+def _stamp_selection_logical(node: LogicalOpNode, *, implementation: str, selector: str) -> LogicalOpNode:
+    lowering = node.execution.lowering
+    binding = replace(
+        lowering.selection.value_or(NativeSelection()),
+        implementation=implementation,
+        selector_label=selector,
+        pass_id="software_binding",
+    )
+    return replace(node, execution=replace(node.execution, lowering=replace(lowering, selection=Slot.of(binding))))
+
+
+def lower_operators_logical(
+    nodes: Sequence[LogicalOpNode], bindings: Mapping[str, _BindingValue], *,
+    activation_quantized: bool = False, final: bool = False,
+) -> tuple[LogicalOpNode, ...]:
+    """Resolve and apply declared operator bindings strictly on pure SSA ``LogicalOpNode``s."""
+    selections = _operator_selections(bindings)
+    if not selections:
+        return tuple(nodes)
+    result: list[LogicalOpNode] = []
+    for node in nodes:
+        selector = node.semantic_kind
         selected = selections.get(selector)
-        # A binding applied before a generic pass must not be applied again to
-        # an output that intentionally retains its semantic recipe (the MoE
-        # pack copy consumes alignment indices but is not replaced by them).
-        selection = op.execution.lowering.selection
-        if (op.plan_required or (selection.present and selection.value.pass_id == "software_binding")
-                or selected is None or not selected.matches(op)):
-            result.append(op)
+        selection = node.execution.lowering.selection
+        if ((selection.present and selection.value.pass_id == "software_binding")
+                or selected is None or not selected.matches_logical(node)):
+            result.append(node)
             continue
-        if (_SOFTWARE_BINDINGS[selected.name].after_activation_quantization
-                and not activation_quantized):
+        if _SOFTWARE_BINDINGS[selected.name].after_activation_quantization and not activation_quantized:
             if final:
-                raise ModelingError(
-                    "implementation_requires_activation_quantization:" + selected.name)
-            result.append(op)
+                raise ModelingError("implementation_requires_activation_quantization:" + selected.name)
+            result.append(node)
             continue
-        lower_op: _LowerOp = selected.module.lower_op
-        lowered = lower_op(op, **selected.options)
-        for item in lowered if isinstance(lowered, (tuple, list)) else (lowered,):
-            lowering = item.execution.lowering
-            binding = replace(
-                lowering.selection.value_or(NativeSelection()),
-                implementation=selected.name,
-                selector_label=selector,
-                pass_id="software_binding",
-            )
-            result.append(item.with_execution(replace(
-                item.execution, lowering=replace(lowering, selection=Slot.of(binding)),
-            )))
+        if selected.logical_lower_op is None:
+            raise ModelingError(f"implementation_logical_lowering_missing:{selected.name}")
+        lowered = selected.logical_lower_op(node, **selected.options)
+        items = lowered if isinstance(lowered, (tuple, list)) else (lowered,)
+        for item in items:
+            result.append(_stamp_selection_logical(item, implementation=selected.name, selector=selector))
     return tuple(result)
 
 

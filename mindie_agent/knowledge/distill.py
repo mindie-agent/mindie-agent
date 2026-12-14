@@ -34,6 +34,7 @@ import os
 import re
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,6 +49,7 @@ from mindie_agent.core.consent import (
     evaluate_consent,
 )
 from mindie_agent.core.io import atomic_write_text, safe_read_bounded
+from mindie_agent.core.locks import FileLock
 from mindie_agent.core.outcome import Deadline, EffectState, ExitCode, MindieCoreError, OutcomeState
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.redact import has_redaction_findings, redact_json_value
@@ -147,7 +149,31 @@ _GIT_LOCATOR_RE = re.compile(
 )
 _TARGET_REPO_RE = re.compile(r"^[^\s\x00-\x1f]{3,512}$")
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$")
-_ERROR_CODE_RE = re.compile(r"\b(?:E[A-Z]\d{4}|[1-9]\d{5})\b")
+# A six-digit measurement in a note about a failure must not become an error
+# signature. Require a nearby code label, runtime shorthand or named ACL error.
+_ERROR_CODE_RE = re.compile(
+    r"""
+    (?<![A-Za-z0-9_]) (?P<symbol>E[A-Z][0-9]{4}) (?![A-Za-z0-9_])
+    | (?<![.A-Za-z0-9_]) (?P<acl>[1-9][0-9]{5}) (?=[ \t]+ACL_ERROR_[A-Z])
+    | (?:
+        (?i:(?<![a-z0-9_])
+            (?:err(?:or)?(?:[ _-]?(?:code|no))?|ret(?:urn)?[ _-]?code|cann|ascend|hccl|rts|acl(?:nn)?)
+            (?![a-z0-9_]))
+        | 错误码 | 返回码 | 报错 | ACL_ERROR_[A-Z0-9_]+(?![A-Za-z0-9_])
+    )
+    [ \t:：=为(（\["'`]* (?P<number>[1-9][0-9]{5}) (?![A-Za-z0-9_]|[.,][0-9])
+    (?![ \t-]*(?:
+        (?i:tokens?|requests?|samples?|iterations?|batches|bytes?|[kmgt]i?b|[numμµ]?s|seconds?)\b
+        | 毫秒 | 微秒 | 纳秒 | 秒 | 次 | 字节 | 个 | 条
+    ))
+    """,
+    re.VERBOSE,
+)
+_LINK_OR_CODE_RE = re.compile(
+    r"(?<!\\)(?:(?P<ticks>`+)|(?<![a-zA-Z0-9_])\[[^\[\]\\]*\]\([ \t]*"
+    r"(?P<destination><[^<>]+>|(?:[^\s()\[\]\\<>]|\\.|\([^()]*\))+)"
+    r"""(?:[ \t]+(?:"[^"]*"|'[^']*'))?[ \t]*\))"""
+)
 _STOP_WORDS: frozenset[str] = frozenset(
     {"the", "and", "for", "with", "when", "from", "into", "that", "this", "before", "after", "under", "during"}
 )
@@ -292,6 +318,57 @@ def _allocate_unit_id_within_budget(title: str, node_path: str) -> str:
     return unit_id
 
 
+def _unused_unit_id(proposal: DistillProposal, existing: Mapping[str, GradedUnit]) -> str:
+    """Reserve space for a sequence number even when the title fills the path budget."""
+    uid = proposal.unit_id
+    if uid not in existing:
+        return uid
+    prefix = f"nodes/{proposal.node_path}/unit-.md"
+    budget = min(120, MAX_CORPUS_RELPATH_BYTES - len(prefix.encode()))
+    slug = uid.removeprefix("unit-")
+    for number in range(2, len(existing) + 3):
+        suffix = f"-{number}"
+        if budget - len(suffix) < 1:
+            break
+        candidate = f"unit-{slug[:budget - len(suffix)].rstrip('-')}{suffix}"
+        if candidate not in existing:
+            validate_unit_path_budget(proposal.node_path, candidate)
+            return candidate
+    raise ValueError("No unique unit ID fits this node. Choose a shorter domain.")
+
+
+def _visible_trigger_text(text: str, destinations: list[str]) -> str:
+    """Defer inline Markdown destinations while keeping labels, literal paths and code."""
+    if "](" not in text:
+        return text
+    parts: list[str] = []
+    fence = ""
+    for line in text.splitlines():
+        marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+        if fence or marker or line.startswith(("    ", "\t")):
+            parts.append(line)
+            continue
+        start = 0
+        ticks = ""
+        for token in _LINK_OR_CODE_RE.finditer(line):
+            if token["ticks"]:
+                if not ticks:
+                    ticks = token["ticks"]
+                elif token["ticks"] == ticks:
+                    ticks = ""
+            elif not ticks:
+                parts.append(line[start:token.start("destination")])
+                destinations.append(token["destination"])
+                start = token.end("destination")
+        parts.append(line[start:])
+    return " ".join(parts)
+
+
 def scaffold_distill_proposal(
     quick: QuickDistillInput,
     *,
@@ -303,6 +380,8 @@ def scaffold_distill_proposal(
     observation = quick.observation.strip()
     if not title or not observation:
         raise ValueError("Quick distill requires non-empty title and observation")
+    if quick.force_new and quick.update_ref:
+        raise ValueError("Choose either --update or --force-new.")
 
     root_cause = quick.root_cause.strip()
     fix = quick.fix.strip()
@@ -440,13 +519,24 @@ def scaffold_distill_proposal(
         sections.append("## Experiment Metadata\n\n" + ", ".join(meta_bits))
     body = compact_unit_body("\n\n".join(sections) + "\n")
 
-    combined_text = " ".join((title, observation, root_cause, fix))
-    detected_codes = _ERROR_CODE_RE.findall(combined_text)
+    fields = (title, observation, root_cause, fix)
+    combined_text = " ".join(fields)
+    detected_codes = (
+        match["symbol"] or match["acl"] or match["number"]
+        for field in fields
+        for match in _ERROR_CODE_RE.finditer(field)
+    )
     error_sigs = tuple(dict.fromkeys([*(c.strip() for c in quick.error_codes if c.strip()), *detected_codes]))
 
+    # Keep link targets searchable, but let visible terms claim the eight trigger slots first.
+    keyword_text = combined_text
+    if "](" in combined_text:
+        destinations: list[str] = []
+        visible = [_visible_trigger_text(field, destinations) for field in fields]
+        keyword_text = " ".join((*visible, *destinations))
     kw_candidates = [
         tok
-        for tok in re.findall(r"[a-z][a-z0-9_-]{2,31}", combined_text.lower())
+        for tok in re.findall(r"[a-z][a-z0-9_-]{2,31}", keyword_text.lower())
         if tok not in _STOP_WORDS
     ]
     keywords = tuple(dict.fromkeys(kw_candidates))[:8]
@@ -476,6 +566,8 @@ def scaffold_distill_proposal(
         provenance=provenance,
         body=body,
         action=action,
+        id_policy="explicit" if quick.update_ref else ("force_new" if quick.force_new else "from_title"),
+        expected_revision=existing_u.revision if existing_u is not None else None,
     )
     return tuple(materials), proposal
 
@@ -511,6 +603,9 @@ def _quick_input_from_mapping(
     ev_refs = tuple(str(x).strip() for x in (payload.get("evidence_refs") or ()) if str(x).strip())
     err_codes = tuple(str(x).strip() for x in (payload.get("error_codes") or ()) if str(x).strip())
 
+    force_new = payload.get("force_new", False)
+    if not isinstance(force_new, bool):
+        raise ValueError("force_new must be a boolean")
     quick = QuickDistillInput(
         title=title,
         observation=observation,
@@ -523,7 +618,7 @@ def _quick_input_from_mapping(
         error_codes=err_codes,
         workspace_root=str(ws),
         update_ref=str(payload["update_ref"]).strip() if payload.get("update_ref") else None,
-        force_new=bool(payload.get("force_new", False)),
+        force_new=force_new,
         ablation_receipt=freeze_mapping(ablation) if isinstance(ablation, Mapping) else None,
         exp_id=str(payload["exp_id"]).strip() if payload.get("exp_id") else None,
         campaign_id=str(payload["campaign_id"]).strip() if payload.get("campaign_id") else None,
@@ -546,7 +641,7 @@ def parse_distill_payload(
     if schema not in (_DISTILL_INPUT_V1_SCHEMA, DISTILL_INPUT_V2_SCHEMA, DISTILL_CANDIDATE_SCHEMA):
         raise ValueError(f"Unsupported distill schema: {schema!r}")
     if schema == _DISTILL_INPUT_V1_SCHEMA:
-        conflicting_fields = {"title", "observation", "verdict"}
+        conflicting_fields = {"title", "observation", "verdict", "force_new", "update_ref"}
     else:
         conflicting_fields = {"materials", "proposal", "task_state"}
         if schema == DISTILL_INPUT_V2_SCHEMA:
@@ -561,11 +656,11 @@ def parse_distill_payload(
 
     if schema in (DISTILL_CANDIDATE_SCHEMA, DISTILL_INPUT_V2_SCHEMA):
         ws, quick = _quick_input_from_mapping(payload, default_workspace_root=default_workspace_root)
-        materials, proposal = scaffold_distill_proposal(
+        quick_materials, quick_proposal = scaffold_distill_proposal(
             quick, existing_units=existing_units,
             conditions_override=quick.conditions if "conditions" in payload else None,
         )
-        return "completed", ws, materials, proposal
+        return "completed", ws, quick_materials, quick_proposal
 
     task_state = str(payload.get("task_state", "")).strip()
     ws_raw = payload.get("workspace_root")
@@ -959,6 +1054,8 @@ def redact_proposal_local(proposal: DistillProposal) -> tuple[DistillProposal, i
         replaced_by=proposal.replaced_by,
         affected_components=proposal.affected_components,
         action=proposal.action,
+        id_policy=proposal.id_policy,
+        expected_revision=proposal.expected_revision,
     )
     return redacted, total_hits, blocked
 
@@ -1213,6 +1310,23 @@ def _remove_relocated_local_unit(local_root: Path, unit_id: str, keep_relpath: s
             cand.unlink()
 
 
+def _distill_inventory(
+    feeds_root: Path | None, local_root: Path
+) -> tuple[dict[str, OriginTier], dict[str, GradedUnit]]:
+    feed_units = scan_nodes_tree(feeds_root, source_layer="feed") if feeds_root else {}
+    local_registry = read_local_registry(local_root)
+    local_units = (
+        scan_nodes_tree(
+            local_root,
+            source_layer="local",
+            origin_lookup=lambda uid: local_registry.get(uid, "local-only"),
+        )
+        if local_root.is_dir()
+        else {}
+    )
+    return local_registry, merge_layer_units(feed_units, local_units)
+
+
 def run_distill(
     *,
     task_state: str,
@@ -1262,19 +1376,6 @@ def run_distill(
     store = KbStateStore(db_path)
 
     feeds_root, _, _ = resolve_active_feeds_root(resolved_kb)
-    feed_units = scan_nodes_tree(feeds_root, source_layer="feed") if feeds_root else {}
-    local_registry = read_local_registry(local_root)
-    local_units = (
-        scan_nodes_tree(
-            local_root,
-            source_layer="local",
-            origin_lookup=lambda uid: local_registry.get(uid, "local-only"),
-        )
-        if local_root.is_dir()
-        else {}
-    )
-    existing_units = merge_layer_units(feed_units, local_units)
-
     # Step 3: Proposal-first or explicit LLM invocation
     model_calls = 0
     active_proposal = proposal
@@ -1288,9 +1389,10 @@ def run_distill(
                 reason="proposal_required_for_dry_run" if dry_run else "proposal_required_when_model_mode_off",
                 elapsed_ms=_elapsed(),
             )
+        _, model_units = _distill_inventory(feeds_root, local_root)
         active_proposal, model_reason = _invoke_explicit_model(
             materials=materials,
-            existing_units=existing_units,
+            existing_units=model_units,
             model_cmd=model_cmd,
             store=store,
             deadline=budget,
@@ -1307,24 +1409,7 @@ def run_distill(
             )
 
     # Step 4: Value gate + deterministic body compaction
-    compacted = DistillProposal(
-        unit_id=active_proposal.unit_id,
-        node_path=active_proposal.node_path,
-        tier=active_proposal.tier,
-        category=active_proposal.category,
-        evidence_strength=active_proposal.evidence_strength,
-        title=active_proposal.title,
-        summary=active_proposal.summary,
-        conditions=active_proposal.conditions,
-        triggers=active_proposal.triggers,
-        inherits_from=active_proposal.inherits_from,
-        provenance=active_proposal.provenance,
-        body=compact_unit_body(active_proposal.body),
-        status=active_proposal.status,
-        replaced_by=active_proposal.replaced_by,
-        affected_components=active_proposal.affected_components,
-        action=active_proposal.action,
-    )
+    compacted = replace(active_proposal, body=compact_unit_body(active_proposal.body))
     reproduced = _verify_ablation_source(compacted, workspace=Path(workspace_root), feeds=feeds_root)
     if reproduced and compacted.provenance.experiment_status == "supported":
         compacted = replace(
@@ -1360,79 +1445,111 @@ def run_distill(
             elapsed_ms=_elapsed(),
         )
 
-    # Step 7: Sticky irreversible origin_tier
-    effective_origin: OriginTier = consent.origin_tier
-    if local_registry.get(redacted_proposal.unit_id) == "local-only" or (
-        db_path.exists()
-        and store.get_unit_origin(redacted_proposal.unit_id, deadline=budget) == "local-only"
-    ):
-        effective_origin = "local-only"
-    for sup_id in redacted_proposal.provenance.supersedes:
-        if local_registry.get(sup_id) == "local-only" or (
-            db_path.exists() and store.get_unit_origin(sup_id, deadline=budget) == "local-only"
+    # FileLock creates its parent. Reject unusable evidence before taking it and
+    # resolve identities from the latest disk state under the same lock as publication.
+    guard = nullcontext() if dry_run else FileLock(resolved_kb / "distill.lock", deadline=budget)
+    with guard:
+        local_registry, existing_units = _distill_inventory(feeds_root, local_root)
+        if redacted_proposal.id_policy == "force_new":
+            uid = _unused_unit_id(redacted_proposal, existing_units)
+            redacted_proposal = replace(redacted_proposal, unit_id=uid)
+        if redacted_proposal.expected_revision is not None:
+            current = existing_units.get(redacted_proposal.unit_id)
+            if current is None or current.revision != redacted_proposal.expected_revision:
+                return DistillReceipt(
+                    ok=False,
+                    action="rejected",
+                    origin_tier=consent.origin_tier,
+                    model_calls=model_calls,
+                    redaction_hits=redaction_hits,
+                    reason="Stale --update ref. Read the current revision before retrying.",
+                    elapsed_ms=_elapsed(),
+                )
+
+        # Step 7: Sticky irreversible origin_tier
+        effective_origin: OriginTier = consent.origin_tier
+        if local_registry.get(redacted_proposal.unit_id) == "local-only" or (
+            db_path.exists()
+            and store.get_unit_origin(redacted_proposal.unit_id, deadline=budget) == "local-only"
         ):
             effective_origin = "local-only"
+        for sup_id in redacted_proposal.provenance.supersedes:
+            if local_registry.get(sup_id) == "local-only" or (
+                db_path.exists() and store.get_unit_origin(sup_id, deadline=budget) == "local-only"
+            ):
+                effective_origin = "local-only"
 
-    # Step 5: Zero-trust full-tree projection validation
-    try:
-        validated_unit, is_noop = validate_proposal_projection(
-            redacted_proposal,
-            materials,
-            existing_units,
-            origin_tier=effective_origin,
-        )
-    except (UnitValidationError, DependencyGraphError, ValueError) as exc:
-        return DistillReceipt(
-            ok=False,
-            action="rejected",
-            origin_tier=effective_origin,
-            model_calls=model_calls,
-            redaction_hits=redaction_hits,
-            reason=f"projection_failed:{exc}",
-            elapsed_ms=_elapsed(),
+        # Step 5: Zero-trust full-tree projection validation
+        try:
+            validated_unit, is_noop = validate_proposal_projection(
+                redacted_proposal,
+                materials,
+                existing_units,
+                origin_tier=effective_origin,
+            )
+        except (UnitValidationError, DependencyGraphError, ValueError) as exc:
+            return DistillReceipt(
+                ok=False,
+                action="rejected",
+                origin_tier=effective_origin,
+                model_calls=model_calls,
+                redaction_hits=redaction_hits,
+                reason=f"projection_failed:{exc}",
+                elapsed_ms=_elapsed(),
+            )
+
+        if not is_noop and redacted_proposal.id_policy == "from_title" and validated_unit.unit_id in existing_units:
+            previous = existing_units[validated_unit.unit_id]
+            return DistillReceipt(
+                ok=False,
+                action="duplicate_detected",
+                origin_tier=effective_origin,
+                model_calls=model_calls,
+                redaction_hits=redaction_hits,
+                reason=f"Generated ID already belongs to {previous.ref}",
+                elapsed_ms=_elapsed(),
+            )
+        if dry_run or is_noop:
+            return DistillReceipt(
+                ok=True,
+                action="dry_run" if dry_run else "noop",
+                origin_tier=effective_origin,
+                model_calls=model_calls,
+                planned_refs=(validated_unit.ref,) if dry_run and not is_noop else (),
+                redaction_hits=redaction_hits,
+                reason="unchanged_semantic_digest" if is_noop else "dry_run_validated",
+                elapsed_ms=_elapsed(),
+            )
+
+        # Step 8: Atomic disk writes inside local/ + dual-write sticky origin_tier
+        rel_path = canonical_unit_relpath(validated_unit.node_path, validated_unit.unit_id)
+        target_md = local_root / rel_path
+        rendered_md = render_unit_markdown(validated_unit)
+        atomic_write_text(target_md, rendered_md)
+        _remove_relocated_local_unit(local_root, validated_unit.unit_id, rel_path)
+        _write_local_registry_entry(local_root, unit=validated_unit, origin_tier=effective_origin)
+        effective_origin = store.record_unit_origin(
+            validated_unit.unit_id, effective_origin, sticky=True, deadline=budget
         )
 
-    if dry_run or is_noop:
+        # Step 9: Atomic mindie-graded-index/3 snapshot rebuild & swap
+        avoid_pool = list_recent_rejected_readonly(db_path, limit=200, deadline=budget)
+        snap = build_snapshot(
+            kb_root=resolved_kb,
+            feeds_root=feeds_root,
+            local_root=local_root,
+            conditional_avoid_pool=avoid_pool,
+        )
+        write_snapshot(snap, resolved_kb / "snapshots")
+
         return DistillReceipt(
             ok=True,
-            action="dry_run" if dry_run else "noop",
+            action="written",
             origin_tier=effective_origin,
             model_calls=model_calls,
-            planned_refs=(validated_unit.ref,) if dry_run and not is_noop else (),
+            written_refs=(validated_unit.ref,),
+            snapshot_digest=snap.snapshot_digest,
             redaction_hits=redaction_hits,
-            reason="unchanged_semantic_digest" if is_noop else "dry_run_validated",
+            reason="distilled",
             elapsed_ms=_elapsed(),
         )
-
-    # Step 8: Atomic disk writes inside local/ + dual-write sticky origin_tier
-    rel_path = canonical_unit_relpath(validated_unit.node_path, validated_unit.unit_id)
-    target_md = local_root / rel_path
-    rendered_md = render_unit_markdown(validated_unit)
-    atomic_write_text(target_md, rendered_md)
-    _remove_relocated_local_unit(local_root, validated_unit.unit_id, rel_path)
-    _write_local_registry_entry(local_root, unit=validated_unit, origin_tier=effective_origin)
-    effective_origin = store.record_unit_origin(
-        validated_unit.unit_id, effective_origin, sticky=True, deadline=budget
-    )
-
-    # Step 9: Atomic mindie-graded-index/3 snapshot rebuild & swap
-    avoid_pool = list_recent_rejected_readonly(db_path, limit=200, deadline=budget)
-    snap = build_snapshot(
-        kb_root=resolved_kb,
-        feeds_root=feeds_root,
-        local_root=local_root,
-        conditional_avoid_pool=avoid_pool,
-    )
-    write_snapshot(snap, resolved_kb / "snapshots")
-
-    return DistillReceipt(
-        ok=True,
-        action="written",
-        origin_tier=effective_origin,
-        model_calls=model_calls,
-        written_refs=(validated_unit.ref,),
-        snapshot_digest=snap.snapshot_digest,
-        redaction_hits=redaction_hits,
-        reason="distilled",
-        elapsed_ms=_elapsed(),
-    )

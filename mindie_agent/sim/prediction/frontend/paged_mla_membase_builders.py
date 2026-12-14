@@ -20,8 +20,11 @@ from mindie_agent.sim.schema.common import ModelingError
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.prediction.frontend.mla_head_builders import HeadPadding
     from mindie_agent.sim.prediction.frontend.paged_mla_builders import _Geometry
     from mindie_agent.sim.prediction.frontend.paged_mla_source_contract import _Dispatch, _WireValue
+    from mindie_agent.sim.prediction.ssa_builder import SsaBridgePhase
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.invocation import Occurrence
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -89,7 +92,7 @@ if TYPE_CHECKING:
         query: str
         rotary: str | None
         store: str
-        head_contract: NotRequired[Mapping[str, int | str] | None]
+        head_contract: NotRequired[HeadPadding | Mapping[str, int | str] | None]
 
 
 IMPLEMENTATION = paged_mla_membase.IMPLEMENTATION
@@ -157,21 +160,26 @@ def validate(
         retained_kv_rows=retained_kv_rows)
 
 
-def lower_attention(
-    b: family_paged_mla._PagedMlaBuilder, *, padded_tokens: int | None = None, dispatch: _Dispatch = None,
+def lower_attention_logical(
+    *, prefix: str, stage: int, layer: int, requests: tuple[str, ...], phase: SsaBridgePhase,
+    model: ModelSpec, quant: QuantSpec, padded_tokens: int | None = None, dispatch: _Dispatch = None,
     retained_kv_rows: int = 0, native_query_capacity: int | None = None,
     **kwargs: Unpack[_LoweringOptions],
-) -> str:
+) -> tuple[tuple[LogicalOpNode, ...], str]:
+    """Emit pure SSA split-core paged MLA attention ``LogicalOpNode``s."""
     _validate_retained(retained_kv_rows)
+    raw_splits = kwargs.get("kv_splits")
+    kv_splits = 1 if raw_splits is None else raw_splits
     geometry = family_paged_mla.native_geometry(
         views=kwargs['views'], plan=kwargs['plan'],
         parallel=kwargs['runtime'].parallel, runtime=kwargs['runtime'],
-        padded_tokens=padded_tokens, kv_splits=kwargs.get('kv_splits', 1),
+        padded_tokens=padded_tokens, kv_splits=kv_splits,
         native_query_capacity=native_query_capacity, dispatch=dispatch,
         source_host_dispatch=True, retained_kv_rows=retained_kv_rows)
     _validate_declaration_geometry(geometry)
-    return family_paged_mla.lower_attention(
-        b, padded_tokens=padded_tokens, dispatch=dispatch,
+    return family_paged_mla.lower_attention_logical(
+        prefix=prefix, stage=stage, layer=layer, requests=requests, phase=phase,
+        model=model, quant=quant, padded_tokens=padded_tokens, dispatch=dispatch,
         native_query_capacity=native_query_capacity,
         retained_kv_rows=retained_kv_rows,
         implementation=IMPLEMENTATION, branch=BRANCH,

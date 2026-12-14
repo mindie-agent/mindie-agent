@@ -24,11 +24,22 @@ import math
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import Field, fields, replace
+from typing import Literal
 
+from mindie_agent.sim.catalog.config import (
+    immutable_sequences as immutable_sequences,
+)
 from mindie_agent.sim.catalog.draft import draft_companion_fields
 from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.catalog.quant import QUANTIZATION_PRESETS, _quant_bf16, quant_preset
 from mindie_agent.sim.catalog.specs import build_model_spec
+from mindie_agent.sim.ir.feature_plan import (
+    CacheAllocatorKind,
+    DcpOutputMergeKind,
+    ModelCoverageKind,
+    ModelDomainKind,
+)
+from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import (
     ModelingError,
@@ -65,23 +76,45 @@ from mindie_agent.sim.schema.model_types import (
 )
 from mindie_agent.sim.schema.model_types import (
     DEFAULT_DRAFT_PP_STAGES,
+    MODEL_CACHE_POLICY_META_KEYS,
+    MODEL_COVERAGE_META_KEYS,
+    MODEL_LOWERING_HINTS_META_KEYS,
     REAL_CHECKPOINT_PROVENANCE,
+    AttentionExecutionHint,
     AuxiliarySpec,
+    CacheRegionFormatSpec,
     DFlashScorer,
+    DitModelConfig,
     DraftSpec,
     EngramSpec,
     EngramTableSpec,
+    LayerCacheRegionEntry,
+    LayerCategoryQuantOverrideEntry,
+    LayerExpertQuantOverrideEntry,
+    LayerQuantFieldsSpec,
+    MlaHeadPaddingLayerSpec,
+    MlaHeadPaddingSpec,
+    ModelCachePolicy,
+    ModelCoverageReport,
+    ModelLayerQuantOverrideEntry,
+    ModelLoweringHints,
+    NativeKeypoolCallerSpec,
+    NgramEmbeddingConfig,
+    PreparedKernelHint,
+    PreparedKernelLayerEntry,
     QuantSpec,
+    RopeParametersSpec,
     VisionSpec,
     category_overrides_from_mapping,
+    hydrate_model_cache_policy_bridge,
+    hydrate_model_coverage_bridge,
+    hydrate_model_lowering_hints_bridge,
+    hydrate_model_scalars_bridge,
     layer_overrides_from_mapping,
+    parse_cache_page_groups_slot,
 )
 from mindie_agent.sim.schema.model_types import (
     MX_SCALE_GROUP_SIZE as DEFAULT_QUANT_GROUP_SIZE,
-)
-
-from .config import (
-    immutable_sequences as immutable_sequences,
 )
 
 _MODEL_ALLOWED_KEYS = frozenset({
@@ -101,6 +134,9 @@ _MODEL_ALLOWED_KEYS = frozenset({
     "v_head_dim", "o_lora_rank", "o_groups", "index_topk", "index_head_dim",
     "index_n_heads", "compress_ratio", "sliding_window",
     "norm_eps", "layer_plans", "layer_overrides", "auxiliary", "quant", "vision",
+    "checkpoint_repo_id", "source_model_type", "domain", "use_cla",
+    "language_model_only", "checkpoint_quant_declared", "max_position_embeddings",
+    "mrope_section", "coverage", "cache_policy", "lowering_hints",
 })
 
 
@@ -548,14 +584,809 @@ def _quant_spec(raw: Mapping[str, JsonValue]) -> QuantSpec:
     )
 
 
+def _domain_kind(value: JsonValue) -> ModelDomainKind:
+    text = _string(value, "modelspec_domain_invalid").strip().lower()
+    if text == "llm":
+        return "llm"
+    if text == "vlm":
+        return "vlm"
+    if text == "diffusion":
+        return "diffusion"
+    if text == "multimodal":
+        return "multimodal"
+    if not text:
+        return ""
+    raise ModelingError(f"modelspec_domain_invalid:{text}")
+
+
+def _coverage_kind(value: JsonValue) -> ModelCoverageKind:
+    text = _string(value, "modelspec_coverage_status_invalid").strip().lower()
+    if text == "complete":
+        return "complete"
+    if text == "partial":
+        return "partial"
+    if text in {"", "unknown"}:
+        return "unknown"
+    raise ModelingError(f"modelspec_coverage_status_invalid:{text}")
+
+
+def _cache_allocator_kind(value: JsonValue) -> CacheAllocatorKind:
+    text = _string(value, "modelspec_cache_allocator_invalid").strip().lower()
+    if text == "paired_sfa":
+        return "paired_sfa"
+    if text == "standard":
+        return "standard"
+    if text == "component":
+        return "component"
+    if text == "shared_slab":
+        return "shared_slab"
+    if text == "shared_slab_private_aux":
+        return "shared_slab_private_aux"
+    if not text:
+        return ""
+    raise ModelingError(f"modelspec_cache_allocator_invalid:{text}")
+
+
+def _dcp_output_merge_kind(value: JsonValue) -> DcpOutputMergeKind:
+    text = _string(value, "modelspec_dcp_output_merge_invalid").strip().lower()
+    if text == "alltoall":
+        return "alltoall"
+    if text == "allgather":
+        return "allgather"
+    if text == "local":
+        return "local"
+    if not text:
+        return ""
+    raise ModelingError(f"modelspec_dcp_output_merge_invalid:{text}")
+
+
+def _dit_cache_method(
+    value: JsonValue,
+) -> Literal["", "none", "no_cache", "teacache", "step_cache", "taylorseer"]:
+    text = _string(value, "modelspec_dit_cache_method_invalid").strip().lower()
+    if text == "none":
+        return "none"
+    if text == "no_cache":
+        return "no_cache"
+    if text == "teacache":
+        return "teacache"
+    if text == "step_cache":
+        return "step_cache"
+    if text == "taylorseer":
+        return "taylorseer"
+    if not text:
+        return ""
+    raise ModelingError(f"modelspec_dit_cache_method_invalid:{text}")
+
+
+def _dit_sparse_op(
+    value: JsonValue,
+) -> Literal["", "none", "no_sparse", "block_sparse", "rainfusion", "ada_bsa", "eagle_bsa", "eagle_qbsa"]:
+    text = _string(value, "modelspec_dit_sparse_op_invalid").strip().lower()
+    if text == "none":
+        return "none"
+    if text == "no_sparse":
+        return "no_sparse"
+    if text == "block_sparse":
+        return "block_sparse"
+    if text == "rainfusion":
+        return "rainfusion"
+    if text == "ada_bsa":
+        return "ada_bsa"
+    if text == "eagle_bsa":
+        return "eagle_bsa"
+    if text == "eagle_qbsa":
+        return "eagle_qbsa"
+    if not text:
+        return ""
+    raise ModelingError(f"modelspec_dit_sparse_op_invalid:{text}")
+
+
+def _wire_field(raw: Mapping[str, JsonValue], key: str, default: JsonValue = JsonNull.NULL) -> JsonValue:
+    if key in raw:
+        return raw[key]
+    return default
+
+
+def _opaque_provenance(value: JsonValue) -> OpaqueProvenance:
+    if is_wire_null(value):
+        return EMPTY_PROVENANCE
+    raw = wire_mapping(value, "modelspec_provenance_invalid")
+    entries = wire_array(_wire_field(raw, "_entries", []), "modelspec_provenance_entries_invalid")
+    pairs: list[tuple[str, str]] = []
+    for item in entries:
+        rec = wire_mapping(item, "modelspec_provenance_record_invalid")
+        pairs.append((_string(rec["label"], "modelspec_provenance_label_invalid"),
+                      _string(rec["text"], "modelspec_provenance_text_invalid")))
+    return OpaqueProvenance.from_pairs(pairs) if pairs else EMPTY_PROVENANCE
+
+
+def _opt_int_tuple_slot(value: JsonValue, reason: str) -> Slot[tuple[int, ...]]:
+    if is_wire_null(value):
+        return EMPTY_SLOT
+    return Slot.of(_integer_tuple(value, reason, ()))
+
+
+def _opt_float_slot(value: JsonValue, reason: str) -> Slot[float]:
+    if is_wire_null(value):
+        return EMPTY_SLOT
+    return Slot.of(wire_number(value, reason))
+
+
+def _opt_int_slot(value: JsonValue, reason: str) -> Slot[int]:
+    if is_wire_null(value):
+        return EMPTY_SLOT
+    return Slot.of(wire_integer(value, reason))
+
+
+def _opt_bool_slot(value: JsonValue, reason: str) -> Slot[bool]:
+    if is_wire_null(value):
+        return EMPTY_SLOT
+    return Slot.of(_boolean(value, reason))
+
+
+def _coverage_report(value: JsonValue) -> ModelCoverageReport:
+    if is_wire_null(value):
+        return ModelCoverageReport()
+    raw = wire_mapping(value, "modelspec_coverage_invalid")
+    return ModelCoverageReport(
+        status=_coverage_kind(_wire_field(raw, "status", "unknown")),
+        unmodeled_features=_string_tuple(_wire_field(raw, "unmodeled_features"), "modelspec_unmodeled_invalid"),
+        degraded_submodules=_string_tuple(_wire_field(raw, "degraded_submodules"), "modelspec_degraded_invalid"),
+        coverage_gaps=_string_tuple(_wire_field(raw, "coverage_gaps"), "modelspec_gaps_invalid"),
+        unrecognized_config_fields=_string_tuple(
+            _wire_field(raw, "unrecognized_config_fields"), "modelspec_unrecognized_invalid",
+        ),
+        unconsumed_config_fields=_string_tuple(
+            _wire_field(raw, "unconsumed_config_fields"), "modelspec_unconsumed_invalid",
+        ),
+        provenance=_opaque_provenance(_wire_field(raw, "provenance")),
+    )
+
+
+def _cache_region_spec(value: JsonValue) -> CacheRegionFormatSpec:
+    raw = wire_mapping(value, "modelspec_cache_region_invalid")
+    return CacheRegionFormatSpec(
+        region_key=_string(raw["region_key"], "modelspec_cache_region_key_invalid"),
+        dtype=_string(_wire_field(raw, "dtype", ""), "modelspec_cache_region_dtype_invalid"),
+        packed_elements=wire_integer(_wire_field(raw, "packed_elements", 0), "modelspec_cache_region_packed_invalid"),
+        group_size=wire_integer(_wire_field(raw, "group_size", 0), "modelspec_cache_region_group_invalid"),
+        scale_dtype=_string(_wire_field(raw, "scale_dtype", ""), "modelspec_cache_region_scale_invalid"),
+        suffix_elements=wire_integer(_wire_field(raw, "suffix_elements", 0), "modelspec_cache_region_suffix_invalid"),
+        suffix_dtype=_string(_wire_field(raw, "suffix_dtype", ""), "modelspec_cache_region_suffix_dtype_invalid"),
+        alignment=wire_integer(_wire_field(raw, "alignment", 0), "modelspec_cache_region_alignment_invalid"),
+        row_bytes=wire_integer(_wire_field(raw, "row_bytes", 0), "modelspec_cache_region_row_bytes_invalid"),
+        storage_layout=_string(_wire_field(raw, "storage_layout", ""), "modelspec_cache_region_layout_invalid"),
+    )
+
+
+def _cache_region_tuple(value: JsonValue) -> tuple[CacheRegionFormatSpec, ...]:
+    if is_wire_null(value):
+        return ()
+    return tuple(_cache_region_spec(item) for item in wire_array(value, "modelspec_cache_regions_invalid"))
+
+
+def _layer_cache_regions(value: JsonValue) -> tuple[LayerCacheRegionEntry, ...]:
+    if is_wire_null(value):
+        return ()
+    entries: list[LayerCacheRegionEntry] = []
+    for item in wire_array(value, "modelspec_layer_cache_regions_invalid"):
+        raw = wire_mapping(item, "modelspec_layer_cache_region_invalid")
+        entries.append(LayerCacheRegionEntry(
+            layer_index=wire_integer(raw["layer_index"], "modelspec_layer_cache_index_invalid"),
+            regions=_cache_region_tuple(_wire_field(raw, "regions")),
+        ))
+    return tuple(entries)
+
+
+def _attention_execution_hint(value: JsonValue, reason: str) -> AttentionExecutionHint:
+    raw = wire_mapping(value, reason)
+    return AttentionExecutionHint(
+        dcp_indexer_sharded=_boolean(_wire_field(raw, "dcp_indexer_sharded", False), reason),
+        dcp_output_merge=_dcp_output_merge_kind(_wire_field(raw, "dcp_output_merge", "")),
+        recurrent_context_sharded=_boolean(_wire_field(raw, "recurrent_context_sharded", False), reason),
+        index_rope_dim=wire_integer(_wire_field(raw, "index_rope_dim", 0), reason),
+    )
+
+
+def _native_keypool_caller(value: JsonValue, reason: str) -> NativeKeypoolCallerSpec:
+    raw = wire_mapping(value, reason)
+    return NativeKeypoolCallerSpec(
+        tail_capacity=wire_integer(_wire_field(raw, "tail_capacity", 0), reason),
+        enabled=_boolean(_wire_field(raw, "enabled", True), reason),
+    )
+
+
+def _mla_head_padding(value: JsonValue, reason: str) -> MlaHeadPaddingSpec:
+    raw = wire_mapping(value, reason)
+    layers: list[MlaHeadPaddingLayerSpec] = []
+    for item in wire_array(_wire_field(raw, "layers", []), reason):
+        rec = wire_mapping(item, reason)
+        layers.append(MlaHeadPaddingLayerSpec(
+            layer_index=wire_integer(rec["layer_index"], reason),
+            logical_heads=wire_integer(_wire_field(rec, "logical_heads", 0), reason),
+            physical_heads=wire_integer(_wire_field(rec, "physical_heads", 0), reason),
+            tp=wire_integer(_wire_field(rec, "tp", 0), reason),
+            prepared_weight_policy=_string(_wire_field(rec, "prepared_weight_policy", ""), reason),
+            capacity_basis=_string(_wire_field(rec, "capacity_basis", ""), reason),
+        ))
+    return MlaHeadPaddingSpec(
+        implementation=_string(_wire_field(raw, "implementation", ""), reason),
+        layers=tuple(layers),
+        timing_boundary=_string(_wire_field(raw, "timing_boundary", ""), reason),
+        provenance=_opaque_provenance(_wire_field(raw, "provenance")),
+    )
+
+
+def _cache_policy(value: JsonValue) -> ModelCachePolicy:
+    if is_wire_null(value):
+        return ModelCachePolicy()
+    raw = wire_mapping(value, "modelspec_cache_policy_invalid")
+    return ModelCachePolicy(
+        cache_allocator=_cache_allocator_kind(_wire_field(raw, "cache_allocator", "")),
+        declared_cache_allocator=_cache_allocator_kind(_wire_field(raw, "declared_cache_allocator", "")),
+        cache_allocator_selection=_string(
+            _wire_field(raw, "cache_allocator_selection", ""), "modelspec_cache_policy_invalid",
+        ),
+        cache_representations=_cache_region_tuple(_wire_field(raw, "cache_representations")),
+        layer_cache_representations=_layer_cache_regions(_wire_field(raw, "layer_cache_representations")),
+        draft_cache_representations=_cache_region_tuple(_wire_field(raw, "draft_cache_representations")),
+        cache_source_residency=_string(
+            _wire_field(raw, "cache_source_residency", ""), "modelspec_cache_policy_invalid",
+        ),
+        kv_cache_tag=_string(_wire_field(raw, "kv_cache_tag", ""), "modelspec_cache_policy_invalid"),
+        kv_cache_type=_string(_wire_field(raw, "kv_cache_type", ""), "modelspec_cache_policy_invalid"),
+        kv_scale_dtype=_string(_wire_field(raw, "kv_scale_dtype", ""), "modelspec_cache_policy_invalid"),
+        sparse_kv_offload=_boolean(_wire_field(raw, "sparse_kv_offload", False), "modelspec_cache_policy_invalid"),
+        sparse_kv_offload_base_page_groups=parse_cache_page_groups_slot(
+            _wire_field(raw, "sparse_kv_offload_base_page_groups"),
+        ),
+        attention_execution=decode_slot(
+            _wire_field(raw, "attention_execution"),
+            _attention_execution_hint, "modelspec_attention_execution_invalid",
+        ),
+        mla_replicate=wire_integer(_wire_field(raw, "mla_replicate", 0), "modelspec_cache_policy_invalid"),
+        mla_head_padding=decode_slot(
+            _wire_field(raw, "mla_head_padding"),
+            _mla_head_padding, "modelspec_mla_head_padding_invalid",
+        ),
+        native_keypool_caller=decode_slot(
+            _wire_field(raw, "native_keypool_caller"),
+            _native_keypool_caller, "modelspec_native_keypool_caller_invalid",
+        ),
+        recover_ssm_policy_kind=_string(
+            _wire_field(raw, "recover_ssm_policy_kind", ""), "modelspec_cache_policy_invalid",
+        ),
+    )
+
+
+def _dit_model_config(value: JsonValue, reason: str) -> DitModelConfig:
+    raw = wire_mapping(value, reason)
+    return DitModelConfig(
+        video_height=wire_integer(_wire_field(raw, "video_height", 0), reason),
+        video_width=wire_integer(_wire_field(raw, "video_width", 0), reason),
+        video_frames=wire_integer(_wire_field(raw, "video_frames", 0), reason),
+        vae_temporal_stride=wire_integer(_wire_field(raw, "vae_temporal_stride", 0), reason),
+        vae_spatial_stride=wire_integer(_wire_field(raw, "vae_spatial_stride", 0), reason),
+        text_sequence_len=wire_integer(_wire_field(raw, "text_sequence_len", 0), reason),
+        double_stream_layers=wire_integer(_wire_field(raw, "double_stream_layers", 0), reason),
+        single_stream_layers=wire_integer(_wire_field(raw, "single_stream_layers", 0), reason),
+        infer_steps=wire_integer(_wire_field(raw, "infer_steps", 0), reason),
+        denoise_timesteps=wire_integer(_wire_field(raw, "denoise_timesteps", 0), reason),
+        cfg_branches=wire_integer(_wire_field(raw, "cfg_branches", 0), reason),
+        cfg_parallel=wire_integer(_wire_field(raw, "cfg_parallel", 0), reason),
+        ulysses_degree=wire_integer(_wire_field(raw, "ulysses_degree", 0), reason),
+        ring_degree=wire_integer(_wire_field(raw, "ring_degree", 0), reason),
+        ulysses_anything=_boolean(_wire_field(raw, "ulysses_anything", False), reason),
+        wan22_weight_switch_step=_opt_int_slot(_wire_field(raw, "wan22_weight_switch_step"), reason),
+        patch_size=_opt_int_tuple_slot(_wire_field(raw, "patch_size"), reason),
+        latent_channels=wire_integer(_wire_field(raw, "latent_channels", 0), reason),
+        rope_axes=_integer_tuple(_wire_field(raw, "rope_axes"), reason, ()),
+        in_channels=wire_integer(_wire_field(raw, "in_channels", 0), reason),
+        out_channels=wire_integer(_wire_field(raw, "out_channels", 0), reason),
+        text_hidden_size=wire_integer(_wire_field(raw, "text_hidden_size", 0), reason),
+        dit_cache_method=_dit_cache_method(_wire_field(raw, "dit_cache_method", "")),
+        teacache_rel_l1_thresh=wire_number(_wire_field(raw, "teacache_rel_l1_thresh", 0.0), reason),
+        teacache_warmup_steps=wire_integer(_wire_field(raw, "teacache_warmup_steps", 0), reason),
+        step_cache_interval=wire_integer(_wire_field(raw, "step_cache_interval", 0), reason),
+        sparse_attention_op=_dit_sparse_op(_wire_field(raw, "sparse_attention_op", "")),
+        sparse_attention_block_size=wire_integer(_wire_field(raw, "sparse_attention_block_size", 0), reason),
+        sparse_attention_keep_blocks=wire_integer(_wire_field(raw, "sparse_attention_keep_blocks", 0), reason),
+    )
+
+
+def _ngram_embedding_config(value: JsonValue, reason: str) -> NgramEmbeddingConfig:
+    raw = wire_mapping(value, reason)
+    return NgramEmbeddingConfig(
+        ngram_vocab_size_ratio=wire_integer(_wire_field(raw, "ngram_vocab_size_ratio", 0), reason),
+        emb_neighbor_num=wire_integer(_wire_field(raw, "emb_neighbor_num", 0), reason),
+        emb_split_num=wire_integer(_wire_field(raw, "emb_split_num", 0), reason),
+        vocab_size=wire_integer(_wire_field(raw, "vocab_size", 0), reason),
+        embedding_dim=wire_integer(_wire_field(raw, "embedding_dim", 0), reason),
+        ngram_size=wire_integer(_wire_field(raw, "ngram_size", 0), reason),
+        num_tables=wire_integer(_wire_field(raw, "num_tables", 0), reason),
+        post_proj_dim=wire_integer(_wire_field(raw, "post_proj_dim", 0), reason),
+    )
+
+
+def _rope_parameters_spec(value: JsonValue, reason: str) -> RopeParametersSpec:
+    raw = wire_mapping(value, reason)
+    return RopeParametersSpec(
+        rope_type=_string(_wire_field(raw, "rope_type", ""), reason),
+        rope_theta=_opt_float_slot(_wire_field(raw, "rope_theta"), reason),
+        partial_rotary_factor=_opt_float_slot(_wire_field(raw, "partial_rotary_factor"), reason),
+        factor=_opt_float_slot(_wire_field(raw, "factor"), reason),
+        mrope_section=_opt_int_tuple_slot(_wire_field(raw, "mrope_section"), reason),
+        mrope_interleaved=_boolean(_wire_field(raw, "mrope_interleaved", False), reason),
+        mla_use_nope=_opt_bool_slot(_wire_field(raw, "mla_use_nope"), reason),
+        original_max_position_embeddings=_opt_int_slot(
+            _wire_field(raw, "original_max_position_embeddings"), reason,
+        ),
+        low_freq_factor=_opt_float_slot(_wire_field(raw, "low_freq_factor"), reason),
+        high_freq_factor=_opt_float_slot(_wire_field(raw, "high_freq_factor"), reason),
+        beta_fast=_opt_float_slot(_wire_field(raw, "beta_fast"), reason),
+        beta_slow=_opt_float_slot(_wire_field(raw, "beta_slow"), reason),
+        mscale=_opt_float_slot(_wire_field(raw, "mscale"), reason),
+        mscale_all_dim=_opt_float_slot(_wire_field(raw, "mscale_all_dim"), reason),
+        compress_rope_theta=_opt_float_slot(_wire_field(raw, "compress_rope_theta"), reason),
+    )
+
+
+def _prepared_kernel_layers(value: JsonValue, reason: str) -> tuple[PreparedKernelLayerEntry, ...]:
+    if is_wire_null(value):
+        return ()
+    rows: list[PreparedKernelLayerEntry] = []
+    for item in wire_array(value, reason):
+        rec = wire_mapping(item, reason)
+        rows.append(PreparedKernelLayerEntry(
+            layer_index=wire_integer(rec["layer_index"], reason),
+            dtype=_string(_wire_field(rec, "dtype", ""), reason),
+            matrix_names=_string_tuple(_wire_field(rec, "matrix_names"), reason),
+            decay_rows=wire_integer(_wire_field(rec, "decay_rows", 0), reason),
+            state_history_slots=wire_integer(_wire_field(rec, "state_history_slots", 0), reason),
+            conv_width=wire_integer(_wire_field(rec, "conv_width", 0), reason),
+            state_layout=_string(_wire_field(rec, "state_layout", ""), reason),
+            prepared_weight_policy=_string(_wire_field(rec, "prepared_weight_policy", ""), reason),
+            resident_policy=_string(_wire_field(rec, "resident_policy", ""), reason),
+        ))
+    return tuple(rows)
+
+
+def _prepared_kernel_hint(value: JsonValue, reason: str) -> PreparedKernelHint:
+    raw = wire_mapping(value, reason)
+    return PreparedKernelHint(
+        implementation=_string(_wire_field(raw, "implementation", ""), reason),
+        layer_indices=_integer_tuple(_wire_field(raw, "layer_indices"), reason, ()),
+        layers=_prepared_kernel_layers(_wire_field(raw, "layers"), reason),
+        native_layers=_prepared_kernel_layers(_wire_field(raw, "native_layers"), reason),
+        projection_recipes=_string_tuple(_wire_field(raw, "projection_recipes"), reason),
+        scale_storage=_string(_wire_field(raw, "scale_storage", ""), reason),
+        preparation_boundary=_string(_wire_field(raw, "preparation_boundary", ""), reason),
+        provenance=_opaque_provenance(_wire_field(raw, "provenance")),
+    )
+
+
+def _layer_quant_fields(value: JsonValue, reason: str) -> LayerQuantFieldsSpec:
+    if is_wire_null(value):
+        return LayerQuantFieldsSpec()
+    raw = wire_mapping(value, reason)
+    return LayerQuantFieldsSpec(
+        weight_format=_string(_wire_field(raw, "weight_format", ""), reason),
+        activation_format=_string(_wire_field(raw, "activation_format", ""), reason),
+        weight_block=_opt_int_tuple_slot(_wire_field(raw, "weight_block"), reason),
+        expert_block=wire_integer(_wire_field(raw, "expert_block", 0), reason),
+        scale_format=_string(_wire_field(raw, "scale_format", ""), reason),
+        scale_bytes=_opt_float_slot(_wire_field(raw, "scale_bytes"), reason),
+        activation_group_size=wire_integer(_wire_field(raw, "activation_group_size", 0), reason),
+        activation_scale_format=_string(_wire_field(raw, "activation_scale_format", ""), reason),
+        activation_scale_pack=wire_integer(_wire_field(raw, "activation_scale_pack", 0), reason),
+        int8_weight_metadata=_string(_wire_field(raw, "int8_weight_metadata", ""), reason),
+        output_format=_string(_wire_field(raw, "output_format", ""), reason),
+        runtime_weight_scale_format=_string(_wire_field(raw, "runtime_weight_scale_format", ""), reason),
+        runtime_weight_scale_bytes=_opt_float_slot(_wire_field(raw, "runtime_weight_scale_bytes"), reason),
+        runtime_activation_scale_format=_string(_wire_field(raw, "runtime_activation_scale_format", ""), reason),
+        runtime_int8_weight_metadata=_string(_wire_field(raw, "runtime_int8_weight_metadata", ""), reason),
+        weight_symmetric=_opt_bool_slot(_wire_field(raw, "weight_symmetric"), reason),
+    )
+
+
+def _layer_expert_quant_overrides(value: JsonValue, reason: str) -> tuple[LayerExpertQuantOverrideEntry, ...]:
+    if is_wire_null(value):
+        return ()
+    rows: list[LayerExpertQuantOverrideEntry] = []
+    for item in wire_array(value, reason):
+        rec = wire_mapping(item, reason)
+        rows.append(LayerExpertQuantOverrideEntry(
+            expert_indices=_integer_tuple(_wire_field(rec, "expert_indices"), reason, ()),
+            fields=_layer_quant_fields(_wire_field(rec, "fields"), reason),
+        ))
+    return tuple(rows)
+
+
+def _layer_category_quant_overrides(value: JsonValue, reason: str) -> tuple[LayerCategoryQuantOverrideEntry, ...]:
+    if is_wire_null(value):
+        return ()
+    rows: list[LayerCategoryQuantOverrideEntry] = []
+    for item in wire_array(value, reason):
+        rec = wire_mapping(item, reason)
+        rows.append(LayerCategoryQuantOverrideEntry(
+            category=_string(rec["category"], reason),
+            fields=_layer_quant_fields(_wire_field(rec, "fields"), reason),
+            expert_quant_count=wire_integer(_wire_field(rec, "expert_quant_count", 0), reason),
+            expert_quant_overrides=_layer_expert_quant_overrides(
+                _wire_field(rec, "expert_quant_overrides"), reason,
+            ),
+        ))
+    return tuple(rows)
+
+
+def _model_layer_quant_overrides(value: JsonValue, reason: str) -> tuple[ModelLayerQuantOverrideEntry, ...]:
+    if is_wire_null(value):
+        return ()
+    rows: list[ModelLayerQuantOverrideEntry] = []
+    for item in wire_array(value, reason):
+        rec = wire_mapping(item, reason)
+        rows.append(ModelLayerQuantOverrideEntry(
+            layer_index=wire_integer(rec["layer_index"], reason),
+            weight_format=_string(_wire_field(rec, "weight_format", ""), reason),
+            activation_format=_string(_wire_field(rec, "activation_format", ""), reason),
+            expert_weight_format=_string(_wire_field(rec, "expert_weight_format", ""), reason),
+            kv_dtype=_string(_wire_field(rec, "kv_dtype", ""), reason),
+            index_dtype=_string(_wire_field(rec, "index_dtype", ""), reason),
+            index_scale_dtype=_string(_wire_field(rec, "index_scale_dtype", ""), reason),
+            scale_format=_string(_wire_field(rec, "scale_format", ""), reason),
+            scale_bytes=_opt_float_slot(_wire_field(rec, "scale_bytes"), reason),
+            weight_block=_opt_int_tuple_slot(_wire_field(rec, "weight_block"), reason),
+            expert_block=wire_integer(_wire_field(rec, "expert_block", 0), reason),
+            activation_group_size=wire_integer(_wire_field(rec, "activation_group_size", 0), reason),
+            activation_scale_format=_string(_wire_field(rec, "activation_scale_format", ""), reason),
+            activation_scale_pack=wire_integer(_wire_field(rec, "activation_scale_pack", 0), reason),
+            output_format=_string(_wire_field(rec, "output_format", ""), reason),
+            native_format=_string(_wire_field(rec, "native_format", ""), reason),
+            exclusions=_string_tuple(_wire_field(rec, "exclusions"), reason),
+            expert_quant_count=wire_integer(_wire_field(rec, "expert_quant_count", 0), reason),
+            expert_quant_overrides=_layer_expert_quant_overrides(
+                _wire_field(rec, "expert_quant_overrides"), reason,
+            ),
+            category_overrides=_layer_category_quant_overrides(_wire_field(rec, "category_overrides"), reason),
+        ))
+    return tuple(rows)
+
+
+def _lowering_hints(value: JsonValue) -> ModelLoweringHints:
+    if is_wire_null(value):
+        return ModelLoweringHints()
+    raw = wire_mapping(value, "modelspec_lowering_hints_invalid")
+    return ModelLoweringHints(
+        causal_conv_update=decode_slot(
+            _wire_field(raw, "causal_conv_update"), _prepared_kernel_hint, "modelspec_causal_conv_invalid",
+        ),
+        kda_input_projection=decode_slot(
+            _wire_field(raw, "kda_input_projection"), _prepared_kernel_hint, "modelspec_kda_proj_invalid",
+        ),
+        prepared_mx32_matrix=decode_slot(
+            _wire_field(raw, "prepared_mx32_matrix"), _prepared_kernel_hint, "modelspec_mx32_invalid",
+        ),
+        dit_config=decode_slot(
+            _wire_field(raw, "dit_config"), _dit_model_config, "modelspec_dit_config_invalid",
+        ),
+        ngram_embedding=decode_slot(
+            _wire_field(raw, "ngram_embedding"), _ngram_embedding_config, "modelspec_ngram_invalid",
+        ),
+        rope_parameters=decode_slot(
+            _wire_field(raw, "rope_parameters"), _rope_parameters_spec, "modelspec_rope_params_invalid",
+        ),
+        quant_method=_string(_wire_field(raw, "quant_method", ""), "modelspec_lowering_hints_invalid"),
+        declared_quant_method=_string(
+            _wire_field(raw, "declared_quant_method", ""), "modelspec_lowering_hints_invalid",
+        ),
+        native_layers=_integer_tuple(_wire_field(raw, "native_layers"), "modelspec_lowering_hints_invalid", ()),
+        routed_scaling_factor=_opt_float_slot(
+            _wire_field(raw, "routed_scaling_factor"), "modelspec_lowering_hints_invalid",
+        ),
+        layer_quant_overrides=_model_layer_quant_overrides(
+            _wire_field(raw, "layer_quant_overrides"), "modelspec_layer_quant_overrides_invalid",
+        ),
+        native_layer_quant_overrides=_model_layer_quant_overrides(
+            _wire_field(raw, "native_layer_quant_overrides"), "modelspec_native_layer_quant_overrides_invalid",
+        ),
+    )
+
+
+_ROPE_WIRE_KEYS = frozenset({
+    "rope_parameters", "rope_theta", "partial_rotary_factor",
+    "mrope_section", "mrope_interleaved", "mla_use_nope",
+})
+
+
+def _merge_wire_coverage(
+    base: ModelCoverageReport, hydrated: ModelCoverageReport, keys: frozenset[str], *, override: bool,
+) -> ModelCoverageReport:
+    return replace(
+        base,
+        status=hydrated.status if ("model_coverage" in keys and (override or base.status == "unknown")) else base.status,
+        unmodeled_features=(
+            hydrated.unmodeled_features
+            if ("unmodeled_features" in keys and (override or not base.unmodeled_features)) else base.unmodeled_features
+        ),
+        degraded_submodules=(
+            hydrated.degraded_submodules
+            if ("degraded_submodules" in keys and (override or not base.degraded_submodules)) else base.degraded_submodules
+        ),
+        coverage_gaps=(
+            hydrated.coverage_gaps
+            if ("coverage_gaps" in keys and (override or not base.coverage_gaps)) else base.coverage_gaps
+        ),
+        unrecognized_config_fields=(
+            hydrated.unrecognized_config_fields
+            if ("unrecognized_config_fields" in keys and (override or not base.unrecognized_config_fields))
+            else base.unrecognized_config_fields
+        ),
+        unconsumed_config_fields=(
+            hydrated.unconsumed_config_fields
+            if ("unconsumed_config_fields" in keys and (override or not base.unconsumed_config_fields))
+            else base.unconsumed_config_fields
+        ),
+    )
+
+
+def _merge_wire_cache_policy(
+    base: ModelCachePolicy, hydrated: ModelCachePolicy, keys: frozenset[str], *, override: bool,
+) -> ModelCachePolicy:
+    return replace(
+        base,
+        cache_allocator=(
+            hydrated.cache_allocator
+            if ("cache_allocator" in keys and (override or not base.cache_allocator)) else base.cache_allocator
+        ),
+        declared_cache_allocator=(
+            hydrated.declared_cache_allocator
+            if ("declared_cache_allocator" in keys and (override or not base.declared_cache_allocator))
+            else base.declared_cache_allocator
+        ),
+        cache_allocator_selection=(
+            hydrated.cache_allocator_selection
+            if ("cache_allocator_selection" in keys and (override or not base.cache_allocator_selection))
+            else base.cache_allocator_selection
+        ),
+        cache_representations=(
+            hydrated.cache_representations
+            if ("cache_representations" in keys and (override or not base.cache_representations))
+            else base.cache_representations
+        ),
+        layer_cache_representations=(
+            hydrated.layer_cache_representations
+            if ("layer_cache_representations" in keys and (override or not base.layer_cache_representations))
+            else base.layer_cache_representations
+        ),
+        draft_cache_representations=(
+            hydrated.draft_cache_representations
+            if ("draft_cache_representations" in keys and (override or not base.draft_cache_representations))
+            else base.draft_cache_representations
+        ),
+        cache_source_residency=(
+            hydrated.cache_source_residency
+            if ("cache_source_residency" in keys and (override or not base.cache_source_residency))
+            else base.cache_source_residency
+        ),
+        kv_cache_tag=(
+            hydrated.kv_cache_tag
+            if ("kv_cache_tag" in keys and (override or not base.kv_cache_tag)) else base.kv_cache_tag
+        ),
+        kv_cache_type=(
+            hydrated.kv_cache_type
+            if ("kv_cache_type" in keys and (override or not base.kv_cache_type)) else base.kv_cache_type
+        ),
+        kv_scale_dtype=(
+            hydrated.kv_scale_dtype
+            if ("kv_scale_dtype" in keys and (override or not base.kv_scale_dtype)) else base.kv_scale_dtype
+        ),
+        sparse_kv_offload=(
+            hydrated.sparse_kv_offload
+            if ("sparse_kv_offload" in keys and (override or not base.sparse_kv_offload)) else base.sparse_kv_offload
+        ),
+        sparse_kv_offload_base_page_groups=(
+            hydrated.sparse_kv_offload_base_page_groups
+            if (
+                "sparse_kv_offload_base_page_groups" in keys
+                and (override or not base.sparse_kv_offload_base_page_groups.present)
+            )
+            else base.sparse_kv_offload_base_page_groups
+        ),
+        attention_execution=(
+            hydrated.attention_execution
+            if ("attention_execution" in keys and (override or not base.attention_execution.present))
+            else base.attention_execution
+        ),
+        mla_replicate=(
+            hydrated.mla_replicate
+            if ("mla_replicate" in keys and (override or not base.mla_replicate)) else base.mla_replicate
+        ),
+        mla_head_padding=(
+            hydrated.mla_head_padding
+            if ("mla_head_padding" in keys and (override or not base.mla_head_padding.present))
+            else base.mla_head_padding
+        ),
+        native_keypool_caller=(
+            hydrated.native_keypool_caller
+            if ("native_keypool_caller" in keys and (override or not base.native_keypool_caller.present))
+            else base.native_keypool_caller
+        ),
+        recover_ssm_policy_kind=(
+            hydrated.recover_ssm_policy_kind
+            if ("recover_ssm_policy_kind" in keys and (override or not base.recover_ssm_policy_kind))
+            else base.recover_ssm_policy_kind
+        ),
+    )
+
+
+def _merge_wire_lowering_hints(
+    base: ModelLoweringHints, hydrated: ModelLoweringHints, keys: frozenset[str], *, override: bool,
+) -> ModelLoweringHints:
+    return replace(
+        base,
+        causal_conv_update=(
+            hydrated.causal_conv_update
+            if ("causal_conv_update" in keys and (override or not base.causal_conv_update.present))
+            else base.causal_conv_update
+        ),
+        kda_input_projection=(
+            hydrated.kda_input_projection
+            if ("kda_input_projection" in keys and (override or not base.kda_input_projection.present))
+            else base.kda_input_projection
+        ),
+        prepared_mx32_matrix=(
+            hydrated.prepared_mx32_matrix
+            if ("prepared_mx32_matrix" in keys and (override or not base.prepared_mx32_matrix.present))
+            else base.prepared_mx32_matrix
+        ),
+        dit_config=(
+            hydrated.dit_config
+            if ("dit_config" in keys and (override or not base.dit_config.present)) else base.dit_config
+        ),
+        ngram_embedding=(
+            hydrated.ngram_embedding
+            if ("ngram_embedding" in keys and (override or not base.ngram_embedding.present)) else base.ngram_embedding
+        ),
+        rope_parameters=(
+            hydrated.rope_parameters
+            if ((keys & _ROPE_WIRE_KEYS) and (override or not base.rope_parameters.present)) else base.rope_parameters
+        ),
+        quant_method=(
+            hydrated.quant_method
+            if ("quant_method" in keys and (override or not base.quant_method)) else base.quant_method
+        ),
+        declared_quant_method=(
+            hydrated.declared_quant_method
+            if ("declared_quantization" in keys and (override or not base.declared_quant_method))
+            else base.declared_quant_method
+        ),
+        native_layers=(
+            hydrated.native_layers
+            if ("native_layers" in keys and (override or not base.native_layers)) else base.native_layers
+        ),
+        routed_scaling_factor=(
+            hydrated.routed_scaling_factor
+            if ("routed_scaling_factor" in keys and (override or not base.routed_scaling_factor.present))
+            else base.routed_scaling_factor
+        ),
+        layer_quant_overrides=(
+            hydrated.layer_quant_overrides
+            if ("layer_quant_overrides" in keys and (override or not base.layer_quant_overrides))
+            else base.layer_quant_overrides
+        ),
+        native_layer_quant_overrides=(
+            hydrated.native_layer_quant_overrides
+            if ("layer_quant_overrides" in keys and (override or not base.native_layer_quant_overrides))
+            else base.native_layer_quant_overrides
+        ),
+    )
+
+
+def _hydrate_wire_model_fields(
+    wire_meta: tuple[tuple[str, JsonValue], ...],
+    *,
+    checkpoint_repo_id: str,
+    source_model_type: str,
+    domain: ModelDomainKind,
+    use_cla: bool,
+    language_model_only: bool,
+    checkpoint_quant_declared: bool,
+    max_position_embeddings: int,
+    mrope_section: Slot[tuple[int, ...]],
+    coverage: ModelCoverageReport,
+    cache_policy: ModelCachePolicy,
+    lowering_hints: ModelLoweringHints,
+    override: bool = False,
+) -> tuple[
+    str, str, ModelDomainKind, bool, bool, bool, int, Slot[tuple[int, ...]],
+    ModelCoverageReport, ModelCachePolicy, ModelLoweringHints,
+]:
+    if not wire_meta:
+        return (
+            checkpoint_repo_id, source_model_type, domain, use_cla, language_model_only,
+            checkpoint_quant_declared, max_position_embeddings, mrope_section,
+            coverage, cache_policy, lowering_hints,
+        )
+    keys = frozenset(key for key, _ in wire_meta)
+    h_repo, h_src, h_dom, h_cla, h_lm, h_cq, h_max_pos, h_mrope = hydrate_model_scalars_bridge(wire_meta)
+    if "checkpoint_repo_id" in keys and (override or not checkpoint_repo_id):
+        checkpoint_repo_id = h_repo
+    if ("source_model_type" in keys or "model_type" in keys) and (override or not source_model_type):
+        source_model_type = h_src
+    if "domain" in keys and (override or not domain):
+        domain = h_dom
+    if "use_cla" in keys and (override or not use_cla):
+        use_cla = h_cla
+    if "language_model_only" in keys and (override or not language_model_only):
+        language_model_only = h_lm
+    if "checkpoint_quant_declared" in keys and (override or not checkpoint_quant_declared):
+        checkpoint_quant_declared = h_cq
+    if "max_position_embeddings" in keys and (override or not max_position_embeddings):
+        max_position_embeddings = h_max_pos
+    if "mrope_section" in keys and (override or not mrope_section.present):
+        mrope_section = h_mrope
+    if keys & MODEL_COVERAGE_META_KEYS:
+        coverage = _merge_wire_coverage(coverage, hydrate_model_coverage_bridge(wire_meta), keys, override=override)
+    if keys & MODEL_CACHE_POLICY_META_KEYS:
+        cache_policy = _merge_wire_cache_policy(
+            cache_policy, hydrate_model_cache_policy_bridge(wire_meta), keys, override=override,
+        )
+    if keys & MODEL_LOWERING_HINTS_META_KEYS:
+        lowering_hints = _merge_wire_lowering_hints(
+            lowering_hints, hydrate_model_lowering_hints_bridge(wire_meta), keys, override=override,
+        )
+    return (
+        checkpoint_repo_id, source_model_type, domain, use_cla, language_model_only,
+        checkpoint_quant_declared, max_position_embeddings, mrope_section,
+        coverage, cache_policy, lowering_hints,
+    )
+
+
+def _decode_wire_typed_model_fields(
+    raw: Mapping[str, JsonValue],
+    wire_meta: tuple[tuple[str, JsonValue], ...],
+) -> tuple[
+    str, str, ModelDomainKind, bool, bool, bool, int, Slot[tuple[int, ...]],
+    ModelCoverageReport, ModelCachePolicy, ModelLoweringHints,
+]:
+    return _hydrate_wire_model_fields(
+        wire_meta,
+        checkpoint_repo_id=_string(_wire_field(raw, "checkpoint_repo_id", ""), "modelspec_checkpoint_repo_id_invalid"),
+        source_model_type=_string(_wire_field(raw, "source_model_type", ""), "modelspec_source_model_type_invalid"),
+        domain=_domain_kind(_wire_field(raw, "domain", "")),
+        use_cla=_boolean(_wire_field(raw, "use_cla", False), "modelspec_use_cla_invalid"),
+        language_model_only=_boolean(
+            _wire_field(raw, "language_model_only", False), "modelspec_language_model_only_invalid",
+        ),
+        checkpoint_quant_declared=_boolean(
+            _wire_field(raw, "checkpoint_quant_declared", False), "modelspec_checkpoint_quant_declared_invalid",
+        ),
+        max_position_embeddings=wire_integer(
+            _wire_field(raw, "max_position_embeddings", 0), "modelspec_max_position_embeddings_invalid",
+        ),
+        mrope_section=_opt_int_tuple_slot(_wire_field(raw, "mrope_section"), "modelspec_mrope_section_invalid"),
+        coverage=_coverage_report(_wire_field(raw, "coverage")),
+        cache_policy=_cache_policy(_wire_field(raw, "cache_policy")),
+        lowering_hints=_lowering_hints(_wire_field(raw, "lowering_hints")),
+    )
+
+
 def explicit_model(raw: Mapping[str, JsonValue]) -> ModelSpec:
-    unexpected = raw.keys() - _field_names(ModelSpec)
+    allowed = _field_names(ModelSpec)
+    allowed.add("metadata")
+    unexpected = raw.keys() - allowed
     if unexpected:
         raise ModelingError("unknown_modelspec_fields:" + ",".join(sorted(unexpected)))
     plans = _layer_plans(raw.get("layer_plans", []))
     activation_dtype = "bf16"
     if "activation_dtype" in raw:
         activation_dtype = _string(raw["activation_dtype"], "modelspec_activation_dtype_invalid")
+    (
+        checkpoint_repo_id, source_model_type, domain, use_cla, language_model_only,
+        checkpoint_quant_declared, max_position_embeddings, mrope_section,
+        coverage, cache_policy, lowering_hints,
+    ) = _decode_wire_typed_model_fields(raw, _declared_pairs(_wire_field(raw, "metadata")))
     return ModelSpec(
         name=_string(raw["name"], "modelspec_name_invalid"),
         layers=_resolve_layer_count(plans, raw.get("layers", JsonNull.NULL)),
@@ -584,7 +1415,6 @@ def explicit_model(raw: Mapping[str, JsonValue]) -> ModelSpec:
         layer_plans=plans,
         state_bytes_per_request=wire_number(raw.get("state_bytes_per_request", 0.0), "modelspec_state_bytes_per_request_invalid"),
         catalog_facts=_declared_pairs(raw.get("catalog_facts", JsonNull.NULL)),
-        metadata=_declared_pairs(raw.get("metadata", JsonNull.NULL)),
         quant=decode_slot(raw.get("quant", JsonNull.NULL), _quant, "model_quant_invalid"),
         vision=decode_slot(raw.get("vision", JsonNull.NULL), _vision_record, "model_vision_invalid"),
         engram=decode_slot(raw.get("engram", JsonNull.NULL), _engram_record, "model_engram_invalid"),
@@ -592,6 +1422,17 @@ def explicit_model(raw: Mapping[str, JsonValue]) -> ModelSpec:
         body_layers=wire_integer(raw.get("body_layers", 0), "modelspec_body_layers_invalid"),
         accounting_scope=_string(raw.get("accounting_scope", 'text_backbone'), "modelspec_accounting_scope_invalid"),
         zero_expert_num=wire_integer(raw.get("zero_expert_num", 0), "modelspec_zero_expert_num_invalid"),
+        checkpoint_repo_id=checkpoint_repo_id,
+        source_model_type=source_model_type,
+        domain=domain,
+        use_cla=use_cla,
+        language_model_only=language_model_only,
+        checkpoint_quant_declared=checkpoint_quant_declared,
+        max_position_embeddings=max_position_embeddings,
+        mrope_section=mrope_section,
+        coverage=coverage,
+        cache_policy=cache_policy,
+        lowering_hints=lowering_hints,
     )
 
 
@@ -687,13 +1528,38 @@ def apply_model_overrides(model: ModelSpec, raw: Mapping[str, JsonValue]) -> Mod
         )
     extra_metadata = _metadata(raw)
     if extra_metadata:
-        explicit_keys = {key for key, _ in extra_metadata}
+        (
+            checkpoint_repo_id, source_model_type, domain, use_cla, language_model_only,
+            checkpoint_quant_declared, max_position_embeddings, mrope_section,
+            coverage, cache_policy, lowering_hints,
+        ) = _hydrate_wire_model_fields(
+            extra_metadata,
+            checkpoint_repo_id=model.checkpoint_repo_id,
+            source_model_type=model.source_model_type,
+            domain=model.domain,
+            use_cla=model.use_cla,
+            language_model_only=model.language_model_only,
+            checkpoint_quant_declared=model.checkpoint_quant_declared,
+            max_position_embeddings=model.max_position_embeddings,
+            mrope_section=model.mrope_section,
+            coverage=model.coverage,
+            cache_policy=model.cache_policy,
+            lowering_hints=model.lowering_hints,
+            override=True,
+        )
         model = replace(
             model,
-            metadata=tuple(sorted((key, value) for key, value in (
-                *tuple((key, value) for key, value in model.metadata if key not in explicit_keys),
-                *extra_metadata,
-            ))),
+            checkpoint_repo_id=checkpoint_repo_id,
+            source_model_type=source_model_type,
+            domain=domain,
+            use_cla=use_cla,
+            language_model_only=language_model_only,
+            checkpoint_quant_declared=checkpoint_quant_declared,
+            max_position_embeddings=max_position_embeddings,
+            mrope_section=mrope_section,
+            coverage=coverage,
+            cache_policy=cache_policy,
+            lowering_hints=lowering_hints,
         )
     result = override_catalog(model, raw)
     if "quant" in raw:
@@ -856,8 +1722,13 @@ def parse_model_spec(value: JsonValue) -> ModelSpec:
     if ffn == "moe" and (experts < 2 or top_k < 1 or top_k > experts or moe_intermediate < 1):
         raise ModelingError("model.moe_configuration_invalid")
     routing, routing_source = _parse_routing(raw, experts)
+    (
+        checkpoint_repo_id, source_model_type, domain, use_cla, language_model_only,
+        checkpoint_quant_declared, max_position_embeddings, mrope_section,
+        coverage, cache_policy, lowering_hints,
+    ) = _decode_wire_typed_model_fields(raw, _metadata(raw))
     return ModelSpec(
-        name=str(raw.get("name", "model")).strip(), layers=layers, hidden_size=hidden,
+        name=str(_wire_field(raw, "name", "model")).strip(), layers=layers, hidden_size=hidden,
         num_heads=heads, head_dim=head_dim, intermediate_size=intermediate,
         vocab_size=vocab, attention=attention, ffn=ffn, num_kv_heads=num_kv_heads,
         activation_dtype=activation_dtype, weight_dtype=weight_dtype, kv_dtype=kv_dtype,
@@ -865,14 +1736,24 @@ def parse_model_spec(value: JsonValue) -> ModelSpec:
         top_k=top_k, moe_intermediate_size=moe_intermediate,
         num_shared_experts=shared, expert_routing=routing,
         expert_routing_source=routing_source, mla=Slot.of(mla) if mla is not None else EMPTY_SLOT,
-        norm_eps=wire_number(raw.get("norm_eps", DEFAULT_NORM_EPS), "model_norm_eps_invalid"),
+        norm_eps=wire_number(_wire_field(raw, "norm_eps", DEFAULT_NORM_EPS), "model_norm_eps_invalid"),
         quant=quant,
-        vision=decode_slot(raw.get("vision", JsonNull.NULL), _vision_record, "model_vision_invalid"),
-        auxiliary=decode_slot(raw.get("auxiliary", JsonNull.NULL), _auxiliary, "model_auxiliary_invalid"),
-        tie_word_embeddings=bool(raw.get("tie_word_embeddings", False)),
-        metadata=_metadata(raw),
-        accounting_scope=str(raw.get("accounting_scope", "text_backbone")),
-        zero_expert_num=_int(raw.get("zero_expert_num", 0), "model.zero_expert_num_invalid"),
+        vision=decode_slot(_wire_field(raw, "vision"), _vision_record, "model_vision_invalid"),
+        auxiliary=decode_slot(_wire_field(raw, "auxiliary"), _auxiliary, "model_auxiliary_invalid"),
+        tie_word_embeddings=bool(_wire_field(raw, "tie_word_embeddings", False)),
+        accounting_scope=str(_wire_field(raw, "accounting_scope", "text_backbone")),
+        zero_expert_num=_int(_wire_field(raw, "zero_expert_num", 0), "model.zero_expert_num_invalid"),
+        checkpoint_repo_id=checkpoint_repo_id,
+        source_model_type=source_model_type,
+        domain=domain,
+        use_cla=use_cla,
+        language_model_only=language_model_only,
+        checkpoint_quant_declared=checkpoint_quant_declared,
+        max_position_embeddings=max_position_embeddings,
+        mrope_section=mrope_section,
+        coverage=coverage,
+        cache_policy=cache_policy,
+        lowering_hints=lowering_hints,
     )
 
 

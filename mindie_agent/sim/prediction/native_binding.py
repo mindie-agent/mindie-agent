@@ -10,7 +10,7 @@
 
 """One normalized actual-invocation identity for declared native call boundaries.
 
-[Role] Join an existing ``OpSpec``/``OperatorPlan`` boundary to the real ACLNN,
+[Role] Join an existing ``LogicalOpNode``/``OperatorPlan`` boundary to the real ACLNN,
   Triton, CANN-kernel or HCCL entry that performs it, and carry the typed call
   arguments and physical work into the structure/profiler consumer.
 [Invariants] The record is metadata only: it never prices, selects a core,
@@ -29,7 +29,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard, Unpack
 
 from mindie_agent.contracts.abi_registry.symbols import (
     CANN_CALL_NAMESPACE,
@@ -41,21 +41,36 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     NativeCallDeclaration,
     TensorGeometry,
 )
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.fusion_regions import (
+    node_matrix_shape,
+    node_primary_dtype,
+    node_primary_shape,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import JsonNull, JsonObject, PlainJsonValue
-from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.stack import StackValue
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract
+
     from .mechanism import OperatorPlan
-    from .program.recipes import RecipeBinding
+
+_BindingOp: TypeAlias = LogicalOpNode
+_SourceOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
+_HCCL_FAMILIES = frozenset({
+    "collective", "hccl_boundary", "hccl_local", "allreduce",
+    "allgather", "reduce_scatter", "alltoall", "alltoallv",
+})
 
 _NativeValue: TypeAlias = (
     "StackValue | CaptureSegmentKey | SourceRef | None | Sequence[_NativeValue] | Mapping[str, _NativeValue]"
@@ -205,37 +220,44 @@ def _source_record(raw: _NativeValue) -> dict[str, _NativeValue] | None:
     return record if record["path"] or record["sha256"] else None
 
 
-def _first_source(op: OpSpec) -> dict[str, _NativeValue] | None:
-    lowering = op.execution.lowering
+def _lowering_source(lowering: OpLoweringContract) -> dict[str, _NativeValue] | None:
     source = lowering.source if lowering.source.present else lowering.native_source
     if not source.present and lowering.native_call.present:
         source = lowering.native_call.value.source
-    if source.present:
-        value = source.value
-        return _source_record({
-            "repository": value.repository, "relative_path": value.path,
-            "source_sha256": value.sha256, "revision": value.revision, "symbol": value.symbol,
-            "source_state": (
-                lowering.native_call.value.source_state if lowering.native_call.present
-                and isinstance(lowering.native_call.value, _CallEvidenceDeclaration) else None
-            ),
-        })
-    if op.kernel_binding.present and op.kernel_binding.value.source_ref.present:
-        return _source_record(op.kernel_binding.value.source_ref.value)
-    return None
+    if not source.present:
+        return None
+    value = source.value
+    return _source_record({
+        "repository": value.repository, "relative_path": value.path,
+        "source_sha256": value.sha256, "revision": value.revision, "symbol": value.symbol,
+        "source_state": (
+            lowering.native_call.value.source_state if lowering.native_call.present
+            and isinstance(lowering.native_call.value, _CallEvidenceDeclaration) else None
+        ),
+    })
 
 
-def _typed_payload(
-    op: OpSpec,
-    *,
-    include_launch: bool = True,
+def _first_source_logical(op: _SourceOp) -> dict[str, _NativeValue] | None:
+    if isinstance(op, PhysicalKernelOp):
+        ref = op.abi_binding.upstream_source_ref
+        if not ref:
+            return None
+        return _source_record({"path": ref, "symbol": op.abi_binding.aclnn_symbol or op.abi_binding.abi_id})
+    return _lowering_source(op.execution.lowering)
+
+
+def _typed_payload_logical(
+    op: _BindingOp, *, include_launch: bool = True, declared_layout: str = "",
 ) -> dict[str, _NativeValue]:
     """Declared call fields; a fused grid belongs to each selected kernel."""
-    shapes: dict[str, _NativeValue] = {
-        "local": list(op.local_shape), "padded": list(op.padded_shape),
-    }
+    primary = node_matrix_shape(op) or node_primary_shape(op)
+    dtype_str: str | None = node_primary_dtype(op).value
+    layout_str = declared_layout or ("strided" if op.logical_attrs.view.value_or(False) else "contiguous")
+    terms = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+    mflops: _NativeValue = tuple((str(dt), float(amt)) for dt, amt in terms.aic_flops)
+    shapes: dict[str, _NativeValue] = {"local": list(primary), "padded": list(primary)}
     if include_launch:
-        shapes["launch"] = list(op.launch_shape)
+        shapes["launch"] = list(primary)
     attrs: dict[str, _NativeValue] = {}
     view = op.execution.attention.attention_tensor_view
     if view.present:
@@ -254,21 +276,18 @@ def _typed_payload(
             shapes["group_list"] = operands.value.group_list_shape.value
         if operands.value.group_list_dtype.present:
             attrs["group_list_dtype"] = operands.value.group_list_dtype.value
-    typed: dict[str, _NativeValue] = {"dtype": op.dtype or None,
-             "layout": op.layout or "contiguous",
-             "shapes": {key: shapes[key] for key in sorted(shapes) if shapes[key]},
-             "attrs": {key: attrs[key] for key in sorted(attrs)},
-             "rank_width": max((len(_array(value)) for value in shapes.values()), default=0)}
-    payload = (
-        {**typed, "matrix_flops": _jsonable(op.matrix_flops)}
-        if include_launch
-        else dict(typed)
-    )
+    typed: dict[str, _NativeValue] = {
+        "dtype": dtype_str, "layout": layout_str,
+        "shapes": {key: shapes[key] for key in sorted(shapes) if shapes[key]},
+        "attrs": {key: attrs[key] for key in sorted(attrs)},
+        "rank_width": max((len(_array(value)) for value in shapes.values()), default=0),
+    }
+    payload = {**typed, "matrix_flops": _jsonable(mflops)} if include_launch else dict(typed)
     typed["signature_hash"] = _digest(payload)
     return typed
 
 
-def _api_payload(op: OpSpec) -> dict[str, _NativeValue]:
+def _api_payload_logical(op: _BindingOp) -> dict[str, _NativeValue]:
     lowering = op.execution.lowering
     call = lowering.native_call.value_or(NativeCallDeclaration())
     symbol = lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else None
@@ -286,12 +305,13 @@ def _api_payload(op: OpSpec) -> dict[str, _NativeValue]:
     }
 
 
-def family_is_hccl(op: OpSpec | _OperatorFamily, meta: Mapping[str, _NativeValue] | None = None) -> bool:
+def family_is_hccl(
+    op: _SourceOp | _OperatorFamily, meta: Mapping[str, _NativeValue] | None = None,
+) -> bool:
     """Genuine collective boundary by declared family/selection, never by name text."""
     meta = meta or {}
-    return (op.family in {"collective", "hccl_boundary", "hccl_local", "allreduce",
-                          "allgather", "reduce_scatter", "alltoall", "alltoallv"}
-            or "hccl_selection" in meta or "hccl_phase" in meta)
+    fam = op.semantic_kind if isinstance(op, LogicalOpNode) else op.family
+    return fam in _HCCL_FAMILIES or "hccl_selection" in meta or "hccl_phase" in meta
 
 
 def _normalize_kernels(items: Iterable[_NativeValue]) -> tuple[dict[str, _NativeValue], ...]:
@@ -311,10 +331,19 @@ def _normalize_kernels(items: Iterable[_NativeValue]) -> tuple[dict[str, _Native
     return tuple(unique.values())
 
 
-def _kernel_records(op: OpSpec, children: Sequence[OpSpec]) -> tuple[dict[str, _NativeValue], ...]:
+def _op_family_and_label(op: _BindingOp) -> tuple[str, str]:
+    return op.semantic_kind, op.execution.lowering.implementation.value_or(op.semantic_kind)
+
+
+def _op_launch_shape(op: _BindingOp) -> tuple[int, ...]:
+    return node_matrix_shape(op) or node_primary_shape(op)
+
+
+def _kernel_records_logical(op: _BindingOp, children: Sequence[_BindingOp]) -> tuple[dict[str, _NativeValue], ...]:
     records: list[_NativeValue] = []
     for child in (op, *children):
-        if child is not op and child.op_id == op.op_id and child.family == "barrier":
+        child_family, _ = _op_family_and_label(child)
+        if child is not op and child.op_id == op.op_id and child_family == "barrier":
             continue
         lowering = child.execution.lowering
         native = lowering.native_call.value_or(NativeCallDeclaration())
@@ -322,17 +351,18 @@ def _kernel_records(op: OpSpec, children: Sequence[OpSpec]) -> tuple[dict[str, _
         names = native.native_kinds or implementation.native_kinds or tuple(kind.value for kind in lowering.native_kinds)
         if not names and lowering.native_kind.present:
             names = (lowering.native_kind.value.value,)
-        source = _first_source(child) or {}
+        source = _first_source_logical(child) or {}
+        launch = _op_launch_shape(child)
         records.extend({
             "name": name, "role": lowering.structure_role.text_or("unknown"),
             "source_path": source.get("path"), "source_sha256": source.get("sha256"),
-            "launch_shape": list(child.launch_shape) if child.launch_shape else None,
+            "launch_shape": list(launch) if launch else None,
             "evidence": "source_declared",
         } for name in names)
     return _normalize_kernels(records)
 
 
-def _explicit_core(op: OpSpec) -> str | None:
+def _explicit_core_logical(op: _BindingOp) -> str | None:
     lowering = op.execution.lowering
     program = lowering.program_execution
     candidates = (
@@ -404,13 +434,14 @@ class _NativeArray:
 def _freeze_native_value(value: _NativeValue) -> _NativeFieldValue:
     if _is_record(value):
         return _NativeObject(freeze_native_fields(value))
+    if isinstance(value, list):
+        items: Sequence[_NativeValue] = value
+        return _NativeArray(tuple(_freeze_native_value(item) for item in items))
     match value:
-        case list():
-            return _NativeArray(tuple(map(_freeze_native_value, value)))
         case None | JsonNull() | bool() | int() | float() | str() | CaptureSegmentKey() | SourceRef():
             return value
         case _:
-            return tuple(map(_freeze_native_value, value))
+            return tuple(_freeze_native_value(item) for item in value)
 
 
 def freeze_native_fields(fields: Mapping[str, _NativeValue]) -> tuple[NativeField, ...]:
@@ -483,40 +514,23 @@ class NativeCallBinding(_NativeBindingFields):
         )
 
     @property
-    def api(self) -> dict[str, _NativeValue]:
-        return native_fields(self.api_fields)
-
+    def api(self) -> dict[str, _NativeValue]: return native_fields(self.api_fields)
     @property
-    def source(self) -> dict[str, _NativeValue] | None:
-        return None if self.source_fields is None else native_fields(self.source_fields)
-
+    def source(self) -> dict[str, _NativeValue] | None: return None if self.source_fields is None else native_fields(self.source_fields)
     @property
-    def typed(self) -> dict[str, _NativeValue]:
-        return native_fields(self.typed_fields)
-
+    def typed(self) -> dict[str, _NativeValue]: return native_fields(self.typed_fields)
     @property
-    def occurrence(self) -> dict[str, _NativeValue]:
-        return native_fields(self.occurrence_fields)
-
+    def occurrence(self) -> dict[str, _NativeValue]: return native_fields(self.occurrence_fields)
     @property
-    def observed_aliases(self) -> tuple[dict[str, _NativeValue], ...]:
-        return tuple(native_fields(row.fields) for row in self.alias_fields)
-
+    def observed_aliases(self) -> tuple[dict[str, _NativeValue], ...]: return tuple(native_fields(row.fields) for row in self.alias_fields)
     @property
-    def kernels(self) -> tuple[dict[str, _NativeValue], ...]:
-        return tuple(native_fields(row.fields) for row in self.kernel_fields)
-
+    def kernels(self) -> tuple[dict[str, _NativeValue], ...]: return tuple(native_fields(row.fields) for row in self.kernel_fields)
     @property
-    def timing_owner(self) -> dict[str, _NativeValue]:
-        return native_fields(self.owner_fields)
-
+    def timing_owner(self) -> dict[str, _NativeValue]: return native_fields(self.owner_fields)
     @property
-    def evidence(self) -> dict[str, _NativeValue]:
-        return native_fields(self.evidence_fields)
-
+    def evidence(self) -> dict[str, _NativeValue]: return native_fields(self.evidence_fields)
     @property
-    def physical(self) -> dict[str, _NativeValue] | None:
-        return None if self.physical_fields is None else native_fields(self.physical_fields)
+    def physical(self) -> dict[str, _NativeValue] | None: return None if self.physical_fields is None else native_fields(self.physical_fields)
 
     def with_payload(
         self, *, physical: Mapping[str, _NativeValue], typed: Mapping[str, _NativeValue] | None = None,
@@ -531,39 +545,35 @@ class NativeCallBinding(_NativeBindingFields):
         )
 
     def to_dict(self) -> dict[str, _NativeValue]:
-        return {"schema": SCHEMA, "call_id": self.call_id, "op_id": self.op_id,
-                "family": self.family, "recipe": self.recipe,
-                "source_boundary": self.source_boundary, "api": self.api, "source": self.source,
-                "typed": self.typed, "occurrence": dict(self.occurrence),
-                "observed_aliases": [dict(row) for row in self.observed_aliases],
-                "kernels": [dict(row) for row in self.kernels],
-                "members": {"op_ids": list(self.member_op_ids), "charge": "call",
-                            "charge_note": "priced once at timing_owner.op_id"},
-                "execution_core": self.execution_core, "timing_owner": dict(self.timing_owner),
-                "evidence": dict(self.evidence), "unresolved": list(self.unresolved),
-                "physical": self.physical, "non_claims": list(self.non_claims)}
+        return {
+            "schema": SCHEMA, "call_id": self.call_id, "op_id": self.op_id,
+            "family": self.family, "recipe": self.recipe, "source_boundary": self.source_boundary,
+            "api": self.api, "source": self.source, "typed": self.typed,
+            "occurrence": dict(self.occurrence), "observed_aliases": [dict(row) for row in self.observed_aliases],
+            "kernels": [dict(row) for row in self.kernels],
+            "members": {"op_ids": list(self.member_op_ids), "charge": "call", "charge_note": "priced once at timing_owner.op_id"},
+            "execution_core": self.execution_core, "timing_owner": dict(self.timing_owner),
+            "evidence": dict(self.evidence), "unresolved": list(self.unresolved),
+            "physical": self.physical, "non_claims": list(self.non_claims),
+        }
 
     def prepare_args(self) -> dict[str, _NativeValue]:
         """Complete typed invocation arguments for a prepare-only caller."""
-        return {"dtype": self.typed.get("dtype"), "layout": self.typed.get("layout"),
-                "shapes": _jsonable(self.typed.get("shapes") or {}),
-                "attrs": _jsonable({**_record(self.typed.get("attrs")),
-                                    **(self.occurrence or {})})}
+        return {
+            "dtype": self.typed.get("dtype"), "layout": self.typed.get("layout"),
+            "shapes": _jsonable(self.typed.get("shapes") or {}),
+            "attrs": _jsonable({**_record(self.typed.get("attrs")), **(self.occurrence or {})}),
+        }
 
     def forward(self) -> dict[str, _NativeValue]:
         """Consumer view: typed args + physical work, not a serialized ledger."""
         return {"call_id": self.call_id, "typed": self.typed, "api": self.api,
-                "source": self.source, "physical": self.physical,
-                "timing_owner": self.timing_owner}
+                "source": self.source, "physical": self.physical, "timing_owner": self.timing_owner}
 
     @property
-    def bound(self) -> bool:
-        return _bound_state(
-            self.evidence, (self.source or {}).get("sha256"), self.typed, self.kernels)[0]
-
+    def bound(self) -> bool: return _bound_state(self.evidence, (self.source or {}).get("sha256"), self.typed, self.kernels)[0]
     @property
-    def symbol(self) -> str:
-        return str(self.api.get("aclnn_symbol") or self.api.get("entry") or "")
+    def symbol(self) -> str: return str(self.api.get("aclnn_symbol") or self.api.get("entry") or "")
 
     @property
     def backend_kind(self) -> str:
@@ -573,16 +583,10 @@ class NativeCallBinding(_NativeBindingFields):
         return _NAMESPACE_TO_ABI_BACKEND.get(ns, ns)
 
     @property
-    def owner_repo(self) -> str:
-        return str((self.source or {}).get("repository") or "")
-
+    def owner_repo(self) -> str: return str((self.source or {}).get("repository") or "")
     @property
-    def device_kernels(self) -> tuple[str, ...]:
-        return tuple(str(row["name"]) for row in self.kernels if row.get("name"))
-
-    def to_metadata(self) -> tuple[tuple[str, dict[str, _NativeValue]], ...]:
-        """Serialize this binding into canonical ``native-call wire`` key-value pairs."""
-        return ((NATIVE_CALL_METADATA_KEY, self.to_dict()),)
+    def device_kernels(self) -> tuple[str, ...]: return tuple(str(row["name"]) for row in self.kernels if row.get("name"))
+    def to_metadata(self) -> tuple[tuple[str, dict[str, _NativeValue]], ...]: return ((NATIVE_CALL_METADATA_KEY, self.to_dict()),)
 
     @classmethod
     def from_metadata(
@@ -876,48 +880,43 @@ class _CallEvidenceDeclaration(NativeCallDeclaration):
         }
 
 
-def declare_native_call(
-    op: OpSpec,
-    *,
-    api: Mapping[str, _NativeValue] | None = None,
-    source: Mapping[str, _NativeValue] | None = None,
-    typed: Mapping[str, _NativeValue] | None = None,
-    kernels: Sequence[_NativeValue] | None = None,
-    execution_core: str | None = None,
-    unresolved: Sequence[str] = (),
-    members: Mapping[str, _NativeValue] | Sequence[str] | None = None,
-    occurrence: Mapping[str, _NativeValue] | None = None,
-    observed_aliases: Sequence[Mapping[str, _NativeValue]] | None = None,
-) -> OpSpec:
-    """Attach a producer's provable fields; an empty declaration is rejected."""
+class _NativeCallOptions(TypedDict, total=False):
+    api: Mapping[str, _NativeValue] | None
+    source: Mapping[str, _NativeValue] | None
+    typed: Mapping[str, _NativeValue] | None
+    kernels: Sequence[_NativeValue] | None
+    execution_core: str | None
+    unresolved: Sequence[str]
+    members: Mapping[str, _NativeValue] | Sequence[str] | None
+    occurrence: Mapping[str, _NativeValue] | None
+    observed_aliases: Sequence[Mapping[str, _NativeValue]] | None
+
+
+def _build_native_call_declaration(
+    **opts: Unpack[_NativeCallOptions],
+) -> tuple[_CallEvidenceDeclaration, str | None, str | None]:
+    api, source, typed = opts.get("api"), opts.get("source"), opts.get("typed")
+    kernels, execution_core = opts.get("kernels"), opts.get("execution_core")
+    unresolved, members = opts.get("unresolved") or (), opts.get("members")
+    occurrence, observed_aliases = opts.get("occurrence"), opts.get("observed_aliases")
     if not any((api, source, typed, kernels, execution_core, unresolved, members, occurrence, observed_aliases)):
         raise ModelingError("native_call_declaration_empty")
     api = api or {}
     source_values = _source_record(source)
     symbol = _text(api.get("aclnn_symbol"))
     entry = _text(api.get("entry")) or symbol
-    source_slot: Slot[DeclarationSource]
-    if source_values is None:
-        source_slot = EMPTY_SLOT
-    else:
-        source_slot = Slot.of(DeclarationSource(
-            name=str(source_values["symbol"] or entry or ""),
-            repository=str(source_values["repository"] or ""),
-            path=str(source_values["path"] or ""),
-            revision=str(source_values["revision"] or ""),
-            sha256=str(source_values["sha256"] or ""),
-            symbol=str(source_values["symbol"] or ""),
-        ))
-    lowering = op.execution.lowering
+    source_slot: Slot[DeclarationSource] = EMPTY_SLOT if source_values is None else Slot.of(DeclarationSource(
+        name=str(source_values["symbol"] or entry or ""), repository=str(source_values["repository"] or ""),
+        path=str(source_values["path"] or ""), revision=str(source_values["revision"] or ""),
+        sha256=str(source_values["sha256"] or ""), symbol=str(source_values["symbol"] or ""),
+    ))
     typed = typed or {}
-    attrs = _record(typed.get("attrs"))
-    occurrence = occurrence or {}
+    attrs, occurrence = _record(typed.get("attrs")), occurrence or {}
     declared_kernels = tuple(map(_DeclaredKernel.from_wire, _normalize_kernels(kernels or ())))
     declared_members = members.get("op_ids") if _is_record(members) else members
     declaration = _CallEvidenceDeclaration(
         abi_id=Slot.of(entry) if entry else EMPTY_SLOT,
-        source=source_slot,
-        native_kinds=tuple(kernel.name for kernel in declared_kernels),
+        source=source_slot, native_kinds=tuple(kernel.name for kernel in declared_kernels),
         namespace=_text(api.get("namespace")), version=_identifier(api.get("version")),
         source_state=_text(source_values.get("state")) if source_values else None,
         dtype=_text(typed.get("dtype")), layout=_text(typed.get("layout")),
@@ -932,38 +931,42 @@ def declare_native_call(
         members=tuple(str(member) for member in _array(declared_members)),
         unresolved_reasons=tuple(unresolved),
     )
-    return op.with_execution(replace(op.execution, lowering=replace(
+    return declaration, symbol, execution_core
+
+
+def declare_native_call(op: _BindingOp, **opts: Unpack[_NativeCallOptions]) -> _BindingOp:
+    """Attach a producer's provable fields; an empty declaration is rejected."""
+    declaration, symbol, execution_core = _build_native_call_declaration(**opts)
+    lowering = op.execution.lowering
+    return replace(op, execution=replace(op.execution, lowering=replace(
         lowering, native_call=Slot.of(declaration),
         aclnn_symbol=Slot.of(SymbolName(symbol)) if symbol else lowering.aclnn_symbol,
         execution_core=Slot.of(op_enums.parse_execution_core(execution_core)) if execution_core else lowering.execution_core,
     )))
 
 
-def structural_native_call(op: OpSpec) -> OpSpec:
+def structural_native_call(op: _BindingOp) -> _BindingOp:
     """Project an observed call to the declaration used in structural identity."""
     lowering = op.execution.lowering
     declaration = lowering.native_call
     if not declaration.present or not isinstance(declaration.value, _CallEvidenceDeclaration):
         return op
-    return op.with_execution(replace(
+    return replace(op, execution=replace(
         op.execution, lowering=replace(lowering, native_call=Slot.of(declaration.value.signature())),
     ))
 
 
-def project_native_call(
-    op: OpSpec,
-    *,
-    contract: Mapping[str, _NativeValue] | None = None,
-    implementation: Mapping[str, _NativeValue] | str | None = None,
-    children: Sequence[OpSpec] = (),
-    plan: OperatorPlan | None = None,
-    prepared: OpSpec | None = None,
-) -> NativeCallBinding | None:
-    """Bind one existing operator/plan boundary to its normalized native call.
+def _prepared_flops(prepared: _BindingOp) -> float:
+    return prepared.execution.lowering.resource_work.value_or(ResourceWorkTerms()).total_aic_flops
 
-    ``children`` are declared kernels of an expanded source call; existing plan
-    work is forwarded unchanged as a physical view, never re-charged.
-    """
+
+def _project_native_call_logical(
+    op: _BindingOp, *,
+    children: Sequence[_BindingOp] = (),
+    plan: OperatorPlan | None = None,
+    prepared: _BindingOp | None = None,
+    declared_layout: str = "",
+) -> NativeCallBinding | None:
     lowering = op.execution.lowering
     declaration = lowering.native_call.value_or(NativeCallDeclaration())
     if isinstance(declaration, _CallEvidenceDeclaration):
@@ -971,24 +974,27 @@ def project_native_call(
         explicit = declaration.receipt_fields(symbol)
     else:
         explicit = {}
+    family, label = _op_family_and_label(op)
     if not explicit and not lowering.native_call.present:
-        if op.family in {"hccl_local", "barrier"}:
+        if family in {"hccl_local", "barrier"}:
             return None
-        if op.family == "hccl_boundary":
-            from .program.kernel_groups import declaration as kernel_group_declaration
-
-            group = kernel_group_declaration(op)
-            if group is None or not group.entry:
+        if family == "hccl_boundary":
+            group = lowering.kernel_group
+            if not group.present or not group.value.entry:
                 return None
-    declared = tuple(child for child in children if child is not op
-                     and not (child.op_id == op.op_id and child.family == "barrier"))
-    kernels = _kernel_records(op, declared)
+    declared = tuple(
+        child for child in children
+        if child is not op and not (child.op_id == op.op_id and _op_family_and_label(child)[0] == "barrier")
+    )
+    kernels = _kernel_records_logical(op, declared)
     derived: dict[str, _NativeValue] = {
-        "api": _api_payload(op),
-        "source": _first_source(op),
-        "typed": _typed_payload(op, include_launch=len(declared) <= 1 and len(kernels) <= 1),
+        "api": _api_payload_logical(op),
+        "source": _first_source_logical(op),
+        "typed": _typed_payload_logical(
+            op, include_launch=len(declared) <= 1 and len(kernels) <= 1, declared_layout=declared_layout,
+        ),
         "kernels": kernels,
-        "execution_core": _explicit_core(op),
+        "execution_core": _explicit_core_logical(op),
     }
     merged = _merges(explicit, derived)
     api = _record(merged.get("api"))
@@ -1003,34 +1009,30 @@ def project_native_call(
         raise ModelingError("hccl_call_cannot_carry_aclnn_symbol")
     raw_members = merged.get("members")
     raw_ids = _array(raw_members.get("op_ids") if _is_record(raw_members) else raw_members)
-    member_ids = tuple(str(value) for value in raw_ids)
-    if not member_ids:
-        member_ids = tuple(child.op_id for child in declared) or (op.op_id,)
+    member_ids = tuple(str(value) for value in raw_ids) or tuple(child.op_id for child in declared) or (op.op_id,)
     identity = {
         "namespace": api.get("namespace"), "entry": api.get("entry"),
         "aclnn_symbol": api.get("aclnn_symbol"), "source_path": (source or {}).get("path"),
-        "source_sha256": (source or {}).get("sha256"),
-        "source_symbol": (source or {}).get("symbol"),
-        "typed": typed, "kernels": [row["name"] for row in kernels]}
+        "source_sha256": (source or {}).get("sha256"), "source_symbol": (source or {}).get("symbol"),
+        "typed": typed, "kernels": [row["name"] for row in kernels],
+    }
     call_id = _digest(identity)
     physical: dict[str, _NativeValue] | None = None
     if plan is not None:
         work = plan.work
-        physical = {"basis": "existing_operator_plan_work",
-                    "matrix": _jsonable(work.matrix),
-                    "resources": _jsonable(work.resources),
-                    "charged": "once_at_timing_owner"}
+        physical = {
+            "basis": "existing_operator_plan_work", "matrix": _jsonable(work.matrix),
+            "resources": _jsonable(work.resources), "charged": "once_at_timing_owner",
+        }
         if prepared is not None:
-            physical["prepared_flops"] = prepared.flops
+            physical["prepared_flops"] = _prepared_flops(prepared)
     unresolved = [str(value) for value in _array(merged.get("unresolved"))]
     if not api.get("entry"):
-        unresolved.append("exact_native_entry_not_selected"
-                          if api.get("candidates") else "exact_native_entry_unresolved")
+        unresolved.append("exact_native_entry_not_selected" if api.get("candidates") else "exact_native_entry_unresolved")
     if api.get("namespace") != "hccl" and not api.get("aclnn_symbol"):
         unresolved.append(CANN_ERROR_SYMBOL_UNRESOLVED)
     if api.get("namespace") == "hccl":
-        unresolved.append("hccl_native_c_symbol_unresolved" if not api.get("entry")
-                          else "hccl_native_c_symbol_not_claimed")
+        unresolved.append("hccl_native_c_symbol_unresolved" if not api.get("entry") else "hccl_native_c_symbol_not_claimed")
     if source is None:
         unresolved.append("attributable_source_reference_unresolved")
     elif not source.get("sha256"):
@@ -1043,202 +1045,96 @@ def project_native_call(
     if not owner.get("op_id"):
         owner = {"op_id": op.op_id, "scope": "call"}
     binding = NativeCallBinding(
-        call_id=call_id, op_id=op.op_id, family=op.family, recipe=op.recipe,
+        call_id=call_id, op_id=op.op_id, family=family, recipe=label,
         source_boundary=op.source_boundary, api=api, source=source, typed=typed,
         occurrence=occurrence, observed_aliases=observed_aliases, kernels=kernels,
         member_op_ids=member_ids, execution_core=core, timing_owner=owner,
         evidence={**_evidence(api, source, kernels, core)}, unresolved=tuple({note: None for note in unresolved}),
         physical=physical,
-        non_claims=tuple(str(value) for value in (_array(merged.get("non_claims")) or self_non_claims())))
+        non_claims=tuple(str(value) for value in (_array(merged.get("non_claims")) or self_non_claims())),
+    )
     selection = selection_delivery_for_op(op)
     return _attach_selection(binding, selection) if selection else binding
+
+
+def project_native_call(
+    op: _BindingOp, *,
+    contract: Mapping[str, _NativeValue] | None = None,
+    implementation: Mapping[str, _NativeValue] | str | None = None,
+    children: Sequence[_BindingOp] = (),
+    plan: OperatorPlan | None = None,
+    prepared: _BindingOp | None = None,
+) -> NativeCallBinding | None:
+    """Bind one existing operator/plan boundary to its normalized native call."""
+    del contract, implementation
+    return _project_native_call_logical(op, children=children, plan=plan, prepared=prepared)
 
 
 def self_non_claims() -> tuple[str, ...]:
     return ("static", "no_hardware_dispatch_claim", "no_measured_duration_claim")
 
 
-def _is_integer_vector(value: _NativeValue) -> TypeGuard[Sequence[int]]:
-    return isinstance(value, (list, tuple)) and bool(value) and all(
-        isinstance(item, int) and not isinstance(item, bool) for item in value
-    )
-
-
-def _is_integer_matrix(value: _NativeValue) -> TypeGuard[Sequence[Sequence[int]]]:
-    return isinstance(value, (list, tuple)) and bool(value) and all(
-        _is_integer_vector(row) for row in value
-    )
-
-
-def validate_invocation(
-    binding: NativeCallBinding,
-    args: Mapping[str, _NativeValue],
-) -> dict[str, _NativeValue]:
-    """Prepare-only typed invocation check against the declared signature.
-
-    Missing fields and dynamic ``occurrence_attrs`` are rejected before they
-    can silently validate as the same call; no kernel is replayed.
-    """
-    if not isinstance(args, dict) or not args:
-        raise ModelingError("native_call_invocation_requires_complete_typed_arguments")
-    typed = binding.typed
-    invocation = _record(args)
-    if invocation.get("shapes") is not None and not isinstance(invocation.get("shapes"), dict):
-        raise ModelingError("native_call_invocation_shapes_not_mapping")
-    if invocation.get("attrs") is not None and not isinstance(invocation.get("attrs"), dict):
-        raise ModelingError("native_call_invocation_attrs_not_mapping")
-    shapes, attrs = _record(invocation.get("shapes")), _record(invocation.get("attrs"))
-    expected_shapes = _record(typed.get("shapes"))
-    expected_attrs = _record(typed.get("attrs"))
-    # Preserve mismatch-first diagnostics for an explicitly wrong value.
-    for key in ("dtype", "layout"):
-        expected, actual = typed.get(key), invocation.get(key)
-        if expected is not None and actual is not None and expected != actual:
-            raise ModelingError(f"native_call_signature_{key}_mismatch")
-    for name, shape in expected_shapes.items():
-        if name not in shapes:
-            continue
-        actual = shapes[name]
-        if shape is not None and (not _is_array(actual) or tuple(_array(actual)) != tuple(_array(shape))):
-            raise ModelingError(f"native_call_signature_shape_mismatch:{name}")
-    for name, value in expected_attrs.items():
-        if name not in attrs:
-            continue
-        actual = attrs[name]
-        if (value is not None and actual is None) or _jsonable(actual) != _jsonable(value):
-            raise ModelingError(f"native_call_signature_attr_mismatch:{name}")
-    missing = [key for key in ("dtype", "layout")
-               if typed.get(key) is not None and invocation.get(key) is None]
-    missing.extend(name for name in expected_shapes if name not in shapes)
-    missing.extend(name for name in expected_attrs if name not in attrs)
-    for name, kind in _record(typed.get("occurrence_attrs")).items():
-        if name not in attrs:
-            missing.append(name)
-            continue
-        value = attrs[name]
-        if isinstance(kind, dict) and "const" in kind:
-            if _jsonable(value) != _jsonable(kind["const"]):
-                raise ModelingError(f"native_call_occurrence_attr_const_mismatch:{name}")
-        elif kind in {"int", "positive_int"}:
-            if not isinstance(value, int) or isinstance(value, bool):
-                raise ModelingError(f"native_call_occurrence_attr_not_int:{name}")
-            if kind == "positive_int" and value < 1:
-                raise ModelingError(f"native_call_occurrence_attr_not_positive:{name}")
-        elif kind in {"int_list", "positive_int_list"}:
-            if not _is_integer_vector(value):
-                raise ModelingError(f"native_call_occurrence_attr_not_int_list:{name}")
-            if kind == "positive_int_list" and any(item < 1 for item in value):
-                raise ModelingError(f"native_call_occurrence_attr_not_positive:{name}")
-        elif kind == "int_matrix":
-            if not _is_integer_matrix(value):
-                raise ModelingError(f"native_call_occurrence_attr_not_int_matrix:{name}")
-            if any(item < 0 for row in value for item in row):
-                raise ModelingError(f"native_call_occurrence_attr_not_nonnegative:{name}")
-        elif kind == "string":
-            if not isinstance(value, str) or not value:
-                raise ModelingError(f"native_call_occurrence_attr_not_string:{name}")
-        elif kind == "typed_ref":
-            reference = _record(value)
-            rank = reference.get("rank")
-            if (not reference.get("ref") or not isinstance(reference.get("dtype"), str)
-                    or not isinstance(rank, int) or isinstance(rank, bool) or rank < 1):
-                raise ModelingError(f"native_call_occurrence_attr_not_typed_ref:{name}")
-        elif kind == "declared" and value is None:
-            raise ModelingError(f"native_call_occurrence_attr_missing:{name}")
-    if missing:
-        raise ModelingError(
-            "native_call_invocation_missing_fields:" + ",".join(sorted(set(missing))))
-    return {
-        "call_id": binding.call_id, "dtype": invocation.get("dtype"),
-        "layout": invocation.get("layout"), "shapes": _jsonable(shapes),
-        "attrs": _jsonable(attrs)}
-
-
-class _ExpandedCallPrograms(Protocol):
-    def expand(self, ops: tuple[OpSpec, ...], /) -> tuple[OpSpec, ...]: ...
-    def select(self, op: OpSpec, /) -> RecipeBinding: ...
-
-
-def bind_expanded_call(op: OpSpec, book: _ExpandedCallPrograms) -> NativeCallBinding | None:
-    """Normal-path binding for a source call: children come from the real book."""
-    if op.source_boundary == "call":
-        children = tuple(book.expand((op,)))
-    elif op.source_boundary == "kernel":
-        from .mechanism import PlannedRecipe
-
-        recipe = book.select(op)
-        children = book.expand((op,)) if isinstance(recipe, PlannedRecipe) and recipe.kernels is not None else (op,)
-    else:
-        children = (op,)
-    return project_native_call(op, children=children)
-
-
 def member_physical_view(
-    binding: NativeCallBinding,
-    plan: OperatorPlan | None,
-    prepared: OpSpec | None = None,
+    binding: NativeCallBinding, plan: OperatorPlan | None, prepared: _BindingOp | None = None,
 ) -> NativeCallBinding:
     """Same call identity carrying one member's existing plan work as a view."""
     if plan is None:
         return binding
     work = plan.work
-    physical: dict[str, _NativeValue] = {"basis": "member_view_of_shared_call_work",
-                "matrix": _jsonable(work.matrix),
-                "resources": _jsonable(work.resources),
-                "charged": "never_separately; shared call owner"}
+    physical: dict[str, _NativeValue] = {
+        "basis": "member_view_of_shared_call_work", "matrix": _jsonable(work.matrix),
+        "resources": _jsonable(work.resources), "charged": "never_separately; shared call owner",
+    }
     if prepared is not None:
-        physical["prepared_flops"] = prepared.flops
+        physical["prepared_flops"] = _prepared_flops(prepared)
     return binding.with_payload(physical=physical)
 
 
-
-
-
-
-
-def _capture_flag(op: OpSpec) -> bool | None:
-    flag = op.capture_replay.graph_captured
+def _capture_flag_logical(op: _BindingOp) -> bool | None:
+    if not op.capture.present:
+        return None
+    flag = op.capture.value.graph_captured
     return flag.value if flag.present else None
 
 
-def selection_occurrences(
-    matched: Sequence[OpSpec],
+def _selection_occurrences_logical(
+    matched: Sequence[_BindingOp],
 ) -> tuple[tuple[dict[str, _NativeValue], ...], tuple[dict[str, _NativeValue], ...]]:
     from .program.implementation_audit import capture_segment_key
-    from .values.typed import produced_values
+    from .values.typed import produced_values_logical
 
     outputs: list[dict[str, _NativeValue]] = []
+    executions_list: list[dict[str, _NativeValue]] = []
     for op in matched:
-        for value in produced_values(op):
+        vals = produced_values_logical(op)
+        deps = (*op.data_deps, *op.control_deps)
+        returns = tuple(spec.name for spec in op.logical_outputs[1:])
+        for value in vals:
             outputs.append({
-                "producer": value.get("producer") or op.op_id,
-                "output": value.get("output"),
-                "dtype": value.get("dtype"),
-                "role": value.get("role"),
-                "logical_shape": value.get("logical_shape"),
-                "storage_shape": value.get("storage_shape"),
-                "materialized": value.get("materialized"),
-                "alias_of": value.get("alias_of"),
-                "write_bytes": value.get("write_bytes"),
-                "state_version": value.get("state_version"),
+                "producer": value.get("producer") or op.op_id, "output": value.get("output"),
+                "dtype": value.get("dtype"), "role": value.get("role"),
+                "logical_shape": value.get("logical_shape"), "storage_shape": value.get("storage_shape"),
+                "materialized": value.get("materialized"), "alias_of": value.get("alias_of"),
+                "write_bytes": value.get("write_bytes"), "state_version": value.get("state_version"),
                 "binding": value.get("binding"),
             })
-    executions: tuple[dict[str, _NativeValue], ...] = tuple({
-        "producer": op.op_id,
-        "family": op.family,
-        "recipe": op.recipe,
-        "deps": tuple(op.deps),
-        "stream": op.stream,
-        "graph_captured": _capture_flag(op),
-        "capture_segment_key": capture_segment_key(op),
-        "returns": tuple(op.returns),
-    } for op in matched)
-    return tuple(outputs), executions
+        family, label = _op_family_and_label(op)
+        executions_list.append({
+            "producer": op.op_id, "family": family, "recipe": label,
+            "deps": deps, "stream": op.stream, "graph_captured": _capture_flag_logical(op),
+            "capture_segment_key": capture_segment_key(op), "returns": returns,
+        })
+    return tuple(outputs), tuple(executions_list)
+
+
+def selection_occurrences(
+    matched: Sequence[_BindingOp],
+) -> tuple[tuple[dict[str, _NativeValue], ...], tuple[dict[str, _NativeValue], ...]]:
+    return _selection_occurrences_logical(matched)
 
 
 def selection_delivery_for_op(
-    op: OpSpec,
-    selections: Iterable[Mapping[str, _NativeValue]] | None = None,
+    op: _BindingOp, selections: Iterable[Mapping[str, _NativeValue]] | None = None,
 ) -> dict[str, _NativeValue] | None:
     """Return T11's actual selection delivery for this operator, if any."""
     if selections is None:
@@ -1247,8 +1143,9 @@ def selection_delivery_for_op(
             return None
         value = selection.value
         selected = {"implementation": value.implementation, "kind": value.selector_label, "reason": value.reason}
-        plan = {"recipes": (op.recipe,)}
-        outputs, executions = selection_occurrences((op,))
+        _, label = _op_family_and_label(op)
+        plan = {"recipes": (label,)}
+        outputs, executions = _selection_occurrences_logical((op,))
         return {
             "selector": value.pass_id, "selected": selected, "plan": plan,
             "delivery": {
@@ -1261,21 +1158,16 @@ def selection_delivery_for_op(
         if not _is_record(delivery):
             continue
         executions = _records(delivery.get("executions"))
-        producers = {str(item.get("producer")) for item in executions
-                     if isinstance(item, dict)}
+        producers = {str(item.get("producer")) for item in executions if isinstance(item, dict)}
         outputs = _records(delivery.get("producer_outputs"))
-        producers.update(str(item.get("producer")) for item in outputs
-                         if isinstance(item, dict))
+        producers.update(str(item.get("producer")) for item in outputs if isinstance(item, dict))
         if op.op_id in producers or not producers:
             return {**record, "delivery": delivery}
     return None
 
 
-
-
 def _attach_selection(
-    binding: NativeCallBinding,
-    selection: Mapping[str, _NativeValue],
+    binding: NativeCallBinding, selection: Mapping[str, _NativeValue],
 ) -> NativeCallBinding:
     delivery = _record(selection.get("delivery"))
     payload: dict[str, _NativeValue] = {**selection, **delivery}
@@ -1288,19 +1180,14 @@ def _attach_selection(
     occurrence = {**binding.occurrence, "selection": payload}
     physical = dict(binding.physical or {})
     physical["selection_program"] = payload.get("program")
-    physical["selection_public_roots"] = list(
-        _array(payload.get("public_roots")))
+    physical["selection_public_roots"] = list(_array(payload.get("public_roots")))
     physical["input_handles"] = payload.get("input_handles")
     physical["output_handles"] = payload.get("output_handles")
     return binding.with_payload(typed=typed, occurrence=occurrence, physical=physical)
 
 
-
-
-# Compatibility for callers that still use the pre-spine projection name.
-
-__all__ = ("SCHEMA", "NATIVE_CALL_METADATA_KEY", "PROVED_CORES", "NativeCallBinding",
-           "declare_native_call",
-           "selection_delivery_for_op",
-           "project_native_call", "bind_expanded_call", "validate_invocation",
-           "member_physical_view", "family_is_hccl", "self_non_claims")
+__all__ = (
+    "SCHEMA", "NATIVE_CALL_METADATA_KEY", "PROVED_CORES", "NativeCallBinding",
+    "declare_native_call", "selection_delivery_for_op", "project_native_call",
+    "member_physical_view", "family_is_hccl", "self_non_claims",
+)

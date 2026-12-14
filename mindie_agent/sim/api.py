@@ -38,13 +38,16 @@ from mindie_agent.sim.public.sdk import (
     build_operator_matrix as build_operator_matrix,
 )
 from mindie_agent.sim.public.sdk import (
-    certify_global_pre_lowering_bound as certify_global_pre_lowering_bound,
+    compare_modeling as compare_modeling,
 )
 from mindie_agent.sim.public.sdk import (
     compare_simulator_vs_modeler_headroom as compare_simulator_vs_modeler_headroom,
 )
 from mindie_agent.sim.public.sdk import (
     compose_case as compose_case,
+)
+from mindie_agent.sim.public.sdk import (
+    evaluate_modeling as evaluate_modeling,
 )
 from mindie_agent.sim.public.sdk import (
     evaluate_origin as evaluate_origin,
@@ -77,7 +80,7 @@ from mindie_agent.sim.public.sdk import (
     model_target_ceiling as model_target_ceiling,
 )
 from mindie_agent.sim.public.sdk import (
-    optimize_ladder as optimize_ladder,
+    prepare_static_gamma_trial as prepare_static_gamma_trial,
 )
 from mindie_agent.sim.public.sdk import (
     project_expected_step_plan as project_expected_step_plan,

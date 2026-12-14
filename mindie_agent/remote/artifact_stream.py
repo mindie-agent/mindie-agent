@@ -1367,6 +1367,7 @@ def remote_read_bytes(
     budget = deadline if deadline is not None else Deadline.from_timeout(120.0)
     rpc_pool = pool if pool is not None else get_rpc_pool()
 
+    target = rpc_pool.pin_stream_target(target, deadline=budget)
     resp = rpc_pool.call_builtin(
         target,
         "read_bytes",
@@ -1461,6 +1462,7 @@ def artifact_pull(
     budget = deadline if deadline is not None else Deadline.from_timeout(300.0)
     rpc_pool = pool if pool is not None else get_rpc_pool()
 
+    target = rpc_pool.pin_stream_target(target, deadline=budget)
     remote_man = artifact_manifest(target, norm_remote, pool=rpc_pool, deadline=budget)
     local_man = compute_local_manifest(dest) if dest.exists() else None
     to_fetch = diff_manifests(remote_man, local_man)
@@ -1570,6 +1572,9 @@ def artifact_push(
     budget = deadline if deadline is not None else Deadline.from_timeout(300.0)
     local_man = compute_local_manifest(src_root)
 
+    if target.container_mode is ContainerMode.DOCKER_EXEC:
+        rpc_pool = pool if pool is not None else get_rpc_pool()
+        target = rpc_pool.pin_stream_target(target, deadline=budget)
     remote_man: ArtifactManifest | None = None
     if pool is not None:
         with contextlib.suppress(RemoteError):
